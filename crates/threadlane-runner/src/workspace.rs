@@ -767,6 +767,9 @@ impl Workspaces for GitWorkspaces {
             // Against `format.coverLetter`, which would add a patch-less
             // message `git am` cannot apply.
             "--no-cover-letter",
+            // Against `format.signOff`, which would add a sign-off the
+            // commit does not have.
+            "--no-signoff",
             "--keep-subject",
             range.as_str(),
         ]

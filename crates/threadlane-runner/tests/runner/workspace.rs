@@ -1253,6 +1253,8 @@ async fn a_hand_off_cut_short_leaves_no_branch_and_is_applied_again() {
     let clone = s.clones().join(s.repository.id.to_string());
     // A cover letter would be a message with no patch for `git am`.
     git(&clone, &["config", "format.coverLetter", "auto"]);
+    // Nor may a configured sign-off change the messages.
+    git(&clone, &["config", "format.signOff", "true"]);
     let patch = s
         .workspaces
         .start_patch(T1, &s.repository, "HEAD")
@@ -1301,6 +1303,8 @@ async fn a_hand_off_cut_short_leaves_no_branch_and_is_applied_again() {
     assert_eq!(commits(&child), 3);
     let subjects = git(&child, &["log", "--format=%s", "-2"]);
     assert_eq!(subjects, "Second\n[docs] First\n", "subjects kept whole");
+    let bodies = git(&child, &["log", "--format=%B", "-2"]);
+    assert!(!bodies.contains("Signed-off-by"), "{bodies}");
     let clone_git = clone.join(".git");
     let left: Vec<_> = std::fs::read_dir(&clone_git)
         .unwrap()
