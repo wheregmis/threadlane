@@ -372,6 +372,50 @@ impl GitForge {
         })
     }
 
+    /// Resolves each of `thread_ids` in order as [`Self::resolve_review_thread`]
+    /// does, so the head is pinned again for every thread, and goes on past a
+    /// thread that fails. Reports each thread's outcome: an error only when
+    /// none was resolved, and an unknown outcome when any thread's was.
+    async fn resolve_review_threads(
+        &self,
+        repo: &str,
+        number: std::num::NonZeroU64,
+        expected_head: &str,
+        thread_ids: &[String],
+        fixed_by: &str,
+        body: &str,
+    ) -> Result<String, ForgeError> {
+        let mut lines = Vec::with_capacity(thread_ids.len());
+        let (mut resolved, mut unknown) = (0, false);
+        for thread_id in thread_ids {
+            match self
+                .resolve_review_thread(repo, number, expected_head, thread_id, Some(fixed_by), body)
+                .await
+            {
+                Ok(done) => {
+                    resolved += 1;
+                    lines.push(format!("- {thread_id}: {done}"));
+                }
+                Err(error) => {
+                    unknown |= error.is_unknown();
+                    lines.push(format!("- {thread_id}: failed: {}", error.0));
+                }
+            }
+        }
+        let report = format!(
+            "{resolved} of {} review threads on PR #{number} resolved, fixed in {fixed_by}:\n{}",
+            thread_ids.len(),
+            lines.join("\n")
+        );
+        if unknown {
+            Err(ForgeError::unknown(report))
+        } else if resolved == 0 {
+            Err(ForgeError(report))
+        } else {
+            Ok(report)
+        }
+    }
+
     /// Creates tag `tag` at `commit` in `repo` (`host/owner/name`) with the Git
     /// refs API, which never publishes a release. `commit` must name a commit
     /// object, not an annotated tag, and any existing tag is refused.
@@ -1268,6 +1312,24 @@ impl Forge for GitForge {
                     )
                     .await;
             }
+            RepositoryAction::ResolveReviewThreads {
+                number,
+                expected_head,
+                thread_ids,
+                fixed_by,
+                body,
+            } => {
+                return self
+                    .resolve_review_threads(
+                        &repo,
+                        *number,
+                        expected_head,
+                        thread_ids,
+                        fixed_by,
+                        body,
+                    )
+                    .await;
+            }
             RepositoryAction::RequestReview {
                 number,
                 expected_head,
@@ -1337,6 +1399,7 @@ impl Forge for GitForge {
             } => return self.label_issue(&repo, *number, add, remove).await,
             RepositoryAction::ClosePullRequest { .. }
             | RepositoryAction::ResolveReviewThread { .. }
+            | RepositoryAction::ResolveReviewThreads { .. }
             | RepositoryAction::RequestReview { .. }
             | RepositoryAction::MergeBatch { .. }
             | RepositoryAction::MarkReadyBatch { .. }

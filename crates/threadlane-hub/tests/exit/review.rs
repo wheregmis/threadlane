@@ -955,6 +955,84 @@ async fn a_batch_merge_takes_one_approval_for_its_pinned_ordered_list() {
 }
 
 #[tokio::test]
+async fn a_batch_resolve_takes_one_approval_for_every_listed_thread() {
+    let args = json!({"repository":"app","number":12,"expected_head":HEAD,
+        "thread_ids":["PRRT_a","PRRT_b","PRRT_c"],"fixed_by":OTHER_HEAD,
+        "body":"Fixed in the guard rewrite."});
+    // Autonomous: the mode in which a tier 3 card offers "Always allow".
+    let w = world(RESOLVE_REVIEW_THREAD, args, Mode::Autonomous).await;
+    w.backend.push_answer(answer("allow"));
+    let sim = w.boot(CrashPlan::new()).await;
+    sim.send("m", "Resolve the fixed threads").await;
+    work(&sim).await;
+    let decisions = sim.decisions().await;
+    assert_eq!(decisions.len(), 1, "one card for the whole batch");
+    let decision = &decisions[0];
+    assert!(!decision.approved());
+    assert!(w.forge.calls().is_empty());
+    let question = &decision.question;
+    assert!(
+        question.starts_with("Resolve these 3 review threads on pull request"),
+        "{question}"
+    );
+    assert!(
+        question.contains(&format!("fixed by {OTHER_HEAD}")),
+        "{question}"
+    );
+    assert!(question.contains(&format!("still {HEAD}")), "{question}");
+    let at = |id: &str| question.find(id).unwrap();
+    assert!(at("1. PRRT_a") < at("2. PRRT_b") && at("2. PRRT_b") < at("3. PRRT_c"));
+    // "Always allow" is offered for the batch, as for one thread.
+    assert!(decision.offers_standing_rule);
+    sim.api
+        .decisions(DecisionRequest::AnswerAlways {
+            decision: decision.id,
+            option: "approve".into(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    work(&sim).await;
+    let calls = w.forge.calls();
+    let [ForgeCall::Apply { action, .. }] = calls.as_slice() else {
+        panic!("expected one batch resolve, got {calls:?}");
+    };
+    assert_eq!(
+        action,
+        &RepositoryAction::ResolveReviewThreads {
+            number: 12.try_into().unwrap(),
+            expected_head: HEAD.into(),
+            thread_ids: vec!["PRRT_a".into(), "PRRT_b".into(), "PRRT_c".into()],
+            fixed_by: OTHER_HEAD.into(),
+            body: "Fixed in the guard rewrite.".into(),
+        }
+    );
+    assert_eq!(sim.decisions().await.len(), 1);
+    assert_invariants(&sim, RESOLVE_REVIEW_THREAD).await;
+}
+
+#[tokio::test]
+async fn a_batch_resolve_that_names_no_fix_or_a_thread_twice_is_refused() {
+    for extra in [
+        json!({"thread_ids":["PRRT_a","PRRT_a"],"fixed_by":HEAD}),
+        json!({"thread_ids":["PRRT_a"],"declined":true}),
+        json!({"thread_ids":["PRRT_a"],"thread_id":"PRRT_b","fixed_by":HEAD}),
+        json!({"thread_ids":[],"fixed_by":HEAD}),
+    ] {
+        let mut args = json!({"repository":"app","number":12,"expected_head":HEAD,"body":"Fixed."});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let w = world(RESOLVE_REVIEW_THREAD, args, Mode::Autonomous).await;
+        let sim = w.boot(CrashPlan::new()).await;
+        sim.send("m", "Resolve them").await;
+        work(&sim).await;
+        assert!(sim.decisions().await.is_empty(), "{extra}");
+        assert!(w.forge.calls().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
 async fn a_batch_merge_that_does_not_pin_each_pull_once_is_refused() {
     for pulls in [
         json!([]),

@@ -153,6 +153,8 @@ impl FakeGh {
                cat {record}/ref.json 2>/dev/null || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}\n\
              elif [ \"$3\" = \"--method=GET\" ] && echo \"$4\" | grep -q /compare/; then\n\
                cat {record}/compare.json\n\
+             elif [ \"$3\" = graphql ] && [ -f \"{record}/thread-${{7#id=}}.json\" ]; then\n\
+               cat \"{record}/thread-${{7#id=}}.json\"\n\
              elif [ \"$3\" = graphql ] && [ -f {record}/thread.json ]; then\n\
                cat {record}/thread.json\n\
              elif [ \"$3\" = \"--method=GET\" ] && echo \"$4\" | grep -q /pulls/; then\n\
@@ -884,6 +886,83 @@ async fn a_review_thread_is_resolved_only_at_the_approved_head_on_its_own_pull_r
         calls[2][8],
         "body=Out of scope for this PR.\n\nDeclined: not changed."
     );
+}
+
+#[tokio::test]
+async fn a_batch_resolve_pins_the_head_for_every_thread_and_reports_each() {
+    use threadlane_core::forge::RepositoryAction;
+    let remote = "https://github.test/acme/app.git";
+    let fixed_by = "2223456789abcdef0123456789abcdef01234567";
+    let batch = RepositoryAction::ResolveReviewThreads {
+        number: 12.try_into().unwrap(),
+        expected_head: PR_HEAD.into(),
+        thread_ids: vec!["PRRT_a".into(), "PRRT_b".into(), "PRRT_c".into()],
+        fixed_by: fixed_by.into(),
+        body: "Fixed in the guard rewrite.".into(),
+    };
+    let thread = |number: u64, resolved: bool| {
+        serde_json::json!({"data": {"node": {"isResolved": resolved,
+            "pullRequest": {"number": number, "repository": {"nameWithOwner": "acme/app"}}}}})
+        .to_string()
+    };
+    let setup = |head: &str| {
+        let gh = gh_at(head);
+        let dir = gh.dir.path();
+        std::fs::write(dir.join("compare.json"), r#"{"status":"ahead"}"#).unwrap();
+        std::fs::write(dir.join("thread.json"), thread(12, false)).unwrap();
+        std::fs::write(dir.join("thread-PRRT_b.json"), thread(13, false)).unwrap();
+        std::fs::write(dir.join("thread-PRRT_c.json"), thread(12, true)).unwrap();
+        gh
+    };
+
+    // One thread of another PR fails; the others still go ahead, and each is reported.
+    let gh = setup(PR_HEAD);
+    let done = GitForge::with_gh(gh.program())
+        .apply(remote, &batch)
+        .await
+        .unwrap();
+    assert!(
+        done.starts_with("2 of 3 review threads on PR #12 resolved"),
+        "{done}"
+    );
+    assert!(
+        done.contains("- PRRT_a: Resolved review thread PRRT_a"),
+        "{done}"
+    );
+    assert!(
+        done.contains("- PRRT_b: failed: PRRT_b is not a review thread of PR #12"),
+        "{done}"
+    );
+    assert!(
+        done.contains("- PRRT_c: Review thread PRRT_c was already resolved"),
+        "{done}"
+    );
+    let calls = gh.invocations();
+    // The head and the fix are checked again before every thread.
+    assert_eq!(calls.iter().filter(|call| **call == get_pull()).count(), 3);
+    let mutations: Vec<_> = calls
+        .iter()
+        .filter(|call| call.get(4).is_some_and(|q| q.starts_with("query=mutation")))
+        .collect();
+    assert_eq!(mutations.len(), 1, "{calls:?}");
+    assert_eq!(mutations[0][6], "id=PRRT_a");
+    assert_eq!(
+        mutations[0][8],
+        format!("body=Fixed in the guard rewrite.\n\nFixed in {fixed_by}.")
+    );
+
+    // The head moved: no thread is touched, and the call fails naming each.
+    let gh = setup(OLD_HEAD);
+    let error = GitForge::with_gh(gh.program())
+        .apply(remote, &batch)
+        .await
+        .unwrap_err();
+    assert!(!error.is_unknown(), "{error}");
+    assert!(error.0.contains("0 of 3 review threads"), "{error}");
+    for id in ["PRRT_a", "PRRT_b", "PRRT_c"] {
+        assert!(error.0.contains(&format!("- {id}: failed:")), "{error}");
+    }
+    assert_eq!(gh.invocations(), [get_pull(), get_pull(), get_pull()]);
 }
 
 #[tokio::test]

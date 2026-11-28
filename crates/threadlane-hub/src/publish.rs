@@ -7,8 +7,9 @@ use serde_json::{Value as Json, json};
 use threadlane_core::forge::{
     ASSIGN_ISSUE, ATTACH_IMAGE, CLOSE_PULL_REQUEST, COMMENT, CREATE_ISSUE, CREATE_TAG,
     EDIT_PULL_REQUEST, EXPECTED_HEAD, FAST_FORWARD_PULL_REQUEST, GITHUB_CLI, IMAGE_BLOB,
-    LABEL_ISSUE, MARK_READY, MAX_LABELS, MAX_MERGE_BATCH, MERGE, ONTO_TASK, OPEN_PULL_REQUEST,
-    PUBLISH_BRANCH, REQUEST_REVIEW, RESOLVE_REVIEW_THREAD, RETARGET_PULL_REQUEST, valid_label_name,
+    LABEL_ISSUE, MARK_READY, MAX_LABELS, MAX_MERGE_BATCH, MAX_REVIEW_THREADS, MERGE, ONTO_TASK,
+    OPEN_PULL_REQUEST, PUBLISH_BRANCH, REQUEST_REVIEW, RESOLVE_REVIEW_THREAD,
+    RETARGET_PULL_REQUEST, THREAD_IDS, valid_label_name,
 };
 use threadlane_core::link::{DIFF_PREVIEW, PUBLISH_REVISION};
 use threadlane_core::model::{DecisionOption, Lane};
@@ -261,19 +262,24 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "Reply to one review thread of a pull request in a registered project repository and \
              resolve it, once a commit on the PR fixes what it raised, or with declined set to \
              true, to answer a finding you decline with the reason in body. Pass exactly one of \
-             fixed_by and declined. The user always decides it. It is refused if the PR head is \
-             no longer expected_head or does not contain fixed_by. End your turn when it waits on the user.",
+             fixed_by and declined. To resolve several threads of one PR fixed by one commit, \
+             give thread_ids instead of thread_id: one approval covers them all, body is posted \
+             on each, and the result reports each thread. The user always decides it. It is \
+             refused if the PR head is no longer expected_head or does not contain fixed_by, \
+             checked again for every thread. End your turn when it waits on the user.",
             json!({
                 "type":"object","properties":{
                     "repository":repository,
                     "number":{"type":"integer","minimum":1},
                     "expected_head":{"type":"string","description":"The current full commit SHA of the PR head."},
                     "thread_id":{"type":"string","description":"The thread's GraphQL node ID, as PRRT_kwDO..."},
+                    "thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_REVIEW_THREADS,"uniqueItems":true,
+                        "description":"Instead of thread_id: several threads of this PR, all fixed by fixed_by. Not with declined."},
                     "fixed_by":{"type":"string","description":"The full SHA of the commit that fixes the thread."},
                     "declined":{"type":"boolean","description":"True when the finding is declined, not fixed. A line saying so is added."},
                     "body":{"type":"string","description":"The reply: how the commit fixes it, or why the finding is declined. A line naming fixed_by is added."}
                 },
-                "required":["repository","number","expected_head","thread_id","body"],
+                "required":["repository","number","expected_head","body"],
                 "additionalProperties":false
             }),
         ),
@@ -819,6 +825,40 @@ fn merge_batch(pulls: &Json) -> Result<Vec<(std::num::NonZeroU64, String)>, Tool
     Ok(batch)
 }
 
+/// Whether `id` can be a review thread's GraphQL node ID.
+fn review_thread_id(id: &str) -> bool {
+    (1..=100).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// A batch resolve's review threads, in order, each listed once.
+fn thread_batch(ids: &Json) -> Result<Vec<String>, ToolError> {
+    let ids = ids
+        .as_array()
+        .filter(|ids| (1..=MAX_REVIEW_THREADS).contains(&ids.len()))
+        .ok_or_else(|| {
+            invalid(&format!(
+                "thread_ids must list 1 to {MAX_REVIEW_THREADS} review threads"
+            ))
+        })?;
+    let mut batch: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id
+            .as_str()
+            .filter(|id| review_thread_id(id))
+            .ok_or_else(|| {
+                invalid("each of thread_ids must be a review thread's GraphQL node ID")
+            })?;
+        if batch.iter().any(|seen| seen == id) {
+            return Err(invalid(&format!("review thread {id} is listed twice")));
+        }
+        batch.push(id.to_owned());
+    }
+    Ok(batch)
+}
+
 /// A batch mark-ready's pull requests, in order, each listed once.
 fn ready_batch(numbers: &Json) -> Result<Vec<std::num::NonZeroU64>, ToolError> {
     let numbers = numbers
@@ -986,21 +1026,28 @@ pub(crate) fn repository_action(
                     "number",
                     EXPECTED_HEAD,
                     "thread_id",
+                    THREAD_IDS,
                     "fixed_by",
                     "declined",
                     "body",
                 ],
             )?;
-            let thread_id = a["thread_id"]
-                .as_str()
-                .filter(|id| {
-                    (1..=100).contains(&id.len())
-                        && id
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                })
-                .ok_or_else(|| invalid("thread_id must be a review thread's GraphQL node ID"))?
-                .to_owned();
+            let given = |key: &str| a.get(key).filter(|value| !value.is_null());
+            let batch = match (given("thread_id"), given(THREAD_IDS)) {
+                (Some(_), Some(_)) => {
+                    return Err(invalid("pass thread_id or thread_ids, not both"));
+                }
+                (None, Some(ids)) => Some(thread_batch(ids)?),
+                (_, None) => None,
+            };
+            let thread_id = match batch {
+                Some(_) => String::new(),
+                None => a["thread_id"]
+                    .as_str()
+                    .filter(|id| review_thread_id(id))
+                    .ok_or_else(|| invalid("thread_id must be a review thread's GraphQL node ID"))?
+                    .to_owned(),
+            };
             let declined = match a.get("declined") {
                 None | Some(Json::Null | Json::Bool(false)) => false,
                 Some(Json::Bool(true)) => true,
@@ -1021,6 +1068,19 @@ pub(crate) fn repository_action(
                 return Err(invalid(
                     "say how the commit fixes the thread, or why it is declined, in body",
                 ));
+            }
+            if let Some(thread_ids) = batch {
+                // One body answers every thread, so a batch only marks threads fixed.
+                let fixed_by = fixed_by.ok_or_else(|| {
+                    invalid("thread_ids resolves fixed threads; decline each thread on its own")
+                })?;
+                return Ok(RepositoryAction::ResolveReviewThreads {
+                    number: number()?,
+                    expected_head: commit(EXPECTED_HEAD)?,
+                    thread_ids,
+                    fixed_by,
+                    body,
+                });
             }
             Ok(RepositoryAction::ResolveReviewThread {
                 number: number()?,
@@ -1347,6 +1407,26 @@ pub(crate) async fn proposal(
                      declining it, and resolve it, if its head is still {expected_head}? Reply: {body}"
                 ),
             },
+            threadlane_core::forge::RepositoryAction::ResolveReviewThreads {
+                number,
+                expected_head,
+                thread_ids,
+                fixed_by,
+                ..
+            } => {
+                let list: Vec<String> = thread_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(at, id)| format!("{}. {id}", at + 1))
+                    .collect();
+                format!(
+                    "Resolve these {} review threads on pull request {slug}#{number} in {name} as \
+                     fixed by {fixed_by}, if its head is still {expected_head}? The head is \
+                     checked again for each thread.\n{}",
+                    thread_ids.len(),
+                    list.join("\n")
+                )
+            }
             threadlane_core::forge::RepositoryAction::RequestReview {
                 number,
                 expected_head,
@@ -1822,6 +1902,39 @@ mod tests {
             json!({"extra":1}),
         ] {
             assert!(resolve(bad.clone()).is_err(), "{bad}");
+        }
+        let batch = |extra: Json| {
+            let a = json!({"repository":"app","number":12,"expected_head":head,
+                "thread_ids":["PRRT_a","PRRT_b"],"fixed_by":head,"body":"Fixed the guard."});
+            repository_action(RESOLVE_REVIEW_THREAD, &with(a, extra))
+        };
+        assert_eq!(
+            batch(json!({"thread_id":null})),
+            Ok(RepositoryAction::ResolveReviewThreads {
+                number,
+                expected_head: head.into(),
+                thread_ids: vec!["PRRT_a".into(), "PRRT_b".into()],
+                fixed_by: head.into(),
+                body: "Fixed the guard.".into(),
+            })
+        );
+        let too_many: Vec<String> = (0..=MAX_REVIEW_THREADS)
+            .map(|n| format!("PRRT_{n}"))
+            .collect();
+        for bad in [
+            json!({"thread_id":"PRRT_a"}),
+            json!({"thread_ids":[]}),
+            json!({"thread_ids":"PRRT_a"}),
+            json!({"thread_ids":["PRRT_a","PRRT_a"]}),
+            json!({"thread_ids":["PRRT x"]}),
+            json!({"thread_ids":[7]}),
+            json!({"thread_ids":too_many}),
+            json!({"fixed_by":null}),
+            json!({"fixed_by":null,"declined":true}),
+            json!({"expected_head":"main"}),
+            json!({"body":""}),
+        ] {
+            assert!(batch(bad.clone()).is_err(), "{bad}");
         }
         let request = |extra: Json| {
             let a = json!({"repository":"app","number":12,"expected_head":head});
