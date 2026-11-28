@@ -70,6 +70,11 @@ pub const RETARGET_PULL_REQUEST: &str = "retarget_pull_request";
 /// Reply to and resolve one review thread of a pull request, naming the fixing commit
 /// or why its finding was declined.
 pub const RESOLVE_REVIEW_THREAD: &str = "resolve_review_thread";
+/// `resolve_review_thread` argument listing several threads of one pull
+/// request, all fixed by one commit at one head, decided on one approval.
+pub const THREAD_IDS: &str = "thread_ids";
+/// The most review threads one `resolve_review_thread` call may name.
+pub const MAX_REVIEW_THREADS: usize = 50;
 /// Attach a local image to one of the task's pull requests, as a comment
 /// showing it (#735). The runner performs it in the task's worktree.
 pub const ATTACH_IMAGE: &str = "attach_image";
@@ -182,6 +187,16 @@ pub enum RepositoryAction {
         thread_id: String,
         #[serde(default)]
         fixed_by: Option<String>,
+        body: String,
+    },
+    /// Resolve each of `thread_ids` as [`RepositoryAction::ResolveReviewThread`]
+    /// does with `fixed_by` set, pinning the head again for every thread, and
+    /// report each thread's outcome.
+    ResolveReviewThreads {
+        number: std::num::NonZeroU64,
+        expected_head: String,
+        thread_ids: Vec<String>,
+        fixed_by: String,
         body: String,
     },
     /// If the numbered pull request's head is still `expected_head`, re-request

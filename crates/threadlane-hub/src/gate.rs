@@ -1042,6 +1042,67 @@ mod tests {
     }
 
     #[test]
+    fn a_resolve_rule_covers_a_batch_of_threads_on_the_same_pull_request_and_head() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let one = json!({"repository":"app","number":42,"expected_head":head,
+            "thread_id":"PRRT_1","fixed_by":head,"body":"Fixed."});
+        let batch = json!({"repository":"app","number":42,"expected_head":head,
+            "thread_ids":["PRRT_1","PRRT_2"],"fixed_by":head,"body":"Fixed."});
+        assert_eq!(
+            rule_pattern(crate::RESOLVE_REVIEW_THREAD, &batch),
+            rule_pattern(crate::RESOLVE_REVIEW_THREAD, &one)
+        );
+        let overrides = Overrides::new();
+        let decide = |arguments: &Json, rules: &[StandingRule], mode: Mode| {
+            short(&gate(&GateInput {
+                tool: crate::RESOLVE_REVIEW_THREAD,
+                tier: Tier::SharedHardToUndo,
+                arguments,
+                mode,
+                space_ceiling: AU,
+                project_ceiling: None,
+                overrides: &overrides,
+                rules,
+                tainted: false,
+                requested: true,
+                new_work: None,
+                own_work: None,
+            }))
+        };
+        // "Always allow" is offered on the batch's one card, and a rule
+        // ticked on either form covers the other.
+        for mode in [ON, AS, AU] {
+            assert_eq!(decide(&batch, &[], mode), decide(&one, &[], mode), "{mode}");
+        }
+        assert_eq!(decide(&batch, &[], AU), V::AskOffer);
+        for from in [&one, &batch] {
+            let rules = vec![rule(
+                crate::RESOLVE_REVIEW_THREAD,
+                rule_pattern(crate::RESOLVE_REVIEW_THREAD, from),
+                false,
+            )];
+            assert_eq!(decide(&batch, &rules, AU), decide(&one, &rules, AU));
+            assert_ne!(decide(&batch, &rules, AU), decide(&batch, &[], AU));
+            // Not at another head or on another pull request.
+            for other in [
+                json!({"expected_head":"1".repeat(40)}),
+                json!({"number":43}),
+            ] {
+                let mut moved = batch.clone();
+                moved
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(other.as_object().unwrap().clone());
+                assert_eq!(
+                    decide(&moved, &rules, AU),
+                    decide(&batch, &[], AU),
+                    "{other}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_tag_is_asked_every_time_even_with_a_matching_rule() {
         let arguments = json!({"repository":"app","tag":"v1.0.0","commit":"0".repeat(40)});
         // A rule stored with the tag's own fields, as an earlier build made.
