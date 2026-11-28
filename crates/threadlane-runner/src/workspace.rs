@@ -179,7 +179,11 @@ impl GitWorkspaces {
         )
         .await
         .is_ok();
-        let mut base = format!("origin/{}", repository.default_branch);
+        let mut base = if start.is_some() && !exists {
+            format!("refs/remotes/origin/{}", repository.default_branch)
+        } else {
+            format!("origin/{}", repository.default_branch)
+        };
         let start = start.filter(|_| !exists);
         if let Some(start) = start {
             if !valid_commit_id(&start.base) {
@@ -222,12 +226,18 @@ impl GitWorkspaces {
                 OsStr::new(&base),
             ]);
         }
-        git(Some(&clone), args).await?;
+        let added = git(Some(&clone), args).await;
         if let Some(start) = start {
-            let started = match self.apply_start(task, repository, &path, start).await {
-                Ok(()) => git(Some(&path), ["switch", "--quiet", "-c", branch.as_str()])
+            let started = match added {
+                Ok(_) => match self
+                    .apply_start(&clone, task, repository, &path, start)
                     .await
-                    .map(drop),
+                {
+                    Ok(()) => git(Some(&path), ["switch", "--quiet", "-c", branch.as_str()])
+                        .await
+                        .map(drop),
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             };
             if let Err(error) = started {
@@ -246,6 +256,8 @@ impl GitWorkspaces {
                 .await;
                 return Err(error);
             }
+        } else {
+            added?;
         }
         tokio::fs::write(&marker, b"")
             .await
@@ -254,17 +266,22 @@ impl GitWorkspaces {
     }
 
     /// Applies `start` as commits on the detached worktree at `path`,
-    /// keeping their authors and messages.
+    /// keeping their authors, messages and content as they are.
+    ///
+    /// The mailbox is written in the clone's git directory, not the task's
+    /// directory, so one left by an attempt cut short never blocks removing
+    /// the task's worktrees.
     async fn apply_start(
         &self,
+        clone: &Path,
         task: TaskId,
         repository: &Repository,
         path: &Path,
         start: &StartPatch,
     ) -> Result<(), WorkspaceError> {
-        let file = self
-            .task_dir(task)
-            .join(format!(".{}.start.patch", repository.name));
+        let file = clone
+            .join(".git")
+            .join(format!("threadlane-{task}.start.patch"));
         tokio::fs::write(&file, start.patch.as_bytes())
             .await
             .map_err(|error| io_error("writing the start patch", &file, &error))?;
@@ -274,6 +291,10 @@ impl GitWorkspaces {
             OsStr::new("--quiet"),
             OsStr::new("--3way"),
             OsStr::new("--keep-cr"),
+            // Subjects such as `[docs] Fix setup` stay whole, and a
+            // configured whitespace fix does not change the content.
+            OsStr::new("--keep"),
+            OsStr::new("--whitespace=nowarn"),
             OsStr::new("--"),
             file.as_os_str(),
         ]);
@@ -715,7 +736,13 @@ impl Workspaces for GitWorkspaces {
         })?;
         let head = head.trim().to_owned();
         let default = format!("origin/{}", repository.default_branch);
-        let base = git(Some(&path), ["merge-base", default.as_str(), head.as_str()]).await?;
+        // Qualified, so a local branch named `origin/<default>` is not used.
+        let tracking = format!("refs/remotes/{default}");
+        let base = git(
+            Some(&path),
+            ["merge-base", tracking.as_str(), head.as_str()],
+        )
+        .await?;
         let base = base.trim().to_owned();
         let range = format!("{base}..{head}");
         if base == head {
@@ -737,6 +764,10 @@ impl Workspaces for GitWorkspaces {
             "--binary",
             "--full-index",
             "--no-signature",
+            // Against `format.coverLetter`, which would add a patch-less
+            // message `git am` cannot apply.
+            "--no-cover-letter",
+            "--keep-subject",
             range.as_str(),
         ]
         .into_iter()
@@ -1603,6 +1634,16 @@ enum BoundedError {
     TooLarge,
 }
 
+/// A spawned task that is stopped when this is dropped, however the future
+/// holding it ends.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Runs a prepared command with no input like [`Command::output`], but
 /// holds at most `limit` bytes of its standard output and [`MAX_STDERR`] of
 /// its standard error (#790). A command that prints more than `limit`, or
@@ -1628,7 +1669,7 @@ async fn bounded_output(
     };
     // Standard error is drained beside standard output, so a command that
     // fills one pipe while the other is read never stalls.
-    let mut errors = tokio::spawn(async move {
+    let mut errors = AbortOnDrop(tokio::spawn(async move {
         let mut kept = Vec::new();
         (&mut stderr)
             .take(MAX_STDERR)
@@ -1636,7 +1677,7 @@ async fn bounded_output(
             .await?;
         tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
         Ok::<_, io::Error>(kept)
-    });
+    }));
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut out = Vec::new();
     let read = tokio::time::timeout_at(deadline, stdout.take(cap).read_to_end(&mut out)).await;
@@ -1649,23 +1690,18 @@ async fn bounded_output(
     if let Some(error) = stop {
         // `kill` also waits, so no zombie is left behind.
         let _ = child.kill().await;
-        errors.abort();
         return Err(error);
     }
     let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await else {
         let _ = child.kill().await;
-        errors.abort();
         return Err(BoundedError::TimedOut);
     };
     let status = status.map_err(BoundedError::Io)?;
-    let stderr = match tokio::time::timeout_at(deadline, &mut errors).await {
+    let stderr = match tokio::time::timeout_at(deadline, &mut errors.0).await {
         Ok(Ok(Ok(kept))) => kept,
         Ok(Ok(Err(error))) => return Err(BoundedError::Io(error)),
         Ok(Err(error)) => return Err(BoundedError::Io(io::Error::other(error))),
-        Err(_) => {
-            errors.abort();
-            return Err(BoundedError::TimedOut);
-        }
+        Err(_) => return Err(BoundedError::TimedOut),
     };
     Ok(BoundedOutput {
         status,
