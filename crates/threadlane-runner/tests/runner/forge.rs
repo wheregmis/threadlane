@@ -153,6 +153,8 @@ impl FakeGh {
                cat {record}/ref.json 2>/dev/null || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}\n\
              elif [ \"$3\" = \"--method=GET\" ] && echo \"$4\" | grep -q /compare/; then\n\
                cat {record}/compare.json\n\
+             elif [ \"$3\" = graphql ] && [ -f \"{record}/mutation_hangs-${{7#id=}}\" ] && [ \"${{5#query=mutation}}\" != \"$5\" ]; then\n\
+               touch \"{record}/wrote_mutation-${{7#id=}}\"; sleep 5\n\
              elif [ \"$3\" = graphql ] && [ -f \"{record}/thread-${{7#id=}}.json\" ]; then\n\
                cat \"{record}/thread-${{7#id=}}.json\"\n\
              elif [ \"$3\" = graphql ] && [ -f {record}/thread.json ]; then\n\
@@ -963,6 +965,76 @@ async fn a_batch_resolve_pins_the_head_for_every_thread_and_reports_each() {
         assert!(error.0.contains(&format!("- {id}: failed:")), "{error}");
     }
     assert_eq!(gh.invocations(), [get_pull(), get_pull(), get_pull()]);
+}
+
+/// A reply-and-resolve write that runs out of time may have reached GitHub,
+/// so that thread and the batch report an unknown outcome, while the other
+/// threads still go ahead and a failed check before the write stays ordinary.
+#[tokio::test]
+async fn a_thread_write_that_timed_out_has_an_unknown_outcome() {
+    use threadlane_core::forge::RepositoryAction;
+    let remote = "https://github.test/acme/app.git";
+    let fixed_by = "2223456789abcdef0123456789abcdef01234567";
+    let resolve = |thread_ids: &[&str]| RepositoryAction::ResolveReviewThreads {
+        number: 12.try_into().unwrap(),
+        expected_head: PR_HEAD.into(),
+        thread_ids: thread_ids.iter().map(|id| (*id).to_owned()).collect(),
+        fixed_by: fixed_by.into(),
+        body: "Fixed.".into(),
+    };
+    let gh = gh_at(PR_HEAD);
+    let dir = gh.dir.path();
+    std::fs::write(dir.join("compare.json"), r#"{"status":"ahead"}"#).unwrap();
+    std::fs::write(
+        dir.join("thread.json"),
+        serde_json::json!({"data": {"node": {"isResolved": false,
+            "pullRequest": {"number": 12, "repository": {"nameWithOwner": "acme/app"}}}}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("mutation_hangs-PRRT_a"), "").unwrap();
+    let forge =
+        GitForge::with_gh(gh.program()).with_gh_timeout(std::time::Duration::from_millis(500));
+
+    let error = forge
+        .apply(remote, &resolve(&["PRRT_a", "PRRT_b"]))
+        .await
+        .unwrap_err();
+    assert!(
+        dir.join("wrote_mutation-PRRT_a").exists(),
+        "the write was sent"
+    );
+    assert!(error.is_unknown(), "{error}");
+    assert!(error.0.contains("1 of 2 review threads"), "{error}");
+    assert!(
+        error.0.contains("- PRRT_a: outcome unknown: ")
+            && error.0.contains("timed out after 500ms"),
+        "{error}"
+    );
+    assert!(
+        error.0.contains("- PRRT_b: Resolved review thread PRRT_b"),
+        "{error}"
+    );
+
+    // The single form reports the same unknown outcome.
+    let single = RepositoryAction::ResolveReviewThread {
+        number: 12.try_into().unwrap(),
+        expected_head: PR_HEAD.into(),
+        thread_id: "PRRT_a".into(),
+        fixed_by: Some(fixed_by.into()),
+        body: "Fixed.".into(),
+    };
+    let error = forge.apply(remote, &single).await.unwrap_err();
+    assert!(error.is_unknown(), "{error}");
+
+    // A check before the write that fails changed nothing, so it stays ordinary.
+    std::fs::remove_file(dir.join("compare.json")).unwrap();
+    let error = forge
+        .apply(remote, &resolve(&["PRRT_a"]))
+        .await
+        .unwrap_err();
+    assert!(!error.is_unknown(), "{error}");
+    assert!(error.0.contains("- PRRT_a: failed: "), "{error}");
 }
 
 #[tokio::test]

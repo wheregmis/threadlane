@@ -346,24 +346,32 @@ impl GitForge {
             return Ok(format!("Review thread {thread_id} was already resolved."));
         }
         // GraphQL runs the two mutations in order, so the reply lands before the resolve.
-        self.gh(
-            here,
-            args(&[
-                "api",
-                &hostname,
-                "graphql",
-                "-f",
-                "query=mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){clientMutationId} resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}",
-                "-f",
-                &id,
-                "-f",
-                &match fixed_by {
-                    Some(fixed_by) => format!("body={}\n\nFixed in {fixed_by}.", body.trim_end()),
-                    None => format!("body={}\n\nDeclined: not changed.", body.trim_end()),
-                },
-            ]),
-        )
-        .await?;
+        let write = args(&[
+            "api",
+            &hostname,
+            "graphql",
+            "-f",
+            "query=mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){clientMutationId} resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}",
+            "-f",
+            &id,
+            "-f",
+            &match fixed_by {
+                Some(fixed_by) => format!("body={}\n\nFixed in {fixed_by}.", body.trim_end()),
+                None => format!("body={}\n\nDeclined: not changed.", body.trim_end()),
+            },
+        ]);
+        self.gh(here, write.clone()).await.map_err(|error| {
+            // GitHub may have taken a write that ran out of time; the checks
+            // before it changed nothing, so their failures stay ordinary.
+            if self.timed_out(&error, &write) {
+                ForgeError::unknown(format!(
+                    "{error}. The reply to review thread {thread_id} may have been posted and \
+                     the thread resolved; check it before retrying."
+                ))
+            } else {
+                error
+            }
+        })?;
         Ok(match fixed_by {
             Some(fixed_by) => {
                 format!("Resolved review thread {thread_id} on PR #{number}, fixed in {fixed_by}.")
@@ -396,10 +404,11 @@ impl GitForge {
                     resolved += 1;
                     lines.push(format!("- {thread_id}: {done}"));
                 }
-                Err(error) => {
-                    unknown |= error.is_unknown();
-                    lines.push(format!("- {thread_id}: failed: {}", error.0));
+                Err(error) if error.is_unknown() => {
+                    unknown = true;
+                    lines.push(format!("- {thread_id}: outcome unknown: {}", error.0));
                 }
+                Err(error) => lines.push(format!("- {thread_id}: failed: {}", error.0)),
             }
         }
         let report = format!(
