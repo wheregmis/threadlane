@@ -178,9 +178,10 @@ impl HubCore {
     }
 }
 
-/// What a task shows while its lane waits for a usage limit to reset (#796).
+/// What a task shows while its lane waits for a usage limit to reset
+/// (#796). It starts like `BLOCKED_REASON`, so the board shows it blocked.
 pub(crate) fn usage_limit_reason(until: Timestamp) -> String {
-    format!("usage limit, resets at {}", format_time(until))
+    format!("blocked: usage limit, resets at {}", format_time(until))
 }
 
 /// The labels of the accounts cooling down at `now`.

@@ -12,7 +12,6 @@ use threadlane_core::model::{
 };
 use threadlane_core::store::{OrgStore, SessionStore};
 use threadlane_core::time::Clock;
-use threadlane_store::BLOCKED_REASON;
 use threadlane_testkit::{CrashPlan, Script, ScriptStep, ScriptedBackend};
 
 use crate::harness::{ENGINEER, Sim, World, finish_after, plan_tasks, reply_script};
@@ -155,7 +154,12 @@ async fn at_a_usage_limit_the_task_goes_on_on_the_other_backend_in_a_fresh_sessi
     assert!(!sim.work_once().await.unwrap(), "nothing may run");
     let task = sim.task("T-0001").await;
     assert_eq!(task.status, TaskStatus::Queued);
-    assert_eq!(task.waiting_reason.as_deref(), Some(BLOCKED_REASON));
+    // Its own run hit the limit, so it says when the limit resets (#796).
+    let reason = task.waiting_reason.unwrap();
+    assert!(
+        reason.starts_with("blocked: usage limit, resets at "),
+        "{reason}"
+    );
     for event in sim.events().await {
         assert_eq!(event.attempts, 0, "event {} used an attempt", event.id);
         assert_ne!(event.status, EventStatus::Dead);

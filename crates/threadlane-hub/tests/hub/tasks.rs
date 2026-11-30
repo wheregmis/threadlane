@@ -3459,7 +3459,7 @@ async fn a_review_at_its_usage_limit_waits_for_the_reset_and_says_when() {
         held.waiting_reason.as_deref(),
         Some(
             format!(
-                "usage limit, resets at {}",
+                "blocked: usage limit, resets at {}",
                 threadlane_hub::format_time(resets_at)
             )
             .as_str()

@@ -111,10 +111,15 @@ async fn milestone_3_exit() {
     backend.push(Script::new().then(ScriptStep::UsageLimit(Some(resets_at))));
     assert!(sim.work_once().await.unwrap(), "a task runs into the limit");
     assert!(!sim.work_once().await.unwrap(), "nothing may run");
-    for id in ["T-0001", "T-0002"] {
+    // The task that hit the limit says when it resets (#796).
+    let held = format!(
+        "blocked: usage limit, resets at {}",
+        threadlane_hub::format_time(resets_at)
+    );
+    for (id, reason) in [("T-0001", held.as_str()), ("T-0002", BLOCKED_REASON)] {
         let task = sim.task(id).await;
         assert_eq!(task.status, TaskStatus::Queued, "{id}");
-        assert_eq!(task.waiting_reason.as_deref(), Some(BLOCKED_REASON), "{id}");
+        assert_eq!(task.waiting_reason.as_deref(), Some(reason), "{id}");
     }
     assert_eq!(sim.dispatch().await.unwrap(), 1);
     let feed = sim.feed().await;
