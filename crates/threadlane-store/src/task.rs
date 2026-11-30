@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use threadlane_core::backend::{free_backends, usable_backends};
 use threadlane_core::ids::{
-    AgentId, DecisionId, EventId, LaneId, MachineId, ProjectId, RunId, TaskId,
+    AgentId, DecisionId, EventId, LaneId, MachineId, ProjectId, RepositoryId, RunId, TaskId,
 };
 use threadlane_core::memory::progress_path;
 use threadlane_core::model::{
@@ -43,6 +43,11 @@ pub const USAGE_LIMIT_ERROR: &str = "the account reached its usage limit";
 /// that is not logged in to `gh` (Plan.md §5.4 item 5).
 pub const NO_GH_REASON: &str =
     "this machine is not logged in to gh, so it cannot reach the task's repositories";
+
+/// The start of the `waiting_reason` of a task that names a repository not
+/// registered in its project, so no worktree can be set up for it (#793);
+/// the repository follows.
+pub const UNATTACHED_REPO_REASON: &str = "target repo not attached: ";
 
 /// The `waiting_reason` of a task whose run ended without `finish_task` and
 /// left nothing to wake it: no decision, timer or event.
@@ -1037,8 +1042,9 @@ pub(crate) async fn on_event_inserted(conn: &Connection, lane_id: LaneId) -> Sto
     Ok(())
 }
 
-/// Why the lane's task may not start now (Plan.md §5.2, §5.4 items 1 and 2),
-/// or `None` if it may, or if the lane has no task. A limit of 0 is no
+/// Why the lane's task may not start now (Plan.md §5.2, §5.4 items 1 and 2;
+/// a repository it names that its project does not register, #793), or
+/// `None` if it may, or if the lane has no task. A limit of 0 is no
 /// limit. Only tasks whose lane holds a live lease count as running.
 async fn waiting_reason(
     conn: &Connection,
@@ -1085,6 +1091,25 @@ async fn waiting_reason(
         }
         let names: Vec<String> = waiting_for.iter().map(ToString::to_string).collect();
         return Ok(Some(format!("waiting for {} to be done", names.join(", "))));
+    }
+    let registered: Vec<RepositoryId> = query_all(
+        conn,
+        "SELECT id FROM repositories WHERE project_id = ?1",
+        params![task.project_id.get()],
+        |row| Cols(row).id(0),
+    )
+    .await?;
+    let missing: Vec<String> = task
+        .repositories
+        .iter()
+        .filter(|id| !registered.contains(id))
+        .map(ToString::to_string)
+        .collect();
+    if !missing.is_empty() {
+        return Ok(Some(format!(
+            "{UNATTACHED_REPO_REASON}{}",
+            missing.join(", ")
+        )));
     }
     if project_limit > 0 {
         let running = query_one(
