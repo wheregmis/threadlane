@@ -1228,6 +1228,25 @@ impl HubDb {
         Ok(allowed)
     }
 
+    /// Shows `reason` on the task of `lane` while it waits to run again,
+    /// queued or in review (#796). The next grant rechecks and replaces it.
+    pub async fn hold_lane_task(&self, lane: LaneId, reason: &str) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        exec(
+            tx.conn(),
+            "UPDATE tasks SET waiting_reason = ?1
+             WHERE lane_id = ?2 AND status IN (?3, ?4)",
+            params![
+                reason,
+                lane.get(),
+                TaskStatus::Queued.as_str(),
+                TaskStatus::InReview.as_str()
+            ],
+        )
+        .await?;
+        tx.commit().await
+    }
+
     /// Creates a task and records the space Lead's ask in the same transaction.
     pub async fn create_task_for_ask(
         &self,

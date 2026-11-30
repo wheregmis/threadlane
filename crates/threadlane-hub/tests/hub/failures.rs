@@ -218,15 +218,15 @@ async fn a_usage_limit_cools_the_account_down_and_waits_for_the_reset() {
     hub.hello().await;
     let event = hub.send("m-1", "do the thing").await.event_id;
     let resets_at = hub.clock.now() + Duration::from_secs(3600);
-    let at = limited(&hub, Some(resets_at)).await;
+    limited(&hub, Some(resets_at)).await;
     let accounts = hub.db.accounts().await.unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].label, "me@example.com");
     assert_eq!(accounts[0].cooldown_until, Some(resets_at));
     assert_eq!(
         hub.general_lane().await.backoff_until,
-        Some(at),
-        "the account holds the lane, not a backoff"
+        Some(resets_at),
+        "with no other free account, the lane waits for the reset (#796)"
     );
     assert_eq!(hub.event(event).await.attempts, 0);
     assert_eq!(hub.event(event).await.status, EventStatus::Pending);
@@ -482,4 +482,48 @@ async fn a_refused_model_is_a_configuration_failure_the_lead_can_see_and_reassig
     let (_, run) = begin(&*hub.link).await;
     assert_eq!(run.agent_name, "Mia");
     assert_eq!(run.model.as_deref(), Some("sonnet"));
+}
+
+/// Like [`limited`], for an account the machine did not report: the hub
+/// still sees the machine's own account as free.
+async fn limited_elsewhere(hub: &TestHub) -> Timestamp {
+    let (lease, run) = begin(&*hub.link).await;
+    let at = hub.clock.now();
+    hub.link
+        .account(&lease, BackendKind::Claude, Some("other@example.com"), None)
+        .await
+        .unwrap();
+    hub.link
+        .fail(&lease, run.run_id, &RunFailure::UsageLimit)
+        .await
+        .unwrap();
+    hub.link.release(&lease).await.unwrap();
+    at
+}
+
+#[tokio::test]
+async fn runs_that_keep_hitting_a_usage_limit_back_off_by_doubling() {
+    // #796: even when an account looks free, a lane whose runs stop at a
+    // usage limit in a row never retries in a tight loop.
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let event = hub.send("m-1", "do the thing").await.event_id;
+    let at = limited_elsewhere(&hub).await;
+    assert_eq!(
+        hub.general_lane().await.backoff_until,
+        Some(at),
+        "another account is free: retry at once"
+    );
+    for seconds in [10, 20, 40] {
+        let at = limited_elsewhere(&hub).await;
+        let backoff = Duration::from_secs(seconds);
+        assert_eq!(hub.general_lane().await.backoff_until, Some(at + backoff));
+        assert_eq!(hub.link.request_work().await.unwrap(), None, "backing off");
+        hub.clock.advance(backoff);
+    }
+    assert_eq!(
+        hub.event(event).await.attempts,
+        0,
+        "a usage limit uses no attempt"
+    );
 }

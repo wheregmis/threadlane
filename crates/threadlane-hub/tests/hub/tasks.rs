@@ -3372,3 +3372,123 @@ async fn a_task_hands_commits_to_a_subtask_it_creates() {
     assert_eq!(sub_run.task_id, Some(TaskId(2)));
     assert_eq!(sub_run.start_patches, handed, "the subtask's runs get them");
 }
+
+#[tokio::test]
+async fn a_review_at_its_usage_limit_waits_for_the_reset_and_says_when() {
+    // #796: a review whose Reviewer has no free account does not start new
+    // runs in a loop; its lane waits for the reset, which the task shows.
+    let hub = TestHub::with(Default::default(), std::sync::Arc::new(NoHooks)).await;
+    hub.hello().await;
+    let project = hub.general().await;
+    let engineer = engineer(&hub, 1).await;
+    let reviewer = hub
+        .db
+        .create_agent(&NewAgent::named("Checker", "reviewer"))
+        .await
+        .unwrap();
+    hub.db
+        .bind(&NewBinding {
+            project_id: project.id,
+            agent_id: reviewer.id,
+            mode: Some(Mode::OnRequest),
+            is_lead: false,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    let report = hub
+        .db
+        .create_task(
+            None,
+            &NewTask {
+                project_id: project.id,
+                agent_id: engineer,
+                title: "Draft report".into(),
+                goal: "Draft a report".into(),
+                repositories: vec![],
+                parent_task_id: None,
+                depends_on: vec![],
+                origin: TaskOrigin::User,
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let id = report.id.to_string();
+    let (lease, run) = begin(&*hub.link).await;
+    write_progress(&hub, &lease, &run, &id).await;
+    call(
+        &hub,
+        &lease,
+        &run,
+        "finish",
+        FINISH_TASK,
+        json!({"summary": "Ready"}),
+    )
+    .await
+    .unwrap();
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    hub.link.release(&lease).await.unwrap();
+    assert_eq!(task(&hub, &id).await.status, TaskStatus::InReview);
+
+    let resets_at = hub.clock.now() + std::time::Duration::from_secs(3600);
+    let (lease, review) = begin(&*hub.link).await;
+    assert_eq!(review.agent_name, "Checker");
+    hub.link
+        .account(
+            &lease,
+            threadlane_core::model::BackendKind::Claude,
+            Some("me@example.com"),
+            Some(resets_at),
+        )
+        .await
+        .unwrap();
+    hub.link
+        .fail(&lease, review.run_id, &RunFailure::UsageLimit)
+        .await
+        .unwrap();
+    hub.link.release(&lease).await.unwrap();
+
+    let held = task(&hub, &id).await;
+    assert_eq!(held.status, TaskStatus::InReview);
+    assert_eq!(
+        held.waiting_reason.as_deref(),
+        Some(
+            format!(
+                "usage limit, resets at {}",
+                threadlane_hub::format_time(resets_at)
+            )
+            .as_str()
+        )
+    );
+    let lane = hub.db.lane(held.lane_id).await.unwrap().unwrap();
+    assert_eq!(
+        lane.backoff_until,
+        Some(resets_at),
+        "the retry waits for the reset"
+    );
+    assert!(
+        !hub.db
+            .ready_lanes(hub.clock.now())
+            .await
+            .unwrap()
+            .contains(&held.lane_id),
+        "not ready while the limit holds"
+    );
+    assert_eq!(hub.link.request_work().await.unwrap(), None);
+    hub.clock
+        .set(resets_at - std::time::Duration::from_millis(1));
+    assert_eq!(hub.link.request_work().await.unwrap(), None, "still held");
+
+    hub.clock.set(resets_at);
+    let (_, again) = begin(&*hub.link).await;
+    assert_eq!(
+        again.agent_name, "Checker",
+        "the review runs once the limit resets"
+    );
+    assert_eq!(task(&hub, &id).await.waiting_reason, None);
+}

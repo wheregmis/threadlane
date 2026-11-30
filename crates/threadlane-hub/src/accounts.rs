@@ -5,10 +5,10 @@
 use serde_json::json;
 use threadlane_core::backend::{account_label, free_backends, usable_backends};
 use threadlane_core::link::LinkError;
-use threadlane_core::model::{Account, BackendKind, Lease, MachineStatus};
+use threadlane_core::model::{Account, BackendKind, Lease, MachineStatus, Run, RunStatus};
 use threadlane_core::runtime::steps::account as step;
 use threadlane_core::runtime::{WakeTarget, Waker};
-use threadlane_core::store::{MachineStore, OutboxStore};
+use threadlane_core::store::{MachineStore, OrgStore, OutboxStore, SessionStore, StoreResult};
 use threadlane_core::time::Timestamp;
 
 use crate::context::format_time;
@@ -106,11 +106,81 @@ impl HubCore {
         Ok(())
     }
 
+    /// When the lane of `run`, which just stopped at a usage limit, may run
+    /// again (#796): `None` to retry at once, when another account the
+    /// run's agent can use is free. Otherwise the earliest reset of the
+    /// accounts on its backends. Runs that keep stopping at a limit in a
+    /// row also back off by doubling, in case an account looks free but
+    /// is not, so a lane never retries in a tight loop.
+    pub(crate) async fn usage_limit_hold(
+        &self,
+        run: &Run,
+        now: Timestamp,
+    ) -> StoreResult<Option<Timestamp>> {
+        let inner = &self.inner;
+        let db = &inner.db;
+        let accounts = db.accounts().await?;
+        let cooling = cooling(&accounts, now);
+        let preferred = match run.agent_id {
+            Some(id) => db.agent(id).await?.map(|agent| agent.backends),
+            None => None,
+        }
+        .unwrap_or_default();
+        let wanted = |kind: &BackendKind| preferred.is_empty() || preferred.contains(kind);
+        let free = db.machines().await?.iter().any(|machine| {
+            !matches!(
+                machine.status,
+                MachineStatus::Revoked | MachineStatus::Offline
+            ) && free_backends(&machine.backends, machine.id, &cooling)
+                .iter()
+                .any(wanted)
+        });
+        let reset = if free {
+            None
+        } else {
+            let resets = |filter: &dyn Fn(&Account) -> bool| {
+                accounts
+                    .iter()
+                    .filter(|account| filter(account))
+                    .filter_map(|account| account.cooldown_until)
+                    .filter(|until| *until > now)
+                    .min()
+            };
+            Some(
+                resets(&|account| wanted(&account.backend))
+                    .or_else(|| resets(&|_| true))
+                    .unwrap_or(now + inner.settings.usage_limit_fallback),
+            )
+        };
+        let earlier = db
+            .lane_runs(run.lane_id)
+            .await?
+            .into_iter()
+            .rev()
+            .filter(|earlier| earlier.id != run.id)
+            .take_while(|earlier| {
+                earlier.status == RunStatus::Failed
+                    && earlier.error.as_deref() == Some(threadlane_store::USAGE_LIMIT_ERROR)
+            })
+            .count();
+        let backoff = (earlier > 0).then(|| {
+            now + inner
+                .settings
+                .retry_backoff(u32::try_from(earlier - 1).unwrap_or(u32::MAX))
+        });
+        Ok(reset.max(backoff))
+    }
+
     /// When the next cooldown ends, if one is in progress.
     pub(crate) async fn next_reset(&self) -> Result<Option<Timestamp>, HubError> {
         let accounts = self.inner.db.accounts().await?;
         Ok(next_reset(&accounts, self.inner.clock.now()))
     }
+}
+
+/// What a task shows while its lane waits for a usage limit to reset (#796).
+pub(crate) fn usage_limit_reason(until: Timestamp) -> String {
+    format!("usage limit, resets at {}", format_time(until))
 }
 
 /// The labels of the accounts cooling down at `now`.
