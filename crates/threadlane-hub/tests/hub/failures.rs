@@ -218,15 +218,15 @@ async fn a_usage_limit_cools_the_account_down_and_waits_for_the_reset() {
     hub.hello().await;
     let event = hub.send("m-1", "do the thing").await.event_id;
     let resets_at = hub.clock.now() + Duration::from_secs(3600);
-    limited(&hub, Some(resets_at)).await;
+    let at = limited(&hub, Some(resets_at)).await;
     let accounts = hub.db.accounts().await.unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].label, "me@example.com");
     assert_eq!(accounts[0].cooldown_until, Some(resets_at));
     assert_eq!(
         hub.general_lane().await.backoff_until,
-        Some(resets_at),
-        "with no other free account, the lane waits for the reset (#796)"
+        Some(at),
+        "the account holds the lane, not a backoff, so a fresh account can run it"
     );
     assert_eq!(hub.event(event).await.attempts, 0);
     assert_eq!(hub.event(event).await.status, EventStatus::Pending);

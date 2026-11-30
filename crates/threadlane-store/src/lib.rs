@@ -47,7 +47,7 @@ pub use crate::migrate::SCHEMA_VERSION;
 pub use crate::pruning::{TaskPruningPolicy, TaskPruningReport};
 pub use crate::task::{
     BLOCKED_REASON, NO_GH_REASON, TASK_SOURCE, TaskListPage, UNATTACHED_REPO_REASON,
-    UNWOKEN_REASON, USAGE_LIMIT_ERROR,
+    UNWOKEN_REASON, USAGE_LIMIT_ERROR, USAGE_LIMIT_HOLD,
 };
 pub use crate::task_review::{GithubReview, TASK_REVIEW_SOURCE, TaskReview};
 pub use crate::timer::TIMER_SOURCE;

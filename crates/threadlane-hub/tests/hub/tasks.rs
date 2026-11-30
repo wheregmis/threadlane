@@ -24,7 +24,7 @@ use threadlane_hub::{
     RETRY_TASK, SEND_MESSAGE, SKIP_REASON, STAY_SILENT, TASK_RULES, UPDATE_TASK,
 };
 
-use crate::common::{PAST_LEASE, TestHub, begin, usable_report};
+use crate::common::{PAST_LEASE, TestHub, begin, report_with, usable_report};
 
 #[tokio::test]
 async fn independent_review_sends_changes_back_and_completes_the_same_task() {
@@ -3517,30 +3517,28 @@ async fn a_review_at_its_usage_limit_waits_for_the_reset_and_says_when() {
             .as_str()
         )
     );
-    let lane = hub.db.lane(held.lane_id).await.unwrap().unwrap();
-    assert_eq!(
-        lane.backoff_until,
-        Some(resets_at),
-        "the retry waits for the reset"
-    );
-    assert!(
-        !hub.db
-            .ready_lanes(hub.clock.now())
-            .await
-            .unwrap()
-            .contains(&held.lane_id),
-        "not ready while the limit holds"
-    );
+    // The cooled account holds it: no run starts, and checking again keeps
+    // the reset time on the task rather than the bare blocked reason.
     assert_eq!(hub.link.request_work().await.unwrap(), None);
     hub.clock
         .set(resets_at - std::time::Duration::from_millis(1));
     assert_eq!(hub.link.request_work().await.unwrap(), None, "still held");
+    assert_eq!(task(&hub, &id).await.waiting_reason, held.waiting_reason);
 
-    hub.clock.set(resets_at);
+    // An account signed in before the reset runs the review at once.
+    hub.link
+        .hello(&report_with(threadlane_core::backend::Probe {
+            installed: true,
+            version: Some("2.1.325".into()),
+            logged_in: true,
+            account_label: Some("fresh@example.com".into()),
+        }))
+        .await
+        .unwrap();
     let (_, again) = begin(&*hub.link).await;
     assert_eq!(
         again.agent_name, "Checker",
-        "the review runs once the limit resets"
+        "the review runs on the fresh account"
     );
     assert_eq!(task(&hub, &id).await.waiting_reason, None);
 }

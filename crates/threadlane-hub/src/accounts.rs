@@ -5,10 +5,10 @@
 use serde_json::json;
 use threadlane_core::backend::{account_label, free_backends, usable_backends};
 use threadlane_core::link::LinkError;
-use threadlane_core::model::{Account, BackendKind, Lease, MachineStatus, Run, RunStatus};
+use threadlane_core::model::{Account, BackendKind, Lease, MachineStatus, Run};
 use threadlane_core::runtime::steps::account as step;
 use threadlane_core::runtime::{WakeTarget, Waker};
-use threadlane_core::store::{MachineStore, OrgStore, OutboxStore, SessionStore, StoreResult};
+use threadlane_core::store::{MachineStore, OrgStore, OutboxStore, StoreResult};
 use threadlane_core::time::Timestamp;
 
 use crate::context::format_time;
@@ -106,17 +106,17 @@ impl HubCore {
         Ok(())
     }
 
-    /// When the lane of `run`, which just stopped at a usage limit, may run
-    /// again (#796): `None` to retry at once, when another account the
-    /// run's agent can use is free. Otherwise the earliest reset of the
-    /// accounts on its backends. Runs that keep stopping at a limit in a
-    /// row also back off by doubling, in case an account looks free but
-    /// is not, so a lane never retries in a tight loop.
+    /// How the lane of `run`, which just stopped at a usage limit, waits
+    /// (#796). The cooled account already keeps placement from granting the
+    /// lane while the agent has no free account, and that check sees a fresh
+    /// account at once, so the reset is only shown, not held. Runs that stop
+    /// at a limit in a row also back off by doubling, in case an account
+    /// looks free but is not, so a lane never retries in a tight loop.
     pub(crate) async fn usage_limit_hold(
         &self,
         run: &Run,
         now: Timestamp,
-    ) -> StoreResult<Option<Timestamp>> {
+    ) -> StoreResult<UsageLimitHold> {
         let inner = &self.inner;
         let db = &inner.db;
         let accounts = db.accounts().await?;
@@ -135,9 +135,7 @@ impl HubCore {
                 .iter()
                 .any(wanted)
         });
-        let reset = if free {
-            None
-        } else {
+        let reset = (!free).then(|| {
             let resets = |filter: &dyn Fn(&Account) -> bool| {
                 accounts
                     .iter()
@@ -146,29 +144,24 @@ impl HubCore {
                     .filter(|until| *until > now)
                     .min()
             };
-            Some(
-                resets(&|account| wanted(&account.backend))
-                    .or_else(|| resets(&|_| true))
-                    .unwrap_or(now + inner.settings.usage_limit_fallback),
-            )
-        };
-        let earlier = db
-            .lane_runs(run.lane_id)
-            .await?
-            .into_iter()
-            .rev()
-            .filter(|earlier| earlier.id != run.id)
-            .take_while(|earlier| {
-                earlier.status == RunStatus::Failed
-                    && earlier.error.as_deref() == Some(threadlane_store::USAGE_LIMIT_ERROR)
-            })
-            .count();
-        let backoff = (earlier > 0).then(|| {
-            now + inner
-                .settings
-                .retry_backoff(u32::try_from(earlier - 1).unwrap_or(u32::MAX))
+            resets(&|account| wanted(&account.backend))
+                .or_else(|| resets(&|_| true))
+                .unwrap_or(now + inner.settings.usage_limit_fallback)
         });
-        Ok(reset.max(backoff))
+        let settings = &inner.settings;
+        // Past this many doublings the backoff is at its cap.
+        let cap = (0..32)
+            .find(|n| settings.retry_backoff(*n) >= settings.retry_backoff_max)
+            .unwrap_or(32)
+            + 1;
+        let streak = db.usage_limit_streak(run.lane_id, run.id, cap).await?;
+        let backoff = streak
+            .checked_sub(1)
+            .map(|doublings| now + settings.retry_backoff(doublings));
+        Ok(UsageLimitHold {
+            backoff,
+            shown: reset.max(backoff),
+        })
     }
 
     /// When the next cooldown ends, if one is in progress.
@@ -178,10 +171,21 @@ impl HubCore {
     }
 }
 
-/// What a task shows while its lane waits for a usage limit to reset
-/// (#796). It starts like `BLOCKED_REASON`, so the board shows it blocked.
+/// How a lane waits after a run stopped at a usage limit (#796).
+pub(crate) struct UsageLimitHold {
+    /// No run starts on the lane before this, if set.
+    pub backoff: Option<Timestamp>,
+    /// When the task can expect to run again, shown on it, if it waits.
+    pub shown: Option<Timestamp>,
+}
+
+/// What a task shows while it waits for a usage limit to reset (#796).
 pub(crate) fn usage_limit_reason(until: Timestamp) -> String {
-    format!("blocked: usage limit, resets at {}", format_time(until))
+    format!(
+        "{}{}",
+        threadlane_store::USAGE_LIMIT_HOLD,
+        format_time(until)
+    )
 }
 
 /// The labels of the accounts cooling down at `now`.

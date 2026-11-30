@@ -185,21 +185,23 @@ impl LocalLink {
                     },
                 )
             }
-            // The account call cooled the account down. When the agent has
-            // no other free account, or its runs keep hitting the limit, the
-            // lane waits until the reset instead of retrying at once (#796).
+            // The account call cooled the account down, and placement holds
+            // the lane until one is free (Plan.md §5.3). Runs that keep
+            // hitting the limit back off too, and the task says when it
+            // can run again (#796).
             RunFailure::UsageLimit => {
-                hold = self
-                    .core
-                    .usage_limit_hold(&run, now)
-                    .await
-                    .map_err(link_error)?;
+                hold = Some(
+                    self.core
+                        .usage_limit_hold(&run, now)
+                        .await
+                        .map_err(link_error)?,
+                );
                 (
                     threadlane_store::USAGE_LIMIT_ERROR.to_owned(),
                     RetryPolicy {
                         count_attempt: false,
                         max_attempts: inner.settings.max_attempts,
-                        backoff_until: hold.unwrap_or(now),
+                        backoff_until: hold.as_ref().and_then(|hold| hold.backoff).unwrap_or(now),
                         configuration: false,
                     },
                 )
@@ -245,7 +247,7 @@ impl LocalLink {
             .fail_run(lease, run_id, &error, retry, now)
             .await
             .map_err(link_error)?;
-        if let Some(until) = hold {
+        if let Some(until) = hold.and_then(|hold| hold.shown) {
             db.hold_lane_task(lease.lane_id, &crate::accounts::usage_limit_reason(until))
                 .await
                 .map_err(link_error)?;
