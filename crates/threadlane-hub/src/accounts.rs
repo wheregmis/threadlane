@@ -8,7 +8,7 @@ use threadlane_core::link::LinkError;
 use threadlane_core::model::{Account, BackendKind, Lease, MachineStatus, Run};
 use threadlane_core::runtime::steps::account as step;
 use threadlane_core::runtime::{WakeTarget, Waker};
-use threadlane_core::store::{MachineStore, OrgStore, OutboxStore, StoreResult};
+use threadlane_core::store::{InboxStore, MachineStore, OrgStore, OutboxStore, StoreResult};
 use threadlane_core::time::Timestamp;
 
 use crate::context::format_time;
@@ -127,13 +127,29 @@ impl HubCore {
         }
         .unwrap_or_default();
         let wanted = |kind: &BackendKind| preferred.is_empty() || preferred.contains(kind);
+        // A review of committed revisions runs only on the machine that has
+        // them, as eligibility requires, so only its accounts can help.
+        let task = match db.lane(run.lane_id).await? {
+            Some(lane) => lane.task_id,
+            None => None,
+        };
+        let only = match task {
+            Some(task) => db
+                .pending_task_review(task)
+                .await?
+                .filter(|review| !review.revisions.is_empty())
+                .map(|review| review.machine),
+            None => None,
+        };
         let free = db.machines().await?.iter().any(|machine| {
-            !matches!(
-                machine.status,
-                MachineStatus::Revoked | MachineStatus::Offline
-            ) && free_backends(&machine.backends, machine.id, &cooling)
-                .iter()
-                .any(wanted)
+            only.is_none_or(|only| only == machine.id)
+                && !matches!(
+                    machine.status,
+                    MachineStatus::Revoked | MachineStatus::Offline
+                )
+                && free_backends(&machine.backends, machine.id, &cooling)
+                    .iter()
+                    .any(wanted)
         });
         let reset = (!free).then(|| {
             let resets = |filter: &dyn Fn(&Account) -> bool| {
