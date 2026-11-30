@@ -12,7 +12,7 @@ use threadlane_core::model::{
     RunOutcome, Task, TaskOrigin, TaskStatus, Trust,
 };
 use threadlane_core::runtime::NoHooks;
-use threadlane_core::store::{InboxStore, OrgStore, OutboxStore, TaskStore};
+use threadlane_core::store::{InboxStore, OrgStore, OutboxStore, SessionStore, TaskStore};
 use threadlane_core::time::Clock;
 use threadlane_core::tools::ToolError;
 use threadlane_hub::{
@@ -2659,6 +2659,58 @@ async fn a_task_with_repositories_waits_for_a_machine_logged_in_to_gh() {
     let (_, task_run) = begin(&*hub.link).await;
     assert_eq!(task_run.task_id, Some(TaskId(1)));
     assert_eq!(task(&hub, "T-0001").await.waiting_reason, None);
+}
+
+/// #793: a task naming a repository its project does not register has no
+/// worktree to start in, so its lane is not granted and the task says which
+/// repository is missing, instead of running in an empty lane folder.
+#[tokio::test]
+async fn a_task_whose_target_repository_is_not_attached_is_blocked_and_does_not_start() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let engineer = engineer(&hub, 2).await;
+    let missing = threadlane_core::ids::RepositoryId(99);
+    let blocked = hub
+        .db
+        .create_task(
+            None,
+            &NewTask {
+                project_id: hub.general().await.id,
+                agent_id: engineer,
+                title: "Fix the widget".into(),
+                goal: "Fix the widget in the unattached repository".into(),
+                repositories: vec![missing],
+                parent_task_id: None,
+                depends_on: vec![],
+                origin: TaskOrigin::User,
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(hub.link.request_work().await.unwrap(), None);
+    let waiting = task(&hub, &blocked.id.to_string()).await;
+    assert_eq!(waiting.status, TaskStatus::Queued);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(format!(
+            "{}{missing}",
+            threadlane_store::UNATTACHED_REPO_REASON
+        ))
+    );
+    assert_eq!(
+        waiting.waiting_reason.as_deref(),
+        Some(format!("target repo not attached: {missing}").as_str())
+    );
+    assert!(
+        hub.db.lane_runs(blocked.lane_id).await.unwrap().is_empty(),
+        "no run starts for a task without a worktree for its repository"
+    );
 }
 
 #[tokio::test]
