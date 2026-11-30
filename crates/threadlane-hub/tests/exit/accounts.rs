@@ -82,14 +82,15 @@ async fn notices(sim: &Sim) -> Vec<String> {
         .collect()
 }
 
-/// Nothing failed or used an attempt; every task waits, blocked.
+/// Nothing failed or used an attempt; every task waits, blocked. The task
+/// whose run hit the limit says when it resets (#796).
 async fn assert_blocked(sim: &Sim, scenario: &str) {
     for task in sim.tasks().await {
         assert_eq!(task.status, TaskStatus::Queued, "{scenario}: {}", task.id);
-        assert_eq!(
-            task.waiting_reason.as_deref(),
-            Some(BLOCKED_REASON),
-            "{scenario}: {}",
+        let reason = task.waiting_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason == BLOCKED_REASON || reason.starts_with("blocked: usage limit, resets at "),
+            "{scenario}: {}: {reason}",
             task.id
         );
     }

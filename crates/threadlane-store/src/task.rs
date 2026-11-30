@@ -39,6 +39,11 @@ pub const BLOCKED_REASON: &str = "blocked: every model account it can use is at 
 /// before doing any work has not started and may still be reassigned (#776).
 pub const USAGE_LIMIT_ERROR: &str = "the account reached its usage limit";
 
+/// The start of the `waiting_reason` of a task whose own run stopped at a
+/// usage limit, followed by when the limit resets (#796). It starts like
+/// [`BLOCKED_REASON`], and eligibility keeps it while the task is blocked.
+pub const USAGE_LIMIT_HOLD: &str = "blocked: usage limit, resets at ";
+
 /// The `waiting_reason` of a task with repositories offered to a machine
 /// that is not logged in to `gh` (Plan.md §5.4 item 5).
 pub const NO_GH_REASON: &str =
@@ -1222,6 +1227,16 @@ pub(crate) async fn check_eligible(
         },
         None => blocked(conn, lane_id, machine_id, now).await?,
     };
+    // A task held by its own usage limit keeps saying when it resets.
+    let reason = match (reason, &task) {
+        (Some(bare), Some(task)) if bare == BLOCKED_REASON => Some(
+            task.waiting_reason
+                .clone()
+                .filter(|held| held.starts_with(USAGE_LIMIT_HOLD))
+                .unwrap_or(bare),
+        ),
+        (reason, _) => reason,
+    };
     let changed = if let Some(task) = &task
         && task.waiting_reason != reason
     {
@@ -1251,6 +1266,43 @@ impl HubDb {
             tx.rollback().await?;
         }
         Ok(allowed)
+    }
+
+    /// Shows `reason` on the task of `lane` while it waits to run again,
+    /// queued or in review (#796). The next grant rechecks and replaces it.
+    pub async fn hold_lane_task(&self, lane: LaneId, reason: &str) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        exec(
+            tx.conn(),
+            "UPDATE tasks SET waiting_reason = ?1
+             WHERE lane_id = ?2 AND status IN (?3, ?4)",
+            params![
+                reason,
+                lane.get(),
+                TaskStatus::Queued.as_str(),
+                TaskStatus::InReview.as_str()
+            ],
+        )
+        .await?;
+        tx.commit().await
+    }
+
+    /// How many of the runs of `lane` before `run`, newest first, failed at
+    /// a usage limit in a row, counting at most `cap` (#796).
+    pub async fn usage_limit_streak(&self, lane: LaneId, run: RunId, cap: u32) -> StoreResult<u32> {
+        let streak = query_one(
+            &self.db.reader()?,
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM runs WHERE lane_id = ?1 AND id > COALESCE((
+                     SELECT MAX(id) FROM runs WHERE lane_id = ?1 AND id < ?2
+                       AND (status != 'failed' OR error IS NULL OR error != ?3)), 0)
+                   AND id < ?2
+                 ORDER BY id DESC LIMIT ?4)",
+            params![lane.get(), run.get(), USAGE_LIMIT_ERROR, i64::from(cap)],
+            |row| Cols(row).i64(0),
+        )
+        .await?;
+        Ok(u32::try_from(streak).unwrap_or(cap))
     }
 
     /// Creates a task and records the space Lead's ask in the same transaction.
