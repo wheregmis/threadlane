@@ -155,12 +155,16 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
              that SHA; the batch stops at the first that fails. If an approved merge fails only \
              because the base branch moved, call it again with the same arguments: while the \
              head is unchanged and the pull request is cleanly mergeable it is retried under \
-             the same approval, up to 3 times.",
+             the same approval, up to 3 times. merge_method picks how it merges (squash, merge \
+             or rebase, for the whole batch); without it, the repository's default: the first \
+             of merge, squash and rebase that the repository allows.",
             json!({
                 "type":"object","properties":{
                     "repository":repository,
                     "number":{"type":"integer","minimum":1},
                     "expected_head":{"type":"string","description":"The pull request's current full head SHA."},
+                    "merge_method":{"type":"string","enum":["squash","merge","rebase"],
+                        "description":"How to merge. Omit it for the repository's default or only-allowed method."},
                     "pulls":{"type":"array","minItems":1,"maxItems":MAX_MERGE_BATCH,"items":{
                         "type":"object","properties":{
                             "number":{"type":"integer","minimum":1},
@@ -703,8 +707,9 @@ pub(crate) async fn lead_merge_refusal(
         threadlane_core::forge::RepositoryAction::Merge {
             number,
             expected_head,
+            ..
         } => vec![(number, expected_head)],
-        threadlane_core::forge::RepositoryAction::MergeBatch { pulls } => pulls,
+        threadlane_core::forge::RepositoryAction::MergeBatch { pulls, .. } => pulls,
         _ => unreachable!("merge parses to a merge"),
     };
     let (repository, full_name) = registered_github(db, lane, arguments).await?;
@@ -793,6 +798,33 @@ async fn registered_github(
     let full_name = github_repository(&repository.remote_url)
         .ok_or_else(|| invalid("the registered remote is not a GitHub repository"))?;
     Ok((repository, full_name))
+}
+
+/// The merge tool's argument naming how to merge (#795).
+const MERGE_METHOD: &str = "merge_method";
+
+/// The optional `merge_method` of a merge call.
+fn merge_method(a: &Json) -> Result<Option<threadlane_core::forge::MergeMethod>, ToolError> {
+    match a.get(MERGE_METHOD) {
+        None | Some(Json::Null) => Ok(None),
+        Some(name) => name
+            .as_str()
+            .and_then(threadlane_core::forge::MergeMethod::parse)
+            .map(Some)
+            .ok_or_else(|| invalid("merge_method must be squash, merge or rebase")),
+    }
+}
+
+/// How an approval card names a merge's method.
+fn merge_method_words(method: Option<threadlane_core::forge::MergeMethod>) -> String {
+    use threadlane_core::forge::MergeMethod;
+    match method {
+        None => "by the repository's default merge method",
+        Some(MergeMethod::Merge) => "with a merge commit",
+        Some(MergeMethod::Squash) => "as one squashed commit",
+        Some(MergeMethod::Rebase) => "by rebasing its commits",
+    }
+    .to_owned()
 }
 
 /// A batch merge's pulls, in order: each a distinct pull request pinned to a
@@ -933,16 +965,18 @@ pub(crate) fn repository_action(
             })
         }
         MERGE if a.get("pulls").is_some() => {
-            fields(a, &["repository", "pulls"])?;
+            fields(a, &["repository", "pulls", MERGE_METHOD])?;
             Ok(RepositoryAction::MergeBatch {
                 pulls: merge_batch(&a["pulls"])?,
+                method: merge_method(a)?,
             })
         }
         MERGE => {
-            fields(a, &["repository", "number", EXPECTED_HEAD])?;
+            fields(a, &["repository", "number", EXPECTED_HEAD, MERGE_METHOD])?;
             Ok(RepositoryAction::Merge {
                 number: number()?,
                 expected_head: commit(EXPECTED_HEAD)?,
+                method: merge_method(a)?,
             })
         }
         MARK_READY if a.get("numbers").is_some() => {
@@ -1459,7 +1493,7 @@ pub(crate) async fn proposal(
                      workflow that builds and publishes a release."
                 )
             }
-            threadlane_core::forge::RepositoryAction::MergeBatch { pulls } => {
+            threadlane_core::forge::RepositoryAction::MergeBatch { pulls, method } => {
                 let list: Vec<String> = pulls
                     .iter()
                     .enumerate()
@@ -1467,8 +1501,10 @@ pub(crate) async fn proposal(
                     .collect();
                 format!(
                     "Merge these {} pull requests in {name}, in this order, each only if its \
-                     head is still the commit shown? The batch stops at the first that fails.\n{}",
+                     head is still the commit shown, {}? The batch stops at the first that \
+                     fails.\n{}",
                     pulls.len(),
+                    merge_method_words(*method),
                     list.join("\n")
                 )
             }
@@ -1509,9 +1545,14 @@ pub(crate) async fn proposal(
                     arguments["number"]
                 ),
                 MERGE => format!(
-                    "Merge pull request {slug}#{} in {name} at head {}?",
+                    "Merge pull request {slug}#{} in {name} at head {}, {}?",
                     arguments["number"],
-                    arguments[EXPECTED_HEAD].as_str().unwrap_or_default()
+                    arguments[EXPECTED_HEAD].as_str().unwrap_or_default(),
+                    merge_method_words(
+                        arguments[MERGE_METHOD]
+                            .as_str()
+                            .and_then(threadlane_core::forge::MergeMethod::parse)
+                    )
                 ),
                 MARK_READY => format!(
                     "Mark draft pull request {slug}#{} in {name} ready for review?",

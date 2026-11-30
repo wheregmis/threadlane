@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde_json::Value as Json;
 use threadlane_core::forge::{
     ApprovedBranch, BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CommentTarget, Forge, ForgeError,
-    PullRequestImage, PullRequestUpdate, RepositoryAction,
+    MergeMethod, PullRequestImage, PullRequestUpdate, RepositoryAction,
 };
 use threadlane_core::github::{REVIEW_MARKER_PREFIX, normalize_remote};
 use threadlane_core::model::Repository;
@@ -573,13 +573,14 @@ impl GitForge {
         repo: &str,
         number: std::num::NonZeroU64,
         head: &str,
+        method: MergeMethod,
         batch: bool,
     ) -> Result<Merge, ForgeError> {
         let merge = args(&[
             "pr",
             "merge",
             &number.to_string(),
-            "--merge",
+            &format!("--{}", method.as_str()),
             &format!("--match-head-commit={head}"),
             &format!("--repo={repo}"),
         ]);
@@ -639,7 +640,7 @@ impl GitForge {
             "-f".to_owned(),
             format!("sha={head}"),
             "-f".to_owned(),
-            "merge_method=merge".to_owned(),
+            format!("merge_method={}", method.as_str()),
             "-f".to_owned(),
             "merge_action=direct_merge".to_owned(),
         ];
@@ -714,6 +715,44 @@ impl GitForge {
         )))
     }
 
+    /// `method`, or when `None` the default of `repo` (`host/owner/name`):
+    /// the first of merge, squash and rebase that it allows (#795). A
+    /// repository whose settings cannot be read, as without push access,
+    /// merges with a merge commit, as before.
+    async fn merge_method(
+        &self,
+        repo: &str,
+        method: Option<MergeMethod>,
+    ) -> Result<MergeMethod, ForgeError> {
+        if let Some(method) = method {
+            return Ok(method);
+        }
+        let (host, name) = repo
+            .split_once('/')
+            .ok_or_else(|| ForgeError("the registered remote has no repository name".into()))?;
+        let settings = self
+            .gh(
+                Path::new("."),
+                args(&[
+                    "api",
+                    &format!("--hostname={host}"),
+                    "--method=GET",
+                    "--jq=[.allow_merge_commit, .allow_squash_merge, .allow_rebase_merge]",
+                    &format!("repos/{name}"),
+                ]),
+            )
+            .await
+            .ok()
+            .and_then(|output| serde_json::from_str::<[Option<bool>; 3]>(output.trim()).ok())
+            .filter(|allowed| allowed.iter().all(Option::is_some))
+            .map(|allowed| allowed.map(|allowed| allowed == Some(true)));
+        Ok(match settings {
+            Some(allowed) => MergeMethod::default_for(allowed)
+                .ok_or_else(|| ForgeError("the repository allows no merge method".into()))?,
+            None => MergeMethod::Merge,
+        })
+    }
+
     /// Merges `pulls` in order, each only if GitHub still sees its pinned
     /// head, and stops at the first that fails or that GitHub does not then
     /// report merged, saying which merged.
@@ -721,10 +760,12 @@ impl GitForge {
         &self,
         repo: &str,
         pulls: &[(std::num::NonZeroU64, String)],
+        method: Option<MergeMethod>,
     ) -> Result<String, ForgeError> {
+        let method = self.merge_method(repo, method).await?;
         let mut merged = Vec::new();
         for (number, head) in pulls {
-            let merge = self.merge_pull(repo, *number, head, true).await;
+            let merge = self.merge_pull(repo, *number, head, method, true).await;
             // With a merge queue or auto-merge, `gh pr merge` succeeds having only queued the PR.
             // Whether a failure may still have merged, or queued, this PR.
             let uncertain = matches!(merge, Ok(Merge::Requested(_) | Merge::Accepted(_)));
@@ -1355,7 +1396,9 @@ impl Forge for GitForge {
             RepositoryAction::RetargetPullRequest { number, base } => {
                 return self.retarget_pull_request(&repo, *number, base).await;
             }
-            RepositoryAction::MergeBatch { pulls } => return self.merge_batch(&repo, pulls).await,
+            RepositoryAction::MergeBatch { pulls, method } => {
+                return self.merge_batch(&repo, pulls, *method).await;
+            }
             RepositoryAction::MarkReadyBatch { numbers } => {
                 return self.mark_ready_batch(&repo, numbers).await;
             }
@@ -1384,9 +1427,11 @@ impl Forge for GitForge {
             RepositoryAction::Merge {
                 number,
                 expected_head,
+                method,
             } => {
+                let method = self.merge_method(&repo, *method).await?;
                 return self
-                    .merge_pull(&repo, *number, expected_head, false)
+                    .merge_pull(&repo, *number, expected_head, method, false)
                     .await
                     .and_then(Merge::into_report);
             }
