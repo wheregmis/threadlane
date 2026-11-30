@@ -1699,6 +1699,92 @@ async fn the_lead_merges_only_the_reviewed_green_head_and_you_approve_it() {
         threadlane_core::forge::RepositoryAction::Merge {
             number: std::num::NonZeroU64::new(42).unwrap(),
             expected_head: approved_head(),
+            method: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
+    let (hub, github, lease, run) = lead_after_review().await;
+    github.set_pull_request(
+        "acme/widgets",
+        42,
+        Ok(widgets_pull(
+            "threadlane/T-0001",
+            &approved_head(),
+            "success",
+        )),
+    );
+    let merge = |method: &str| {
+        json!({"repository": "widgets", "number": 42, "expected_head": approved_head(),
+               "merge_method": method})
+    };
+    let cards_before = cards(&hub).await;
+    let wrong = call(
+        &hub,
+        &lease,
+        &run,
+        "ff",
+        threadlane_hub::MERGE,
+        &merge("fast-forward"),
+    )
+    .await;
+    assert!(
+        matches!(&wrong, Err(ToolError::InvalidArguments(reason)) if reason.contains("squash, merge or rebase")),
+        "{wrong:?}"
+    );
+    assert_eq!(
+        cards(&hub).await,
+        cards_before,
+        "an unknown method reaches no one"
+    );
+    let asked = call(
+        &hub,
+        &lease,
+        &run,
+        "squash",
+        threadlane_hub::MERGE,
+        &merge("squash"),
+    )
+    .await;
+    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    let decision = hub
+        .db
+        .lane_decisions(lease.lane_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        decision.question.contains(&approved_head()) && decision.question.contains("squashed"),
+        "you see the head and the method: {}",
+        decision.question
+    );
+    decide(
+        &hub,
+        DecisionRequest::Answer {
+            decision: decision.id,
+            option: "approve".into(),
+            note: None,
+        },
+    )
+    .await
+    .unwrap();
+    let begun = hub
+        .link
+        .begin_perform(&lease, run.run_id, decision.id)
+        .await
+        .unwrap();
+    let threadlane_core::link::Perform::Repository { action, .. } = begun else {
+        panic!("{begun:?}")
+    };
+    assert_eq!(
+        action,
+        threadlane_core::forge::RepositoryAction::Merge {
+            number: std::num::NonZeroU64::new(42).unwrap(),
+            expected_head: approved_head(),
+            method: Some(threadlane_core::forge::MergeMethod::Squash),
         }
     );
 }

@@ -947,6 +947,7 @@ async fn a_batch_merge_takes_one_approval_for_its_pinned_ordered_list() {
                     (14.try_into().unwrap(), HEAD.into()),
                     (12.try_into().unwrap(), OTHER_HEAD.into()),
                 ],
+                method: None,
             }
         );
         assert_eq!(sim.decisions().await.len(), 1, "{mode}");

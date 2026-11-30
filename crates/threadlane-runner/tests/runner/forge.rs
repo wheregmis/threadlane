@@ -172,6 +172,7 @@ impl FakeGh {
                  '--method=GET repos/acme/app/issues/12') echo '{{\"number\":12}}' ;;\n\
                  '--method=GET repos/acme/app/issues/13') echo '{{\"pull_request\":{{}}}}' ;;\n\
                  '--method=GET repos/acme/app/labels') printf 'bug\\nNeeds Review\\n' ;;\n\
+                 '--method=GET repos/acme/app') cat {record}/repo.json 2>/dev/null ;;\n\
                  '--method=PUT repos/acme/app/pulls/17/merge-async') echo '{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\",\"message\":\"queued\"}}}}' ;;\n\
                  '--method=DELETE repos/acme/app/issues/12/labels/gone') echo 'Not Found (HTTP 404)' >&2; exit 1 ;;\n\
                esac\n\
@@ -426,6 +427,7 @@ async fn repository_actions_use_the_registered_remote_and_bind_text_to_flags() {
             &RepositoryAction::Merge {
                 number,
                 expected_head: "a".repeat(40),
+                method: Some(threadlane_core::forge::MergeMethod::Merge),
             },
         )
         .await
@@ -1345,6 +1347,7 @@ async fn a_batch_merge_pins_each_head_and_stops_at_the_first_that_moved() {
             (13.try_into().unwrap(), b.clone()),
             (14.try_into().unwrap(), c),
         ],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let error = forge
         .apply("https://github.test/acme/app.git", &batch)
@@ -1405,6 +1408,7 @@ async fn a_batch_merge_stops_at_a_pull_request_that_was_only_queued() {
             (15.try_into().unwrap(), "a".repeat(40)),
             (16.try_into().unwrap(), "b".repeat(40)),
         ],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let error = forge
         .apply("https://github.test/acme/app.git", &batch)
@@ -1438,6 +1442,7 @@ async fn a_batch_says_a_merge_whose_state_read_failed_may_have_merged() {
             (12.try_into().unwrap(), "a".repeat(40)),
             (16.try_into().unwrap(), "b".repeat(40)),
         ],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let error = forge
         .apply("https://github.test/acme/app.git", &batch)
@@ -1536,6 +1541,7 @@ async fn a_stacked_pull_request_merges_through_the_async_api_at_the_pinned_head(
             &RepositoryAction::Merge {
                 number: 17.try_into().unwrap(),
                 expected_head: head.clone(),
+                method: Some(threadlane_core::forge::MergeMethod::Merge),
             },
         )
         .await
@@ -1592,6 +1598,7 @@ async fn an_async_merge_reported_merged_on_the_last_poll_is_merged() {
             &RepositoryAction::Merge {
                 number: 17.try_into().unwrap(),
                 expected_head: "a".repeat(40),
+                method: Some(threadlane_core::forge::MergeMethod::Merge),
             },
         )
         .await
@@ -1617,6 +1624,7 @@ async fn a_batch_refuses_the_async_merge_while_a_downstack_pull_request_is_open(
     .unwrap();
     let batch = RepositoryAction::MergeBatch {
         pulls: vec![(17.try_into().unwrap(), "a".repeat(40))],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let remote = "https://github.test/acme/app.git";
     let report = forge.apply(remote, &batch).await.unwrap();
@@ -1651,6 +1659,7 @@ async fn a_batch_counts_an_async_merge_as_merged_without_reading_its_state() {
     std::fs::write(gh.dir.path().join("state_fails"), "").unwrap();
     let batch = RepositoryAction::MergeBatch {
         pulls: vec![(17.try_into().unwrap(), "a".repeat(40))],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let report = forge
         .apply("https://github.test/acme/app.git", &batch)
@@ -1673,6 +1682,7 @@ async fn a_batch_says_an_accepted_async_merge_left_unresolved_may_have_merged() 
     use threadlane_core::forge::{BATCH_MAY_HAVE_CHANGED, RepositoryAction};
     let batch = RepositoryAction::MergeBatch {
         pulls: vec![(17.try_into().unwrap(), "a".repeat(40))],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     // Each case writes `pending_polls` and `pull.json`; a missing `pull.json` fails the poll.
     for (case, pending_polls, pull, may_have_merged) in [
@@ -1730,6 +1740,7 @@ async fn a_batch_says_a_write_that_timed_out_may_have_taken_effect() {
             (number.try_into().unwrap(), head.clone()),
             (19.try_into().unwrap(), head.clone()),
         ],
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let stopped = |number: u64| {
         format!("batch stopped at #{number} (expected head {head}{BATCH_MAY_HAVE_CHANGED})")
@@ -1761,6 +1772,7 @@ async fn a_batch_says_a_write_that_timed_out_may_have_taken_effect() {
     let single = RepositoryAction::Merge {
         number: 18.try_into().unwrap(),
         expected_head: head.clone(),
+        method: Some(threadlane_core::forge::MergeMethod::Merge),
     };
     let error = forge.apply(remote, &single).await.unwrap_err();
     assert!(error.0.contains("timed out after 500ms"), "{error}");
@@ -1810,4 +1822,110 @@ async fn a_batch_mark_ready_goes_in_order_and_stops_at_the_first_that_fails() {
         .await
         .unwrap();
     assert_eq!(out, "marked #14, #12 ready in order");
+}
+
+#[tokio::test]
+async fn a_merge_without_a_method_uses_the_repository_default() {
+    use threadlane_core::forge::{MergeMethod, RepositoryAction};
+    let head = "a".repeat(40);
+    let merge = |method| RepositoryAction::Merge {
+        number: 12.try_into().unwrap(),
+        expected_head: head.clone(),
+        method,
+    };
+    let read = vec![
+        "api".to_owned(),
+        "--hostname=github.test".into(),
+        "--method=GET".into(),
+        "--jq=[.allow_merge_commit, .allow_squash_merge, .allow_rebase_merge]".into(),
+        "repos/acme/app".into(),
+    ];
+    let pr_merge = |flag: &str| {
+        vec![
+            "pr".to_owned(),
+            "merge".into(),
+            "12".into(),
+            flag.into(),
+            format!("--match-head-commit={head}"),
+            "--repo=github.test/acme/app".into(),
+        ]
+    };
+    // (repository settings as `gh --jq` prints them, method asked, merge flag)
+    for (settings, method, flag) in [
+        (Some("[false,true,false]"), None, "--squash"),
+        (Some("[false,false,true]"), None, "--rebase"),
+        (Some("[true,true,true]"), None, "--merge"),
+        // Settings hidden without push access: a merge commit, as before.
+        (Some("[null,null,null]"), None, "--merge"),
+        (None, None, "--merge"),
+        (
+            Some("[false,true,false]"),
+            Some(MergeMethod::Rebase),
+            "--rebase",
+        ),
+    ] {
+        let gh = FakeGh::new();
+        if let Some(settings) = settings {
+            std::fs::write(gh.dir.path().join("repo.json"), settings).unwrap();
+        }
+        GitForge::with_gh(gh.program())
+            .apply("https://github.test/acme/app.git", &merge(method))
+            .await
+            .unwrap();
+        let expected = if method.is_some() {
+            vec![pr_merge(flag)]
+        } else {
+            vec![read.clone(), pr_merge(flag)]
+        };
+        assert_eq!(gh.invocations(), expected, "{settings:?} {method:?}");
+    }
+    let gh = FakeGh::new();
+    std::fs::write(gh.dir.path().join("repo.json"), "[false,false,false]").unwrap();
+    let error = GitForge::with_gh(gh.program())
+        .apply("https://github.test/acme/app.git", &merge(None))
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("allows no merge method"), "{error}");
+    assert_eq!(gh.invocations(), [read], "nothing is merged");
+}
+
+#[tokio::test]
+async fn a_squash_batch_squashes_each_pull_request_through_either_api() {
+    use threadlane_core::forge::{MergeMethod, RepositoryAction};
+    let gh = FakeGh::new();
+    std::fs::write(
+        gh.dir.path().join("pull.json"),
+        r#"{"status":"merged","details":{"sha":"m3rg3"}}"#,
+    )
+    .unwrap();
+    let batch = RepositoryAction::MergeBatch {
+        pulls: vec![
+            (12.try_into().unwrap(), "a".repeat(40)),
+            (17.try_into().unwrap(), "b".repeat(40)),
+        ],
+        method: Some(MergeMethod::Squash),
+    };
+    GitForge::with_gh(gh.program())
+        .apply("https://github.test/acme/app.git", &batch)
+        .await
+        .unwrap();
+    let calls = gh.invocations();
+    let merges: Vec<_> = calls
+        .iter()
+        .filter(|call| call[..2] == ["pr", "merge"])
+        .collect();
+    assert_eq!(merges.len(), 2, "{calls:?}");
+    assert!(merges.iter().all(|call| call[3] == "--squash"), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains(&"merge_method=squash".to_owned())),
+        "the stacked one squashes through the asynchronous API too: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.last().is_some_and(|last| last == "repos/acme/app")),
+        "a named method reads no settings"
+    );
 }

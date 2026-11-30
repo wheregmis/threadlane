@@ -135,14 +135,20 @@ pub enum RepositoryAction {
     /// Create an issue with this title and body.
     CreateIssue { title: String, body: String },
     /// Merge the numbered pull request only if its head is still `expected_head`.
+    /// `method` is how; `None` uses the repository's default (#795).
     Merge {
         number: std::num::NonZeroU64,
         expected_head: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<MergeMethod>,
     },
     /// Merge these pull requests in this order, each only if its head is
-    /// still the paired commit; stop at the first that fails (#692).
+    /// still the paired commit; stop at the first that fails (#692). All
+    /// merge by `method`, or the repository's default when `None` (#795).
     MergeBatch {
         pulls: Vec<(std::num::NonZeroU64, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<MergeMethod>,
     },
     /// Mark the numbered draft pull request ready for review.
     MarkReady { number: std::num::NonZeroU64 },
@@ -210,6 +216,50 @@ pub enum RepositoryAction {
     /// Create tag `tag` at the full commit ID `commit`, only if no tag of
     /// that name exists; any existing tag, even at `commit`, is refused.
     CreateTag { tag: String, commit: String },
+}
+
+/// How a pull request merges into its base (#795).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    /// A merge commit.
+    Merge,
+    /// One squashed commit, titled by the pull request.
+    Squash,
+    /// The pull request's commits rebased onto the base.
+    Rebase,
+}
+
+impl MergeMethod {
+    /// Every method, in GitHub's order of preference for a default.
+    pub const ALL: [Self; 3] = [Self::Merge, Self::Squash, Self::Rebase];
+
+    /// The name GitHub's API and the tool argument use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    /// The method named `name`, if any.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.as_str() == name)
+    }
+
+    /// The default for a repository that allows exactly `allowed` (in
+    /// [`Self::ALL`]'s order): the first allowed, as GitHub's merge button
+    /// offers first, or `None` if it reports none.
+    #[must_use]
+    pub fn default_for(allowed: [bool; 3]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .zip(allowed)
+            .find_map(|(method, allowed)| allowed.then_some(method))
+    }
 }
 
 /// Kind of numbered GitHub item to comment on.
@@ -325,7 +375,47 @@ pub trait Forge: Send + Sync + fmt::Debug {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_extension, valid_label_name};
+    use super::{MergeMethod, RepositoryAction, image_extension, valid_label_name};
+
+    #[test]
+    fn a_merge_method_round_trips_and_defaults_to_the_first_allowed() {
+        for method in MergeMethod::ALL {
+            assert_eq!(MergeMethod::parse(method.as_str()), Some(method));
+        }
+        assert_eq!(MergeMethod::parse("fast-forward"), None);
+        assert_eq!(
+            MergeMethod::default_for([true, true, true]),
+            Some(MergeMethod::Merge)
+        );
+        assert_eq!(
+            MergeMethod::default_for([false, true, true]),
+            Some(MergeMethod::Squash)
+        );
+        assert_eq!(
+            MergeMethod::default_for([false, false, true]),
+            Some(MergeMethod::Rebase)
+        );
+        assert_eq!(MergeMethod::default_for([false; 3]), None);
+    }
+
+    #[test]
+    fn a_merge_approved_before_merge_method_existed_still_reads() {
+        let old = r#"{"Merge":{"number":3,"expected_head":"abc"}}"#;
+        let action: RepositoryAction = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            action,
+            RepositoryAction::Merge {
+                number: 3.try_into().unwrap(),
+                expected_head: "abc".into(),
+                method: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&action).unwrap(),
+            old,
+            "no method, no field"
+        );
+    }
 
     #[test]
     fn only_image_signatures_are_images() {
