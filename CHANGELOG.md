@@ -5,7 +5,6 @@
 
 ### Features
 
-* merge tool merge_method parameter ([#795](https://github.com/wheregmis/threadlane/issues/795)) ([8ecb8d6](https://github.com/wheregmis/threadlane/commit/8ecb8d6e8a2d14c5dbcf2bbd3b46c2f60b98b149))
 * merge tool merge_method parameter ([#795](https://github.com/wheregmis/threadlane/issues/795)) ([58ef2d3](https://github.com/wheregmis/threadlane/commit/58ef2d39810d48d3e1f91cf48e32ef78a5aa585c))
 
 ## [0.1.61](https://github.com/wheregmis/threadlane/compare/v0.1.60...v0.1.61) (2026-11-26)
