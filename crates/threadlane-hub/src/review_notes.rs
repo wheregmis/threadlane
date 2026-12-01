@@ -29,7 +29,8 @@ pub(crate) fn reviewed(
     changes
         .into_iter()
         .filter(|change| change.path != progress && !is_index(&change.path))
-        .filter(|change| change.before != change.after)
+        // A cut change differs beyond what was read: the store compared it whole.
+        .filter(|change| change.cut || change.before != change.after)
         .filter_map(|change| {
             crate::memory::visible(project, LaneKind::Task, &change.path).map(|name| (name, change))
         })
@@ -252,6 +253,14 @@ mod tests {
         assert!(text.contains("[diff cut; removed lines beyond this point are not shown"));
         assert!(text.contains("removed lines and deleted files are shown only here"));
         assert!(text.len() < FILE_BUDGET + 600);
+    }
+
+    #[test]
+    fn a_cut_change_is_reviewed_though_its_read_parts_match() {
+        let mut big = change("projects/3/notes/big.md", Some("same"), Some("same"));
+        big.cut = true;
+        let kept = reviewed(ProjectId::from(3), TaskId::from(7), vec![big]);
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

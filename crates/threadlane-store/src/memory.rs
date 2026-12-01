@@ -278,7 +278,8 @@ pub struct TaskMemoryChange {
 pub const TASK_MEMORY_CHANGE_CHARS: i64 = 50_000;
 
 impl HubDb {
-    /// The memory files `task`'s runs wrote, in path order, leaving out what
+    /// The memory files `task`'s runs changed (left as they found them is
+    /// no change), in path order, leaving out what
     /// its Reviewers wrote: a review round sees only the implementation's
     /// changes.
     pub async fn task_memory_changes(&self, task: TaskId) -> StoreResult<Vec<TaskMemoryChange>> {
@@ -307,6 +308,11 @@ impl HubDb {
                             WHERE x.path = w.path AND x.version IN (w.first - 1, w.last)
                               AND NOT x.deleted AND length(x.content) > ?2)
              FROM written w
+             -- Compared whole here, so an edit past the cut is still a change.
+             WHERE (SELECT CASE WHEN b.deleted THEN NULL ELSE b.content END
+                    FROM memory_versions b WHERE b.path = w.path AND b.version = w.first - 1)
+                IS NOT (SELECT CASE WHEN a.deleted THEN NULL ELSE a.content END
+                        FROM memory_versions a WHERE a.path = w.path AND a.version = w.last)
              ORDER BY w.path",
             params![task.get(), TASK_MEMORY_CHANGE_CHARS],
             |row| {

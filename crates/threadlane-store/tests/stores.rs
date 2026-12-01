@@ -4337,4 +4337,23 @@ async fn a_giant_note_s_change_is_read_only_up_to_the_cap() {
     assert!(changes[0].cut);
     assert_eq!(changes[0].before, None);
     assert_eq!(changes[0].after.as_deref(), Some("é".repeat(cap).as_str()));
+
+    // An edit past the cut is still a change; restoring a file is none.
+    let long = format!("{}a", "é".repeat(cap));
+    let late = "projects/1/repos/late.md";
+    let undone = "projects/1/repos/undone.md";
+    hub.write_by_owner(late, &long, T0).await.unwrap();
+    hub.write_by_owner(undone, "kept", T0).await.unwrap();
+    hub.write(&keyed(&by, "c2"), late, &format!("{}b", "é".repeat(cap)))
+        .await
+        .unwrap();
+    hub.write(&keyed(&by, "c3"), undone, "changed")
+        .await
+        .unwrap();
+    hub.write(&keyed(&by, "c4"), undone, "kept").await.unwrap();
+    let changes = hub.task_memory_changes(created.id).await.unwrap();
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, [path, late]);
+    assert!(changes[1].cut);
+    assert_eq!(changes[1].before, changes[1].after);
 }
