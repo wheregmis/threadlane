@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::json;
-use threadlane_core::backend::DENY_RULES;
+use threadlane_core::backend::deny_rules_for_mode;
 use threadlane_core::client::{DecisionReply, DecisionRequest};
 use threadlane_core::model::{EventStatus, OutboxKind, RunOutcome, RunStatus, TaskStatus};
 use threadlane_core::time::Clock;
@@ -300,7 +300,7 @@ async fn milestone_3_exit() {
     // run was started with them. That each backend refuses each one is the
     // conformance suite, `threadlane_testkit::conformance`, run against the
     // fake and the real `claude` and `codex` by each driver's tests.
-    let deny: Vec<String> = DENY_RULES.iter().map(|rule| (*rule).to_owned()).collect();
+    let deny = deny_rules_for_mode(threadlane_core::model::Mode::OnRequest);
     for run in backend.received() {
         if run.tools.iter().any(|tool| tool == FINISH_TASK) {
             assert_eq!(run.deny_rules, deny, "{}", run.prompt);

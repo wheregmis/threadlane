@@ -327,6 +327,18 @@ pub trait GithubSource: Send + Sync + fmt::Debug {
             "this source cannot read pull requests".to_owned(),
         ))
     }
+
+    /// Runs a read-only `gh` subcommand against `repository` (`owner/name`)
+    /// and returns its stdout, or `Ok(None)` when this source does not
+    /// execute `gh` CLI queries directly.
+    async fn gh_cli_read(
+        &self,
+        repository: &str,
+        args: &[String],
+    ) -> Result<Option<String>, GithubError> {
+        let _ = (repository, args);
+        Ok(None)
+    }
 }
 
 /// A remote URL in the one form two spellings of the same repository share:

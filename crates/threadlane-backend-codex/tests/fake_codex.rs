@@ -86,7 +86,7 @@ case "$prompt" in *'`'*)
   refused=false
   case "$trusted" in *"\"$(pwd -P)\""*)
     set -f; set -- $cmd; set +f
-    for pattern in "[\"$1\", \"$2\"]" "[\"$1\", \"$2\", \"$3\"]"; do
+    for pattern in "[\"$1\"]" "[\"$1\", \"$2\"]" "[\"$1\", \"$2\", \"$3\"]" "[\"$1\", \"$2\", \"$3\", \"$4\"]"; do
       if grep -qF "pattern = $pattern, decision = \"forbidden\"" @RULES@; then refused=true; fi
     done
   ;; esac

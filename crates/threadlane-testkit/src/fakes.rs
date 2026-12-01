@@ -576,6 +576,8 @@ struct GithubState {
     files: Vec<(String, u64, Vec<PullRequestFile>)>,
     /// What [`GithubSource::unresolved_review_threads`] answers, by `(repository, number)`.
     threads: Vec<(String, u64, Vec<serde_json::Value>)>,
+    /// What [`GithubSource::gh_cli_read`] answers, by `(repository, args)`.
+    gh_cli_reads: Vec<(String, Vec<String>, Result<String, String>)>,
 }
 
 /// A [`GithubSource`] that touches no network. It records every call, keeps
@@ -623,6 +625,15 @@ impl FakeGithub {
         lock(&self.state)
             .claims
             .push((repository.to_owned(), number, claim));
+    }
+
+    /// What [`GithubSource::gh_cli_read`] answers for `(repository, args)`.
+    pub fn set_gh_cli_read(&self, repository: &str, args: &[&str], output: Result<&str, &str>) {
+        lock(&self.state).gh_cli_reads.push((
+            repository.to_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+            output.map(str::to_owned).map_err(str::to_owned),
+        ));
     }
 
     /// What [`GithubSource::issue`] answers for `number` of `repository`.
@@ -842,5 +853,20 @@ impl GithubSource for FakeGithub {
             .find(|(r, n, _)| r == repository && *n == number)
             .map(|(_, _, files)| files.clone())
             .ok_or_else(|| GithubError(format!("no files for {repository}#{number}")))
+    }
+
+    async fn gh_cli_read(
+        &self,
+        repository: &str,
+        args: &[String],
+    ) -> Result<Option<String>, GithubError> {
+        let state = lock(&self.state);
+        state
+            .gh_cli_reads
+            .iter()
+            .rev()
+            .find(|(repo, expected, _)| repo == repository && expected.as_slice() == args)
+            .map(|(_, _, result)| result.clone().map_err(GithubError))
+            .transpose()
     }
 }

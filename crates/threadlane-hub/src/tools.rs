@@ -89,7 +89,9 @@ pub fn offered_in(tool: &str, kind: LaneKind) -> bool {
         | PR_READINESS
         | crate::space_lead::ASK_PROJECT_LEAD => kind == LaneKind::Lead,
         // The lead merges only a reviewed, green head, and the owner approves (#763).
-        MERGE => matches!(kind, LaneKind::Task | LaneKind::Lead),
+        // The lead also uses github_cli for repo queries and mutations without a
+        // dedicated lead tool.
+        MERGE | GITHUB_CLI => matches!(kind, LaneKind::Task | LaneKind::Lead),
         FINISH_TASK
         | PUBLISH_BRANCH
         | OPEN_PULL_REQUEST
@@ -99,7 +101,6 @@ pub fn offered_in(tool: &str, kind: LaneKind) -> bool {
         | MARK_READY
         | LABEL_ISSUE
         | CLOSE_PULL_REQUEST
-        | GITHUB_CLI
         | ASSIGN_ISSUE
         | EDIT_PULL_REQUEST
         | RESOLVE_REVIEW_THREAD
@@ -2109,7 +2110,8 @@ mod tests {
                     VIEW_ISSUE,
                     PR_READINESS,
                     PR_REVIEW_STATUS,
-                    MERGE
+                    MERGE,
+                    GITHUB_CLI
                 ][..],
                 &memory,
                 &[crate::space_lead::ASK_PROJECT_LEAD, REPORT_LIMITATION]
