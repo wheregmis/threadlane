@@ -859,8 +859,11 @@ async fn expired_leases_return_claimed_events_and_abandon_runs() {
         )
         .await
         .unwrap();
-    assert!(hub.expire_leases(T0).await.unwrap().is_empty());
-    assert_eq!(hub.expire_leases(T0 + LEASE_TTL).await.unwrap(), vec![lane]);
+    assert!(hub.expire_leases(T0, LEASE_TTL).await.unwrap().is_empty());
+    assert_eq!(
+        hub.expire_leases(T0 + LEASE_TTL, LEASE_TTL).await.unwrap(),
+        vec![lane]
+    );
     assert_eq!(
         hub.run(run.id).await.unwrap().unwrap().status,
         RunStatus::Abandoned
@@ -1644,7 +1647,7 @@ async fn a_lost_lease_queues_a_running_task_again() {
         .await
         .unwrap();
     run_pending(&hub, created.lane_id, a, T0).await;
-    hub.expire_leases(T0 + LEASE_TTL).await.unwrap();
+    hub.expire_leases(T0 + LEASE_TTL, LEASE_TTL).await.unwrap();
     assert_eq!(task(&hub, created.id).await.status, TaskStatus::Queued);
     assert_eq!(hub.pending_events(created.lane_id).await.unwrap().len(), 1);
 }
@@ -1664,21 +1667,38 @@ async fn an_abandoned_run_records_why_its_lease_ended() {
         async move { hub.run(run.id).await.unwrap().unwrap().error }
     };
 
-    // Its host is online but never renewed the lease: it timed out.
-    hub.set_machine_status(a, MachineStatus::Online)
-        .await
-        .unwrap();
+    let report = MachineReport {
+        capabilities: json!({}),
+        backends: json!({}),
+        gh_login: false,
+        load: 1,
+    };
+
+    // Its host kept reporting in but never renewed the lease: it timed out.
     let (_, run) = run_pending(&hub, created.lane_id, a, T0).await;
-    hub.expire_leases(T0 + LEASE_TTL).await.unwrap();
+    hub.report(a, &report, T0 + LEASE_TTL).await.unwrap();
+    hub.expire_leases(T0 + LEASE_TTL, LEASE_TTL).await.unwrap();
     assert_eq!(error(run).await.as_deref(), Some(LEASE_TIMED_OUT));
 
-    // Its host went offline before the lease expired.
+    // Its host crashed: still marked online, but it stopped reporting in.
     let now = T0 + LEASE_TTL;
     let (_, run) = run_pending(&hub, created.lane_id, a, now).await;
+    let silent = now + LEASE_TTL + LEASE_TTL;
+    hub.expire_leases(silent, LEASE_TTL).await.unwrap();
+    assert_eq!(
+        hub.machine(a).await.unwrap().unwrap().status,
+        MachineStatus::Online
+    );
+    assert_eq!(error(run).await.as_deref(), Some(LEASE_HOST_STOPPED));
+
+    // Its host is marked offline, even though it reported in recently.
+    let now = silent;
+    let (_, run) = run_pending(&hub, created.lane_id, a, now).await;
+    hub.report(a, &report, now + LEASE_TTL).await.unwrap();
     hub.set_machine_status(a, MachineStatus::Offline)
         .await
         .unwrap();
-    hub.expire_leases(now + LEASE_TTL).await.unwrap();
+    hub.expire_leases(now + LEASE_TTL, LEASE_TTL).await.unwrap();
     assert_eq!(error(run).await.as_deref(), Some(LEASE_HOST_STOPPED));
 
     // Its host gave the lease up with the run still in flight.
@@ -1708,7 +1728,7 @@ async fn consecutive_lease_endings_pause_the_task_with_one_warning() {
     for _ in 1..cap {
         run_pending(&hub, created.lane_id, a, now).await;
         now = now + LEASE_TTL;
-        hub.expire_leases(now).await.unwrap();
+        hub.expire_leases(now, LEASE_TTL).await.unwrap();
     }
     let (lease, run) = run_pending(&hub, created.lane_id, a, now).await;
     hub.insert_event(&NewEvent {
@@ -1726,7 +1746,7 @@ async fn consecutive_lease_endings_pause_the_task_with_one_warning() {
     for ending in 1..=cap {
         run_pending(&hub, created.lane_id, a, now).await;
         now = now + LEASE_TTL;
-        hub.expire_leases(now).await.unwrap();
+        hub.expire_leases(now, LEASE_TTL).await.unwrap();
         if ending < cap {
             assert_eq!(task(&hub, created.id).await.status, TaskStatus::Queued);
             assert!(task_results(&hub, &general).await.is_empty());
@@ -1738,7 +1758,7 @@ async fn consecutive_lease_endings_pause_the_task_with_one_warning() {
     let reason = paused.waiting_reason.unwrap();
     assert!(reason.starts_with(LEASE_PAUSE_REASON), "{reason}");
     assert!(
-        reason.contains("timed out with no heartbeat"),
+        reason.contains("stopped reporting in"),
         "it names why: {reason}"
     );
     assert!(
@@ -1752,7 +1772,7 @@ async fn consecutive_lease_endings_pause_the_task_with_one_warning() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].payload["status"], "waiting_on_you");
     assert_eq!(warnings[0].payload["lease_endings"], MAX_LEASE_ENDINGS);
-    assert_eq!(warnings[0].payload["lease_end_reason"], LEASE_TIMED_OUT);
+    assert_eq!(warnings[0].payload["lease_end_reason"], LEASE_HOST_STOPPED);
 
     // Your message resumes it, and one more ending retries without a new warning.
     hub.insert_event(&NewEvent {
@@ -1764,9 +1784,61 @@ async fn consecutive_lease_endings_pause_the_task_with_one_warning() {
     assert_eq!(task(&hub, created.id).await.status, TaskStatus::Queued);
     run_pending(&hub, created.lane_id, a, now).await;
     now = now + LEASE_TTL;
-    hub.expire_leases(now).await.unwrap();
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
     assert_eq!(task(&hub, created.id).await.status, TaskStatus::Queued);
     assert_eq!(task_results(&hub, &general).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_lease_taken_over_at_the_cap_is_not_granted() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "taken", vec![]))
+        .await
+        .unwrap();
+    let mut now = T0;
+    for _ in 1..MAX_LEASE_ENDINGS {
+        run_pending(&hub, created.lane_id, a, now).await;
+        now = now + LEASE_TTL;
+        hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    }
+    run_pending(&hub, created.lane_id, a, now).await;
+    hub.insert_event(&NewEvent {
+        lane_id: created.lane_id,
+        ..message(&general, "another")
+    })
+    .await
+    .unwrap();
+
+    // The lane is picked before any sweep: taking over its expired lease
+    // ends the fifth run, which pauses the task, so no lease comes with it.
+    now = now + LEASE_TTL;
+    assert!(
+        hub.grant_lease(created.lane_id, a, now, LEASE_TTL)
+            .await
+            .unwrap()
+            .is_none(),
+        "the pause holds"
+    );
+    let paused = task(&hub, created.id).await;
+    assert_eq!(paused.status, TaskStatus::WaitingOnYou);
+    assert!(
+        paused
+            .waiting_reason
+            .unwrap()
+            .starts_with(LEASE_PAUSE_REASON)
+    );
+    assert_eq!(task_results(&hub, &general).await.len(), 1);
+    assert!(hub.expire_leases(now, LEASE_TTL).await.unwrap().is_empty());
+    assert!(
+        hub.grant_lease(created.lane_id, a, now, LEASE_TTL)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1900,7 +1972,7 @@ async fn only_a_running_task_s_own_lane_finishes_it_under_its_current_lease() {
     );
 
     let (lease, _) = run_pending(&hub, created.lane_id, a, T0).await;
-    hub.expire_leases(T0 + LEASE_TTL).await.unwrap();
+    hub.expire_leases(T0 + LEASE_TTL, LEASE_TTL).await.unwrap();
     let stale = hub.finish_task(&lease, &result).await;
     assert!(
         matches!(stale, Err(StoreError::StaleLease { .. })),
@@ -3099,7 +3171,7 @@ async fn a_repeated_send_is_handed_to_the_run_that_commits() {
     let first = hub.enqueue(&send(&crashed)).await.unwrap();
     assert_eq!(first.run_id, Some(crashed.id));
     let later = T0 + LEASE_TTL;
-    hub.expire_leases(later).await.unwrap();
+    hub.expire_leases(later, LEASE_TTL).await.unwrap();
 
     // The run that retries repeats the send: no new row, and the row is now its own.
     let (lease, retried) = run_pending(&hub, lane, a, later).await;

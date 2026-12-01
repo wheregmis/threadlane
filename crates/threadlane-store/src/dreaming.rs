@@ -48,11 +48,11 @@ fn end_reason(status: &str, error: Option<&str>) -> Option<(&'static str, &'stat
         "abandoned" if error == "stopped by the user" => ("stopped_by_user", "stopped by the user"),
         "abandoned" if error == crate::inbox::LEASE_TIMED_OUT => (
             "lease_timed_out",
-            "the run's lease timed out with no heartbeat from its host",
+            "the run's lease timed out while its host was still online but not renewing it",
         ),
         "abandoned" if error == crate::inbox::LEASE_HOST_STOPPED => (
             "lease_host_stopped",
-            "the run's lease ended because its host went offline or stopped",
+            "the run's lease ended because its host went offline or stopped reporting in",
         ),
         "abandoned" if error == crate::inbox::LEASE_RELEASED => (
             "lease_released",
