@@ -58,6 +58,18 @@ pub const UNATTACHED_REPO_REASON: &str = "target repo not attached: ";
 /// left nothing to wake it: no decision, timer or event.
 pub const UNWOKEN_REASON: &str = "ended without finishing and nothing is set to wake it";
 
+/// The start of the `waiting_reason` of a task its agent finished as
+/// blocked (#801); the agent's reason follows.
+pub const BLOCKED_FINISH_REASON: &str = "Blocked, waiting on you: ";
+
+/// How many changes-requested review rounds in a row on the same commits
+/// (or, with no repository, on none) pause the task for the owner (#801).
+pub const MAX_EMPTY_REVIEW_ROUNDS: usize = 3;
+
+/// The start of the `waiting_reason` of a task paused after
+/// [`MAX_EMPTY_REVIEW_ROUNDS`] such rounds.
+pub const REVIEW_PAUSE_REASON: &str = "Paused for you: ";
+
 /// One DB-backed page of agent-visible tasks, including counts for empty pages.
 #[derive(Debug)]
 pub struct TaskListPage {
@@ -297,6 +309,60 @@ pub(crate) async fn transition(
     )
     .await?;
     Ok(())
+}
+
+/// Whether the owner or the lead left the task's lane more to do: an
+/// owner's message or a lead wake still pending.
+pub(crate) async fn more_work(conn: &Connection, task: &Task) -> StoreResult<bool> {
+    Ok(query_opt(
+        conn,
+        "SELECT 1 FROM events WHERE lane_id = ?1 AND status = 'pending'
+        AND ((kind = 'user_message' AND trust = 'user') OR source = ?2) LIMIT 1",
+        params![task.lane_id.get(), TASK_WAKE_SOURCE],
+        |row| Cols(row).i64(0),
+    )
+    .await?
+    .is_some())
+}
+
+/// Stops `task` for the owner with `reason` (#801): it waits on you, with no
+/// result, until a message or a lead wake queues it again, and its lead lane
+/// is told once under `key`.
+pub(crate) async fn pause_for_owner(
+    conn: &Connection,
+    task: &Task,
+    reason: &str,
+    key: String,
+    extra: Json,
+    now: Timestamp,
+) -> StoreResult<()> {
+    transition(conn, task, TaskStatus::WaitingOnYou).await?;
+    exec(
+        conn,
+        "UPDATE tasks SET result = NULL, waiting_reason = ?2 WHERE id = ?1",
+        params![task.id.get(), reason],
+    )
+    .await?;
+    let mut payload = json!({
+        "task_id": task.id,
+        "task": task.id.to_string(),
+        "title": task.title,
+        "status": TaskStatus::WaitingOnYou,
+        "reason": reason,
+    });
+    if let (Json::Object(payload), Json::Object(extra)) = (&mut payload, extra) {
+        payload.extend(extra);
+    }
+    tell_lead(conn, task, key, payload, now).await
+}
+
+/// The reason a task its agent finished as blocked waits on you.
+fn blocked_reason(summary: &str) -> String {
+    format!(
+        "{BLOCKED_FINISH_REASON}{}. Fix what blocks it, then send the task a message to \
+         resume it, or cancel it",
+        summary.trim().trim_end_matches('.')
+    )
 }
 
 /// Queues another implementation run and clears the previous result.
@@ -839,6 +905,28 @@ pub(crate) async fn on_run_committed(
     if task_review::submitted(conn, task.id, run_id).await? {
         return task_review::start_review(conn, &task, run_id, now).await;
     }
+    if let Some(summary) = task
+        .result
+        .as_ref()
+        .filter(|result| result["blocked"] == true)
+        .map(|result| result["summary"].as_str().unwrap_or_default().to_owned())
+    {
+        // Nothing to review: the owner unblocks it, unless they or the lead
+        // already left it more to do (#801).
+        if more_work(conn, &task).await? {
+            return requeue_after_result(conn, &task).await;
+        }
+        let reason = blocked_reason(&summary);
+        return pause_for_owner(
+            conn,
+            &task,
+            &reason,
+            format!("blocked:{}", run_id.get()),
+            json!({"blocked": true, "summary": summary}),
+            now,
+        )
+        .await;
+    }
     if task.result.is_some() {
         let wake = query_opt(
             conn,
@@ -1032,7 +1120,13 @@ pub(crate) async fn on_event_inserted(conn: &Connection, lane_id: LaneId) -> Sto
         ],
     )
     .await?;
-    if pending_decision(conn, lane_id).await?.is_none() {
+    // An owner pause (#801) ends only on an owner message or a lead wake,
+    // not on any event, such as a stale follow-up timer.
+    let paused = match task_of_lane(conn, lane_id).await? {
+        Some(task) if is_owner_pause(&task) => !more_work(conn, &task).await?,
+        _ => false,
+    };
+    if !paused && pending_decision(conn, lane_id).await?.is_none() {
         exec(
             conn,
             "UPDATE tasks SET status = ?1, waiting_reason = NULL WHERE lane_id = ?2 AND status = ?3",
@@ -1218,6 +1312,13 @@ pub(crate) async fn check_eligible(
                 None => Some("Waiting for a Reviewer".to_owned()),
             }
         }
+        // Paused for you (#801): only a message or a lead wake, which queue
+        // it again, lets it run.
+        Some(task) if paused_for_owner(conn, lane_id).await? => Some(
+            task.waiting_reason
+                .clone()
+                .unwrap_or_else(|| "waiting on you".to_owned()),
+        ),
         Some(task) => match waiting_reason(conn, task, now).await? {
             None if !task.repositories.is_empty() && !gh_login(conn, machine_id).await? => {
                 Some(NO_GH_REASON.to_owned())
@@ -1253,7 +1354,32 @@ pub(crate) async fn check_eligible(
     Ok((reason.is_none(), changed))
 }
 
+/// Whether the task of `lane` is paused for you (#801): waiting on you with
+/// no decision pending, so only a message or a lead wake, which queue it
+/// again, lets it run.
+async fn paused_for_owner(conn: &Connection, lane: LaneId) -> StoreResult<bool> {
+    Ok(task_of_lane(conn, lane)
+        .await?
+        .is_some_and(|task| is_owner_pause(&task))
+        && pending_decision(conn, lane).await?.is_none())
+}
+
+/// Whether `task` waits on you because it was paused for the owner (#801),
+/// a blocked finish or a capped review loop, not on a decision.
+fn is_owner_pause(task: &Task) -> bool {
+    task.status == TaskStatus::WaitingOnYou
+        && task.waiting_reason.as_deref().is_some_and(|reason| {
+            reason.starts_with(BLOCKED_FINISH_REASON) || reason.starts_with(REVIEW_PAUSE_REASON)
+        })
+}
+
 impl HubDb {
+    /// Whether the task of `lane` is paused for you, so a lease it already
+    /// holds must not start another run (#801).
+    pub async fn task_paused_for_owner(&self, lane: LaneId) -> StoreResult<bool> {
+        paused_for_owner(&self.db.reader()?, lane).await
+    }
+
     /// Rechecks review eligibility if the Engineer handed over under an existing lease.
     pub async fn review_can_start(&self, lease: &Lease, now: Timestamp) -> StoreResult<bool> {
         let tx = self.db.begin().await?;
