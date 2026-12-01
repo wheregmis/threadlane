@@ -3885,6 +3885,76 @@ async fn a_task_finished_as_blocked_skips_review_and_waits_for_the_owner() {
 }
 
 #[tokio::test]
+async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
+    let (hub, created) = unattached_review_task().await;
+    let id = created.id.to_string();
+    let (lease, run) = begin_task_run(&hub, &created).await;
+    write_progress(&hub, &lease, &run, &id).await;
+    let submitted = call(
+        &hub,
+        &lease,
+        &run,
+        "f1",
+        FINISH_TASK,
+        json!({"summary": "Fixed"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["submitted_for_review"], true, "{submitted}");
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    let submitted = task(&hub, &id).await;
+    assert_eq!(submitted.status, TaskStatus::InReview);
+
+    // Each review run's lease ends before it finishes.
+    let cap = threadlane_store::MAX_LEASE_ENDINGS;
+    for ending in 1..=cap {
+        let review = if ending == 1 {
+            let Begin::Run(review) = hub.link.begin_run(&lease).await.unwrap() else {
+                panic!("the review never started");
+            };
+            *review
+        } else {
+            begin_task_run(&hub, &created).await.1
+        };
+        assert!(review.review.is_some(), "ending {ending}");
+        hub.clock.advance(PAST_LEASE);
+        hub.core.sweep_once().await.unwrap();
+    }
+
+    // The review stops retrying, keeps the submitted result, and says why once.
+    let paused = task(&hub, &id).await;
+    assert_eq!(paused.status, TaskStatus::InReview);
+    assert_eq!(paused.result, submitted.result);
+    let reason = paused.waiting_reason.clone().unwrap();
+    assert!(
+        reason.starts_with(threadlane_store::LEASE_PAUSE_REASON)
+            && reason.contains(&format!("{cap} runs in a row")),
+        "{reason}"
+    );
+    while let Some(lane) = hub.db.ready_lanes(hub.clock.now()).await.unwrap().first() {
+        assert_ne!(*lane, paused.lane_id, "a paused review must not run");
+        let (lease, run) = begin(&*hub.link).await;
+        finish_run(&hub, &lease, &run).await;
+    }
+    let told: Vec<_> = task_results(&hub)
+        .await
+        .into_iter()
+        .filter(|event| event.payload.get("lease_endings").is_some())
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["lease_endings"], cap);
+
+    // Your message resumes the review.
+    message_task(&hub, &created, "m-resume", "Host fixed; go on").await;
+    let (lease, review) = begin_task_run(&hub, &created).await;
+    assert!(review.review.is_some());
+    hub.link
+        .complete(&lease, review.run_id, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn changes_requested_rounds_without_new_commits_pause_the_task_for_the_owner() {
     let (hub, created) = unattached_review_task().await;
     let id = created.id.to_string();

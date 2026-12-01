@@ -17,7 +17,9 @@ use turso::{Connection, Row};
 
 use crate::HubDb;
 use crate::db::{exec, query_all, query_one, query_opt};
-use crate::inbox::{EVENT_FIELDS, check_lease, check_running, decode_event, reclaim_lane};
+use crate::inbox::{
+    EVENT_FIELDS, LeaseEnd, check_lease, check_running, decode_event, reclaim_lane,
+};
 use crate::outbox::{enqueue_in, enqueue_lead_reply_in};
 use crate::row::{Cols, json_text, opt_raw, params};
 use crate::task;
@@ -817,7 +819,7 @@ impl HubDb {
                 ));
             }
         }
-        reclaim_lane(conn, lease.lane_id, now).await?;
+        reclaim_lane(conn, lease.lane_id, LeaseEnd::Released, now).await?;
         tx.commit().await
     }
 }
