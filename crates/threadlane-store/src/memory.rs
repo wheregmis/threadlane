@@ -279,9 +279,9 @@ pub const TASK_MEMORY_CHANGE_CHARS: i64 = 50_000;
 
 impl HubDb {
     /// The memory files `task`'s runs changed (left as they found them is
-    /// no change), in path order, leaving out what
-    /// its Reviewers wrote: a review round sees only the implementation's
-    /// changes.
+    /// no change), in path order, leaving out what its Reviewers wrote in
+    /// their review rounds: a review round sees only the implementation's
+    /// changes, whichever agent made them.
     pub async fn task_memory_changes(&self, task: TaskId) -> StoreResult<Vec<TaskMemoryChange>> {
         let conn = self.db.reader()?;
         // Only each path's first and last task-written versions matter, so
@@ -295,8 +295,17 @@ impl HubDb {
                  JOIN runs r ON r.id = v.written_by_run
                  JOIN lanes l ON l.id = r.lane_id
                  WHERE l.task_id = ?1
-                   AND (r.agent_id IS NULL
-                        OR r.agent_id NOT IN (SELECT reviewer FROM task_reviews WHERE task_id = ?1))
+                   -- Not a run of a review round: its Reviewer's runs after the
+                   -- submission, until another agent's run ends the round. The
+                   -- same agent's runs as the task's implementer still count.
+                   AND NOT EXISTS (
+                       SELECT 1 FROM task_reviews w
+                       WHERE w.task_id = ?1 AND w.reviewer = r.agent_id
+                         AND r.id > w.submission_run
+                         AND NOT EXISTS (
+                             SELECT 1 FROM runs o
+                             WHERE o.lane_id = r.lane_id AND o.id > w.submission_run
+                               AND o.id < r.id AND o.agent_id IS NOT w.reviewer))
                  GROUP BY v.path
              )
              SELECT w.path,
