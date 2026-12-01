@@ -66,7 +66,15 @@ pub(crate) fn section(changes: &[(String, TaskMemoryChange)]) -> String {
             (Some(_), None) => "deleted",
             _ => "edited",
         };
-        let _ = writeln!(out, "--- {name} ({state})");
+        let _ = writeln!(
+            out,
+            "--- {name} ({state}{})",
+            if change.cut {
+                ", too long: only its start is compared"
+            } else {
+                ""
+            }
+        );
         let diff = line_diff(
             change.before.as_deref().unwrap_or(""),
             change.after.as_deref().unwrap_or(""),
@@ -186,6 +194,7 @@ mod tests {
             path: path.into(),
             before: before.map(Into::into),
             after: after.map(Into::into),
+            cut: false,
         }
     }
 
@@ -243,6 +252,19 @@ mod tests {
         assert!(text.contains("[diff cut; removed lines beyond this point are not shown"));
         assert!(text.contains("removed lines and deleted files are shown only here"));
         assert!(text.len() < FILE_BUDGET + 600);
+    }
+
+    #[test]
+    fn a_note_read_only_in_part_says_so() {
+        let mut big = change("projects/1/notes/big.md", None, Some("start\n"));
+        big.cut = true;
+        let text = section(&[("project/notes/big.md".to_owned(), big)]);
+        assert!(
+            text.contains(
+                "--- project/notes/big.md (created, too long: only its start is compared)\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

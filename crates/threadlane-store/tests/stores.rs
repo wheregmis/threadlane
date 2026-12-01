@@ -4298,15 +4298,43 @@ async fn a_task_s_memory_changes_run_from_before_its_first_write_to_its_last() {
         .await
         .unwrap()
         .into_iter()
-        .map(|c| (c.path, c.before, c.after))
+        .map(|c| (c.path, c.before, c.after, c.cut))
         .collect();
     let s = |text: &str| Some(text.to_owned());
     assert_eq!(
         changes,
         vec![
-            (edited.to_owned(), s("v1"), s("v4")),
-            (gone.to_owned(), s("old"), None),
-            (made.to_owned(), None, s("new")),
+            (edited.to_owned(), s("v1"), s("v4"), false),
+            (gone.to_owned(), s("old"), None, false),
+            (made.to_owned(), None, s("new"), false),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_giant_note_s_change_is_read_only_up_to_the_cap() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "big", vec![]))
+        .await
+        .unwrap();
+    let path = "projects/1/repos/big.md";
+    let cap = usize::try_from(threadlane_store::TASK_MEMORY_CHANGE_CHARS).unwrap();
+    let (lease, run) = run_pending(&hub, created.lane_id, a, T0).await;
+    let by = MemoryAuthor {
+        expected_version: None,
+        lease,
+        run_id: run.id,
+        call_key: "c1".into(),
+        at: T0,
+    };
+    hub.write(&by, path, &"é".repeat(cap + 10)).await.unwrap();
+    let changes = hub.task_memory_changes(created.id).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].cut);
+    assert_eq!(changes[0].before, None);
+    assert_eq!(changes[0].after.as_deref(), Some("é".repeat(cap).as_str()));
 }

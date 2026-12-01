@@ -265,9 +265,17 @@ async fn write_owner_in(
 pub struct TaskMemoryChange {
     /// The stored path, as `projects/<id>/…` or `space/…`.
     pub path: String,
+    /// At most [`TASK_MEMORY_CHANGE_CHARS`] characters of each side.
     pub before: Option<String>,
     pub after: Option<String>,
+    /// Whether either side was longer and so was cut short.
+    pub cut: bool,
 }
+
+/// Characters of each side of a [`TaskMemoryChange`] read from the
+/// database: a note has no write budget, so a giant one is never loaded
+/// whole just to show a few thousand characters of its diff (#811).
+pub const TASK_MEMORY_CHANGE_CHARS: i64 = 50_000;
 
 impl HubDb {
     /// The memory files `task`'s runs wrote, in path order, leaving out what
@@ -291,19 +299,23 @@ impl HubDb {
                  GROUP BY v.path
              )
              SELECT w.path,
-                    (SELECT CASE WHEN b.deleted THEN NULL ELSE b.content END
+                    (SELECT CASE WHEN b.deleted THEN NULL ELSE substr(b.content, 1, ?2) END
                      FROM memory_versions b WHERE b.path = w.path AND b.version = w.first - 1),
-                    (SELECT CASE WHEN a.deleted THEN NULL ELSE a.content END
-                     FROM memory_versions a WHERE a.path = w.path AND a.version = w.last)
+                    (SELECT CASE WHEN a.deleted THEN NULL ELSE substr(a.content, 1, ?2) END
+                     FROM memory_versions a WHERE a.path = w.path AND a.version = w.last),
+                    EXISTS (SELECT 1 FROM memory_versions x
+                            WHERE x.path = w.path AND x.version IN (w.first - 1, w.last)
+                              AND NOT x.deleted AND length(x.content) > ?2)
              FROM written w
              ORDER BY w.path",
-            params![task.get()],
+            params![task.get(), TASK_MEMORY_CHANGE_CHARS],
             |row| {
                 let c = Cols(row);
                 Ok(TaskMemoryChange {
                     path: c.text(0)?,
                     before: c.opt_text(1)?,
                     after: c.opt_text(2)?,
+                    cut: c.bool(3)?,
                 })
             },
         )

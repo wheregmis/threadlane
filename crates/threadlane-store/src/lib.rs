@@ -44,7 +44,7 @@ use crate::row::{Cols, json_text, params};
 
 pub use crate::decision::NO_RESPONSE;
 pub use crate::inbox::{LEASE_HOST_STOPPED, LEASE_RELEASED, LEASE_TIMED_OUT};
-pub use crate::memory::TaskMemoryChange;
+pub use crate::memory::{TASK_MEMORY_CHANGE_CHARS, TaskMemoryChange};
 pub use crate::migrate::SCHEMA_VERSION;
 pub use crate::pruning::{TaskPruningPolicy, TaskPruningReport};
 pub use crate::task::{
