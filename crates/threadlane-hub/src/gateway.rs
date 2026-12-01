@@ -321,8 +321,25 @@ impl LocalLink {
             }
             (None, None) => inner.tools.execute(&context, tool, arguments.clone()).await,
             (Some(asked), _) => {
-                self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
-                    .await
+                if dream.is_none()
+                    && tool == threadlane_core::forge::GITHUB_CLI
+                    && matches!(asked, Asked::Default)
+                    && crate::publish::read_only_gh(arguments)
+                {
+                    match crate::publish::gh_cli_read(db, inner.github.as_deref(), &lane, arguments)
+                        .await
+                    {
+                        Ok(Some(result)) => Ok(result),
+                        Ok(None) => {
+                            self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
+                        .await
+                }
             }
         };
         let record = match &outcome {

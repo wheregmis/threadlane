@@ -2023,3 +2023,75 @@ async fn on_request_github_cli_always_saves_per_call_tier_and_settles_matching_c
     assert!(decision(&hub, 2).await.approved());
     assert!(hub.db.open_decisions().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn sync_read_only_github_cli_returns_inline_without_decision() {
+    let (hub, github, _reviewer) = reviewing_hub().await;
+    hub.hello().await;
+    let general = hub.general().await;
+    let engineer = hub
+        .db
+        .agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.name == "Engineer")
+        .unwrap();
+    let widgets = widgets_in(&hub, general.id, engineer.id, WIDGETS).await;
+    github.set_gh_cli_read(
+        "acme/widgets",
+        &["issue", "list"],
+        Ok("#801 Fix permissions\n"),
+    );
+
+    // Lead lane: synchronous inline return, zero decisions opened.
+    hub.send("m-1", "list issues").await;
+    let (lead_lease, lead_run) = begin(&*hub.link).await;
+    let lead_out = call(
+        &hub,
+        &lead_lease,
+        &lead_run,
+        "gh-lead",
+        threadlane_core::forge::GITHUB_CLI,
+        &json!({ "repository": "widgets", "args": ["issue", "list"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lead_out["output"], "#801 Fix permissions\n");
+    assert!(
+        lead_out["trust"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("external")),
+        "{lead_out}"
+    );
+    assert!(
+        hub.db
+            .lane_decisions(lead_lease.lane_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Task lane: synchronous inline return, zero decisions opened.
+    let task = widgets_task(&hub, general.id, engineer.id, widgets, TaskOrigin::User).await;
+    let _ = task;
+    let (task_lease, task_run) = begin(&*hub.link).await;
+    let task_out = call(
+        &hub,
+        &task_lease,
+        &task_run,
+        "gh-task",
+        threadlane_core::forge::GITHUB_CLI,
+        &json!({ "repository": "widgets", "args": ["issue", "list"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(task_out["output"], "#801 Fix permissions\n");
+    assert!(
+        hub.db
+            .lane_decisions(task_lease.lane_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

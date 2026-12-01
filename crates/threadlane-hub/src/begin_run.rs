@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value as Json;
-use threadlane_core::backend::{DENY_RULES, NativeSession, free_backends};
+use threadlane_core::backend::{NativeSession, deny_rules_for_run, free_backends};
 use threadlane_core::github::{normalize_remote, pull_request_number};
 use threadlane_core::ids::{AgentId, EventId, SessionId};
 use threadlane_core::link::{Begin, LinkError, PullRequestReview, RunAssignment, RunReview};
@@ -608,7 +608,7 @@ impl LocalLink {
             remove_builtin_tools: lane.kind == LaneKind::Lead,
             deny_rules: match lane.kind {
                 LaneKind::Lead => Vec::new(),
-                LaneKind::Task => DENY_RULES.iter().map(|rule| (*rule).to_owned()).collect(),
+                LaneKind::Task => deny_rules_for_run(mode, tainted),
             },
             wall_time_limit: inner.settings.wall_time_limit,
             max_turns: inner.settings.max_turns,

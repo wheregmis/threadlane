@@ -2184,15 +2184,12 @@ async fn a_task_names_repositories_registered_in_its_project_and_runs_with_the_d
     assert!(!task_run.remove_builtin_tools, "full access");
     assert_eq!(
         task_run.deny_rules,
-        threadlane_core::backend::DENY_RULES
-            .iter()
-            .map(|rule| (*rule).to_owned())
-            .collect::<Vec<_>>()
+        threadlane_core::backend::deny_rules_for_mode(Mode::OnRequest)
     );
     assert!(
         task_run
             .appended_instructions
-            .contains("Do not run git push or a gh command that changes GitHub yourself"),
+            .contains("direct git push and gh pr create are blocked"),
         "layer 3"
     );
 
