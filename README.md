@@ -207,7 +207,16 @@ gh = "gh"             # the gh the GitHub source and the runner run; path or nam
 A task's worktrees are removed once it has ended, unless one holds
 uncommitted changes or commits on no remote branch; its branch stays. Kept
 worktrees are checked again every `worktree_cleanup_days` (under `[runs]`,
-three by default), and `0` keeps them all.
+three by default), and `0` keeps them all. To keep ended tasks' worktrees
+around for a while to look at, set `worktree_retention_days` (`0` by default:
+removed at the next sweep). Task pruning by age or count also waits out the
+retention for a task with repositories, since pruning removes its worktrees.
+
+When the disk holding the worktrees has less than `low_disk_space_mb` free
+(5120 by default, `0` never checks), you get one notice, ended tasks'
+worktrees are removed without waiting for their retention, and you get
+another notice once space is back. A run whose setup fails for lack of space
+says "the disk is full" first, apart from other setup errors.
 
 `[log]`, the rest of `[timing]`, and `[runs]` are described in
 `crates/threadlane-hub/src/config.rs`.

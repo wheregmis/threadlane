@@ -21,6 +21,10 @@ use crate::session::NOTICE_CHANNEL;
 /// `system:account:<n>:resumed`, for the n-th time the space was blocked.
 pub(crate) const ACCOUNT_NOTICE: &str = "system:account:";
 
+/// Key prefix of the low disk space notices (#803), as [`ACCOUNT_NOTICE`]:
+/// `system:disk:<n>:blocked` when space runs low, `:resumed` when it is back.
+pub(crate) const DISK_NOTICE: &str = "system:disk:";
+
 pub(crate) const OUTBOX_FIELDS: &str =
     "id, project_id, lane_id, session_id, run_id, tool_call_id, kind,
     decision_id, channel, body, urgency, status, not_before, attempts, channel_message_id,
@@ -263,68 +267,29 @@ impl OutboxStore for HubDb {
         body: &Json,
         now: Timestamp,
     ) -> StoreResult<Option<OutboxMessage>> {
-        let upper = format!("{ACCOUNT_NOTICE}\u{10ffff}");
-        let parse_last = |last: Option<String>| -> StoreResult<(u64, bool)> {
-            match last {
-                None => Ok((0, false)),
-                Some(key) => {
-                    let rest = key.strip_prefix(ACCOUNT_NOTICE).unwrap_or_default();
-                    let (episode, state) = rest.split_once(':').unwrap_or_default();
-                    let episode: u64 = episode
-                        .parse()
-                        .map_err(|_| StoreError::Corrupt(format!("account notice key {key:?}")))?;
-                    Ok((episode, state == "blocked"))
-                }
-            }
-        };
-        let fast_last: Option<String> = query_opt(
+        self.episode_notice(ACCOUNT_NOTICE, blocked, body, now)
+            .await
+    }
+
+    async fn disk_notice(
+        &self,
+        low: bool,
+        body: &Json,
+        now: Timestamp,
+    ) -> StoreResult<Option<OutboxMessage>> {
+        self.episode_notice(DISK_NOTICE, low, body, now).await
+    }
+
+    async fn disk_low_noticed(&self) -> StoreResult<bool> {
+        let upper = format!("{DISK_NOTICE}\u{10ffff}");
+        let last: Option<String> = query_opt(
             &self.db.reader()?,
             "SELECT tool_call_id FROM outbox WHERE tool_call_id >= ?1 AND tool_call_id < ?2 ORDER BY id DESC LIMIT 1",
-            params![ACCOUNT_NOTICE, upper.as_str()],
+            params![DISK_NOTICE, upper.as_str()],
             |row| Cols(row).text(0),
         )
         .await?;
-        let (_, fast_was_blocked) = parse_last(fast_last)?;
-        if blocked == fast_was_blocked {
-            return Ok(None);
-        }
-        let tx = self.db.begin().await?;
-        let last: Option<String> = query_opt(
-            tx.conn(),
-            "SELECT tool_call_id FROM outbox WHERE tool_call_id >= ?1 AND tool_call_id < ?2 ORDER BY id DESC LIMIT 1",
-            params![ACCOUNT_NOTICE, upper.as_str()],
-            |row| Cols(row).text(0),
-        )
-        .await?;
-        let (episode, was_blocked) = parse_last(last)?;
-        let key = match (blocked, was_blocked) {
-            (true, false) => format!("{ACCOUNT_NOTICE}{}:blocked", episode + 1),
-            (false, true) => format!("{ACCOUNT_NOTICE}{episode}:resumed"),
-            _ => {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-        };
-        let queued = enqueue_in(
-            tx.conn(),
-            &NewOutboxMessage {
-                project_id: None,
-                lane_id: None,
-                session_id: None,
-                run_id: None,
-                tool_call_id: Some(key),
-                kind: OutboxKind::SystemNotice,
-                decision_id: None,
-                channel: NOTICE_CHANNEL.to_owned(),
-                body: body.clone(),
-                urgency: Urgency::High,
-                not_before: None,
-                created_at: now,
-            },
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(Some(queued))
+        Ok(last.is_some_and(|key| key.ends_with(":blocked")))
     }
 
     async fn delivered_after(
@@ -653,5 +618,81 @@ impl HubDb {
         }
         tx.commit().await?;
         Ok(origin.map(|(_, lane, _)| lane))
+    }
+}
+
+impl HubDb {
+    /// Queues a system notice for one change of a two-state condition
+    /// keyed by `prefix`: `<prefix><n>:blocked` the n-th time it starts,
+    /// then `<prefix><n>:resumed`. `None` when the last one already said so.
+    async fn episode_notice(
+        &self,
+        prefix: &str,
+        blocked: bool,
+        body: &Json,
+        now: Timestamp,
+    ) -> StoreResult<Option<OutboxMessage>> {
+        let upper = format!("{prefix}\u{10ffff}");
+        let parse_last = |last: Option<String>| -> StoreResult<(u64, bool)> {
+            match last {
+                None => Ok((0, false)),
+                Some(key) => {
+                    let rest = key.strip_prefix(prefix).unwrap_or_default();
+                    let (episode, state) = rest.split_once(':').unwrap_or_default();
+                    let episode: u64 = episode
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt(format!("notice key {key:?}")))?;
+                    Ok((episode, state == "blocked"))
+                }
+            }
+        };
+        let fast_last: Option<String> = query_opt(
+            &self.db.reader()?,
+            "SELECT tool_call_id FROM outbox WHERE tool_call_id >= ?1 AND tool_call_id < ?2 ORDER BY id DESC LIMIT 1",
+            params![prefix, upper.as_str()],
+            |row| Cols(row).text(0),
+        )
+        .await?;
+        let (_, fast_was_blocked) = parse_last(fast_last)?;
+        if blocked == fast_was_blocked {
+            return Ok(None);
+        }
+        let tx = self.db.begin().await?;
+        let last: Option<String> = query_opt(
+            tx.conn(),
+            "SELECT tool_call_id FROM outbox WHERE tool_call_id >= ?1 AND tool_call_id < ?2 ORDER BY id DESC LIMIT 1",
+            params![prefix, upper.as_str()],
+            |row| Cols(row).text(0),
+        )
+        .await?;
+        let (episode, was_blocked) = parse_last(last)?;
+        let key = match (blocked, was_blocked) {
+            (true, false) => format!("{prefix}{}:blocked", episode + 1),
+            (false, true) => format!("{prefix}{episode}:resumed"),
+            _ => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        };
+        let queued = enqueue_in(
+            tx.conn(),
+            &NewOutboxMessage {
+                project_id: None,
+                lane_id: None,
+                session_id: None,
+                run_id: None,
+                tool_call_id: Some(key),
+                kind: OutboxKind::SystemNotice,
+                decision_id: None,
+                channel: NOTICE_CHANNEL.to_owned(),
+                body: body.clone(),
+                urgency: Urgency::High,
+                not_before: None,
+                created_at: now,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(queued))
     }
 }

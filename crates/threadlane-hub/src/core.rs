@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use serde_json::json;
 use threadlane_core::adapters::ChannelAdapter;
 use threadlane_core::client::{HubApi, TaskPullRequest};
 use threadlane_core::github::{GithubSource, PullRequestFile};
@@ -12,11 +14,13 @@ use threadlane_core::ids::{LaneId, MachineId, ProjectId, SessionId, TaskId};
 use threadlane_core::link::HubLink;
 use threadlane_core::model::RunStatus;
 use threadlane_core::runtime::{StepHook, WakeTarget, Waker};
+use threadlane_core::store::OutboxStore;
 use threadlane_core::store::{InboxStore, MachineStore, OrgStore, SessionStore, TaskStore};
 use threadlane_core::time::{Clock, Timestamp};
 use threadlane_core::tools::ToolRegistry;
 use threadlane_core::workspace::{WorkspaceRemoval, Workspaces, task_ref};
 use threadlane_runner::GitWorkspaces;
+use threadlane_runner::disk::format_bytes;
 use threadlane_store::{HubDb, TaskPruningPolicy, TaskPruningReport};
 use threadlane_transport_iroh::{EndpointAddr, Gate};
 
@@ -55,6 +59,10 @@ pub(crate) struct Inner {
     /// Ended tasks whose worktrees were kept, and when.
     pub(crate) kept_worktrees: Arc<tokio::sync::Mutex<HashMap<TaskId, Timestamp>>>,
     pub(crate) last_pruned: Arc<tokio::sync::Mutex<Option<Timestamp>>>,
+    /// Reads the free bytes on the disk holding the workspaces (#803).
+    pub(crate) disk_space: DiskSpace,
+    /// Whether the last disk check found the workspaces' disk low on space.
+    pub(crate) disk_low: Arc<std::sync::atomic::AtomicBool>,
     /// When this hub process started, shown to every run (#652).
     pub(crate) started_at: Timestamp,
     /// Each task's pull requests as GitHub was last read for them.
@@ -66,6 +74,37 @@ pub(crate) struct Inner {
     // shortcut: in memory, so a hub restart resends it once per session, and a run that
     // never reaches the backend still counts as sent; keep it in the database if either costs.
     pub(crate) sent_preferences: Arc<tokio::sync::Mutex<HashMap<SessionId, String>>>,
+}
+
+/// How the hub reads the free bytes on the disk holding a path: the file
+/// system's own count, or a stand-in for tests.
+#[derive(Clone)]
+pub struct DiskSpace(Arc<FreeSpace>);
+
+/// Reads the free bytes on the disk holding a path.
+type FreeSpace = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
+impl DiskSpace {
+    /// Reads free space with `read`.
+    pub fn new(read: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    fn free(&self, path: &Path) -> Option<u64> {
+        (self.0)(path)
+    }
+}
+
+impl Default for DiskSpace {
+    fn default() -> Self {
+        Self::new(threadlane_runner::disk::free_space)
+    }
+}
+
+impl std::fmt::Debug for DiskSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DiskSpace")
+    }
 }
 
 /// Changed files by `(owner/name, number)`, with the head they were read at.
@@ -128,6 +167,8 @@ impl HubCore {
                 project_removal,
                 kept_worktrees: Arc::default(),
                 last_pruned: Arc::default(),
+                disk_space: DiskSpace::default(),
+                disk_low: Arc::default(),
                 pull_status: Arc::default(),
                 pull_files: Arc::default(),
                 sent_preferences: Arc::default(),
@@ -135,6 +176,11 @@ impl HubCore {
             }),
         };
         core.ensure_dreaming().await?;
+        // A restart keeps a low disk low until it clears the recovery
+        // margin; with the check off it is never low.
+        if core.inner.settings.low_disk_space.is_some() && core.inner.db.disk_low_noticed().await? {
+            core.inner.disk_low.store(true, Ordering::Relaxed);
+        }
         Ok(core)
     }
 
@@ -145,6 +191,76 @@ impl HubCore {
             inner.workspace_files = Some(Arc::new(GitWorkspaces::new(root.clone())));
             inner.workspaces = Some(root);
         })
+    }
+
+    /// The same hub, reading free disk space with `disk_space`.
+    #[must_use]
+    pub fn with_disk_space(self, disk_space: DiskSpace) -> Self {
+        self.map_inner(|inner| inner.disk_space = disk_space)
+    }
+
+    /// Checks the free space on the disk holding the task worktrees and
+    /// tells you once when it drops below `low_disk_space`, and once when
+    /// it is back (#803). Recovery needs a quarter more than the threshold,
+    /// so a disk hovering at it does not flap. Returns whether it is low.
+    async fn check_disk_space(&self, now: Timestamp) -> bool {
+        let inner = &self.inner;
+        let (Some(threshold), Some(root)) = (inner.settings.low_disk_space, &inner.workspaces)
+        else {
+            return false;
+        };
+        // The root may not exist yet before the first task; its disk is
+        // the one its parent is on.
+        let Some(free) = root
+            .ancestors()
+            .find_map(|path| inner.disk_space.free(path))
+        else {
+            return inner.disk_low.load(Ordering::Relaxed);
+        };
+        let was_low = inner.disk_low.load(Ordering::Relaxed);
+        let low = if was_low {
+            free < threshold.saturating_add(threshold / 4)
+        } else {
+            free < threshold
+        };
+        inner.disk_low.store(low, Ordering::Relaxed);
+        let text = if low {
+            format!(
+                "The disk holding task worktrees ({}) has only {} free, below the {} warning \
+                 level. New tasks may fail to set up for lack of space. Ended tasks' worktrees \
+                 are now removed without waiting for their retention; ones with uncommitted or \
+                 unpushed work are kept. Free some disk space to be safe.",
+                root.display(),
+                format_bytes(free),
+                format_bytes(threshold)
+            )
+        } else {
+            format!(
+                "The disk holding task worktrees has {} free again.",
+                format_bytes(free)
+            )
+        };
+        if low != was_low {
+            tracing::warn!(
+                free,
+                threshold,
+                low,
+                "disk space for task worktrees changed"
+            );
+        }
+        // The notice must not hold up the cleanup that frees space: on a
+        // full disk the store may not take it. It is sent on a later sweep,
+        // since the store still holds the last state it took.
+        match inner
+            .db
+            .disk_notice(low, &json!({ "text": text }), now)
+            .await
+        {
+            Ok(Some(_)) => inner.wake.wake(WakeTarget::Dispatcher),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, low, "could not queue the disk space notice"),
+        }
+        low
     }
 
     pub(crate) async fn cleanup_project(
@@ -271,7 +387,10 @@ impl HubCore {
     /// in them would be lost (see [`Workspaces::remove_finished`]). A task
     /// whose worktrees were kept is checked again after `worktree_cleanup`,
     /// or sooner when it runs again.
-    async fn remove_idle_worktrees(&self, now: Timestamp) -> Result<(), HubError> {
+    ///
+    /// They are kept `worktree_retention` after the task's last run, unless
+    /// `disk_low`, when every one that can go goes (#803).
+    async fn remove_idle_worktrees(&self, now: Timestamp, disk_low: bool) -> Result<(), HubError> {
         let inner = &self.inner;
         let (Some(recheck), Some(root), Some(files)) = (
             inner.settings.worktree_cleanup,
@@ -310,6 +429,9 @@ impl HubCore {
                 .filter_map(|run| run.ended_at)
                 .max()
                 .unwrap_or(task.created_at);
+            if !disk_low && now.saturating_since(last_run) < inner.settings.worktree_retention {
+                continue;
+            }
             let kept = inner.kept_worktrees.lock().await.get(&id).copied();
             if kept.is_some_and(|kept| kept >= last_run && now.saturating_since(kept) < recheck) {
                 continue;
@@ -355,6 +477,11 @@ impl HubCore {
             max_terminal_per_project: settings.max_terminal_tasks_per_project,
             batch_size: settings.pruning_batch_size,
             ignore_dreaming_barrier: false,
+            // Pruning a task removes its worktrees, so it waits out their
+            // retention too, unless the disk is low (#803).
+            keep_worktrees_since: (!settings.worktree_retention.is_zero()
+                && !self.inner.disk_low.load(Ordering::Relaxed))
+            .then(|| now - settings.worktree_retention),
         };
         let report = self.inner.db.prune_tasks_batch(policy, now).await?;
         if !report.workspace_removals.is_empty()
@@ -426,7 +553,8 @@ impl HubCore {
                 self.cleanup_project(id, &removal).await;
             }
         }
-        self.remove_idle_worktrees(now).await?;
+        let disk_low = self.check_disk_space(now).await;
+        self.remove_idle_worktrees(now, disk_low).await?;
         self.prune_tasks_if_due(now).await?;
         Ok(expired)
     }

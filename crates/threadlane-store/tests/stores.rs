@@ -3388,6 +3388,37 @@ async fn the_account_notices_are_queued_once_per_change() {
 }
 
 #[tokio::test]
+async fn the_disk_notices_are_queued_once_per_change_apart_from_the_account_ones() {
+    let hub = hub().await;
+    let low = json!({ "text": "low" });
+    let back = json!({ "text": "back" });
+    assert!(!hub.disk_low_noticed().await.unwrap());
+    assert!(hub.disk_notice(false, &back, T0).await.unwrap().is_none());
+    hub.account_notice(true, &json!({ "text": "blocked" }), T0)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = hub.disk_notice(true, &low, T0).await.unwrap().unwrap();
+    assert_eq!(first.kind, OutboxKind::SystemNotice);
+    assert_eq!(first.tool_call_id.as_deref(), Some("system:disk:1:blocked"));
+    assert!(hub.disk_notice(true, &low, T0).await.unwrap().is_none());
+    assert!(hub.disk_low_noticed().await.unwrap());
+    let resumed = hub.disk_notice(false, &back, T0).await.unwrap().unwrap();
+    assert_eq!(
+        resumed.tool_call_id.as_deref(),
+        Some("system:disk:1:resumed")
+    );
+    assert!(!hub.disk_low_noticed().await.unwrap());
+    assert!(
+        hub.account_notice(true, &json!({ "text": "blocked" }), T0)
+            .await
+            .unwrap()
+            .is_none(),
+        "the disk notices leave the account notices' state alone"
+    );
+}
+
+#[tokio::test]
 async fn the_client_history_queries_page_from_the_newest() {
     let hub = hub().await;
     let general = hub.general_project().await.unwrap();

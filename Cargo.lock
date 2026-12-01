@@ -9091,6 +9091,7 @@ name = "threadlane-runner"
 version = "0.1.62"
 dependencies = [
  "async-trait",
+ "rustix 1.1.6",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

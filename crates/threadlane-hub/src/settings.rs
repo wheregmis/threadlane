@@ -50,6 +50,15 @@ pub struct HubSettings {
     /// lost; worktrees kept for uncommitted or unpushed work are checked
     /// again after this long. `None` keeps them all.
     pub worktree_cleanup: Option<Duration>,
+    /// How long an ended task's worktrees are kept after its last run
+    /// before they may be removed, so they can still be looked at (#803).
+    /// Ignored while the disk is low on space.
+    pub worktree_retention: Duration,
+    /// Below this many free bytes on the disk holding the task worktrees,
+    /// you are told the disk is low on space and ended tasks' worktrees are
+    /// removed without waiting out `worktree_retention` (#803). `None`
+    /// never checks.
+    pub low_disk_space: Option<u64>,
     /// Terminal tasks older than this have heavy artifacts (journal, tool calls,
     /// checkpoints, progress file) compacted; `None` disables compaction.
     pub task_compaction: Option<Duration>,
@@ -64,6 +73,9 @@ pub struct HubSettings {
     /// Maximum number of tasks compacted or pruned per pass.
     pub pruning_batch_size: usize,
 }
+
+/// The default free space, in MB, below which the disk counts as low.
+pub const DEFAULT_LOW_DISK_SPACE_MB: u64 = 5 * 1024;
 
 impl Default for HubSettings {
     fn default() -> Self {
@@ -85,6 +97,8 @@ impl Default for HubSettings {
             default_models: HashMap::new(),
             decision_expiry: Duration::from_secs(24 * 60 * 60),
             worktree_cleanup: Some(Duration::from_secs(3 * 24 * 60 * 60)),
+            worktree_retention: Duration::ZERO,
+            low_disk_space: Some(DEFAULT_LOW_DISK_SPACE_MB * 1024 * 1024),
             task_compaction: Some(Duration::from_secs(14 * 24 * 60 * 60)),
             task_pruning: Some(Duration::from_secs(90 * 24 * 60 * 60)),
             max_terminal_tasks_per_project: Some(500),

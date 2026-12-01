@@ -7,6 +7,7 @@
 //! more to run and the lane is released. See `docs/milestone-1.md` §3 and §8.
 
 mod config;
+pub mod disk;
 mod error;
 mod forge;
 mod lane;

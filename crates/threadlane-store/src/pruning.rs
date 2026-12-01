@@ -19,7 +19,7 @@ use turso::Connection;
 use crate::HubDb;
 use crate::db::{exec, query_all, query_one};
 use crate::deletion::preserve_floors;
-use crate::row::{Cols, params};
+use crate::row::{Cols, opt_ts, params};
 
 /// Retention policy for one compaction and pruning pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,10 @@ pub struct TaskPruningPolicy {
     pub batch_size: usize,
     /// When `true`, bypass the dreaming-review barrier (for explicit manual pruning).
     pub ignore_dreaming_barrier: bool,
+    /// Never prune a task with repositories whose last activity is at or
+    /// after this cutoff: its worktrees are still within their retention
+    /// (#803). Compaction leaves worktrees alone, so it ignores this.
+    pub keep_worktrees_since: Option<Timestamp>,
 }
 
 /// Counts and workspace cleanups produced by one compaction/pruning pass.
@@ -410,6 +414,7 @@ impl HubDb {
         }
         let batch = i64::try_from(policy.batch_size).unwrap_or(i64::MAX);
         let bypass_dream = i64::from(policy.ignore_dreaming_barrier);
+        let keep_since = opt_ts(policy.keep_worktrees_since);
 
         // Tier 2: compact eligible uncompacted terminal tasks older than compact_before.
         if let Some(cutoff) = policy.compact_before {
@@ -455,10 +460,11 @@ impl HubDb {
                            AND {LAST_ACTIVITY_SQL} < ?1
                            AND {DREAMING_BARRIER_SQL}
                            AND {NO_ACTIVE_DEPENDENTS_SQL}
+                           AND (?4 IS NULL OR t.repositories IN ('', '[]') OR {LAST_ACTIVITY_SQL} < ?4)
                          ORDER BY {LAST_ACTIVITY_SQL} ASC, t.id ASC
                          LIMIT ?2"
                     ),
-                    params![cutoff.as_millis(), batch, bypass_dream],
+                    params![cutoff.as_millis(), batch, bypass_dream, keep_since.clone()],
                     decode_candidate,
                 )
                 .await?;
@@ -508,13 +514,15 @@ impl HubDb {
                                AND {IDLE_TERMINAL_SQL}
                                AND {DREAMING_BARRIER_SQL}
                                AND {NO_ACTIVE_DEPENDENTS_SQL}
+                               AND (?4 IS NULL OR t.repositories IN ('', '[]') OR {LAST_ACTIVITY_SQL} < ?4)
                              ORDER BY {LAST_ACTIVITY_SQL} ASC, t.id ASC
                              LIMIT ?2"
                         ),
                         params![
                             project.get(),
                             i64::try_from(excess).unwrap_or(i64::MAX),
-                            bypass_dream
+                            bypass_dream,
+                            keep_since.clone()
                         ],
                         decode_candidate,
                     )
@@ -698,6 +706,7 @@ mod tests {
                     max_terminal_per_project: None,
                     batch_size: 50,
                     ignore_dreaming_barrier: false,
+                    keep_worktrees_since: None,
                 },
                 now,
             )
@@ -725,6 +734,7 @@ mod tests {
                     max_terminal_per_project: None,
                     batch_size: 50,
                     ignore_dreaming_barrier: false,
+                    keep_worktrees_since: None,
                 },
                 now,
             )
@@ -778,6 +788,7 @@ mod tests {
                     max_terminal_per_project: None,
                     batch_size: 50,
                     ignore_dreaming_barrier: false,
+                    keep_worktrees_since: None,
                 },
                 now,
             )
@@ -810,6 +821,7 @@ mod tests {
                     max_terminal_per_project: None,
                     batch_size: 50,
                     ignore_dreaming_barrier: false,
+                    keep_worktrees_since: None,
                 },
                 now,
             )
@@ -834,6 +846,7 @@ mod tests {
                     max_terminal_per_project: None,
                     batch_size: 50,
                     ignore_dreaming_barrier: true,
+                    keep_worktrees_since: None,
                 },
                 now,
             )
@@ -872,6 +885,7 @@ mod tests {
                     max_terminal_per_project: Some(2),
                     batch_size: 50,
                     ignore_dreaming_barrier: false,
+                    keep_worktrees_since: None,
                 },
                 T0 + DAY * 10,
             )
