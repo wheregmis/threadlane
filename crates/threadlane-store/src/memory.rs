@@ -275,51 +275,39 @@ impl HubDb {
     /// changes.
     pub async fn task_memory_changes(&self, task: TaskId) -> StoreResult<Vec<TaskMemoryChange>> {
         let conn = self.db.reader()?;
-        let written = query_all(
+        // Only each path's first and last task-written versions matter, so
+        // only the version before the first and the last are read: a note
+        // rewritten many times does not load every version (#811).
+        query_all(
             &conn,
-            "SELECT v.path, v.version, v.content, v.deleted FROM memory_versions v
-             JOIN runs r ON r.id = v.written_by_run
-             JOIN lanes l ON l.id = r.lane_id
-             WHERE l.task_id = ?1
-               AND (r.agent_id IS NULL
-                    OR r.agent_id NOT IN (SELECT reviewer FROM task_reviews WHERE task_id = ?1))
-             ORDER BY v.path, v.version",
+            "WITH written AS (
+                 SELECT v.path, MIN(v.version) AS first, MAX(v.version) AS last
+                 FROM memory_versions v
+                 JOIN runs r ON r.id = v.written_by_run
+                 JOIN lanes l ON l.id = r.lane_id
+                 WHERE l.task_id = ?1
+                   AND (r.agent_id IS NULL
+                        OR r.agent_id NOT IN (SELECT reviewer FROM task_reviews WHERE task_id = ?1))
+                 GROUP BY v.path
+             )
+             SELECT w.path,
+                    (SELECT CASE WHEN b.deleted THEN NULL ELSE b.content END
+                     FROM memory_versions b WHERE b.path = w.path AND b.version = w.first - 1),
+                    (SELECT CASE WHEN a.deleted THEN NULL ELSE a.content END
+                     FROM memory_versions a WHERE a.path = w.path AND a.version = w.last)
+             FROM written w
+             ORDER BY w.path",
             params![task.get()],
             |row| {
                 let c = Cols(row);
-                Ok((c.text(0)?, c.i64(1)?, c.text(2)?, c.bool(3)?))
+                Ok(TaskMemoryChange {
+                    path: c.text(0)?,
+                    before: c.opt_text(1)?,
+                    after: c.opt_text(2)?,
+                })
             },
         )
-        .await?;
-        let mut changes: Vec<(TaskMemoryChange, i64)> = Vec::new();
-        for (path, version, content, deleted) in written {
-            let after = (!deleted).then_some(content);
-            match changes.last_mut() {
-                Some((change, _)) if change.path == path => change.after = after,
-                _ => changes.push((
-                    TaskMemoryChange {
-                        path,
-                        before: None,
-                        after,
-                    },
-                    version,
-                )),
-            }
-        }
-        for (change, first) in &mut changes {
-            change.before = query_opt(
-                &conn,
-                "SELECT content, deleted FROM memory_versions WHERE path = ?1 AND version = ?2",
-                params![change.path.as_str(), *first - 1],
-                |row| {
-                    let c = Cols(row);
-                    (!c.bool(1)?).then(|| c.text(0)).transpose()
-                },
-            )
-            .await?
-            .flatten();
-        }
-        Ok(changes.into_iter().map(|(change, _)| change).collect())
+        .await
     }
 
     /// Appends an older version's content as a new version under today's owner write rules.

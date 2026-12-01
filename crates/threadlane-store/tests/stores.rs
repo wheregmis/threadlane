@@ -4066,3 +4066,52 @@ async fn a_task_ended_after_the_grant_refuses_the_run() {
     ));
     assert!(hub.lane_runs(task.lane_id).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_task_s_memory_changes_run_from_before_its_first_write_to_its_last() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "notes", vec![]))
+        .await
+        .unwrap();
+    let edited = "projects/1/repos/edited.md";
+    let gone = "projects/1/repos/gone.md";
+    let made = "projects/1/repos/made.md";
+    hub.write_by_owner(edited, "v1", T0).await.unwrap();
+    hub.write_by_owner(gone, "old", T0).await.unwrap();
+    let (lease, run) = run_pending(&hub, created.lane_id, a, T0).await;
+    let by = MemoryAuthor {
+        expected_version: None,
+        lease,
+        run_id: run.id,
+        call_key: "c1".into(),
+        at: T0,
+    };
+    for (call, text) in [("c1", "v2"), ("c2", "v3"), ("c3", "v4")] {
+        hub.write(&keyed(&by, call), edited, text).await.unwrap();
+    }
+    hub.write(&keyed(&by, "c4"), made, "new").await.unwrap();
+    hub.delete(&keyed(&by, "c5"), gone).await.unwrap();
+    // Written after the task's last write: not part of its change.
+    hub.write_by_owner(edited, "v5", T0).await.unwrap();
+
+    let changes: Vec<_> = hub
+        .task_memory_changes(created.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.path, c.before, c.after))
+        .collect();
+    let s = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        changes,
+        vec![
+            (edited.to_owned(), s("v1"), s("v4")),
+            (gone.to_owned(), s("old"), None),
+            (made.to_owned(), None, s("new")),
+        ]
+    );
+}
