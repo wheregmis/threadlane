@@ -510,15 +510,37 @@ impl GitWorkspaces {
         revision: &str,
     ) -> Result<Option<DiffPreview>, WorkspaceError> {
         let range = format!("{base}...{revision}");
+        // Whether anything changed decides if a review gets a checkout
+        // (#808), so it is asked of Git directly, with NUL-separated names
+        // and submodule changes counted whatever `diff.ignoreSubmodules`
+        // says, not inferred from the parsed numstat.
+        let names = git(
+            Some(worktree),
+            [
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=none",
+                range.as_str(),
+            ],
+        )
+        .await?;
+        if names.is_empty() {
+            return Ok(None);
+        }
         let numstat = git(
             Some(worktree),
-            ["diff", "--numstat", "--no-renames", range.as_str()],
+            [
+                "diff",
+                "--numstat",
+                "--no-renames",
+                "--ignore-submodules=none",
+                range.as_str(),
+            ],
         )
         .await?;
         let files = parse_numstat(&numstat);
-        if files.is_empty() {
-            return Ok(None);
-        }
         let insertions = files.iter().map(|f| f.insertions).sum();
         let deletions = files.iter().map(|f| f.deletions).sum();
         let raw_patch = git(
@@ -528,6 +550,7 @@ impl GitWorkspaces {
                 "--unified=3",
                 "--no-color",
                 "--no-renames",
+                "--ignore-submodules=none",
                 range.as_str(),
             ],
         )
@@ -635,7 +658,8 @@ fn parse_numstat(output: &str) -> Vec<DiffFileStat> {
             let mut parts = line.splitn(3, '\t');
             let added = parts.next()?;
             let removed = parts.next()?;
-            let path = parts.next()?.trim();
+            // Not trimmed: a path may begin or end with spaces, or be one.
+            let path = parts.next()?;
             if path.is_empty() {
                 return None;
             }
