@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use threadlane_core::client::{TaskReply, TaskRequest};
-use threadlane_core::model::{OutboxKind, Task};
+use threadlane_core::model::{NewRepository, OutboxKind, Task};
 use threadlane_core::runtime::NoHooks;
+use threadlane_core::store::{OrgStore, TaskStore};
 use threadlane_hub::{DiskSpace, HubCore, HubSettings};
 
 use crate::common::TestHub;
@@ -19,7 +20,11 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A hub with workspaces under `root` whose disk has `free` bytes free.
 async fn hub(settings: HubSettings, root: &Path, free: &Arc<AtomicU64>) -> TestHub {
-    let hub = TestHub::with(settings, Arc::new(NoHooks)).await;
+    wire(TestHub::with(settings, Arc::new(NoHooks)).await, root, free).await
+}
+
+/// `hub` with workspaces under `root` whose disk has `free` bytes free.
+async fn wire(hub: TestHub, root: &Path, free: &Arc<AtomicU64>) -> TestHub {
     let free = Arc::clone(free);
     let core: HubCore = hub
         .core
@@ -168,4 +173,91 @@ async fn no_threshold_never_checks_the_disk() {
         "the retention holds when the disk is not checked"
     );
     assert!(disk_notices(&hub).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_restarted_hub_keeps_a_low_disk_low_until_it_clears_the_margin() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = Arc::new(AtomicU64::new(GB));
+    let settings = HubSettings {
+        worktree_retention: 30 * DAY,
+        low_disk_space: Some(5 * GB),
+        ..HubSettings::default()
+    };
+    let hub = hub(settings, dir.path(), &free).await;
+    hub.core.sweep_once().await.unwrap();
+    assert_eq!(disk_notices(&hub).await.len(), 1);
+
+    // Back over the threshold but within the margin when the hub restarts.
+    free.store(5 * GB + GB / 2, Ordering::Relaxed);
+    let hub = wire(hub.restart(Arc::new(NoHooks)).await, dir.path(), &free).await;
+    let (_, work) = ended_task(&hub, dir.path(), "after-restart").await;
+    hub.core.sweep_once().await.unwrap();
+    assert_eq!(
+        disk_notices(&hub).await.len(),
+        1,
+        "no recovery notice within the margin"
+    );
+    assert!(!work.exists(), "still low, so the retention is skipped");
+}
+
+#[tokio::test]
+async fn pruning_an_ended_task_waits_out_its_worktrees_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = Arc::new(AtomicU64::new(100 * GB));
+    let settings = HubSettings {
+        worktree_retention: 30 * DAY,
+        max_terminal_tasks_per_project: Some(0),
+        ..HubSettings::default()
+    };
+    let hub = hub(settings, dir.path(), &free).await;
+    hub.dreaming_off(None).await;
+    let general = hub.general().await;
+    hub.db
+        .create_repository(&NewRepository {
+            project_id: general.id,
+            name: "app".to_owned(),
+            remote_url: "/remotes/app.git".to_owned(),
+            default_branch: "main".to_owned(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let TaskReply::Task { task } = hub
+        .api
+        .tasks(TaskRequest::Create {
+            project: None,
+            title: "Fix the page".into(),
+            goal: "The page loads.".into(),
+            agent: "Lead".into(),
+            repositories: vec!["app".into()],
+            depends_on: Vec::new(),
+            playbooks: Vec::new(),
+            client_request_id: "with-repo".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a task");
+    };
+    hub.api
+        .tasks(TaskRequest::Cancel { task: task.id })
+        .await
+        .unwrap();
+    let work = dir.path().join("worktrees").join(task.id.to_string());
+    std::fs::create_dir_all(work.join("app")).unwrap();
+
+    hub.core.sweep_once().await.unwrap();
+    assert!(
+        hub.db.task(task.id).await.unwrap().is_some(),
+        "over the cap but within the retention"
+    );
+    assert!(work.is_dir(), "pruning kept the retained worktrees");
+
+    hub.clock.advance(31 * DAY);
+    hub.core.sweep_once().await.unwrap();
+    assert!(
+        hub.db.task(task.id).await.unwrap().is_none(),
+        "pruned once the retention is over"
+    );
 }

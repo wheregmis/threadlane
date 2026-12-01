@@ -685,6 +685,9 @@ pub trait OutboxStore: Send + Sync {
         body: &Json,
         now: Timestamp,
     ) -> StoreResult<Option<OutboxMessage>>;
+    /// Whether the last disk notice said the disk was low, so a restarted
+    /// hub keeps the recovery margin (#803). `false` with none yet.
+    async fn disk_low_noticed(&self) -> StoreResult<bool>;
     /// Sent messages on a channel with `delivery_seq` greater than `after`,
     /// in delivery order. This is the client's feed (Plan.md §11.2).
     async fn delivered_after(

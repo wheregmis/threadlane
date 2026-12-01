@@ -2103,6 +2103,7 @@ async fn pruned_choices_leave_the_count_so_paging_ends() {
                 max_terminal_per_project: None,
                 batch_size: 50,
                 ignore_dreaming_barrier: true,
+                keep_worktrees_since: None,
             },
             hub.clock.now(),
         )

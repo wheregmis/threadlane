@@ -280,6 +280,18 @@ impl OutboxStore for HubDb {
         self.episode_notice(DISK_NOTICE, low, body, now).await
     }
 
+    async fn disk_low_noticed(&self) -> StoreResult<bool> {
+        let upper = format!("{DISK_NOTICE}\u{10ffff}");
+        let last: Option<String> = query_opt(
+            &self.db.reader()?,
+            "SELECT tool_call_id FROM outbox WHERE tool_call_id >= ?1 AND tool_call_id < ?2 ORDER BY id DESC LIMIT 1",
+            params![DISK_NOTICE, upper.as_str()],
+            |row| Cols(row).text(0),
+        )
+        .await?;
+        Ok(last.is_some_and(|key| key.ends_with(":blocked")))
+    }
+
     async fn delivered_after(
         &self,
         channel: &str,

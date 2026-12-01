@@ -176,6 +176,10 @@ impl HubCore {
             }),
         };
         core.ensure_dreaming().await?;
+        // A restart keeps a low disk low until it clears the recovery margin.
+        if core.inner.db.disk_low_noticed().await? {
+            core.inner.disk_low.store(true, Ordering::Relaxed);
+        }
         Ok(core)
     }
 
@@ -198,11 +202,11 @@ impl HubCore {
     /// tells you once when it drops below `low_disk_space`, and once when
     /// it is back (#803). Recovery needs a quarter more than the threshold,
     /// so a disk hovering at it does not flap. Returns whether it is low.
-    async fn check_disk_space(&self, now: Timestamp) -> Result<bool, HubError> {
+    async fn check_disk_space(&self, now: Timestamp) -> bool {
         let inner = &self.inner;
         let (Some(threshold), Some(root)) = (inner.settings.low_disk_space, &inner.workspaces)
         else {
-            return Ok(false);
+            return false;
         };
         // The root may not exist yet before the first task; its disk is
         // the one its parent is on.
@@ -210,7 +214,7 @@ impl HubCore {
             .ancestors()
             .find_map(|path| inner.disk_space.free(path))
         else {
-            return Ok(inner.disk_low.load(Ordering::Relaxed));
+            return inner.disk_low.load(Ordering::Relaxed);
         };
         let was_low = inner.disk_low.load(Ordering::Relaxed);
         let low = if was_low {
@@ -243,15 +247,19 @@ impl HubCore {
                 "disk space for task worktrees changed"
             );
         }
-        if inner
+        // The notice must not hold up the cleanup that frees space: on a
+        // full disk the store may not take it. It is sent on a later sweep,
+        // since the store still holds the last state it took.
+        match inner
             .db
             .disk_notice(low, &json!({ "text": text }), now)
-            .await?
-            .is_some()
+            .await
         {
-            inner.wake.wake(WakeTarget::Dispatcher);
+            Ok(Some(_)) => inner.wake.wake(WakeTarget::Dispatcher),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, low, "could not queue the disk space notice"),
         }
-        Ok(low)
+        low
     }
 
     pub(crate) async fn cleanup_project(
@@ -468,6 +476,11 @@ impl HubCore {
             max_terminal_per_project: settings.max_terminal_tasks_per_project,
             batch_size: settings.pruning_batch_size,
             ignore_dreaming_barrier: false,
+            // Pruning a task removes its worktrees, so it waits out their
+            // retention too, unless the disk is low (#803).
+            keep_worktrees_since: (!settings.worktree_retention.is_zero()
+                && !self.inner.disk_low.load(Ordering::Relaxed))
+            .then(|| now - settings.worktree_retention),
         };
         let report = self.inner.db.prune_tasks_batch(policy, now).await?;
         if !report.workspace_removals.is_empty()
@@ -539,7 +552,7 @@ impl HubCore {
                 self.cleanup_project(id, &removal).await;
             }
         }
-        let disk_low = self.check_disk_space(now).await?;
+        let disk_low = self.check_disk_space(now).await;
         self.remove_idle_worktrees(now, disk_low).await?;
         self.prune_tasks_if_due(now).await?;
         Ok(expired)

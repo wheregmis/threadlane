@@ -21,13 +21,13 @@ pub fn free_space(path: &Path) -> Option<u64> {
 }
 
 /// Whether an error's text says the disk or the user's quota is full, as
-/// the OS (`ENOSPC`, `EDQUOT`) and `git` word it.
+/// the OS (`ENOSPC`, `EDQUOT`) and `git` word it. Only whole phrases
+/// count: a bare `enospc` can be part of a repository URL in the error.
 #[must_use]
 pub fn is_no_space(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
         "no space left on device",
-        "enospc",
         "disk quota exceeded",
         "not enough space on the disk",
         "no storage space",
@@ -73,11 +73,16 @@ mod tests {
         assert!(is_no_space(
             "workspace: git worktree add failed: fatal: write error: No space left on device"
         ));
-        assert!(is_no_space("error: ENOSPC"));
+        assert!(is_no_space("ENOSPC: no space left on device, write"));
         assert!(is_no_space("Disk quota exceeded (os error 69)"));
         assert!(!is_no_space(
             "workspace: git fetch failed: could not resolve host"
         ));
+        // The word alone is not enough: it can be in a remote's URL.
+        assert!(!is_no_space(
+            "git clone failed: repository 'https://github.com/acme/enospc-tools.git/' not found"
+        ));
+        assert!(!is_no_space("error: ENOSPC"));
     }
 
     #[test]
