@@ -67,6 +67,16 @@ impl LocalLink {
             return Ok(Begin::Idle);
         }
 
+        // A task paused for you runs again only once it is queued (#801).
+        if lane.task_id.is_some()
+            && db
+                .task_paused_for_owner(lane.id)
+                .await
+                .map_err(link_error)?
+        {
+            return Ok(Begin::Idle);
+        }
+
         let review = match lane.task_id {
             Some(id) => db.pending_task_review(id).await.map_err(link_error)?,
             None => None,

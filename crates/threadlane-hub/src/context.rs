@@ -44,7 +44,7 @@ How you work as the lead:
 /// The fixed rules every task agent is given after its own instructions.
 pub const TASK_RULES: &str = "\
 How you work on a task:
-- You work on the one task shown at the top of the prompt. For a recurring failure, consult the project notes index and verify a recorded procedure fits the current symptoms. When it is done, call finish_task with a summary of the result, then end your turn.
+- You work on the one task shown at the top of the prompt. For a recurring failure, consult the project notes index and verify a recorded procedure fits the current symptoms. When it is done, call finish_task with a summary of the result, then end your turn. If you cannot start or do the work, for example because it needs a repository that is not attached, call finish_task with blocked set to true and the reason in summary: the task then waits for the owner instead of going to review.
 - Nothing you write reaches the user. The lead sees your finish_task summary; your final text is only recorded as the reason for what you did.
 - Your run ends when you end your turn. Nothing started in the background survives it and nothing will wake you for it, so run every command in the foreground and wait for it to finish before you go on. To wait for something outside your run, set a follow-up with set_follow_up. To stop for good, call finish_task. Ending your turn with neither leaves the task with nothing to wake it.
 - If the task names repositories, you work in its own worktree of each, on its own branch. The system commits whatever you leave in it onto that branch when your run ends, so your work is never left uncommitted.

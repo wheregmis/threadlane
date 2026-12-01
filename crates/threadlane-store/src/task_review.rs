@@ -19,8 +19,8 @@ use crate::memory::live_in;
 use crate::row::{Cols, json_text, params};
 use crate::session::active_run;
 use crate::task::{
-    TASK_WAKE_SOURCE, complete_result, requeue_after_result, task_of_lane, transition,
-    with_published,
+    MAX_EMPTY_REVIEW_ROUNDS, REVIEW_PAUSE_REASON, complete_result, more_work, pause_for_owner,
+    requeue_after_result, task_of_lane, transition, with_published,
 };
 
 pub const TASK_REVIEW_SOURCE: &str = "task-review";
@@ -333,15 +333,7 @@ pub(crate) async fn finish_review(
         exec(conn, "INSERT INTO github_reviews (submission, pull_url, revision, body) VALUES (?1, ?2, ?3, ?4)",
             params![submission.get(), url.as_str(), commit.as_str(), body.as_str()]).await?;
     }
-    let more_work = query_opt(
-        conn,
-        "SELECT 1 FROM events WHERE lane_id = ?1 AND status = 'pending'
-        AND ((kind = 'user_message' AND trust = 'user') OR source = ?2) LIMIT 1",
-        params![task.lane_id.get(), TASK_WAKE_SOURCE],
-        |row| Cols(row).i64(0),
-    )
-    .await?
-    .is_some();
+    let more_work = more_work(conn, task).await?;
     if verdict == TaskReviewVerdict::Approved && !more_work {
         result["review"] = json!({"reviewer": reviewer, "feedback": feedback, "submission": submission, "run": run});
         let mut reviewed = task.clone();
@@ -355,6 +347,39 @@ pub(crate) async fn finish_review(
         .await?;
         return complete_result(conn, &reviewed, run, now).await;
     }
+    // Rounds that keep requesting changes to the same commits loop without
+    // progress: after the cap the owner decides, unless they or the lead
+    // already left it more to do (#801).
+    let empty = if verdict == TaskReviewVerdict::ChangesRequested && !more_work {
+        empty_rounds(conn, task.id).await?
+    } else {
+        0
+    };
+    if empty >= MAX_EMPTY_REVIEW_ROUNDS {
+        // The feedback waits in the lane for the run that resumes it.
+        review_event(
+            conn,
+            task,
+            format!("feedback:{}", submission.get()),
+            json!({"verdict": verdict, "feedback": feedback, "paused": true}),
+            now,
+        )
+        .await?;
+        let reason = format!(
+            "{REVIEW_PAUSE_REASON}the Reviewer requested changes {empty} times in a row with no \
+             new commits. Read the review feedback, fix what blocks the task (for example, \
+             attach a repository), then send it a message to resume it, or cancel it"
+        );
+        return pause_for_owner(
+            conn,
+            task,
+            &reason,
+            format!("review-pause:{}", submission.get()),
+            json!({"review_rounds": empty, "feedback": feedback}),
+            now,
+        )
+        .await;
+    }
     requeue_after_result(conn, task).await?;
     review_event(
         conn,
@@ -364,6 +389,35 @@ pub(crate) async fn finish_review(
         now,
     )
     .await
+}
+
+/// How many of the task's latest decided review rounds, newest first,
+/// requested changes to the same revisions as the newest, back to the last
+/// round that paused it (#801).
+async fn empty_rounds(conn: &Connection, task: TaskId) -> StoreResult<usize> {
+    let rounds = query_all(
+        conn,
+        "SELECT r.state, r.revisions, EXISTS (SELECT 1 FROM events e
+            WHERE e.source = ?2 AND e.source_event_id = 'feedback:' || r.submission_run
+            AND json_extract(e.payload, '$.paused') = 1)
+        FROM task_reviews r WHERE r.task_id = ?1
+        AND r.state IN ('approved', 'changes_requested') ORDER BY r.submission_run DESC",
+        params![task.get(), TASK_REVIEW_SOURCE],
+        |row| {
+            let c = Cols(row);
+            Ok((c.text(0)?, c.de::<Vec<ReviewRevision>>(1)?, c.bool(2)?))
+        },
+    )
+    .await?;
+    let Some((_, newest, _)) = rounds.first() else {
+        return Ok(0);
+    };
+    Ok(rounds
+        .iter()
+        .take_while(|(state, revisions, paused)| {
+            state == TaskReviewVerdict::ChangesRequested.as_str() && !paused && revisions == newest
+        })
+        .count())
 }
 
 async fn review_event(
