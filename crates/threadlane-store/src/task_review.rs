@@ -129,15 +129,16 @@ impl HubDb {
                 "Write the task's progress file {progress} before submitting for review"
             )));
         }
+        // A repository the task left unchanged has no commit to review, so
+        // the revisions name the changed ones, in the task's order (#808).
+        let mut repositories = task.repositories.iter();
         if !result.is_object()
-            || revisions.len() != task.repositories.len()
-            || revisions
-                .iter()
-                .zip(&task.repositories)
-                .any(|(rev, repo)| rev.repository != *repo || !valid_commit_id(&rev.commit))
+            || revisions.iter().any(|rev| {
+                !valid_commit_id(&rev.commit) || !repositories.any(|repo| *repo == rev.repository)
+            })
         {
             return Err(StoreError::Invalid(
-                "review requires a submitted commit for each task repository".into(),
+                "review requires a submitted commit for each changed task repository".into(),
             ));
         }
         let revisions = json_text(revisions)?;

@@ -467,6 +467,33 @@ async fn the_merge_check_names_the_base_and_the_conflicting_files_and_touches_no
 }
 
 #[tokio::test]
+async fn the_merge_check_marks_a_task_branch_with_no_changes_unchanged() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    s.land_on_main("other.txt", "elsewhere");
+    let untouched = s.check_merge(T1).await;
+    assert!(untouched.unchanged, "{untouched:?}");
+    assert!(untouched.diff.is_none());
+
+    std::fs::write(path.join("new.txt"), "new").unwrap();
+    s.checkpoint(T1).await;
+    let changed = s.check_merge(T1).await;
+    assert!(!changed.unchanged, "{changed:?}");
+}
+
+#[tokio::test]
+async fn a_change_to_a_file_named_with_a_space_is_not_unchanged() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    std::fs::write(path.join(" "), "spaced").unwrap();
+    s.checkpoint(T1).await;
+    let check = s.check_merge(T1).await;
+    assert!(!check.unchanged, "{check:?}");
+    let diff = check.diff.expect("a diff");
+    assert_eq!(diff.files[0].path, " ");
+}
+
+#[tokio::test]
 async fn a_pr_review_whose_base_fetch_fails_is_not_pointed_at_origin_base() {
     let h = Harness::new();
     let mut s = setup();
@@ -1396,4 +1423,35 @@ async fn a_tasks_create_task_carries_the_commits_it_hands_over() {
         "{patch}"
     );
     assert_eq!(forwarded["start_from"], json!({ "app": "finding-2" }));
+}
+
+#[tokio::test]
+async fn a_submodule_change_is_not_unchanged_when_git_ignores_submodules() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    git(&path, &["config", "diff.ignoreSubmodules", "all"]);
+    let head = git(&path, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(
+        &path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},sub"),
+        ],
+    );
+    git(
+        &path,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-m",
+            "add a submodule",
+        ],
+    );
+    let check = s.check_merge(T1).await;
+    assert!(!check.unchanged, "{check:?}");
 }

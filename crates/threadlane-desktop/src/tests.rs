@@ -7966,6 +7966,7 @@ fn decision_card_and_changes_extract_diff_preview_without_leaking_into_details()
             revision: Some("1234567890abcdef".into()),
             conflicts: Vec::new(),
             diff: Some(preview.clone()),
+            unchanged: false,
         }]
     }));
     let detail = TaskDetail {

@@ -4261,3 +4261,216 @@ async fn a_task_ended_after_the_grant_refuses_the_run() {
     ));
     assert!(hub.lane_runs(task.lane_id).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_task_s_memory_changes_run_from_before_its_first_write_to_its_last() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "notes", vec![]))
+        .await
+        .unwrap();
+    let edited = "projects/1/repos/edited.md";
+    let gone = "projects/1/repos/gone.md";
+    let made = "projects/1/repos/made.md";
+    hub.write_by_owner(edited, "v1", T0).await.unwrap();
+    hub.write_by_owner(gone, "old", T0).await.unwrap();
+    let (lease, run) = run_pending(&hub, created.lane_id, a, T0).await;
+    let by = MemoryAuthor {
+        expected_version: None,
+        lease,
+        run_id: run.id,
+        call_key: "c1".into(),
+        at: T0,
+    };
+    for (call, text) in [("c1", "v2"), ("c2", "v3"), ("c3", "v4")] {
+        hub.write(&keyed(&by, call), edited, text).await.unwrap();
+    }
+    hub.write(&keyed(&by, "c4"), made, "new").await.unwrap();
+    hub.delete(&keyed(&by, "c5"), gone).await.unwrap();
+    // Written after the task's last write: not part of its change.
+    hub.write_by_owner(edited, "v5", T0).await.unwrap();
+
+    let changes: Vec<_> = hub
+        .task_memory_changes(created.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.path, c.before, c.after, c.cut))
+        .collect();
+    let s = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        changes,
+        vec![
+            (edited.to_owned(), s("v1"), s("v4"), false),
+            (gone.to_owned(), s("old"), None, false),
+            (made.to_owned(), None, s("new"), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_giant_note_s_change_is_read_only_up_to_the_cap() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "big", vec![]))
+        .await
+        .unwrap();
+    let path = "projects/1/repos/big.md";
+    let cap = usize::try_from(threadlane_store::TASK_MEMORY_CHANGE_CHARS).unwrap();
+    let (lease, run) = run_pending(&hub, created.lane_id, a, T0).await;
+    let by = MemoryAuthor {
+        expected_version: None,
+        lease,
+        run_id: run.id,
+        call_key: "c1".into(),
+        at: T0,
+    };
+    hub.write(&by, path, &"é".repeat(cap + 10)).await.unwrap();
+    let changes = hub.task_memory_changes(created.id).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].cut);
+    assert_eq!(changes[0].before, None);
+    assert_eq!(changes[0].after.as_deref(), Some("é".repeat(cap).as_str()));
+
+    // An edit past the cut is still a change; restoring a file is none.
+    let long = format!("{}a", "é".repeat(cap));
+    let late = "projects/1/repos/late.md";
+    let undone = "projects/1/repos/undone.md";
+    hub.write_by_owner(late, &long, T0).await.unwrap();
+    hub.write_by_owner(undone, "kept", T0).await.unwrap();
+    hub.write(&keyed(&by, "c2"), late, &format!("{}b", "é".repeat(cap)))
+        .await
+        .unwrap();
+    hub.write(&keyed(&by, "c3"), undone, "changed")
+        .await
+        .unwrap();
+    hub.write(&keyed(&by, "c4"), undone, "kept").await.unwrap();
+    let changes = hub.task_memory_changes(created.id).await.unwrap();
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, [path, late]);
+    assert!(changes[1].cut);
+    assert_eq!(changes[1].before, changes[1].after);
+}
+
+/// Starts a run of `agent` in `lane` on its pending events.
+async fn run_as(hub: &HubDb, lane: LaneId, machine: MachineId, agent: AgentId) -> (Lease, Run) {
+    let lease = hub
+        .grant_lease(lane, machine, T0, LEASE_TTL)
+        .await
+        .unwrap()
+        .expect("lane is free");
+    let events = hub
+        .pending_events(lane)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    let run = hub
+        .start_run(
+            &lease,
+            &StartRun {
+                agent_id: Some(agent),
+                ..new_run(events, T0)
+            },
+        )
+        .await
+        .unwrap();
+    (lease, run)
+}
+
+#[tokio::test]
+async fn a_former_reviewer_s_notes_as_implementer_are_reviewed() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let implementer = engineer(&hub, &general, 2).await;
+    let reviewer = hub
+        .create_agent(&NewAgent::named("Checker", "reviewer"))
+        .await
+        .unwrap()
+        .id;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, implementer, "notes", vec![]))
+        .await
+        .unwrap();
+    let author = |lease: &Lease, run: &Run, call: &str| MemoryAuthor {
+        expected_version: None,
+        lease: *lease,
+        run_id: run.id,
+        call_key: call.into(),
+        at: T0,
+    };
+
+    // The implementer submits; the Reviewer's own write in its round is not the task's change.
+    let (lease, run) = run_as(&hub, created.lane_id, a, implementer).await;
+    write_progress(&hub, &lease, &run, &created).await;
+    hub.submit_for_review(&lease, run.id, reviewer, &[], &json!({"summary": "s"}))
+        .await
+        .unwrap();
+    hub.commit_run(&lease, run.id, RunOutcome::Silent, None, None, T0)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    assert_eq!(task(&hub, created.id).await.status, TaskStatus::InReview);
+    let (lease, review) = run_as(&hub, created.lane_id, a, reviewer).await;
+    hub.write(
+        &author(&lease, &review, "r1"),
+        "projects/1/repos/review.md",
+        "x",
+    )
+    .await
+    .unwrap();
+    hub.store_task_review_verdict(
+        &lease,
+        review.id,
+        TaskReviewVerdict::ChangesRequested,
+        "Fix it",
+    )
+    .await
+    .unwrap();
+    hub.commit_run(&lease, review.id, RunOutcome::Silent, None, None, T0)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+
+    // The implementer fails on its configuration; the lead retries the task on the former Reviewer.
+    let (lease, run) = run_as(&hub, created.lane_id, a, implementer).await;
+    let policy = RetryPolicy {
+        configuration: true,
+        ..retry(true, 1)
+    };
+    hub.fail_run(&lease, run.id, "model is not supported", policy, T0)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    assert_eq!(task(&hub, created.id).await.status, TaskStatus::Failed);
+    let lead = hub
+        .grant_lease(general.lead_lane_id, a, T0, LEASE_TTL)
+        .await
+        .unwrap()
+        .expect("lead lane is free");
+    hub.lead_retry_task(&lead, created.id, Some(reviewer), "retry", T0)
+        .await
+        .unwrap();
+    let (lease, run) = run_as(&hub, created.lane_id, a, reviewer).await;
+    hub.write(&author(&lease, &run, "w1"), "projects/1/repos/work.md", "y")
+        .await
+        .unwrap();
+
+    let paths: Vec<String> = hub
+        .task_memory_changes(created.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    let progress = threadlane_core::memory::progress_path(general.id, created.id);
+    assert_eq!(paths, ["projects/1/repos/work.md".to_owned(), progress]);
+}
