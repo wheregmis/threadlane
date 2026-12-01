@@ -53,6 +53,7 @@ async fn a_message_produces_one_sent_reply_in_the_feed() {
             threadlane_hub::PR_READINESS,
             threadlane_hub::PR_REVIEW_STATUS,
             threadlane_hub::MERGE,
+            threadlane_core::forge::GITHUB_CLI,
             MEMORY_VIEW,
             MEMORY_CREATE,
             MEMORY_EDIT,

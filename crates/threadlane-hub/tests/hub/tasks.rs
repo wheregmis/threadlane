@@ -1402,6 +1402,7 @@ async fn each_lane_kind_is_offered_only_its_tools_and_the_hub_refuses_the_others
             threadlane_hub::PR_READINESS,
             threadlane_hub::PR_REVIEW_STATUS,
             threadlane_hub::MERGE,
+            threadlane_core::forge::GITHUB_CLI,
             MEMORY_VIEW,
             MEMORY_CREATE,
             MEMORY_EDIT,

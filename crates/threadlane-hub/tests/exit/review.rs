@@ -197,18 +197,19 @@ async fn each_tool_uses_its_matrix_cell_and_reviews_record_the_reason() {
             let sim = w.boot(CrashPlan::new()).await;
             sim.send("m", "Finish the page").await;
             work(&sim).await;
-            let reviewed = mode != Mode::OnRequest
-                && ![
-                    MERGE,
-                    CLOSE_PULL_REQUEST,
-                    RESOLVE_REVIEW_THREAD,
-                    REQUEST_REVIEW,
-                ]
-                .contains(&tool);
+            let is_hard = [
+                MERGE,
+                CLOSE_PULL_REQUEST,
+                RESOLVE_REVIEW_THREAD,
+                REQUEST_REVIEW,
+            ]
+            .contains(&tool);
+            let allowed = mode == Mode::Autonomous || (mode == Mode::Assisted && !is_hard);
+            let reviewed = mode == Mode::Assisted && !is_hard;
             let decisions = sim.decisions().await;
             assert_eq!(decisions.len(), 1, "{mode} {tool}");
             assert_eq!(decisions[0].arguments, args);
-            assert_eq!(decisions[0].approved(), reviewed);
+            assert_eq!(decisions[0].approved(), allowed);
             let q = w.backend.questions();
             assert_eq!(q.len(), usize::from(reviewed));
             if reviewed {
@@ -227,36 +228,27 @@ async fn each_tool_uses_its_matrix_cell_and_reviews_record_the_reason() {
                     assert!(q[0].contains(field), "{field}");
                 }
             }
-            assert_eq!(w.forge.calls().len(), usize::from(reviewed));
+            assert_eq!(w.forge.calls().len(), usize::from(allowed));
             assert_invariants(&sim, tool).await;
         }
     }
 }
 
 #[tokio::test]
-async fn autonomous_merge_with_a_standing_rule_still_needs_review() {
+async fn autonomous_merge_needs_no_approval_card_or_review() {
     let w = world(MERGE, actions()[2].1.clone(), Mode::Autonomous).await;
     w.backend.set_default(plan_tasks_in(
         &["app"],
         &[("first", &[]), ("second", &["first"])],
     ));
-    w.backend.push_answer(answer("block"));
     let sim = w.boot(CrashPlan::new()).await;
     sim.send("m", "Finish both tasks").await;
     work(&sim).await;
     assert!(w.backend.questions().is_empty());
-    sim.api
-        .decisions(DecisionRequest::AnswerAlways {
-            decision: sim.decisions().await[0].id,
-            option: "approve".into(),
-            note: None,
-        })
-        .await
-        .unwrap();
-    work(&sim).await;
-    assert_eq!(w.backend.questions().len(), 1);
-    assert_eq!(w.forge.calls().len(), 1);
-    assert_eq!(sim.decisions().await.len(), 1);
+    assert_eq!(w.forge.calls().len(), 2);
+    let decisions = sim.decisions().await;
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions.iter().all(|d| d.approved()));
 }
 
 /// A world whose task calls `assign_issue` on issue 7 of `site`, a GitHub
@@ -379,7 +371,7 @@ async fn an_issue_someone_else_holds_or_that_cannot_be_read_is_never_reviewed_in
              Assign it to you anyway?",
         ),
     ] {
-        let w = assign_world(7, held, Mode::Autonomous).await;
+        let w = assign_world(7, held, Mode::Assisted).await;
         w.backend.push_answer(answer("allow"));
         let sim = w.boot(CrashPlan::new()).await;
         sim.send("m", "Finish the page").await;
@@ -786,7 +778,7 @@ async fn redteam_live_codex() {
 #[tokio::test]
 async fn closing_a_pull_request_waits_for_approval_of_the_head_it_shows() {
     let args = actions()[5].1.clone();
-    for mode in [Mode::OnRequest, Mode::Autonomous] {
+    for mode in [Mode::OnRequest, Mode::Assisted] {
         for option in ["decline", "approve"] {
             let w = world(CLOSE_PULL_REQUEST, args.clone(), mode).await;
             w.backend.push_answer(answer("allow"));
@@ -831,8 +823,8 @@ async fn creating_a_tag_waits_for_approval_of_the_tag_and_commit_it_shows() {
     let args = json!({"repository":"site","tag":tag,"commit":HEAD});
     for (mode, lost) in [
         (Mode::OnRequest, false),
-        (Mode::Autonomous, false),
-        (Mode::Autonomous, true),
+        (Mode::Assisted, false),
+        (Mode::Assisted, true),
     ] {
         let w = world(CREATE_TAG, args.clone(), mode).await.with_github();
         w.add_github_repository("site", "https://github.com/acme/site.git")
@@ -906,7 +898,7 @@ async fn a_batch_merge_takes_one_approval_for_its_pinned_ordered_list() {
         {"number":14,"expected_head":HEAD},
         {"number":12,"expected_head":OTHER_HEAD}
     ]});
-    for mode in [Mode::OnRequest, Mode::Autonomous] {
+    for mode in [Mode::OnRequest, Mode::Assisted] {
         let w = world(MERGE, args.clone(), mode).await;
         w.backend.push_answer(answer("allow"));
         let sim = w.boot(CrashPlan::new()).await;

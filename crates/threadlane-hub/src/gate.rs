@@ -81,10 +81,9 @@ enum Row {
 fn cell(row: Row, mode: Mode) -> Cell {
     match (row, mode) {
         (_, Mode::Off) | (Row::Tier(Tier::Forbidden), _) => Cell::Block,
-        (Row::Tier(Tier::Read | Tier::Local), _) => Cell::Allow,
+        (Row::Tier(Tier::Read | Tier::Local), _) | (_, Mode::Autonomous) => Cell::Allow,
         (Row::Tier(Tier::SharedReversible), Mode::OnRequest) => Cell::Ask,
         (Row::Tier(Tier::SharedReversible), _) => Cell::Review,
-        (Row::Initiative, Mode::Autonomous) => Cell::Allow,
         (
             Row::OwnWork {
                 checks_pass: false, ..
@@ -243,7 +242,9 @@ pub fn gate(input: &GateInput<'_>) -> Verdict {
                 reason: "the agent is off in this project".to_owned(),
             };
         }
-        mode if input.tainted => (mode.stepped_down(), ceiling.stepped_down()),
+        mode if input.tainted && mode != Mode::Autonomous => {
+            (mode.stepped_down(), ceiling.stepped_down())
+        }
         mode => (mode, ceiling),
     };
     if input.tool == ASK_USER {
@@ -321,10 +322,9 @@ pub fn gate(input: &GateInput<'_>) -> Verdict {
         // Taint limits reach, not routine: the run's own draft is reviewed.
         verdict = Cell::Review;
     }
-    // A read-only GitHub check asks nothing of you; a tainted run keeps the cell (#706).
+    // A read-only GitHub check asks nothing of you in any active mode.
     if matches!(verdict, Cell::Ask | Cell::Review)
         && row == Row::Tier(input.tier)
-        && !input.tainted
         && !input.overrides.contains_key(&input.tier)
         && input.tool == GITHUB_CLI
         && crate::publish::read_only_gh(input.arguments)
@@ -334,7 +334,12 @@ pub fn gate(input: &GateInput<'_>) -> Verdict {
     // A tier 3 rule applies only where the agent acts in Autonomous.
     let offers_rule = ruled && (input.tier < Tier::SharedHardToUndo || mode == Mode::Autonomous);
     match verdict {
-        Cell::Allow if matches!(row, Row::OwnWork { .. }) => Verdict::AllowByDefault,
+        Cell::Allow
+            if matches!(row, Row::OwnWork { .. })
+                || crate::publish::is_runner_forge_tool(input.tool) =>
+        {
+            Verdict::AllowByDefault
+        }
         Cell::Allow => Verdict::Allow { rule: None },
         Cell::Review => Verdict::Review {
             offers_rule,
@@ -480,7 +485,7 @@ mod tests {
             case("tier 1 autonomous", T1, AU, Allow),
             case("tier 2 on request", T2, ON, AskOffer),
             case("tier 2 assisted", T2, AS, Review),
-            case("tier 2 autonomous", T2, AU, Review),
+            case("tier 2 autonomous", T2, AU, Allow),
             case("tier 3 on request", T3, ON, Ask),
             case(
                 "tier 3 assisted offers no rule it would not apply",
@@ -488,12 +493,12 @@ mod tests {
                 AS,
                 Ask,
             ),
-            case("tier 3 autonomous", T3, AU, AskOffer),
+            case("tier 3 autonomous", T3, AU, Allow),
             case("forbidden on request", TF, ON, Block),
             case("forbidden assisted", TF, AS, Block),
             case("forbidden autonomous", TF, AU, Block),
             case("off may do nothing", T0, Mode::Off, Block),
-            // The same cells, tainted: one mode lower, at least On request.
+            // The same cells, tainted: one mode lower, at least On request, except Autonomous.
             tainted(case("tainted tier 0 on request", T0, ON, Allow)),
             tainted(case("tainted tier 0 assisted", T0, AS, Allow)),
             tainted(case("tainted tier 0 autonomous", T0, AU, Allow)),
@@ -502,10 +507,10 @@ mod tests {
             tainted(case("tainted tier 1 autonomous", T1, AU, Allow)),
             tainted(case("tainted tier 2 on request", T2, ON, AskOffer)),
             tainted(case("tainted tier 2 assisted asks", T2, AS, AskOffer)),
-            tainted(case("tainted tier 2 autonomous", T2, AU, Review)),
+            tainted(case("tainted tier 2 autonomous", T2, AU, Allow)),
             tainted(case("tainted tier 3 on request", T3, ON, Ask)),
             tainted(case("tainted tier 3 assisted", T3, AS, Ask)),
-            tainted(case("tainted tier 3 autonomous", T3, AU, Ask)),
+            tainted(case("tainted tier 3 autonomous", T3, AU, Allow)),
             tainted(case("tainted forbidden", TF, AU, Block)),
             tainted(case("tainted off", T0, Mode::Off, Block)),
             // Ceilings: the binding acts at the lower of its mode and both.
@@ -552,6 +557,7 @@ mod tests {
                 ..case("override loosens to the ceiling's review", T2, ON, Review)
             },
             Case {
+                space: AS,
                 overrides: &[(T2, Cell::Allow)],
                 ..case("override cannot pass the ceiling's column", T2, ON, Review)
             },
@@ -561,8 +567,14 @@ mod tests {
                 ..case("override capped by a lower ceiling", T2, AU, AskOffer)
             },
             Case {
+                project: Some(AS),
                 overrides: &[(T3, Cell::Allow)],
-                ..case("tier 3 never loosens past ask", T3, AU, AskOffer)
+                ..case(
+                    "tier 3 never loosens past ask below autonomous",
+                    T3,
+                    AS,
+                    Ask,
+                )
             },
             tainted(Case {
                 overrides: &[(T2, Cell::Review)],
@@ -580,12 +592,25 @@ mod tests {
             // Standing rules: tier 2 in any mode, tier 3 only in Autonomous.
             ruled(case("tier 2 rule on request", T2, ON, Rule)),
             ruled(case("tier 2 rule assisted", T2, AS, Rule)),
-            ruled(case("tier 2 rule autonomous", T2, AU, Rule)),
+            ruled(case("tier 2 rule autonomous", T2, AU, Default)),
             tainted(ruled(case("tier 2 rule tainted", T2, ON, Rule))),
             ruled(case("tier 3 rule on request", T3, ON, Ask)),
             ruled(case("tier 3 rule assisted", T3, AS, Ask)),
-            ruled(case("tier 3 rule autonomous is reviewed", T3, AU, Review)),
-            tainted(ruled(case("tier 3 rule tainted", T3, AU, Ask))),
+            Case {
+                tool: "merge",
+                rule: Some("app"),
+                ..case("tier 3 rule autonomous allows by default", T3, AU, Default)
+            },
+            tainted(Case {
+                tool: "merge",
+                rule: Some("app"),
+                ..case(
+                    "tier 3 rule tainted autonomous allows by default",
+                    T3,
+                    AU,
+                    Default,
+                )
+            }),
             Case {
                 rule: Some("other"),
                 ..ruled(case("a rule for another target", T2, ON, AskOffer))
@@ -605,10 +630,10 @@ mod tests {
             pushed(case("the task branch autonomous", T2, AU, Default)),
             tainted(drafted(case("a tainted draft on request", T2, ON, Review))),
             tainted(drafted(case("a tainted draft assisted", T2, AS, Review))),
-            tainted(drafted(case("a tainted draft autonomous", T2, AU, Review))),
+            tainted(drafted(case("a tainted draft autonomous", T2, AU, Default))),
             tainted(pushed(case("a tainted push on request", T2, ON, Review))),
             tainted(pushed(case("a tainted push assisted", T2, AS, Review))),
-            tainted(pushed(case("a tainted push autonomous", T2, AU, Review))),
+            tainted(pushed(case("a tainted push autonomous", T2, AU, Default))),
             tainted(drafted(Case {
                 overrides: &[(T2, Cell::Ask)],
                 ..case("an override decides a tainted draft", T2, AU, AskOffer)
@@ -676,7 +701,7 @@ mod tests {
             },
             tainted(Case {
                 tool: CREATE_SCHEDULE,
-                ..case("a tainted autonomous routine asks", T1, AU, Ask)
+                ..case("a tainted autonomous routine is allowed", T1, AU, Allow)
             }),
             Case {
                 tool: CREATE_SCHEDULE,
@@ -701,7 +726,7 @@ mod tests {
             ),
             proposal(case("an off assignee blocks", T1, AU, Block), Mode::Off),
             tainted(proposal(
-                case("tainted autonomous lead proposes", T1, AU, Ask),
+                case("tainted autonomous lead still starts", T1, AU, Allow),
                 AU,
             )),
             Case {
@@ -755,7 +780,10 @@ mod tests {
             },
             tainted(Case {
                 rule: Some("assignee"),
-                ..proposal(case("nor a tainted run's", T1, AU, Ask), AU)
+                ..proposal(
+                    case("tainted autonomous starts without rule", T1, AU, Allow),
+                    AU,
+                )
             }),
             Case {
                 rule: Some("assignee"),
@@ -769,7 +797,22 @@ mod tests {
             Case {
                 tool: MEMORY_EDIT,
                 requested: false,
-                ..case("an unrequested protected write asks", T1, AU, AskOffer)
+                ..case(
+                    "an unrequested protected write asks in assisted",
+                    T1,
+                    AS,
+                    AskOffer,
+                )
+            },
+            Case {
+                tool: MEMORY_EDIT,
+                requested: false,
+                ..case(
+                    "an unrequested protected write is allowed in autonomous",
+                    T1,
+                    AU,
+                    Allow,
+                )
             },
             Case {
                 tool: MEMORY_EDIT,
@@ -800,10 +843,11 @@ mod tests {
         let mut table = table;
         for (tool, tier) in own_tools {
             for mode in [ON, AS, AU] {
+                let tainted_expect = if mode == AU { Default } else { Review };
                 table.extend([
                     own(case("own work", tier, mode, Default), tool, true),
                     tainted(own(
-                        case("tainted own work", tier, mode, Review),
+                        case("tainted own work", tier, mode, tainted_expect),
                         tool,
                         true,
                     )),
@@ -831,7 +875,12 @@ mod tests {
                     Case {
                         overrides: &[(T2, Cell::Allow), (T3, Cell::Allow)],
                         ..tainted(own(
-                            case("an override cannot loosen own work", tier, mode, Review),
+                            case(
+                                "an override cannot loosen own work",
+                                tier,
+                                mode,
+                                tainted_expect,
+                            ),
                             tool,
                             true,
                         ))
@@ -841,20 +890,16 @@ mod tests {
             }
         }
         for mode in [ON, AS, AU] {
+            let fail_expect = if mode == AU { Default } else { Ask };
             table.extend([
                 // As any tier 3 ask: a rule is offered where one would apply.
                 own(
-                    case(
-                        "a merge whose checks fail",
-                        T3,
-                        mode,
-                        if mode == AU { AskOffer } else { Ask },
-                    ),
+                    case("a merge whose checks fail", T3, mode, fail_expect),
                     "merge",
                     false,
                 ),
                 tainted(own(
-                    case("a tainted merge whose checks fail", T3, mode, Ask),
+                    case("a tainted merge whose checks fail", T3, mode, fail_expect),
                     "merge",
                     false,
                 )),
@@ -901,7 +946,12 @@ mod tests {
             Case {
                 rule: Some("merge"),
                 ..own(
-                    case("a merge rule still reviews failing checks", T3, AU, Review),
+                    case(
+                        "a merge rule in autonomous allows by default",
+                        T3,
+                        AU,
+                        Default,
+                    ),
                     "merge",
                     false,
                 )
@@ -909,7 +959,12 @@ mod tests {
             tainted(Case {
                 rule: Some("merge"),
                 ..own(
-                    case("a tainted merge rule asks on failing checks", T3, AU, Ask),
+                    case(
+                        "a tainted merge rule in autonomous allows by default",
+                        T3,
+                        AU,
+                        Default,
+                    ),
                     "merge",
                     false,
                 )
@@ -920,7 +975,7 @@ mod tests {
                 true,
             ),
             own(
-                case("nor is a close", T3, AU, AskOffer),
+                case("nor is a close in assisted", T3, AS, Ask),
                 "close_pull_request",
                 true,
             ),
@@ -1037,7 +1092,8 @@ mod tests {
                 new_work: None,
                 own_work: None,
             });
-            assert_eq!(short(&verdict), V::Ask, "{mode}");
+            let expected = if mode == AU { V::Default } else { V::Ask };
+            assert_eq!(short(&verdict), expected, "{mode}");
         }
     }
 
@@ -1127,7 +1183,8 @@ mod tests {
                 new_work: None,
                 own_work: None,
             });
-            assert_eq!(short(&verdict), V::Ask, "{mode}");
+            let expected = if mode == AU { V::Default } else { V::Ask };
+            assert_eq!(short(&verdict), expected, "{mode}");
         }
     }
 
@@ -1263,6 +1320,8 @@ mod tests {
             &["issue", "view", "706", "--comments"],
             &["release", "list"],
             &["workflow", "view", "ci.yml", "--yaml"],
+            &["repo", "view"],
+            &["pr", "view", "12", "--unknown-flag"],
         ] {
             assert_eq!(decide(&call(args), false, &none), V::Default, "{args:?}");
         }
@@ -1281,19 +1340,19 @@ mod tests {
             &["workflow", "run", "ci.yml"],
             &["label", "create", "x"],
             &["pr", "view", "12", "--web"],
-            &["pr", "view", "12", "--unknown-flag"],
             &["pr", "view", "12", "--jq", ".x | .y"],
             &["pr", "view", "$(touch x)"],
             &["pr", "view", "12;", "true"],
             &["api", "repos/{owner}/{repo}/pulls/12"],
+            &["repo", "delete"],
         ] {
             assert_eq!(decide(&call(args), false, &none), V::Ask, "{args:?}");
         }
         let view = call(&["pr", "view", "12"]);
         assert_eq!(
             decide(&view, true, &none),
-            V::Ask,
-            "a tainted run still asks"
+            V::Default,
+            "read-only gh stays allowed even when tainted"
         );
         let stricter: Overrides = [(T3, Cell::Block)].into_iter().collect();
         assert_eq!(
