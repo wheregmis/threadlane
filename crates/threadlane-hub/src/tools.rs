@@ -831,7 +831,8 @@ impl HubTools {
                 .assigned_pr_head(task_id)
                 .await
                 .map_err(tool_error)?;
-            if let Some((_, head)) = assigned {
+            // A blocked reviewer has no verdict to give: it waits for the owner.
+            if let Some((_, head)) = assigned.filter(|_| !blocked) {
                 if arguments["reviewed_head"].as_str() != Some(&head) {
                     return Err(invalid(
                         "reviewed_head must match the assigned full PR head SHA",

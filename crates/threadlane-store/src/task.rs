@@ -1120,7 +1120,13 @@ pub(crate) async fn on_event_inserted(conn: &Connection, lane_id: LaneId) -> Sto
         ],
     )
     .await?;
-    if pending_decision(conn, lane_id).await?.is_none() {
+    // An owner pause (#801) ends only on an owner message or a lead wake,
+    // not on any event, such as a stale follow-up timer.
+    let paused = match task_of_lane(conn, lane_id).await? {
+        Some(task) if is_owner_pause(&task) => !more_work(conn, &task).await?,
+        _ => false,
+    };
+    if !paused && pending_decision(conn, lane_id).await?.is_none() {
         exec(
             conn,
             "UPDATE tasks SET status = ?1, waiting_reason = NULL WHERE lane_id = ?2 AND status = ?3",
@@ -1354,8 +1360,17 @@ pub(crate) async fn check_eligible(
 async fn paused_for_owner(conn: &Connection, lane: LaneId) -> StoreResult<bool> {
     Ok(task_of_lane(conn, lane)
         .await?
-        .is_some_and(|task| task.status == TaskStatus::WaitingOnYou)
+        .is_some_and(|task| is_owner_pause(&task))
         && pending_decision(conn, lane).await?.is_none())
+}
+
+/// Whether `task` waits on you because it was paused for the owner (#801),
+/// a blocked finish or a capped review loop, not on a decision.
+fn is_owner_pause(task: &Task) -> bool {
+    task.status == TaskStatus::WaitingOnYou
+        && task.waiting_reason.as_deref().is_some_and(|reason| {
+            reason.starts_with(BLOCKED_FINISH_REASON) || reason.starts_with(REVIEW_PAUSE_REASON)
+        })
 }
 
 impl HubDb {

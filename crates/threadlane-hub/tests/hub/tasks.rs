@@ -1141,8 +1141,8 @@ async fn create_task_makes_one_queued_task_per_call_however_often_it_is_repeated
     assert!(start[0].requested);
 }
 
-#[tokio::test]
-async fn scans_share_one_pr_review_per_head_and_reuse_its_committed_verdict() {
+/// A hub whose Checker reviews PRs, with the widgets repository registered.
+async fn pr_review_hub() -> TestHub {
     let hub = TestHub::with(
         threadlane_hub::HubSettings {
             reviewer: Some("Checker".into()),
@@ -1179,6 +1179,12 @@ async fn scans_share_one_pr_review_per_head_and_reuse_its_committed_verdict() {
         })
         .await
         .unwrap();
+    hub
+}
+
+#[tokio::test]
+async fn scans_share_one_pr_review_per_head_and_reuse_its_committed_verdict() {
+    let hub = pr_review_hub().await;
     hub.send("scan", "Check PR readiness").await;
     let (lease, lead) = begin(&*hub.link).await;
     assert!(lead.prompt.contains(r#"set agent to "Checker"."#));
@@ -1248,6 +1254,60 @@ async fn scans_share_one_pr_review_per_head_and_reuse_its_committed_verdict() {
         .unwrap();
     assert_ne!(new["task_id"], first["task_id"]);
     assert_eq!(tasks(&hub).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_pr_reviewer_that_cannot_review_finishes_blocked_without_a_verdict() {
+    let hub = pr_review_hub().await;
+    hub.send("scan", "Check PR readiness").await;
+    let (lease, lead) = begin(&*hub.link).await;
+    let head = "a".repeat(40);
+    let scan = json!({"title":"Review PR 42","goal":"Review the diff","agent":ENGINEER,
+        "pr_review":{"repository":"widgets","number":42,"head":head}});
+    let created = call(&hub, &lease, &lead, "scan", CREATE_TASK, scan)
+        .await
+        .unwrap();
+    finish_run(&hub, &lease, &lead).await;
+    let id = created["task_id"].as_str().unwrap().to_owned();
+
+    let (lease, review) = begin(&*hub.link).await;
+    assert!(review.pr_review.is_some());
+    write_progress(&hub, &lease, &review, &id).await;
+    // A verdict cannot come with a blocked finish.
+    let mixed = call(
+        &hub,
+        &lease,
+        &review,
+        "mixed",
+        FINISH_TASK,
+        json!({"summary":"No access","blocked":true,"pr_verdict":"approved","reviewed_head":head}),
+    )
+    .await;
+    assert!(
+        matches!(&mixed, Err(ToolError::InvalidArguments(why)) if why.contains("verdict")),
+        "{mixed:?}"
+    );
+    // Without one, the reviewer can still say it is blocked.
+    let finished = call(
+        &hub,
+        &lease,
+        &review,
+        "blocked",
+        FINISH_TASK,
+        json!({"summary":"gh cannot read the PR; grant access","blocked":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished["blocked"], true, "{finished}");
+    finish_run(&hub, &lease, &review).await;
+    let waiting = task(&hub, &id).await;
+    assert_eq!(waiting.status, TaskStatus::WaitingOnYou);
+    assert!(
+        waiting
+            .waiting_reason
+            .unwrap()
+            .starts_with(threadlane_store::BLOCKED_FINISH_REASON)
+    );
 }
 
 #[tokio::test]
@@ -3677,6 +3737,23 @@ async fn a_task_finished_as_blocked_skips_review_and_waits_for_the_owner() {
         let (lease, run) = begin(&*hub.link).await;
         finish_run(&hub, &lease, &run).await;
     }
+    // A stale follow-up timer does not end the pause: the blocker is unfixed.
+    hub.insert(|event| {
+        event.lane_id = waiting.lane_id;
+        event.kind = EventKind::TimerFired;
+        event.payload = json!({"instruction": "check back"});
+    })
+    .await;
+    let still = task(&hub, &id).await;
+    assert_eq!(still.status, TaskStatus::WaitingOnYou);
+    assert_eq!(still.waiting_reason.as_deref(), Some(reason.as_str()));
+    assert!(
+        !hub.db
+            .ready_lanes(hub.clock.now())
+            .await
+            .unwrap()
+            .contains(&waiting.lane_id)
+    );
 
     // Your message resumes it.
     message_task(&hub, &created, "m-resume", "Attached; continue").await;
