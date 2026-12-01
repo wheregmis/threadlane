@@ -1396,7 +1396,7 @@ impl Inner {
                         .await
                 }
             }
-            .map_err(|error| format!("could not set up the task's worktrees: {error}"))?;
+            .map_err(|error| setup_failure("could not set up the task's worktrees", &error))?;
             // Task checkpoints and approved actions still use the managed task branches.
             // Give the Reviewer its own checkout, even when the target is not the first repository.
             if let Some(review) = &assignment.pr_review {
@@ -1414,7 +1414,9 @@ impl Inner {
                         std::slice::from_ref(&review.revision),
                     )
                     .await
-                    .map_err(|error| format!("could not prepare the PR review checkout: {error}"))?
+                    .map_err(|error| {
+                        setup_failure("could not prepare the PR review checkout", &error)
+                    })?
                     .into_iter()
                     .next()
                     .ok_or_else(|| "no PR review checkout was set up".to_owned());
@@ -1432,9 +1434,9 @@ impl Inner {
             None => dir,
         };
         tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-            format!(
-                "could not create the working directory {}: {error}",
-                dir.display()
+            setup_failure(
+                &format!("could not create the working directory {}", dir.display()),
+                &error,
             )
         })?;
         Ok(dir)
@@ -1763,6 +1765,17 @@ async fn has_work(dir: &Path) -> bool {
     false
 }
 
+/// A run setup failure's message. One for lack of disk space says so first
+/// (#803), so it reads apart from every other setup error.
+fn setup_failure(what: &str, error: &dyn std::fmt::Display) -> String {
+    let error = error.to_string();
+    if crate::disk::is_no_space(&error) {
+        crate::disk::no_space_message(what, None, &error)
+    } else {
+        format!("{what}: {error}")
+    }
+}
+
 #[cfg(test)]
 mod publish_target_tests {
     use super::*;
@@ -1784,5 +1797,33 @@ mod publish_target_tests {
             "threadlane/T-0092"
         );
         assert!(publish_target(own, PUBLISH_BRANCH, &json!({ "onto_task": "main" })).is_err());
+    }
+}
+
+#[cfg(test)]
+mod setup_failure_tests {
+    use super::setup_failure;
+
+    #[test]
+    fn a_setup_failure_for_lack_of_space_reads_apart_from_others() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let full = setup_failure("could not set up the task's worktrees", &full);
+        assert!(
+            full.starts_with("the disk is full: could not set up the task's worktrees"),
+            "{full}"
+        );
+        let git = setup_failure(
+            "could not set up the task's worktrees",
+            &"workspace: git checkout failed: error: unable to write file: No space left on device",
+        );
+        assert!(git.starts_with("the disk is full"), "{git}");
+        let other = setup_failure(
+            "could not set up the task's worktrees",
+            &"workspace: bad remote",
+        );
+        assert_eq!(
+            other,
+            "could not set up the task's worktrees: workspace: bad remote"
+        );
     }
 }

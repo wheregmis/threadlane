@@ -161,6 +161,14 @@ pub struct RunsConfig {
     /// lost; ones kept for uncommitted or unpushed work are checked again
     /// after this many days. The task branch stays. `0` keeps them all.
     pub worktree_cleanup_days: u32,
+    /// An ended task's worktrees are kept at least this many days after its
+    /// last run before they are removed, unless the disk is low on space.
+    /// `0` removes them as soon as nothing in them would be lost.
+    pub worktree_retention_days: u32,
+    /// Below this many MB free on the disk holding the task worktrees, you
+    /// are warned and ended tasks' worktrees are removed without waiting for
+    /// their retention. `0` never checks.
+    pub low_disk_space_mb: u64,
     /// Terminal tasks older than this many days have heavy artifacts compacted.
     /// `0` disables compaction.
     pub task_compaction_days: u32,
@@ -182,6 +190,8 @@ impl Default for RunsConfig {
             max_turns: 150,
             recent_messages: 5,
             worktree_cleanup_days: 3,
+            worktree_retention_days: 0,
+            low_disk_space_mb: crate::settings::DEFAULT_LOW_DISK_SPACE_MB,
             task_compaction_days: 14,
             task_pruning_days: 90,
             max_terminal_tasks_per_project: 500,
@@ -528,6 +538,11 @@ impl HubConfig {
             recent_messages: runs.recent_messages,
             worktree_cleanup: (runs.worktree_cleanup_days > 0)
                 .then(|| Duration::from_secs(u64::from(runs.worktree_cleanup_days) * 24 * 60 * 60)),
+            worktree_retention: Duration::from_secs(
+                u64::from(runs.worktree_retention_days) * 24 * 60 * 60,
+            ),
+            low_disk_space: (runs.low_disk_space_mb > 0)
+                .then(|| runs.low_disk_space_mb.saturating_mul(1024 * 1024)),
             task_compaction: (runs.task_compaction_days > 0)
                 .then(|| Duration::from_secs(u64::from(runs.task_compaction_days) * 24 * 60 * 60)),
             task_pruning: (runs.task_pruning_days > 0)
@@ -651,6 +666,8 @@ mod tests {
             max_turns = 0
             recent_messages = 2
             worktree_cleanup_days = 0
+            worktree_retention_days = 2
+            low_disk_space_mb = 0
             "#,
         )
         .unwrap();
@@ -666,6 +683,15 @@ mod tests {
         assert_eq!(settings.max_turns, None, "0 means no turn limit");
         assert_eq!(settings.recent_messages, 2);
         assert_eq!(settings.worktree_cleanup, None);
+        assert_eq!(
+            settings.worktree_retention,
+            Duration::from_secs(2 * 24 * 60 * 60)
+        );
+        assert_eq!(settings.low_disk_space, None);
+        assert_eq!(
+            HubConfig::default().settings().low_disk_space,
+            Some(5 * 1024 * 1024 * 1024)
+        );
         assert_eq!(
             HubConfig::default().settings().worktree_cleanup,
             Some(Duration::from_secs(3 * 24 * 60 * 60))

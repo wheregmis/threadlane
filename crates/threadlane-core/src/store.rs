@@ -675,6 +675,16 @@ pub trait OutboxStore: Send + Sync {
         body: &Json,
         now: Timestamp,
     ) -> StoreResult<Option<OutboxMessage>>;
+    /// Queues the system notice that the disk holding the task worktrees is
+    /// low on free space (`low`), or that it has enough again, unless the
+    /// last such notice already said so (#803). One notice per change, as
+    /// [`OutboxStore::account_notice`].
+    async fn disk_notice(
+        &self,
+        low: bool,
+        body: &Json,
+        now: Timestamp,
+    ) -> StoreResult<Option<OutboxMessage>>;
     /// Sent messages on a channel with `delivery_seq` greater than `after`,
     /// in delivery order. This is the client's feed (Plan.md §11.2).
     async fn delivered_after(
