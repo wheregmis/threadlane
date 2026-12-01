@@ -13,7 +13,7 @@ use crate::{AppState, InSpace, Part, When, describe};
 
 /// The backends a new agent may use, in order of preference, as the
 /// "+ New agent" form offers them.
-pub const BACKENDS: [(&str, &[BackendKind]); 6] = [
+pub const BACKENDS: [(&str, &[BackendKind]); 7] = [
     ("Any backend", &[]),
     (
         "Claude, then Codex",
@@ -26,6 +26,7 @@ pub const BACKENDS: [(&str, &[BackendKind]); 6] = [
     ("Claude only", &[BackendKind::Claude]),
     ("Codex only", &[BackendKind::Codex]),
     ("Antigravity only", &[BackendKind::Antigravity]),
+    ("OpenCode only", &[BackendKind::Opencode]),
 ];
 
 /// How many recorded events a project's Conversation tab lists.

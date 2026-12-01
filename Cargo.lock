@@ -8980,6 +8980,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "threadlane-backend-opencode"
+version = "0.1.62"
+dependencies = [
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "threadlane-core",
+ "threadlane-mcp",
+ "threadlane-testkit",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "threadlane-benchmarks"
 version = "0.0.0"
 dependencies = [
@@ -9057,6 +9071,7 @@ dependencies = [
  "threadlane-backend-antigravity",
  "threadlane-backend-claude",
  "threadlane-backend-codex",
+ "threadlane-backend-opencode",
  "threadlane-core",
  "threadlane-runner",
  "threadlane-store",

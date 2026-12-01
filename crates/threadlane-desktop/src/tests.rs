@@ -8347,7 +8347,7 @@ async fn team_cards_show_each_backend_model_and_cut_long_names() {
     let none = BTreeMap::new();
     assert_eq!(
         backend_summary(&any, &none).0,
-        "Any backend: claude · default model, codex · gpt-5, antigravity · default model"
+        "Any backend: claude · default model, codex · gpt-5, antigravity · default model, opencode · default model"
     );
 
     // The hub's configured default shows for a backend the agent sets no model for.
@@ -8357,7 +8357,7 @@ async fn team_cards_show_each_backend_model_and_cut_long_names() {
     let space = state.space("work").expect("space");
     assert_eq!(
         backend_summary(&any, space.default_models()).0,
-        "Any backend: claude · sonnet (default), codex · gpt-5, antigravity · default model"
+        "Any backend: claude · sonnet (default), codex · gpt-5, antigravity · default model, opencode · default model"
     );
 }
 

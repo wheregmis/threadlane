@@ -272,6 +272,7 @@ str_enum! {
         Claude => "claude",
         Codex => "codex",
         Antigravity => "antigravity",
+        Opencode => "opencode",
     }
 }
 

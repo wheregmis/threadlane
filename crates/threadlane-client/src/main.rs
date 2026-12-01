@@ -451,7 +451,7 @@ enum AgentCommand {
         #[arg(long)]
         instructions: Option<String>,
         /// The backends it may use, in order of preference, for example
-        /// claude,codex,antigravity; any if left out.
+        /// claude,codex,antigravity,opencode; any if left out.
         #[arg(long = "backend", value_delimiter = ',')]
         backends: Vec<BackendKind>,
         /// A model for one backend. May be repeated.
@@ -485,7 +485,7 @@ enum AgentCommand {
         #[arg(long, value_name = "PATH")]
         instructions_file: Option<PathBuf>,
         /// The backends it may use, in order of preference, for example
-        /// claude,codex,antigravity.
+        /// claude,codex,antigravity,opencode.
         #[arg(long = "backend", value_delimiter = ',')]
         backends: Option<Vec<String>>,
         /// A model for one backend, as BACKEND=MODEL; an empty model goes
