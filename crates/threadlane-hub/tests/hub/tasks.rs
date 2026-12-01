@@ -541,6 +541,125 @@ async fn another_tasks_lane_sees_a_task_review_approval_under_any_registration_o
     );
 }
 
+/// #808: a task that changed only memory notes is reviewed from those notes,
+/// not from a checkout of the repository it happened to have attached.
+#[tokio::test]
+async fn a_notes_only_submission_is_reviewed_from_its_notes_without_a_checkout() {
+    use threadlane_core::store::MemoryStore as _;
+    let hub = TestHub::with(
+        threadlane_hub::HubSettings {
+            reviewer: Some("Reviewer".into()),
+            ..Default::default()
+        },
+        std::sync::Arc::new(NoHooks),
+    )
+    .await;
+    hub.hello().await;
+    let engineer = engineer(&hub, 1).await;
+    hub.db
+        .create_agent(&NewAgent::named("Reviewer", "reviewer"))
+        .await
+        .unwrap();
+    let project = hub.general().await;
+    let widgets = hub
+        .db
+        .create_repository(&threadlane_core::model::NewRepository {
+            project_id: project.id,
+            name: "widgets".into(),
+            remote_url: "https://github.com/acme/widgets.git".into(),
+            default_branch: "main".into(),
+            protected_branches: vec![],
+        })
+        .await
+        .unwrap();
+    let guide = format!("projects/{}/notes/guide.md", project.id.get());
+    hub.db
+        .write_by_owner(
+            &guide,
+            "# Guide\nHow to run checks.\nRun them all.\n",
+            hub.clock.now(),
+        )
+        .await
+        .unwrap();
+    let a = hub
+        .db
+        .create_task(
+            None,
+            &NewTask {
+                project_id: project.id,
+                agent_id: engineer,
+                title: "Record the check procedure".into(),
+                goal: "Update the guide".into(),
+                repositories: vec![widgets.id],
+                parent_task_id: None,
+                depends_on: vec![],
+                origin: TaskOrigin::User,
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let (lease, implementation) = begin(&*hub.link).await;
+    assert_eq!(implementation.repositories, std::slice::from_ref(&widgets));
+    write_progress(&hub, &lease, &implementation, &a.id.to_string()).await;
+    call(
+        &hub,
+        &lease,
+        &implementation,
+        "note",
+        MEMORY_CREATE,
+        json!({"path":"project/notes/guide.md","content":"# Guide\nHow to run checks.\nRun them one package at a time.\n"}),
+    )
+    .await
+    .unwrap();
+    let base = "b".repeat(40);
+    let submitted = call(
+        &hub,
+        &lease,
+        &implementation,
+        "submit",
+        FINISH_TASK,
+        json!({"summary":"Updated the guide","merge":[{"repository":"widgets","branch":"main","base":base,"conflicts":[],"revision":base,"unchanged":true}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["submitted_for_review"], true, "{submitted}");
+    hub.link
+        .complete(&lease, implementation.run_id, None)
+        .await
+        .unwrap();
+
+    let Begin::Run(review) = hub.link.begin_run(&lease).await.unwrap() else {
+        panic!("review never started")
+    };
+    let pending = review.review.as_ref().expect("a review run");
+    assert!(pending.revisions.is_empty(), "{:?}", pending.revisions);
+    assert!(
+        review.repositories.is_empty(),
+        "the unchanged repository gets no checkout: {:?}",
+        review.repositories
+    );
+    let prompt = &review.prompt;
+    assert!(prompt.contains("It changed no repository"), "{prompt}");
+    assert!(prompt.contains("checks set to not_applicable"), "{prompt}");
+    assert!(
+        !prompt.contains("detached at the submitted commits"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(
+            "--- project/notes/guide.md (edited)\n@@ line 3\n-Run them all.\n+Run them one package at a time.\n"
+        ),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("--- project/tasks/"), "{prompt}");
+    assert!(!prompt.contains("INDEX.md ("), "{prompt}");
+}
+
 #[tokio::test]
 async fn with_no_reviewer_named_the_projects_reviewer_agent_reviews() {
     let hub = TestHub::with(Default::default(), std::sync::Arc::new(NoHooks)).await;

@@ -258,7 +258,85 @@ async fn write_owner_in(
     Ok(file)
 }
 
+/// A memory file a task's own runs changed, for its Reviewer (#808): its
+/// content before the task first wrote it and after the task last did.
+/// `None` is a file that did not exist then, or was deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskMemoryChange {
+    /// The stored path, as `projects/<id>/…` or `space/…`.
+    pub path: String,
+    /// At most [`TASK_MEMORY_CHANGE_CHARS`] characters of each side.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// Whether either side was longer and so was cut short.
+    pub cut: bool,
+}
+
+/// Characters of each side of a [`TaskMemoryChange`] read from the
+/// database: a note has no write budget, so a giant one is never loaded
+/// whole just to show a few thousand characters of its diff (#811).
+pub const TASK_MEMORY_CHANGE_CHARS: i64 = 50_000;
+
 impl HubDb {
+    /// The memory files `task`'s runs changed (left as they found them is
+    /// no change), in path order, leaving out what its Reviewers wrote in
+    /// their review rounds: a review round sees only the implementation's
+    /// changes, whichever agent made them.
+    pub async fn task_memory_changes(&self, task: TaskId) -> StoreResult<Vec<TaskMemoryChange>> {
+        let conn = self.db.reader()?;
+        // Only each path's first and last task-written versions matter, so
+        // only the version before the first and the last are read: a note
+        // rewritten many times does not load every version (#811).
+        query_all(
+            &conn,
+            "WITH written AS (
+                 SELECT v.path, MIN(v.version) AS first, MAX(v.version) AS last
+                 FROM memory_versions v
+                 JOIN runs r ON r.id = v.written_by_run
+                 JOIN lanes l ON l.id = r.lane_id
+                 WHERE l.task_id = ?1
+                   -- Not a run of a review round: its Reviewer's runs after the
+                   -- submission, until another agent's run ends the round. The
+                   -- same agent's runs as the task's implementer still count.
+                   AND NOT EXISTS (
+                       SELECT 1 FROM task_reviews w
+                       WHERE w.task_id = ?1 AND w.reviewer = r.agent_id
+                         AND r.id > w.submission_run
+                         AND NOT EXISTS (
+                             SELECT 1 FROM runs o
+                             WHERE o.lane_id = r.lane_id AND o.id > w.submission_run
+                               AND o.id < r.id AND o.agent_id IS NOT w.reviewer))
+                 GROUP BY v.path
+             )
+             SELECT w.path,
+                    (SELECT CASE WHEN b.deleted THEN NULL ELSE substr(b.content, 1, ?2) END
+                     FROM memory_versions b WHERE b.path = w.path AND b.version = w.first - 1),
+                    (SELECT CASE WHEN a.deleted THEN NULL ELSE substr(a.content, 1, ?2) END
+                     FROM memory_versions a WHERE a.path = w.path AND a.version = w.last),
+                    EXISTS (SELECT 1 FROM memory_versions x
+                            WHERE x.path = w.path AND x.version IN (w.first - 1, w.last)
+                              AND NOT x.deleted AND length(x.content) > ?2)
+             FROM written w
+             -- Compared whole here, so an edit past the cut is still a change.
+             WHERE (SELECT CASE WHEN b.deleted THEN NULL ELSE b.content END
+                    FROM memory_versions b WHERE b.path = w.path AND b.version = w.first - 1)
+                IS NOT (SELECT CASE WHEN a.deleted THEN NULL ELSE a.content END
+                        FROM memory_versions a WHERE a.path = w.path AND a.version = w.last)
+             ORDER BY w.path",
+            params![task.get(), TASK_MEMORY_CHANGE_CHARS],
+            |row| {
+                let c = Cols(row);
+                Ok(TaskMemoryChange {
+                    path: c.text(0)?,
+                    before: c.opt_text(1)?,
+                    after: c.opt_text(2)?,
+                    cut: c.bool(3)?,
+                })
+            },
+        )
+        .await
+    }
+
     /// Appends an older version's content as a new version under today's owner write rules.
     pub async fn rollback_memory(
         &self,

@@ -510,15 +510,37 @@ impl GitWorkspaces {
         revision: &str,
     ) -> Result<Option<DiffPreview>, WorkspaceError> {
         let range = format!("{base}...{revision}");
+        // Whether anything changed decides if a review gets a checkout
+        // (#808), so it is asked of Git directly, with NUL-separated names
+        // and submodule changes counted whatever `diff.ignoreSubmodules`
+        // says, not inferred from the parsed numstat.
+        let names = git(
+            Some(worktree),
+            [
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=none",
+                range.as_str(),
+            ],
+        )
+        .await?;
+        if names.is_empty() {
+            return Ok(None);
+        }
         let numstat = git(
             Some(worktree),
-            ["diff", "--numstat", "--no-renames", range.as_str()],
+            [
+                "diff",
+                "--numstat",
+                "--no-renames",
+                "--ignore-submodules=none",
+                range.as_str(),
+            ],
         )
         .await?;
         let files = parse_numstat(&numstat);
-        if files.is_empty() {
-            return Ok(None);
-        }
         let insertions = files.iter().map(|f| f.insertions).sum();
         let deletions = files.iter().map(|f| f.deletions).sum();
         let raw_patch = git(
@@ -528,6 +550,7 @@ impl GitWorkspaces {
                 "--unified=3",
                 "--no-color",
                 "--no-renames",
+                "--ignore-submodules=none",
                 range.as_str(),
             ],
         )
@@ -635,7 +658,8 @@ fn parse_numstat(output: &str) -> Vec<DiffFileStat> {
             let mut parts = line.splitn(3, '\t');
             let added = parts.next()?;
             let removed = parts.next()?;
-            let path = parts.next()?.trim();
+            // Not trimmed: a path may begin or end with spaces, or be one.
+            let path = parts.next()?;
             if path.is_empty() {
                 return None;
             }
@@ -1016,11 +1040,12 @@ impl Workspaces for GitWorkspaces {
             let worktree = self.worktree(task, repository);
             let revision = git(Some(&worktree), ["rev-parse", "--verify", branch.as_str()]).await?;
             let revision = revision.trim().to_owned();
-            let diff = self
+            let preview = self
                 .compute_diff_preview(repository, &worktree, &commit, &revision)
-                .await
-                .ok()
-                .flatten();
+                .await;
+            // A diff that failed is not proof of no changes: only a computed empty one is.
+            let unchanged = matches!(preview, Ok(None));
+            let diff = preview.ok().flatten();
             checks.push(MergeCheck {
                 repository: repository.name.clone(),
                 branch: repository.default_branch.clone(),
@@ -1028,6 +1053,7 @@ impl Workspaces for GitWorkspaces {
                 base: commit,
                 revision: Some(revision),
                 diff,
+                unchanged,
             });
         }
         Ok(checks)
@@ -1055,6 +1081,7 @@ impl Workspaces for GitWorkspaces {
                 base: commit,
                 revision: None,
                 diff: None,
+                unchanged: false,
             });
         }
         Ok(checks)
