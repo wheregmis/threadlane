@@ -499,6 +499,9 @@ impl InboxStore for HubDb {
                AND (l.backoff_until IS NULL OR l.backoff_until <= ?1)
                AND NOT (l.kind = 'task' AND EXISTS (
                    SELECT 1 FROM decisions d WHERE d.lane_id = l.id AND d.status = 'pending'))
+               -- A task paused for you waits until a message queues it (#801).
+               AND NOT EXISTS (SELECT 1 FROM tasks t
+                   WHERE t.lane_id = l.id AND t.status = 'waiting_on_you')
              GROUP BY l.id
              ORDER BY MIN(CASE WHEN l.kind = 'lead' AND e.trust = 'user' THEN 0 ELSE 1 END),
                       MIN(e.id)",

@@ -796,10 +796,35 @@ impl HubTools {
     ) -> Result<Json, ToolError> {
         let object = fields(
             arguments,
-            &["summary", MERGE_CHECKS, "pr_verdict", "reviewed_head"],
+            &[
+                "summary",
+                MERGE_CHECKS,
+                "pr_verdict",
+                "reviewed_head",
+                "blocked",
+            ],
         )?;
         let summary = text_field(object, "summary")?.ok_or_else(|| missing("summary"))?;
         let mut result = json!({ "summary": summary });
+        // A task that could not start or do its work waits for the owner
+        // instead of going to review: there is nothing to review (#801).
+        let blocked = match object.get("blocked") {
+            None | Some(Json::Bool(false)) => false,
+            Some(Json::Bool(true)) => true,
+            Some(_) => return Err(invalid("blocked must be true or false")),
+        };
+        if blocked {
+            if summary.trim().is_empty() {
+                return Err(invalid(
+                    "a blocked finish needs the reason in summary: what stops the work and what \
+                     the owner must do",
+                ));
+            }
+            if object.contains_key("pr_verdict") || object.contains_key("reviewed_head") {
+                return Err(invalid("a blocked finish cannot carry a PR verdict"));
+            }
+            result["blocked"] = json!(true);
+        }
         if let Some(task_id) = context.task_id {
             let assigned = self
                 .db
@@ -835,6 +860,7 @@ impl HubTools {
             result[MERGE_CHECKS] = merge.clone();
         }
         if result.get("pr_verdict").is_none()
+            && !blocked
             && let Some(task_id) = context.task_id
             && let Some(reviewer) = self.implementation_reviewer(context.project_id).await?
         {
@@ -868,6 +894,13 @@ impl HubTools {
                     StoreError::Invalid(_) => crate::memory::refused(context.project_id, error),
                     other => tool_error(other),
                 })?;
+        if blocked {
+            return Ok(json!({
+                "task_id": task.id.to_string(),
+                "blocked": true,
+                "next": "End your turn now. When this run ends, the task waits for the owner with your reason, and the lead is told.",
+            }));
+        }
         Ok(json!({
             "task_id": task.id.to_string(),
             "finished": true,
@@ -1647,11 +1680,15 @@ fn task_definitions() -> Vec<ToolDefinition> {
             FINISH_TASK,
             "Report your task done with a summary of the result, then end your turn. \
              The summary is what the lead sees. Write your progress file, \
-             project/tasks/<task id>.md, first: finishing is refused without it.",
+             project/tasks/<task id>.md, first: finishing is refused without it. \
+             If you could not start or do the work (for example, no repository is attached), \
+             set blocked to true with the reason in summary: the task then waits for the owner \
+             instead of going to review.",
             Tier::Local,
             json!({
                 "type": "object",
                 "properties": {
+                    "blocked": {"type":"boolean","description":"True when you could not start or do the work and wrote no changes. The task skips review and waits for the owner; summary must say what blocks it and what the owner must do."},
                     "pr_verdict": {"type":"string","enum":["approved","changes_requested"],"description":"Required for a standalone PR code review."},
                     "reviewed_head": {"type":"string","description":"Full SHA actually reviewed for a standalone PR code review."},
                     "summary": {

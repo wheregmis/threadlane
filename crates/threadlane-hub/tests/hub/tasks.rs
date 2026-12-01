@@ -3542,3 +3542,279 @@ async fn a_review_at_its_usage_limit_waits_for_the_reset_and_says_when() {
     );
     assert_eq!(task(&hub, &id).await.waiting_reason, None);
 }
+
+/// A hub with an Engineer and a Reviewer, and one queued task of the
+/// Engineer's with no repository attached, as in #801.
+async fn unattached_review_task() -> (TestHub, Task) {
+    let hub = TestHub::with(
+        threadlane_hub::HubSettings {
+            reviewer: Some("Reviewer".into()),
+            ..Default::default()
+        },
+        std::sync::Arc::new(NoHooks),
+    )
+    .await;
+    hub.hello().await;
+    let engineer = engineer(&hub, 1).await;
+    let project = hub.general().await;
+    let reviewer = hub
+        .db
+        .create_agent(&NewAgent::named("Reviewer", "reviewer"))
+        .await
+        .unwrap();
+    hub.db
+        .bind(&NewBinding {
+            project_id: project.id,
+            agent_id: reviewer.id,
+            mode: Some(Mode::OnRequest),
+            is_lead: false,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    let created = hub
+        .db
+        .create_task(
+            None,
+            &NewTask {
+                project_id: project.id,
+                agent_id: engineer,
+                title: "Fix the page".into(),
+                goal: "Fix the page in app".into(),
+                repositories: vec![],
+                parent_task_id: None,
+                depends_on: vec![],
+                origin: TaskOrigin::User,
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    (hub, created)
+}
+
+/// Begins the next run of `task`'s lane, finishing any lead run first.
+async fn begin_task_run(hub: &TestHub, task: &Task) -> (Lease, RunAssignment) {
+    loop {
+        let (lease, run) = begin(&*hub.link).await;
+        if run.task_id == Some(task.id) {
+            return (lease, run);
+        }
+        assert_eq!(run.lane_kind, LaneKind::Lead, "{run:?}");
+        finish_run(hub, &lease, &run).await;
+    }
+}
+
+/// The owner messages task `task` directly.
+async fn message_task(hub: &TestHub, task: &Task, id: &str, text: &str) {
+    hub.api
+        .send_message(&threadlane_core::client::UserMessage {
+            project: None,
+            text: text.to_owned(),
+            images: Vec::new(),
+            client_message_id: id.to_owned(),
+            task: Some(task.id),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_task_finished_as_blocked_skips_review_and_waits_for_the_owner() {
+    let (hub, created) = unattached_review_task().await;
+    let id = created.id.to_string();
+    let (lease, run) = begin_task_run(&hub, &created).await;
+    write_progress(&hub, &lease, &run, &id).await;
+    let invalid = call(
+        &hub,
+        &lease,
+        &run,
+        "bad",
+        FINISH_TASK,
+        json!({"summary": "No repository", "blocked": "yes"}),
+    )
+    .await;
+    assert!(
+        matches!(&invalid, Err(ToolError::InvalidArguments(why)) if why.contains("blocked")),
+        "{invalid:?}"
+    );
+    let finished = call(
+        &hub,
+        &lease,
+        &run,
+        "blocked",
+        FINISH_TASK,
+        json!({"summary": "No repository is attached, so I cannot start. Attach app.", "blocked": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished["blocked"], true, "{finished}");
+    assert!(finished.get("submitted_for_review").is_none(), "{finished}");
+    finish_run(&hub, &lease, &run).await;
+
+    // No review round: the task waits on you with the agent's reason.
+    let waiting = task(&hub, &id).await;
+    assert_eq!(waiting.status, TaskStatus::WaitingOnYou);
+    assert_eq!(waiting.result, None);
+    let reason = waiting.waiting_reason.clone().unwrap();
+    assert!(
+        reason.starts_with(threadlane_store::BLOCKED_FINISH_REASON)
+            && reason.contains("Attach app"),
+        "{reason}"
+    );
+    assert!(hub.db.task_reviews(created.id).await.unwrap().is_empty());
+    // The lead hears of it, and nothing runs the task until you answer.
+    let told = task_results(&hub).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["blocked"], true);
+    assert_eq!(told[0].payload["status"], "waiting_on_you");
+    while let Some(lane) = hub.db.ready_lanes(hub.clock.now()).await.unwrap().first() {
+        assert_ne!(*lane, waiting.lane_id);
+        let (lease, run) = begin(&*hub.link).await;
+        finish_run(&hub, &lease, &run).await;
+    }
+
+    // Your message resumes it.
+    message_task(&hub, &created, "m-resume", "Attached; continue").await;
+    assert_eq!(task(&hub, &id).await.status, TaskStatus::Queued);
+    let (lease, resumed) = begin_task_run(&hub, &created).await;
+    assert!(resumed.review.is_none());
+    assert!(resumed.prompt.contains("Attached; continue"));
+    hub.link
+        .complete(&lease, resumed.run_id, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn changes_requested_rounds_without_new_commits_pause_the_task_for_the_owner() {
+    let (hub, created) = unattached_review_task().await;
+    let id = created.id.to_string();
+    let project = hub.general().await;
+    let app = hub
+        .db
+        .create_repository(&threadlane_core::model::NewRepository {
+            project_id: project.id,
+            name: "app".into(),
+            remote_url: "https://github.com/acme/app.git".into(),
+            default_branch: "main".into(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
+    // One round: the Engineer submits, the Reviewer requests changes.
+    let round = |lease: Lease, run: RunAssignment, n: usize, finish: Json| {
+        let hub = &hub;
+        let id = id.clone();
+        async move {
+            write_progress(hub, &lease, &run, &id).await;
+            let submitted = call(hub, &lease, &run, &format!("f{n}"), FINISH_TASK, finish)
+                .await
+                .unwrap();
+            assert_eq!(submitted["submitted_for_review"], true, "{submitted}");
+            hub.link.complete(&lease, run.run_id, None).await.unwrap();
+            assert_eq!(task(hub, &id).await.status, TaskStatus::InReview);
+            let Begin::Run(review) = hub.link.begin_run(&lease).await.unwrap() else {
+                panic!("review {n} never started");
+            };
+            assert!(review.review.is_some());
+            call(
+                hub,
+                &lease,
+                &review,
+                &format!("v{n}"),
+                "finish_review",
+                json!({"verdict": "changes_requested", "feedback": format!("Round {n}: no code"), "checks": "not_applicable", "checks_note": "nothing to check"}),
+            )
+            .await
+            .unwrap();
+            hub.link
+                .complete(&lease, review.run_id, None)
+                .await
+                .unwrap();
+            lease
+        }
+    };
+    let blocked_summary = json!({"summary": "Blocked: no repository"});
+    let (mut lease, mut run) = begin_task_run(&hub, &created).await;
+    for n in 1..threadlane_store::MAX_EMPTY_REVIEW_ROUNDS {
+        lease = round(lease, run, n, blocked_summary.clone()).await;
+        assert_eq!(
+            task(&hub, &id).await.status,
+            TaskStatus::Queued,
+            "round {n}"
+        );
+        let Begin::Run(next) = hub.link.begin_run(&lease).await.unwrap() else {
+            panic!("round {n} was not sent back");
+        };
+        assert!(next.prompt.contains(&format!("Round {n}: no code")));
+        run = *next;
+    }
+    let cap = threadlane_store::MAX_EMPTY_REVIEW_ROUNDS;
+    let lease = round(lease, run, cap, blocked_summary.clone()).await;
+
+    // The cap pauses it for you instead of sending it back again.
+    let paused = task(&hub, &id).await;
+    assert_eq!(paused.status, TaskStatus::WaitingOnYou);
+    assert_eq!(paused.result, None);
+    let reason = paused.waiting_reason.clone().unwrap();
+    assert!(
+        reason.starts_with(threadlane_store::REVIEW_PAUSE_REASON)
+            && reason.contains(&format!("{cap} times in a row")),
+        "{reason}"
+    );
+    assert_eq!(hub.link.begin_run(&lease).await.unwrap(), Begin::Idle);
+    hub.link.release(&lease).await.unwrap();
+    let told = task_results(&hub).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["review_rounds"], cap);
+    while let Some(lane) = hub.db.ready_lanes(hub.clock.now()).await.unwrap().first() {
+        assert_ne!(*lane, paused.lane_id, "a paused task must not run");
+        let (lease, run) = begin(&*hub.link).await;
+        finish_run(&hub, &lease, &run).await;
+    }
+
+    // Your attach on the task screen is saved, and the paused task stays put.
+    let TaskReply::Task { task: attached } = hub
+        .api
+        .tasks(TaskRequest::AttachRepositories {
+            task: created.id,
+            repositories: vec!["app".into()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a task");
+    };
+    assert_eq!(attached.repositories, [app.id]);
+    let saved = task(&hub, &id).await;
+    assert_eq!(saved.repositories, [app.id]);
+    assert_eq!(saved.status, TaskStatus::WaitingOnYou);
+
+    // Your message resumes it with the attached repository and the last feedback.
+    message_task(&hub, &created, "m-resume", "Attached app; continue").await;
+    assert_eq!(task(&hub, &id).await.status, TaskStatus::Queued);
+    let (lease, resumed) = begin_task_run(&hub, &created).await;
+    assert!(resumed.review.is_none());
+    assert_eq!(resumed.repositories, std::slice::from_ref(&app));
+    assert!(resumed.prompt.contains(&format!("Round {cap}: no code")));
+    assert!(resumed.prompt.contains("Attached app; continue"));
+
+    // New commits start a fresh count: changes requested on them send it back.
+    let lease = round(
+        lease,
+        resumed,
+        cap + 1,
+        json!({"summary": "Fixed in app", "merge": [{"repository": "app", "branch": "main", "base": "main", "conflicts": [], "revision": "b".repeat(40)}]}),
+    )
+    .await;
+    assert_eq!(task(&hub, &id).await.status, TaskStatus::Queued);
+    assert!(matches!(
+        hub.link.begin_run(&lease).await.unwrap(),
+        Begin::Run(_)
+    ));
+}
