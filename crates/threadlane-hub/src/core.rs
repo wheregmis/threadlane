@@ -538,7 +538,11 @@ impl HubCore {
     /// A store error.
     pub async fn sweep_once(&self) -> Result<Vec<LaneId>, HubError> {
         let now = self.inner.clock.now();
-        let expired = self.inner.db.expire_leases(now).await?;
+        let expired = self
+            .inner
+            .db
+            .expire_leases(now, self.inner.settings.lease_ttl)
+            .await?;
         // A cooldown may have ended, or the space may have run out of
         // accounts without a notice yet (a crash in between).
         self.notice_accounts().await?;

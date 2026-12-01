@@ -70,6 +70,15 @@ pub const MAX_EMPTY_REVIEW_ROUNDS: usize = 3;
 /// [`MAX_EMPTY_REVIEW_ROUNDS`] such rounds.
 pub const REVIEW_PAUSE_REASON: &str = "Paused for you: ";
 
+/// How many runs in a row whose lease ended before they finished pause the
+/// task for the owner instead of retrying it again (#792).
+pub const MAX_LEASE_ENDINGS: i64 = 5;
+
+/// The start of the `waiting_reason` of a task paused after
+/// [`MAX_LEASE_ENDINGS`] such runs. It starts like [`REVIEW_PAUSE_REASON`],
+/// so only a message or a lead wake resumes it.
+pub const LEASE_PAUSE_REASON: &str = "Paused for you: lease ended repeatedly: ";
+
 /// One DB-backed page of agent-visible tasks, including counts for empty pages.
 #[derive(Debug)]
 pub struct TaskListPage {
@@ -1086,13 +1095,32 @@ pub(crate) async fn on_run_failed(
 }
 
 /// A lane's lease went away with a run in flight: its task is queued again,
-/// or waits on you if the run asked something.
-pub(crate) async fn on_lane_reclaimed(conn: &Connection, lane_id: LaneId) -> StoreResult<()> {
-    if let Some(task) = task_of_lane(conn, lane_id).await?
+/// or waits on you if the run asked something. When `abandoned` runs bring
+/// the lane's streak of lease endings to a multiple of
+/// [`MAX_LEASE_ENDINGS`], the task is paused for the owner instead, with one
+/// warning to its lead lane (#792). `error` is why the lease ended.
+pub(crate) async fn on_lane_reclaimed(
+    conn: &Connection,
+    lane_id: LaneId,
+    abandoned: bool,
+    error: &str,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let task = task_of_lane(conn, lane_id).await?;
+    if let Some(task) = &task
         && task.status == TaskStatus::Running
-        && wait_on_decision(conn, &task).await?
+        && wait_on_decision(conn, task).await?
     {
         return Ok(());
+    }
+    if abandoned
+        && let Some(task) = &task
+        && matches!(task.status, TaskStatus::Running | TaskStatus::InReview)
+    {
+        let endings = lease_endings(conn, lane_id).await?;
+        if endings >= MAX_LEASE_ENDINGS && endings % MAX_LEASE_ENDINGS == 0 {
+            return pause_for_lease_endings(conn, task, endings, error, now).await;
+        }
     }
     exec(
         conn,
@@ -1105,6 +1133,74 @@ pub(crate) async fn on_lane_reclaimed(conn: &Connection, lane_id: LaneId) -> Sto
     )
     .await?;
     Ok(())
+}
+
+/// How many of the lane's latest runs, newest first, were abandoned in a
+/// row because their lease ended (#792).
+async fn lease_endings(conn: &Connection, lane_id: LaneId) -> StoreResult<i64> {
+    query_one(
+        conn,
+        "SELECT COUNT(*) FROM runs WHERE lane_id = ?1 AND id > COALESCE((
+             SELECT MAX(id) FROM runs WHERE lane_id = ?1
+               AND (status != 'abandoned' OR error IS NULL OR error NOT LIKE 'lease ended%')), 0)",
+        params![lane_id.get()],
+        |row| Cols(row).i64(0),
+    )
+    .await
+}
+
+/// Stops retrying `task` after `endings` lease endings in a row (#792): it
+/// waits on you, and its lead lane is told once for this streak. A task in
+/// review keeps its result and review; its lane is stopped until your
+/// message resumes it.
+async fn pause_for_lease_endings(
+    conn: &Connection,
+    task: &Task,
+    endings: i64,
+    error: &str,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let last = error.strip_prefix("lease ended: ").unwrap_or(error);
+    let reason = format!(
+        "{LEASE_PAUSE_REASON}{endings} runs in a row ended because their lease ended before \
+         they finished; the last one's {last}. Check the host and any long-running step, then \
+         send the task a message to resume it, or cancel it"
+    );
+    let run: i64 = query_one(
+        conn,
+        "SELECT COALESCE(MAX(id), 0) FROM runs WHERE lane_id = ?1",
+        params![task.lane_id.get()],
+        |row| Cols(row).i64(0),
+    )
+    .await?;
+    let key = format!("lease-pause:{}:{run}", task.id.get());
+    let extra = json!({"lease_endings": endings, "lease_end_reason": error});
+    if task.status == TaskStatus::Running {
+        return pause_for_owner(conn, task, &reason, key, extra, now).await;
+    }
+    exec(
+        conn,
+        "UPDATE lanes SET stopped = 1 WHERE id = ?1",
+        params![task.lane_id.get()],
+    )
+    .await?;
+    exec(
+        conn,
+        "UPDATE tasks SET waiting_reason = ?2 WHERE id = ?1",
+        params![task.id.get(), reason.as_str()],
+    )
+    .await?;
+    let mut payload = json!({
+        "task_id": task.id,
+        "task": task.id.to_string(),
+        "title": task.title,
+        "status": task.status,
+        "reason": reason,
+    });
+    if let (Json::Object(payload), Json::Object(extra)) = (&mut payload, extra) {
+        payload.extend(extra);
+    }
+    tell_lead(conn, task, key, payload, now).await
 }
 
 /// An event arrived in a lane: a sleeping task is queued again (Plan.md

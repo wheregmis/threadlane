@@ -199,15 +199,40 @@ pub(crate) async fn insert_event_with_skip_in(
     Ok(Inserted::New(id))
 }
 
+/// The `error` of a run abandoned because its lease expired while its host
+/// was still reporting in: the host kept running but stopped renewing that
+/// lease (#792).
+pub const LEASE_TIMED_OUT: &str =
+    "lease ended: it timed out while its host was still online but not renewing it";
+
+/// The `error` of a run abandoned because its lease expired after its host
+/// went offline, crashed or stopped reporting in (#792).
+pub const LEASE_HOST_STOPPED: &str = "lease ended: its host went offline or stopped reporting in";
+
+/// The `error` of a run abandoned because its host released the lease
+/// before the run finished, such as when the runner shut down (#792).
+pub const LEASE_RELEASED: &str = "lease ended: its host released it before the run finished";
+
+/// How a lane's lease went away, for the end reason of a run it abandons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseEnd {
+    /// The lease expired without being renewed. Leases last `ttl`, and a
+    /// live host reports in more often than that.
+    Expired { ttl: Duration },
+    /// The holder gave the lease up.
+    Released,
+}
+
 /// Ends whatever was in flight on a lane whose lease is going away: claimed
-/// events return to pending, active runs are abandoned, and a running task
-/// is queued again.
+/// events return to pending, active runs are abandoned with why the lease
+/// ended, and a running task is queued again, or paused for the owner after
+/// too many lease endings in a row (#792).
 pub(crate) async fn reclaim_lane(
     conn: &Connection,
     lane_id: LaneId,
+    why: LeaseEnd,
     now: Timestamp,
 ) -> StoreResult<()> {
-    task::on_lane_reclaimed(conn, lane_id).await?;
     exec(
         conn,
         "UPDATE events SET status = 'pending', claimed_by_run = NULL
@@ -215,18 +240,58 @@ pub(crate) async fn reclaim_lane(
         params![lane_id.get()],
     )
     .await?;
-    exec(
+    let error = match why {
+        LeaseEnd::Released => LEASE_RELEASED,
+        LeaseEnd::Expired { ttl } => {
+            // A host is live when it is online and reported in within one
+            // lease TTL. Hosts heartbeat more often than that, and a host
+            // that crashed or lost its connection is never marked offline,
+            // so its last report is the only fresh sign of life.
+            let since = now.as_millis().saturating_sub(ttl_millis(ttl)?);
+            let live = query_opt(
+                conn,
+                "SELECT m.status = 'online' AND COALESCE(m.last_seen > ?2, 0)
+                 FROM lanes l JOIN machines m ON m.id = l.lease_owner WHERE l.id = ?1",
+                params![lane_id.get(), since],
+                |row| Cols(row).bool(0),
+            )
+            .await?;
+            if live == Some(false) {
+                LEASE_HOST_STOPPED
+            } else {
+                LEASE_TIMED_OUT
+            }
+        }
+    };
+    let abandoned = exec(
         conn,
         "UPDATE runs SET ended_at = ?1,
              status = CASE WHEN lease_epoch = (SELECT cancelled_epoch FROM lanes WHERE id = ?2)
                            THEN 'stopped' ELSE 'abandoned' END,
              error = CASE WHEN lease_epoch = (SELECT cancelled_epoch FROM lanes WHERE id = ?2)
-                          THEN 'stopped by the user' ELSE 'lease ended' END
+                          THEN 'stopped by the user' ELSE ?3 END
          WHERE lane_id = ?2 AND status = 'active'",
-        params![now.as_millis(), lane_id.get()],
+        params![now.as_millis(), lane_id.get(), error],
     )
     .await?;
+    task::on_lane_reclaimed(conn, lane_id, abandoned > 0, error, now).await?;
     Ok(())
+}
+
+/// Whether reclaiming a lane left it unable to run: stopped, its task
+/// paused for you, or waiting on a decision.
+async fn paused_after_reclaim(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
+    query_one(
+        conn,
+        "SELECT l.stopped != 0
+             OR EXISTS (SELECT 1 FROM tasks t WHERE t.lane_id = l.id AND t.status = 'waiting_on_you')
+             OR (l.kind = 'task' AND EXISTS (
+                 SELECT 1 FROM decisions d WHERE d.lane_id = l.id AND d.status = 'pending'))
+         FROM lanes l WHERE l.id = ?1",
+        params![lane_id.get()],
+        |row| Cols(row).bool(0),
+    )
+    .await
 }
 
 pub(crate) async fn check_running(conn: &Connection, lease: &Lease) -> StoreResult<()> {
@@ -571,7 +636,19 @@ impl InboxStore for HubDb {
         }
         if lane.lease_owner.is_some() {
             // Taking over an expired lease ends the previous holder's run.
-            reclaim_lane(tx.conn(), lane_id, now).await?;
+            reclaim_lane(tx.conn(), lane_id, LeaseEnd::Expired { ttl }, now).await?;
+            // Ending that run can pause the task for the owner (#792). The
+            // pause must hold, so no new lease is granted with it.
+            if paused_after_reclaim(tx.conn(), lane_id).await? {
+                exec(
+                    tx.conn(),
+                    "UPDATE lanes SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",
+                    params![lane_id.get()],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(None);
+            }
         }
         let epoch = query_one(
             tx.conn(),
@@ -620,7 +697,7 @@ impl InboxStore for HubDb {
             Err(StoreError::StaleLease { .. }) => return Ok(()),
             Err(other) => return Err(other),
         }
-        reclaim_lane(tx.conn(), lease.lane_id, self.now()).await?;
+        reclaim_lane(tx.conn(), lease.lane_id, LeaseEnd::Released, self.now()).await?;
         exec(
             tx.conn(),
             "UPDATE lanes SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",
@@ -630,7 +707,7 @@ impl InboxStore for HubDb {
         tx.commit().await
     }
 
-    async fn expire_leases(&self, now: Timestamp) -> StoreResult<Vec<LaneId>> {
+    async fn expire_leases(&self, now: Timestamp, ttl: Duration) -> StoreResult<Vec<LaneId>> {
         let has_expired = query_one(
             &self.db.reader()?,
             "SELECT EXISTS(SELECT 1 FROM lanes WHERE lease_owner IS NOT NULL AND lease_expires_at <= ?1)",
@@ -654,7 +731,7 @@ impl InboxStore for HubDb {
             return Ok(expired);
         }
         for lane_id in &expired {
-            reclaim_lane(tx.conn(), *lane_id, now).await?;
+            reclaim_lane(tx.conn(), *lane_id, LeaseEnd::Expired { ttl }, now).await?;
             exec(
                 tx.conn(),
                 "UPDATE lanes SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",

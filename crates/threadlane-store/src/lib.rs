@@ -43,12 +43,13 @@ use crate::db::{Db, DbLocation, exec, query_all, query_opt};
 use crate::row::{Cols, json_text, params};
 
 pub use crate::decision::NO_RESPONSE;
+pub use crate::inbox::{LEASE_HOST_STOPPED, LEASE_RELEASED, LEASE_TIMED_OUT};
 pub use crate::migrate::SCHEMA_VERSION;
 pub use crate::pruning::{TaskPruningPolicy, TaskPruningReport};
 pub use crate::task::{
-    BLOCKED_FINISH_REASON, BLOCKED_REASON, MAX_EMPTY_REVIEW_ROUNDS, NO_GH_REASON,
-    REVIEW_PAUSE_REASON, TASK_SOURCE, TaskListPage, UNATTACHED_REPO_REASON, UNWOKEN_REASON,
-    USAGE_LIMIT_ERROR, USAGE_LIMIT_HOLD,
+    BLOCKED_FINISH_REASON, BLOCKED_REASON, LEASE_PAUSE_REASON, MAX_EMPTY_REVIEW_ROUNDS,
+    MAX_LEASE_ENDINGS, NO_GH_REASON, REVIEW_PAUSE_REASON, TASK_SOURCE, TaskListPage,
+    UNATTACHED_REPO_REASON, UNWOKEN_REASON, USAGE_LIMIT_ERROR, USAGE_LIMIT_HOLD,
 };
 pub use crate::task_review::{GithubReview, TASK_REVIEW_SOURCE, TaskReview};
 pub use crate::timer::TIMER_SOURCE;
