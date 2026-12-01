@@ -176,8 +176,9 @@ impl HubCore {
             }),
         };
         core.ensure_dreaming().await?;
-        // A restart keeps a low disk low until it clears the recovery margin.
-        if core.inner.db.disk_low_noticed().await? {
+        // A restart keeps a low disk low until it clears the recovery
+        // margin; with the check off it is never low.
+        if core.inner.settings.low_disk_space.is_some() && core.inner.db.disk_low_noticed().await? {
             core.inner.disk_low.store(true, Ordering::Relaxed);
         }
         Ok(core)

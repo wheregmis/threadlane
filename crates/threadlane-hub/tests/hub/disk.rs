@@ -62,6 +62,46 @@ async fn ended_task(hub: &TestHub, root: &Path, request: &str) -> (Task, PathBuf
     (task, work)
 }
 
+/// A cancelled task of a repository, with its worktree directory.
+async fn ended_task_with_repository(hub: &TestHub, root: &Path) -> (Task, PathBuf) {
+    hub.dreaming_off(None).await;
+    let general = hub.general().await;
+    hub.db
+        .create_repository(&NewRepository {
+            project_id: general.id,
+            name: "app".to_owned(),
+            remote_url: "/remotes/app.git".to_owned(),
+            default_branch: "main".to_owned(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let TaskReply::Task { task } = hub
+        .api
+        .tasks(TaskRequest::Create {
+            project: None,
+            title: "Fix the page".into(),
+            goal: "The page loads.".into(),
+            agent: "Lead".into(),
+            repositories: vec!["app".into()],
+            depends_on: Vec::new(),
+            playbooks: Vec::new(),
+            client_request_id: "with-repo".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a task");
+    };
+    hub.api
+        .tasks(TaskRequest::Cancel { task: task.id })
+        .await
+        .unwrap();
+    let work = root.join("worktrees").join(task.id.to_string());
+    std::fs::create_dir_all(work.join("app")).unwrap();
+    (task, work)
+}
+
 /// The texts of the disk notices sent so far.
 async fn disk_notices(hub: &TestHub) -> Vec<String> {
     while hub.core.dispatch_once().await.unwrap() > 0 {}
@@ -211,41 +251,7 @@ async fn pruning_an_ended_task_waits_out_its_worktrees_retention() {
         ..HubSettings::default()
     };
     let hub = hub(settings, dir.path(), &free).await;
-    hub.dreaming_off(None).await;
-    let general = hub.general().await;
-    hub.db
-        .create_repository(&NewRepository {
-            project_id: general.id,
-            name: "app".to_owned(),
-            remote_url: "/remotes/app.git".to_owned(),
-            default_branch: "main".to_owned(),
-            protected_branches: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let TaskReply::Task { task } = hub
-        .api
-        .tasks(TaskRequest::Create {
-            project: None,
-            title: "Fix the page".into(),
-            goal: "The page loads.".into(),
-            agent: "Lead".into(),
-            repositories: vec!["app".into()],
-            depends_on: Vec::new(),
-            playbooks: Vec::new(),
-            client_request_id: "with-repo".into(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected a task");
-    };
-    hub.api
-        .tasks(TaskRequest::Cancel { task: task.id })
-        .await
-        .unwrap();
-    let work = dir.path().join("worktrees").join(task.id.to_string());
-    std::fs::create_dir_all(work.join("app")).unwrap();
+    let (task, work) = ended_task_with_repository(&hub, dir.path()).await;
 
     hub.core.sweep_once().await.unwrap();
     assert!(
@@ -260,4 +266,45 @@ async fn pruning_an_ended_task_waits_out_its_worktrees_retention() {
         hub.db.task(task.id).await.unwrap().is_none(),
         "pruned once the retention is over"
     );
+}
+
+#[tokio::test]
+async fn a_restart_with_the_disk_check_off_forgets_a_low_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = Arc::new(AtomicU64::new(GB));
+    let settings = HubSettings {
+        worktree_retention: 30 * DAY,
+        low_disk_space: Some(5 * GB),
+        max_terminal_tasks_per_project: Some(0),
+        ..HubSettings::default()
+    };
+    let hub = hub(settings.clone(), dir.path(), &free).await;
+    hub.core.sweep_once().await.unwrap();
+    assert_eq!(disk_notices(&hub).await.len(), 1);
+
+    let off = HubSettings {
+        low_disk_space: None,
+        ..settings
+    };
+    let core = HubCore::new(
+        hub.db.clone(),
+        Arc::new(hub.clock.clone()),
+        Arc::new(NoHooks),
+        off,
+    )
+    .await
+    .unwrap();
+    let hub = wire(
+        TestHub::around(core, hub.clock.clone()).await,
+        dir.path(),
+        &free,
+    )
+    .await;
+    let (task, work) = ended_task_with_repository(&hub, dir.path()).await;
+    hub.core.sweep_once().await.unwrap();
+    assert!(
+        hub.db.task(task.id).await.unwrap().is_some(),
+        "pruning keeps the retention: the disk is not checked"
+    );
+    assert!(work.is_dir());
 }
