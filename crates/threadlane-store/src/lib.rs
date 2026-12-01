@@ -43,6 +43,7 @@ use crate::db::{Db, DbLocation, exec, query_all, query_opt};
 use crate::row::{Cols, json_text, params};
 
 pub use crate::decision::NO_RESPONSE;
+pub use crate::memory::TaskMemoryChange;
 pub use crate::migrate::SCHEMA_VERSION;
 pub use crate::pruning::{TaskPruningPolicy, TaskPruningReport};
 pub use crate::task::{

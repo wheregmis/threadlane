@@ -103,6 +103,11 @@ pub struct MergeCheck {
     /// Optional bounded diff preview against the base branch. Older results omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<DiffPreview>,
+    /// The task branch changes no file against the base, so it has nothing
+    /// to review (#808). Set only when the diff was computed; older results
+    /// and a diff that failed leave it false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
 }
 
 /// Identifies a checkout reused when a review resumes on the same machine.

@@ -960,23 +960,29 @@ impl HubTools {
             .repositories(task.project_id)
             .await
             .map_err(tool_error)?;
-        task.repositories
-            .iter()
-            .map(|id| {
-                let commit = repositories
-                    .iter()
-                    .find(|repo| repo.id == *id)
-                    .and_then(|repo| checks.iter().find(|check| check.repository == repo.name))
-                    .and_then(|check| check.revision.clone())
-                    .ok_or_else(|| {
-                        ToolError::Blocked(format!("No submitted commit for repository {id}"))
-                    })?;
-                Ok(ReviewRevision {
-                    repository: *id,
-                    commit,
-                })
-            })
-            .collect()
+        let mut revisions = Vec::new();
+        for id in &task.repositories {
+            let check = repositories
+                .iter()
+                .find(|repo| repo.id == *id)
+                .and_then(|repo| checks.iter().find(|check| check.repository == repo.name));
+            // A repository the task did not change gets no review checkout:
+            // it has nothing to review, and a notes-only task's Reviewer would
+            // be handed unrelated code (#808).
+            if check.is_some_and(|check| check.unchanged) {
+                continue;
+            }
+            let commit = check
+                .and_then(|check| check.revision.clone())
+                .ok_or_else(|| {
+                    ToolError::Blocked(format!("No submitted commit for repository {id}"))
+                })?;
+            revisions.push(ReviewRevision {
+                repository: *id,
+                commit,
+            });
+        }
+        Ok(revisions)
     }
 
     async fn finish_review(

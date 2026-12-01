@@ -467,6 +467,21 @@ async fn the_merge_check_names_the_base_and_the_conflicting_files_and_touches_no
 }
 
 #[tokio::test]
+async fn the_merge_check_marks_a_task_branch_with_no_changes_unchanged() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    s.land_on_main("other.txt", "elsewhere");
+    let untouched = s.check_merge(T1).await;
+    assert!(untouched.unchanged, "{untouched:?}");
+    assert!(untouched.diff.is_none());
+
+    std::fs::write(path.join("new.txt"), "new").unwrap();
+    s.checkpoint(T1).await;
+    let changed = s.check_merge(T1).await;
+    assert!(!changed.unchanged, "{changed:?}");
+}
+
+#[tokio::test]
 async fn a_pr_review_whose_base_fetch_fails_is_not_pointed_at_origin_base() {
     let h = Harness::new();
     let mut s = setup();

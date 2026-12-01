@@ -34,6 +34,7 @@ mod proposal;
 mod publish;
 mod recurrence;
 mod review;
+mod review_notes;
 mod settings;
 mod space_lead;
 mod templates;

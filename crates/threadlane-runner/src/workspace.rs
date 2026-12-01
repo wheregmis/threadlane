@@ -1016,11 +1016,12 @@ impl Workspaces for GitWorkspaces {
             let worktree = self.worktree(task, repository);
             let revision = git(Some(&worktree), ["rev-parse", "--verify", branch.as_str()]).await?;
             let revision = revision.trim().to_owned();
-            let diff = self
+            let preview = self
                 .compute_diff_preview(repository, &worktree, &commit, &revision)
-                .await
-                .ok()
-                .flatten();
+                .await;
+            // A diff that failed is not proof of no changes: only a computed empty one is.
+            let unchanged = matches!(preview, Ok(None));
+            let diff = preview.ok().flatten();
             checks.push(MergeCheck {
                 repository: repository.name.clone(),
                 branch: repository.default_branch.clone(),
@@ -1028,6 +1029,7 @@ impl Workspaces for GitWorkspaces {
                 base: commit,
                 revision: Some(revision),
                 diff,
+                unchanged,
             });
         }
         Ok(checks)
@@ -1055,6 +1057,7 @@ impl Workspaces for GitWorkspaces {
                 base: commit,
                 revision: None,
                 diff: None,
+                unchanged: false,
             });
         }
         Ok(checks)
