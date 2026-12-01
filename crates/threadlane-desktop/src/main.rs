@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState, Undo};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadlane_client::{ClientCore, ClientDirs, SpaceFeedItem};
 use threadlane_core::client::{ActivityCursor, TaskActivityEntry};
@@ -372,9 +372,18 @@ struct TaskActivity {
     error: Option<(Option<ActivityCursor>, String)>,
     loaded: bool,
     newest: Option<(Vec<TaskActivityEntry>, Option<ActivityCursor>)>,
+    revision: u64,
 }
 
 impl TaskActivity {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn apply_page(
         &mut self,
         before: Option<ActivityCursor>,
@@ -399,6 +408,7 @@ impl TaskActivity {
             self.newest = Some((entries, next));
         }
         self.loaded = true;
+        self.bump();
     }
 
     fn show_newest(&mut self) {
@@ -406,6 +416,7 @@ impl TaskActivity {
             self.entries = entries;
             self.next = next;
             self.error = None;
+            self.bump();
         }
     }
 
@@ -451,7 +462,7 @@ struct Desktop {
     keyboard_focus: FocusHandle,
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
-    sidebar_resizable: Entity<ResizableState>,
+    sidebar_resizing: bool,
     last_activity_revision: u64,
     /// The activity that says a hub this app started could not be restarted
     /// on the app's build: its toast offers to try again.
@@ -459,6 +470,7 @@ struct Desktop {
     join_error: Option<String>,
     routine_error: Option<String>,
     decision_scroll: ScrollHandle,
+    task_main_view: Entity<screens::TaskMainView>,
     task_inspector_scroll: ScrollHandle,
     task_inspector_collapsed: bool,
     board_scroll: ScrollHandle,
@@ -471,13 +483,20 @@ struct Desktop {
     scroll_to_decision: Rc<Cell<DecisionScroll>>,
     decision_inputs: HashMap<DecisionKey, (Entity<InputState>, Subscription)>,
     composer: Entity<TextareaState>,
+    composer_focus: FocusHandle,
+    composer_label: Rc<RefCell<SharedString>>,
+    composer_view: Entity<components::composer::ComposerTextareaView>,
     composer_shown: Option<threadlane_desktop::Destination>,
+    draft_sync_revision: u64,
     mention: components::composer::MentionPopover,
     machine_limit_saving: bool,
     machine_limit_error: Option<(String, MachineId, String)>,
     pacing_inputs: [Entity<InputState>; 4],
     /// The task screen's composer (wireframe 5).
     task_composer: Entity<TextareaState>,
+    task_composer_focus: FocusHandle,
+    task_composer_label: Rc<RefCell<SharedString>>,
+    task_composer_view: Entity<components::composer::ComposerTextareaView>,
     /// The Memory tab's editor.
     memory_editor: Entity<TextareaState>,
     /// The Team -> Skills editor's slug and Markdown content.
@@ -544,6 +563,8 @@ struct Desktop {
     /// View menu's label follows.
     full_screen: bool,
     offset_minutes: i64,
+    #[cfg(test)]
+    render_count: Cell<usize>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -709,11 +730,13 @@ impl Desktop {
         });
         let clock = cx.spawn(async move |this, cx| {
             let mut last_minute = None;
+            let mut last_task_signature = None;
             loop {
                 cx.background_executor().timer(CLOCK_EVERY).await;
                 if this
                     .update(cx, |this, cx| {
-                        let minute = SystemClock.now().as_millis().div_euclid(60_000);
+                        let now = SystemClock.now();
+                        let minute = now.as_millis().div_euclid(60_000);
                         let minute_changed = last_minute.replace(minute) != Some(minute);
                         // Chat history uses calendar labels. Its elapsed labels tick independently.
                         if matches!(
@@ -723,13 +746,25 @@ impl Desktop {
                                 ..
                             }
                         ) {
+                            last_task_signature = None;
                             if minute_changed {
                                 cx.notify();
                             }
-                        } else if this.state.has_ticking_work()
-                            || this.state.visible_decisions().next().is_some()
-                        {
-                            cx.notify();
+                        } else if let Screen::Task { space, task } = &this.screen {
+                            // Task durations render at minute granularity, so only repaint
+                            // when the local minute or a displayed minute bucket actually rolls over.
+                            let signature = this.task_clock_signature(space, *task, now);
+                            if minute_changed || last_task_signature != Some(signature) {
+                                last_task_signature = Some(signature);
+                                cx.notify();
+                            }
+                        } else {
+                            last_task_signature = None;
+                            if this.state.has_ticking_work()
+                                || this.state.visible_decisions().next().is_some()
+                            {
+                                cx.notify();
+                            }
                         }
                     })
                     .is_err()
@@ -765,7 +800,26 @@ impl Desktop {
         let sidebar_width = state.sidebar_width().map_or(SIDEBAR_WIDTH, |w| {
             px(w).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
         });
-        let sidebar_resizable = cx.new(|_| ResizableState::default());
+        let desktop_weak = cx.entity().downgrade();
+        let task_main_view = cx.new(|_| screens::TaskMainView::new(desktop_weak.clone()));
+        let composer_focus = composer.focus_handle(cx);
+        let composer_label = Rc::new(RefCell::new(SharedString::default()));
+        let composer_view = cx.new(|_| {
+            components::composer::ComposerTextareaView::new(
+                desktop_weak.clone(),
+                threadlane_desktop::Draft::Lead,
+                Rc::clone(&composer_label),
+            )
+        });
+        let task_composer_focus = task_composer.focus_handle(cx);
+        let task_composer_label = Rc::new(RefCell::new(SharedString::default()));
+        let task_composer_view = cx.new(|_| {
+            components::composer::ComposerTextareaView::new(
+                desktop_weak,
+                threadlane_desktop::Draft::Task,
+                Rc::clone(&task_composer_label),
+            )
+        });
         Self {
             work: WorkView::new(window, cx),
             inbox: screens::Inbox::default(),
@@ -782,12 +836,13 @@ impl Desktop {
             keyboard_focus,
             sidebar_collapsed,
             sidebar_width,
-            sidebar_resizable,
+            sidebar_resizing: false,
             last_activity_revision: 0,
             hub_restart_failed: None,
             join_error: None,
             routine_error: None,
             decision_scroll: ScrollHandle::default(),
+            task_main_view,
             task_inspector_scroll: ScrollHandle::default(),
             task_inspector_collapsed: false,
             board_scroll: ScrollHandle::default(),
@@ -804,12 +859,19 @@ impl Desktop {
             })),
             decision_inputs: HashMap::new(),
             composer,
+            composer_focus,
+            composer_label,
+            composer_view,
             composer_shown: None,
+            draft_sync_revision: u64::MAX,
             mention: Default::default(),
             machine_limit_saving: false,
             machine_limit_error: None,
             pacing_inputs,
             task_composer,
+            task_composer_focus,
+            task_composer_label,
+            task_composer_view,
             memory_editor,
             skill_slug,
             skill_editor,
@@ -854,6 +916,8 @@ impl Desktop {
             clear_fields: Vec::new(),
             full_screen: false,
             offset_minutes: local_offset_minutes(),
+            #[cfg(test)]
+            render_count: Cell::new(0),
             desktop_updatable: threadlane_updater::Component::Desktop.available(),
             updates: HashMap::new(),
             _tasks: vec![follow, refresh_loop, clock],
@@ -867,6 +931,37 @@ impl Desktop {
             now: SystemClock.now(),
             offset_minutes: self.offset_minutes,
         }
+    }
+
+    /// Minute-granularity signature of displayed durations on the open task
+    /// page so the 1-second clock timer only repaints when a visible minute
+    /// count actually rolls over.
+    fn task_clock_signature(&self, space: &str, task: TaskId, now: Timestamp) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        if let Some(detail) = self.state.task(space, task) {
+            let summary = &detail.summary;
+            let mins = |at: Timestamp| now.saturating_since(at).as_secs() / 60;
+            if let Some(since) = summary.running_since {
+                mins(since).hash(&mut hasher);
+            }
+            if let Some(step) = &summary.latest_step {
+                mins(step.at).hash(&mut hasher);
+            }
+            if let Some(run) = detail
+                .runs
+                .iter()
+                .rfind(|row| row.run.status == threadlane_core::model::RunStatus::Active)
+            {
+                mins(run.run.started_at).hash(&mut hasher);
+            }
+            if summary.task.status == threadlane_core::model::TaskStatus::Queued {
+                mins(summary.task.created_at).hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     /// Runs `job` on the Tokio threads and hands its result to `then`.
@@ -1348,6 +1443,7 @@ impl Desktop {
         }
         self.task_activity.loading = true;
         self.task_activity.error = None;
+        self.task_activity.bump();
         let core = Arc::clone(&self.core);
         let job = self
             .tokio
@@ -1359,7 +1455,10 @@ impl Desktop {
                 activity.loading = false;
                 match result {
                     Ok((entries, next)) => activity.apply_page(before, entries, next),
-                    Err(error) => activity.error = Some((before, describe(&error))),
+                    Err(error) => {
+                        activity.error = Some((before, describe(&error)));
+                        activity.bump();
+                    }
                 }
                 cx.notify();
             });
@@ -1537,6 +1636,7 @@ impl Desktop {
                 DecisionScroll::Card
             }));
             self.decision_scroll = ScrollHandle::default();
+            self.task_main_view.update(cx, |view, _| view.reset());
             self.task_inspector_scroll = ScrollHandle::default();
             self.board_scroll = ScrollHandle::default();
             self.dag_scroll = ScrollHandle::default();
@@ -2203,6 +2303,8 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         self.sync_activity_notifications(window, cx);
         let viewport = window.viewport_size();
         if viewport.width >= WINDOW_MIN_WIDTH && viewport.height >= WINDOW_MIN_HEIGHT {
@@ -2245,7 +2347,7 @@ impl Render for Desktop {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
             }
         }
-        self.sync_drafts(window, cx);
+        self.sync_drafts_if_needed(window, cx);
         self.prepare_decision_inputs(window, cx);
         let when = self.when();
         let body = match self.screen.clone() {
@@ -2321,25 +2423,45 @@ impl Render for Desktop {
         let shell: AnyElement = if self.sidebar_collapsed {
             main_pane.into_any_element()
         } else {
-            let desktop = cx.entity().downgrade();
-            h_resizable("desktop-shell")
-                .with_state(&self.sidebar_resizable)
-                .on_resize(move |state, _, cx| {
-                    if let Some(&width) = state.read(cx).sizes().first() {
-                        let clamped = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-                        let _ = desktop.update(cx, |this, _| {
-                            this.sidebar_width = clamped;
-                            this.state.set_sidebar_width(f32::from(clamped));
-                        });
-                    }
-                })
-                .child(
-                    resizable_panel()
-                        .size(self.sidebar_width)
-                        .size_range(SIDEBAR_MIN_WIDTH..SIDEBAR_MAX_WIDTH)
-                        .child(self.sidebar(&when, cx)),
+            let divider_color = if self.sidebar_resizing {
+                cx.theme().drag_border
+            } else {
+                cx.theme().border
+            };
+            let handle = div()
+                .id("sidebar-resize-handle")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(-4.))
+                .w(px(8.))
+                .cursor_col_resize()
+                .flex()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_resizing = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
                 )
-                .child(resizable_panel().child(main_pane))
+                .hover(|style| style.bg(cx.theme().drag_border.opacity(0.12)))
+                .child(div().w(px(1.)).h_full().bg(divider_color));
+            h_flex()
+                .id("desktop-shell")
+                .size_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .relative()
+                        .w(self.sidebar_width)
+                        .h_full()
+                        .flex_none()
+                        .child(self.sidebar(&when, cx))
+                        .child(handle),
+                )
+                .child(div().flex_1().h_full().min_w_0().child(main_pane))
                 .into_any_element()
         };
 
@@ -2352,6 +2474,32 @@ impl Render for Desktop {
                     cx.stop_propagation();
                 }
             }))
+            .when(self.sidebar_resizing, |el| {
+                el.cursor_col_resize()
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        let clamped = event.position.x.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                        if (this.sidebar_width - clamped).abs() >= px(0.5) {
+                            this.sidebar_width = clamped;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_resizing = false;
+                            this.state.set_sidebar_width(f32::from(this.sidebar_width));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_resizing = false;
+                            this.state.set_sidebar_width(f32::from(this.sidebar_width));
+                            cx.notify();
+                        }),
+                    )
+            })
             .size_full()
             .items_stretch()
             .font_features(TABULAR.clone())

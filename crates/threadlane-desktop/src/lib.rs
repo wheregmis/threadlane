@@ -1126,6 +1126,23 @@ pub struct TaskLoad {
     pulls: Result<Vec<threadlane_core::client::TaskPullRequest>, ClientError>,
 }
 
+impl TaskLoad {
+    /// Builds a loaded task snapshot directly, without a hub round-trip.
+    #[must_use]
+    pub fn loaded(
+        space: String,
+        detail: TaskDetail,
+        pulls: Vec<threadlane_core::client::TaskPullRequest>,
+    ) -> Self {
+        Self {
+            space,
+            task: detail.summary.task.id,
+            detail: Ok(detail),
+            pulls: Ok(pulls),
+        }
+    }
+}
+
 /// Asks the hub of `space` for task `task` in full.
 pub async fn load_task(core: &ClientCore, space: &str, task: TaskId) -> TaskLoad {
     let id = task.to_string();

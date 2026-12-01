@@ -1,5 +1,7 @@
 //! Common desktop surfaces and controls, built on GPUI Kit.
 
+use std::time::Duration;
+
 use gpui_kit as gpui;
 use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -8,8 +10,9 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, ElementId, Entity, FontWeight, IntoElement,
-    ParentElement as _, Render, RenderOnce, SharedString, Styled as _, Task, Window, div,
+    Animation, AnimationExt as _, App, AppContext as _, Context, Div, ElementId, Entity,
+    FontWeight, IntoElement, ParentElement as _, Render, RenderOnce, SharedString, Styled as _,
+    Task, WeakEntity, Window, div, pulsating_between,
 };
 
 pub(crate) mod chat_images;
@@ -17,8 +20,10 @@ pub(crate) mod composer;
 mod diff;
 pub(crate) mod graph_canvas;
 mod prose;
+pub(crate) use prose::ProseCache;
 mod review;
 
+use crate::Desktop;
 use crate::icons::AppIcon;
 use crate::tokens::{
     BADGE_RADIUS, BAR_HEIGHT, CONTROL_HEIGHT, DOT_SIZE, ICON_BUTTON_RADIUS, MD, ROW_HEIGHT,
@@ -271,7 +276,7 @@ impl Render for ElapsedLabel {
         let remaining = 60_000 - elapsed.as_millis() as u64 % 60_000;
         self._tick = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(remaining))
+                .timer(Duration::from_millis(remaining))
                 .await;
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
@@ -401,6 +406,72 @@ pub(super) fn decision_option(
                 )
                 .children(key.map(|label| key_hint(label, cx))),
         )
+}
+
+/// Wraps an event callback against a weak `Desktop` handle without mutating or
+/// recording a write dependency on `Desktop` during render.
+pub(crate) fn desktop_listener<E>(
+    desktop: &WeakEntity<Desktop>,
+    f: impl Fn(&mut Desktop, &E, &mut Window, &mut Context<Desktop>) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let desktop = desktop.clone();
+    move |event: &E, window: &mut Window, cx: &mut App| {
+        let _gone = desktop.update(cx, |this, cx| f(this, event, window, cx));
+    }
+}
+
+/// Pulsing status dot isolated in its own view entity so animation ticks only
+/// repaint the dot rather than invalidating the enclosing screen or scroll layer.
+#[derive(IntoElement)]
+pub(crate) struct PulseDot {
+    id: SharedString,
+    status: Status,
+}
+
+impl PulseDot {
+    pub(crate) fn new(id: impl Into<SharedString>, status: Status) -> Self {
+        Self {
+            id: id.into(),
+            status,
+        }
+    }
+}
+
+impl RenderOnce for PulseDot {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.id.clone();
+        let status = self.status;
+        let state = window.use_keyed_state(self.id, cx, |_, cx| {
+            (cx.new(|_| PulseDotView { id, status }), status)
+        });
+        let (view, cached_status) = state.read(cx).clone();
+        if cached_status != status {
+            state.update(cx, |slot, _| slot.1 = status);
+            view.update(cx, |dot, cx| {
+                dot.status = status;
+                cx.notify();
+            });
+        }
+        view.cached(gpui_kit::StyleRefinement::default().size_2().flex_none())
+    }
+}
+
+struct PulseDotView {
+    id: SharedString,
+    status: Status,
+}
+
+impl Render for PulseDotView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        status_dot(self.status, cx).with_animation(
+            self.id.clone(),
+            Animation::new(Duration::from_millis(1600))
+                .repeat()
+                .with_max_fps(20.0)
+                .with_easing(pulsating_between(0.35, 1.0)),
+            |dot, delta| dot.opacity(delta),
+        )
+    }
 }
 
 /// A vertical scrolling region with room for its overlay scrollbar.

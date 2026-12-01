@@ -247,7 +247,12 @@ impl Desktop {
         let field = match &self.screen {
             Screen::Home => return self.open_inbox_composer(window, cx),
             Screen::Task { space, task } if self.state.task(space, *task).is_some() => {
-                self.decision_scroll.scroll_to_bottom();
+                if self.state.review(space, *task).is_some() {
+                    self.decision_scroll.scroll_to_bottom();
+                } else {
+                    self.task_main_view
+                        .update(cx, |view, cx| view.scroll_to_end(cx));
+                }
                 &self.task_composer
             }
             Screen::Project {

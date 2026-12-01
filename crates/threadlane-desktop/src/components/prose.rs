@@ -1,18 +1,21 @@
 //! Selectable Markdown and its disclosure control.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::text::{
-    MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, TextViewState, TextViewStyle,
-    markdown_ast::Node,
+    MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
+    TextViewState, TextViewStyle, markdown_ast::Node,
 };
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::*;
 use threadlane_core::ids::{DecisionId, RepositoryId};
 use threadlane_desktop::{
-    Activity, ProseLimit, Reference, describe, github_pull_url, load_decision_link,
+    Activity, ProseLimit, Reference, When, describe, github_pull_url, load_decision_link,
     markdown_source_for,
 };
 
@@ -46,15 +49,60 @@ impl MarkdownPlugin for LiteralMarkup {
     }
 }
 
+/// Shared Markdown extensions so every `Prose` frame reuses one revision and
+/// avoids reallocating plugins and triggering parser-config checks per frame.
+static PROSE_EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(|| {
+    MarkdownExtensions::default()
+        .plugin(LiteralMarkup { block: true })
+        .plugin(LiteralMarkup { block: false })
+});
+
+/// Shared heading scale for prose views.
+static PROSE_STYLE: LazyLock<TextViewStyle> = LazyLock::new(|| {
+    TextViewStyle::default().heading_font_size(|level, base| {
+        base * match level {
+            1 => 1.25,
+            2 => 1.15,
+            3 => 1.075,
+            _ => 1.0,
+        }
+    })
+});
+
+/// Retains parsed `TextViewState` entities across virtualized scroll frames so
+/// scrolling a long task up and down never re-parses or pops in Markdown rows
+/// that left the viewport.
+#[derive(Default)]
+pub(crate) struct ProseCache {
+    entries: HashMap<SharedString, CachedProse>,
+}
+
+impl ProseCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(IntoElement)]
 pub(crate) struct Prose {
     id: SharedString,
-    source: String,
+    raw: String,
+    when: When,
     space: String,
     github_repo: Option<String>,
     desktop: WeakEntity<Desktop>,
+    cache: Option<Rc<RefCell<ProseCache>>>,
     limit: ProseLimit,
     expanded: bool,
+}
+
+fn local_day(when: When) -> i64 {
+    (when.now.as_millis().div_euclid(60_000) + when.offset_minutes).div_euclid(24 * 60)
 }
 
 impl Desktop {
@@ -69,6 +117,18 @@ impl Desktop {
         self.prose_among(id, space, project, None, text, cx)
     }
 
+    pub(crate) fn prose_with(
+        &self,
+        desktop: &WeakEntity<Self>,
+        cache: Option<&Rc<RefCell<ProseCache>>>,
+        id: impl Into<SharedString>,
+        space: &str,
+        project: Option<&str>,
+        text: String,
+    ) -> Prose {
+        self.prose_among_with(desktop, cache, id, space, project, None, text)
+    }
+
     /// Prose whose bare `#N` resolves among `repositories` of `project`, such
     /// as a task's attached repositories; `None` means all of the project's.
     pub(crate) fn prose_among(
@@ -80,6 +140,31 @@ impl Desktop {
         text: String,
         cx: &Context<Self>,
     ) -> Prose {
+        self.prose_among_with(
+            &cx.entity().downgrade(),
+            None,
+            id,
+            space,
+            project,
+            repositories,
+            text,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper forwarding desktop handle, prose cache, and repository link scope"
+    )]
+    pub(crate) fn prose_among_with(
+        &self,
+        desktop: &WeakEntity<Self>,
+        cache: Option<&Rc<RefCell<ProseCache>>>,
+        id: impl Into<SharedString>,
+        space: &str,
+        project: Option<&str>,
+        repositories: Option<&[RepositoryId]>,
+        text: String,
+    ) -> Prose {
         let id = id.into();
         let when = self.when();
         let github_repo = project.and_then(|project| {
@@ -88,10 +173,12 @@ impl Desktop {
         });
         Prose {
             id: id.clone(),
-            source: markdown_source_for(&text, Some(&when), github_repo.as_deref()),
+            raw: text,
+            when,
             space: space.to_owned(),
             github_repo,
-            desktop: cx.entity().downgrade(),
+            desktop: desktop.clone(),
+            cache: cache.cloned(),
             limit: ProseLimit::Full,
             expanded: self.state.message_expanded(&id),
         }
@@ -202,22 +289,82 @@ impl Prose {
 }
 
 struct CachedProse {
-    source: String,
+    raw: String,
+    day: i64,
+    offset_minutes: i64,
+    github_repo: Option<String>,
     view: Entity<TextViewState>,
 }
 
 impl RenderOnce for Prose {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let cached = window.use_keyed_state(self.id.clone(), cx, |_, cx| CachedProse {
-            source: self.source.clone(),
-            view: cx.new(|cx| TextViewState::markdown(&self.source, cx)),
-        });
-        let state = {
-            let needs_update = cached.read(cx).source != self.source;
+        let day = local_day(self.when);
+        let offset_minutes = self.when.offset_minutes;
+        let state = if let Some(cache) = self.cache {
+            let mut cache = cache.borrow_mut();
+            if let Some(entry) = cache.entries.get_mut(&self.id) {
+                if entry.raw != self.raw
+                    || entry.day != day
+                    || entry.offset_minutes != offset_minutes
+                    || entry.github_repo != self.github_repo
+                {
+                    let source = markdown_source_for(
+                        &self.raw,
+                        Some(&self.when),
+                        self.github_repo.as_deref(),
+                    );
+                    entry.raw = self.raw;
+                    entry.day = day;
+                    entry.offset_minutes = offset_minutes;
+                    entry.github_repo = self.github_repo.clone();
+                    entry.view.update(cx, |view, cx| view.set_text(&source, cx));
+                }
+                entry.view.clone()
+            } else {
+                let source =
+                    markdown_source_for(&self.raw, Some(&self.when), self.github_repo.as_deref());
+                let view = cx.new(|cx| TextViewState::markdown(&source, cx));
+                cache.entries.insert(
+                    self.id.clone(),
+                    CachedProse {
+                        raw: self.raw,
+                        day,
+                        offset_minutes,
+                        github_repo: self.github_repo.clone(),
+                        view: view.clone(),
+                    },
+                );
+                view
+            }
+        } else {
+            let cached = window.use_keyed_state(self.id.clone(), cx, |_, cx| {
+                let source =
+                    markdown_source_for(&self.raw, Some(&self.when), self.github_repo.as_deref());
+                CachedProse {
+                    raw: self.raw.clone(),
+                    day,
+                    offset_minutes,
+                    github_repo: self.github_repo.clone(),
+                    view: cx.new(|cx| TextViewState::markdown(&source, cx)),
+                }
+            });
+            let needs_update = {
+                let entry = cached.read(cx);
+                entry.raw != self.raw
+                    || entry.day != day
+                    || entry.offset_minutes != offset_minutes
+                    || entry.github_repo != self.github_repo
+            };
             if needs_update {
-                let source = self.source.clone();
+                let source =
+                    markdown_source_for(&self.raw, Some(&self.when), self.github_repo.as_deref());
+                let raw = self.raw;
+                let github_repo = self.github_repo.clone();
                 cached.update(cx, |entry, cx| {
-                    entry.source = source.clone();
+                    entry.raw = raw;
+                    entry.day = day;
+                    entry.offset_minutes = offset_minutes;
+                    entry.github_repo = github_repo;
                     entry.view.update(cx, |view, cx| view.set_text(&source, cx));
                 });
             }
@@ -231,17 +378,9 @@ impl RenderOnce for Prose {
         let space = self.space.clone();
         let github_repo = self.github_repo.clone();
         let mut view = TextView::new(&state)
-            .style(TextViewStyle::default().heading_font_size(|level, base| {
-                base * match level {
-                    1 => 1.25,
-                    2 => 1.15,
-                    3 => 1.075,
-                    _ => 1.0,
-                }
-            }))
+            .style(PROSE_STYLE.clone())
             .selectable(true)
-            .plugin(LiteralMarkup { block: true })
-            .plugin(LiteralMarkup { block: false })
+            .markdown_extensions(PROSE_EXTENSIONS.clone())
             .code_block_actions(|block, _, _| {
                 Clipboard::new("copy-code")
                     .accessibility_label("Copy code")

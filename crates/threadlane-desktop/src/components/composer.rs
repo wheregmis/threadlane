@@ -1,6 +1,6 @@
 //! Shared composer and the adapter between GPUI inputs and draft state.
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{
@@ -23,6 +23,59 @@ use super::{button, chat_images, icon_button, meta, status_dot};
 use crate::icons::AppIcon;
 use crate::tokens::{COMPOSER_MAX_ROWS, SM, Status, TYPE_BODY, TYPE_META, XS, XXS};
 use crate::{Desktop, Screen, Tab};
+
+/// Isolates `Textarea` rendering inside its own view entity so `TextElement::paint`
+/// updates to `TextareaState` do not mark the enclosing `Desktop` view's dependencies
+/// dirty on every frame.
+pub(crate) struct ComposerTextareaView {
+    desktop: WeakEntity<Desktop>,
+    draft: Draft,
+    label: Rc<RefCell<SharedString>>,
+}
+
+impl ComposerTextareaView {
+    pub(crate) fn new(
+        desktop: WeakEntity<Desktop>,
+        draft: Draft,
+        label: Rc<RefCell<SharedString>>,
+    ) -> Self {
+        Self {
+            desktop,
+            draft,
+            label,
+        }
+    }
+}
+
+impl Render for ComposerTextareaView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(desktop_entity) = self.desktop.upgrade() else {
+            return div().into_any_element();
+        };
+        let this = desktop_entity.read(cx);
+        let destination = this.composer_destination();
+        let paste_to = destination.clone().filter(|target| {
+            matches!(target, Destination::Lead(space, project) if !this.state.is_archived(space, project))
+        });
+        let view = self.desktop.clone();
+        let label = self.label.borrow().clone();
+        Textarea::new(this.draft_input(self.draft))
+            .appearance(false)
+            .bordered(false)
+            .text_size(TYPE_BODY)
+            .disabled(destination.is_none())
+            .aria_label(label)
+            .on_paste(move |item, window, cx| {
+                if let Some(target) = &paste_to {
+                    let _ = view.update(cx, |this, cx| {
+                        this.paste_images(target, item, window, cx);
+                    });
+                }
+                false
+            })
+            .into_any_element()
+    }
+}
 
 /// The open `@`/`#` popover of one composer: the token being typed and the
 /// highlighted row. Esc closes it until the token starts somewhere else.
@@ -406,6 +459,27 @@ impl Desktop {
         }
     }
 
+    fn draft_focus(&self, draft: Draft) -> &FocusHandle {
+        match draft {
+            Draft::Lead => &self.composer_focus,
+            Draft::Task => &self.task_composer_focus,
+        }
+    }
+
+    fn draft_input_view(&self, draft: Draft) -> &Entity<ComposerTextareaView> {
+        match draft {
+            Draft::Lead => &self.composer_view,
+            Draft::Task => &self.task_composer_view,
+        }
+    }
+
+    fn draft_label(&self, draft: Draft) -> &Rc<RefCell<SharedString>> {
+        match draft {
+            Draft::Lead => &self.composer_label,
+            Draft::Task => &self.task_composer_label,
+        }
+    }
+
     pub(crate) fn sync_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let destination = self.composer_destination();
         let switched = self.composer_shown != destination;
@@ -423,6 +497,15 @@ impl Desktop {
             }
         }
         self.composer_shown = destination;
+        self.draft_sync_revision = self.state.revision();
+    }
+
+    pub(crate) fn sync_drafts_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_shown != self.composer_destination()
+            || self.draft_sync_revision != self.state.revision()
+        {
+            self.sync_drafts(window, cx);
+        }
     }
 
     pub(crate) fn render_composer(
@@ -479,8 +562,11 @@ impl Desktop {
         let active_space = skill_target.as_ref().map(|target| match target {
             Destination::Lead(space, _) | Destination::Task(space, _) => space.clone(),
         });
-        let draft_text = self.draft_input(draft).read(cx).value();
-        let mentioned_skills = parse_skill_mentions(&draft_text);
+        let draft_text = destination
+            .as_ref()
+            .filter(|target| target.draft() == draft)
+            .map_or("", |destination| self.state.draft(destination));
+        let mentioned_skills = parse_skill_mentions(draft_text);
         let active_skill_chips = skill_target
             .as_ref()
             .filter(|_| !mentioned_skills.is_empty())
@@ -559,8 +645,6 @@ impl Desktop {
                     }),
             )
         });
-        let paste_to = attach_to.clone();
-        let view = cx.weak_entity();
         let images = attach_to.as_ref().and_then(|target| {
             let images = self.state.draft_images(target);
             (!images.is_empty()).then(|| {
@@ -609,7 +693,8 @@ impl Desktop {
             .as_ref()
             .filter(|target| matches!(target, Destination::Lead(..)))
             .and_then(|target| self.state.mention_hint(target));
-        let focused = self.draft_input(draft).focus_handle(cx).is_focused(window);
+        let focused = self.draft_focus(draft).is_focused(window);
+        *self.draft_label(draft).borrow_mut() = label.into();
         let container = v_flex()
             .w_full()
             .min_w_0()
@@ -625,10 +710,6 @@ impl Desktop {
             })
             .bg(cx.theme().muted.opacity(0.35))
             .rounded(cx.theme().radius_lg);
-        let textarea = Textarea::new(self.draft_input(draft))
-            .appearance(false)
-            .bordered(false)
-            .text_size(TYPE_BODY);
         let send_button = button("send")
             .primary()
             .when(compact, |btn| btn.small())
@@ -673,19 +754,7 @@ impl Desktop {
             .children(self.mention_popover(draft, cx))
             .children(images)
             .children(active_skill_chips)
-            .child(
-                textarea
-                    .disabled(destination.is_none())
-                    .aria_label(label)
-                    .on_paste(move |item, window, cx| {
-                        if let Some(target) = &paste_to {
-                            let _ = view.update(cx, |this, cx| {
-                                this.paste_images(target, item, window, cx);
-                            });
-                        }
-                        false
-                    }),
-            )
+            .child(self.draft_input_view(draft).clone())
             .child(
                 h_flex()
                     .gap_2()

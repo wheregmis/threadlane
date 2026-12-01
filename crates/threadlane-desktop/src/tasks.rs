@@ -1435,14 +1435,11 @@ pub struct Changes {
     pub diffs: Vec<DiffPreview>,
 }
 
-/// Where a task's branches stood against their bases when it last finished
-/// (docs/merge-help.md decision 4): `Merges cleanly into main at 1a2b3c4`
-/// or `Conflicts with main: src/a.rs, src/b.rs`, one per repository, named
-/// when there are several. `None` before a check was recorded.
-#[must_use]
-pub fn merge_state(result: Option<&Json>) -> Option<String> {
-    let checks: Vec<MergeCheck> =
-        serde_json::from_value(result?.get(MERGE_CHECKS)?.clone()).ok()?;
+fn parse_merge_checks(result: Option<&Json>) -> Option<Vec<MergeCheck>> {
+    serde_json::from_value(result?.get(MERGE_CHECKS)?.clone()).ok()
+}
+
+fn format_merge_checks(checks: &[MergeCheck]) -> Option<String> {
     let several = checks.len() > 1;
     let lines: Vec<String> = checks
         .iter()
@@ -1469,6 +1466,16 @@ pub fn merge_state(result: Option<&Json>) -> Option<String> {
         })
         .collect();
     (!lines.is_empty()).then(|| lines.join(" · "))
+}
+
+/// Where a task's branches stood against their bases when it last finished
+/// (docs/merge-help.md decision 4): `Merges cleanly into main at 1a2b3c4`
+/// or `Conflicts with main: src/a.rs, src/b.rs`, one per repository, named
+/// when there are several. `None` before a check was recorded.
+#[must_use]
+pub fn merge_state(result: Option<&Json>) -> Option<String> {
+    let checks = parse_merge_checks(result)?;
+    format_merge_checks(&checks)
 }
 
 /// Its branch and publish state, from its result and the outcomes of the
@@ -1517,16 +1524,14 @@ pub fn changes(detail: &TaskDetail) -> Changes {
         (None, false, Some(last)) => last,
         (None, false, None) => "Not pushed".to_owned(),
     };
-    let diffs = result
-        .and_then(|json| json.get(MERGE_CHECKS))
-        .and_then(|value| serde_json::from_value::<Vec<MergeCheck>>(value.clone()).ok())
-        .map(|checks| checks.into_iter().filter_map(|check| check.diff).collect())
-        .unwrap_or_default();
+    let checks = parse_merge_checks(result).unwrap_or_default();
+    let merge = format_merge_checks(&checks);
+    let diffs = checks.into_iter().filter_map(|check| check.diff).collect();
     Changes {
         branch: detail.branch.clone(),
         state,
         pull_request,
-        merge: merge_state(result),
+        merge,
         diffs,
     }
 }
