@@ -2379,6 +2379,7 @@ mod tests {
                 patch,
                 truncated: false,
             }),
+            unchanged: false,
         }];
         detail.summary.task.result = Some(serde_json::json!({
             "summary": "Completed the scrolling overhaul for T-0042 with virtualized rows, cached projections, and isolated pulse animations.\n\n- Measured p95 frame latency before and after\n- Verified with `mbx test --workspace`\n- Checked commit `1234567890abcdef1234567890abcdef12345678`",
