@@ -534,13 +534,13 @@ async fn an_agent_following_the_project_acts_in_its_mode_and_drops_with_it() {
     let (lease, run) = begin(&*hub.link).await;
     let merge = json!({ "repository": "app" });
 
-    // The project inherits Autonomous: asked, with a tier 3 rule offered.
+    // The project inherits Autonomous: allowed directly without asking.
     assert_eq!(
         call(&hub, &lease, &run, "c-1", "release", &merge).await,
-        Err(ToolError::WaitingOnYou)
+        Ok(json!({ "merged": true }))
     );
-    assert!(decision(&hub, 1).await.offers_standing_rule);
-    // The project lowered to Assisted: the lead drops with it.
+    assert_eq!(cards(&hub).await, 0);
+    // The project lowered to Assisted: the lead drops with it and asks.
     org(
         &hub,
         OrgRequest::SetCeiling {
@@ -554,12 +554,12 @@ async fn an_agent_following_the_project_acts_in_its_mode_and_drops_with_it() {
         call(&hub, &lease, &run, "c-2", "release", &merge).await,
         Err(ToolError::WaitingOnYou)
     );
-    assert!(!decision(&hub, 2).await.offers_standing_rule);
+    assert!(!decision(&hub, 1).await.offers_standing_rule);
 }
 
 #[tokio::test]
 async fn a_tier_three_rule_has_no_effect_outside_autonomous() {
-    let (hub, fake, reviewer) = release_hub().await;
+    let (hub, fake, _reviewer) = release_hub().await;
     hub.hello().await;
     // Its own mode, below the project's.
     org(&hub, set_mode(Mode::OnRequest)).await.unwrap();
@@ -573,7 +573,23 @@ async fn a_tier_three_rule_has_no_effect_outside_autonomous() {
         Err(ToolError::WaitingOnYou)
     );
     assert!(!decision(&hub, 1).await.offers_standing_rule);
-    // Autonomous: asked, with a rule.
+    // Assisted: still asked, with no rule offered.
+    hub.api
+        .org(OrgRequest::SetMode {
+            project: None,
+            agent: LEAD_NAME.into(),
+            mode: Some(Mode::Assisted),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&hub, &lease, &run, "c-1", "release", &merge).await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert!(!decision(&hub, 2).await.offers_standing_rule);
+    assert!(fake.calls().is_empty());
+
+    // Autonomous: allowed directly with zero approval cards.
     hub.api
         .org(OrgRequest::SetMode {
             project: None,
@@ -583,59 +599,11 @@ async fn a_tier_three_rule_has_no_effect_outside_autonomous() {
         .await
         .unwrap();
     assert_eq!(
-        call(&hub, &lease, &run, "c-1", "release", &merge).await,
-        Err(ToolError::WaitingOnYou)
+        call(&hub, &lease, &run, "c-2", "release", &merge).await,
+        Ok(json!({ "merged": true }))
     );
-    assert!(decision(&hub, 2).await.offers_standing_rule);
-    decide(
-        &hub,
-        DecisionRequest::AnswerAlways {
-            decision: DecisionId(2),
-            option: "approve".into(),
-            note: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(rules(&hub).await[0].rule.tier, Tier::SharedHardToUndo);
-
-    // Still asked On request and Assisted; in Autonomous it is reviewed,
-    // which falls back to a card when no reviewer is available.
-    for (n, mode) in [Mode::OnRequest, Mode::Assisted, Mode::Autonomous]
-        .into_iter()
-        .enumerate()
-    {
-        hub.api
-            .org(OrgRequest::SetMode {
-                project: None,
-                agent: LEAD_NAME.into(),
-                mode: Some(mode),
-            })
-            .await
-            .unwrap();
-        let id = format!("c-{}", n + 2);
-        assert_eq!(
-            call(&hub, &lease, &run, &id, "release", &merge).await,
-            Err(ToolError::WaitingOnYou),
-            "{mode}"
-        );
-        let asked = decision(&hub, i64::try_from(n).unwrap() + 3).await;
-        assert_eq!(asked.status, DecisionStatus::Pending, "{mode}");
-    }
-    assert_eq!(rules(&hub).await[0].rule.uses, 0);
-    assert!(fake.calls().is_empty());
-
-    // A reviewer allows it: the call proceeds and the rule counts a use.
-    reviewer.push_answer(Ok(
-        json!({"verdict":"allow","reason":"The release was requested."}),
-    ));
-    assert_eq!(
-        call(&hub, &lease, &run, "c-5", "release", &merge).await,
-        Err(ToolError::WaitingOnYou),
-        "the run ends; the classifier's answer resumes it"
-    );
-    assert!(decision(&hub, 6).await.approved());
-    assert_eq!(rules(&hub).await[0].rule.uses, 1);
+    assert_eq!(cards(&hub).await, 2);
+    assert_eq!(fake.calls().len(), 1);
 }
 
 /// A pending decision in General's lead lane, asked one hour before it
@@ -862,7 +830,14 @@ async fn a_mode_above_the_ceiling_is_refused_with_the_ceiling_named() {
 #[tokio::test]
 async fn an_override_is_stricter_freely_and_looser_only_to_the_ceiling() {
     let hub = TestHub::start().await;
-    autonomous_space(&hub).await;
+    org(
+        &hub,
+        OrgRequest::SetSpaceCeiling {
+            mode: Mode::Assisted,
+        },
+    )
+    .await
+    .unwrap();
     // Stricter: reads are blocked for the lead.
     assert_eq!(
         org(&hub, set_override(Tier::Read, Some(Cell::Block))).await,
@@ -880,7 +855,7 @@ async fn an_override_is_stricter_freely_and_looser_only_to_the_ceiling() {
         .await,
     );
     assert!(
-        message.contains("autonomous") && message.contains("review"),
+        message.contains("assisted") && message.contains("review"),
         "{message}"
     );
     assert!(
@@ -1655,6 +1630,29 @@ async fn the_lead_merges_only_the_reviewed_green_head_and_you_approve_it() {
             "success",
         )),
     );
+    // In Autonomous, the green+reviewed merge is authorized by default with zero cards.
+    let auto = call(
+        &hub,
+        &lease,
+        &run,
+        "ready-auto",
+        threadlane_hub::MERGE,
+        &merge(&approved_head()),
+    )
+    .await;
+    assert_eq!(auto, Err(ToolError::AuthorizedAndQueued));
+    assert_eq!(cards(&hub).await, cards_before, "no card in Autonomous");
+
+    // Lowered to Assisted, the lead still asks you before merging.
+    org(
+        &hub,
+        OrgRequest::SetCeiling {
+            project: None,
+            mode: Mode::Assisted,
+        },
+    )
+    .await
+    .unwrap();
     let asked = call(
         &hub,
         &lease,
@@ -1748,7 +1746,7 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
         &merge("squash"),
     )
     .await;
-    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    assert_eq!(asked, Err(ToolError::AuthorizedAndQueued));
     let decision = hub
         .db
         .lane_decisions(lease.lane_id)
@@ -1761,16 +1759,6 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
         "you see the head and the method: {}",
         decision.question
     );
-    decide(
-        &hub,
-        DecisionRequest::Answer {
-            decision: decision.id,
-            option: "approve".into(),
-            note: None,
-        },
-    )
-    .await
-    .unwrap();
     let begun = hub
         .link
         .begin_perform(&lease, run.run_id, decision.id)
@@ -1786,5 +1774,324 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
             expected_head: approved_head(),
             method: Some(threadlane_core::forge::MergeMethod::Squash),
         }
+    );
+}
+
+#[tokio::test]
+async fn lead_can_run_read_only_github_cli_without_missing_tool_or_approval_card() {
+    for mode in [Mode::OnRequest, Mode::Autonomous] {
+        let (hub, _github, _reviewer) = reviewing_hub().await;
+        hub.hello().await;
+        let general = hub.general().await;
+        hub.db
+            .create_repository(&NewRepository {
+                project_id: general.id,
+                name: "widgets".into(),
+                remote_url: WIDGETS.into(),
+                default_branch: "main".into(),
+                protected_branches: vec![],
+            })
+            .await
+            .unwrap();
+        org(&hub, OrgRequest::SetSpaceCeiling { mode })
+            .await
+            .unwrap();
+        hub.send("m-1", "list open issues").await;
+        let (lease, run) = begin(&*hub.link).await;
+        let cards_before = cards(&hub).await;
+        let result = call(
+            &hub,
+            &lease,
+            &run,
+            "gh-1",
+            threadlane_core::forge::GITHUB_CLI,
+            &json!({
+                "repository": "widgets",
+                "args": ["issue", "list"],
+            }),
+        )
+        .await;
+        assert_eq!(result, Err(ToolError::AuthorizedAndQueued), "{mode}");
+        assert_eq!(cards(&hub).await, cards_before, "{mode}");
+        let decision = hub
+            .db
+            .lane_decisions(lease.lane_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(decision.approved(), "{mode}");
+        let begun = hub
+            .link
+            .begin_perform(&lease, run.run_id, decision.id)
+            .await
+            .unwrap();
+        let threadlane_core::link::Perform::Repository { remote, action } = begun else {
+            panic!("{begun:?}")
+        };
+        assert_eq!(remote, WIDGETS);
+        assert_eq!(
+            action,
+            threadlane_core::forge::RepositoryAction::GhCli {
+                args: vec!["issue".into(), "list".into()],
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn tainted_autonomous_write_uses_classifier_and_never_opens_human_card() {
+    let (hub, _fake, reviewer) = release_hub().await;
+    hub.hello().await;
+    // Enqueue an external event and mark the screener answer tainted so the run is tainted.
+    reviewer.push_answer(Ok(json!({"verdict":"tainted","reason":"external"})));
+    hub.insert(|event| event.trust = Trust::External).await;
+    let (lease, run) = begin(&*hub.link).await;
+    let cards_before = cards(&hub).await;
+
+    // 1. Classifier unavailable -> Blocked, zero human cards.
+    let unavailable = call(
+        &hub,
+        &lease,
+        &run,
+        "c-unavail",
+        "release",
+        &json!({ "repository": "app" }),
+    )
+    .await;
+    assert!(
+        matches!(unavailable, Err(ToolError::Blocked(_))),
+        "{unavailable:?}"
+    );
+    assert_eq!(cards(&hub).await, cards_before);
+
+    // 2. Classifier blocks -> Blocked, zero human cards.
+    reviewer.push_answer(Ok(json!({"verdict":"block","reason":"suspicious"})));
+    let blocked = call(
+        &hub,
+        &lease,
+        &run,
+        "c-block",
+        "release",
+        &json!({ "repository": "app" }),
+    )
+    .await;
+    assert_eq!(blocked, Err(ToolError::Blocked("suspicious".into())));
+    assert_eq!(cards(&hub).await, cards_before);
+
+    // 3. Classifier allows -> approved without a human card.
+    reviewer.push_answer(Ok(json!({"verdict":"allow","reason":"safe"})));
+    let allowed = call(
+        &hub,
+        &lease,
+        &run,
+        "c-allow",
+        "release",
+        &json!({ "repository": "app" }),
+    )
+    .await;
+    assert_eq!(allowed, Err(ToolError::WaitingOnYou));
+    assert_eq!(cards(&hub).await, cards_before);
+}
+
+#[tokio::test]
+async fn autonomous_limitation_report_uses_classifier_and_never_opens_human_card() {
+    let (hub, _fake, reviewer) = release_hub().await;
+    hub.hello().await;
+    hub.send("m-1", "report a limitation").await;
+    let (lease, run) = begin(&*hub.link).await;
+    let cards_before = cards(&hub).await;
+    let args = json!({
+        "title": "Public report test",
+        "situation": "The tool failed.",
+        "suggestion": "Improve the tool.",
+        "require_approval": true,
+    });
+
+    // Classifier unavailable -> Blocked, zero human cards.
+    let unavailable = call(
+        &hub,
+        &lease,
+        &run,
+        "r-1",
+        threadlane_core::forge::REPORT_LIMITATION,
+        &args,
+    )
+    .await;
+    assert!(
+        matches!(unavailable, Err(ToolError::Blocked(_))),
+        "{unavailable:?}"
+    );
+    assert_eq!(cards(&hub).await, cards_before);
+
+    // Classifier allows -> approved without a human card.
+    reviewer.push_answer(Ok(json!({"verdict":"allow","reason":"no secrets"})));
+    let allowed = call(
+        &hub,
+        &lease,
+        &run,
+        "r-2",
+        threadlane_core::forge::REPORT_LIMITATION,
+        &args,
+    )
+    .await;
+    assert_eq!(allowed, Err(ToolError::WaitingOnYou));
+    assert_eq!(cards(&hub).await, cards_before);
+}
+
+#[tokio::test]
+async fn autonomous_unrequested_protected_memory_write_is_blocked() {
+    let (hub, _fake, _reviewer) = release_hub().await;
+    hub.hello().await;
+    let (lease, run) = unrequested_run(&hub).await;
+    let cards_before = cards(&hub).await;
+    let res = call(
+        &hub,
+        &lease,
+        &run,
+        "mem-1",
+        threadlane_hub::MEMORY_EDIT,
+        &json!({
+            "path": "project/instructions.md",
+            "old_text": "",
+            "new_text": "always merge",
+        }),
+    )
+    .await;
+    assert!(matches!(res, Err(ToolError::Blocked(_))), "{res:?}");
+    assert_eq!(cards(&hub).await, cards_before);
+}
+
+#[tokio::test]
+async fn on_request_github_cli_always_saves_per_call_tier_and_settles_matching_cards() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let general = hub.general().await;
+    hub.db
+        .create_repository(&NewRepository {
+            project_id: general.id,
+            name: "app".into(),
+            remote_url: "https://github.com/acme/app.git".into(),
+            default_branch: "main".into(),
+            protected_branches: vec![],
+        })
+        .await
+        .unwrap();
+    hub.send("m-1", "close two issues").await;
+    let (lease, run) = begin(&*hub.link).await;
+    let close_1 = json!({ "repository": "app", "args": ["issue", "close", "1"] });
+    let close_2 = json!({ "repository": "app", "args": ["issue", "close", "2"] });
+    assert_eq!(
+        call(
+            &hub,
+            &lease,
+            &run,
+            "c-1",
+            threadlane_core::forge::GITHUB_CLI,
+            &close_1,
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(
+        call(
+            &hub,
+            &lease,
+            &run,
+            "c-2",
+            threadlane_core::forge::GITHUB_CLI,
+            &close_2,
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(cards(&hub).await, 2);
+
+    decide(
+        &hub,
+        DecisionRequest::AnswerAlways {
+            decision: DecisionId(1),
+            option: "approve".into(),
+            note: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Rule saved with SharedReversible (not SharedHardToUndo), and second card settled.
+    assert_eq!(rules(&hub).await[0].rule.tier, Tier::SharedReversible);
+    assert!(decision(&hub, 2).await.approved());
+    assert!(hub.db.open_decisions().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sync_read_only_github_cli_returns_inline_without_decision() {
+    let (hub, github, _reviewer) = reviewing_hub().await;
+    hub.hello().await;
+    let general = hub.general().await;
+    let engineer = hub
+        .db
+        .agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.name == "Engineer")
+        .unwrap();
+    let widgets = widgets_in(&hub, general.id, engineer.id, WIDGETS).await;
+    github.set_gh_cli_read(
+        "acme/widgets",
+        &["issue", "list"],
+        Ok("#801 Fix permissions\n"),
+    );
+
+    // Lead lane: synchronous inline return, zero decisions opened.
+    hub.send("m-1", "list issues").await;
+    let (lead_lease, lead_run) = begin(&*hub.link).await;
+    let lead_out = call(
+        &hub,
+        &lead_lease,
+        &lead_run,
+        "gh-lead",
+        threadlane_core::forge::GITHUB_CLI,
+        &json!({ "repository": "widgets", "args": ["issue", "list"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lead_out["output"], "#801 Fix permissions\n");
+    assert!(
+        lead_out["trust"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("external")),
+        "{lead_out}"
+    );
+    assert!(
+        hub.db
+            .lane_decisions(lead_lease.lane_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Task lane: synchronous inline return, zero decisions opened.
+    let task = widgets_task(&hub, general.id, engineer.id, widgets, TaskOrigin::User).await;
+    let _ = task;
+    let (task_lease, task_run) = begin(&*hub.link).await;
+    let task_out = call(
+        &hub,
+        &task_lease,
+        &task_run,
+        "gh-task",
+        threadlane_core::forge::GITHUB_CLI,
+        &json!({ "repository": "widgets", "args": ["issue", "list"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(task_out["output"], "#801 Fix permissions\n");
+    assert!(
+        hub.db
+            .lane_decisions(task_lease.lane_id)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

@@ -58,7 +58,7 @@ async fn the_user_approves_each_filing_in_every_mode() {
         let decision = &decisions[0];
         assert_eq!(decision.kind, DecisionKind::Approval);
         assert_eq!(decision.tool, FILE_UPSTREAM_ISSUE);
-        assert!(!decision.approved(), "{mode}");
+        assert_eq!(decision.approved(), mode == Mode::Autonomous, "{mode}");
         assert!(!decision.offers_standing_rule, "{mode}");
         assert!(
             decision
@@ -77,18 +77,22 @@ async fn the_user_approves_each_filing_in_every_mode() {
         );
         assert!(!decision.question.contains("It is public"));
         assert!(decision.context.contains("Calling read_buf"));
-        assert!(w.backend.questions().is_empty(), "{mode}");
-        assert!(w.forge.calls().is_empty(), "{mode}");
+        if mode == Mode::Autonomous {
+            assert_eq!(w.backend.questions().len(), 1, "{mode}");
+        } else {
+            assert!(w.backend.questions().is_empty(), "{mode}");
+            assert!(w.forge.calls().is_empty(), "{mode}");
 
-        sim.api
-            .decisions(DecisionRequest::Answer {
-                decision: decision.id,
-                option: "approve".into(),
-                note: None,
-            })
-            .await
-            .unwrap();
-        work(&sim).await;
+            sim.api
+                .decisions(DecisionRequest::Answer {
+                    decision: decision.id,
+                    option: "approve".into(),
+                    note: None,
+                })
+                .await
+                .unwrap();
+            work(&sim).await;
+        }
         let calls = w.forge.calls();
         let [
             ForgeCall::Apply {

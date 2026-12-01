@@ -129,25 +129,55 @@ impl LocalLink {
             }
             _ => arguments,
         };
-        let (verdict, new_work) = self
+        let (verdict, new_work, effective_mode) = self
             .gate(&run, &lane, &definition, arguments, &events, None)
             .await?;
         // A pull request onto a branch other than the default one is yours to
-        // decide, never a default, rule or review (#788).
+        // decide below Autonomous (#788).
         let off_default = dream.is_none()
             && crate::publish::names_off_default_base(db, &lane, tool, arguments).await?;
+        let autonomous = effective_mode == Mode::Autonomous;
         let mut asked = match verdict {
             Verdict::Block { reason } => return Err(ToolError::Blocked(reason)),
-            _ if off_default => Some(Asked::You {
-                offers_rule: false,
-                proposal: false,
-            }),
-            // The user approves each filing outside the project (#779): no
-            // standing rule, default or review answers it.
-            _ if tool == FILE_UPSTREAM_ISSUE => Some(Asked::You {
-                offers_rule: false,
-                proposal: false,
-            }),
+            _ if off_default => {
+                if autonomous {
+                    Some(Asked::Review {
+                        offers_rule: false,
+                        proposal: false,
+                        rule: None,
+                    })
+                } else {
+                    Some(Asked::You {
+                        offers_rule: false,
+                        proposal: false,
+                    })
+                }
+            }
+            // The user approves each filing outside the project (#779) below
+            // Autonomous; in Autonomous it goes through classifier review.
+            _ if tool == FILE_UPSTREAM_ISSUE => {
+                if autonomous {
+                    Some(Asked::Review {
+                        offers_rule: false,
+                        proposal: false,
+                        rule: None,
+                    })
+                } else {
+                    Some(Asked::You {
+                        offers_rule: false,
+                        proposal: false,
+                    })
+                }
+            }
+            // Public limitation reports always go through classifier screening in
+            // Autonomous (or human approval below Autonomous when requested).
+            _ if tool == REPORT_LIMITATION && dream.is_none() && autonomous => {
+                Some(Asked::Review {
+                    offers_rule: false,
+                    proposal: false,
+                    rule: None,
+                })
+            }
             _ if tool == REPORT_LIMITATION && arguments["require_approval"] == true => {
                 Some(Asked::You {
                     offers_rule: false,
@@ -211,7 +241,7 @@ impl LocalLink {
                 Ok(Some(own)) => self
                     .gate(&run, &lane, &definition, arguments, &events, Some(own))
                     .await
-                    .and_then(|(verdict, _)| own_work_asked(asked, verdict)),
+                    .and_then(|(verdict, _, _)| own_work_asked(asked, verdict)),
                 Ok(None) => Ok(asked),
                 Err(error) => Err(error),
             };
@@ -291,8 +321,25 @@ impl LocalLink {
             }
             (None, None) => inner.tools.execute(&context, tool, arguments.clone()).await,
             (Some(asked), _) => {
-                self.ask(lease, &run, &lane, &key, tool, arguments, asked)
-                    .await
+                if dream.is_none()
+                    && tool == threadlane_core::forge::GITHUB_CLI
+                    && matches!(asked, Asked::Default)
+                    && crate::publish::read_only_gh(arguments)
+                {
+                    match crate::publish::gh_cli_read(db, inner.github.as_deref(), &lane, arguments)
+                        .await
+                    {
+                        Ok(Some(result)) => Ok(result),
+                        Ok(None) => {
+                            self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
+                        .await
+                }
             }
         };
         let record = match &outcome {
@@ -492,7 +539,7 @@ impl LocalLink {
         arguments: &Json,
         events: &[threadlane_core::model::Event],
         own_work: Option<OwnWork>,
-    ) -> Result<(Verdict, bool), ToolError> {
+    ) -> Result<(Verdict, bool, Mode), ToolError> {
         let db = &self.core.inner.db;
         let project_id = lane.project_id;
         let space = db.space().await.map_err(tool_error)?;
@@ -510,10 +557,13 @@ impl LocalLink {
             .as_ref()
             .map(|binding| gate::overrides(&binding.overrides))
             .unwrap_or_default();
-        let needs_rules = matches!(
-            definition.tier,
-            Tier::SharedReversible | Tier::SharedHardToUndo
-        ) || memory::protected(&definition.name, arguments)
+        let tier = if definition.name == threadlane_core::forge::GITHUB_CLI {
+            crate::publish::gh_tier(arguments)
+        } else {
+            definition.tier
+        };
+        let needs_rules = matches!(tier, Tier::SharedReversible | Tier::SharedHardToUndo)
+            || memory::protected(&definition.name, arguments)
             || definition.name == CREATE_TASK;
         // A rule covers every agent bound in its project, whichever it was
         // created from.
@@ -566,7 +616,7 @@ impl LocalLink {
         };
         let verdict = gate::gate(&GateInput {
             tool: &definition.name,
-            tier: definition.tier,
+            tier,
             arguments,
             mode,
             space_ceiling: space.mode_ceiling,
@@ -578,7 +628,7 @@ impl LocalLink {
             new_work,
             own_work,
         });
-        Ok((verdict, new_work.is_some()))
+        Ok((verdict, new_work.is_some(), mode))
     }
 
     /// Pauses the call as a decision, with its card, and tells the agent to
@@ -596,6 +646,7 @@ impl LocalLink {
         tool: &str,
         arguments: &Json,
         mut asked: Asked,
+        autonomous: bool,
     ) -> Result<Json, ToolError> {
         let inner = &self.core.inner;
         // Checks the call, so a refused one is refused before any ask
@@ -676,8 +727,12 @@ impl LocalLink {
             {
                 crate::publish::Claim::Free => {}
                 crate::publish::Claim::Yours(message) => return Ok(json!({ "result": message })),
-                // No standing rule allows taking an issue someone else holds.
+                // No standing rule allows taking an issue someone else holds;
+                // Autonomous refuses instead of interrupting the user.
                 crate::publish::Claim::Held(question) => {
+                    if autonomous {
+                        return Err(ToolError::Blocked(question));
+                    }
                     proposal.question = question;
                     asked = Asked::You {
                         offers_rule: false,
@@ -752,6 +807,13 @@ impl LocalLink {
         let authorized = match asked {
             Asked::Review { rule, .. } => {
                 let (id, reason) = self.classify(lease, run, &decision).await?;
+                if autonomous && reason.is_none() {
+                    return Err(ToolError::Blocked(
+                        "classifier review is required in Autonomous mode for this action, but \
+                         the classifier was unavailable"
+                            .into(),
+                    ));
+                }
                 if reason.is_some() {
                     decision.offers_standing_rule = false;
                     decision.expires_at = None;
@@ -902,11 +964,20 @@ impl LocalLink {
                     RepositoryAction::CreateIssue { title, body },
                 )
             } else {
-                let action = crate::publish::repository_action(&decision.tool, &decision.arguments)
-                    .map_err(|e| LinkError::Rejected(e.to_string()))?;
-                // The lead's merge was checked before it was asked (#763).
+                let action = crate::publish::repository_action_for_lane(
+                    &decision.tool,
+                    &decision.arguments,
+                    lane.kind,
+                )
+                .map_err(|e| LinkError::Rejected(e.to_string()))?;
+                // The lead's merge was checked before it was asked (#763), and
+                // the lead may also run github_cli on registered repositories.
                 if lane.kind != LaneKind::Task
-                    && !(lane.kind == LaneKind::Lead && decision.tool == crate::MERGE)
+                    && !(lane.kind == LaneKind::Lead
+                        && matches!(
+                            decision.tool.as_str(),
+                            crate::MERGE | threadlane_core::forge::GITHUB_CLI
+                        ))
                 {
                     return Err(LinkError::Rejected(
                         "repository actions require a task lane".into(),

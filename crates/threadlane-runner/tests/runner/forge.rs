@@ -464,6 +464,17 @@ async fn repository_actions_use_the_registered_remote_and_bind_text_to_flags() {
         .await
         .unwrap();
     forge
+        .apply(
+            remote,
+            &RepositoryAction::GhCli {
+                args: ["repo", "view", "--json", "name"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    forge
         .apply(remote, &RepositoryAction::AssignIssue { number })
         .await
         .unwrap();
@@ -499,6 +510,7 @@ async fn repository_actions_use_the_registered_remote_and_bind_text_to_flags() {
             ],
             vec!["pr", "edit", "12", "--body=-x", repo],
             vec!["issue", "edit", "12", "--add-label=bug", repo],
+            vec!["repo", "view", "github.test/acme/app", "--json", "name"],
             vec!["issue", "edit", "12", "--add-assignee=@me", repo],
         ]
     );

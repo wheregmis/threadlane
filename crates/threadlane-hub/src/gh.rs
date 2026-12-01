@@ -95,6 +95,17 @@ impl GhSource {
     /// Runs `gh <args>`, kept from prompting. Returns whether it succeeded,
     /// and its standard output; `path` names the call in errors.
     async fn gh(&self, args: &[String], path: &str) -> Result<(bool, String), GithubError> {
+        let (ok, stdout, _) = self.gh_output(args, path).await?;
+        Ok((ok, stdout))
+    }
+
+    /// Runs `gh <args>`, kept from prompting. Returns whether it succeeded,
+    /// stdout, and stderr; `path` names the call in errors.
+    async fn gh_output(
+        &self,
+        args: &[String],
+        path: &str,
+    ) -> Result<(bool, String, String), GithubError> {
         let mut command = Command::new(&self.gh);
         command
             .args(args)
@@ -107,16 +118,18 @@ impl GhSource {
             .await
             .map_err(|_| GithubError(format!("gh api {path} timed out after {GH_TIMEOUT:?}")))?
             .map_err(|error| GithubError(format!("could not run gh api {path}: {error}")))?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() {
             tracing::debug!(
                 path,
-                stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                stderr = %stderr.trim(),
                 "gh api failed"
             );
         }
         Ok((
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr,
         ))
     }
 
@@ -631,6 +644,43 @@ impl GithubSource for GhSource {
             );
         }
         Ok(files)
+    }
+
+    async fn gh_cli_read(
+        &self,
+        repository: &str,
+        args: &[String],
+    ) -> Result<Option<String>, GithubError> {
+        if !valid_full_name(repository) {
+            return Err(GithubError(format!(
+                "{repository:?} is not a repository name"
+            )));
+        }
+        let full_args = if args.first().map(String::as_str) == Some("repo")
+            && args.get(1).map(String::as_str) == Some("view")
+        {
+            let mut argv = vec!["repo".to_owned(), "view".to_owned(), repository.to_owned()];
+            argv.extend_from_slice(&args[2..]);
+            argv
+        } else {
+            let mut argv = args.to_vec();
+            argv.push("--repo".to_owned());
+            argv.push(repository.to_owned());
+            argv
+        };
+        let (ok, output, stderr) = self.gh_output(&full_args, repository).await?;
+        if ok {
+            Ok(Some(output))
+        } else {
+            let detail = match stderr.trim() {
+                "" => output.trim(),
+                err => err,
+            };
+            Err(GithubError(format!(
+                "gh {} failed: {detail}",
+                args.join(" ")
+            )))
+        }
     }
 }
 
@@ -2081,5 +2131,48 @@ case "$last" in
                 assert!(!call.contains(write), "{call} contains {write}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn gh_cli_read_passes_repo_view_positionally_and_returns_stderr_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        let calls_file = dir.path().join("calls.txt");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"issue\" ]; then\n  printf 'not logged in\\n' >&2\n  exit 1\nfi\nprintf '{{\"name\":\"widgets\"}}\\n'\n",
+            calls_file.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let source = GhSource::with_gh(&script);
+        let out = source
+            .gh_cli_read(
+                "acme/widgets",
+                &["repo".into(), "view".into(), "--json".into(), "name".into()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.trim(), "{\"name\":\"widgets\"}");
+
+        let err = source
+            .gh_cli_read("acme/widgets", &["issue".into(), "list".into()])
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("not logged in"), "{err}");
+
+        let recorded = std::fs::read_to_string(&calls_file).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "repo view acme/widgets --json name",
+                "issue list --repo acme/widgets",
+            ]
+        );
     }
 }

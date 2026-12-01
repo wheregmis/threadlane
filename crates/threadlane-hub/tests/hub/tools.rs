@@ -208,6 +208,7 @@ async fn on_request_a_shared_tool_asks_and_a_forbidden_one_is_blocked() {
             threadlane_hub::PR_READINESS,
             threadlane_hub::PR_REVIEW_STATUS,
             threadlane_hub::MERGE,
+            threadlane_core::forge::GITHUB_CLI,
             MEMORY_VIEW,
             MEMORY_CREATE,
             MEMORY_EDIT,

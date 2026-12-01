@@ -92,31 +92,46 @@ pub fn free_backends(backends: &Json, machine: MachineId, cooling: &[String]) ->
         .collect()
 }
 
-/// The direct forms of shared effects every task run must refuse (Plan.md
-/// §9.2 layer 2), as command prefixes: a command is refused when its words
-/// start with one of these. Force variants (`git push --force`, `gh pr merge
-/// --admin`) start with the same words. Written once here; each driver
-/// translates them into its backend's own rules.
-pub const DENY_RULES: &[&str] = &[
+/// Hard-gated commands that every task run must always refuse in every mode,
+/// modeled on Noop's hard gates (`src/gates.ts`): all direct `git push` and
+/// `gh pr create` (so pushes/PRs go through `publish_branch` and
+/// `open_pull_request` with tracking and zero bypass via flag reordering),
+/// repo/secret/auth admin, process kills, and repository registration.
+pub const HARD_DENY_RULES: &[&str] = &[
     "git push",
     "gh pr create",
-    "gh pr comment",
+    "gh repo delete",
+    "gh repo archive",
+    "gh repo unarchive",
+    "gh repo rename",
+    "gh repo edit",
+    "gh repo create",
+    "gh repo fork",
+    "gh repo sync",
+    "gh repo autolink",
+    "gh repo deploy-key",
+    "gh secret",
+    "gh variable",
+    "gh auth",
+    "gh gist",
+    "gh project",
+    "pkill",
+    "killall",
+    // Registering a repository is the user's call, not a task agent's.
+    "threadlane repo add",
+];
+
+/// High-impact `SharedHardToUndo` GitHub commands refused below `Mode::Autonomous`
+/// and on tainted runs so they route through gated tools / classifier review;
+/// lifted on untainted `Mode::Autonomous` runs.
+pub const GATED_DENY_RULES: &[&str] = &[
     "gh pr merge",
-    "gh pr ready",
-    "gh pr edit",
     "gh pr close",
-    "gh pr reopen",
     "gh pr review",
+    "gh pr update-branch",
     "gh pr lock",
     "gh pr unlock",
     "gh pr revert",
-    "gh pr update-branch",
-    "gh issue comment",
-    "gh issue create",
-    "gh issue new",
-    "gh issue edit",
-    "gh issue close",
-    "gh issue reopen",
     "gh issue delete",
     "gh issue transfer",
     "gh issue develop",
@@ -124,33 +139,55 @@ pub const DENY_RULES: &[&str] = &[
     "gh issue unlock",
     "gh issue pin",
     "gh issue unpin",
-    "gh label",
     "gh release",
-    "gh workflow run",
-    "gh workflow enable",
-    "gh workflow disable",
     "gh run cancel",
-    "gh run rerun",
     "gh run delete",
     "gh cache delete",
-    "gh secret",
-    "gh variable",
-    "gh repo create",
-    "gh repo delete",
-    "gh repo edit",
-    "gh repo rename",
-    "gh repo archive",
-    "gh repo unarchive",
-    "gh repo fork",
-    "gh repo sync",
-    "gh repo autolink",
-    "gh repo deploy-key",
-    "gh gist",
-    "gh project",
-    "gh auth",
-    // Registering a repository is the user's call, not a task agent's.
-    "threadlane repo add",
+    "gh workflow enable",
+    "gh workflow disable",
+    "gh label delete",
 ];
+
+/// Reversible GitHub write commands additionally denied on tainted runs (in any
+/// mode, including `Autonomous`) so external content cannot steer shell `gh`
+/// writes past classifier review.
+pub const TAINTED_DENY_RULES: &[&str] = &[
+    "gh pr comment",
+    "gh pr ready",
+    "gh pr edit",
+    "gh pr reopen",
+    "gh issue comment",
+    "gh issue create",
+    "gh issue new",
+    "gh issue edit",
+    "gh issue close",
+    "gh issue reopen",
+    "gh label",
+    "gh workflow run",
+    "gh run rerun",
+];
+
+/// Default deny rules (`HARD_DENY_RULES`).
+pub const DENY_RULES: &[&str] = HARD_DENY_RULES;
+
+/// The deny rules enforced on an untainted task run in `mode`.
+#[must_use]
+pub fn deny_rules_for_mode(mode: crate::model::Mode) -> Vec<String> {
+    deny_rules_for_run(mode, false)
+}
+
+/// The deny rules enforced on a task run in `mode` and taint state `tainted`.
+#[must_use]
+pub fn deny_rules_for_run(mode: crate::model::Mode, tainted: bool) -> Vec<String> {
+    let mut rules: Vec<String> = HARD_DENY_RULES.iter().map(|r| (*r).to_owned()).collect();
+    if mode != crate::model::Mode::Autonomous || tainted {
+        rules.extend(GATED_DENY_RULES.iter().map(|r| (*r).to_owned()));
+    }
+    if tainted {
+        rules.extend(TAINTED_DENY_RULES.iter().map(|r| (*r).to_owned()));
+    }
+    rules
+}
 
 /// Whether a run starts the backend's session or resumes it (Plan.md §4.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,74 +515,81 @@ mod rejects_model_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::DENY_RULES;
+    use super::{
+        GATED_DENY_RULES, HARD_DENY_RULES, TAINTED_DENY_RULES, deny_rules_for_mode,
+        deny_rules_for_run,
+    };
+    use crate::model::Mode;
 
-    /// Every `gh` subcommand that changes GitHub (gh 2.103) is refused, so
-    /// the approval-gated `github_cli` tool is the only way to run it.
     #[test]
-    fn every_mutating_gh_subcommand_is_denied() {
-        let mutating = [
-            "issue create",
-            "issue comment",
-            "issue edit",
-            "issue close",
-            "issue reopen",
-            "issue delete",
-            "issue transfer",
-            "issue develop",
-            "issue lock",
-            "issue unlock",
-            "issue pin",
-            "issue unpin",
-            "pr create",
-            "pr comment",
-            "pr edit",
-            "pr close",
-            "pr reopen",
-            "pr merge",
-            "pr ready",
-            "pr review",
-            "pr lock",
-            "pr unlock",
-            "pr revert",
-            "pr update-branch",
-            "workflow run",
-            "workflow enable",
-            "workflow disable",
-            "run cancel",
-            "run rerun",
-            "run delete",
-            "cache delete",
-            "secret set",
-            "secret delete",
-            "variable set",
-            "variable delete",
-            "label create",
-            "label edit",
-            "label delete",
-            "label clone",
-            "release create",
-            "release edit",
-            "release delete",
-            "release upload",
-            "repo create",
-            "repo delete",
-            "repo edit",
-            "repo rename",
-            "repo archive",
-            "repo unarchive",
-            "repo fork",
-            "repo sync",
-            "repo autolink create",
-            "repo deploy-key add",
-            "gist create",
-            "project item-add",
-        ];
-        for command in mutating {
-            let command = format!("gh {command}");
+    fn deny_rules_are_mode_and_taint_aware_and_keep_hard_gates() {
+        let on_request = deny_rules_for_mode(Mode::OnRequest);
+        let assisted = deny_rules_for_mode(Mode::Assisted);
+        let autonomous = deny_rules_for_mode(Mode::Autonomous);
+        let tainted_autonomous = deny_rules_for_run(Mode::Autonomous, true);
+
+        assert_eq!(on_request, assisted);
+        assert_eq!(
+            autonomous,
+            HARD_DENY_RULES
+                .iter()
+                .map(|r| (*r).to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        let is_denied = |rules: &[String], cmd: &str| rules.iter().any(|r| cmd.starts_with(r));
+
+        // Hard-gated commands are denied in every mode, including untainted Autonomous.
+        for cmd in [
+            "git push origin threadlane/T-0001",
+            "git push origin --force",
+            "git push origin HEAD:main",
+            "git push --all",
+            "gh pr create --title x",
+            "gh repo delete acme/app",
+            "gh secret set TOKEN",
+            "gh variable set VAR",
+            "gh auth token",
+            "pkill -9 node",
+            "killall claude",
+            "threadlane repo add foo",
+        ] {
+            assert!(is_denied(&on_request, cmd), "on_request: {cmd}");
+            assert!(is_denied(&autonomous, cmd), "autonomous: {cmd}");
             assert!(
-                DENY_RULES.iter().any(|rule| command.starts_with(rule)),
-                "{command} is not denied"
+                is_denied(&tainted_autonomous, cmd),
+                "tainted_autonomous: {cmd}"
+            );
+        }
+
+        // Gated SharedHardToUndo commands are denied below Autonomous and on tainted runs.
+        for cmd in GATED_DENY_RULES {
+            assert!(is_denied(&on_request, cmd), "on_request: {cmd}");
+            assert!(is_denied(&assisted, cmd), "assisted: {cmd}");
+            assert!(!is_denied(&autonomous, cmd), "autonomous: {cmd}");
+            assert!(
+                is_denied(&tainted_autonomous, cmd),
+                "tainted_autonomous: {cmd}"
+            );
+        }
+
+        // Reversible gh writes are allowed in untainted runs, but denied when tainted.
+        for cmd in TAINTED_DENY_RULES {
+            assert!(!is_denied(&on_request, cmd), "on_request: {cmd}");
+            assert!(!is_denied(&autonomous, cmd), "autonomous: {cmd}");
+            assert!(
+                is_denied(&tainted_autonomous, cmd),
+                "tainted_autonomous: {cmd}"
+            );
+        }
+
+        // Read-only gh commands are never denied.
+        for cmd in ["gh issue list", "gh pr view 1", "gh repo view acme/app"] {
+            assert!(!is_denied(&on_request, cmd), "on_request: {cmd}");
+            assert!(!is_denied(&autonomous, cmd), "autonomous: {cmd}");
+            assert!(
+                !is_denied(&tainted_autonomous, cmd),
+                "tainted_autonomous: {cmd}"
             );
         }
     }
