@@ -46,6 +46,18 @@ fn end_reason(status: &str, error: Option<&str>) -> Option<(&'static str, &'stat
     Some(match status {
         "stopped" => ("stopped_by_user", "stopped by the user"),
         "abandoned" if error == "stopped by the user" => ("stopped_by_user", "stopped by the user"),
+        "abandoned" if error == crate::inbox::LEASE_TIMED_OUT => (
+            "lease_timed_out",
+            "the run's lease timed out with no heartbeat from its host",
+        ),
+        "abandoned" if error == crate::inbox::LEASE_HOST_STOPPED => (
+            "lease_host_stopped",
+            "the run's lease ended because its host went offline or stopped",
+        ),
+        "abandoned" if error == crate::inbox::LEASE_RELEASED => (
+            "lease_released",
+            "the run's host released its lease before it finished",
+        ),
         "abandoned" => ("lease_ended", "the run's lease ended before it finished"),
         "failed" if error.starts_with("the backend refused the run") => (
             "backend_refused",
@@ -712,6 +724,18 @@ mod tests {
             Some("stopped_by_user")
         );
         assert_eq!(code("abandoned", Some("lease ended")), Some("lease_ended"));
+        assert_eq!(
+            code("abandoned", Some(crate::inbox::LEASE_TIMED_OUT)),
+            Some("lease_timed_out")
+        );
+        assert_eq!(
+            code("abandoned", Some(crate::inbox::LEASE_HOST_STOPPED)),
+            Some("lease_host_stopped")
+        );
+        assert_eq!(
+            code("abandoned", Some(crate::inbox::LEASE_RELEASED)),
+            Some("lease_released")
+        );
         assert_eq!(code("failed", None), Some("no_reason"));
         assert_eq!(
             code("failed", Some("limit exceeded: 30m")),

@@ -1991,7 +1991,7 @@ async fn sessions_give_the_reason_each_failed_or_abandoned_run_ended() {
     assert_eq!(listed["agent"], name.as_str());
     let gone = run(abandoned.run_id);
     assert_eq!(gone["status"], "abandoned", "{gone}");
-    assert_eq!(gone["end_code"], "lease_ended");
+    assert_eq!(gone["end_code"], "lease_timed_out");
     assert_eq!(gone["agent"], name.as_str());
     assert_eq!(run(missing)["end_code"], "backend_not_installed");
     let committed = page["runs"]
@@ -2024,7 +2024,7 @@ async fn sessions_give_the_reason_each_failed_or_abandoned_run_ended() {
     assert_eq!(first["failed_runs_total"], 22);
     assert_eq!(first["failed_runs_next_offset"], 20);
     assert_eq!(runs[0]["run_id"], abandoned.run_id.get());
-    assert_eq!(runs[0]["end_code"], "lease_ended");
+    assert_eq!(runs[0]["end_code"], "lease_timed_out");
     assert_eq!(runs[1]["run_id"], missing.get());
     assert_eq!(runs[1]["end_code"], "backend_not_installed");
     assert_eq!(runs[2]["end_code"], "session_missing");
