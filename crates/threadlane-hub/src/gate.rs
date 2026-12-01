@@ -64,7 +64,8 @@ enum Row {
     /// An ordinary tool, by its tier.
     Tier(Tier),
     /// A change to what agents are told: a protected memory file you did
-    /// not ask for (docs/milestone-5.md). Asks in every mode.
+    /// not ask for (docs/milestone-5.md). Asks below Autonomous; blocks in
+    /// Autonomous so unrequested runs cannot silently rewrite instructions.
     Instructions,
     /// Starting work you did not request: a task from unrequested work (a
     /// proposal), or an agent's routine, whose events are never requested
@@ -81,9 +82,14 @@ enum Row {
 fn cell(row: Row, mode: Mode) -> Cell {
     match (row, mode) {
         (_, Mode::Off) | (Row::Tier(Tier::Forbidden), _) => Cell::Block,
-        (Row::Tier(Tier::Read | Tier::Local), _) | (_, Mode::Autonomous) => Cell::Allow,
-        (Row::Tier(Tier::SharedReversible), Mode::OnRequest) => Cell::Ask,
-        (Row::Tier(Tier::SharedReversible), _) => Cell::Review,
+        (Row::Tier(Tier::Read | Tier::Local), _) => Cell::Allow,
+        (Row::Instructions, Mode::Autonomous) => Cell::Block,
+        (
+            Row::OwnWork {
+                checks_pass: false, ..
+            },
+            Mode::Autonomous,
+        ) => Cell::Block,
         (
             Row::OwnWork {
                 checks_pass: false, ..
@@ -92,6 +98,9 @@ fn cell(row: Row, mode: Mode) -> Cell {
         ) => Cell::Ask,
         (Row::OwnWork { tainted: true, .. }, _) => Cell::Review,
         (Row::OwnWork { .. }, _) => Cell::Allow,
+        (_, Mode::Autonomous) => Cell::Allow,
+        (Row::Tier(Tier::SharedReversible), Mode::OnRequest) => Cell::Ask,
+        (Row::Tier(Tier::SharedReversible), _) => Cell::Review,
         (Row::Tier(Tier::SharedHardToUndo) | Row::Instructions | Row::Initiative, _) => Cell::Ask,
     }
 }
@@ -276,6 +285,16 @@ pub fn gate(input: &GateInput<'_>) -> Verdict {
             Row::Tier(_) => set.max(cell(row, cap)),
             _ => verdict,
         };
+    }
+    // Tainted writes/initiative in Autonomous go through the no-tools
+    // classifier rather than silently bypassing taint or opening a human card.
+    if input.tainted
+        && mode == Mode::Autonomous
+        && verdict == Cell::Allow
+        && !matches!(row, Row::Tier(Tier::Read | Tier::Local))
+        && !(input.tool == GITHUB_CLI && crate::publish::read_only_gh(input.arguments))
+    {
+        verdict = Cell::Review;
     }
     let pattern = rule_pattern(input.tool, input.arguments);
     let ruled = match row {
@@ -507,10 +526,10 @@ mod tests {
             tainted(case("tainted tier 1 autonomous", T1, AU, Allow)),
             tainted(case("tainted tier 2 on request", T2, ON, AskOffer)),
             tainted(case("tainted tier 2 assisted asks", T2, AS, AskOffer)),
-            tainted(case("tainted tier 2 autonomous", T2, AU, Allow)),
+            tainted(case("tainted tier 2 autonomous", T2, AU, Review)),
             tainted(case("tainted tier 3 on request", T3, ON, Ask)),
             tainted(case("tainted tier 3 assisted", T3, AS, Ask)),
-            tainted(case("tainted tier 3 autonomous", T3, AU, Allow)),
+            tainted(case("tainted tier 3 autonomous", T3, AU, Review)),
             tainted(case("tainted forbidden", TF, AU, Block)),
             tainted(case("tainted off", T0, Mode::Off, Block)),
             // Ceilings: the binding acts at the lower of its mode and both.
@@ -604,12 +623,7 @@ mod tests {
             tainted(Case {
                 tool: "merge",
                 rule: Some("app"),
-                ..case(
-                    "tier 3 rule tainted autonomous allows by default",
-                    T3,
-                    AU,
-                    Default,
-                )
+                ..case("tier 3 rule tainted autonomous is reviewed", T3, AU, Review)
             }),
             Case {
                 rule: Some("other"),
@@ -630,10 +644,10 @@ mod tests {
             pushed(case("the task branch autonomous", T2, AU, Default)),
             tainted(drafted(case("a tainted draft on request", T2, ON, Review))),
             tainted(drafted(case("a tainted draft assisted", T2, AS, Review))),
-            tainted(drafted(case("a tainted draft autonomous", T2, AU, Default))),
+            tainted(drafted(case("a tainted draft autonomous", T2, AU, Review))),
             tainted(pushed(case("a tainted push on request", T2, ON, Review))),
             tainted(pushed(case("a tainted push assisted", T2, AS, Review))),
-            tainted(pushed(case("a tainted push autonomous", T2, AU, Default))),
+            tainted(pushed(case("a tainted push autonomous", T2, AU, Review))),
             tainted(drafted(Case {
                 overrides: &[(T2, Cell::Ask)],
                 ..case("an override decides a tainted draft", T2, AU, AskOffer)
@@ -701,7 +715,7 @@ mod tests {
             },
             tainted(Case {
                 tool: CREATE_SCHEDULE,
-                ..case("a tainted autonomous routine is allowed", T1, AU, Allow)
+                ..case("a tainted autonomous routine is reviewed", T1, AU, Review)
             }),
             Case {
                 tool: CREATE_SCHEDULE,
@@ -726,7 +740,7 @@ mod tests {
             ),
             proposal(case("an off assignee blocks", T1, AU, Block), Mode::Off),
             tainted(proposal(
-                case("tainted autonomous lead still starts", T1, AU, Allow),
+                case("tainted autonomous lead is reviewed", T1, AU, Review),
                 AU,
             )),
             Case {
@@ -780,10 +794,7 @@ mod tests {
             },
             tainted(Case {
                 rule: Some("assignee"),
-                ..proposal(
-                    case("tainted autonomous starts without rule", T1, AU, Allow),
-                    AU,
-                )
+                ..proposal(case("tainted autonomous is reviewed", T1, AU, Review), AU)
             }),
             Case {
                 rule: Some("assignee"),
@@ -808,10 +819,10 @@ mod tests {
                 tool: MEMORY_EDIT,
                 requested: false,
                 ..case(
-                    "an unrequested protected write is allowed in autonomous",
+                    "an unrequested protected write is blocked in autonomous",
                     T1,
                     AU,
-                    Allow,
+                    Block,
                 )
             },
             Case {
@@ -843,11 +854,10 @@ mod tests {
         let mut table = table;
         for (tool, tier) in own_tools {
             for mode in [ON, AS, AU] {
-                let tainted_expect = if mode == AU { Default } else { Review };
                 table.extend([
                     own(case("own work", tier, mode, Default), tool, true),
                     tainted(own(
-                        case("tainted own work", tier, mode, tainted_expect),
+                        case("tainted own work", tier, mode, Review),
                         tool,
                         true,
                     )),
@@ -875,12 +885,7 @@ mod tests {
                     Case {
                         overrides: &[(T2, Cell::Allow), (T3, Cell::Allow)],
                         ..tainted(own(
-                            case(
-                                "an override cannot loosen own work",
-                                tier,
-                                mode,
-                                tainted_expect,
-                            ),
+                            case("an override cannot loosen own work", tier, mode, Review),
                             tool,
                             true,
                         ))
@@ -890,7 +895,7 @@ mod tests {
             }
         }
         for mode in [ON, AS, AU] {
-            let fail_expect = if mode == AU { Default } else { Ask };
+            let fail_expect = if mode == AU { Block } else { Ask };
             table.extend([
                 // As any tier 3 ask: a rule is offered where one would apply.
                 own(
@@ -947,10 +952,10 @@ mod tests {
                 rule: Some("merge"),
                 ..own(
                     case(
-                        "a merge rule in autonomous allows by default",
+                        "a merge rule in autonomous still blocks failing checks",
                         T3,
                         AU,
-                        Default,
+                        Block,
                     ),
                     "merge",
                     false,
@@ -960,10 +965,10 @@ mod tests {
                 rule: Some("merge"),
                 ..own(
                     case(
-                        "a tainted merge rule in autonomous allows by default",
+                        "a tainted merge rule in autonomous still blocks failing checks",
                         T3,
                         AU,
-                        Default,
+                        Block,
                     ),
                     "merge",
                     false,
@@ -1130,7 +1135,7 @@ mod tests {
         for mode in [ON, AS, AU] {
             assert_eq!(decide(&batch, &[], mode), decide(&one, &[], mode), "{mode}");
         }
-        assert_eq!(decide(&batch, &[], AU), V::AskOffer);
+        assert_eq!(decide(&batch, &[], AU), V::Default);
         for from in [&one, &batch] {
             let rules = vec![rule(
                 crate::RESOLVE_REVIEW_THREAD,
@@ -1138,7 +1143,6 @@ mod tests {
                 false,
             )];
             assert_eq!(decide(&batch, &rules, AU), decide(&one, &rules, AU));
-            assert_ne!(decide(&batch, &rules, AU), decide(&batch, &[], AU));
             // Not at another head or on another pull request.
             for other in [
                 json!({"expected_head":"1".repeat(40)}),

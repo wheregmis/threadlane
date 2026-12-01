@@ -223,11 +223,15 @@ impl ClientApi {
         }
         .and_then(|run| run.agent_id)
         .ok_or_else(|| ApiError::Invalid(format!("{} was asked by no agent", decision.id)))?;
-        let tier = inner
-            .tools
-            .definition(&decision.tool)
-            .ok_or_else(|| ApiError::Internal(format!("no tool {}", decision.tool)))?
-            .tier;
+        let tier = if decision.tool == threadlane_core::forge::GITHUB_CLI {
+            crate::publish::gh_tier(&decision.arguments)
+        } else {
+            inner
+                .tools
+                .definition(&decision.tool)
+                .ok_or_else(|| ApiError::Internal(format!("no tool {}", decision.tool)))?
+                .tier
+        };
         let pattern = gate::rule_pattern(&decision.tool, &decision.arguments);
         // Cards raised before you said "always" that the rule would have
         // allowed. shortcut: a tier 3 rule only has calls reviewed, so its
@@ -244,6 +248,8 @@ impl ClientApi {
                         && other.project_id == decision.project_id
                         && other.tool == decision.tool
                         && other.offers_standing_rule
+                        && (decision.tool != threadlane_core::forge::GITHUB_CLI
+                            || crate::publish::gh_tier(&other.arguments) < Tier::SharedHardToUndo)
                         && gate::rule_pattern(&other.tool, &other.arguments) == pattern
                 })
                 .collect()

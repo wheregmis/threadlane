@@ -1459,7 +1459,17 @@ impl Forge for GitForge {
             | RepositoryAction::MarkReadyBatch { .. }
             | RepositoryAction::CreateTag { .. }
             | RepositoryAction::RetargetPullRequest { .. } => unreachable!("handled above"),
-            RepositoryAction::GhCli { args } => args.iter().map(OsString::from).collect(),
+            RepositoryAction::GhCli { args } => {
+                if args.first().map(String::as_str) == Some("repo")
+                    && args.get(1).map(String::as_str) == Some("view")
+                {
+                    let mut argv =
+                        vec![OsString::from("repo"), OsString::from("view"), repo.into()];
+                    argv.extend(args[2..].iter().map(OsString::from));
+                    return self.gh(Path::new("."), argv).await;
+                }
+                args.iter().map(OsString::from).collect()
+            }
             RepositoryAction::AssignIssue { number } => {
                 args(&["issue", "edit", &number.to_string(), "--add-assignee=@me"])
             }

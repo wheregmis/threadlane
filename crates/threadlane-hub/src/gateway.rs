@@ -169,15 +169,20 @@ impl LocalLink {
                     })
                 }
             }
+            // Public limitation reports always go through classifier screening in
+            // Autonomous (or human approval below Autonomous when requested).
+            _ if tool == REPORT_LIMITATION && dream.is_none() && autonomous => {
+                Some(Asked::Review {
+                    offers_rule: false,
+                    proposal: false,
+                    rule: None,
+                })
+            }
             _ if tool == REPORT_LIMITATION && arguments["require_approval"] == true => {
-                if autonomous {
-                    Some(Asked::Default)
-                } else {
-                    Some(Asked::You {
-                        offers_rule: false,
-                        proposal: false,
-                    })
-                }
+                Some(Asked::You {
+                    offers_rule: false,
+                    proposal: false,
+                })
             }
             // A dream's report is reviewed; no classifier answer opens its card.
             _ if tool == REPORT_LIMITATION && dream.is_some() => Some(Asked::Review {
@@ -785,6 +790,13 @@ impl LocalLink {
         let authorized = match asked {
             Asked::Review { rule, .. } => {
                 let (id, reason) = self.classify(lease, run, &decision).await?;
+                if autonomous && reason.is_none() {
+                    return Err(ToolError::Blocked(
+                        "classifier review is required in Autonomous mode for this action, but \
+                         the classifier was unavailable"
+                            .into(),
+                    ));
+                }
                 if reason.is_some() {
                     decision.offers_standing_rule = false;
                     decision.expires_at = None;

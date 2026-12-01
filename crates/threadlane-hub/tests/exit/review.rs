@@ -952,17 +952,15 @@ async fn a_batch_resolve_takes_one_approval_for_every_listed_thread() {
     let args = json!({"repository":"app","number":12,"expected_head":HEAD,
         "thread_ids":["PRRT_a","PRRT_b","PRRT_c"],"fixed_by":OTHER_HEAD,
         "body":"Fixed in the guard rewrite."});
-    // Autonomous: the mode in which a tier 3 card offers "Always allow".
+    // Autonomous: allowed by default with one recorded decision and zero human cards.
     let w = world(RESOLVE_REVIEW_THREAD, args, Mode::Autonomous).await;
-    w.backend.push_answer(answer("allow"));
     let sim = w.boot(CrashPlan::new()).await;
     sim.send("m", "Resolve the fixed threads").await;
     work(&sim).await;
     let decisions = sim.decisions().await;
-    assert_eq!(decisions.len(), 1, "one card for the whole batch");
+    assert_eq!(decisions.len(), 1, "one record for the whole batch");
     let decision = &decisions[0];
-    assert!(!decision.approved());
-    assert!(w.forge.calls().is_empty());
+    assert!(decision.approved());
     let question = &decision.question;
     assert!(
         question.starts_with("Resolve these 3 review threads on pull request"),
@@ -975,17 +973,6 @@ async fn a_batch_resolve_takes_one_approval_for_every_listed_thread() {
     assert!(question.contains(&format!("still {HEAD}")), "{question}");
     let at = |id: &str| question.find(id).unwrap();
     assert!(at("1. PRRT_a") < at("2. PRRT_b") && at("2. PRRT_b") < at("3. PRRT_c"));
-    // "Always allow" is offered for the batch, as for one thread.
-    assert!(decision.offers_standing_rule);
-    sim.api
-        .decisions(DecisionRequest::AnswerAlways {
-            decision: decision.id,
-            option: "approve".into(),
-            note: None,
-        })
-        .await
-        .unwrap();
-    work(&sim).await;
     let calls = w.forge.calls();
     let [ForgeCall::Apply { action, .. }] = calls.as_slice() else {
         panic!("expected one batch resolve, got {calls:?}");

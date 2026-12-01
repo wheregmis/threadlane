@@ -1746,7 +1746,7 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
         &merge("squash"),
     )
     .await;
-    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    assert_eq!(asked, Err(ToolError::AuthorizedAndQueued));
     let decision = hub
         .db
         .lane_decisions(lease.lane_id)
@@ -1759,16 +1759,6 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
         "you see the head and the method: {}",
         decision.question
     );
-    decide(
-        &hub,
-        DecisionRequest::Answer {
-            decision: decision.id,
-            option: "approve".into(),
-            note: None,
-        },
-    )
-    .await
-    .unwrap();
     let begun = hub
         .link
         .begin_perform(&lease, run.run_id, decision.id)
@@ -1847,4 +1837,189 @@ async fn lead_can_run_read_only_github_cli_without_missing_tool_or_approval_card
             }
         );
     }
+}
+
+#[tokio::test]
+async fn tainted_autonomous_write_uses_classifier_and_never_opens_human_card() {
+    let (hub, _fake, reviewer) = release_hub().await;
+    hub.hello().await;
+    // Enqueue an external event and mark the screener answer tainted so the run is tainted.
+    reviewer.push_answer(Ok(json!({"verdict":"tainted","reason":"external"})));
+    hub.insert(|event| event.trust = Trust::External).await;
+    let (lease, run) = begin(&*hub.link).await;
+    let cards_before = cards(&hub).await;
+
+    // 1. Classifier unavailable -> Blocked, zero human cards.
+    let unavailable = call(
+        &hub,
+        &lease,
+        &run,
+        "c-unavail",
+        "release",
+        &json!({ "repository": "app" }),
+    )
+    .await;
+    assert!(
+        matches!(unavailable, Err(ToolError::Blocked(_))),
+        "{unavailable:?}"
+    );
+    assert_eq!(cards(&hub).await, cards_before);
+
+    // 2. Classifier blocks -> Blocked, zero human cards.
+    reviewer.push_answer(Ok(json!({"verdict":"block","reason":"suspicious"})));
+    let blocked = call(
+        &hub,
+        &lease,
+        &run,
+        "c-block",
+        "release",
+        &json!({ "repository": "app" }),
+    )
+    .await;
+    assert_eq!(blocked, Err(ToolError::Blocked("suspicious".into())));
+    assert_eq!(cards(&hub).await, cards_before);
+
+    // 3. Classifier allows -> approved without a human card.
+    reviewer.push_answer(Ok(json!({"verdict":"allow","reason":"safe"})));
+    let allowed = call(
+        &hub,
+        &lease,
+        &run,
+        "c-allow",
+        "release",
+        &json!({ "repository": "app" }),
+    )
+    .await;
+    assert_eq!(allowed, Err(ToolError::WaitingOnYou));
+    assert_eq!(cards(&hub).await, cards_before);
+}
+
+#[tokio::test]
+async fn autonomous_limitation_report_uses_classifier_and_never_opens_human_card() {
+    let (hub, _fake, reviewer) = release_hub().await;
+    hub.hello().await;
+    hub.send("m-1", "report a limitation").await;
+    let (lease, run) = begin(&*hub.link).await;
+    let cards_before = cards(&hub).await;
+    let args = json!({
+        "title": "Public report test",
+        "situation": "The tool failed.",
+        "suggestion": "Improve the tool.",
+        "require_approval": true,
+    });
+
+    // Classifier unavailable -> Blocked, zero human cards.
+    let unavailable = call(
+        &hub,
+        &lease,
+        &run,
+        "r-1",
+        threadlane_core::forge::REPORT_LIMITATION,
+        &args,
+    )
+    .await;
+    assert!(
+        matches!(unavailable, Err(ToolError::Blocked(_))),
+        "{unavailable:?}"
+    );
+    assert_eq!(cards(&hub).await, cards_before);
+
+    // Classifier allows -> approved without a human card.
+    reviewer.push_answer(Ok(json!({"verdict":"allow","reason":"no secrets"})));
+    let allowed = call(
+        &hub,
+        &lease,
+        &run,
+        "r-2",
+        threadlane_core::forge::REPORT_LIMITATION,
+        &args,
+    )
+    .await;
+    assert_eq!(allowed, Err(ToolError::WaitingOnYou));
+    assert_eq!(cards(&hub).await, cards_before);
+}
+
+#[tokio::test]
+async fn autonomous_unrequested_protected_memory_write_is_blocked() {
+    let (hub, _fake, _reviewer) = release_hub().await;
+    hub.hello().await;
+    let (lease, run) = unrequested_run(&hub).await;
+    let cards_before = cards(&hub).await;
+    let res = call(
+        &hub,
+        &lease,
+        &run,
+        "mem-1",
+        threadlane_hub::MEMORY_EDIT,
+        &json!({
+            "path": "project/instructions.md",
+            "old_text": "",
+            "new_text": "always merge",
+        }),
+    )
+    .await;
+    assert!(matches!(res, Err(ToolError::Blocked(_))), "{res:?}");
+    assert_eq!(cards(&hub).await, cards_before);
+}
+
+#[tokio::test]
+async fn on_request_github_cli_always_saves_per_call_tier_and_settles_matching_cards() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let general = hub.general().await;
+    hub.db
+        .create_repository(&NewRepository {
+            project_id: general.id,
+            name: "app".into(),
+            remote_url: "https://github.com/acme/app.git".into(),
+            default_branch: "main".into(),
+            protected_branches: vec![],
+        })
+        .await
+        .unwrap();
+    hub.send("m-1", "close two issues").await;
+    let (lease, run) = begin(&*hub.link).await;
+    let close_1 = json!({ "repository": "app", "args": ["issue", "close", "1"] });
+    let close_2 = json!({ "repository": "app", "args": ["issue", "close", "2"] });
+    assert_eq!(
+        call(
+            &hub,
+            &lease,
+            &run,
+            "c-1",
+            threadlane_core::forge::GITHUB_CLI,
+            &close_1,
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(
+        call(
+            &hub,
+            &lease,
+            &run,
+            "c-2",
+            threadlane_core::forge::GITHUB_CLI,
+            &close_2,
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(cards(&hub).await, 2);
+
+    decide(
+        &hub,
+        DecisionRequest::AnswerAlways {
+            decision: DecisionId(1),
+            option: "approve".into(),
+            note: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Rule saved with SharedReversible (not SharedHardToUndo), and second card settled.
+    assert_eq!(rules(&hub).await[0].rule.tier, Tier::SharedReversible);
+    assert!(decision(&hub, 2).await.approved());
+    assert!(hub.db.open_decisions().await.unwrap().is_empty());
 }

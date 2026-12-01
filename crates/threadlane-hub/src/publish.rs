@@ -411,9 +411,26 @@ fn gh_args_for_lane(a: &Json, lane_kind: LaneKind) -> Result<Vec<String>, ToolEr
             GH_COMMANDS.join(", ")
         )));
     }
-    if args[0] == "repo" && args[1] != "view" {
+    if args[0] == "repo" {
+        if args[1] != "view" {
+            return Err(invalid(
+                "repo commands other than `repo view` are not allowed",
+            ));
+        }
+        if args.get(2).is_some_and(|arg| !arg.starts_with('-')) {
+            return Err(invalid(
+                "repo view uses the registered repository; do not pass another repository",
+            ));
+        }
+    }
+    if args[0] == "issue"
+        && args[1] == "edit"
+        && args
+            .iter()
+            .any(|arg| arg.starts_with("--add-assignee") || arg.starts_with("--remove-assignee"))
+    {
         return Err(invalid(
-            "repo commands other than `repo view` are not allowed",
+            "use the assign_issue tool to assign issues; changing assignees via github_cli is not allowed",
         ));
     }
     let dedicated = match (args[0].as_str(), args[1].as_str()) {
@@ -2224,6 +2241,23 @@ mod tests {
             })
         );
         assert!(call(json!(["repo", "create", "foo"])).is_err());
+        assert!(call(json!(["repo", "view", "other/repo"])).is_err());
+        for bad_assignee in [
+            json!(["issue", "edit", "1", "--add-assignee=@me"]),
+            json!(["issue", "edit", "1", "--remove-assignee=@me"]),
+        ] {
+            for lane_kind in [LaneKind::Task, LaneKind::Lead] {
+                assert!(
+                    repository_action_for_lane(
+                        GITHUB_CLI,
+                        &json!({"repository":"app","args":bad_assignee}),
+                        lane_kind
+                    )
+                    .is_err(),
+                    "{lane_kind:?} {bad_assignee}"
+                );
+            }
+        }
         assert_eq!(
             gh_tier(&json!({"repository":"app","args":["issue","list"]})),
             Tier::Read
