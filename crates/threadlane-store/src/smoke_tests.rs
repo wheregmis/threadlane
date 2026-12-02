@@ -40,6 +40,8 @@ const TABLES: &[&str] = &[
     "sessions",
     "source_cursors",
     "space",
+    "space_worker_invites",
+    "space_workers",
     "standing_rules",
     "task_dependencies",
     "task_reviews",
