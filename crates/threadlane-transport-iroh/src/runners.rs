@@ -146,6 +146,7 @@ impl RemoteRunnerLink {
         if request.len() > MAX_FRAME {
             return Err(LinkError::Rejected("runner request too large".into()));
         }
+        let mut used_connection = None;
         let exchange = async {
             let connection = {
                 let mut slot = self.connection.lock().await;
@@ -158,6 +159,7 @@ impl RemoteRunnerLink {
                 }
                 slot.as_ref().expect("connected").clone()
             };
+            used_connection = Some(connection.clone());
             let (mut send, recv) = connection
                 .open_bi()
                 .await
@@ -171,9 +173,17 @@ impl RemoteRunnerLink {
                 .map_err(|_| LinkError::Unreachable)?;
             serde_json::from_slice(&answer).map_err(|e| LinkError::Rejected(e.to_string()))
         };
-        tokio::time::timeout(RPC_TIMEOUT, exchange)
+        let result = tokio::time::timeout(RPC_TIMEOUT, exchange)
             .await
-            .map_err(|_| LinkError::Unreachable)?
+            .unwrap_or(Err(LinkError::Unreachable));
+        if matches!(result, Err(LinkError::Unreachable))
+            && let Some(connection) = used_connection
+        {
+            // Discard only this transport session. A later poll can redial.
+            // Never replay this call: its write may have reached the hub.
+            connection.close(VarInt::from_u32(0), b"runner RPC interrupted");
+        }
+        result
     }
 }
 
