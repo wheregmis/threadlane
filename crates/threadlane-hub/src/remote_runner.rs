@@ -1017,6 +1017,19 @@ mod enrollment_tests {
         let rebound = worker.request_work().await.unwrap().unwrap();
         assert_eq!(rebound.lane_id, tasks[2].lane_id);
         assert!(rebound.epoch > second.epoch);
+        let Begin::Run(second_run) = worker.begin_run(&rebound).await.unwrap() else {
+            panic!("second project must start on the same enrolled worker")
+        };
+        assert_eq!(second_run.task_id, Some(tasks[2].id));
+        assert_eq!(second_run.repositories.len(), 1);
+        assert!(
+            core.db()
+                .machine(worker_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .app_paired
+        );
 
         local
             .hello(&report(BackendKind::Claude, false))
