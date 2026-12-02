@@ -1,16 +1,22 @@
 //! Reuse a review of the same pull request revision across scan and implementation tasks.
 
+use serde_json::json;
 use threadlane_core::github::normalize_remote;
 use threadlane_core::ids::{EventId, ProjectId, RepositoryId, TaskId};
-use threadlane_core::model::{Lease, NewTask, Repository, Task};
+use threadlane_core::model::{
+    EventKind, Lease, NewEvent, NewTask, Repository, Task, TaskOrigin, TaskStatus, Trust,
+};
 use threadlane_core::store::{StoreError, StoreResult};
 use threadlane_core::workspace::valid_commit_id;
 use turso::Connection;
 
 use crate::HubDb;
 use crate::db::{exec, query_opt};
-use crate::row::{Cols, params};
-use crate::task::{check_run_lease, insert_task_in, task_by_call};
+use crate::inbox::insert_event_in;
+use crate::row::{Cols, opt_raw, params};
+use crate::task::{check_run_lease, insert_task_in, task_by_call, task_of_lane};
+
+pub(crate) const REUSED_TEAM_REVIEW: &str = "team-review-reuse";
 
 /// A registered repository and immutable PR revision.
 #[derive(Debug)]
@@ -54,7 +60,9 @@ async fn status(
     conn: &Connection,
     project: ProjectId,
     target: &PrReviewHead,
+    team_parent: Option<TaskId>,
 ) -> StoreResult<Option<PrReviewStatus>> {
+    let parent = opt_raw(team_parent, |id| id.get());
     let decode = |row: &turso::Row| {
         let c = Cols(row);
         Ok(PrReviewStatus {
@@ -72,13 +80,14 @@ async fn status(
         JOIN json_each(r.revisions) revision
         JOIN repositories repo ON repo.id = revision.value ->> '$.repository'
         WHERE t.project_id = ?1 AND revision.value ->> '$.commit' = ?2
+          AND (?4 IS NULL OR t.parent_task_id = ?4)
           AND (r.state IN ('pending','approved','changes_requested') OR (r.state = 'submitted' AND run.status = 'active'))
           AND EXISTS (SELECT 1 FROM decisions d WHERE d.lane_id = t.lane_id
                 AND d.tool IN ('open_pull_request','publish_branch','fast_forward_pull_request')
                 AND d.outcome ->> '$.performed' = 1 AND d.outcome ->> '$.repository' = repo.name
                 AND lower(d.outcome ->> '$.pull_request') = ?3)
         ORDER BY r.submission_run DESC LIMIT 1",
-        params![project.get(),target.head.as_str(),target.url.as_str()], decode).await?;
+        params![project.get(),target.head.as_str(),target.url.as_str(),parent.clone()], decode).await?;
     if let Some(original) = original {
         return Ok(Some(original));
     }
@@ -86,8 +95,9 @@ async fn status(
             CASE WHEN t.status = 'done' THEN t.result ->> '$.summary' END
         FROM pr_review_tasks p JOIN tasks t ON t.id = p.task_id
         WHERE p.pull_url = ?1 AND p.head = ?2 AND t.project_id = ?3 AND t.status NOT IN ('cancelled','failed')
+          AND (?4 IS NULL OR t.parent_task_id = ?4)
           AND (t.status != 'done' OR t.result ->> '$.pr_verdict' IN ('approved','changes_requested'))
-        ORDER BY t.id DESC LIMIT 1", params![target.url.as_str(),target.head.as_str(),project.get()], decode).await
+        ORDER BY t.id DESC LIMIT 1", params![target.url.as_str(),target.head.as_str(),project.get(),parent], decode).await
 }
 
 impl HubDb {
@@ -96,7 +106,7 @@ impl HubDb {
         project: ProjectId,
         target: &PrReviewHead,
     ) -> StoreResult<Option<PrReviewStatus>> {
-        status(&self.db.reader()?, project, target).await
+        status(&self.db.reader()?, project, target, None).await
     }
 
     /// Check and assign under the same writer lock, including after approval or retry.
@@ -115,7 +125,59 @@ impl HubDb {
                 "review repository must be attached to the task".into(),
             ));
         }
-        let assignment = if let Some(found) = status(conn, task.project_id, target).await? {
+        let parent = if task.parent_task_id.is_some() {
+            task_of_lane(conn, lease.lane_id).await?.filter(|parent| {
+                parent.origin == TaskOrigin::TeamRequest && Some(parent.id) == task.parent_task_id
+            })
+        } else {
+            None
+        };
+        let found = if let Some(parent) = &parent {
+            if parent.status != TaskStatus::Running || parent.result.is_some() {
+                return Err(StoreError::Conflict(
+                    "the team task has already submitted a result or is no longer running".into(),
+                ));
+            }
+            if let Some(owned) = status(conn, task.project_id, target, Some(parent.id)).await? {
+                Some(owned)
+            } else {
+                // Only an owned assignment will wake this parent. A committed
+                // same-project verdict on the exact revision is already evidence.
+                let reviewed =
+                    status(conn, task.project_id, target, None)
+                        .await?
+                        .filter(|review| {
+                            matches!(review.state.as_str(), "approved" | "changes_requested")
+                        });
+                if let Some(review) = &reviewed {
+                    insert_event_in(conn, &NewEvent {
+                        project_id: parent.project_id,
+                        lane_id: parent.lane_id,
+                        source: REUSED_TEAM_REVIEW.to_owned(),
+                        source_event_id: format!("{}:{}:{}:{}", parent.id, review.task, target.head, target.url),
+                        kind: EventKind::System,
+                        payload: json!({
+                            "text": format!("Reused PR review {}: {} at {} was {}.", review.task, target.url, target.head, review.state),
+                            "task_id": review.task,
+                            "pull_request": target.url,
+                            "reviewed_head": target.head,
+                            "pr_verdict": review.state,
+                            "feedback": review.feedback,
+                        }),
+                        trust: Trust::System,
+                        requested: parent.origin.is_requested(),
+                        session_ref: None,
+                        decision_ref: None,
+                        reply_to_ref: None,
+                        received_at: task.created_at,
+                    }).await?;
+                }
+                reviewed
+            }
+        } else {
+            status(conn, task.project_id, target, None).await?
+        };
+        let assignment = if let Some(found) = found {
             PrReviewAssignment::Existing(found)
         } else {
             if let Some(key) = &task.created_by_call

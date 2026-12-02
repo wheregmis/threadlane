@@ -23,6 +23,7 @@ use crate::HubDb;
 use crate::db::{exec, query_all, query_one, query_opt};
 use crate::inbox::{check_lease, insert_event_in};
 use crate::memory::live_in;
+use crate::pr_review::REUSED_TEAM_REVIEW;
 use crate::row::{Cols, json_text, opt_raw, params};
 use crate::task_review;
 
@@ -534,16 +535,8 @@ async fn result_key(conn: &Connection, id: TaskId) -> StoreResult<String> {
     })
 }
 
-/// Inserts a result event in its coordinating parent or its project's lead lane,
-/// once per `source_event_id`.
-async fn tell_lead(
-    conn: &Connection,
-    task: &Task,
-    source_event_id: String,
-    payload: Json,
-    now: Timestamp,
-) -> StoreResult<()> {
-    let parent_lane: Option<LaneId> = match task.parent_task_id {
+async fn active_team_parent(conn: &Connection, task: &Task) -> StoreResult<Option<LaneId>> {
+    match task.parent_task_id {
         Some(parent) => {
             query_opt(
                 conn,
@@ -556,11 +549,22 @@ async fn tell_lead(
                 ],
                 |row| Cols(row).id(0),
             )
-            .await?
+            .await
         }
-        None => None,
-    };
-    let lead_lane_id: LaneId = match parent_lane {
+        None => Ok(None),
+    }
+}
+
+/// Inserts a result event in its coordinating parent or its project's lead lane,
+/// once per `source_event_id`.
+async fn tell_lead(
+    conn: &Connection,
+    task: &Task,
+    source_event_id: String,
+    payload: Json,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let lead_lane_id: LaneId = match active_team_parent(conn, task).await? {
         Some(lane) => lane,
         None => {
             query_one(
@@ -979,7 +983,29 @@ pub(crate) async fn on_run_committed(
         )
         .await;
     }
-    if task.result.is_some() {
+    // A child can reopen after finish_task recorded the result. An open
+    // child needs another result; a pending result could already be from
+    // that new attempt. Neither can be covered by the submitted summary.
+    let open_child = open_team_child(conn, &task).await?;
+    let child_update = task.result.is_some()
+        && task.origin == TaskOrigin::TeamRequest
+        && query_opt(
+            conn,
+            "SELECT 1 FROM events WHERE lane_id = ?1 AND status = 'pending'
+             AND source = ?2 AND kind = ?3 LIMIT 1",
+            params![lane_id.get(), TASK_SOURCE, EventKind::TaskResult.as_str()],
+            |row| Cols(row).i64(0),
+        )
+        .await?
+        .is_some();
+    if task.result.is_some() && (open_child.is_some() || child_update) {
+        exec(
+            conn,
+            "UPDATE tasks SET result = NULL WHERE id = ?1",
+            params![task.id.get()],
+        )
+        .await?;
+    } else if task.result.is_some() {
         let wake = query_opt(
             conn,
             "SELECT 1 FROM events WHERE lane_id = ?1 AND status = 'pending' AND source = ?2 LIMIT 1",
@@ -1004,7 +1030,7 @@ pub(crate) async fn on_run_committed(
         return transition(conn, &task, TaskStatus::Queued).await;
     }
     transition(conn, &task, TaskStatus::Sleeping).await?;
-    if let Some(child) = open_team_child(conn, &task).await? {
+    if let Some(child) = open_child {
         exec(
             conn,
             "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2",
@@ -1110,9 +1136,29 @@ pub(crate) async fn on_run_failed(
         exec(
             conn,
             "UPDATE tasks SET waiting_reason = ?2 WHERE id = ?1",
-            params![task.id.get(), reason],
+            params![task.id.get(), reason.as_str()],
         )
         .await?;
+        if let Some(run) = configuration
+            && active_team_parent(conn, &task).await?.is_some()
+        {
+            tell_lead(
+                conn,
+                &task,
+                format!("review-configuration:{}", run.id.get()),
+                json!({
+                    "task_id": task.id,
+                    "task": task.id.to_string(),
+                    "title": task.title,
+                    "status": TaskStatus::InReview,
+                    "blocked": true,
+                    "configuration_failure": true,
+                    "reason": reason,
+                }),
+                now,
+            )
+            .await?;
+        }
         return Ok(());
     }
     if task.status != TaskStatus::Running {
@@ -2266,9 +2312,24 @@ impl TaskStore for HubDb {
                 |row| Cols(row).i64(0),
             )
             .await?;
-            if child_count == 0 {
+            if child_count == 0
+                && query_opt(
+                    conn,
+                    "SELECT 1 FROM events WHERE lane_id = ?1 AND source = ?2
+                     AND kind = ?3 AND trust = ?4 LIMIT 1",
+                    params![
+                        task.lane_id.get(),
+                        REUSED_TEAM_REVIEW,
+                        EventKind::System.as_str(),
+                        Trust::System.as_str()
+                    ],
+                    |row| Cols(row).i64(0),
+                )
+                .await?
+                .is_none()
+            {
                 return Err(StoreError::Conflict(
-                    "delegate to at least one specialist before finishing a team task".to_owned(),
+                    "delegate to at least one specialist or reuse a committed PR review before finishing a team task".to_owned(),
                 ));
             }
         }

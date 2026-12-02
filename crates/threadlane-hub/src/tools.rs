@@ -1546,7 +1546,9 @@ fn task_definitions() -> Vec<ToolDefinition> {
              Independent tasks run in parallel; give a task the ids of the tasks it must \
              wait for in depends_on. From inside a task, this creates a subtask. For work the \
              user did not ask for, they may be asked first: if the call returns \"waiting on \
-             you\", end your turn. For a full PR code review, supply pr_review so an existing verdict or assignment can be reused.",
+             you\", end your turn. For a full PR code review, supply pr_review so an existing verdict \
+             or assignment can be reused. A Team coordinator can reuse a committed verdict or its \
+             own in-progress review; an outside assignment does not replace a Team child.",
             Tier::Local,
             json!({
                 "type": "object",

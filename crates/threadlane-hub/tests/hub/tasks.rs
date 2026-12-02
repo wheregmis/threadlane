@@ -12,7 +12,9 @@ use threadlane_core::model::{
     RunOutcome, Task, TaskOrigin, TaskStatus, Trust,
 };
 use threadlane_core::runtime::NoHooks;
-use threadlane_core::store::{InboxStore, OrgStore, OutboxStore, SessionStore, TaskStore};
+use threadlane_core::store::{
+    InboxStore, OrgStore, OutboxStore, SessionStore, TaskStore, TaskUpdate, TaskWake,
+};
 use threadlane_core::time::Clock;
 use threadlane_core::tools::ToolError;
 use threadlane_hub::{
@@ -1373,6 +1375,158 @@ async fn scans_share_one_pr_review_per_head_and_reuse_its_committed_verdict() {
         .unwrap();
     assert_ne!(new["task_id"], first["task_id"]);
     assert_eq!(tasks(&hub).await.len(), 2);
+}
+
+async fn request_team(hub: &TestHub, key: &str) -> Task {
+    let TaskReply::Task { task } = hub
+        .api
+        .tasks(TaskRequest::Create {
+            project: None,
+            title: "Team review request".into(),
+            goal: "Review the specified evidence".into(),
+            agent: String::new(),
+            team: true,
+            repositories: vec![],
+            depends_on: vec![],
+            playbooks: vec![],
+            client_request_id: key.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the team coordination task")
+    };
+    task
+}
+
+async fn start_outside_pr_review(hub: &TestHub, scan: &Json) -> (Lease, RunAssignment) {
+    hub.send("scan", "Check PR readiness").await;
+    let (lease, lead) = begin(&*hub.link).await;
+    let assignment = call(hub, &lease, &lead, "assign", CREATE_TASK, scan.clone())
+        .await
+        .unwrap();
+    finish_run(hub, &lease, &lead).await;
+    let (lease, review) = begin(&*hub.link).await;
+    assert_eq!(
+        review.task_id.unwrap().to_string(),
+        assignment["task_id"].as_str().unwrap()
+    );
+    (lease, review)
+}
+
+#[tokio::test]
+async fn project_team_can_finish_using_a_committed_outside_pr_verdict() {
+    let hub = pr_review_hub().await;
+    let head = "a".repeat(40);
+    let target = json!({"repository":"widgets","number":42,"head":head});
+    let scan = json!({"title":"Review PR 42","goal":"Review the diff","agent":ENGINEER,"pr_review":target});
+    let (lease, review) = start_outside_pr_review(&hub, &scan).await;
+    let outside_id = review.task_id.unwrap().to_string();
+    write_progress(&hub, &lease, &review, &outside_id).await;
+    call(
+        &hub,
+        &lease,
+        &review,
+        "verdict",
+        FINISH_TASK,
+        json!({"summary":"Evidence verified","pr_verdict":"approved","reviewed_head":head}),
+    )
+    .await
+    .unwrap();
+    finish_run(&hub, &lease, &review).await;
+
+    // Drain the outside result's own lead wake before starting Team work.
+    let (lease, lead) = begin(&*hub.link).await;
+    assert_eq!(lead.lane_kind, LaneKind::Lead);
+    finish_run(&hub, &lease, &lead).await;
+    let parent = request_team(&hub, "reuse-review").await;
+    let (lease, coordinator) = begin(&*hub.link).await;
+    assert_eq!(coordinator.task_id, Some(parent.id));
+    write_progress(&hub, &lease, &coordinator, &parent.id.to_string()).await;
+
+    // A lookup must not record delegated/reused review evidence.
+    assert_eq!(
+        call(
+            &hub,
+            &lease,
+            &coordinator,
+            "lookup",
+            threadlane_hub::PR_REVIEW_STATUS,
+            target
+        )
+        .await
+        .unwrap()["review_status"],
+        "approved"
+    );
+    let report = json!({"summary":"Exact review evidence reused"});
+    assert!(
+        call(
+            &hub,
+            &lease,
+            &coordinator,
+            "premature",
+            FINISH_TASK,
+            report.clone()
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("delegate to at least one")
+    );
+    for key in ["reuse", "reuse-again"] {
+        let reused = call(&hub, &lease, &coordinator, key, CREATE_TASK, scan.clone())
+            .await
+            .unwrap();
+        assert_eq!(reused["task_id"], outside_id);
+        assert_eq!(reused["head"], head);
+        assert_eq!(reused["review_status"], "approved");
+        assert_eq!(reused["feedback"], "Evidence verified");
+    }
+    let events = hub.db.pending_events(parent.lane_id).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["reviewed_head"], head);
+    assert_eq!(events[0].payload["pr_verdict"], "approved");
+    assert!(task(&hub, &outside_id).await.parent_task_id.is_none());
+    assert_eq!(tasks(&hub).await.len(), 2);
+    call(&hub, &lease, &coordinator, "finish", FINISH_TASK, report)
+        .await
+        .unwrap();
+    finish_run(&hub, &lease, &coordinator).await;
+    assert_eq!(
+        task(&hub, &parent.id.to_string()).await.status,
+        TaskStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn project_team_owns_its_in_progress_pr_review_assignment() {
+    let hub = pr_review_hub().await;
+    let scan = json!({"title":"Review PR 42","goal":"Review the diff","agent":ENGINEER,
+        "pr_review":{"repository":"widgets","number":42,"head":"a".repeat(40)}});
+    let (_outside_lease, outside) = start_outside_pr_review(&hub, &scan).await;
+    let parent = request_team(&hub, "owned-review").await;
+    let (lease, coordinator) = begin(&*hub.link).await;
+    assert_eq!(coordinator.task_id, Some(parent.id));
+
+    let child = call(
+        &hub,
+        &lease,
+        &coordinator,
+        "assign-child",
+        CREATE_TASK,
+        scan.clone(),
+    )
+    .await
+    .unwrap();
+    let child_id = child["task_id"].as_str().unwrap();
+    assert_ne!(outside.task_id.unwrap().to_string(), child_id);
+    assert_eq!(task(&hub, child_id).await.parent_task_id, Some(parent.id));
+    let reused = call(&hub, &lease, &coordinator, "reuse-child", CREATE_TASK, scan)
+        .await
+        .unwrap();
+    assert_eq!(reused["task_id"], child_id);
+    assert_eq!(reused["review_status"], "in_progress");
+    assert_eq!(tasks(&hub).await.len(), 3);
 }
 
 #[tokio::test]
@@ -4085,6 +4239,15 @@ async fn changes_requested_rounds_without_new_commits_pause_the_task_for_the_own
 
 #[tokio::test]
 async fn project_team_delegates_and_wakes_its_parent_after_review() {
+    project_team_review_followup(false).await;
+}
+
+#[tokio::test]
+async fn project_team_discards_stale_finish_when_reopened_child_ends_first() {
+    project_team_review_followup(true).await;
+}
+
+async fn project_team_review_followup(child_ends_first: bool) {
     let hub = TestHub::start().await;
     hub.hello().await;
     let request = TaskRequest::Create {
@@ -4244,9 +4407,171 @@ async fn project_team_delegates_and_wakes_its_parent_after_review() {
     .await
     .unwrap();
     assert_eq!(finished["finished"], true);
+
+    // A different caller wakes the child after the parent's finish tool
+    // writes its summary, but before committing the coordinator's run.
+    let reopened = hub
+        .db
+        .update_task(
+            None,
+            child.id,
+            TaskUpdate {
+                title: None,
+                goal: None,
+                priority: None,
+                repositories: &[],
+                wake: Some(TaskWake {
+                    call_key: "new-review-finding".into(),
+                    instruction: "Recheck the final report",
+                    requested: true,
+                    at: hub.clock.now(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, TaskStatus::Queued);
+    let cancel = TaskRequest::Cancel { task: child.id };
+    if child_ends_first {
+        hub.api.tasks(cancel).await.unwrap();
+        // The same lane now has another event to run, so don't assert Idle
+        // after completing the stale turn.
+        hub.link
+            .complete(&parent_lease, coordinator.run_id, None)
+            .await
+            .unwrap();
+        hub.link.release(&parent_lease).await.unwrap();
+        let queued = task(&hub, &parent.id.to_string()).await;
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert!(queued.result.is_none());
+    } else {
+        finish_run(&hub, &parent_lease, &coordinator).await;
+        let waiting = task(&hub, &parent.id.to_string()).await;
+        assert_eq!(waiting.status, TaskStatus::Sleeping);
+        assert!(waiting.result.is_none());
+        assert_eq!(
+            waiting.waiting_reason,
+            Some(format!("Waiting for team child {}", child.id))
+        );
+        hub.api.tasks(cancel).await.unwrap();
+    }
+    let events = hub.db.pending_events(parent.lane_id).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["status"], "cancelled");
+    let lease = hub.link.request_work().await.unwrap().unwrap();
+    let (parent_lease, coordinator) = match hub.link.begin_run(&lease).await.unwrap() {
+        Begin::Run(coordinator) => (lease, *coordinator),
+        Begin::Idle => {
+            // The cancelled child may be granted a lane to drain its wake
+            // events; it does not run an agent again after cancellation.
+            assert_eq!(lease.lane_id, child.lane_id);
+            hub.link.release(&lease).await.unwrap();
+            begin(&*hub.link).await
+        }
+    };
+    assert_eq!(coordinator.task_id, Some(parent.id));
+    call(
+        &hub,
+        &parent_lease,
+        &coordinator,
+        "report-cancellation",
+        FINISH_TASK,
+        json!({"summary":"The requested follow-up was cancelled"}),
+    )
+    .await
+    .unwrap();
     finish_run(&hub, &parent_lease, &coordinator).await;
+    let done = task(&hub, &parent.id.to_string()).await;
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(
+        done.result.unwrap()["summary"],
+        "The requested follow-up was cancelled"
+    );
+}
+
+#[tokio::test]
+async fn project_team_wakes_on_rejected_child_reviewer_configuration() {
+    let hub = pr_review_hub().await;
+    let parent = request_team(&hub, "review-configuration").await;
+    let (parent_lease, coordinator) = begin(&*hub.link).await;
+    assert_eq!(coordinator.task_id, Some(parent.id));
+    let child = call(
+        &hub,
+        &parent_lease,
+        &coordinator,
+        "delegate",
+        CREATE_TASK,
+        task_args("Draft a report", &[]),
+    )
+    .await
+    .unwrap();
+    let child = task(&hub, child["task_id"].as_str().unwrap()).await;
+    finish_run(&hub, &parent_lease, &coordinator).await;
+
+    let (lease, worker) = begin(&*hub.link).await;
+    assert_eq!(worker.task_id, Some(child.id));
+    write_progress(&hub, &lease, &worker, &child.id.to_string()).await;
+    let submission = call(
+        &hub,
+        &lease,
+        &worker,
+        "submit",
+        FINISH_TASK,
+        json!({"summary":"Ready to review"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submission["submitted_for_review"], true);
+    hub.link
+        .complete(&lease, worker.run_id, None)
+        .await
+        .unwrap();
+
+    let Begin::Run(review) = hub.link.begin_run(&lease).await.unwrap() else {
+        panic!("expected review of the team child")
+    };
+    hub.link
+        .fail(
+            &lease,
+            review.run_id,
+            &RunFailure::Rejected {
+                message: "Reviewer model is unavailable".into(),
+            },
+        )
+        .await
+        .unwrap();
+    hub.link.release(&lease).await.unwrap();
+
+    let events = hub.db.pending_events(parent.lane_id).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::TaskResult);
+    assert_eq!(events[0].payload["task"], child.id.to_string());
+    assert_eq!(events[0].payload["blocked"], true);
+    assert_eq!(events[0].payload["configuration_failure"], true);
+    assert_eq!(events[0].payload["status"], "in_review");
+    assert!(
+        events[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Reviewer model is unavailable")
+    );
     assert_eq!(
         task(&hub, &parent.id.to_string()).await.status,
-        TaskStatus::Done
+        TaskStatus::Queued
+    );
+    let pending = hub.db.pending_task_review(child.id).await.unwrap().unwrap();
+    assert_eq!(pending.implementation_result["summary"], "Ready to review");
+    let failures = hub
+        .db
+        .configuration_failures(parent.project_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        failures.iter().map(|task| task.id).collect::<Vec<_>>(),
+        [child.id]
+    );
+    assert_eq!(
+        task(&hub, &child.id.to_string()).await.status,
+        TaskStatus::InReview
     );
 }
