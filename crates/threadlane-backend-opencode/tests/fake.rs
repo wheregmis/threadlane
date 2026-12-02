@@ -129,3 +129,28 @@ exit 1
     );
     assert_eq!(run.next_event().await, None);
 }
+
+#[tokio::test]
+async fn an_image_is_saved_under_a_generated_name_whatever_its_display_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("opencode");
+    write_executable(
+        &program,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > args
+"#,
+    );
+    let backend = OpencodeBackend::new(program);
+    let mut request = request(dir.path(), NativeSession::Start { id: String::new() });
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    request.images = vec![threadlane_core::attachment::ImageAttachment::new(
+        "/tmp/../../escape.png".into(),
+        png,
+    )];
+    let mut run = backend.run(request).await.unwrap();
+    while run.next_event().await.is_some() {}
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    let args: Vec<_> = args.lines().collect();
+    let at = args.iter().position(|a| *a == "--file").unwrap();
+    assert!(args[at + 1].ends_with("/0.png"), "{}", args[at + 1]);
+}

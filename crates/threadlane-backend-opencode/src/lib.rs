@@ -262,8 +262,11 @@ impl AgentBackend for OpencodeBackend {
             cmd.arg("--session").arg(id);
         }
         for (index, image) in request.images.iter().enumerate() {
-            // The index keeps two images with the same name apart.
-            let path = profile.dir.path().join(format!("{index}-{}", image.name()));
+            // A generated name: an attachment name is display text and may hold a path.
+            let (_, extension) = image
+                .format()
+                .ok_or_else(|| failed("unsupported chat image"))?;
+            let path = profile.dir.path().join(format!("{index}.{extension}"));
             std::fs::write(&path, image.bytes()).map_err(failed)?;
             cmd.arg("--file").arg(path);
         }
