@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value as Json, json};
+use threadlane_core::backend::usable_backends;
 use threadlane_core::ids::{EventId, LaneId, MachineId, ProjectId};
 use threadlane_core::model::{
-    Event, EventKind, EventStatus, Inserted, Lane, LaneKind, Lease, NewEvent, Trust,
+    Event, EventKind, EventStatus, Inserted, Lane, LaneKind, Lease, MachineStatus, NewEvent, Trust,
 };
 use threadlane_core::store::{InboxStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
@@ -583,118 +584,7 @@ impl InboxStore for HubDb {
         now: Timestamp,
         ttl: Duration,
     ) -> StoreResult<Option<Lease>> {
-        let expires_at = Timestamp::from_millis(now.as_millis() + ttl_millis(ttl)?);
-        let tx = self.db.begin().await?;
-        let lane = query_opt(
-            tx.conn(),
-            &format!("SELECT {LANE_FIELDS} FROM lanes WHERE id = ?1"),
-            params![lane_id.get()],
-            decode_lane,
-        )
-        .await?
-        .ok_or_else(|| StoreError::not_found("lane", lane_id))?;
-        let live = lane.lease_owner.is_some()
-            && lane.lease_expires_at.is_some_and(|expires| expires > now);
-        let unavailable = query_one(
-            tx.conn(),
-            "SELECT l.stopped != 0 OR p.archived_at IS NOT NULL
-                 OR EXISTS (SELECT 1 FROM space WHERE paused != 0)
-             FROM lanes l JOIN projects p ON p.id = l.project_id WHERE l.id = ?1",
-            params![lane_id.get()],
-            |row| Cols(row).bool(0),
-        )
-        .await?;
-        let wrong_workspace = if lane.kind == LaneKind::Task
-            && let Some(previous) = lane.last_machine_id.filter(|id| *id != machine_id)
-        {
-            query_one(
-                tx.conn(),
-                "SELECT EXISTS (SELECT 1 FROM machines WHERE id IN (?1, ?2) AND endpoint_id LIKE 'runner:%')",
-                params![previous.get(), machine_id.get()],
-                |row| Cols(row).bool(0),
-            )
-            .await?
-        } else {
-            false
-        };
-        let assigned_elsewhere = if lane.kind == LaneKind::Task && lane.last_machine_id.is_none() {
-            query_one(tx.conn(),
-                "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = ?1 AND machine_id != ?2)",
-                params![lane.project_id.get(), machine_id.get()], |row| Cols(row).bool(0)).await?
-        } else {
-            false
-        };
-        // Revoke or disconnect can race the link's initial placement lookup.
-        let network_offline = query_one(
-            tx.conn(),
-            "SELECT endpoint_id LIKE 'runner:%' AND status != 'online'
-             FROM machines WHERE id = ?1",
-            params![machine_id.get()],
-            |row| Cols(row).bool(0),
-        )
-        .await?;
-        if live || unavailable || wrong_workspace || assigned_elsewhere || network_offline {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-        let (eligible, reason_changed) =
-            task::check_eligible(tx.conn(), lane_id, machine_id, now).await?;
-        if !eligible {
-            if reason_changed {
-                tx.commit().await?;
-            } else {
-                tx.rollback().await?;
-            }
-            return Ok(None);
-        }
-        let full = query_one(
-            tx.conn(),
-            "SELECT (SELECT COUNT(*) FROM lanes WHERE lease_owner = ?1 AND lease_expires_at > ?2)
-                >= COALESCE(slot_limit, max_parallel) FROM machines WHERE id = ?1",
-            params![machine_id.get(), now.as_millis()],
-            |row| Cols(row).bool(0),
-        )
-        .await?;
-        if full {
-            if reason_changed {
-                tx.commit().await?;
-            } else {
-                tx.rollback().await?;
-            }
-            return Ok(None);
-        }
-        if lane.lease_owner.is_some() {
-            // Taking over an expired lease ends the previous holder's run.
-            reclaim_lane(tx.conn(), lane_id, LeaseEnd::Expired { ttl }, now).await?;
-            // Ending that run can pause the task for the owner (#792). The
-            // pause must hold, so no new lease is granted with it.
-            if paused_after_reclaim(tx.conn(), lane_id).await? {
-                exec(
-                    tx.conn(),
-                    "UPDATE lanes SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",
-                    params![lane_id.get()],
-                )
-                .await?;
-                tx.commit().await?;
-                return Ok(None);
-            }
-        }
-        let epoch = query_one(
-            tx.conn(),
-            "UPDATE lanes SET lease_owner = ?1, lease_expires_at = ?2,
-                 lease_epoch = lease_epoch + 1, last_machine_id = ?1
-             WHERE id = ?3 RETURNING lease_epoch",
-            params![machine_id.get(), expires_at.as_millis(), lane_id.get()],
-            |row| Cols(row).i64(0),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(Some(Lease {
-            lane_id,
-            machine_id,
-            epoch,
-            expires_at,
-        }))
+        self.grant(lane_id, machine_id, now, ttl, false).await
     }
 
     async fn renew_lease(
@@ -911,4 +801,208 @@ impl InboxStore for HubDb {
         .await?;
         Ok((events, u64::try_from(total).unwrap_or(0)))
     }
+}
+
+impl HubDb {
+    /// Claims a ready lane for a live runner, using current membership, placement,
+    /// and capacity under the same write transaction as the lease.
+    pub async fn claim_ready_lane(
+        &self,
+        lane: LaneId,
+        machine: MachineId,
+        now: Timestamp,
+        ttl: Duration,
+    ) -> StoreResult<Option<Lease>> {
+        self.grant(lane, machine, now, ttl, true).await
+    }
+
+    async fn grant(
+        &self,
+        lane_id: LaneId,
+        machine_id: MachineId,
+        now: Timestamp,
+        ttl: Duration,
+        require_backend: bool,
+    ) -> StoreResult<Option<Lease>> {
+        let expires_at = Timestamp::from_millis(now.as_millis() + ttl_millis(ttl)?);
+        let tx = self.db.begin().await?;
+        let lane = query_opt(
+            tx.conn(),
+            &format!("SELECT {LANE_FIELDS} FROM lanes WHERE id = ?1"),
+            params![lane_id.get()],
+            decode_lane,
+        )
+        .await?
+        .ok_or_else(|| StoreError::not_found("lane", lane_id))?;
+        let live = lane.lease_owner.is_some()
+            && lane.lease_expires_at.is_some_and(|expires| expires > now);
+        let unavailable = query_one(
+            tx.conn(),
+            "SELECT l.stopped != 0 OR p.archived_at IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM space WHERE paused != 0)
+             FROM lanes l JOIN projects p ON p.id = l.project_id WHERE l.id = ?1",
+            params![lane_id.get()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if live || unavailable {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let (allowed, wait_for) = placement(tx.conn(), &lane, machine_id, require_backend).await?;
+        if !allowed {
+            if let Some(reason) = wait_for {
+                task::hold_lane_task_in(tx.conn(), lane_id, &reason).await?;
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+        let (eligible, reason_changed) =
+            task::check_eligible(tx.conn(), lane_id, machine_id, now).await?;
+        if !eligible {
+            if reason_changed {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+        let full = query_one(
+            tx.conn(),
+            "SELECT (SELECT COUNT(*) FROM lanes WHERE lease_owner = ?1 AND lease_expires_at > ?2)
+                >= COALESCE(slot_limit, max_parallel) FROM machines WHERE id = ?1",
+            params![machine_id.get(), now.as_millis()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if full {
+            if reason_changed {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+        if lane.lease_owner.is_some() {
+            // Taking over an expired lease ends the previous holder's run.
+            reclaim_lane(tx.conn(), lane_id, LeaseEnd::Expired { ttl }, now).await?;
+            // Ending that run can pause the task for the owner (#792). The
+            // pause must hold, so no new lease is granted with it.
+            if paused_after_reclaim(tx.conn(), lane_id).await? {
+                exec(
+                    tx.conn(),
+                    "UPDATE lanes SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",
+                    params![lane_id.get()],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
+        let epoch = query_one(
+            tx.conn(),
+            "UPDATE lanes SET lease_owner = ?1, lease_expires_at = ?2,
+                 lease_epoch = lease_epoch + 1, last_machine_id = ?1
+             WHERE id = ?3 RETURNING lease_epoch",
+            params![machine_id.get(), expires_at.as_millis(), lane_id.get()],
+            |row| Cols(row).i64(0),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(Lease {
+            lane_id,
+            machine_id,
+            epoch,
+            expires_at,
+        }))
+    }
+}
+
+/// A previous worktree wins, then a project pin, then the hub or an
+/// enrolled space worker. A network identity never runs lead conversations.
+async fn placement(
+    conn: &Connection,
+    lane: &Lane,
+    machine: MachineId,
+    require_backend: bool,
+) -> StoreResult<(bool, Option<String>)> {
+    let (remote, hub, status, backends, admitted, pooled) = query_one(
+        conn,
+        "SELECT endpoint_id LIKE 'runner:%', is_hub, status, backends,
+             EXISTS (SELECT 1 FROM worker_memberships w WHERE w.machine_id = m.id),
+             EXISTS (SELECT 1 FROM worker_memberships w
+                     WHERE w.machine_id = m.id AND w.source = 'app' AND w.project_id IS NULL)
+         FROM machines m WHERE m.id = ?1",
+        params![machine.get()],
+        |row| {
+            let c = Cols(row);
+            Ok((
+                c.bool(0)?,
+                c.bool(1)?,
+                c.parse::<MachineStatus>(2)?,
+                c.json(3)?,
+                c.bool(4)?,
+                c.bool(5)?,
+            ))
+        },
+    )
+    .await?;
+    if matches!(status, MachineStatus::Revoked | MachineStatus::Draining)
+        || (remote && (!admitted || status != MachineStatus::Online))
+    {
+        return Ok((false, None));
+    }
+    let usable = !require_backend || !usable_backends(&backends).is_empty();
+    if lane.kind != LaneKind::Task {
+        return Ok((!remote && usable, None));
+    }
+
+    let pin: Option<MachineId> = query_one(
+        conn,
+        "SELECT COALESCE(
+             (SELECT machine_id FROM worker_memberships WHERE project_id = p.id),
+             (SELECT machine_id FROM worker_memberships WHERE config_project = p.name))
+         FROM projects p WHERE p.id = ?1",
+        params![lane.project_id.get()],
+        |row| Cols(row).opt_id(0),
+    )
+    .await?;
+    let previous = match lane.last_machine_id {
+        Some(id) if remote || pin.is_some() => Some(id),
+        Some(id) => {
+            // In-process runners may share storage. A real remote worktree
+            // always stays on its host, even after the membership is removed.
+            query_opt(
+                conn,
+                "SELECT endpoint_id LIKE 'runner:%' FROM machines WHERE id = ?1",
+                params![id.get()],
+                |row| Cols(row).bool(0),
+            )
+            .await?
+            .filter(|network| *network)
+            .map(|_| id)
+        }
+        None => None,
+    };
+    let target = previous.or(pin);
+    if let Some(target) = target.filter(|id| *id != machine) {
+        let wait = if hub {
+            query_opt(
+                conn,
+                "SELECT name, status FROM machines WHERE id = ?1 AND status IN ('offline', 'revoked')",
+                params![target.get()],
+                |row| {
+                    let c = Cols(row);
+                    Ok(format!("Waiting for {} ({})", c.text(0)?, c.text(1)?))
+                },
+            )
+            .await?
+        } else {
+            None
+        };
+        return Ok((false, wait));
+    }
+    Ok((usable && (target.is_some() || !remote || pooled), None))
 }

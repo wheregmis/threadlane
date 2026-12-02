@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use threadlane_core::admission::{AdmissionStore, KeyRole};
 use threadlane_core::client::{ApiError, PairingReply, PairingRequest};
+use threadlane_core::store::MachineStore as _;
 use threadlane_core::store::StoreError;
-use threadlane_core::store::{MachineStore as _, OrgStore as _};
 use threadlane_transport_iroh::{EndpointId, Gate, JoinCode};
 use tokio::sync::watch;
 
@@ -47,17 +47,6 @@ pub(crate) async fn handle(
             })
         }
         PairingRequest::IssueWorkerCode { project } => {
-            let selected = inner
-                .db
-                .project(project)
-                .await
-                .map_err(api_error)?
-                .ok_or_else(|| ApiError::NotFound(format!("No project {project}")))?;
-            if inner.manual_worker_projects.contains(&selected.name) {
-                return Err(ApiError::Invalid(
-                    "This project already has a worker in the hub configuration.".into(),
-                ));
-            }
             let addr = inner.iroh.clone().ok_or_else(|| {
                 ApiError::Invalid("This hub is not reachable over the network.".into())
             })?;
@@ -66,7 +55,7 @@ pub(crate) async fn handle(
             let expires_at = now + JOIN_CODE_TTL;
             inner
                 .db
-                .issue_worker_invite(project, &secret_hash(&code.secret), expires_at, now)
+                .issue_worker_enrollment(Some(project), &secret_hash(&code.secret), expires_at, now)
                 .await
                 .map_err(api_error)?;
             Ok(PairingReply::JoinCode {
@@ -79,10 +68,11 @@ pub(crate) async fn handle(
                 ApiError::Invalid("This hub is not reachable over the network.".into())
             })?;
             let code = JoinCode::new(addr);
-            let expires_at = inner.clock.now() + JOIN_CODE_TTL;
+            let now = inner.clock.now();
+            let expires_at = now + JOIN_CODE_TTL;
             inner
                 .db
-                .issue_space_worker_invite(&secret_hash(&code.secret), expires_at)
+                .issue_worker_enrollment(None, &secret_hash(&code.secret), expires_at, now)
                 .await
                 .map_err(api_error)?;
             Ok(PairingReply::JoinCode {

@@ -40,8 +40,6 @@ const TABLES: &[&str] = &[
     "sessions",
     "source_cursors",
     "space",
-    "space_worker_invites",
-    "space_workers",
     "standing_rules",
     "task_dependencies",
     "task_reviews",
@@ -52,8 +50,8 @@ const TABLES: &[&str] = &[
     "project_cleanup",
     "dream_batches",
     "dream_items",
-    "paired_workers",
-    "worker_invites",
+    "worker_memberships",
+    "worker_enrollment_invites",
 ];
 
 async fn hub() -> HubDb {
@@ -227,4 +225,80 @@ async fn an_abandoned_write_is_rolled_back_before_the_next() {
     .await
     .expect("count");
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn old_worker_scopes_and_pending_invites_survive_upgrade() {
+    use threadlane_core::ids::{MachineId, ProjectId};
+    use threadlane_core::store::MachineStore as _;
+    use threadlane_core::time::Timestamp;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("hub.db");
+    {
+        let raw = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = raw.connect().unwrap();
+        conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+        let old = &crate::migrate::MIGRATIONS[..crate::migrate::MIGRATIONS.len() - 1];
+        for sql in old {
+            conn.execute_batch(sql).await.unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, is_general, max_parallel_tasks, created_at)
+                VALUES (1, 'General', 1, 2, 0), (2, 'Pinned', 0, 1, 0), (3, 'Waiting', 0, 1, 0);
+             INSERT INTO machines (id, name, endpoint_id, is_hub, trust, status, max_parallel)
+                VALUES (1, 'Pinned worker', 'runner:pinned', 0, 'trusted', 'offline', 1),
+                       (2, 'Pool worker', 'runner:pool', 0, 'trusted', 'offline', 1);
+             INSERT INTO paired_workers (project_id, machine_id) VALUES (2, 1);
+             INSERT INTO space_workers (machine_id) VALUES (2);
+             INSERT INTO worker_invites (secret_hash, project_id, expires_at) VALUES ('pinned-code', 3, 1000);
+             INSERT INTO space_worker_invites (secret_hash, expires_at) VALUES ('pool-code', 1000);"
+        ).await.unwrap();
+        conn.execute(&format!("PRAGMA user_version = {}", old.len()), ())
+            .await
+            .unwrap();
+    }
+    let hub = HubDb::open(&path, &Bootstrap::default(), Arc::new(SystemClock))
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.project_worker(ProjectId::from(2)).await.unwrap(),
+        Some(MachineId::from(1))
+    );
+    assert!(hub.is_space_worker(MachineId::from(2)).await.unwrap());
+    assert!(
+        hub.machine(MachineId::from(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .app_paired
+    );
+    let now = Timestamp::from_millis(1);
+    hub.redeem_worker_invite("pinned-code", "runner:new-pin", now)
+        .await
+        .unwrap();
+    hub.redeem_worker_invite("pool-code", "runner:new-pool", now)
+        .await
+        .unwrap();
+    assert!(
+        hub.project_worker(ProjectId::from(3))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let pool = hub
+        .machine_by_endpoint("runner:new-pool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hub.is_space_worker(pool.id).await.unwrap());
+    assert!(
+        hub.redeem_worker_invite("pool-code", "runner:replay", now)
+            .await
+            .is_err()
+    );
+    assert!(hub.integrity_check().await.unwrap().is_empty());
 }
