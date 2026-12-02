@@ -416,7 +416,7 @@ sets how long an account waits when the backend did not say.
 
 ## Add a worker machine
 
-Open **Machines → Add Machine → This space** to share a worker across projects. To dedicate the worker to one project instead, select that project in Add Machine. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
+Open **Machines → Add worker** to share a worker across projects. To dedicate it to one project, expand **Limit to one project** in the worker setup. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
 
 ```sh
 threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-join
@@ -433,6 +433,12 @@ Both computers need to reach each other on the private network. New tasks in unp
 For manually configured installations, the `worker-key` and explicit-address `worker` commands still work with `[[remote_workers]]` in the hub config.
 
 ## Desktop app
+
+To open an existing space on another computer, choose **Space settings → App
+access → Invite an app** in the connected app. On the other computer, open
+**Add space → Join a space** and paste the app join code. This only connects
+the desktop app. To run tasks on another computer, use **Machines → Add worker**
+and its separate worker code.
 
 The app shows every paired space at once: Home with what needs you, what
 runs and what finished; each project's task board, conversation with its

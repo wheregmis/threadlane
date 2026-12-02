@@ -6496,7 +6496,7 @@ async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() 
             Consequence::RevokeRule(named(), threadlane_core::ids::StandingRuleId(1)),
             "Revoke rule",
         ),
-        (Consequence::Unpair(named()), "Unpair"),
+        (Consequence::Unpair(named()), "Disconnect"),
         (
             Consequence::DeleteMemory(
                 named(),

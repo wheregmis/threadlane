@@ -15,11 +15,11 @@ use threadlane_desktop::{Appearance, Consequence, PACING_FIELDS};
 use super::gap_line;
 
 use super::project::mode_name;
-use crate::Desktop;
 use crate::components::{button, card, field, heading, meta, section};
 use crate::icons::AppIcon;
 use crate::menus::{DarkAppearance, LightAppearance, SystemAppearance};
 use crate::tokens::{LABEL_WIDTH, MD, READING_WIDTH, SCROLLBAR_GUTTER, SM, TYPE_BODY, XL, XS};
+use crate::{Desktop, Screen};
 
 impl Desktop {
     pub(crate) fn settings(
@@ -54,6 +54,9 @@ impl Desktop {
             } else {
                 "App settings"
             }));
+        if let Some(space) = scope.and_then(|name| self.state.space(name)) {
+            screen = screen.child(self.app_access(space, when, cx));
+        }
         for row in self
             .state
             .settings_rows()
@@ -118,6 +121,37 @@ impl Desktop {
                 .child(div().w_full().pr(SCROLLBAR_GUTTER).pb_4().child(screen))
                 .into_any_element();
         }
+        let mut spaces = card(cx).child(section("Connected spaces")).child(meta(
+            "Manage app access for a space, or connect this app to another space.",
+            cx,
+        ));
+        for space in self.state.spaces() {
+            let name = space.name.clone();
+            spaces = spaces.child(
+                button(format!("settings-space-{name}"))
+                    .ghost()
+                    .small()
+                    .self_start()
+                    .tab_stop(true)
+                    .label(name.clone())
+                    .accessibility_label(format!("Open settings for {name}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go(Screen::Settings(Some(name.clone())), cx)
+                    })),
+            );
+        }
+        screen = screen.child(
+            spaces.child(
+                button("settings-add-space")
+                    .small()
+                    .outline()
+                    .self_start()
+                    .tab_stop(true)
+                    .icon(AppIcon::Plus)
+                    .label("Add space…")
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Screen::AddSpace, cx))),
+            ),
+        );
         let notifications = self.state.notifications();
         let toggle = |id: &'static str, label: &'static str, on: bool, decisions: bool| {
             Switch::new(id)

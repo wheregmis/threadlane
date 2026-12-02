@@ -226,8 +226,8 @@ impl AppState {
                 "The agent loses the permission this rule granted.".to_owned(), "Revoke rule"),
             Consequence::RevokeWorker(_, _, name) => (format!("Remove {name}?"),
                 "New tasks may run elsewhere. Work already on this machine stays there and needs manual recovery if it is unfinished.".to_owned(), "Remove machine"),
-            Consequence::Unpair(space) => (format!("Unpair from {space}?"),
-                "This app forgets the space and its key, and you will need to pair again to access its projects and memory here.".to_owned(), "Unpair"),
+            Consequence::Unpair(space) => (format!("Disconnect this app from {space}?"),
+                "The space and its data stay on their host. You’ll need to connect again to access them from this app.".to_owned(), "Disconnect"),
             Consequence::DeleteMemory(_, _, path) => (format!("Delete {path}?"),
                 "Agents will lose access to this file in current memory.".to_owned(), "Delete file"),
             Consequence::DeleteSkill(space, slug) => {
