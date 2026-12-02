@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.1.64](https://github.com/wheregmis/threadlane/compare/v0.1.63...v0.1.64) (2026-12-02)
+
+
+### Features
+
+* assign a task to the project agent team ([71cc104](https://github.com/wheregmis/threadlane/commit/71cc104800b8437e932e530460160fb26cb454ae))
+* enroll remote workers from Add Machine ([2653c72](https://github.com/wheregmis/threadlane/commit/2653c72b7ef268ce687dc8b6647c5411f657ff29))
+* enroll workers in a shared space pool ([6372435](https://github.com/wheregmis/threadlane/commit/637243516343ae3eafc22e7c4d9d86b1e71ded40))
+* run project task lanes on paired machines ([8f62a4a](https://github.com/wheregmis/threadlane/commit/8f62a4ad85fb240d688802b38f3e6f966f48a6d9))
+
+
+### Bug Fixes
+
+* harden worker transport and enrollment after review ([9e4c868](https://github.com/wheregmis/threadlane/commit/9e4c8686de1c3c185e423aba0aedf9c830b6ebcc))
+* redial the runner after an interrupted connection ([a17dab9](https://github.com/wheregmis/threadlane/commit/a17dab9be51a30be32312b3f79ad7199f5202844))
+* scope worker affinity and expiry to network runner identities ([4875eb3](https://github.com/wheregmis/threadlane/commit/4875eb39860cbd30870493b747d86a0debd44980))
+* show unavailable workers when the hub has no model backend ([6d97b3f](https://github.com/wheregmis/threadlane/commit/6d97b3f0e39adf09f19f75157a420aa6feed6ebe))
+
+
+### Build System
+
+* **deps:** bump anyhow from 1.0.104 to 1.0.105 ([5674daa](https://github.com/wheregmis/threadlane/commit/5674daa7591a2bfa98f7e6db7f0d48be06787aa2))
+* **deps:** bump hotpath from 0.33.0 to 0.33.1 ([00346ed](https://github.com/wheregmis/threadlane/commit/00346ed6868974ad3f15785c19b798902190f341))
+* **deps:** bump jiff from 1.0.2 to 1.0.3 ([e1ba55e](https://github.com/wheregmis/threadlane/commit/e1ba55e9235cd04f92922886954a212103085bc0))
+* **deps:** bump toml from 1.2.2+spec-1.1.0 to 1.2.3+spec-1.1.0 ([ca3aaff](https://github.com/wheregmis/threadlane/commit/ca3aaff947a7276c81a1defeb7173950c4ed35f1))
+
 ## [0.1.63](https://github.com/wheregmis/threadlane/compare/v0.1.62...v0.1.63) (2026-12-02)
 
 
