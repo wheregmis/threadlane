@@ -739,6 +739,7 @@ esac"#,
             version: Some("2.1.325".to_owned()),
             logged_in: true,
             account_label: None,
+            usage: Vec::new(),
         })
     );
 }
@@ -772,6 +773,7 @@ async fn a_missing_program_is_not_installed() {
             version: None,
             logged_in: false,
             account_label: None,
+            usage: Vec::new(),
         })
     );
     let request = RunRequest {

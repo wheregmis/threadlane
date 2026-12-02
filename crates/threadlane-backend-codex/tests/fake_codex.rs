@@ -676,6 +676,7 @@ esac"#,
             version: Some("0.167.0".to_owned()),
             logged_in: true,
             account_label: None,
+            usage: Vec::new(),
         })
     );
     let logged_out = Fake::new(
@@ -702,6 +703,7 @@ async fn a_missing_program_is_not_installed() {
             version: None,
             logged_in: false,
             account_label: None,
+            usage: Vec::new(),
         })
     );
     assert_eq!(

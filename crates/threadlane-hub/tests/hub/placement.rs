@@ -24,6 +24,7 @@ async fn nothing_is_granted_to_a_machine_without_a_usable_backend() {
             version: None,
             logged_in: false,
             account_label: None,
+            usage: Vec::new(),
         }))
         .await
         .unwrap();

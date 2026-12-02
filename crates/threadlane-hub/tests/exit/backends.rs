@@ -81,6 +81,7 @@ async fn a_task_runs_on_the_first_of_its_agent_s_backends_that_is_installed_and_
                 version: None,
                 logged_in,
                 account_label: None,
+                usage: Vec::new(),
             });
         }
         let sim = world.boot(CrashPlan::new()).await;

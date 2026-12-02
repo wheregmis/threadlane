@@ -207,6 +207,7 @@ pub fn usable_report() -> MachineReport {
         version: Some("2.1.325".into()),
         logged_in: true,
         account_label: Some("me@example.com".into()),
+        usage: Vec::new(),
     })
 }
 

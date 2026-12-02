@@ -27,7 +27,10 @@ use crate::tokens::{
 use crate::{Desktop, Screen};
 
 /// Backend order and per-backend models, shared by the create and edit forms.
-#[allow(clippy::too_many_arguments, reason = "the form, its space and its fields")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the form, its space and its fields"
+)]
 pub(super) fn backend_picker(
     this: &Desktop,
     space: &str,

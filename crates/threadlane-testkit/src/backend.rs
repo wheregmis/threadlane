@@ -253,6 +253,7 @@ impl ScriptedBackend {
                     version: Some("scripted".into()),
                     logged_in: true,
                     account_label: Some(format!("{kind}-scripted")),
+                    usage: Vec::new(),
                 },
                 scripts: VecDeque::new(),
                 routes: Vec::new(),

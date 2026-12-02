@@ -226,6 +226,7 @@ pub fn usable_report() -> MachineReport {
                 version: Some("scripted".into()),
                 logged_in: true,
                 account_label: None,
+                usage: Vec::new(),
             },
         )]),
         gh_login: true,

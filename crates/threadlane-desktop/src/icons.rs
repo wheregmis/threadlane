@@ -1,9 +1,55 @@
 //! Icons used by the desktop and the kit source registered to load them.
 
-use gpui_kit::SharedString;
-use gpui_kit::assets::{IconName, IconNamed};
+use std::borrow::Cow;
 
-pub(super) use gpui_kit::assets::AllAssets as DesktopAssets;
+use gpui_kit::assets::{AllAssets, IconName, IconNamed};
+use gpui_kit::{AssetSource, Result, SharedString};
+use threadlane_core::model::BackendKind;
+
+/// The kit's icons plus the providers' marks, which the kit does not carry.
+pub(super) struct DesktopAssets;
+
+const PROVIDER_ICONS: [(&str, &[u8]); 4] = [
+    (
+        "providers/claude.svg",
+        include_bytes!("../resources/providers/claude.svg"),
+    ),
+    (
+        "providers/codex.svg",
+        include_bytes!("../resources/providers/codex.svg"),
+    ),
+    (
+        "providers/antigravity.svg",
+        include_bytes!("../resources/providers/antigravity.svg"),
+    ),
+    (
+        "providers/opencode.svg",
+        include_bytes!("../resources/providers/opencode.svg"),
+    ),
+];
+
+impl AssetSource for DesktopAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match PROVIDER_ICONS.iter().find(|(known, _)| *known == path) {
+            Some((_, svg)) => Ok(Some(Cow::Borrowed(svg))),
+            None => AllAssets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        AllAssets.list(path)
+    }
+}
+
+/// A provider's mark, drawn in the current text colour.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProviderIcon(pub BackendKind);
+
+impl IconNamed for ProviderIcon {
+    fn path(self) -> SharedString {
+        format!("providers/{}.svg", self.0.as_str()).into()
+    }
+}
 
 macro_rules! desktop_icons {
     ($($name:ident),+ $(,)?) => {
@@ -84,7 +130,9 @@ desktop_icons!(
 mod tests {
     use gpui_kit::AssetSource as _;
 
-    use super::{DesktopAssets, IconNamed as _, USED_ICONS};
+    use threadlane_core::model::BackendKind;
+
+    use super::{DesktopAssets, IconNamed as _, ProviderIcon, USED_ICONS};
 
     #[test]
     fn every_desktop_icon_loads_from_the_registered_assets() {
@@ -94,6 +142,13 @@ mod tests {
             assert!(
                 matches!(bytes, Ok(Some(ref svg)) if !svg.is_empty()),
                 "{icon:?} must load SVG bytes from {path}: {bytes:?}"
+            );
+        }
+        for kind in BackendKind::ALL {
+            let path = ProviderIcon(*kind).path();
+            assert!(
+                matches!(DesktopAssets.load(&path), Ok(Some(svg)) if !svg.is_empty()),
+                "{kind} must have a mark at {path}"
             );
         }
     }

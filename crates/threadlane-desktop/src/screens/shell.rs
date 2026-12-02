@@ -1,7 +1,9 @@
 //! Navigation, space reachability, and the last action.
 
 use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tooltip::Tooltip;
@@ -9,13 +11,15 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::*;
+use threadlane_core::model::BackendKind;
 use threadlane_desktop::{
-    Activity, AppState, Connection, ConnectionStatus, Consequence, EmptyRegion, Part, Space, When,
+    Activity, AppState, Connection, ConnectionStatus, Consequence, EmptyRegion, Part,
+    ProviderUsage, Space, When, duration,
 };
 
 use super::{delete_project::delete_project_item, empty, gap_line, menu_item};
 use crate::components::{button, icon_button, meta, row, status_badge, status_dot};
-use crate::icons::AppIcon;
+use crate::icons::{AppIcon, ProviderIcon};
 use crate::menus::{
     GoHome, NavigateBack, NavigateForward, OpenPalette, OpenSettings, SidebarShortcut,
     ToggleSidebar, shortcut_hint,
@@ -521,6 +525,7 @@ impl Desktop {
                 .overflow_y_scrollbar()
                 .child(group),
         )
+        .children(self.usage_strip(when, cx))
         .child(self.sidebar_footer(cx))
     }
 
@@ -626,6 +631,21 @@ impl Desktop {
                     }))
             })
             .into_any_element()
+    }
+
+    /// A ring per provider account with what is left of its plan limits;
+    /// hovering one shows each window and when it resets.
+    fn usage_strip(&self, when: &When, cx: &App) -> Option<Div> {
+        let space = self.state.selected_space()?;
+        let usage = self.state.provider_usage(&space.name);
+        (!usage.is_empty()).then(|| {
+            h_flex().flex_none().gap(SM).px(XS).pt(SM).children(
+                usage
+                    .iter()
+                    .enumerate()
+                    .map(|(index, usage)| usage_ring(index, usage, when, cx)),
+            )
+        })
     }
 
     /// Machines and app settings, pinned below the scrolling list.
@@ -755,6 +775,94 @@ impl Desktop {
                 ),
         )
     }
+}
+
+fn provider_name(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Claude => "Claude",
+        BackendKind::Codex => "Codex",
+        BackendKind::Antigravity => "Antigravity",
+        BackendKind::Opencode => "OpenCode",
+    }
+}
+
+fn left_color(left: u8, cx: &App) -> Hsla {
+    match left {
+        0..=10 => cx.theme().danger,
+        11..=30 => cx.theme().warning,
+        _ => cx.theme().success,
+    }
+}
+
+fn usage_ring(index: usize, usage: &ProviderUsage, when: &When, cx: &App) -> HoverCard {
+    let name = provider_name(usage.backend);
+    let left = usage.left_percent();
+    let ring = ProgressCircle::new(SharedString::from(format!("usage-ring-{index}")))
+        .value(f32::from(left))
+        .color(left_color(left, cx))
+        .size_8()
+        .accessibility_label(format!("{name} usage: {left}% left"))
+        .child(Icon::new(ProviderIcon(usage.backend)).small());
+    let windows = usage.windows.iter().enumerate().map(|(row, window)| {
+        let left = 100 - window.used_percent.min(100);
+        let resets = window
+            .resets_at
+            .filter(|at| *at > when.now)
+            .map(|at| duration(at.saturating_since(when.now)));
+        h_flex()
+            .gap(MD)
+            .child(
+                div()
+                    .w(px(96.))
+                    .flex_none()
+                    .child(meta(window.label.clone(), cx)),
+            )
+            .child(
+                Progress::new(SharedString::from(format!("usage-{index}-{row}")))
+                    .value(f32::from(left))
+                    .color(left_color(left, cx))
+                    .w(px(140.)),
+            )
+            .child(
+                div()
+                    .w(px(64.))
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{left}% left")),
+            )
+            .child(
+                div()
+                    .w(px(72.))
+                    .flex_none()
+                    .children(resets.map(|at| meta(at, cx))),
+            )
+    });
+    HoverCard::new(SharedString::from(format!("usage-{index}")))
+        .anchor(Anchor::BottomLeft)
+        .trigger(
+            div()
+                .id(SharedString::from(format!("usage-trigger-{index}")))
+                .child(ring),
+        )
+        .child(
+            v_flex()
+                .gap(SM)
+                .child(
+                    h_flex()
+                        .gap(SM)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(Icon::new(AppIcon::ChartColumn).small())
+                        .child("Usage"),
+                )
+                .child(
+                    h_flex()
+                        .gap(SM)
+                        .child(Icon::new(ProviderIcon(usage.backend)).small())
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .children(usage.account.clone().map(|account| meta(account, cx))),
+                )
+                .children(windows),
+        )
 }
 
 fn positive_count(count: usize) -> Option<SharedString> {

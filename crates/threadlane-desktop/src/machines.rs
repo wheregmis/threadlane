@@ -7,7 +7,9 @@ use threadlane_client::{ClientCore, ClientError};
 use threadlane_core::ids::{MachineId, RunId};
 use threadlane_core::model::{Run, RunStatus};
 
-use threadlane_core::backend::{Probe, account_label, usable_backends};
+use threadlane_core::backend::{
+    Probe, UsageWindow, account_label, reported_usage, usable_backends,
+};
 use threadlane_core::model::{Agent, BackendKind, Machine, MachineStatus};
 
 use crate::{AppState, Part, Reach, Space, When};
@@ -49,6 +51,26 @@ impl Space {
             }
         }
         Some(count)
+    }
+}
+
+/// One account's plan usage, as a provider reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderUsage {
+    pub backend: BackendKind,
+    pub account: Option<String>,
+    pub windows: Vec<UsageWindow>,
+}
+
+impl ProviderUsage {
+    /// What is left of the tightest window, 0 to 100.
+    #[must_use]
+    pub fn left_percent(&self) -> u8 {
+        self.windows
+            .iter()
+            .map(|window| 100 - window.used_percent.min(100))
+            .min()
+            .unwrap_or(100)
     }
 }
 
@@ -151,6 +173,35 @@ impl AppState {
         {
             machine.max_parallel = slots;
         }
+    }
+
+    /// The plan usage the space's online machines report, one entry per
+    /// account, in backend order.
+    #[must_use]
+    pub fn provider_usage(&self, space: &str) -> Vec<ProviderUsage> {
+        let Some(space) = self.space(space) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut usage = Vec::new();
+        for kind in BackendKind::ALL {
+            for machine in &space.machines {
+                if machine.status != MachineStatus::Online {
+                    continue;
+                }
+                let windows = reported_usage(&machine.backends, *kind);
+                let reported = machine.backends[kind.as_str()]["account_label"].as_str();
+                if windows.is_empty() || !seen.insert(account_label(*kind, reported, machine.id)) {
+                    continue;
+                }
+                usage.push(ProviderUsage {
+                    backend: *kind,
+                    account: reported.map(str::to_owned),
+                    windows,
+                });
+            }
+        }
+        usage
     }
 
     /// Which online machines in this space report a usable backend for the agent.

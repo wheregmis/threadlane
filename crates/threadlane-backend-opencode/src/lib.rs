@@ -209,6 +209,7 @@ impl AgentBackend for OpencodeBackend {
                 version: None,
                 logged_in: false,
                 account_label: None,
+                usage: Vec::new(),
             };
             let dir = tempfile::tempdir().map_err(failed)?;
             let output = match self
