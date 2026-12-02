@@ -324,8 +324,79 @@ impl Desktop {
                         .bg(cx.theme().group_box)
                         .rounded_t(cx.theme().radius)
                         .child(section(space.name.clone()))
-                        .children(availability.map(|label| meta(label, cx))),
+                        .children(availability.map(|label| meta(label, cx)))
+                        .child({
+                            let name = space.name.clone();
+                            button(format!("add-machine-{name}"))
+                                .outline()
+                                .small()
+                                .label("Add Machine")
+                                .accessibility_label(format!("Add Machine to {name}"))
+                                .tab_stop(true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.enroll_space = (this.enroll_space.as_ref() != Some(&name))
+                                        .then(|| name.clone());
+                                    this.worker_code = None;
+                                    cx.notify();
+                                }))
+                        }),
                 );
+            if self.enroll_space.as_ref() == Some(&space.name) {
+                let mut form = v_flex().gap_2().p_4().border_t_1().border_color(border)
+                    .child(section("Add a worker machine"))
+                    .child(meta("Choose a project. New tasks in that project will run on this worker; existing tasks stay where they started.", cx));
+                for project in space.projects.iter().filter(|p| !p.archived) {
+                    let name = space.name.clone();
+                    let project_name = project.name.clone();
+                    let project_id = project.id;
+                    form = form.child(
+                        button(format!("worker-project-{name}-{project_id}"))
+                            .small()
+                            .outline()
+                            .label(format!("Create worker code for {project_name}"))
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.issue_worker_code(
+                                    name.clone(),
+                                    project_id,
+                                    project_name.clone(),
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                if let Some((project, code)) = &self.worker_code
+                    && code.space == space.name
+                    && code.expires_at > when.now
+                {
+                    let secret = code.code.clone();
+                    let namespace = secret.split('-').nth(1).unwrap_or_default();
+                    let project_id = space
+                        .projects
+                        .iter()
+                        .find(|p| &p.name == project)
+                        .map_or(String::from("project"), |p| p.id.to_string());
+                    let hub_short = namespace.chars().take(8).collect::<String>();
+                    let command = format!(
+                        "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{project_id} worker-join"
+                    );
+                    let copied_command = command.clone();
+                    form = form.child(meta(format!("On the other computer, run this command and then paste the worker code. Expires at {}.", when.time(code.expires_at)), cx))
+                        .child(div().font_family(cx.theme().mono_font_family.clone())
+                            .child(command))
+                        .child(button(format!("copy-worker-command-{}",space.name))
+                            .small().outline().label("Copy worker command")
+                            .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied_command.clone()));
+                            })))
+                        .child(button(format!("copy-worker-code-{}",space.name))
+                            .small().outline().label(format!("Copy worker code for {project}"))
+                            .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(secret.clone()));
+                            })));
+                }
+                part = part.child(form);
+            }
             if let Some(gap) = machine_gap {
                 part = part.child(gap_line(&gap, "machines", &space.name, cx).px_4().py_3());
             } else if space.machines.is_empty() {
@@ -335,6 +406,27 @@ impl Desktop {
                 let open = Screen::Machine {
                     space: space.name.clone(),
                     machine: machine.id,
+                };
+                let remove = if machine.endpoint_id.starts_with("runner:")
+                    && machine.status != MachineStatus::Revoked
+                {
+                    let action = Consequence::RevokeWorker(
+                        space.name.clone(),
+                        machine.id,
+                        machine.name.clone(),
+                    );
+                    Some(
+                        button(format!("remove-worker-{}-{}", space.name, machine.id))
+                            .small()
+                            .ghost()
+                            .label("Remove paired machine…")
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_action(action.clone(), window, cx)
+                            })),
+                    )
+                } else {
+                    None
                 };
                 let task_limit = if machine.max_parallel > 0 {
                     format!("Task limit {}", machine.max_parallel)
@@ -404,6 +496,7 @@ impl Desktop {
                                     running_tasks_label(space.machine_running_tasks(machine)),
                                     cx,
                                 ))
+                                .children(remove)
                                 .child(
                                     button(format!("machine-{}-{}", space.name, machine.id))
                                         .small()

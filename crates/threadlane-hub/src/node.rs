@@ -216,7 +216,13 @@ impl Hub {
         updates: Option<Arc<HubUpdates>>,
     ) -> anyhow::Result<()> {
         let _awake = self.config.power.keep_awake.then(keep_awake).flatten();
-        let mut core = self.core().await?;
+        let mut core = self.core().await?.with_manual_worker_projects(
+            self.config
+                .remote_workers
+                .iter()
+                .map(|worker| worker.project.clone())
+                .collect(),
+        );
         let iroh = &self.config.iroh;
         anyhow::ensure!(
             iroh.enabled || self.config.remote_workers.is_empty(),

@@ -17,7 +17,10 @@ use threadlane_core::{
     time::SystemClock,
 };
 use threadlane_runner::{GitForge, GitWorkspaces, Runner};
-use threadlane_transport_iroh::{EndpointId, RemoteRunnerLink, RunnerGate, load_or_create_key};
+use threadlane_transport_iroh::{
+    EndpointAddr, EndpointId, JoinCode, RemoteRunnerLink, RunnerGate, TransportAddr, join_worker,
+    load_or_create_key,
+};
 
 use crate::{
     DirLock,
@@ -91,7 +94,7 @@ impl Routes {
     }
 
     pub(crate) fn gate(self: &Arc<Self>, core: &HubCore) -> Option<Arc<dyn RunnerGate>> {
-        (!self.is_empty()).then(|| {
+        Some({
             Arc::new(Admission {
                 core: core.clone(),
                 routes: self.clone(),
@@ -123,27 +126,33 @@ struct Admission {
     routes: Arc<Routes>,
 }
 
+impl Admission {
+    async fn admitted_machine(&self, key: EndpointId) -> Option<Machine> {
+        let db = self.core.db();
+        let machine = if let Some(id) = self.routes.keys.get(&key) {
+            db.machine(*id).await.ok()??
+        } else {
+            let machine = db
+                .machine_by_endpoint(&format!("runner:{key}"))
+                .await
+                .ok()??;
+            if !db.is_paired_worker(machine.id).await.ok()? {
+                return None;
+            }
+            machine
+        };
+        (!machine.is_hub && machine.status != MachineStatus::Revoked).then_some(machine)
+    }
+}
+
 #[async_trait]
 impl RunnerGate for Admission {
     async fn is_allowed(&self, key: EndpointId) -> bool {
-        let Some(id) = self.routes.keys.get(&key) else {
-            return false;
-        };
-        self.core
-            .db()
-            .machine(*id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|m| !m.is_hub && m.status != MachineStatus::Revoked)
+        self.admitted_machine(key).await.is_some()
     }
 
     async fn runner(&self, key: EndpointId) -> Option<Arc<dyn HubLink>> {
-        let id = *self.routes.keys.get(&key)?;
-        let machine = self.core.db().machine(id).await.ok()??;
-        if machine.is_hub || machine.status == MachineStatus::Revoked {
-            return None;
-        }
+        let id = self.admitted_machine(key).await?.id;
         Some(Arc::new(
             LocalLink::new(self.core.clone(), id).with_routes(self.routes.clone()),
         ))
@@ -174,6 +183,94 @@ pub async fn run(
         address,
     )
     .await?;
+    run_link(data_dir, config, link).await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedHub {
+    key: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl SavedHub {
+    fn endpoint(&self) -> anyhow::Result<EndpointAddr> {
+        let key: EndpointId = self.key.parse().context("invalid saved hub key")?;
+        Ok(EndpointAddr::from_parts(
+            key,
+            self.addresses.iter().copied().map(TransportAddr::Ip),
+        ))
+    }
+}
+
+/// Redeem a new code from stdin and start the worker on the same connection settings.
+pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    anyhow::ensure!(
+        !data_dir.database().exists(),
+        "Use a separate data directory for the worker."
+    );
+    std::fs::create_dir_all(data_dir.root())?;
+    let _lock = DirLock::acquire(data_dir)?;
+    let path = data_dir.root().join("worker-hub.json");
+    anyhow::ensure!(
+        !path.exists(),
+        "This worker is already paired. Run worker-run with this data directory."
+    );
+    eprintln!("Paste the one-time worker code and press Enter:");
+    let mut line = String::new();
+    std::io::BufReader::new(std::io::stdin().lock().take(8192)).read_line(&mut line)?;
+    let rest = line
+        .trim()
+        .strip_prefix("tlw1-")
+        .context("Expected a worker code from Machines → Add Machine.")?;
+    let code: JoinCode = format!("tl1-{rest}").parse().map_err(anyhow::Error::msg)?;
+    let key = load_or_create_key(&data_dir.root().join("worker.key"))?;
+    let saved = SavedHub {
+        key: code.hub.id.to_string(),
+        addresses: code.hub.ip_addrs().copied().collect(),
+    };
+    let hub = saved.endpoint()?;
+    let link = RemoteRunnerLink::for_hub(key.clone(), hub, true).await?;
+    // A lost answer may have followed a committed join; verify with this key.
+    if let Err(error) = join_worker(key, &code).await {
+        if !matches!(error, threadlane_core::client::ApiError::Unreachable(_)) {
+            return Err(error.into());
+        }
+        link.max_parallel().await.map_err(|_| error)?;
+    }
+    let temp = data_dir
+        .root()
+        .join(format!("worker-hub-{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(&serde_json::to_vec(&saved)?)?;
+    file.sync_all()?;
+    std::fs::rename(temp, path)?;
+    println!("Machine enrolled. To reconnect later, use worker-run with this data directory.");
+    run_link(data_dir, config, link).await
+}
+
+/// Restart a previously enrolled worker without asking for another code.
+pub async fn run_saved(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()> {
+    let _lock = DirLock::acquire(data_dir)?;
+    let saved: SavedHub = serde_json::from_slice(
+        &std::fs::read(data_dir.root().join("worker-hub.json"))
+            .context("Machine not enrolled: run worker-join first.")?,
+    )?;
+    let key = threadlane_transport_iroh::load_key(&data_dir.root().join("worker.key"))?;
+    let link = RemoteRunnerLink::for_hub(key, saved.endpoint()?, true).await?;
+    run_link(data_dir, config, link).await
+}
+
+async fn run_link(
+    data_dir: &DataDir,
+    config: &HubConfig,
+    link: RemoteRunnerLink,
+) -> anyhow::Result<()> {
     let runner = Runner::new(
         Arc::new(link),
         vec![
@@ -390,5 +487,128 @@ mod tests {
         assert!(core.db().lane(task.lane_id).await.unwrap().is_some());
         let _ = stop.send(());
         serving.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    use threadlane_core::{
+        client::{OrgRequest, PairingReply, PairingRequest},
+        store::OrgStore as _,
+    };
+    use threadlane_transport_iroh::{SecretKey, hub_addr, hub_endpoint, join, serve_with_runners};
+
+    #[tokio::test]
+    async fn enrollment_is_worker_only_single_use_persistent_and_revocable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(DataDir::new(tmp.path()), HubConfig::default())
+            .await
+            .unwrap();
+        let endpoint = hub_endpoint(
+            SecretKey::generate(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            false,
+        )
+        .await
+        .unwrap();
+        let address = endpoint.bound_sockets()[0];
+        let hub_key = endpoint.id();
+        let core = hub.core().await.unwrap().with_iroh(hub_addr(&endpoint));
+        let api = core.api();
+        api.org(OrgRequest::CreateProject {
+            name: "Enrollment".into(),
+            description: String::new(),
+        })
+        .await
+        .unwrap();
+        let project = core
+            .db()
+            .projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Enrollment")
+            .unwrap()
+            .id;
+        let routes = Routes::register(&core, &[]).await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve_with_runners(
+            endpoint,
+            api.clone(),
+            core.gate(),
+            routes.gate(&core),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        async fn issue(
+            api: &dyn threadlane_core::client::HubApi,
+            project: threadlane_core::ids::ProjectId,
+        ) -> JoinCode {
+            let PairingReply::JoinCode { code, .. } = api
+                .pairing(PairingRequest::IssueWorkerCode { project })
+                .await
+                .unwrap()
+            else {
+                panic!("worker code expected");
+            };
+            assert!(code.starts_with("tlw1-"));
+            code.replacen("tlw1-", "tl1-", 1).parse().unwrap()
+        }
+        let old = issue(api.as_ref(), project).await;
+        let active = issue(api.as_ref(), project).await;
+        let worker = SecretKey::generate();
+        assert!(
+            join_worker(worker.clone(), &old).await.is_err(),
+            "a replacement invite invalidates the old one"
+        );
+        assert!(
+            join(worker.clone(), &active, false).await.is_err(),
+            "worker code cannot admit a desktop key"
+        );
+        let PairingReply::JoinCode { code, .. } =
+            api.pairing(PairingRequest::IssueJoinCode).await.unwrap()
+        else {
+            panic!("desktop code expected");
+        };
+        let client_code: JoinCode = code.parse().unwrap();
+        assert!(
+            join_worker(worker.clone(), &client_code).await.is_err(),
+            "desktop code cannot admit a worker"
+        );
+        join_worker(worker.clone(), &active).await.unwrap();
+        assert!(
+            join_worker(SecretKey::generate(), &active).await.is_err(),
+            "an invite cannot be used by a second host"
+        );
+        assert!(
+            join(worker.clone(), &client_code, false).await.is_err(),
+            "an admitted worker cannot upgrade to a desktop client"
+        );
+        let actual = core.db().project_worker(project).await.unwrap().unwrap();
+        let remote = RemoteRunnerLink::open(worker.clone(), hub_key, address)
+            .await
+            .unwrap();
+        assert_eq!(remote.max_parallel().await.unwrap(), Some(1));
+        let restarted_core = hub.core().await.unwrap();
+        let new_routes = Routes::register(&restarted_core, &[]).await.unwrap();
+        assert!(
+            new_routes
+                .gate(&restarted_core)
+                .unwrap()
+                .is_allowed(worker.public())
+                .await
+        );
+        api.pairing(PairingRequest::RevokeWorker { machine: actual })
+            .await
+            .unwrap();
+        assert!(
+            remote.max_parallel().await.is_err(),
+            "existing connection honors removal"
+        );
+        assert_eq!(core.db().project_worker(project).await.unwrap(), None);
+        let _ = stop.send(());
+        task.await.unwrap();
     }
 }

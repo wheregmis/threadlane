@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use threadlane_core::admission::{AdmissionStore, KeyRole};
 use threadlane_core::client::{ApiError, PairingReply, PairingRequest};
-use threadlane_core::store::MachineStore as _;
 use threadlane_core::store::StoreError;
+use threadlane_core::store::{MachineStore as _, OrgStore as _};
 use threadlane_transport_iroh::{EndpointId, Gate, JoinCode};
 use tokio::sync::watch;
 
@@ -45,6 +45,43 @@ pub(crate) async fn handle(
                 code: code.to_string(),
                 expires_at,
             })
+        }
+        PairingRequest::IssueWorkerCode { project } => {
+            let selected = inner
+                .db
+                .project(project)
+                .await
+                .map_err(api_error)?
+                .ok_or_else(|| ApiError::NotFound(format!("No project {project}")))?;
+            if inner.manual_worker_projects.contains(&selected.name) {
+                return Err(ApiError::Invalid(
+                    "This project already has a worker in the hub configuration.".into(),
+                ));
+            }
+            let addr = inner.iroh.clone().ok_or_else(|| {
+                ApiError::Invalid("This hub is not reachable over the network.".into())
+            })?;
+            let code = JoinCode::new(addr);
+            let now = inner.clock.now();
+            let expires_at = now + JOIN_CODE_TTL;
+            inner
+                .db
+                .issue_worker_invite(project, &secret_hash(&code.secret), expires_at, now)
+                .await
+                .map_err(api_error)?;
+            Ok(PairingReply::JoinCode {
+                code: code.to_string().replacen("tl1-", "tlw1-", 1),
+                expires_at,
+            })
+        }
+        PairingRequest::RevokeWorker { machine } => {
+            inner
+                .db
+                .revoke_paired_worker(machine)
+                .await
+                .map_err(api_error)?;
+            inner.wake.revoked();
+            Ok(PairingReply::WorkerRevoked { machine })
         }
         PairingRequest::Clients => Ok(PairingReply::Clients {
             clients: inner.db.admitted_keys().await.map_err(api_error)?,
@@ -122,6 +159,22 @@ impl Gate for HubGate {
             })?;
         tracing::info!(name = %admitted.name, key = %key.fmt_short(), "admitted a client key");
         Ok(())
+    }
+
+    async fn join_worker(&self, key: EndpointId, secret: &[u8; 32]) -> Result<(), ApiError> {
+        let inner = &self.core.inner;
+        if inner.iroh.as_ref().is_none_or(|addr| addr.id == key) {
+            return Err(ApiError::Invalid(NOT_VALID.into()));
+        }
+        inner
+            .db
+            .redeem_worker_invite(
+                &secret_hash(secret),
+                &format!("runner:{key}"),
+                inner.clock.now(),
+            )
+            .await
+            .map_err(|_| ApiError::Invalid(NOT_VALID.into()))
     }
 
     fn revocations(&self) -> watch::Receiver<u64> {

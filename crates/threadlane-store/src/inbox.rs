@@ -617,7 +617,14 @@ impl InboxStore for HubDb {
         } else {
             false
         };
-        if live || unavailable || wrong_workspace {
+        let assigned_elsewhere = if lane.kind == LaneKind::Task && lane.last_machine_id.is_none() {
+            query_one(tx.conn(),
+                "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = ?1 AND machine_id != ?2)",
+                params![lane.project_id.get(), machine_id.get()], |row| Cols(row).bool(0)).await?
+        } else {
+            false
+        };
+        if live || unavailable || wrong_workspace || assigned_elsewhere {
             tx.rollback().await?;
             return Ok(None);
         }

@@ -1,7 +1,7 @@
 //! [`MachineStore`] on the hub database (Plan.md §5.3).
 
 use async_trait::async_trait;
-use threadlane_core::ids::MachineId;
+use threadlane_core::ids::{MachineId, ProjectId};
 use threadlane_core::model::{
     Account, BackendKind, Lease, Machine, MachineReport, MachineStatus, NewMachine,
 };
@@ -278,5 +278,157 @@ impl HubDb {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+impl HubDb {
+    /// Issues one active invitation for a non-archived project without a paired worker.
+    pub async fn issue_worker_invite(
+        &self,
+        project: ProjectId,
+        hash: &str,
+        expires: Timestamp,
+        now: Timestamp,
+    ) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let free = query_opt(
+            conn,
+            "SELECT archived_at IS NULL AND
+            NOT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = ?1)
+            FROM projects WHERE id = ?1",
+            params![project.get()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if free != Some(true) {
+            return Err(StoreError::Conflict(
+                "Project is unavailable or already has a paired worker.".into(),
+            ));
+        }
+        exec(
+            conn,
+            "DELETE FROM worker_invites WHERE project_id = ?1 OR expires_at <= ?2",
+            params![project.get(), now.as_millis()],
+        )
+        .await?;
+        exec(
+            conn,
+            "INSERT INTO worker_invites (secret_hash, project_id, expires_at) VALUES (?1, ?2, ?3)",
+            params![hash, project.get(), expires.as_millis()],
+        )
+        .await?;
+        tx.commit().await
+    }
+
+    /// Consumes the single-use invite and admits its worker as one transaction.
+    pub async fn redeem_worker_invite(
+        &self,
+        hash: &str,
+        endpoint: &str,
+        now: Timestamp,
+    ) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let owner_key = endpoint
+            .strip_prefix("runner:")
+            .ok_or_else(|| StoreError::Invalid("Not a runner identity".into()))?;
+        if query_one(
+            conn,
+            "SELECT EXISTS (SELECT 1 FROM admitted_keys WHERE endpoint_id = ?1)",
+            params![owner_key],
+            |r| Cols(r).bool(0),
+        )
+        .await?
+        {
+            return Err(StoreError::Conflict(
+                "Key already belongs to a client".into(),
+            ));
+        }
+        let Some((project, name)) = query_opt(
+            conn,
+            "SELECT p.id, p.name FROM worker_invites i JOIN projects p ON p.id = i.project_id
+             WHERE i.secret_hash = ?1 AND i.expires_at > ?2 AND p.archived_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = p.id)",
+            params![hash, now.as_millis()],
+            |row| {
+                let c = Cols(row);
+                Ok((c.i64(0)?, c.text(1)?))
+            },
+        )
+        .await?
+        else {
+            return Err(StoreError::Conflict(
+                "Worker invitation is not valid.".into(),
+            ));
+        };
+        let worker = query_one(
+            conn,
+            "INSERT INTO machines
+            (name, endpoint_id, is_hub, trust, status, max_parallel)
+            VALUES (?1, ?2, 0, 'trusted', 'offline', 1) RETURNING id",
+            params![format!("{name} worker"), endpoint],
+            |row| Cols(row).i64(0),
+        )
+        .await?;
+        exec(
+            conn,
+            "INSERT INTO paired_workers(project_id, machine_id) VALUES (?1, ?2)",
+            params![project, worker],
+        )
+        .await?;
+        exec(
+            conn,
+            "DELETE FROM worker_invites WHERE secret_hash = ?1",
+            params![hash],
+        )
+        .await?;
+        tx.commit().await
+    }
+
+    /// Paired worker for new tasks (existing tasks are not migrated).
+    pub async fn project_worker(&self, project: ProjectId) -> StoreResult<Option<MachineId>> {
+        query_opt(
+            &self.db.reader()?,
+            "SELECT machine_id FROM paired_workers WHERE project_id = ?1",
+            params![project.get()],
+            |r| Cols(r).id(0),
+        )
+        .await
+    }
+
+    /// Whether a network runner has been persistently added from the app.
+    pub async fn is_paired_worker(&self, machine: MachineId) -> StoreResult<bool> {
+        query_one(
+            &self.db.reader()?,
+            "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE machine_id = ?1)",
+            params![machine.get()],
+            |r| Cols(r).bool(0),
+        )
+        .await
+    }
+
+    /// Revokes a paired worker and lets new tasks use the hub or a new runner.
+    /// Existing tasks remain pinned to the revoked worker's worktrees.
+    pub async fn revoke_paired_worker(&self, machine: MachineId) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        if exec(
+            conn,
+            "DELETE FROM paired_workers WHERE machine_id = ?1",
+            params![machine.get()],
+        )
+        .await?
+            != 1
+        {
+            return Err(StoreError::not_found("paired worker", machine));
+        }
+        exec(
+            conn,
+            "UPDATE machines SET status = 'revoked', load = 0 WHERE id = ?1",
+            params![machine.get()],
+        )
+        .await?;
+        tx.commit().await
     }
 }

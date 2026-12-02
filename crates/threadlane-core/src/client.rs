@@ -617,6 +617,10 @@ pub enum DecisionReply {
 pub enum PairingRequest {
     /// A new one-time join code for a client, valid for a few minutes.
     IssueJoinCode,
+    /// A distinct, worker-only invite for this project's task queue.
+    IssueWorkerCode { project: ProjectId },
+    /// Remove an app-enrolled worker from the project and revoke its key.
+    RevokeWorker { machine: MachineId },
     /// Every admitted key, revoked ones included.
     Clients,
     /// Revokes the active key of this name and closes its connections.
@@ -639,6 +643,9 @@ pub enum PairingReply {
     },
     Revoked {
         client: AdmittedKey,
+    },
+    WorkerRevoked {
+        machine: MachineId,
     },
 }
 

@@ -414,15 +414,23 @@ wait as blocked instead of failing, the feed gets one notice saying when work
 should resume, and one more when it does. `[timing] usage_limit_fallback_secs`
 sets how long an account waits when the backend did not say.
 
-## Remote runner preview
+## Add a worker machine
 
-A remote desktop pairing still only controls a hub. To add compute to the same space, run an isolated worker daemon with an owner-pinned machine key. Admin enrollment is manual in this preview; there is no cloud relay. Use only your own trusted Mac or Linux box.
+Open **Machines → Add Machine** on the controlling desktop, then choose the project. On the other Mac or Linux computer, with the matching Threadlane build already installed, run:
 
-1. On the worker, run `threadlane-hub --data-dir ~/.local/share/threadlane/worker-work worker-key` and copy its **public** key. Keep a separate data directory from any hub.
-2. On the hub, set a reachable fixed LAN UDP address in `[iroh].bind`, then add one `[[remote_workers]]` entry with `name`, `public_key`, and the exact `project` name. Restart the hub and get its public endpoint ID from the startup log.
-3. On the worker, run `threadlane-hub --data-dir ~/.local/share/threadlane/worker-work worker HUB_LAN_IP:PORT HUB_PUBLIC_KEY`. The runner uses its local CLI logins and its own `hub.toml` backend settings. Use Machines to see status and set capacity.
+```sh
+threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-join
+```
 
-New task lanes in a configured project require that runner. Project lead chat stays on the hub. Previously claimed task lanes, including review of local commits, stay on their original host. A disconnected worker does not cause a move to another machine. This preview does not copy a checkout or credentials between machines. Removing a worker entry and restarting the hub revokes network access; do not reuse a key or delete a worktree that may contain unshipped work.
+Paste the one-time worker code at the prompt. The worker appears in the same space and uses its own local coding-CLI logins; the code does not grant desktop access. The new code lasts ten minutes, and making another for the same project invalidates the previous one. Use a different worker data directory for each enrollment. To reconnect without a new code:
+
+```sh
+threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-run
+```
+
+Both computers need to reach each other on the private network. The chosen project has one worker in this version. New tasks in that project go to the worker; project lead chat stays on the hub. Previously assigned work and reviews remain on their original host. A disconnect does not move unshipped work to another machine. To remove an app-paired worker use Machines; new tasks can run on the hub again, but existing worker-owned worktrees must be recovered separately.
+
+For manually configured installations, the `worker-key` and explicit-address `worker` commands still work with `[[remote_workers]]` in the hub config.
 
 ## Desktop app
 

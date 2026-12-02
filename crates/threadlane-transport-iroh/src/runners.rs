@@ -132,10 +132,24 @@ impl RemoteRunnerLink {
         hub_key: EndpointId,
         address: SocketAddr,
     ) -> std::io::Result<Self> {
-        let endpoint = super::endpoint(secret, None, false, false).await?;
+        Self::for_hub(
+            secret,
+            EndpointAddr::new(hub_key).with_ip_addr(address),
+            false,
+        )
+        .await
+    }
+
+    /// Use a persisted hub identity and all endpoints advertised in its invite.
+    pub async fn for_hub(
+        secret: SecretKey,
+        hub: EndpointAddr,
+        discovery: bool,
+    ) -> std::io::Result<Self> {
+        let endpoint = super::endpoint(secret, None, discovery, false).await?;
         Ok(Self {
             endpoint,
-            hub: EndpointAddr::new(hub_key).with_ip_addr(address),
+            hub,
             connection: Mutex::new(None),
         })
     }

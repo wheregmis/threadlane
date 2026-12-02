@@ -506,6 +506,8 @@ struct Desktop {
     /// The Add space form's name and join code.
     space_name: Entity<InputState>,
     join_code: Entity<InputState>,
+    enroll_space: Option<String>,
+    worker_code: Option<(String, threadlane_client::IssuedCode)>,
     /// Where a newly paired space's feed goes.
     shown: mpsc::UnboundedSender<SpaceFeedItem>,
     /// Text to put in the memory editor at the next render.
@@ -878,6 +880,8 @@ impl Desktop {
             dream_cadence,
             space_name,
             join_code,
+            enroll_space: None,
+            worker_code: None,
             shown,
             fill_editor: None,
             fill_skill_slug: None,
@@ -1826,6 +1830,42 @@ impl Desktop {
             cx,
         );
         cx.notify();
+    }
+
+    fn remove_worker(
+        &mut self,
+        space: String,
+        machine: threadlane_core::ids::MachineId,
+        cx: &mut Context<Self>,
+    ) {
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move { core.read().await.revoke_worker(&space, machine).await },
+            |this, result, cx| match result {
+                Ok(()) => this.load_screen(cx),
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+    }
+
+    fn issue_worker_code(
+        &mut self,
+        space: String,
+        project: threadlane_core::ids::ProjectId,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let core = Arc::clone(&self.core);
+        self.worker_code = None;
+        self.run(
+            async move { core.read().await.worker_code(&space, project).await },
+            move |this, issued, _| match issued {
+                Ok(code) => this.worker_code = Some((title, code)),
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
     }
 
     fn issue_code(&mut self, space: String, cx: &mut Context<Self>) {

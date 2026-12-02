@@ -79,6 +79,7 @@ impl Desktop {
                 | Consequence::CancelRoutine(..)
                 | Consequence::RevokeRule(..)
                 | Consequence::Unpair(..)
+                | Consequence::RevokeWorker(..)
                 | Consequence::DeleteMemory(..)
                 | Consequence::DeleteSkill(..)
         );
@@ -112,6 +113,7 @@ impl Desktop {
                 self.change_timer(space, project, timer, crate::TimerChange::Cancel, cx)
             }
             Consequence::RevokeRule(space, rule) => self.revoke_rule(space, rule, cx),
+            Consequence::RevokeWorker(space, id, _) => self.remove_worker(space, id, cx),
             Consequence::Unpair(space) => self.unpair_space(space, cx),
             Consequence::DeleteMemory(space, project, path) => {
                 self.write_memory(space, project, path, None, cx)

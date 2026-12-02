@@ -23,7 +23,7 @@ impl LocalLink {
         if matches!(
             machine.status,
             MachineStatus::Revoked | MachineStatus::Draining
-        ) || (!usable && (!machine.is_hub || self.routes.is_empty()))
+        ) || (!usable && !machine.is_hub)
         {
             return Ok(None);
         }
@@ -36,7 +36,8 @@ impl LocalLink {
         for lane_id in lanes {
             // Once a task is claimed, keep its worktree on that machine.
             // That is also enforced transactionally for remote claims below.
-            if !self.routes.is_empty() {
+            {
+                use threadlane_core::model::LaneKind;
                 let Some(lane) = inner.db.lane(lane_id).await.map_err(link_error)? else {
                     continue;
                 };
@@ -48,9 +49,45 @@ impl LocalLink {
                 else {
                     continue;
                 };
-                if !self.routes.allows(&machine, &project.name, &lane) {
+                let paired = if lane.kind == LaneKind::Task {
+                    inner
+                        .db
+                        .project_worker(lane.project_id)
+                        .await
+                        .map_err(link_error)?
+                } else {
+                    None
+                };
+                let previous = if let Some(owner) = lane.last_machine_id {
+                    inner.db.machine(owner).await.map_err(link_error)?
+                } else {
+                    None
+                };
+                let network_job = paired.is_some()
+                    || machine.endpoint_id.starts_with("runner:")
+                    || previous
+                        .as_ref()
+                        .is_some_and(|m| m.endpoint_id.starts_with("runner:"));
+                let target = (lane.kind == LaneKind::Task)
+                    .then(|| {
+                        lane.last_machine_id
+                            .or(paired)
+                            .or_else(|| self.routes.target(&project.name, &lane))
+                    })
+                    .flatten();
+                let allowed = if network_job && lane.kind == LaneKind::Task {
+                    target.map_or(machine.is_hub, |id| id == machine.id)
+                } else {
+                    if network_job {
+                        machine.is_hub
+                    } else {
+                        self.routes.is_empty() || self.routes.allows(&machine, &project.name, &lane)
+                    }
+                };
+                if !allowed {
                     if machine.is_hub
-                        && let Some(worker) = self.routes.target(&project.name, &lane)
+                        && let Some(worker) =
+                            target.or_else(|| self.routes.target(&project.name, &lane))
                         && let Some(worker) = inner.db.machine(worker).await.map_err(link_error)?
                         && matches!(
                             worker.status,
