@@ -363,7 +363,9 @@ impl AppState {
                                 .and_then(|result| result.get("pull_request"))
                                 .and_then(Json::as_str)
                                 .map(str::to_owned),
-                            reassign: if task.status == TaskStatus::Queued {
+                            reassign: if task.status == TaskStatus::Queued
+                                && task.origin != TaskOrigin::TeamRequest
+                            {
                                 self.task_agents(space, project)
                                     .into_iter()
                                     .filter(|agent| *agent != summary.agent)

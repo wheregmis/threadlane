@@ -60,14 +60,19 @@ impl Routes {
                 Ok((key, w))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        for (key, w) in workers {
-            let client_key = key.to_string();
-            let endpoint_id = format!("runner:{client_key}");
+        // Reject identity conflicts before writing any membership.
+        for (key, _) in &workers {
             anyhow::ensure!(
-                core.db().admitted_key(&client_key).await?.is_none(),
+                core.inner.iroh.as_ref().is_none_or(|addr| addr.id != *key),
+                "worker key may not reuse the hub identity"
+            );
+            anyhow::ensure!(
+                core.db().admitted_key(&key.to_string()).await?.is_none(),
                 "worker key may not reuse an owner client identity"
             );
-
+        }
+        for (key, w) in workers {
+            let endpoint_id = format!("runner:{key}");
             let machine = match core.db().machine_by_endpoint(&endpoint_id).await? {
                 Some(existing) => existing,
                 None => {
@@ -192,7 +197,40 @@ struct SavedHub {
     addresses: Vec<SocketAddr>,
 }
 
+const SAVED_HUB: &str = "worker-hub.json";
+const PENDING_HUB: &str = "worker-hub.pending.json";
+
 impl SavedHub {
+    fn read(path: &std::path::Path) -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+
+    fn persist_pending(&self, data_dir: &DataDir) -> anyhow::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let pending = data_dir.root().join(PENDING_HUB);
+        if pending.exists() {
+            anyhow::ensure!(
+                Self::read(&pending)?.key == self.key,
+                "Another hub may have already admitted this worker. Run worker-run to recover it, or choose a different data directory."
+            );
+        }
+        let temp = data_dir
+            .root()
+            .join(format!("worker-hub-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, pending)?;
+        std::fs::File::open(data_dir.root())?.sync_all()?;
+        Ok(())
+    }
+
     fn endpoint(&self) -> anyhow::Result<EndpointAddr> {
         let key: EndpointId = self.key.parse().context("invalid saved hub key")?;
         Ok(EndpointAddr::from_parts(
@@ -204,15 +242,14 @@ impl SavedHub {
 
 /// Redeem a new code from stdin and start the worker on the same connection settings.
 pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()> {
-    use std::io::{BufRead as _, Read as _, Write as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::io::{BufRead as _, Read as _};
     anyhow::ensure!(
         !data_dir.database().exists(),
         "Use a separate data directory for the worker."
     );
     std::fs::create_dir_all(data_dir.root())?;
     let _lock = DirLock::acquire(data_dir)?;
-    let path = data_dir.root().join("worker-hub.json");
+    let path = data_dir.root().join(SAVED_HUB);
     anyhow::ensure!(
         !path.exists(),
         "This worker is already paired. Run worker-run with this data directory."
@@ -220,16 +257,15 @@ pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()
     eprintln!("Paste the one-time worker code and press Enter:");
     let mut line = String::new();
     std::io::BufReader::new(std::io::stdin().lock().take(8192)).read_line(&mut line)?;
-    let rest = line
-        .trim()
-        .strip_prefix("tlw1-")
+    let code = JoinCode::parse_worker(&line)
+        .map_err(anyhow::Error::msg)
         .context("Expected a worker code from Machines → Add Machine.")?;
-    let code: JoinCode = format!("tl1-{rest}").parse().map_err(anyhow::Error::msg)?;
     let key = load_or_create_key(&data_dir.root().join("worker.key"))?;
     let saved = SavedHub {
         key: code.hub.id.to_string(),
         addresses: code.hub.ip_addrs().copied().collect(),
     };
+    saved.persist_pending(data_dir)?;
     let hub = saved.endpoint()?;
     let link = RemoteRunnerLink::for_hub(key.clone(), hub, true).await?;
     // A lost answer may have followed a committed join; verify with this key.
@@ -237,19 +273,10 @@ pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()
         if !matches!(error, threadlane_core::client::ApiError::Unreachable(_)) {
             return Err(error.into());
         }
-        link.max_parallel().await.map_err(|_| error)?;
+        link.max_parallel().await.with_context(|| format!(
+            "Join response could not be verified ({error}). When the hub is reachable, run worker-run with this data directory."))?;
     }
-    let temp = data_dir
-        .root()
-        .join(format!("worker-hub-{}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    file.write_all(&serde_json::to_vec(&saved)?)?;
-    file.sync_all()?;
-    std::fs::rename(temp, path)?;
+    promote_enrollment(data_dir)?;
     println!("Machine enrolled. To reconnect later, use worker-run with this data directory.");
     run_link(data_dir, config, link).await
 }
@@ -257,13 +284,32 @@ pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()
 /// Restart a previously enrolled worker without asking for another code.
 pub async fn run_saved(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()> {
     let _lock = DirLock::acquire(data_dir)?;
-    let saved: SavedHub = serde_json::from_slice(
-        &std::fs::read(data_dir.root().join("worker-hub.json"))
-            .context("Machine not enrolled: run worker-join first.")?,
-    )?;
+    let complete = data_dir.root().join(SAVED_HUB);
+    let pending = !complete.exists();
+    let saved = SavedHub::read(&if pending {
+        data_dir.root().join(PENDING_HUB)
+    } else {
+        complete
+    })
+    .context("Machine not enrolled: run worker-join first.")?;
     let key = threadlane_transport_iroh::load_key(&data_dir.root().join("worker.key"))?;
     let link = RemoteRunnerLink::for_hub(key, saved.endpoint()?, true).await?;
+    if pending {
+        link.max_parallel().await.context(
+            "Pending enrollment could not be confirmed. When reachable, retry worker-run; if the hub did not receive the code, retry worker-join with a fresh code for this hub.",
+        )?;
+        promote_enrollment(data_dir)?;
+    }
     run_link(data_dir, config, link).await
+}
+
+fn promote_enrollment(data_dir: &DataDir) -> anyhow::Result<()> {
+    std::fs::rename(
+        data_dir.root().join(PENDING_HUB),
+        data_dir.root().join(SAVED_HUB),
+    )?;
+    std::fs::File::open(data_dir.root())?.sync_all()?;
+    Ok(())
 }
 
 async fn run_link(
@@ -304,11 +350,41 @@ mod tests {
     use threadlane_core::{
         backend::{Probe, encode_backends},
         client::{OrgRequest, TaskReply, TaskRequest},
-        link::LinkError,
+        link::{Begin, LinkError},
         model::{BackendKind, Lease, MachineReport, Mode},
         store::{InboxStore as _, TaskStore as _},
     };
     use threadlane_transport_iroh::{SecretKey, hub_endpoint, serve_with_runners};
+
+    #[derive(Debug)]
+    struct SlowTools;
+
+    #[async_trait]
+    impl threadlane_core::tools::ToolRegistry for SlowTools {
+        fn definitions(&self) -> Vec<threadlane_core::tools::ToolDefinition> {
+            self.definition("memory_view").into_iter().collect()
+        }
+
+        fn definition(&self, name: &str) -> Option<threadlane_core::tools::ToolDefinition> {
+            (name == "memory_view").then(|| threadlane_core::tools::ToolDefinition {
+                name: name.to_owned(),
+                description: String::new(),
+                input_schema: json!({}),
+                tier: threadlane_core::tools::Tier::Read,
+                safe_to_repeat: true,
+            })
+        }
+
+        async fn execute(
+            &self,
+            _: &threadlane_core::tools::ToolContext,
+            _: &str,
+            _: serde_json::Value,
+        ) -> Result<serde_json::Value, threadlane_core::tools::ToolError> {
+            tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+            Ok(json!({"read": "completed"}))
+        }
+    }
 
     #[tokio::test]
     async fn remote_worker_is_admitted_placed_and_fenced() {
@@ -316,7 +392,7 @@ mod tests {
         let hub = crate::Hub::open(DataDir::new(dir.path()), HubConfig::default())
             .await
             .unwrap();
-        let core = hub.core().await.unwrap();
+        let core = hub.core().await.unwrap().with_tools(Arc::new(SlowTools));
         let api = core.api();
         api.org(OrgRequest::CreateProject {
             name: "Bench".into(),
@@ -463,6 +539,30 @@ mod tests {
         );
         let replacement = worker.request_work().await.unwrap().unwrap();
         assert!(replacement.epoch > lease.epoch);
+        let Begin::Run(run) = worker.begin_run(&replacement).await.unwrap() else {
+            panic!("expected fixture run")
+        };
+        let args = json!({"path":"project/instructions.md"});
+        let (slow, renewed) = tokio::join!(
+            worker.call_tool(
+                &replacement,
+                run.run_id,
+                Some("slow-fixture"),
+                "memory_view",
+                &args
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(8500)).await;
+                worker.heartbeat(&report, &[replacement]).await
+            }
+        );
+        assert_eq!(slow.unwrap(), json!({"read": "completed"}));
+        assert_eq!(
+            renewed.unwrap().len(),
+            1,
+            "heartbeat is not interrupted by a slow action"
+        );
+
         let cutoff = core
             .db()
             .machine(machine.id)
@@ -498,6 +598,41 @@ mod enrollment_tests {
         store::OrgStore as _,
     };
     use threadlane_transport_iroh::{SecretKey, hub_addr, hub_endpoint, join, serve_with_runners};
+
+    #[tokio::test]
+    async fn configured_identity_conflicts_are_rejected_before_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(DataDir::new(tmp.path()), HubConfig::default())
+            .await
+            .unwrap();
+        let hub_key = SecretKey::generate().public();
+        let core = hub
+            .core()
+            .await
+            .unwrap()
+            .with_iroh(EndpointAddr::new(hub_key));
+        let fresh = SecretKey::generate().public();
+        let workers = [
+            RemoteWorkerConfig {
+                name: "First".into(),
+                public_key: fresh.to_string(),
+                project: "Alpha".into(),
+            },
+            RemoteWorkerConfig {
+                name: "Second".into(),
+                public_key: hub_key.to_string(),
+                project: "Beta".into(),
+            },
+        ];
+        assert!(Routes::register(&core, &workers).await.is_err());
+        assert!(
+            core.db()
+                .machine_by_endpoint(&format!("runner:{fresh}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn enrollment_is_worker_only_single_use_persistent_and_revocable() {
@@ -554,7 +689,7 @@ mod enrollment_tests {
                 panic!("worker code expected");
             };
             assert!(code.starts_with("tlw1-"));
-            code.replacen("tlw1-", "tl1-", 1).parse().unwrap()
+            JoinCode::parse_worker(&code).unwrap()
         }
         let old = issue(api.as_ref(), project).await;
         let active = issue(api.as_ref(), project).await;
@@ -577,7 +712,18 @@ mod enrollment_tests {
             join_worker(worker.clone(), &client_code).await.is_err(),
             "desktop code cannot admit a worker"
         );
+        // Simulate a process that saved the hub identity and lost the reply
+        // after the hub committed the redemption.
+        let pending_dir = DataDir::new(tmp.path().join("pending-worker"));
+        std::fs::create_dir_all(pending_dir.root()).unwrap();
+        SavedHub {
+            key: hub_key.to_string(),
+            addresses: vec![address],
+        }
+        .persist_pending(&pending_dir)
+        .unwrap();
         join_worker(worker.clone(), &active).await.unwrap();
+        assert!(!pending_dir.root().join(SAVED_HUB).exists());
         assert!(
             join_worker(SecretKey::generate(), &active).await.is_err(),
             "an invite cannot be used by a second host"
@@ -591,6 +737,14 @@ mod enrollment_tests {
             .await
             .unwrap();
         assert_eq!(remote.max_parallel().await.unwrap(), Some(1));
+        let saved = SavedHub::read(&pending_dir.root().join(PENDING_HUB)).unwrap();
+        let recovered = RemoteRunnerLink::for_hub(worker.clone(), saved.endpoint().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(recovered.max_parallel().await.unwrap(), Some(1));
+        promote_enrollment(&pending_dir).unwrap();
+        assert!(pending_dir.root().join(SAVED_HUB).exists());
+        assert!(!pending_dir.root().join(PENDING_HUB).exists());
         let restarted_core = hub.core().await.unwrap();
         let new_routes = Routes::register(&restarted_core, &[]).await.unwrap();
         assert!(
@@ -608,6 +762,14 @@ mod enrollment_tests {
             "existing connection honors removal"
         );
         assert_eq!(core.db().project_worker(project).await.unwrap(), None);
+        assert!(
+            join_worker(SecretKey::generate(), &active).await.is_err(),
+            "a consumed code stays invalid even after removal"
+        );
+        let fresh = issue(api.as_ref(), project).await;
+        let error = join_worker(worker.clone(), &fresh).await.unwrap_err();
+        assert!(error.to_string().contains("fresh worker data directory"));
+        join_worker(SecretKey::generate(), &fresh).await.unwrap();
         let _ = stop.send(());
         task.await.unwrap();
     }

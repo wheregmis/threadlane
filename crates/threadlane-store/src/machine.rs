@@ -17,13 +17,25 @@ use crate::row::{Cols, json_text, opt_ts, params};
 const MACHINE_FIELDS: &str = "id, name, endpoint_id, is_hub, trust, status, last_seen,
     capabilities, backends, gh_login, COALESCE(slot_limit, max_parallel), load";
 
+const APP_PAIRING: &str =
+    "EXISTS (SELECT 1 FROM paired_workers w WHERE w.machine_id = machines.id)";
+
 fn decode_machine(row: &Row) -> StoreResult<Machine> {
+    decode_machine_with_pairing(row, false)
+}
+
+fn decode_listed_machine(row: &Row) -> StoreResult<Machine> {
+    decode_machine_with_pairing(row, Cols(row).bool(12)?)
+}
+
+fn decode_machine_with_pairing(row: &Row, app_paired: bool) -> StoreResult<Machine> {
     let c = Cols(row);
     Ok(Machine {
         id: c.id(0)?,
         name: c.text(1)?,
         endpoint_id: c.text(2)?,
         is_hub: c.bool(3)?,
+        app_paired,
         trust: c.parse(4)?,
         status: c.parse(5)?,
         last_seen: c.opt_ts(6)?,
@@ -112,9 +124,9 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_opt(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS} FROM machines WHERE id = ?1"),
+            &format!("SELECT {MACHINE_FIELDS}, {APP_PAIRING} FROM machines WHERE id = ?1"),
             params![id.get()],
-            decode_machine,
+            decode_listed_machine,
         )
         .await
     }
@@ -123,9 +135,9 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_opt(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS} FROM machines WHERE endpoint_id = ?1"),
+            &format!("SELECT {MACHINE_FIELDS}, {APP_PAIRING} FROM machines WHERE endpoint_id = ?1"),
             params![endpoint_id],
-            decode_machine,
+            decode_listed_machine,
         )
         .await
     }
@@ -134,9 +146,9 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_all(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS} FROM machines ORDER BY id"),
+            &format!("SELECT {MACHINE_FIELDS}, {APP_PAIRING} FROM machines ORDER BY id"),
             (),
-            decode_machine,
+            decode_listed_machine,
         )
         .await
     }
@@ -344,6 +356,17 @@ impl HubDb {
             return Err(StoreError::Conflict(
                 "Key already belongs to a client".into(),
             ));
+        }
+        if query_one(
+            conn,
+            "SELECT EXISTS (SELECT 1 FROM machines WHERE endpoint_id = ?1)",
+            params![endpoint],
+            |r| Cols(r).bool(0),
+        )
+        .await?
+        {
+            return Err(StoreError::Invalid(
+                "This worker key has already been registered. If the machine was removed, use a fresh worker data directory.".to_owned()));
         }
         let Some((project, name)) = query_opt(
             conn,

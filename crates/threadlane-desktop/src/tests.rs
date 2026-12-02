@@ -2093,6 +2093,7 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         name: format!("machine-{id}"),
         endpoint_id: String::new(),
         is_hub: id == 1,
+        app_paired: false,
         trust: MachineTrust::Trusted,
         status,
         last_seen: None,
@@ -3747,6 +3748,7 @@ async fn settings_show_what_each_hub_reports_and_how_it_is_reached() {
     let work = FakeHub::new("Work", Vec::new());
     work.machines.lock().expect("lock").push(Machine {
         is_hub: true,
+        app_paired: false,
         name: "studio".to_owned(),
         ..machine(9, MachineStatus::Online)
     });

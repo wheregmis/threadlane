@@ -508,6 +508,7 @@ struct Desktop {
     join_code: Entity<InputState>,
     enroll_space: Option<String>,
     worker_code: Option<(String, threadlane_client::IssuedCode)>,
+    worker_code_pending: bool,
     /// Where a newly paired space's feed goes.
     shown: mpsc::UnboundedSender<SpaceFeedItem>,
     /// Text to put in the memory editor at the next render.
@@ -882,6 +883,7 @@ impl Desktop {
             join_code,
             enroll_space: None,
             worker_code: None,
+            worker_code_pending: false,
             shown,
             fill_editor: None,
             fill_skill_slug: None,
@@ -1837,7 +1839,7 @@ impl Desktop {
         self.run(
             async move { core.read().await.revoke_worker(&space, machine).await },
             |this, result, cx| match result {
-                Ok(()) => this.load_screen(cx),
+                Ok(()) => this.refresh(cx),
                 Err(error) => this.state.report(Activity::Failed(describe(&error))),
             },
             cx,
@@ -1851,13 +1853,24 @@ impl Desktop {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        if self.worker_code_pending {
+            return;
+        }
+        self.worker_code_pending = true;
+        let active_space = space.clone();
         let core = Arc::clone(&self.core);
         self.worker_code = None;
         self.run(
             async move { core.read().await.worker_code(&space, project).await },
-            move |this, issued, _| match issued {
-                Ok(code) => this.worker_code = Some((title, code)),
-                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            move |this, issued, _| {
+                this.worker_code_pending = false;
+                match issued {
+                    Ok(code) if this.enroll_space.as_ref() == Some(&active_space) => {
+                        this.worker_code = Some((title, code))
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.state.report(Activity::Failed(describe(&error))),
+                }
             },
             cx,
         );

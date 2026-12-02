@@ -228,9 +228,6 @@ impl Hub {
             iroh.enabled || self.config.remote_workers.is_empty(),
             "remote workers require the iroh listener"
         );
-        let routes =
-            crate::remote_runner::Routes::register(&core, &self.config.remote_workers).await?;
-        let worker_gate = routes.gate(&core);
         let endpoint = if iroh.enabled {
             let key_file = self.data_dir.key();
             let secret = threadlane_transport_iroh::load_or_create_key(&key_file)
@@ -240,11 +237,16 @@ impl Hub {
                     .await?;
             core = core.with_iroh(threadlane_transport_iroh::hub_addr(&endpoint));
             tracing::info!(id = %endpoint.id(), addrs = ?endpoint.bound_sockets(), "serving iroh");
-            print_first_join_code(&core).await?;
             Some(endpoint)
         } else {
             None
         };
+        let routes =
+            crate::remote_runner::Routes::register(&core, &self.config.remote_workers).await?;
+        let worker_gate = routes.gate(&core);
+        if endpoint.is_some() {
+            print_first_join_code(&core).await?;
+        }
         let (stop, stopped) = watch::channel(false);
         let socket = self.data_dir.socket();
         let mut api = ClientApi::new(core.clone());

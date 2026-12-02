@@ -11,13 +11,20 @@ use threadlane_core::{
     time::Timestamp,
     tools::ToolError,
 };
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    task::JoinSet,
+};
 
 use super::{Connection, Endpoint, EndpointAddr, EndpointId, NOT_ADMITTED, SecretKey, VarInt};
 
 pub(super) const RUNNER_ALPN: &[u8] = b"threadlane/runner/1";
 const MAX_FRAME: usize = 32 * 1024 * 1024;
-const RPC_TIMEOUT: Duration = Duration::from_secs(8);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+// Begin and Tool can invoke the hub's model-backed permission classifier
+// (30s) and its subsequent gated operation.
+const ACTION_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+static ACCEPTED_ACTIONS: Semaphore = Semaphore::const_new(64);
 const MESSAGE_WAIT: Duration = Duration::from_secs(4);
 
 /// Resolves the authenticated worker key to its own hub link and nothing else.
@@ -80,6 +87,34 @@ wire! {
     Release => release(lease: Lease => ref) -> ();
 }
 
+impl Request {
+    fn is_action(&self) -> bool {
+        matches!(self, Self::Tool { .. } | Self::Begin { .. })
+    }
+
+    fn saturated_reply(&self) -> serde_json::Result<Vec<u8>> {
+        let message = "hub is busy processing worker actions";
+        match self {
+            Self::Tool { .. } => {
+                serde_json::to_vec(&Err::<Value, _>(ToolError::Failed(message.into())))
+            }
+            _ => serde_json::to_vec(&Err::<Begin, _>(LinkError::Rejected(message.into()))),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProtocolError {
+    runner_error: String,
+}
+
+fn protocol_error(message: &str) -> Vec<u8> {
+    serde_json::to_vec(&ProtocolError {
+        runner_error: message.into(),
+    })
+    .expect("a string is always JSON-serializable")
+}
+
 pub(super) async fn serve(connection: Connection, gate: Arc<dyn RunnerGate>) {
     let key = connection.remote_id();
     let Some(link) = gate.runner(key).await else {
@@ -87,6 +122,7 @@ pub(super) async fn serve(connection: Connection, gate: Arc<dyn RunnerGate>) {
         return;
     };
     let mut streams = JoinSet::new();
+    let per_worker = Arc::new(Semaphore::new(8));
     loop {
         tokio::select! {
             stream = connection.accept_bi(), if streams.len() < 32 => {
@@ -94,22 +130,39 @@ pub(super) async fn serve(connection: Connection, gate: Arc<dyn RunnerGate>) {
                 let link = Arc::clone(&link);
                 let gate = gate.clone();
                 let connection = connection.clone();
+                let per_worker = per_worker.clone();
                 streams.spawn(async move {
-                    let answer = async {
-                        let data = super::read_message(recv, MAX_FRAME).await.ok()?;
-                        if !gate.is_allowed(key).await {
-                            connection.close(VarInt::from_u32(NOT_ADMITTED), b"runner revoked");
-                            return None;
+                    let frame = tokio::time::timeout(FRAME_TIMEOUT, super::read_message(recv, MAX_FRAME)).await;
+                    if !gate.is_allowed(key).await {
+                        connection.close(VarInt::from_u32(NOT_ADMITTED), b"runner revoked");
+                        return;
+                    }
+                    let request = frame.ok().and_then(Result::ok).and_then(|data| serde_json::from_slice::<Request>(&data).ok());
+                    let result = match request {
+                        None => protocol_error("Unreadable or oversized runner request. Check that the hub and worker builds match."),
+                        Some(request) if request.is_action() => {
+                            match (ACCEPTED_ACTIONS.try_acquire(), per_worker.try_acquire_owned()) {
+                                (Ok(global), Ok(local)) => tokio::spawn(async move {
+                                    // Disconnecting does not cancel admitted gated actions or
+                                    // interrupt durable outcome recording.
+                                    let _permits = (global, local);
+                                    dispatch(link.as_ref(), request).await
+                                }).await.ok().and_then(Result::ok)
+                                    .unwrap_or_else(|| protocol_error("Hub failed to encode this action's reply.")),
+                                _ => request.saturated_reply().unwrap_or_else(|_| protocol_error("Hub is busy processing worker actions.")),
+                            }
                         }
-                        let request = serde_json::from_slice(&data).ok()?;
-                        let result = dispatch(link.as_ref(), request).await.ok()?;
-                        if result.len() > MAX_FRAME {
-                            return None;
-                        }
-                        send.write_all(&result).await.ok()?;
-                        send.finish().ok()
+                        Some(request) => match tokio::time::timeout(FRAME_TIMEOUT, dispatch(link.as_ref(), request)).await {
+                            Ok(Ok(result)) => result,
+                            Ok(Err(_)) => protocol_error("Hub failed to encode this runner reply."),
+                            Err(_) => protocol_error("Hub did not finish this runner request in time."),
+                        },
                     };
-                    let _ = tokio::time::timeout(RPC_TIMEOUT, answer).await;
+                    let frame = if result.len() <= MAX_FRAME { result } else { protocol_error("Hub response exceeds the worker protocol limit.") };
+                    let _ = tokio::time::timeout(FRAME_TIMEOUT, async {
+                        send.write_all(&frame).await.ok()?;
+                        send.finish().ok()
+                    }).await;
                 });
             }
             Some(_) = streams.join_next(), if !streams.is_empty() => {}
@@ -155,12 +208,12 @@ impl RemoteRunnerLink {
     }
 
     async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T, LinkError> {
+        let is_action = request.is_action();
         let request =
             serde_json::to_vec(&request).map_err(|e| LinkError::Rejected(e.to_string()))?;
         if request.len() > MAX_FRAME {
             return Err(LinkError::Rejected("runner request too large".into()));
         }
-        let mut used_connection = None;
         let exchange = async {
             let connection = {
                 let mut slot = self.connection.lock().await;
@@ -173,31 +226,37 @@ impl RemoteRunnerLink {
                 }
                 slot.as_ref().expect("connected").clone()
             };
-            used_connection = Some(connection.clone());
-            let (mut send, recv) = connection
-                .open_bi()
-                .await
-                .map_err(|_| LinkError::Unreachable)?;
+            let (mut send, recv) = match connection.open_bi().await {
+                Ok(stream) => stream,
+                Err(_) => {
+                    connection.close(VarInt::from_u32(0), b"runner connection interrupted");
+                    return Err(LinkError::Unreachable);
+                }
+            };
             send.write_all(&request)
                 .await
                 .map_err(|_| LinkError::Unreachable)?;
             send.finish().map_err(|_| LinkError::Unreachable)?;
-            let answer = super::read_message(recv, MAX_FRAME)
-                .await
-                .map_err(|_| LinkError::Unreachable)?;
-            serde_json::from_slice(&answer).map_err(|e| LinkError::Rejected(e.to_string()))
+            Ok::<_, LinkError>(recv)
         };
-        let result = tokio::time::timeout(RPC_TIMEOUT, exchange)
+        let recv = tokio::time::timeout(FRAME_TIMEOUT, exchange)
             .await
-            .unwrap_or(Err(LinkError::Unreachable));
-        if matches!(result, Err(LinkError::Unreachable))
-            && let Some(connection) = used_connection
-        {
-            // Discard only this transport session. A later poll can redial.
-            // Never replay this call: its write may have reached the hub.
-            connection.close(VarInt::from_u32(0), b"runner RPC interrupted");
+            .map_err(|_| LinkError::Unreachable)??;
+        let deadline = if is_action {
+            ACTION_REPLY_TIMEOUT
+        } else {
+            FRAME_TIMEOUT
+        };
+        // Dropping this timed-out stream does not stop healthy adjacent calls.
+        // Do not replay it; its mutation may already have reached the hub.
+        let answer = tokio::time::timeout(deadline, super::read_message(recv, MAX_FRAME))
+            .await
+            .map_err(|_| LinkError::Unreachable)?
+            .map_err(|_| LinkError::Unreachable)?;
+        if let Ok(error) = serde_json::from_slice::<ProtocolError>(&answer) {
+            return Err(LinkError::Rejected(error.runner_error));
         }
-        result
+        serde_json::from_slice(&answer).map_err(|e| LinkError::Rejected(e.to_string()))
     }
 }
 
@@ -290,7 +349,10 @@ impl HubLink for RemoteRunnerLink {
             args: args.clone(),
         })
         .await
-        .map_err(|_| ToolError::HubUnreachable)?
+        .map_err(|error| match error {
+            LinkError::Unreachable => ToolError::HubUnreachable,
+            other => ToolError::Failed(other.to_string()),
+        })?
     }
     async fn complete(
         &self,

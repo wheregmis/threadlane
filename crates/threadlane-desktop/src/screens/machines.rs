@@ -354,6 +354,7 @@ impl Desktop {
                             .small()
                             .outline()
                             .label(format!("Create worker code for {project_name}"))
+                            .disabled(self.worker_code_pending)
                             .tab_stop(true)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.issue_worker_code(
@@ -377,8 +378,9 @@ impl Desktop {
                         .find(|p| &p.name == project)
                         .map_or(String::from("project"), |p| p.id.to_string());
                     let hub_short = namespace.chars().take(8).collect::<String>();
+                    let invitation = code.expires_at.as_millis();
                     let command = format!(
-                        "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{project_id} worker-join"
+                        "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{project_id}-{invitation} worker-join"
                     );
                     let copied_command = command.clone();
                     form = form.child(meta(format!("On the other computer, run this command and then paste the worker code. Expires at {}.", when.time(code.expires_at)), cx))
@@ -407,9 +409,7 @@ impl Desktop {
                     space: space.name.clone(),
                     machine: machine.id,
                 };
-                let remove = if machine.endpoint_id.starts_with("runner:")
-                    && machine.status != MachineStatus::Revoked
-                {
+                let remove = if machine.app_paired && machine.status != MachineStatus::Revoked {
                     let action = Consequence::RevokeWorker(
                         space.name.clone(),
                         machine.id,

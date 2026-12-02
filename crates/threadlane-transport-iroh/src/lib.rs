@@ -226,7 +226,31 @@ impl JoinCode {
         let secret = SecretKey::generate().to_bytes();
         Self { hub, secret }
     }
+
+    /// Encode a worker invitation which is intentionally not a client code.
+    #[must_use]
+    pub fn worker_code(&self) -> String {
+        self.format_with_prefix(WORKER_CODE_PREFIX)
+    }
+
+    /// Decode a worker invitation without accepting a desktop-client code.
+    pub fn parse_worker(code: &str) -> Result<Self, String> {
+        Self::parse_with_prefix(code, WORKER_CODE_PREFIX)
+    }
+
+    fn format_with_prefix(&self, prefix: &str) -> String {
+        let addrs: Vec<String> = self.hub.ip_addrs().map(ToString::to_string).collect();
+        format!(
+            "{prefix}-{}-{}-{}",
+            self.hub.id,
+            hex(&self.secret),
+            addrs.join(",")
+        )
+    }
 }
+
+const CLIENT_CODE_PREFIX: &str = "tl1";
+const WORKER_CODE_PREFIX: &str = "tlw1";
 
 impl fmt::Debug for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -238,14 +262,7 @@ impl fmt::Debug for JoinCode {
 
 impl fmt::Display for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let addrs: Vec<String> = self.hub.ip_addrs().map(ToString::to_string).collect();
-        write!(
-            f,
-            "tl1-{}-{}-{}",
-            self.hub.id,
-            hex(&self.secret),
-            addrs.join(",")
-        )
+        f.write_str(&self.format_with_prefix(CLIENT_CODE_PREFIX))
     }
 }
 
@@ -253,9 +270,15 @@ impl FromStr for JoinCode {
     type Err = String;
 
     fn from_str(code: &str) -> Result<Self, Self::Err> {
-        let invalid = || "not a Threadlane join code".to_owned();
+        Self::parse_with_prefix(code, CLIENT_CODE_PREFIX)
+    }
+}
+
+impl JoinCode {
+    fn parse_with_prefix(code: &str, prefix: &str) -> Result<Self, String> {
+        let invalid = || "not the requested kind of Threadlane join code".to_owned();
         let mut parts = code.trim().splitn(4, '-');
-        if parts.next() != Some("tl1") {
+        if parts.next() != Some(prefix) {
             return Err(invalid());
         }
         let id = EndpointId::from_str(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;

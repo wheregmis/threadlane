@@ -869,6 +869,9 @@ pub struct Machine {
     /// The membership's public key; its identity on the transport.
     pub endpoint_id: String,
     pub is_hub: bool,
+    /// Whether the hub recorded this worker through Add Machine.
+    #[serde(default)]
+    pub app_paired: bool,
     pub trust: MachineTrust,
     pub status: MachineStatus,
     pub last_seen: Option<Timestamp>,

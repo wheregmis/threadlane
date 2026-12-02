@@ -3169,6 +3169,9 @@ impl Desktop {
                         .label("Project team")
                         .selected(form.team)
                         .tooltip("Let the project lead coordinate enabled specialists")
+                        .accessibility_label(
+                            "Project team: Let the project lead coordinate enabled specialists",
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             let form = this.state.task_form_mut();
                             form.team = true;

@@ -552,11 +552,17 @@ impl HubCore {
         let cutoff = Timestamp::from_millis(now.as_millis().saturating_sub(
             i64::try_from(self.inner.settings.lease_ttl.as_millis()).unwrap_or(i64::MAX),
         ));
-        self.inner.db.mark_remote_workers_offline(cutoff).await?;
+        if let Err(error) = self.inner.db.mark_remote_workers_offline(cutoff).await {
+            tracing::warn!(%error, "could not update remote worker status");
+        }
+        // Release already committed above. Wake runners before optional maintenance.
+        if !expired.is_empty() {
+            self.inner.wake.wake(WakeTarget::Runners);
+        }
         // A cooldown may have ended, or the space may have run out of
         // accounts without a notice yet (a crash in between).
         self.notice_accounts().await?;
-        if !expired.is_empty() || !self.inner.db.ready_lanes(now).await?.is_empty() {
+        if expired.is_empty() && !self.inner.db.ready_lanes(now).await?.is_empty() {
             self.inner.wake.wake(WakeTarget::Runners);
         }
         // Keep the lease sweep independent of GitHub polling when there is no cleanup.

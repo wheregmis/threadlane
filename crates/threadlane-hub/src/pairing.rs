@@ -70,7 +70,7 @@ pub(crate) async fn handle(
                 .await
                 .map_err(api_error)?;
             Ok(PairingReply::JoinCode {
-                code: code.to_string().replacen("tl1-", "tlw1-", 1),
+                code: code.worker_code(),
                 expires_at,
             })
         }
@@ -166,15 +166,31 @@ impl Gate for HubGate {
         if inner.iroh.as_ref().is_none_or(|addr| addr.id == key) {
             return Err(ApiError::Invalid(NOT_VALID.into()));
         }
-        inner
+        let result = inner
             .db
             .redeem_worker_invite(
                 &secret_hash(secret),
                 &format!("runner:{key}"),
                 inner.clock.now(),
             )
-            .await
-            .map_err(|_| ApiError::Invalid(NOT_VALID.into()))
+            .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(StoreError::Conflict(_)) => {
+                tracing::info!(key = %key.fmt_short(), "refused worker invitation");
+                Err(ApiError::Invalid(NOT_VALID.into()))
+            }
+            Err(StoreError::Invalid(message)) => {
+                tracing::info!(key = %key.fmt_short(), "refused existing worker identity");
+                Err(ApiError::Invalid(message))
+            }
+            Err(error) => {
+                tracing::error!(%error, "worker enrollment failed");
+                Err(ApiError::Internal(
+                    "Worker enrollment failed on the hub.".into(),
+                ))
+            }
+        }
     }
 
     fn revocations(&self) -> watch::Receiver<u64> {
