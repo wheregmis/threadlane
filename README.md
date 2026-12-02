@@ -416,19 +416,19 @@ sets how long an account waits when the backend did not say.
 
 ## Add a worker machine
 
-Open **Machines → Add Machine** on the controlling desktop, then choose the project. On the other Mac or Linux computer, with the matching Threadlane build already installed, run:
+Open **Machines → Add Machine → Create worker code for this space** to share a worker across projects. To dedicate the worker to one project instead, select that project in Add Machine. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
 
 ```sh
 threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-join
 ```
 
-Paste the one-time worker code at the prompt. The worker appears in the same space and uses its own local coding-CLI logins; the code does not grant desktop access. The new code lasts ten minutes, and making another for the same project invalidates the previous one. Use a different worker data directory for each enrollment. To reconnect without a new code:
+Paste the one-time worker code at the prompt. The worker appears in the same space and uses its own local coding-CLI logins; the code does not grant desktop access. A code lasts ten minutes. Making a new code for the same enrollment scope replaces the previous code, not workers already enrolled. Use a different worker data directory for each enrollment. To reconnect without a new code:
 
 ```sh
 threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-run
 ```
 
-Both computers need to reach each other on the private network. The chosen project has one worker in this version. New tasks in that project go to the worker; project lead chat stays on the hub. Previously assigned work and reviews remain on their original host. A disconnect does not move unshipped work to another machine. To remove an app-paired worker use Machines; new tasks can run on the hub again, but existing worker-owned worktrees must be recovered separately.
+Both computers need to reach each other on the private network. New tasks in unpinned projects go to the first eligible machine to claim them: the hub or a worker pooled for the space. A pooled worker needs a compatible, logged-in coding CLI, a free run slot, and a GitHub CLI login for repository-backed tasks. It uses its own Git and SSH credentials; repository-specific access is verified by checkout, not by enrollment. Lead conversations stay on the hub. Explicit project pins stay in effect, and previously assigned work and reviews stay on their original hosts. Disconnecting or removing a worker does not move its unshipped worktrees. To remove an app-paired worker, use Machines.
 
 For manually configured installations, the `worker-key` and explicit-address `worker` commands still work with `[[remote_workers]]` in the hub config.
 

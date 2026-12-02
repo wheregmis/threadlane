@@ -624,7 +624,16 @@ impl InboxStore for HubDb {
         } else {
             false
         };
-        if live || unavailable || wrong_workspace || assigned_elsewhere {
+        // Revoke or disconnect can race the link's initial placement lookup.
+        let network_offline = query_one(
+            tx.conn(),
+            "SELECT endpoint_id LIKE 'runner:%' AND status != 'online'
+             FROM machines WHERE id = ?1",
+            params![machine_id.get()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if live || unavailable || wrong_workspace || assigned_elsewhere || network_offline {
             tx.rollback().await?;
             return Ok(None);
         }

@@ -74,6 +74,22 @@ pub(crate) async fn handle(
                 expires_at,
             })
         }
+        PairingRequest::IssueSpaceWorkerCode => {
+            let addr = inner.iroh.clone().ok_or_else(|| {
+                ApiError::Invalid("This hub is not reachable over the network.".into())
+            })?;
+            let code = JoinCode::new(addr);
+            let expires_at = inner.clock.now() + JOIN_CODE_TTL;
+            inner
+                .db
+                .issue_space_worker_invite(&secret_hash(&code.secret), expires_at)
+                .await
+                .map_err(api_error)?;
+            Ok(PairingReply::JoinCode {
+                code: code.worker_code(),
+                expires_at,
+            })
+        }
         PairingRequest::RevokeWorker { machine } => {
             inner
                 .db

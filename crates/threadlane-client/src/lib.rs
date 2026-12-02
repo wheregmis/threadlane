@@ -1680,16 +1680,17 @@ impl ClientCore {
         }
     }
 
-    /// Issue a one-time worker code for a project.
+    /// Issue a one-time worker code for a project, or for the entire space.
     pub async fn worker_code(
         &self,
         space: &str,
-        project: threadlane_core::ids::ProjectId,
+        project: Option<threadlane_core::ids::ProjectId>,
     ) -> Result<IssuedCode, ClientError> {
-        match self
-            .pairing(Some(space), PairingRequest::IssueWorkerCode { project })
-            .await?
-        {
+        let request = match project {
+            Some(project) => PairingRequest::IssueWorkerCode { project },
+            None => PairingRequest::IssueSpaceWorkerCode,
+        };
+        match self.pairing(Some(space), request).await? {
             (space, PairingReply::JoinCode { code, expires_at }) => Ok(IssuedCode {
                 space,
                 code,

@@ -17,8 +17,8 @@ use crate::row::{Cols, json_text, opt_ts, params};
 const MACHINE_FIELDS: &str = "id, name, endpoint_id, is_hub, trust, status, last_seen,
     capabilities, backends, gh_login, COALESCE(slot_limit, max_parallel), load";
 
-const APP_PAIRING: &str =
-    "EXISTS (SELECT 1 FROM paired_workers w WHERE w.machine_id = machines.id)";
+const APP_PAIRING: &str = "EXISTS (SELECT 1 FROM paired_workers w WHERE w.machine_id = machines.id)
+     OR EXISTS (SELECT 1 FROM space_workers w WHERE w.machine_id = machines.id)";
 
 fn decode_machine(row: &Row) -> StoreResult<Machine> {
     decode_machine_with_pairing(row, false)
@@ -333,6 +333,24 @@ impl HubDb {
         tx.commit().await
     }
 
+    /// Issues one pool invitation; a replacement does not affect project invitations.
+    pub async fn issue_space_worker_invite(
+        &self,
+        hash: &str,
+        expires: Timestamp,
+    ) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        exec(conn, "DELETE FROM space_worker_invites", ()).await?;
+        exec(
+            conn,
+            "INSERT INTO space_worker_invites (secret_hash, expires_at) VALUES (?1, ?2)",
+            params![hash, expires.as_millis()],
+        )
+        .await?;
+        tx.commit().await
+    }
+
     /// Consumes the single-use invite and admits its worker as one transaction.
     pub async fn redeem_worker_invite(
         &self,
@@ -368,7 +386,7 @@ impl HubDb {
             return Err(StoreError::Invalid(
                 "This worker key has already been registered. If the machine was removed, use a fresh worker data directory.".to_owned()));
         }
-        let Some((project, name)) = query_opt(
+        let project = query_opt(
             conn,
             "SELECT p.id, p.name FROM worker_invites i JOIN projects p ON p.id = i.project_id
              WHERE i.secret_hash = ?1 AND i.expires_at > ?2 AND p.archived_at IS NULL
@@ -379,33 +397,64 @@ impl HubDb {
                 Ok((c.i64(0)?, c.text(1)?))
             },
         )
-        .await?
-        else {
+        .await?;
+        let pool = project.is_none()
+            && query_opt(
+                conn,
+                "SELECT 1 FROM space_worker_invites WHERE secret_hash = ?1 AND expires_at > ?2",
+                params![hash, now.as_millis()],
+                |row| Cols(row).i64(0),
+            )
+            .await?
+            .is_some();
+        if project.is_none() && !pool {
             return Err(StoreError::Conflict(
                 "Worker invitation is not valid.".into(),
             ));
+        }
+        let name = match &project {
+            Some((_, name)) => format!("{name} worker"),
+            None => format!(
+                "Space worker {}",
+                owner_key.chars().take(8).collect::<String>()
+            ),
         };
         let worker = query_one(
             conn,
             "INSERT INTO machines
             (name, endpoint_id, is_hub, trust, status, max_parallel)
             VALUES (?1, ?2, 0, 'trusted', 'offline', 1) RETURNING id",
-            params![format!("{name} worker"), endpoint],
+            params![name, endpoint],
             |row| Cols(row).i64(0),
         )
         .await?;
-        exec(
-            conn,
-            "INSERT INTO paired_workers(project_id, machine_id) VALUES (?1, ?2)",
-            params![project, worker],
-        )
-        .await?;
-        exec(
-            conn,
-            "DELETE FROM worker_invites WHERE secret_hash = ?1",
-            params![hash],
-        )
-        .await?;
+        if let Some((project, _)) = project {
+            exec(
+                conn,
+                "INSERT INTO paired_workers(project_id, machine_id) VALUES (?1, ?2)",
+                params![project, worker],
+            )
+            .await?;
+            exec(
+                conn,
+                "DELETE FROM worker_invites WHERE secret_hash = ?1",
+                params![hash],
+            )
+            .await?;
+        } else {
+            exec(
+                conn,
+                "INSERT INTO space_workers(machine_id) VALUES (?1)",
+                params![worker],
+            )
+            .await?;
+            exec(
+                conn,
+                "DELETE FROM space_worker_invites WHERE secret_hash = ?1",
+                params![hash],
+            )
+            .await?;
+        }
         tx.commit().await
     }
 
@@ -420,11 +469,23 @@ impl HubDb {
         .await
     }
 
+    /// Whether this runner can claim tasks from any unpinned project in this space.
+    pub async fn is_space_worker(&self, machine: MachineId) -> StoreResult<bool> {
+        query_one(
+            &self.db.reader()?,
+            "SELECT EXISTS (SELECT 1 FROM space_workers WHERE machine_id = ?1)",
+            params![machine.get()],
+            |r| Cols(r).bool(0),
+        )
+        .await
+    }
+
     /// Whether a network runner has been persistently added from the app.
     pub async fn is_paired_worker(&self, machine: MachineId) -> StoreResult<bool> {
         query_one(
             &self.db.reader()?,
-            "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE machine_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE machine_id = ?1)
+                   OR EXISTS (SELECT 1 FROM space_workers WHERE machine_id = ?1)",
             params![machine.get()],
             |r| Cols(r).bool(0),
         )
@@ -436,14 +497,19 @@ impl HubDb {
     pub async fn revoke_paired_worker(&self, machine: MachineId) -> StoreResult<()> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
-        if exec(
+        let scoped = exec(
             conn,
             "DELETE FROM paired_workers WHERE machine_id = ?1",
             params![machine.get()],
         )
-        .await?
-            != 1
-        {
+        .await?;
+        let pooled = exec(
+            conn,
+            "DELETE FROM space_workers WHERE machine_id = ?1",
+            params![machine.get()],
+        )
+        .await?;
+        if scoped + pooled == 0 {
             return Err(StoreError::not_found("paired worker", machine));
         }
         exec(

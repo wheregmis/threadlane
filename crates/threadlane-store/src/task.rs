@@ -1425,8 +1425,8 @@ async fn waiting_reason(
 
 /// [`BLOCKED_REASON`] if the agent working the lane has backends usable on
 /// the machine but every one of them runs on an account cooling down
-/// (Plan.md §5.4 item 4). A machine with none of them usable at all is not
-/// blocked for lack of an account; placement leaves it out.
+/// (Plan.md §5.4 item 4). When this space has a worker pool, no candidate
+/// without a compatible logged-in backend may start worktree affinity.
 async fn blocked(
     conn: &Connection,
     lane_id: LaneId,
@@ -1446,12 +1446,16 @@ async fn blocked(
     .await?;
     let backends = query_opt(
         conn,
-        "SELECT backends FROM machines WHERE id = ?1",
+        "SELECT backends, EXISTS (SELECT 1 FROM space_workers)
+         FROM machines WHERE id = ?1",
         params![machine_id.get()],
-        |row| Cols(row).json(0),
+        |row| {
+            let c = Cols(row);
+            Ok((c.json(0)?, c.bool(1)?))
+        },
     )
     .await?;
-    let (Some(preferred), Some(backends)) = (preferred, backends) else {
+    let (Some(preferred), Some((backends, has_worker_pool))) = (preferred, backends) else {
         return Ok(None);
     };
     let cooling: Vec<String> = query_all(
@@ -1463,6 +1467,11 @@ async fn blocked(
     .await?;
     let wanted = |kind: &BackendKind| preferred.is_empty() || preferred.contains(kind);
     let usable = usable_backends(&backends).iter().any(wanted);
+    if has_worker_pool && !usable {
+        return Ok(Some(
+            "Waiting for a machine with a compatible coding CLI login".into(),
+        ));
+    }
     let free = free_backends(&backends, machine_id, &cooling)
         .iter()
         .any(wanted);

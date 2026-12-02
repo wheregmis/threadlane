@@ -70,6 +70,16 @@ impl Routes {
                 core.db().admitted_key(&key.to_string()).await?.is_none(),
                 "worker key may not reuse an owner client identity"
             );
+            if let Some(machine) = core
+                .db()
+                .machine_by_endpoint(&format!("runner:{key}"))
+                .await?
+            {
+                anyhow::ensure!(
+                    !core.db().is_space_worker(machine.id).await?,
+                    "a space-pooled key cannot also be configured as a project worker"
+                );
+            }
         }
         for (key, w) in workers {
             let endpoint_id = format!("runner:{key}");
@@ -772,5 +782,290 @@ mod enrollment_tests {
         join_worker(SecretKey::generate(), &fresh).await.unwrap();
         let _ = stop.send(());
         task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_space_worker_runs_two_unpinned_projects_with_one_enrollment() {
+        use serde_json::json;
+        use threadlane_core::{
+            backend::{Probe, encode_backends},
+            client::{TaskReply, TaskRequest, UserMessage},
+            link::Begin,
+            model::{BackendKind, MachineReport, Mode},
+            store::{InboxStore as _, TaskStore as _},
+        };
+
+        let data = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(DataDir::new(data.path()), HubConfig::default())
+            .await
+            .unwrap();
+        let endpoint = hub_endpoint(
+            SecretKey::generate(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            false,
+        )
+        .await
+        .unwrap();
+        let address = endpoint.bound_sockets()[0];
+        let hub_key = endpoint.id();
+        let core = hub.core().await.unwrap().with_iroh(hub_addr(&endpoint));
+        let api = core.api();
+        api.org(OrgRequest::CreateAgent {
+            name: "Engineer".into(),
+            role: "engineer".into(),
+            instructions: String::new(),
+            backends: vec![BackendKind::Claude],
+        })
+        .await
+        .unwrap();
+        for project in ["One", "Two", "Pinned"] {
+            api.org(OrgRequest::CreateProject {
+                name: project.into(),
+                description: String::new(),
+            })
+            .await
+            .unwrap();
+            api.org(OrgRequest::SetMode {
+                project: Some(project.into()),
+                agent: "Engineer".into(),
+                mode: Some(Mode::OnRequest),
+            })
+            .await
+            .unwrap();
+        }
+        let pinned = core
+            .db()
+            .projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|project| project.name == "Pinned")
+            .unwrap()
+            .id;
+        let routes = Routes::register(&core, &[]).await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(serve_with_runners(
+            endpoint,
+            api.clone(),
+            core.gate(),
+            routes.gate(&core),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        async fn code(
+            api: &dyn threadlane_core::client::HubApi,
+            request: PairingRequest,
+        ) -> JoinCode {
+            let PairingReply::JoinCode { code, .. } = api.pairing(request).await.unwrap() else {
+                panic!("worker code expected");
+            };
+            JoinCode::parse_worker(&code).unwrap()
+        }
+        let pinned_invite = code(
+            api.as_ref(),
+            PairingRequest::IssueWorkerCode { project: pinned },
+        )
+        .await;
+        let old_pool = code(api.as_ref(), PairingRequest::IssueSpaceWorkerCode).await;
+        let pool_invite = code(api.as_ref(), PairingRequest::IssueSpaceWorkerCode).await;
+        let worker_key = SecretKey::generate();
+        assert!(join_worker(worker_key.clone(), &old_pool).await.is_err());
+        assert!(join(worker_key.clone(), &pool_invite, false).await.is_err());
+        join_worker(worker_key.clone(), &pool_invite).await.unwrap();
+        assert!(
+            join_worker(SecretKey::generate(), &pool_invite)
+                .await
+                .is_err()
+        );
+        // Rotating the pool invite never consumes an unrelated project invite.
+        join_worker(SecretKey::generate(), &pinned_invite)
+            .await
+            .unwrap();
+        assert!(core.db().project_worker(pinned).await.unwrap().is_some());
+        let worker_id = core
+            .db()
+            .machine_by_endpoint(&format!("runner:{}", worker_key.public()))
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(core.db().is_space_worker(worker_id).await.unwrap());
+        assert!(core.db().is_paired_worker(worker_id).await.unwrap());
+
+        api.org(OrgRequest::AddRepository {
+            project: Some("Two".into()),
+            name: "api".into(),
+            remote_url: "git@github.com:example/pool-fixture.git".into(),
+            default_branch: Some("main".into()),
+        })
+        .await
+        .unwrap();
+        let mut tasks = Vec::new();
+        for (name, repositories) in [
+            ("Pinned", vec![]),
+            ("One", vec![]),
+            ("Two", vec!["api".into()]),
+        ] {
+            let TaskReply::Task { task } = api
+                .tasks(TaskRequest::Create {
+                    project: Some(name.into()),
+                    title: format!("Task for {name}"),
+                    goal: "No external work; test placement only".into(),
+                    team: false,
+                    agent: "Engineer".into(),
+                    repositories,
+                    depends_on: vec![],
+                    playbooks: vec![],
+                    client_request_id: format!("pool-{name}"),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected a task")
+            };
+            tasks.push(task);
+        }
+        let worker = RemoteRunnerLink::open(worker_key.clone(), hub_key, address)
+            .await
+            .unwrap();
+        let report = |backend: BackendKind, gh_login| MachineReport {
+            capabilities: json!({"max_parallel": 1, "os": "linux"}),
+            backends: encode_backends(&[(
+                backend,
+                Probe {
+                    installed: true,
+                    version: Some("fixture".into()),
+                    logged_in: true,
+                    account_label: None,
+                },
+            )]),
+            gh_login,
+            load: 0,
+        };
+        let local = LocalLink::new(core.clone(), core.local_machine().await.unwrap())
+            .with_routes(routes.clone());
+        local
+            .hello(&report(BackendKind::Codex, true))
+            .await
+            .unwrap();
+        assert!(
+            local.request_work().await.unwrap().is_none(),
+            "an incompatible hub cannot pin pooled work first"
+        );
+        for project in [None, Some("One".to_owned())] {
+            api.send_message(&UserMessage {
+                project: project.clone(),
+                text: "Lead-only fixture; no external work".into(),
+                images: vec![],
+                task: None,
+                client_message_id: format!("pool-lead-{project:?}"),
+            })
+            .await
+            .unwrap();
+        }
+        worker
+            .hello(&report(BackendKind::Codex, false))
+            .await
+            .unwrap();
+        assert!(
+            worker.request_work().await.unwrap().is_none(),
+            "wrong CLI must not create affinity"
+        );
+        worker
+            .hello(&report(BackendKind::Claude, false))
+            .await
+            .unwrap();
+        let first = worker.request_work().await.unwrap().unwrap();
+        assert_eq!(first.machine_id, worker_id);
+        assert_eq!(first.lane_id, tasks[1].lane_id);
+        assert!(
+            worker.request_work().await.unwrap().is_none(),
+            "one active slot across the space"
+        );
+        let Begin::Run(run) = worker.begin_run(&first).await.unwrap() else {
+            panic!("first project must start")
+        };
+        assert_eq!(run.task_id, Some(tasks[1].id));
+        worker.complete(&first, run.run_id, None).await.unwrap();
+        worker.release(&first).await.unwrap();
+        assert!(
+            worker.request_work().await.unwrap().is_none(),
+            "repo-backed task requires a GitHub CLI login"
+        );
+        worker
+            .hello(&report(BackendKind::Claude, true))
+            .await
+            .unwrap();
+        let second = worker.request_work().await.unwrap().unwrap();
+        assert_eq!(second.machine_id, worker_id);
+        assert_eq!(second.lane_id, tasks[2].lane_id);
+
+        // A second eligible pool member can't take over work already bound
+        // to the first worker, even when the first worker releases the lease.
+        let spare_key = SecretKey::generate();
+        let spare_invite = code(api.as_ref(), PairingRequest::IssueSpaceWorkerCode).await;
+        join_worker(spare_key.clone(), &spare_invite).await.unwrap();
+        let spare = RemoteRunnerLink::open(spare_key, hub_key, address)
+            .await
+            .unwrap();
+        spare
+            .hello(&report(BackendKind::Claude, true))
+            .await
+            .unwrap();
+        worker.release(&second).await.unwrap();
+        assert!(spare.request_work().await.unwrap().is_none());
+        let rebound = worker.request_work().await.unwrap().unwrap();
+        assert_eq!(rebound.lane_id, tasks[2].lane_id);
+        assert!(rebound.epoch > second.epoch);
+
+        local
+            .hello(&report(BackendKind::Claude, false))
+            .await
+            .unwrap();
+        let lead = local.request_work().await.unwrap().unwrap();
+        assert_eq!(
+            core.db().lane(lead.lane_id).await.unwrap().unwrap().kind,
+            LaneKind::Lead
+        );
+        local.release(&lead).await.unwrap();
+
+        let restarted = hub.core().await.unwrap();
+        assert!(
+            Routes::register(&restarted, &[])
+                .await
+                .unwrap()
+                .gate(&restarted)
+                .unwrap()
+                .is_allowed(worker_key.public())
+                .await
+        );
+        api.pairing(PairingRequest::RevokeWorker { machine: worker_id })
+            .await
+            .unwrap();
+        assert!(worker.request_work().await.is_err());
+        assert!(
+            spare.request_work().await.unwrap().is_none(),
+            "revocation does not migrate unshipped work"
+        );
+        assert_eq!(
+            core.db()
+                .lane(tasks[2].lane_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_machine_id,
+            Some(worker_id)
+        );
+        assert!(
+            core.db()
+                .task(tasks[0].id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_machine_id
+                .is_none()
+        );
+        let _ = stop.send(());
+        serving.await.unwrap();
     }
 }

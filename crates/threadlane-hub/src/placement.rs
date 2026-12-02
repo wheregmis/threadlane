@@ -1,4 +1,4 @@
-//! Pull-based lane placement, with an explicit worker project binding.
+//! Pull-based lane placement across the hub, pinned projects, and space workers.
 
 use threadlane_core::backend::usable_backends;
 use threadlane_core::link::LinkError;
@@ -27,6 +27,12 @@ impl LocalLink {
         {
             return Ok(None);
         }
+        let pooled = !machine.is_hub
+            && inner
+                .db
+                .is_space_worker(machine.id)
+                .await
+                .map_err(link_error)?;
         let now = inner.clock.now();
         let lanes = inner.db.ready_lanes(now).await.map_err(link_error)?;
         if lanes.is_empty() {
@@ -76,7 +82,7 @@ impl LocalLink {
                     })
                     .flatten();
                 let allowed = if network_job && lane.kind == LaneKind::Task {
-                    target.map_or(machine.is_hub, |id| id == machine.id)
+                    target.map_or(machine.is_hub || pooled, |id| id == machine.id)
                 } else {
                     if network_job {
                         machine.is_hub

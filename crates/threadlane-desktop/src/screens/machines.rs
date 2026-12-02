@@ -342,9 +342,29 @@ impl Desktop {
                         }),
                 );
             if self.enroll_space.as_ref() == Some(&space.name) {
-                let mut form = v_flex().gap_2().p_4().border_t_1().border_color(border)
+                let mut form = v_flex()
+                    .gap_2()
+                    .p_4()
+                    .border_t_1()
+                    .border_color(border)
                     .child(section("Add a worker machine"))
-                    .child(meta("Choose a project. New tasks in that project will run on this worker; existing tasks stay where they started.", cx));
+                    .child(meta(
+                        "Add compute for this space. Running tasks keep their original machines.",
+                        cx,
+                    ))
+                    .child({
+                        let name = space.name.clone();
+                        button(format!("worker-space-{name}"))
+                            .small()
+                            .primary()
+                            .label("Create worker code for this space")
+                            .disabled(self.worker_code_pending)
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.issue_worker_code(name.clone(), None, "this space".into(), cx);
+                            }))
+                    })
+                    .child(meta("Or dedicate a worker to one project:", cx));
                 for project in space.projects.iter().filter(|p| !p.archived) {
                     let name = space.name.clone();
                     let project_name = project.name.clone();
@@ -359,28 +379,24 @@ impl Desktop {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.issue_worker_code(
                                     name.clone(),
-                                    project_id,
+                                    Some(project_id),
                                     project_name.clone(),
                                     cx,
                                 );
                             })),
                     );
                 }
-                if let Some((project, code)) = &self.worker_code
+                if let Some((project_id, title, code)) = &self.worker_code
                     && code.space == space.name
                     && code.expires_at > when.now
                 {
                     let secret = code.code.clone();
                     let namespace = secret.split('-').nth(1).unwrap_or_default();
-                    let project_id = space
-                        .projects
-                        .iter()
-                        .find(|p| &p.name == project)
-                        .map_or(String::from("project"), |p| p.id.to_string());
+                    let scope = project_id.map_or_else(|| "pool".to_owned(), |id| id.to_string());
                     let hub_short = namespace.chars().take(8).collect::<String>();
                     let invitation = code.expires_at.as_millis();
                     let command = format!(
-                        "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{project_id}-{invitation} worker-join"
+                        "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{scope}-{invitation} worker-join"
                     );
                     let copied_command = command.clone();
                     form = form.child(meta(format!("On the other computer, run this command and then paste the worker code. Expires at {}.", when.time(code.expires_at)), cx))
@@ -392,7 +408,7 @@ impl Desktop {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copied_command.clone()));
                             })))
                         .child(button(format!("copy-worker-code-{}",space.name))
-                            .small().outline().label(format!("Copy worker code for {project}"))
+                            .small().outline().label(format!("Copy worker code for {title}"))
                             .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(secret.clone()));
                             })));

@@ -507,7 +507,11 @@ struct Desktop {
     space_name: Entity<InputState>,
     join_code: Entity<InputState>,
     enroll_space: Option<String>,
-    worker_code: Option<(String, threadlane_client::IssuedCode)>,
+    worker_code: Option<(
+        Option<threadlane_core::ids::ProjectId>,
+        String,
+        threadlane_client::IssuedCode,
+    )>,
     worker_code_pending: bool,
     /// Where a newly paired space's feed goes.
     shown: mpsc::UnboundedSender<SpaceFeedItem>,
@@ -1849,7 +1853,7 @@ impl Desktop {
     fn issue_worker_code(
         &mut self,
         space: String,
-        project: threadlane_core::ids::ProjectId,
+        project: Option<threadlane_core::ids::ProjectId>,
         title: String,
         cx: &mut Context<Self>,
     ) {
@@ -1866,7 +1870,7 @@ impl Desktop {
                 this.worker_code_pending = false;
                 match issued {
                     Ok(code) if this.enroll_space.as_ref() == Some(&active_space) => {
-                        this.worker_code = Some((title, code))
+                        this.worker_code = Some((project, title, code))
                     }
                     Ok(_) => {}
                     Err(error) => this.state.report(Activity::Failed(describe(&error))),

@@ -619,6 +619,8 @@ pub enum PairingRequest {
     IssueJoinCode,
     /// A distinct, worker-only invite for this project's task queue.
     IssueWorkerCode { project: ProjectId },
+    /// Invite a worker which can run tasks in any unpinned project in this space.
+    IssueSpaceWorkerCode,
     /// Remove an app-enrolled worker from the project and revoke its key.
     RevokeWorker { machine: MachineId },
     /// Every admitted key, revoked ones included.
