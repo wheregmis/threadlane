@@ -216,8 +216,18 @@ impl Hub {
         updates: Option<Arc<HubUpdates>>,
     ) -> anyhow::Result<()> {
         let _awake = self.config.power.keep_awake.then(keep_awake).flatten();
-        let mut core = self.core().await?;
+        let mut core = self.core().await?.with_manual_worker_projects(
+            self.config
+                .remote_workers
+                .iter()
+                .map(|worker| worker.project.clone())
+                .collect(),
+        );
         let iroh = &self.config.iroh;
+        anyhow::ensure!(
+            iroh.enabled || self.config.remote_workers.is_empty(),
+            "remote workers require the iroh listener"
+        );
         let endpoint = if iroh.enabled {
             let key_file = self.data_dir.key();
             let secret = threadlane_transport_iroh::load_or_create_key(&key_file)
@@ -227,11 +237,16 @@ impl Hub {
                     .await?;
             core = core.with_iroh(threadlane_transport_iroh::hub_addr(&endpoint));
             tracing::info!(id = %endpoint.id(), addrs = ?endpoint.bound_sockets(), "serving iroh");
-            print_first_join_code(&core).await?;
             Some(endpoint)
         } else {
             None
         };
+        let routes =
+            crate::remote_runner::Routes::register(&core, &self.config.remote_workers).await?;
+        let worker_gate = routes.gate(&core);
+        if endpoint.is_some() {
+            print_first_join_code(&core).await?;
+        }
         let (stop, stopped) = watch::channel(false);
         let socket = self.data_dir.socket();
         let mut api = ClientApi::new(core.clone());
@@ -247,10 +262,11 @@ impl Hub {
                 },
                 async {
                     if let Some(endpoint) = endpoint {
-                        threadlane_transport_iroh::serve(
+                        threadlane_transport_iroh::serve_with_runners(
                             endpoint,
                             api.clone(),
                             core.gate(),
+                            worker_gate,
                             until_stopped(stopped.clone()),
                         )
                         .await;
@@ -277,6 +293,7 @@ impl Hub {
                         &self.config,
                         &self.data_dir,
                         Arc::clone(&self.clock),
+                        routes.clone(),
                         until_stopped(stopped.clone()),
                     )
                     .await;
@@ -364,6 +381,7 @@ async fn start_embedded_runner(
     config: &HubConfig,
     data_dir: &DataDir,
     clock: Arc<dyn Clock>,
+    routes: Arc<crate::remote_runner::Routes>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let machine = core
@@ -383,7 +401,7 @@ async fn start_embedded_runner(
         "starting the embedded runner"
     );
     let runner = Runner::new(
-        core.link(machine),
+        Arc::new(crate::link::LocalLink::new(core.clone(), machine).with_routes(routes)),
         core.inner.backends.clone(),
         core.inner
             .workspace_files

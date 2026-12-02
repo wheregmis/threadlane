@@ -506,6 +506,15 @@ struct Desktop {
     /// The Add space form's name and join code.
     space_name: Entity<InputState>,
     join_code: Entity<InputState>,
+    enroll_space: Option<String>,
+    worker_code: Option<(
+        Option<threadlane_core::ids::ProjectId>,
+        String,
+        threadlane_client::IssuedCode,
+    )>,
+    worker_code_pending: bool,
+    worker_code_error: Option<String>,
+    worker_copied: Option<&'static str>,
     /// Where a newly paired space's feed goes.
     shown: mpsc::UnboundedSender<SpaceFeedItem>,
     /// Text to put in the memory editor at the next render.
@@ -878,6 +887,11 @@ impl Desktop {
             dream_cadence,
             space_name,
             join_code,
+            enroll_space: None,
+            worker_code: None,
+            worker_code_pending: false,
+            worker_code_error: None,
+            worker_copied: None,
             shown,
             fill_editor: None,
             fill_skill_slug: None,
@@ -1826,6 +1840,56 @@ impl Desktop {
             cx,
         );
         cx.notify();
+    }
+
+    fn remove_worker(&mut self, space: String, machine: MachineId, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move { core.read().await.revoke_worker(&space, machine).await },
+            |this, result, cx| match result {
+                Ok(()) => this.refresh(cx),
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+    }
+
+    fn issue_worker_code(
+        &mut self,
+        space: String,
+        project: Option<threadlane_core::ids::ProjectId>,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.worker_code_pending {
+            return;
+        }
+        self.worker_code_pending = true;
+        let active_space = space.clone();
+        let core = Arc::clone(&self.core);
+        self.worker_code = None;
+        self.worker_code_error = None;
+        self.worker_copied = None;
+        self.run(
+            async move { core.read().await.worker_code(&space, project).await },
+            move |this, issued, _| {
+                this.worker_code_pending = false;
+                match issued {
+                    Ok(code) if this.enroll_space.as_ref() == Some(&active_space) => {
+                        this.worker_code = Some((project, title, code))
+                    }
+                    Ok(_) => {}
+                    Err(error) if this.enroll_space.as_ref() == Some(&active_space) => {
+                        this.worker_code_error = Some(format!(
+                            "Could not create a worker code. {}",
+                            describe(&error)
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            },
+            cx,
+        );
     }
 
     fn issue_code(&mut self, space: String, cx: &mut Context<Self>) {

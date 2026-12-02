@@ -361,7 +361,7 @@ impl HubTools {
     ) -> Result<Json, ToolError> {
         let call = TaskCall::parse(arguments)?;
         let (object, title, goal, priority) = (call.object, call.title, call.goal, call.priority);
-        let depends_on = match object.get("depends_on") {
+        let depends_on: Vec<TaskId> = match object.get("depends_on") {
             None | Some(Json::Null) => Vec::new(),
             Some(Json::Array(items)) => items.iter().map(task_ref).collect::<Result<_, _>>()?,
             Some(_) => return Err(invalid("depends_on must be a list of task ids")),
@@ -394,7 +394,36 @@ impl HubTools {
                     .map_err(tool_error)?
                     .ok_or_else(|| ToolError::Failed(format!("task {parent} not found")))?;
                 let repositories = named.unwrap_or_else(|| parent.repositories.clone());
-                (Some(parent.id), parent.origin, repositories)
+                let origin = if parent.origin == TaskOrigin::TeamRequest {
+                    let ceiling = self
+                        .db
+                        .effective_ceiling(context.project_id)
+                        .await
+                        .map_err(tool_error)?;
+                    let enabled = self
+                        .db
+                        .bindings(context.project_id)
+                        .await
+                        .map_err(tool_error)?
+                        .iter()
+                        .any(|binding| {
+                            binding.agent_id == agent_id
+                                && !binding.is_lead
+                                && binding.effective_mode(ceiling) != Mode::Off
+                        });
+                    if !enabled || depends_on.contains(&parent.id) {
+                        return Err(invalid(
+                            "a team child must go to an enabled specialist and cannot wait on its parent",
+                        ));
+                    }
+                    if parent.result.is_some() {
+                        return Err(invalid("the team task has already submitted a result"));
+                    }
+                    TaskOrigin::User
+                } else {
+                    parent.origin
+                };
+                (Some(parent.id), origin, repositories)
             }
             None => {
                 let events = self.db.run_events(run.id).await.map_err(tool_error)?;
@@ -864,13 +893,16 @@ impl HubTools {
         if result.get("pr_verdict").is_none()
             && !blocked
             && let Some(task_id) = context.task_id
-            && let Some(reviewer) = self.implementation_reviewer(context.project_id).await?
         {
             let task = self
                 .project_task(context, &json!(task_id.to_string()))
                 .await?;
-            // The Reviewer cannot review its own task: that finishes unreviewed.
-            if reviewer != task.agent_id {
+            // Children go through the existing implementation review. The parent
+            // is a coordination report, not another submission of their work.
+            if task.origin != TaskOrigin::TeamRequest
+                && let Some(reviewer) = self.implementation_reviewer(context.project_id).await?
+                && reviewer != task.agent_id
+            {
                 let revisions = self.review_revisions(&task, &result).await?;
                 self.db
                     .submit_for_review(
@@ -1514,7 +1546,9 @@ fn task_definitions() -> Vec<ToolDefinition> {
              Independent tasks run in parallel; give a task the ids of the tasks it must \
              wait for in depends_on. From inside a task, this creates a subtask. For work the \
              user did not ask for, they may be asked first: if the call returns \"waiting on \
-             you\", end your turn. For a full PR code review, supply pr_review so an existing verdict or assignment can be reused.",
+             you\", end your turn. For a full PR code review, supply pr_review so an existing verdict \
+             or assignment can be reused. A Team coordinator can reuse a committed verdict or its \
+             own in-progress review; an outside assignment does not replace a Team child.",
             Tier::Local,
             json!({
                 "type": "object",

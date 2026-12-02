@@ -199,6 +199,8 @@ str_enum! {
     /// Where a task came from; drives the initiative rule (Plan.md §5.2).
     pub enum TaskOrigin {
         User => "user",
+        /// A user-assigned team coordinator task, never inherited by children.
+        TeamRequest => "team_request",
         UserRoutine => "user_routine",
         Event => "event",
         Agent => "agent",
@@ -212,7 +214,10 @@ impl TaskOrigin {
     /// rule, docs/milestone-3.md §1 item 2).
     #[must_use]
     pub const fn is_requested(self) -> bool {
-        matches!(self, Self::User | Self::UserRoutine | Self::Accepted)
+        matches!(
+            self,
+            Self::User | Self::TeamRequest | Self::UserRoutine | Self::Accepted
+        )
     }
 }
 
@@ -864,6 +869,9 @@ pub struct Machine {
     /// The membership's public key; its identity on the transport.
     pub endpoint_id: String,
     pub is_hub: bool,
+    /// Whether the hub recorded this worker through Add Machine.
+    #[serde(default)]
+    pub app_paired: bool,
     pub trust: MachineTrust,
     pub status: MachineStatus,
     pub last_seen: Option<Timestamp>,
@@ -885,7 +893,7 @@ pub struct NewMachine {
 }
 
 /// What a runner reports about its machine in `hello` and `heartbeat`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineReport {
     pub capabilities: Json,
     pub backends: Json,

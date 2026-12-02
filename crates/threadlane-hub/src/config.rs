@@ -386,6 +386,15 @@ impl Default for PowerConfig {
     }
 }
 
+/// A worker identity and its initial, explicit project binding.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteWorkerConfig {
+    pub name: String,
+    pub public_key: String,
+    pub project: String,
+}
+
 /// Everything in `hub.toml`. Every table is optional.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -395,6 +404,7 @@ pub struct HubConfig {
     pub timing: TimingConfig,
     pub runs: RunsConfig,
     pub runner: RunnerTable,
+    pub remote_workers: Vec<RemoteWorkerConfig>,
     pub backends: BackendsConfig,
     pub iroh: IrohConfig,
     pub github: GithubConfig,

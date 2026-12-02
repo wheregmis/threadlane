@@ -307,6 +307,10 @@ threadlane agent add --template frontend-developer
 threadlane mode "Frontend Developer" on_request -p web
 ```
 
+### Assign a task to the project team
+
+In a project with an enabled lead and at least one specialist, choose **Tasks → New task → Assign to → Project team**. The lead owns one coordination task, delegates child tasks using the current project roster, and receives child results back in the parent timeline. It waits for open children instead of marking the parent complete. If the project has an independent Reviewer, implementation children use that existing review path; the parent records the coordination summary, not a second review. Publication still follows the configured approval rules.
+
 ### Agent skills
 
 In **Agents**, open **New agent** or edit an existing profile. Each provider's skills menu lists skills on the paired hub. Check a name to bind it, or uncheck it to remove it. An existing binding that disappears from the catalog remains removable.
@@ -409,6 +413,24 @@ When every model account the space can use has reached its usage limit, tasks
 wait as blocked instead of failing, the feed gets one notice saying when work
 should resume, and one more when it does. `[timing] usage_limit_fallback_secs`
 sets how long an account waits when the backend did not say.
+
+## Add a worker machine
+
+Open **Machines → Add Machine → This space** to share a worker across projects. To dedicate the worker to one project instead, select that project in Add Machine. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
+
+```sh
+threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-join
+```
+
+Paste the one-time worker code at the prompt. The worker appears in the same space and uses its own local coding-CLI logins; the code does not grant desktop access. A code lasts ten minutes. Making a new code for the same enrollment scope replaces the previous code, not workers already enrolled. Use a different worker data directory for each enrollment. To reconnect without a new code:
+
+```sh
+threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-run
+```
+
+Both computers need to reach each other on the private network. New tasks in unpinned projects go to the first eligible machine to claim them: the hub or a worker pooled for the space. A pooled worker needs a compatible, logged-in coding CLI, a free run slot, and a GitHub CLI login for repository-backed tasks. It uses its own Git and SSH credentials; repository-specific access is verified by checkout, not by enrollment. Lead conversations stay on the hub. Explicit project pins stay in effect, and previously assigned work and reviews stay on their original hosts. Disconnecting or removing a worker does not move its unshipped worktrees. To remove an app-paired worker, use Machines.
+
+For manually configured installations, the `worker-key` and explicit-address `worker` commands still work with `[[remote_workers]]` in the hub config.
 
 ## Desktop app
 

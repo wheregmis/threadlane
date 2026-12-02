@@ -20,6 +20,8 @@ pub struct NewTaskSpec {
     pub goal: String,
     /// An agent bound in the project and not Off.
     pub agent: String,
+    /// Assign to the project team instead of a single agent.
+    pub team: bool,
     /// Names of repositories registered in the project.
     pub repositories: Vec<String>,
     /// Tasks of the project it waits for.
@@ -71,7 +73,8 @@ impl ClientCore {
             } else {
                 spec.goal
             },
-            agent: spec.agent,
+            agent: if spec.team { String::new() } else { spec.agent },
+            team: spec.team,
             repositories: spec.repositories,
             depends_on: spec.depends_on,
             playbooks: spec.playbooks,

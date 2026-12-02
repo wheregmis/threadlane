@@ -1680,6 +1680,41 @@ impl ClientCore {
         }
     }
 
+    /// Issue a one-time worker code for a project, or for the entire space.
+    pub async fn worker_code(
+        &self,
+        space: &str,
+        project: Option<threadlane_core::ids::ProjectId>,
+    ) -> Result<IssuedCode, ClientError> {
+        let request = match project {
+            Some(project) => PairingRequest::IssueWorkerCode { project },
+            None => PairingRequest::IssueSpaceWorkerCode,
+        };
+        match self.pairing(Some(space), request).await? {
+            (space, PairingReply::JoinCode { code, expires_at }) => Ok(IssuedCode {
+                space,
+                code,
+                expires_at,
+            }),
+            (space, _) => Err(wrong_reply(&space, "worker code")),
+        }
+    }
+
+    /// Remove a paired worker, without changing existing worktree ownership.
+    pub async fn revoke_worker(
+        &self,
+        space: &str,
+        machine: threadlane_core::ids::MachineId,
+    ) -> Result<(), ClientError> {
+        match self
+            .pairing(Some(space), PairingRequest::RevokeWorker { machine })
+            .await?
+        {
+            (_, PairingReply::WorkerRevoked { machine: returned }) if returned == machine => Ok(()),
+            (space, _) => Err(wrong_reply(&space, "worker removal")),
+        }
+    }
+
     /// The keys one hub has admitted, revoked ones included. `None` means the
     /// only paired hub.
     ///

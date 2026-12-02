@@ -47,6 +47,7 @@ pub(crate) struct Inner {
     /// How clients reach this hub over iroh, for join codes; `None` while
     /// the hub does not serve iroh.
     pub(crate) iroh: Option<EndpointAddr>,
+    pub(crate) manual_worker_projects: Vec<String>,
     /// The local drivers for permission questions, in preference order.
     pub(crate) backends: Vec<Arc<dyn threadlane_core::backend::AgentBackend>>,
     /// Where the GitHub poller reads; `None` runs no poller.
@@ -160,6 +161,7 @@ impl HubCore {
                 dispatch: Arc::default(),
                 channels: vec![Arc::new(ClientChannel)],
                 iroh: None,
+                manual_worker_projects: Vec::new(),
                 github: None,
                 github_poll: Arc::default(),
                 workspaces: None,
@@ -292,6 +294,10 @@ impl HubCore {
     #[must_use]
     pub fn with_channels(self, channels: Vec<Arc<dyn ChannelAdapter>>) -> Self {
         self.map_inner(|inner| inner.channels = channels)
+    }
+
+    pub(crate) fn with_manual_worker_projects(self, projects: Vec<String>) -> Self {
+        self.map_inner(|inner| inner.manual_worker_projects = projects)
     }
 
     /// The same hub, issuing join codes that reach it at `addr` over iroh.
@@ -543,10 +549,20 @@ impl HubCore {
             .db
             .expire_leases(now, self.inner.settings.lease_ttl)
             .await?;
+        let cutoff = Timestamp::from_millis(now.as_millis().saturating_sub(
+            i64::try_from(self.inner.settings.lease_ttl.as_millis()).unwrap_or(i64::MAX),
+        ));
+        if let Err(error) = self.inner.db.mark_remote_workers_offline(cutoff).await {
+            tracing::warn!(%error, "could not update remote worker status");
+        }
+        // Release already committed above. Wake runners before optional maintenance.
+        if !expired.is_empty() {
+            self.inner.wake.wake(WakeTarget::Runners);
+        }
         // A cooldown may have ended, or the space may have run out of
         // accounts without a notice yet (a crash in between).
         self.notice_accounts().await?;
-        if !expired.is_empty() || !self.inner.db.ready_lanes(now).await?.is_empty() {
+        if expired.is_empty() && !self.inner.db.ready_lanes(now).await?.is_empty() {
             self.inner.wake.wake(WakeTarget::Runners);
         }
         // Keep the lease sweep independent of GitHub polling when there is no cleanup.

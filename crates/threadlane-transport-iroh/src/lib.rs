@@ -42,6 +42,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 
+mod runners;
+pub use runners::{RemoteRunnerLink, RunnerGate};
+
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 
 /// The client interface, for admitted keys.
@@ -49,6 +52,7 @@ pub const CLIENT_ALPN: &[u8] = b"threadlane/client/1";
 
 /// The pairing exchange, for a key presenting a join secret.
 pub const JOIN_ALPN: &[u8] = b"threadlane/join/1";
+const WORKER_JOIN_ALPN: &[u8] = b"threadlane/worker-join/1";
 
 /// The local-network service name hubs announce themselves under.
 const SERVICE_NAME: &str = "threadlane";
@@ -109,7 +113,12 @@ async fn endpoint(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     }
     if serve {
-        builder = builder.alpns(vec![CLIENT_ALPN.to_vec(), JOIN_ALPN.to_vec()]);
+        builder = builder.alpns(vec![
+            CLIENT_ALPN.to_vec(),
+            JOIN_ALPN.to_vec(),
+            WORKER_JOIN_ALPN.to_vec(),
+            runners::RUNNER_ALPN.to_vec(),
+        ]);
     }
     if local_discovery {
         // Only hubs are ever dialed (Plan.md §3.5), so only they announce.
@@ -217,7 +226,31 @@ impl JoinCode {
         let secret = SecretKey::generate().to_bytes();
         Self { hub, secret }
     }
+
+    /// Encode a worker invitation which is intentionally not a client code.
+    #[must_use]
+    pub fn worker_code(&self) -> String {
+        self.format_with_prefix(WORKER_CODE_PREFIX)
+    }
+
+    /// Decode a worker invitation without accepting a desktop-client code.
+    pub fn parse_worker(code: &str) -> Result<Self, String> {
+        Self::parse_with_prefix(code, WORKER_CODE_PREFIX)
+    }
+
+    fn format_with_prefix(&self, prefix: &str) -> String {
+        let addrs: Vec<String> = self.hub.ip_addrs().map(ToString::to_string).collect();
+        format!(
+            "{prefix}-{}-{}-{}",
+            self.hub.id,
+            hex(&self.secret),
+            addrs.join(",")
+        )
+    }
 }
+
+const CLIENT_CODE_PREFIX: &str = "tl1";
+const WORKER_CODE_PREFIX: &str = "tlw1";
 
 impl fmt::Debug for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -229,14 +262,7 @@ impl fmt::Debug for JoinCode {
 
 impl fmt::Display for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let addrs: Vec<String> = self.hub.ip_addrs().map(ToString::to_string).collect();
-        write!(
-            f,
-            "tl1-{}-{}-{}",
-            self.hub.id,
-            hex(&self.secret),
-            addrs.join(",")
-        )
+        f.write_str(&self.format_with_prefix(CLIENT_CODE_PREFIX))
     }
 }
 
@@ -244,9 +270,15 @@ impl FromStr for JoinCode {
     type Err = String;
 
     fn from_str(code: &str) -> Result<Self, Self::Err> {
-        let invalid = || "not a Threadlane join code".to_owned();
+        Self::parse_with_prefix(code, CLIENT_CODE_PREFIX)
+    }
+}
+
+impl JoinCode {
+    fn parse_with_prefix(code: &str, prefix: &str) -> Result<Self, String> {
+        let invalid = || "not the requested kind of Threadlane join code".to_owned();
         let mut parts = code.trim().splitn(4, '-');
-        if parts.next() != Some("tl1") {
+        if parts.next() != Some(prefix) {
             return Err(invalid());
         }
         let id = EndpointId::from_str(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
@@ -288,6 +320,12 @@ pub trait Gate: Send + Sync + fmt::Debug {
     async fn is_admitted(&self, key: EndpointId) -> bool;
     /// Admits `key` if `secret` belongs to an unused, unexpired join code.
     async fn join(&self, key: EndpointId, secret: &[u8; 32]) -> Result<(), ApiError>;
+    /// An invite for a worker cannot authorize any desktop access.
+    async fn join_worker(&self, _key: EndpointId, _secret: &[u8; 32]) -> Result<(), ApiError> {
+        Err(ApiError::Invalid(
+            "Worker enrollment is unavailable.".into(),
+        ))
+    }
     /// Changes whenever a key is revoked; open connections then check again.
     fn revocations(&self) -> watch::Receiver<u64>;
 }
@@ -315,7 +353,18 @@ pub async fn serve(
     gate: Arc<dyn Gate>,
     shutdown: impl Future<Output = ()> + Send,
 ) {
-    tracing::debug!(id = %endpoint.id(), "serving the client interface over iroh");
+    serve_with_runners(endpoint, api, gate, None, shutdown).await;
+}
+
+/// Serves optional worker-only connections alongside the existing client API.
+pub async fn serve_with_runners(
+    endpoint: Endpoint,
+    api: Arc<dyn HubApi>,
+    gate: Arc<dyn Gate>,
+    runners: Option<Arc<dyn RunnerGate>>,
+    shutdown: impl Future<Output = ()> + Send,
+) {
+    tracing::debug!(id = %endpoint.id(), "serving iroh clients and configured runners");
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
@@ -323,7 +372,7 @@ pub async fn serve(
             () = &mut shutdown => break,
             incoming = endpoint.accept() => match incoming {
                 Some(incoming) => {
-                    connections.spawn(serve_incoming(incoming, Arc::clone(&api), Arc::clone(&gate)));
+                    connections.spawn(serve_incoming(incoming, Arc::clone(&api), Arc::clone(&gate), runners.clone()));
                 }
                 None => break,
             },
@@ -338,6 +387,7 @@ async fn serve_incoming(
     incoming: iroh::endpoint::Incoming,
     api: Arc<dyn HubApi>,
     gate: Arc<dyn Gate>,
+    runners: Option<Arc<dyn RunnerGate>>,
 ) {
     let connecting = match incoming.accept() {
         Ok(connecting) => connecting,
@@ -358,9 +408,15 @@ async fn serve_incoming(
     if alpn == CLIENT_ALPN {
         serve_client(connection, api, gate).await;
     } else if alpn == JOIN_ALPN {
-        serve_join(connection, gate).await;
+        serve_join(connection, gate, false).await;
+    } else if alpn == WORKER_JOIN_ALPN {
+        serve_join(connection, gate, true).await;
+    } else if alpn == runners::RUNNER_ALPN
+        && let Some(gate) = runners
+    {
+        runners::serve(connection, gate).await;
     } else {
-        connection.close(VarInt::from_u32(NOT_ADMITTED), b"unknown protocol");
+        connection.close(VarInt::from_u32(NOT_ADMITTED), b"protocol not enabled");
     }
 }
 
@@ -443,7 +499,7 @@ async fn push_feed(mut send: SendStream, api: Arc<dyn HubApi>, mut after: i64) {
     }
 }
 
-async fn serve_join(connection: Connection, gate: Arc<dyn Gate>) {
+async fn serve_join(connection: Connection, gate: Arc<dyn Gate>, worker: bool) {
     let key = connection.remote_id();
     let exchange = async {
         let (mut send, recv) = connection.accept_bi().await.ok()?;
@@ -452,6 +508,7 @@ async fn serve_join(connection: Connection, gate: Arc<dyn Gate>) {
             .ok()
             .and_then(|request| unhex(&request.secret))
         {
+            Some(secret) if worker => gate.join_worker(key, &secret).await,
             Some(secret) => gate.join(key, &secret).await,
             None => Err(ApiError::Invalid("malformed join request".into())),
         };
@@ -494,11 +551,25 @@ pub async fn join(
     code: &JoinCode,
     local_discovery: bool,
 ) -> Result<(), ApiError> {
+    exchange_join(secret, code, local_discovery, JOIN_ALPN).await
+}
+
+/// Redeems a worker-only code, without granting the owner client API.
+pub async fn join_worker(secret: SecretKey, code: &JoinCode) -> Result<(), ApiError> {
+    exchange_join(secret, code, true, WORKER_JOIN_ALPN).await
+}
+
+async fn exchange_join(
+    secret: SecretKey,
+    code: &JoinCode,
+    local_discovery: bool,
+    alpn: &[u8],
+) -> Result<(), ApiError> {
     let endpoint = endpoint(secret, None, local_discovery, false)
         .await
         .map_err(|e| ApiError::Unreachable(e.to_string()))?;
     let result = async {
-        let connection = dial(&endpoint, code.hub.clone(), JOIN_ALPN).await?;
+        let connection = dial(&endpoint, code.hub.clone(), alpn).await?;
         let exchange = async {
             let (mut send, recv) = connection.open_bi().await.map_err(broken)?;
             let mut line = serde_json::to_vec(&JoinRequest {

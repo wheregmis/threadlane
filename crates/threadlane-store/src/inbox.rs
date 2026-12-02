@@ -604,7 +604,36 @@ impl InboxStore for HubDb {
             |row| Cols(row).bool(0),
         )
         .await?;
-        if live || unavailable {
+        let wrong_workspace = if lane.kind == LaneKind::Task
+            && let Some(previous) = lane.last_machine_id.filter(|id| *id != machine_id)
+        {
+            query_one(
+                tx.conn(),
+                "SELECT EXISTS (SELECT 1 FROM machines WHERE id IN (?1, ?2) AND endpoint_id LIKE 'runner:%')",
+                params![previous.get(), machine_id.get()],
+                |row| Cols(row).bool(0),
+            )
+            .await?
+        } else {
+            false
+        };
+        let assigned_elsewhere = if lane.kind == LaneKind::Task && lane.last_machine_id.is_none() {
+            query_one(tx.conn(),
+                "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = ?1 AND machine_id != ?2)",
+                params![lane.project_id.get(), machine_id.get()], |row| Cols(row).bool(0)).await?
+        } else {
+            false
+        };
+        // Revoke or disconnect can race the link's initial placement lookup.
+        let network_offline = query_one(
+            tx.conn(),
+            "SELECT endpoint_id LIKE 'runner:%' AND status != 'online'
+             FROM machines WHERE id = ?1",
+            params![machine_id.get()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if live || unavailable || wrong_workspace || assigned_elsewhere || network_offline {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -677,6 +706,21 @@ impl InboxStore for HubDb {
         let expires_at = Timestamp::from_millis(now.as_millis() + ttl_millis(ttl)?);
         let tx = self.db.begin().await?;
         check_lease(tx.conn(), lease).await?;
+        let valid = query_one(
+            tx.conn(),
+            "SELECT COALESCE(l.lease_expires_at > ?2, 0) OR m.endpoint_id NOT LIKE 'runner:%'
+             FROM lanes l JOIN machines m ON m.id = l.lease_owner WHERE l.id = ?1",
+            params![lease.lane_id.get(), now.as_millis()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if !valid {
+            return Err(StoreError::StaleLease {
+                lane_id: lease.lane_id,
+                held: lease.epoch,
+                current: lease.epoch,
+            });
+        }
         exec(
             tx.conn(),
             "UPDATE lanes SET lease_expires_at = ?1 WHERE id = ?2",

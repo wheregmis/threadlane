@@ -331,7 +331,12 @@ impl LocalLink {
             && (lane.kind == LaneKind::Lead
                 || agent.role.eq_ignore_ascii_case("reviewer")
                 || inner.settings.reviewer.as_deref() == Some(agent.name.as_str()));
-        if !dreaming && (lane.kind == LaneKind::Lead || scan) {
+        let coordinates_team = !dreaming
+            && review.is_none()
+            && task
+                .as_ref()
+                .is_some_and(|task| task.origin == threadlane_core::model::TaskOrigin::TeamRequest);
+        if !dreaming && (lane.kind == LaneKind::Lead || scan || coordinates_team) {
             let bindings = db.bindings(project.id).await.map_err(link_error)?;
             let agents = db.agents().await.map_err(link_error)?;
             let ceiling = db.effective_ceiling(project.id).await.map_err(link_error)?;
@@ -371,6 +376,8 @@ impl LocalLink {
                     _ => {}
                 }
                 drop(sent);
+            }
+            if lane.kind == LaneKind::Lead || coordinates_team {
                 let failures = db
                     .configuration_failures(project.id)
                     .await
@@ -387,8 +394,15 @@ impl LocalLink {
                         )
                     })
                     .collect();
-                prompt.push_str("\nWhen delegating in this project, choose the enabled agent whose role fits the goal. Pass its exact name to create_task. Split work across specialties when useful and record dependencies. If no specialist fits, keep the task yourself or ask for the missing capability. Each agent lists the backends it runs on, first choice first, with each one's model. An agent marked refused has a backend that rejected that model: delegate to an agent with a different backend or model, or ask the user to change it. Retry a task that failed on configuration with retry_task, optionally on another agent; the tasks waiting for it stay blocked until then. A task in review whose Reviewer failed on configuration is retried the same way, which queues its review again, optionally on another Reviewer.\nEnabled project agents: ");
+                if !coordinates_team {
+                    prompt.push_str("\nWhen delegating in this project, choose the enabled agent whose role fits the goal. Pass its exact name to create_task. Split work across specialties when useful and record dependencies. If no specialist fits, keep the task yourself or ask for the missing capability. Each agent lists the backends it runs on, first choice first, with each one's model. An agent marked refused has a backend that rejected that model: delegate to an agent with a different backend or model, or ask the user to change it. Retry a task that failed on configuration with retry_task, optionally on another agent; the tasks waiting for it stay blocked until then. A task in review whose Reviewer failed on configuration is retried the same way, which queues its review again, optionally on another Reviewer.\nEnabled project agents: ");
+                } else {
+                    prompt.push_str("\nEnabled project specialists: ");
+                }
                 prompt.push_str(&Json::Array(roster).to_string());
+            }
+            if coordinates_team {
+                prompt.push_str("\nYou coordinate this parent task for the project team. Do not implement, edit the worktree, publish, or merge as the coordinator. Use create_task with the exact name of an enabled specialist and a scoped deliverable. The tasks it creates here are child tasks. Only add dependencies between children, never a dependency on this parent. End this turn without finishing while children are working: their completion or blocker will wake this task and include their result. Rely on the project's independent reviewer for implementation work where configured. Avoid dispatching the same work again when a child is still active. Use list_tasks and the child updates to check status. If a child blocks or fails, either re-plan a distinct handoff or explain what needs the owner's action; never report unreviewed or unsuccessful work as delivered. When the end-to-end goal has been met and all children have ended, write a progress note and call finish_task with a concise evidence summary, including child IDs, test results and review, and any remaining approvals.\n");
             }
             if scan {
                 prompt.push_str("\nFor PR readiness scans, call pr_readiness for the head SHA, checks, mergeability and unresolved review threads. Merge with merge, expected_head set to the head an approved review covers; it is refused unless that head is current and green, and the user approves it. Before reading a diff or delegating a full PR review, call pr_review_status with the registered repository, number and current full head SHA. Reuse approval and route requested changes back to the original task. If a review is in progress, only its assigned task proceeds. Investigate new findings narrowly.");

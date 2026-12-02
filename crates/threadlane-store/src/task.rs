@@ -12,7 +12,7 @@ use threadlane_core::ids::{
 use threadlane_core::memory::progress_path;
 use threadlane_core::model::{
     BackendKind, EventKind, Inserted, LaneKind, Lease, NewEvent, NewTask, Run, RunStatus,
-    SessionStatus, Task, TaskStatus, Trust,
+    SessionStatus, Task, TaskOrigin, TaskStatus, Trust,
 };
 use threadlane_core::store::{StoreError, StoreResult, TaskStore, TaskUpdate};
 use threadlane_core::time::Timestamp;
@@ -23,6 +23,7 @@ use crate::HubDb;
 use crate::db::{exec, query_all, query_one, query_opt};
 use crate::inbox::{check_lease, insert_event_in};
 use crate::memory::live_in;
+use crate::pr_review::REUSED_TEAM_REVIEW;
 use crate::row::{Cols, json_text, opt_raw, params};
 use crate::task_review;
 
@@ -233,10 +234,26 @@ async fn published(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
         .any(|outcome| outcome["performed"] == true && outcome["branch"].is_string()))
 }
 
-/// Whether anything will wake the lane's sleeping task: an active timer
-/// of its own, or a published branch GitHub reports on.
-async fn will_wake(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
-    Ok(active_timer(conn, lane_id).await? || published(conn, lane_id).await?)
+/// The first child of a team parent whose result is not final.
+async fn open_team_child(conn: &Connection, task: &Task) -> StoreResult<Option<TaskId>> {
+    if task.origin != TaskOrigin::TeamRequest {
+        return Ok(None);
+    }
+    query_opt(
+        conn,
+        "SELECT id FROM tasks WHERE parent_task_id = ?1
+            AND status NOT IN ('done', 'failed', 'cancelled') ORDER BY id LIMIT 1",
+        params![task.id.get()],
+        |row| Cols(row).id(0),
+    )
+    .await
+}
+
+/// Whether anything will wake the sleeping task: a timer, GitHub, or a child.
+async fn will_wake(conn: &Connection, task: &Task) -> StoreResult<bool> {
+    Ok(open_team_child(conn, task).await?.is_some()
+        || active_timer(conn, task.lane_id).await?
+        || published(conn, task.lane_id).await?)
 }
 
 /// The number of events pending in the lane.
@@ -518,7 +535,27 @@ async fn result_key(conn: &Connection, id: TaskId) -> StoreResult<String> {
     })
 }
 
-/// Inserts a `task_result` event about `task` in its project's lead lane,
+async fn active_team_parent(conn: &Connection, task: &Task) -> StoreResult<Option<LaneId>> {
+    match task.parent_task_id {
+        Some(parent) => {
+            query_opt(
+                conn,
+                "SELECT lane_id FROM tasks WHERE id = ?1 AND project_id = ?2 AND origin = ?3
+                 AND status NOT IN ('done', 'failed', 'cancelled')",
+                params![
+                    parent.get(),
+                    task.project_id.get(),
+                    TaskOrigin::TeamRequest.as_str()
+                ],
+                |row| Cols(row).id(0),
+            )
+            .await
+        }
+        None => Ok(None),
+    }
+}
+
+/// Inserts a result event in its coordinating parent or its project's lead lane,
 /// once per `source_event_id`.
 async fn tell_lead(
     conn: &Connection,
@@ -527,13 +564,18 @@ async fn tell_lead(
     payload: Json,
     now: Timestamp,
 ) -> StoreResult<()> {
-    let lead_lane_id: LaneId = query_one(
-        conn,
-        "SELECT id FROM lanes WHERE project_id = ?1 AND kind = ?2",
-        params![task.project_id.get(), LaneKind::Lead.as_str()],
-        |row| Cols(row).id(0),
-    )
-    .await?;
+    let lead_lane_id: LaneId = match active_team_parent(conn, task).await? {
+        Some(lane) => lane,
+        None => {
+            query_one(
+                conn,
+                "SELECT id FROM lanes WHERE project_id = ?1 AND kind = ?2",
+                params![task.project_id.get(), LaneKind::Lead.as_str()],
+                |row| Cols(row).id(0),
+            )
+            .await?
+        }
+    };
     insert_event_in(
         conn,
         &NewEvent {
@@ -627,6 +669,11 @@ async fn reassign_in(
     if has_started(conn, &task).await? {
         return Err(StoreError::Conflict(format!(
             "task {id} has already started; its session stays with its agent"
+        )));
+    }
+    if task.origin == TaskOrigin::TeamRequest && task.agent_id != agent {
+        return Err(StoreError::Conflict(format!(
+            "task {id} belongs to the project team and keeps its coordinator"
         )));
     }
     if task.agent_id == agent {
@@ -936,7 +983,29 @@ pub(crate) async fn on_run_committed(
         )
         .await;
     }
-    if task.result.is_some() {
+    // A child can reopen after finish_task recorded the result. An open
+    // child needs another result; a pending result could already be from
+    // that new attempt. Neither can be covered by the submitted summary.
+    let open_child = open_team_child(conn, &task).await?;
+    let child_update = task.result.is_some()
+        && task.origin == TaskOrigin::TeamRequest
+        && query_opt(
+            conn,
+            "SELECT 1 FROM events WHERE lane_id = ?1 AND status = 'pending'
+             AND source = ?2 AND kind = ?3 LIMIT 1",
+            params![lane_id.get(), TASK_SOURCE, EventKind::TaskResult.as_str()],
+            |row| Cols(row).i64(0),
+        )
+        .await?
+        .is_some();
+    if task.result.is_some() && (open_child.is_some() || child_update) {
+        exec(
+            conn,
+            "UPDATE tasks SET result = NULL WHERE id = ?1",
+            params![task.id.get()],
+        )
+        .await?;
+    } else if task.result.is_some() {
         let wake = query_opt(
             conn,
             "SELECT 1 FROM events WHERE lane_id = ?1 AND status = 'pending' AND source = ?2 LIMIT 1",
@@ -961,7 +1030,16 @@ pub(crate) async fn on_run_committed(
         return transition(conn, &task, TaskStatus::Queued).await;
     }
     transition(conn, &task, TaskStatus::Sleeping).await?;
-    if will_wake(conn, lane_id).await? {
+    if let Some(child) = open_child {
+        exec(
+            conn,
+            "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2",
+            params![format!("Waiting for team child {child}"), task.id.get()],
+        )
+        .await?;
+        return Ok(());
+    }
+    if will_wake(conn, &task).await? {
         return Ok(());
     }
     exec(
@@ -1005,7 +1083,7 @@ async fn left_unwoken(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
         .is_none()
         && pending_decision(conn, lane_id).await?.is_none()
         && pending_events(conn, lane_id).await? == 0
-        && !will_wake(conn, lane_id).await?)
+        && !will_wake(conn, &task).await?)
 }
 
 /// [`SessionStore::fail_run`]: a running task is queued again, or fails when
@@ -1058,9 +1136,29 @@ pub(crate) async fn on_run_failed(
         exec(
             conn,
             "UPDATE tasks SET waiting_reason = ?2 WHERE id = ?1",
-            params![task.id.get(), reason],
+            params![task.id.get(), reason.as_str()],
         )
         .await?;
+        if let Some(run) = configuration
+            && active_team_parent(conn, &task).await?.is_some()
+        {
+            tell_lead(
+                conn,
+                &task,
+                format!("review-configuration:{}", run.id.get()),
+                json!({
+                    "task_id": task.id,
+                    "task": task.id.to_string(),
+                    "title": task.title,
+                    "status": TaskStatus::InReview,
+                    "blocked": true,
+                    "configuration_failure": true,
+                    "reason": reason,
+                }),
+                now,
+            )
+            .await?;
+        }
         return Ok(());
     }
     if task.status != TaskStatus::Running {
@@ -1327,8 +1425,8 @@ async fn waiting_reason(
 
 /// [`BLOCKED_REASON`] if the agent working the lane has backends usable on
 /// the machine but every one of them runs on an account cooling down
-/// (Plan.md §5.4 item 4). A machine with none of them usable at all is not
-/// blocked for lack of an account; placement leaves it out.
+/// (Plan.md §5.4 item 4). When this space has a worker pool, no candidate
+/// without a compatible logged-in backend may start worktree affinity.
 async fn blocked(
     conn: &Connection,
     lane_id: LaneId,
@@ -1348,12 +1446,16 @@ async fn blocked(
     .await?;
     let backends = query_opt(
         conn,
-        "SELECT backends FROM machines WHERE id = ?1",
+        "SELECT backends, EXISTS (SELECT 1 FROM space_workers)
+         FROM machines WHERE id = ?1",
         params![machine_id.get()],
-        |row| Cols(row).json(0),
+        |row| {
+            let c = Cols(row);
+            Ok((c.json(0)?, c.bool(1)?))
+        },
     )
     .await?;
-    let (Some(preferred), Some(backends)) = (preferred, backends) else {
+    let (Some(preferred), Some((backends, has_worker_pool))) = (preferred, backends) else {
         return Ok(None);
     };
     let cooling: Vec<String> = query_all(
@@ -1365,6 +1467,11 @@ async fn blocked(
     .await?;
     let wanted = |kind: &BackendKind| preferred.is_empty() || preferred.contains(kind);
     let usable = usable_backends(&backends).iter().any(wanted);
+    if has_worker_pool && !usable {
+        return Ok(Some(
+            "Waiting for a machine with a compatible coding CLI login".into(),
+        ));
+    }
     let free = free_backends(&backends, machine_id, &cooling)
         .iter()
         .any(wanted);
@@ -1597,6 +1704,16 @@ pub(crate) async fn insert_task_in(
         return Ok(existing);
     }
     crate::org::require_active_project(conn, task.project_id).await?;
+    if let Some(parent) = task.parent_task_id {
+        let parent = existing_task(conn, parent).await?;
+        if parent.origin == TaskOrigin::TeamRequest
+            && (parent.status != TaskStatus::Running || parent.result.is_some())
+        {
+            return Err(StoreError::Conflict(
+                "the team parent is not accepting new children".to_owned(),
+            ));
+        }
+    }
     for other in task.depends_on.iter().chain(&task.parent_task_id) {
         let project = query_opt(
             conn,
@@ -2189,6 +2306,41 @@ impl TaskStore for HubDb {
                 "task {} is {}, not running",
                 task.id, task.status
             )));
+        }
+        if task.origin == TaskOrigin::TeamRequest && result["blocked"] != true {
+            if let Some(child) = open_team_child(conn, &task).await? {
+                return Err(StoreError::Conflict(format!(
+                    "team task {} still has an open child ({child})",
+                    task.id
+                )));
+            }
+            let child_count = query_one(
+                conn,
+                "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?1",
+                params![task.id.get()],
+                |row| Cols(row).i64(0),
+            )
+            .await?;
+            if child_count == 0
+                && query_opt(
+                    conn,
+                    "SELECT 1 FROM events WHERE lane_id = ?1 AND source = ?2
+                     AND kind = ?3 AND trust = ?4 LIMIT 1",
+                    params![
+                        task.lane_id.get(),
+                        REUSED_TEAM_REVIEW,
+                        EventKind::System.as_str(),
+                        Trust::System.as_str()
+                    ],
+                    |row| Cols(row).i64(0),
+                )
+                .await?
+                .is_none()
+            {
+                return Err(StoreError::Conflict(
+                    "delegate to at least one specialist or reuse a committed PR review before finishing a team task".to_owned(),
+                ));
+            }
         }
         let progress = progress_path(task.project_id, task.id);
         if live_in(conn, &progress).await?.is_none() {

@@ -105,6 +105,8 @@ pub struct TaskForm {
     at: Option<InSpace<String>>,
     /// The agent picked.
     pub agent: Option<String>,
+    /// Whether the project lead coordinates the task.
+    pub team: bool,
     /// The repositories picked, by name.
     pub repositories: Vec<String>,
     /// The tasks picked that it waits for.
@@ -471,6 +473,19 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// Whether a project has an enabled lead and at least one specialist.
+    pub fn can_assign_project_team(&self, space: &str, project: &str) -> bool {
+        let ceiling = self.project_ceiling(space, project);
+        self.project(space, project).is_some_and(|view| {
+            let mut enabled = view
+                .bindings
+                .iter()
+                .filter(|binding| binding.effective_mode(ceiling) != Mode::Off);
+            enabled.clone().any(|binding| binding.is_lead)
+                && enabled.any(|binding| !binding.is_lead)
+        })
+    }
+
     /// The repositories of `project` in `space`, by name.
     #[must_use]
     pub fn task_repositories(&self, space: &str, project: &str) -> Vec<String> {
@@ -527,20 +542,27 @@ impl AppState {
             "" => prompt_title(goal),
             title => title.to_owned(),
         };
-        let agent = form
-            .agent
-            .clone()
-            .filter(|agent| self.task_agents(space, project).contains(agent))
-            .ok_or_else(|| "Choose the agent that does it.".to_owned())?;
+        let agent = if form.team {
+            if !self.can_assign_project_team(space, project) {
+                return Err("Turn on the lead and a specialist in Project Team.".to_owned());
+            }
+            String::new()
+        } else {
+            form.agent
+                .clone()
+                .filter(|agent| self.task_agents(space, project).contains(agent))
+                .ok_or_else(|| "Choose the agent that does it.".to_owned())?
+        };
         Ok(NewTaskSpec {
             project: Some(project.to_owned()),
             title,
             goal: goal.to_owned(),
             agent,
+            team: form.team,
             repositories: form.repositories.clone(),
             depends_on: form.depends_on.clone(),
             playbooks: form.playbooks.clone(),
-            draft_pr: form.draft_pr,
+            draft_pr: form.draft_pr && !form.team,
             request_id: None,
         })
     }

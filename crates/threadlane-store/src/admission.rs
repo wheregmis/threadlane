@@ -59,6 +59,19 @@ impl AdmissionStore for HubDb {
         now: Timestamp,
     ) -> StoreResult<AdmittedKey> {
         let tx = self.db.begin().await?;
+        if query_one(
+            tx.conn(),
+            "SELECT EXISTS (SELECT 1 FROM machines WHERE endpoint_id = ?1)",
+            params![format!("runner:{endpoint_id}")],
+            |r| Cols(r).bool(0),
+        )
+        .await?
+        {
+            return Err(StoreError::Conflict(
+                "Key already belongs to a worker".into(),
+            ));
+        }
+
         let role: Option<KeyRole> = query_opt(
             tx.conn(),
             "UPDATE join_codes SET used_at = ?1

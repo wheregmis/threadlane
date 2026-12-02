@@ -212,7 +212,7 @@ pub enum HubMessage {
 }
 
 /// Why a hub request failed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum LinkError {
     /// The hub cannot be reached right now; retry later.
@@ -228,6 +228,7 @@ pub enum LinkError {
     Rejected(String),
     /// Crash injection stopped the hub mid-call. Only an in-process hub
     /// produces this; treat it as process death and propagate it.
+    #[serde(skip)]
     #[error(transparent)]
     Killed(#[from] Killed),
 }
@@ -235,6 +236,11 @@ pub enum LinkError {
 /// The runner's view of the hub.
 #[async_trait]
 pub trait HubLink: Send + Sync + fmt::Debug {
+    /// Network workers must stop their local backend when lease renewal cannot be confirmed.
+    fn fail_closed_on_heartbeat(&self) -> bool {
+        false
+    }
+
     /// Reports capabilities and backends when the runner starts.
     async fn hello(&self, report: &MachineReport) -> Result<(), LinkError>;
 

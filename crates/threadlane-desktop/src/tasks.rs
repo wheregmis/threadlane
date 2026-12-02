@@ -363,7 +363,9 @@ impl AppState {
                                 .and_then(|result| result.get("pull_request"))
                                 .and_then(Json::as_str)
                                 .map(str::to_owned),
-                            reassign: if task.status == TaskStatus::Queued {
+                            reassign: if task.status == TaskStatus::Queued
+                                && task.origin != TaskOrigin::TeamRequest
+                            {
                                 self.task_agents(space, project)
                                     .into_iter()
                                     .filter(|agent| *agent != summary.agent)
@@ -966,6 +968,7 @@ pub fn task_details(detail: &TaskDetail, when: &When) -> TaskDetails {
 fn requested_by_label(detail: &TaskDetail) -> String {
     match detail.summary.task.origin {
         TaskOrigin::User => "You".to_owned(),
+        TaskOrigin::TeamRequest => "Project team".to_owned(),
         TaskOrigin::UserRoutine => "Your routine".to_owned(),
         TaskOrigin::Event => "Outside event".to_owned(),
         TaskOrigin::Agent => "An agent".to_owned(),
@@ -1343,6 +1346,7 @@ pub fn chips(detail: &TaskDetail, when: &When) -> Vec<String> {
 fn origin(detail: &TaskDetail) -> String {
     match detail.summary.task.origin {
         TaskOrigin::User => "Requested by you",
+        TaskOrigin::TeamRequest => "Assigned to the project team",
         TaskOrigin::UserRoutine => "From your routine",
         TaskOrigin::Event => "From an outside event",
         TaskOrigin::Agent => "Started by an agent",

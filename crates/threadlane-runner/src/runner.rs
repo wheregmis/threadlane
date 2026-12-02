@@ -1472,6 +1472,11 @@ impl Inner {
             Err(LinkError::Killed(killed)) => return Err(killed.into()),
             Err(error) => {
                 warn!(%error, "heartbeat failed");
+                if self.link.fail_closed_on_heartbeat() {
+                    for lane in &lanes {
+                        lane.signal(Stop::LeaseLost);
+                    }
+                }
                 return Ok(());
             }
         };
