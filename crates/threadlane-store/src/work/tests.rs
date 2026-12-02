@@ -186,6 +186,14 @@ async fn usage_counts_a_resumed_claude_sessions_cost_once() {
     assert_eq!(g.cost, 1.0);
     // Claude's tokens are per run, with cache reads and writes: 3 * 111 + (1 + 2 + 3).
     assert_eq!((g.tokens, g.token_reports, g.cost_reports), (339, 3, 3));
+    assert_eq!(
+        g.cache,
+        Some(CacheUsage {
+            read_tokens: 300,
+            input_tokens: 336,
+            reports: 3
+        }),
+    );
     let per_run = db.lane_run_usage(LaneId(1)).await.unwrap();
     assert_eq!(per_run[&RunId(2)].input_tokens, Some(112));
     assert_eq!(per_run[&RunId(2)].output_tokens, Some(1));
@@ -203,6 +211,14 @@ async fn usage_counts_a_resumed_codex_sessions_tokens_once() {
     .await;
     let g = usage_since(&db, 0).await;
     assert_eq!((g.tokens, g.token_reports, g.cost_reports), (440, 3, 0));
+    assert_eq!(
+        g.cache,
+        Some(CacheUsage {
+            read_tokens: 200,
+            input_tokens: 400,
+            reports: 3
+        })
+    );
     let per_run = db.lane_run_usage(LaneId(1)).await.unwrap();
     assert_eq!(
         (
@@ -223,7 +239,60 @@ async fn usage_takes_a_total_that_restarted_lower_as_is() {
         (4, 1, "codex", 40, Some(&d)),
     ])
     .await;
-    assert_eq!(usage_since(&db, 0).await.tokens, 100 + 200 + 50 + 70);
+    let g = usage_since(&db, 0).await;
+    assert_eq!(g.tokens, 100 + 200 + 50 + 70);
+    assert_eq!(
+        g.cache,
+        Some(CacheUsage {
+            read_tokens: 210,
+            input_tokens: 420,
+            reports: 4
+        })
+    );
+}
+
+#[tokio::test]
+async fn usage_cache_coverage_excludes_unknown_and_unpaired_codex_deltas() {
+    let incomplete = json!({"usage": {"input_tokens": 200, "output_tokens": 20}}).to_string();
+    let bad_delta = json!({"usage": {"input_tokens": 410, "cached_input_tokens": 390}}).to_string();
+    let (a, c, d) = (codex(100, 10), codex(300, 30), codex(400, 40));
+    let db = usage_db(&[
+        (1, 1, "codex", 10, Some(&a)),
+        (2, 1, "codex", 20, Some(&incomplete)),
+        (3, 1, "codex", 30, Some(&c)),
+        (4, 1, "codex", 40, Some(&d)),
+        (5, 1, "codex", 50, Some(&bad_delta)),
+    ])
+    .await;
+    assert_eq!(
+        usage_since(&db, 0).await.cache,
+        Some(CacheUsage {
+            read_tokens: 100,
+            input_tokens: 200,
+            reports: 2
+        })
+    );
+    assert_eq!(usage_since(&db, 50).await.cache, None);
+}
+
+#[tokio::test]
+async fn usage_cache_distinguishes_zero_from_a_missing_report() {
+    let zero = json!({"usage": {"input_tokens": 100, "cache_read_input_tokens": 0}}).to_string();
+    let unknown = json!({"usage": {"input_tokens": 90}}).to_string();
+    let db = usage_db(&[
+        (1, 1, "claude", 10, Some(&zero)),
+        (2, 1, "claude", 20, Some(&unknown)),
+    ])
+    .await;
+    assert_eq!(
+        usage_since(&db, 0).await.cache,
+        Some(CacheUsage {
+            read_tokens: 0,
+            input_tokens: 100,
+            reports: 1
+        })
+    );
+    assert_eq!(usage_since(&db, 20).await.cache, None);
 }
 
 #[tokio::test]

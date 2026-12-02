@@ -14,23 +14,26 @@ use threadlane_core::ids::{EventId, LaneId, ProjectId, SessionId, TaskId, TimerI
 use threadlane_core::model::{DecisionKind, DecisionOption, NewDecision, Task};
 use threadlane_core::store::{StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
-use threadlane_core::work::{Occurrence, OutputSource, ProjectOutput, UsageGroup};
+use threadlane_core::work::{CacheUsage, Occurrence, OutputSource, ProjectOutput, UsageGroup};
 use turso::Connection;
 
 #[cfg(test)]
 mod tests;
 
-/// CTEs ending in `run_usage(run_id,input,output,cost)`: each run's usage from its latest
+/// CTEs ending in `run_usage(run_id,input,output,cost,cache_read)`: each run's usage from its latest
 /// `finished` entry, for the runs of the sessions a preceding `scope(session_id)` CTE names.
 /// Claude reports its cost, and Codex its tokens, as running totals for the session, so those
 /// count the rise since the session's latest earlier report, or the whole value when the total
-/// restarted lower. Input includes cached input for both, as Codex already reports it.
+/// restarted lower. Codex includes cache reads in input; Claude reports new input, reads and writes
+/// as separate counts. Measure Codex cache reuse only when both ends of the input delta also report
+/// cache reads, so a missing counter can't look like a cache miss or span more runs than the input.
 const RUN_USAGE: &str = "
   reports AS (
     SELECT r.id run_id, r.session_id, r.backend,
       json_extract(j.entry,'$.usage.usage.input_tokens') input,
       json_extract(j.entry,'$.usage.usage.cache_read_input_tokens') cache_read,
       json_extract(j.entry,'$.usage.usage.cache_creation_input_tokens') cache_write,
+      json_extract(j.entry,'$.usage.usage.cached_input_tokens') cached,
       json_extract(j.entry,'$.usage.usage.output_tokens') output,
       json_extract(j.entry,'$.usage.total_cost_usd') cost
     FROM runs r JOIN journal j ON j.run_id=r.id AND j.seq=(
@@ -42,12 +45,17 @@ const RUN_USAGE: &str = "
         + CASE WHEN typeof(cache_read)='integer' AND cache_read>=0 THEN cache_read ELSE 0 END
         + CASE WHEN typeof(cache_write)='integer' AND cache_write>=0 THEN cache_write ELSE 0 END
       END input,
+      CASE
+        WHEN backend='claude' AND typeof(cache_read)='integer' AND cache_read>=0 THEN cache_read
+        WHEN backend='codex' AND typeof(cached)='integer' AND cached>=0 AND cached<=input THEN cached
+      END cache_read,
       CASE WHEN typeof(output)='integer' AND output>=0 THEN output END output,
       CASE WHEN typeof(cost) IN ('real','integer') AND cost>=0 THEN CAST(cost AS REAL) END cost
     FROM reports),
   previous AS (
     SELECT *,
       LAG(input) OVER (PARTITION BY session_id, input IS NULL ORDER BY run_id) input_before,
+      LAG(cache_read) OVER (PARTITION BY session_id, input IS NULL ORDER BY run_id) cache_before,
       LAG(output) OVER (PARTITION BY session_id, output IS NULL ORDER BY run_id) output_before,
       LAG(cost) OVER (PARTITION BY session_id, cost IS NULL ORDER BY run_id) cost_before
     FROM counts),
@@ -55,7 +63,14 @@ const RUN_USAGE: &str = "
     SELECT run_id,
       CASE WHEN backend='codex' AND input_before<=input THEN input-input_before ELSE input END input,
       CASE WHEN backend='codex' AND output_before<=output THEN output-output_before ELSE output END output,
-      CASE WHEN backend='claude' AND cost_before<=cost THEN cost-cost_before ELSE cost END cost
+      CASE WHEN backend='claude' AND cost_before<=cost THEN cost-cost_before ELSE cost END cost,
+      CASE
+        WHEN input IS NULL THEN NULL
+        WHEN backend='codex' AND input_before<=input THEN
+          CASE WHEN cache_before<=cache_read AND cache_read-cache_before<=input-input_before
+            THEN cache_read-cache_before END
+        ELSE cache_read
+      END cache_read
     FROM previous)";
 
 pub(crate) async fn needs_owner_decision(
@@ -220,13 +235,14 @@ impl HubDb {
             "WITH scope AS (SELECT session_id FROM runs WHERE started_at BETWEEN ?1 AND ?2), {RUN_USAGE},
         samples AS (
           SELECT p.name project, COALESCE(a.name,'Lead') agent, COALESCE(r.backend,'Unknown') backend,
-            l.task_id, MAX(0,COALESCE(r.ended_at,?2)-r.started_at) duration, u.input, u.output, u.cost
+            l.task_id, MAX(0,COALESCE(r.ended_at,?2)-r.started_at) duration, u.input, u.output, u.cost, u.cache_read
           FROM runs r JOIN lanes l ON l.id=r.lane_id JOIN projects p ON p.id=l.project_id
           LEFT JOIN agents a ON a.id=r.agent_id LEFT JOIN run_usage u ON u.run_id=r.id
           WHERE r.started_at BETWEEN ?1 AND ?2)
         SELECT project,agent,backend,COUNT(*),SUM(duration),SUM(COALESCE(input,0)+COALESCE(output,0)),
           COUNT(input+output),CAST(COALESCE(SUM(cost),0) AS REAL),COUNT(cost),
-          json_group_array(DISTINCT task_id)
+          json_group_array(DISTINCT task_id), COALESCE(SUM(cache_read),0),
+          COALESCE(SUM(CASE WHEN cache_read IS NOT NULL THEN input END),0), COUNT(cache_read)
         FROM samples GROUP BY project,agent,backend ORDER BY project,agent,backend"
         );
         query_all(
@@ -235,6 +251,16 @@ impl HubDb {
             params![since.as_millis(), now.as_millis()],
             |row| {
                 let c = Cols(row);
+                let cache_reports = c.i64(12)? as u64;
+                let cache = if cache_reports == 0 {
+                    None
+                } else {
+                    Some(CacheUsage {
+                        read_tokens: c.i64(10)? as u64,
+                        input_tokens: c.i64(11)? as u64,
+                        reports: cache_reports,
+                    })
+                };
                 Ok(UsageGroup {
                     project: c.text(0)?,
                     agent: c.text(1)?,
@@ -245,6 +271,7 @@ impl HubDb {
                     token_reports: c.i64(6)? as u64,
                     cost: c.real(7)?,
                     cost_reports: c.i64(8)? as u64,
+                    cache,
                     tasks: c
                         .de::<Vec<Option<TaskId>>>(9)?
                         .into_iter()
