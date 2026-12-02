@@ -2133,6 +2133,7 @@ case "$last" in
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn gh_cli_read_passes_repo_view_positionally_and_returns_stderr_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -2142,12 +2143,7 @@ case "$last" in
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"issue\" ]; then\n  printf 'not logged in\\n' >&2\n  exit 1\nfi\nprintf '{{\"name\":\"widgets\"}}\\n'\n",
             calls_file.display()
         );
-        std::fs::write(&script, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        threadlane_testkit::script::write_executable(&script, &body);
         let source = GhSource::with_gh(&script);
         let out = source
             .gh_cli_read(
