@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.1.63](https://github.com/wheregmis/threadlane/compare/v0.1.62...v0.1.63) (2026-12-02)
+
+
+### Features
+
+* add OpenCode 2 CLI backend ([35740f4](https://github.com/wheregmis/threadlane/commit/35740f4dd3b1eb975e63291cb387b7ca1bf54ecb))
+* **permissions:** coarse capability gate, Lead github_cli, and zero approval cards in Autonomous ([2790eac](https://github.com/wheregmis/threadlane/commit/2790eacdfca7a4f60f31a3dcdd09a50ded43af54))
+* **permissions:** Noop-style mode-aware hard gates and sync hub gh reads ([846b842](https://github.com/wheregmis/threadlane/commit/846b8420ab32cbf75df7e1c53d29a3c92c3fac59))
+
+
+### Bug Fixes
+
+* bound the notes review and say removed text is shown only in its preview ([e6ffaef](https://github.com/wheregmis/threadlane/commit/e6ffaeff1339a87b4901b02f50fd5cc1a304bb33))
+* count spaced paths and submodule changes when deciding a task changed nothing ([c4fb847](https://github.com/wheregmis/threadlane/commit/c4fb847252283fbdd12277c5cc552fe0f869bbeb))
+* **desktop:** populate unchanged field in task scroll benchmark fixture ([05545ae](https://github.com/wheregmis/threadlane/commit/05545ae32f3bc61be9b5e7287ed2a8c7463a0879))
+* **desktop:** preserve task scroll anchor, initial estimates, and tall decision note reveal ([3567e2a](https://github.com/wheregmis/threadlane/commit/3567e2aa7f38702e8e2278d8a6c09a39e349a7ca))
+* **desktop:** virtualize task page scrolling and isolate per-frame work ([d83973b](https://github.com/wheregmis/threadlane/commit/d83973bed4730f64ebc9c5e93ca1c67f9eaf23dd))
+* explain lease-ended runs and pause a task after repeated lease endings ([df99cd4](https://github.com/wheregmis/threadlane/commit/df99cd4ae69d6135d3dc7447d2856a66e48c6ce3))
+* explain lease-ended runs and pause a task after repeated lease endings ([03806df](https://github.com/wheregmis/threadlane/commit/03806dfe8595e93000d9a71a94126424b006f423)), closes [#792](https://github.com/wheregmis/threadlane/issues/792)
+* hold a lease-ending pause on takeover and judge host liveness by its last report ([d61ce17](https://github.com/wheregmis/threadlane/commit/d61ce17a42cb27b046a79c85d6392d7f5d4fd2f8))
+* keep a note edited past the read cut in its task's review ([5a7ff79](https://github.com/wheregmis/threadlane/commit/5a7ff7944ccd78d701922f83f39a0f13d4d957eb))
+* leave out only a Reviewer's review-round notes from its task's change ([f0f786b](https://github.com/wheregmis/threadlane/commit/f0f786b2dba94cac98ed3798b4eaa5c264d9dc8a))
+* **opencode:** save chat images under generated names ([0a37cc5](https://github.com/wheregmis/threadlane/commit/0a37cc5b5852c86689e931bdb3b628dfe0d09449))
+* **permissions:** address PR [#805](https://github.com/wheregmis/threadlane/issues/805) review findings while keeping zero Autonomous cards ([892c0c1](https://github.com/wheregmis/threadlane/commit/892c0c1ce7ae686de248c5044b60b4a0f749116e))
+* read at most 50 000 characters of each side of a task's note change ([530e0c5](https://github.com/wheregmis/threadlane/commit/530e0c5dfbac3db3277e7543a1e9545061485304))
+* review a notes-only task from its notes, not an unrelated checkout ([e18d69a](https://github.com/wheregmis/threadlane/commit/e18d69a88a38d095fa387a62572c83e4aef06fba))
+* review a notes-only task from its notes, not an unrelated checkout ([06fa514](https://github.com/wheregmis/threadlane/commit/06fa5141901ce3ad3044bbb2f2da92c3072571c8)), closes [#808](https://github.com/wheregmis/threadlane/issues/808)
+
 ## [0.1.62](https://github.com/wheregmis/threadlane/compare/v0.1.61...v0.1.62) (2026-11-30)
 
 
