@@ -5,7 +5,6 @@
 
 ### Features
 
-* add OpenCode 2 CLI backend ([501410c](https://github.com/wheregmis/threadlane/commit/501410cff89082c0853f0db73b8bcf258d219a6c))
 * add OpenCode 2 CLI backend ([35740f4](https://github.com/wheregmis/threadlane/commit/35740f4dd3b1eb975e63291cb387b7ca1bf54ecb))
 * **permissions:** coarse capability gate, Lead github_cli, and zero approval cards in Autonomous ([2790eac](https://github.com/wheregmis/threadlane/commit/2790eacdfca7a4f60f31a3dcdd09a50ded43af54))
 * **permissions:** Noop-style mode-aware hard gates and sync hub gh reads ([846b842](https://github.com/wheregmis/threadlane/commit/846b8420ab32cbf75df7e1c53d29a3c92c3fac59))
@@ -17,7 +16,6 @@
 * count spaced paths and submodule changes when deciding a task changed nothing ([c4fb847](https://github.com/wheregmis/threadlane/commit/c4fb847252283fbdd12277c5cc552fe0f869bbeb))
 * **desktop:** populate unchanged field in task scroll benchmark fixture ([05545ae](https://github.com/wheregmis/threadlane/commit/05545ae32f3bc61be9b5e7287ed2a8c7463a0879))
 * **desktop:** preserve task scroll anchor, initial estimates, and tall decision note reveal ([3567e2a](https://github.com/wheregmis/threadlane/commit/3567e2aa7f38702e8e2278d8a6c09a39e349a7ca))
-* **desktop:** virtualize task page scrolling and isolate per-frame work ([4a075ef](https://github.com/wheregmis/threadlane/commit/4a075ef14df6cad08d8ddacc97af0c9f95dc299a))
 * **desktop:** virtualize task page scrolling and isolate per-frame work ([d83973b](https://github.com/wheregmis/threadlane/commit/d83973bed4730f64ebc9c5e93ca1c67f9eaf23dd))
 * explain lease-ended runs and pause a task after repeated lease endings ([df99cd4](https://github.com/wheregmis/threadlane/commit/df99cd4ae69d6135d3dc7447d2856a66e48c6ce3))
 * explain lease-ended runs and pause a task after repeated lease endings ([03806df](https://github.com/wheregmis/threadlane/commit/03806dfe8595e93000d9a71a94126424b006f423)), closes [#792](https://github.com/wheregmis/threadlane/issues/792)
