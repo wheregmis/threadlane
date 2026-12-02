@@ -21,13 +21,9 @@
 
 ### Build System
 
-* **deps:** bump anyhow from 1.0.104 to 1.0.105 ([190ab00](https://github.com/wheregmis/threadlane/commit/190ab000881251288cef37ff350c1b3d08458992))
 * **deps:** bump anyhow from 1.0.104 to 1.0.105 ([5674daa](https://github.com/wheregmis/threadlane/commit/5674daa7591a2bfa98f7e6db7f0d48be06787aa2))
-* **deps:** bump hotpath from 0.33.0 to 0.33.1 ([42ef5a5](https://github.com/wheregmis/threadlane/commit/42ef5a593b6908beec19b85bef952683f82468ab))
 * **deps:** bump hotpath from 0.33.0 to 0.33.1 ([00346ed](https://github.com/wheregmis/threadlane/commit/00346ed6868974ad3f15785c19b798902190f341))
-* **deps:** bump jiff from 1.0.2 to 1.0.3 ([199fc9b](https://github.com/wheregmis/threadlane/commit/199fc9bac82eab045890ddea0bb530150147b0b2))
 * **deps:** bump jiff from 1.0.2 to 1.0.3 ([e1ba55e](https://github.com/wheregmis/threadlane/commit/e1ba55e9235cd04f92922886954a212103085bc0))
-* **deps:** bump toml from 1.2.2+spec-1.1.0 to 1.2.3+spec-1.1.0 ([007fbdd](https://github.com/wheregmis/threadlane/commit/007fbddef40bb8bca28fa272c4eeb662bf8273ae))
 * **deps:** bump toml from 1.2.2+spec-1.1.0 to 1.2.3+spec-1.1.0 ([ca3aaff](https://github.com/wheregmis/threadlane/commit/ca3aaff947a7276c81a1defeb7173950c4ed35f1))
 
 ## [0.1.63](https://github.com/wheregmis/threadlane/compare/v0.1.62...v0.1.63) (2026-12-02)
