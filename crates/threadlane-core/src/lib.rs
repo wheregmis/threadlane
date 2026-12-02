@@ -9,6 +9,7 @@ pub mod admission;
 pub mod attachment;
 pub mod backend;
 pub mod client;
+pub mod codex_policy;
 pub mod forge;
 pub mod github;
 pub mod ids;
