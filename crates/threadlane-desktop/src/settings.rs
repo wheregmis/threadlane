@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
-use threadlane_core::model::{Mode, Pacing, QuietHours};
+use threadlane_client::ModelCatalog;
+use threadlane_core::backend::ModelChoice;
+use threadlane_core::model::{BackendKind, Mode, Pacing, QuietHours};
+
+/// Each backend's models, as a sync last listed them.
+pub type Models = BTreeMap<BackendKind, Vec<ModelChoice>>;
 
 use crate::{Alert, AppState, count_form, describe};
 
@@ -138,6 +143,7 @@ impl AppState {
         let saved = read(&dir);
         self.last_targets =
             serde_json::from_value(saved["last_projects"].clone()).unwrap_or_default();
+        self.models = serde_json::from_value(saved["models"].clone()).unwrap_or_default();
         self.appearance = Appearance::from_saved(&saved);
         self.skip_send_hold = saved["hold_messages"].as_bool() == Some(false);
         self.selected_space = saved["selected_space"].as_str().map(str::to_owned);
@@ -167,6 +173,27 @@ impl AppState {
             })
             .collect();
         self.client_dir = Some(dir);
+    }
+
+    /// The models last synced from `space`'s hub, if it was ever synced.
+    #[must_use]
+    pub fn models(&self, space: &str) -> Option<&Models> {
+        self.models.get(space)
+    }
+
+    /// Keeps a sync of `space`'s models: each backend that listed its own
+    /// replaces what was saved, one that could not keeps it. Saved in
+    /// `desktop.json`.
+    pub fn models_synced(&mut self, space: &str, (listed, _unavailable): ModelCatalog) {
+        self.models
+            .entry(space.to_owned())
+            .or_default()
+            .extend(listed);
+        if let Some(dir) = &self.client_dir {
+            let mut saved = read(dir);
+            saved["models"] = json!(self.models);
+            let _ = write(dir, &saved);
+        }
     }
 
     /// Whether the sidebar was collapsed when last saved.

@@ -73,6 +73,9 @@ impl Desktop {
         self.state.open_agent_form(&space);
         self.load_agent_skills(space.clone(), None, cx);
         self.load_space_skills(space.clone(), cx);
+        if self.state.models(&space).is_none() {
+            self.sync_models(space.clone(), cx);
+        }
         let core = Arc::clone(&self.core);
         self.run(
             async move {
@@ -80,6 +83,53 @@ impl Desktop {
                 (space, templates)
             },
             |this, (space, templates), _| this.state.templates_loaded(&space, templates),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Asks `space`'s hub for its backends' models and keeps the list.
+    pub(crate) fn sync_models(&mut self, space: String, cx: &mut Context<Self>) {
+        if self.state.models_syncing {
+            return;
+        }
+        self.state.models_syncing = true;
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let result = core
+                    .read()
+                    .await
+                    .models(Some(&space))
+                    .await
+                    .map_err(|e| describe(&e));
+                (space, result)
+            },
+            |this, (space, result), _| {
+                this.state.models_syncing = false;
+                match result {
+                    Ok(catalog) if catalog.1.is_empty() => {
+                        this.state.models_synced(&space, catalog);
+                        this.state
+                            .report(Activity::Done(format!("Synced the models of {space}.")));
+                    }
+                    Ok(catalog) => {
+                        let missed = catalog
+                            .1
+                            .iter()
+                            .map(|kind| kind.as_str())
+                            .collect::<Vec<_>>();
+                        this.state.report(Activity::Failed(format!(
+                            "Could not list the models of {}.",
+                            missed.join(", ")
+                        )));
+                        this.state.models_synced(&space, catalog);
+                    }
+                    Err(error) => this
+                        .state
+                        .report(Activity::Failed(format!("Could not sync models: {error}"))),
+                }
+            },
             cx,
         );
         cx.notify();

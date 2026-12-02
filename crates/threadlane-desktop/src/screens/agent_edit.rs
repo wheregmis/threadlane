@@ -14,6 +14,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
+use threadlane_core::backend::{ModelChoice, split_effort};
 use threadlane_core::model::BackendKind;
 use threadlane_desktop::{Activity, AgentEdit, AgentFields, BACKENDS, Tab, describe};
 
@@ -26,7 +27,13 @@ use crate::tokens::{
 use crate::{Desktop, Screen};
 
 /// Backend order and per-backend models, shared by the create and edit forms.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the form, its space and its fields"
+)]
 pub(super) fn backend_picker(
+    this: &Desktop,
+    space: &str,
     id: &'static str,
     picked: usize,
     saved_label: Option<String>,
@@ -64,64 +71,118 @@ pub(super) fn backend_picker(
                     }),
             )
         };
+    let models = this.state.models(space);
     let model = |kind: BackendKind| {
         let index = BackendKind::ALL
             .iter()
             .position(|known| *known == kind)
             .unwrap();
         let input = &inputs[index];
-        let presets: &[&str] = match kind {
-            BackendKind::Antigravity => &[],
-            BackendKind::Opencode => &[],
-            BackendKind::Claude => &["sonnet", "opus", "haiku"],
-            BackendKind::Codex => &["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+        let listed: Arc<[ModelChoice]> = models
+            .and_then(|models| models.get(&kind))
+            .map_or_else(|| Arc::from([]), |listed| listed.as_slice().into());
+        let value = input.read(cx).value();
+        let (chosen, effort) = split_effort(&value);
+        let (chosen, effort) = (chosen.to_owned(), effort.map(str::to_owned));
+        let known = listed.iter().find(|model| model.id == chosen);
+        let current = match known {
+            _ if chosen.is_empty() => SharedString::from("Default model"),
+            Some(model) => model.name.clone().into(),
+            None => chosen.clone().into(),
         };
-        let selected = input.read(cx).value();
-        let current = if selected.is_empty() {
-            "Default model".into()
-        } else {
-            selected
-        };
+        let efforts: Arc<[String]> =
+            known.map_or_else(|| Arc::from([]), |m| m.efforts.as_slice().into());
         let target = input.clone();
-        h_flex()
+        let mut row = h_flex()
             .gap(SM)
             .child(meta(format!("{kind} model"), cx))
-            .child(
+            .child({
+                let (listed, chosen, effort) = (listed.clone(), chosen.clone(), effort.clone());
                 button(SharedString::from(format!("{id}-{kind}-models")))
                     .outline()
                     .label(current.clone())
                     .dropdown_caret(true)
                     .accessibility_label(format!("{kind} model, {current}"))
-                    .dropdown_menu(move |mut menu, _, cx| {
-                        let selected = target.read(cx).value();
-                        for value in std::iter::once("").chain(presets.iter().copied()) {
-                            let target = target.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(if value.is_empty() {
-                                    "Default model"
-                                } else {
-                                    value
-                                })
-                                .checked(selected.trim() == value)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let default = target.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("Default model")
+                                .checked(chosen.is_empty())
                                 .on_click(move |_, window, cx| {
-                                    target
-                                        .update(cx, |input, cx| input.set_value(value, window, cx));
+                                    default.update(cx, |input, cx| input.set_value("", window, cx));
                                     window.refresh();
                                 }),
+                        );
+                        for model in listed.iter() {
+                            let target = target.clone();
+                            // Keep the effort when the new model offers it too.
+                            let value = match &effort {
+                                Some(effort) if model.efforts.contains(effort) => {
+                                    format!("{}#{effort}", model.id)
+                                }
+                                _ => model.id.clone(),
+                            };
+                            menu = menu.item(
+                                PopupMenuItem::new(model.name.clone())
+                                    .checked(chosen == model.id)
+                                    .on_click(move |_, window, cx| {
+                                        let value = value.clone();
+                                        target.update(cx, |input, cx| {
+                                            input.set_value(value, window, cx);
+                                        });
+                                        window.refresh();
+                                    }),
                             );
                         }
                         let target = target.clone();
                         menu.separator().item(
                             PopupMenuItem::new("Custom model ID…")
                                 .checked(
-                                    !selected.is_empty() && !presets.contains(&selected.as_str()),
+                                    !chosen.is_empty()
+                                        && !listed.iter().any(|model| model.id == chosen),
                                 )
                                 .on_click(move |_, window, cx| {
                                     custom_model(kind, target.clone(), window, cx);
                                 }),
                         )
+                    })
+            });
+        if !efforts.is_empty() || effort.is_some() {
+            let target = input.clone();
+            let label =
+                SharedString::from(effort.clone().unwrap_or_else(|| "Default effort".into()));
+            row = row.child(
+                button(SharedString::from(format!("{id}-{kind}-effort")))
+                    .outline()
+                    .label(label.clone())
+                    .dropdown_caret(true)
+                    .accessibility_label(format!("{kind} effort, {label}"))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for level in std::iter::once(None).chain(efforts.iter().map(Some)) {
+                            let target = target.clone();
+                            let value = level.map_or_else(
+                                || chosen.clone(),
+                                |level| format!("{chosen}#{level}"),
+                            );
+                            menu = menu.item(
+                                PopupMenuItem::new(
+                                    level.cloned().unwrap_or_else(|| "Default effort".into()),
+                                )
+                                .checked(level == effort.as_ref())
+                                .on_click(move |_, window, cx| {
+                                    let value = value.clone();
+                                    target.update(cx, |input, cx| {
+                                        input.set_value(value, window, cx);
+                                    });
+                                    window.refresh();
+                                }),
+                            );
+                        }
+                        menu
                     }),
-            )
+            );
+        }
+        row
     };
     let preferred = kinds.first();
     let mut choices: Vec<_> = BACKENDS
@@ -143,9 +204,29 @@ pub(super) fn backend_picker(
         }
         choices.push((label, BACKENDS.len()));
     }
-    let mut rows = v_flex()
-        .gap(SM)
-        .child(backend("Preferred backend", current, choices));
+    let syncing = this.state.models_syncing;
+    let sync_space = space.to_owned();
+    let mut rows = v_flex().gap(SM).child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .gap(SM)
+            .child(backend("Preferred backend", current, choices))
+            .child(
+                button(SharedString::from(format!("{id}-sync-models")))
+                    .small()
+                    .ghost()
+                    .label(if syncing {
+                        "Syncing models…"
+                    } else {
+                        "Sync models"
+                    })
+                    .disabled(syncing)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_models(sync_space.clone(), cx);
+                    })),
+            ),
+    );
     if let Some(first) = preferred {
         let choices = BACKENDS
             .iter()
@@ -410,6 +491,9 @@ impl Desktop {
         };
         self.load_agent_skills(space.into(), Some(agent.into()), cx);
         self.load_space_skills(space.into(), cx);
+        if self.state.models(space).is_none() {
+            self.sync_models(space.into(), cx);
+        }
         for (input, value) in [
             (&self.agent_edit_name, fields.name),
             (&self.agent_edit_role, fields.role),
@@ -603,6 +687,8 @@ impl Desktop {
         let muted = cx.theme().muted_foreground;
         let label = |text: &'static str| div().text_size(TYPE_BODY).text_color(muted).child(text);
         let backends = backend_picker(
+            self,
+            &edit.space,
             "agent-edit-backends",
             edit.backends,
             edit.saved_backend_label(),

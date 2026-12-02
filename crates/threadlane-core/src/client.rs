@@ -220,6 +220,8 @@ pub enum OrgRequest {
     },
     /// Personal skills installed on the hub's configured backends.
     InstalledSkills,
+    /// The models the hub's configured backends list, with their efforts.
+    Models,
     CreateAgentWithSkills {
         name: String,
         role: String,
@@ -463,6 +465,12 @@ pub enum OrgReply {
     InstalledSkills {
         skills: Vec<crate::model::SkillBinding>,
         /// Backends that failed to list theirs; their bindings can't be checked.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unavailable: Vec<BackendKind>,
+    },
+    Models {
+        models: BTreeMap<BackendKind, Vec<crate::backend::ModelChoice>>,
+        /// Backends that failed to list theirs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unavailable: Vec<BackendKind>,
     },

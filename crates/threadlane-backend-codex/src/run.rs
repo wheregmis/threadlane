@@ -106,7 +106,14 @@ impl Launch {
             args.extend(["-c".into(), value]);
         }
         if let Some(model) = &self.model {
-            args.extend(["--model".into(), model.clone()]);
+            let (model, effort) = threadlane_core::backend::split_effort(model);
+            args.extend(["--model".into(), model.into()]);
+            if let Some(effort) = effort {
+                args.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort={}", toml_string(effort)),
+                ]);
+            }
         }
         if let Some(schema) = &self.output_schema {
             args.extend(["--output-schema".into(), schema.display().to_string()]);

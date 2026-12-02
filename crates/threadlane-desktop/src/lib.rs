@@ -107,8 +107,8 @@ pub use routines::{
     Cadence, RoutineForm, RoutineGroup, RoutineRow, RoutineText, RoutinesLoad, load_routines,
 };
 pub use settings::{
-    Appearance, Notifications, PACING_FIELDS, PacingField, SETTINGS_FILE, SpaceRow, load_metrics,
-    parse_pacing,
+    Appearance, Models, Notifications, PACING_FIELDS, PacingField, SETTINGS_FILE, SpaceRow,
+    load_metrics, parse_pacing,
 };
 pub use skills::{
     SKILL_STARTERS, SkillChange, SkillStarter, SkillsLoad, SpaceSkill, append_skill_mention,
@@ -1379,6 +1379,10 @@ pub struct AppState {
     /// Where the Home composer sends: space and project.
     target_space: Option<String>,
     last_targets: BTreeMap<String, String>,
+    /// Each space's models as last synced from its hub; saved in `desktop.json`.
+    models: BTreeMap<String, Models>,
+    /// Whether a model sync is under way.
+    pub models_syncing: bool,
     /// A lead picked on a project Chat tab: the page, then who it sends to.
     chat_target: Option<((String, String), (String, String))>,
     pacing: HashMap<String, Result<Pacing, String>>,

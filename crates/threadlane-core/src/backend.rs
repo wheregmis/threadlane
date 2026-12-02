@@ -351,6 +351,25 @@ pub fn rejects_model(error: &str) -> bool {
     MODEL_REJECTED_TEXT.iter().any(|text| error.contains(text))
 }
 
+/// One model a backend offers, with the reasoning efforts it accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+}
+
+/// Splits a stored model such as `opus#high` into the model and its
+/// reasoning effort, the form agents and bindings keep both in.
+#[must_use]
+pub fn split_effort(model: &str) -> (&str, Option<&str>) {
+    match model.rsplit_once('#') {
+        Some((model, effort)) if !model.is_empty() && !effort.is_empty() => (model, Some(effort)),
+        _ => (model, None),
+    }
+}
+
 impl BackendEvent {
     /// Whether this event ends the run.
     #[must_use]
@@ -510,6 +529,11 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
     async fn usage(&self) -> Vec<UsageWindow> {
         Vec::new()
     }
+
+    /// The models this backend can run here, as its CLI lists them.
+    async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
+        Ok(Vec::new())
+    }
     /// Starts a new session or resumes `request.resume`.
     async fn run(&self, request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError>;
     async fn ask(&self, request: AskRequest) -> Result<Json, BackendError>;
@@ -553,6 +577,13 @@ impl BackendRun for Warned {
 
 #[cfg(test)]
 mod rejects_model_tests {
+    #[test]
+    fn an_effort_is_split_from_its_model() {
+        assert_eq!(super::split_effort("opus#high"), ("opus", Some("high")));
+        assert_eq!(super::split_effort("opus"), ("opus", None));
+        assert_eq!(super::split_effort("opus#"), ("opus#", None));
+    }
+
     #[test]
     fn known_model_refusals_are_recognised() {
         assert!(super::rejects_model(

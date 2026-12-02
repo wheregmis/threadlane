@@ -13,7 +13,8 @@ use std::{
 use tempfile::TempDir;
 use threadlane_core::{
     backend::{
-        AgentBackend, AskRequest, BackendError, BackendRun, Probe, RunRequest, with_warnings,
+        AgentBackend, AskRequest, BackendError, BackendRun, ModelChoice, Probe, RunRequest,
+        with_warnings,
     },
     model::{BackendKind, SkillBinding},
 };
@@ -250,6 +251,23 @@ impl AgentBackend for AntigravityBackend {
         }
     }
 
+    async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
+        let dir = tempfile::tempdir().map_err(failed)?;
+        let output = self
+            .command()
+            .current_dir(dir.path())
+            .arg("models")
+            .output();
+        let output = tokio::time::timeout(PROBE_TIMEOUT, output)
+            .await
+            .map_err(|_| BackendError::Timeout)?
+            .map_err(spawn_error)?;
+        if !output.status.success() {
+            return Err(failed("agy models failed"));
+        }
+        Ok(models(&String::from_utf8_lossy(&output.stdout)))
+    }
+
     async fn run(&self, mut request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
         let warnings = self.apply_skills(&mut request).await?;
         if !request.images.is_empty() {
@@ -291,5 +309,30 @@ impl AgentBackend for AntigravityBackend {
             .get("structured_output")
             .cloned()
             .ok_or_else(|| failed("agy returned no structured answer"))
+    }
+}
+/// The `id<TAB>name` lines of `agy models`; each id already names its effort.
+fn models(listing: &str) -> Vec<ModelChoice> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(id, name)| ModelChoice {
+            id: id.trim().to_owned(),
+            name: name.trim().to_owned(),
+            efforts: Vec::new(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod model_tests {
+    #[test]
+    fn model_lines_are_read_and_the_banner_skipped() {
+        let models = super::models(
+            "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n",
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].name, "Gemini 4 Neon (High)");
     }
 }

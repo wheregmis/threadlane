@@ -16,7 +16,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use threadlane_core::backend::{
-    AgentBackend, AskRequest, BackendError, BackendRun, Probe, RunRequest, with_warnings,
+    AgentBackend, AskRequest, BackendError, BackendRun, ModelChoice, Probe, RunRequest,
+    with_warnings,
 };
 use threadlane_core::model::BackendKind;
 use threadlane_mcp::{McpServer, SERVER_NAME};
@@ -249,6 +250,56 @@ impl AgentBackend for ClaudeBackend {
         })
     }
 
+    async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let mut command = self.command();
+        command.stdin(Stdio::piped()).args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ]);
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                BackendError::NotInstalled
+            } else {
+                BackendError::Failed(format!("could not start claude: {error}"))
+            }
+        })?;
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(BackendError::Failed("claude has no pipes".to_owned()));
+        };
+        // The initialize reply lists the models with their efforts; no turn is started.
+        let reply = async {
+            stdin
+                .write_all(
+                    b"{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n",
+                )
+                .await?;
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Some(line) = lines.next_line().await? {
+                if let Ok(message) = serde_json::from_str::<Json>(&line)
+                    && message["type"] == "control_response"
+                {
+                    return Ok(Some(message));
+                }
+            }
+            Ok::<_, std::io::Error>(None)
+        };
+        let reply = tokio::time::timeout(PROBE_TIMEOUT, reply)
+            .await
+            .map_err(|_| BackendError::Timeout)?
+            .map_err(|error| BackendError::Failed(format!("claude models: {error}")))?
+            .ok_or_else(|| {
+                BackendError::Failed("claude exited before listing models".to_owned())
+            })?;
+        drop(child);
+        Ok(models(&reply))
+    }
+
     async fn run(&self, mut request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
         let user_settings = !request.skills.is_empty();
         let warnings = self.apply_skills(&mut request).await?;
@@ -328,8 +379,12 @@ impl AgentBackend for ClaudeBackend {
                 "--json-schema",
             ])
             .arg(request.answer_schema.to_string());
-        if let Some(model) = request.model {
+        if let Some(model) = &request.model {
+            let (model, effort) = threadlane_core::backend::split_effort(model);
             command.arg("--model").arg(model);
+            if let Some(effort) = effort {
+                command.arg("--effort").arg(effort);
+            }
         }
         command.arg("--").arg(request.question);
         let output = tokio::time::timeout(request.timeout, command.output())
@@ -394,6 +449,29 @@ async fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     file.flush().await
 }
 
+/// The models in Claude's initialize reply, except its "default" alias.
+fn models(reply: &Json) -> Vec<ModelChoice> {
+    reply["response"]["response"]["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["value"] != "default")
+        .filter_map(|model| {
+            let id = model["value"].as_str()?;
+            Some(ModelChoice {
+                id: id.to_owned(),
+                name: model["displayName"].as_str().unwrap_or(id).to_owned(),
+                efforts: model["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|effort| effort.as_str().map(str::to_owned))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod frontmatter_tests {
     use super::frontmatter_disables_model_invocation as disables;
@@ -416,5 +494,24 @@ mod frontmatter_tests {
         ] {
             assert!(!disables(text), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    #[test]
+    fn initialize_models_keep_their_efforts_without_the_default_alias() {
+        let models = super::models(
+            &serde_json::json!({"type": "control_response", "response": {
+            "response": {"models": [
+                {"value": "default", "displayName": "Default"},
+                {"value": "opus", "displayName": "Opus 5.5", "supportedEffortLevels": ["low", "max"]},
+                {"value": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5"}
+            ]}}}),
+        );
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "opus");
+        assert_eq!(models[0].efforts, ["low", "max"]);
+        assert!(models[1].efforts.is_empty());
     }
 }

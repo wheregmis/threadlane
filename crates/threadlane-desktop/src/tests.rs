@@ -9787,3 +9787,40 @@ async fn provider_usage_lists_each_online_account_once_with_its_tightest_window(
         ]
     );
 }
+
+#[test]
+fn synced_models_are_saved_and_a_failed_backend_keeps_its_last_list() {
+    use threadlane_core::backend::ModelChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let choice = |id: &str| ModelChoice {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        efforts: vec!["high".to_owned()],
+    };
+    let mut state = AppState::default();
+    state.set_client_dir(dir.path().to_owned());
+    assert!(state.models("work").is_none());
+    state.models_synced(
+        "work",
+        (
+            [
+                (BackendKind::Claude, vec![choice("opus")]),
+                (BackendKind::Codex, vec![choice("gpt-6.2-sol")]),
+            ]
+            .into(),
+            Vec::new(),
+        ),
+    );
+    state.models_synced(
+        "work",
+        (
+            [(BackendKind::Claude, vec![choice("sonnet")])].into(),
+            vec![BackendKind::Codex],
+        ),
+    );
+    let mut reloaded = AppState::default();
+    reloaded.set_client_dir(dir.path().to_owned());
+    let models = reloaded.models("work").unwrap();
+    assert_eq!(models[&BackendKind::Claude], [choice("sonnet")]);
+    assert_eq!(models[&BackendKind::Codex], [choice("gpt-6.2-sol")]);
+}
