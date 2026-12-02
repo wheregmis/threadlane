@@ -50,6 +50,8 @@ const TABLES: &[&str] = &[
     "project_cleanup",
     "dream_batches",
     "dream_items",
+    "paired_workers",
+    "worker_invites",
 ];
 
 async fn hub() -> HubDb {
