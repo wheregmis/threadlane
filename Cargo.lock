@@ -8939,6 +8939,7 @@ name = "threadlane-backend-antigravity"
 version = "0.1.64"
 dependencies = [
  "async-trait",
+ "jiff",
  "serde_json",
  "tempfile",
  "threadlane-core",
@@ -8953,6 +8954,7 @@ name = "threadlane-backend-claude"
 version = "0.1.64"
 dependencies = [
  "async-trait",
+ "jiff",
  "serde",
  "serde_json",
  "tempfile",
@@ -8962,6 +8964,7 @@ dependencies = [
  "threadlane-testkit",
  "tokio",
  "tracing",
+ "ureq",
  "uuid",
 ]
 
@@ -8977,6 +8980,7 @@ dependencies = [
  "threadlane-testkit",
  "tokio",
  "tracing",
+ "ureq",
 ]
 
 [[package]]

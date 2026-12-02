@@ -80,7 +80,8 @@ pub use graph::{
     TopologyNode, TopologyNodeKind, build_task_dag,
 };
 pub use machines::{
-    MachineDetail, MachineHistory, MachineRow, MachineRun, load_machine_history, machine_row,
+    MachineDetail, MachineHistory, MachineRow, MachineRun, ProviderUsage, load_machine_history,
+    machine_row,
 };
 pub use memory::{
     LeadKnows, MemoryChange, MemoryGroup, MemoryLoad, MemoryRow, MemoryVersionRow, change_memory,

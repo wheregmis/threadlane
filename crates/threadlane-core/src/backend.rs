@@ -22,6 +22,48 @@ pub struct Probe {
     pub logged_in: bool,
     /// The account label this membership uses, if known.
     pub account_label: Option<String>,
+    /// How much of the provider's plan limits this login has used, when the
+    /// backend can read it. Empty when unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<UsageWindow>,
+}
+
+/// One limit window a provider reported, such as its 5-hour or weekly limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// `5-hour`, `Weekly`.
+    pub label: String,
+    /// 0 to 100.
+    pub used_percent: u8,
+    pub resets_at: Option<Timestamp>,
+}
+
+impl UsageWindow {
+    /// A window from a provider's percentage, clamped to 0 to 100.
+    #[must_use]
+    pub fn new(label: impl Into<String>, used_percent: f64, resets_at: Option<Timestamp>) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=100 first"
+        )]
+        let used_percent = used_percent.round().clamp(0.0, 100.0) as u8;
+        Self {
+            label: label.into(),
+            used_percent,
+            resets_at,
+        }
+    }
+}
+
+/// The usage windows reported in a machine's `backends` object for `kind`.
+#[must_use]
+pub fn reported_usage(backends: &Json, kind: BackendKind) -> Vec<UsageWindow> {
+    backends
+        .get(kind.as_str())
+        .and_then(|probe| probe.get("usage"))
+        .and_then(|usage| serde_json::from_value(usage.clone()).ok())
+        .unwrap_or_default()
 }
 
 impl Probe {
@@ -463,6 +505,11 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
     }
 
     async fn probe(&self) -> Result<Probe, BackendError>;
+    /// The login's current plan usage, for backends that can read it. Never
+    /// fails: a usage that cannot be read is empty.
+    async fn usage(&self) -> Vec<UsageWindow> {
+        Vec::new()
+    }
     /// Starts a new session or resumes `request.resume`.
     async fn run(&self, request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError>;
     async fn ask(&self, request: AskRequest) -> Result<Json, BackendError>;

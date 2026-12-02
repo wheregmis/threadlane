@@ -4979,6 +4979,7 @@ async fn stage_b_lead_mode_obeys_the_ceiling_and_agent_placement_uses_backend_pr
             version: None,
             logged_in: true,
             account_label: None,
+            usage: Vec::new(),
         },
     )]);
     work.machines.lock().unwrap().push(local);
@@ -9726,5 +9727,63 @@ fn failed_repository_refresh_preserves_known_repositories_for_prose_links() {
     assert_eq!(
         state.github_repository("work", "api").as_deref(),
         Some("acme/app")
+    );
+}
+
+#[tokio::test]
+async fn provider_usage_lists_each_online_account_once_with_its_tightest_window() {
+    use threadlane_core::backend::{Probe, UsageWindow, encode_backends};
+
+    let probe = |label: Option<&str>, used: &[u8]| Probe {
+        installed: true,
+        version: None,
+        logged_in: true,
+        account_label: label.map(str::to_owned),
+        usage: used
+            .iter()
+            .map(|used| UsageWindow::new("5-hour", f64::from(*used), None))
+            .collect(),
+    };
+    let work = FakeHub::new("Work", Vec::new());
+    let mut first = machine(1, MachineStatus::Online);
+    first.backends = encode_backends(&[
+        (BackendKind::Codex, probe(None, &[30])),
+        (
+            BackendKind::Claude,
+            probe(Some("me@example.com"), &[10, 40]),
+        ),
+    ]);
+    // The same Claude account on a second machine is listed once.
+    let mut second = machine(2, MachineStatus::Online);
+    second.backends =
+        encode_backends(&[(BackendKind::Claude, probe(Some("me@example.com"), &[90]))]);
+    let mut offline = machine(3, MachineStatus::Offline);
+    offline.backends =
+        encode_backends(&[(BackendKind::Claude, probe(Some("old@example.com"), &[5]))]);
+    work.machines
+        .lock()
+        .unwrap()
+        .extend([first, second, offline]);
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+
+    let usage = state.provider_usage("work");
+    let listed: Vec<_> = usage
+        .iter()
+        .map(|usage| {
+            (
+                usage.backend,
+                usage.account.as_deref(),
+                usage.left_percent(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (BackendKind::Claude, Some("me@example.com"), 60),
+            (BackendKind::Codex, None, 70),
+        ]
     );
 }

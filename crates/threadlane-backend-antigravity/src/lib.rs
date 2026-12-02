@@ -1,5 +1,6 @@
 //! Drives Google Antigravity CLI in headless mode.
 mod run;
+mod usage;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -201,6 +202,7 @@ impl AgentBackend for AntigravityBackend {
                 version: None,
                 logged_in: false,
                 account_label: None,
+                usage: Vec::new(),
             };
             let dir = tempfile::tempdir().map_err(failed)?;
             let output = match self
@@ -231,6 +233,21 @@ impl AgentBackend for AntigravityBackend {
         tokio::time::timeout(PROBE_TIMEOUT, probe)
             .await
             .map_err(|_| BackendError::Timeout)?
+    }
+
+    async fn usage(&self) -> Vec<threadlane_core::backend::UsageWindow> {
+        let Ok(dir) = tempfile::tempdir() else {
+            return Vec::new();
+        };
+        let output = self
+            .command()
+            .current_dir(dir.path())
+            .args(["usage", "--json"])
+            .output();
+        match tokio::time::timeout(PROBE_TIMEOUT, output).await {
+            Ok(Ok(output)) if output.status.success() => usage::parse(&output.stdout),
+            _ => Vec::new(),
+        }
     }
 
     async fn run(&self, mut request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {

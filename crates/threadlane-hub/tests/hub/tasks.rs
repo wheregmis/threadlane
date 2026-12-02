@@ -3863,6 +3863,7 @@ async fn a_review_at_its_usage_limit_waits_for_the_reset_and_says_when() {
             version: Some("2.1.325".into()),
             logged_in: true,
             account_label: Some("fresh@example.com".into()),
+            usage: Vec::new(),
         }))
         .await
         .unwrap();

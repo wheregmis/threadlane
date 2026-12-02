@@ -40,6 +40,7 @@
 mod run;
 mod skills;
 mod stream;
+mod usage;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -178,6 +179,7 @@ impl AgentBackend for CodexBackend {
                     version: None,
                     logged_in: false,
                     account_label: None,
+                    usage: Vec::new(),
                 });
             }
             Err(error) => return Err(error),
@@ -192,6 +194,7 @@ impl AgentBackend for CodexBackend {
             version: version.split_whitespace().last().map(str::to_owned),
             logged_in,
             account_label: None,
+            usage: Vec::new(),
         })
     }
 
@@ -257,6 +260,10 @@ impl AgentBackend for CodexBackend {
         };
         start(launch, &request.session, server, rules, scratch)
             .map(|run| with_warnings(warnings, run))
+    }
+
+    async fn usage(&self) -> Vec<threadlane_core::backend::UsageWindow> {
+        usage::read(self.config.home.as_deref()).await
     }
 
     async fn ask(&self, request: AskRequest) -> Result<Json, BackendError> {

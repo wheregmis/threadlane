@@ -7,6 +7,7 @@
 
 mod run;
 mod stream;
+mod usage;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -215,6 +216,7 @@ impl AgentBackend for ClaudeBackend {
                     version: None,
                     logged_in: false,
                     account_label: None,
+                    usage: Vec::new(),
                 });
             }
             Err(error) => return Err(failed("claude --version", error)),
@@ -243,6 +245,7 @@ impl AgentBackend for ClaudeBackend {
             version,
             logged_in,
             account_label: None,
+            usage: Vec::new(),
         })
     }
 
@@ -300,6 +303,10 @@ impl AgentBackend for ClaudeBackend {
                 "could not start claude: {error}"
             ))),
         }
+    }
+
+    async fn usage(&self) -> Vec<threadlane_core::backend::UsageWindow> {
+        usage::read(self.config.config_dir.as_deref()).await
     }
 
     async fn ask(&self, request: AskRequest) -> Result<Json, BackendError> {

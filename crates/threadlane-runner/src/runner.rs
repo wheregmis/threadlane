@@ -156,6 +156,17 @@ impl Runner {
         let mut heartbeat = clock.sleep(config.heartbeat);
         let mut poll = clock.sleep(config.poll);
         let mut lanes = JoinSet::new();
+        // Dropped on return, which stops it.
+        let mut usage = JoinSet::new();
+        let inner = Arc::clone(&self.inner);
+        usage.spawn(async move {
+            loop {
+                inner.refresh_usage().await;
+                // Real time, not the runner's clock: it paces calls to the
+                // providers, and simulations must not count it as a loop.
+                tokio::time::sleep(USAGE_REFRESH).await;
+            }
+        });
         self.claim(&mut lanes).await?;
 
         loop {
@@ -1494,6 +1505,29 @@ impl Inner {
         Ok(())
     }
 
+    /// Reads each usable backend's plan usage into its probe, for the next
+    /// heartbeat to report.
+    async fn refresh_usage(&self) {
+        let usable: Vec<BackendKind> = {
+            let probes = self.probes.lock().expect("probes lock poisoned");
+            probes
+                .iter()
+                .filter(|(_, probe)| probe.usable())
+                .map(|(kind, _)| *kind)
+                .collect()
+        };
+        for kind in usable {
+            let Some(backend) = self.backends.iter().find(|b| b.kind() == kind) else {
+                continue;
+            };
+            let usage = backend.usage().await;
+            let mut probes = self.probes.lock().expect("probes lock poisoned");
+            if let Some((_, probe)) = probes.iter_mut().find(|(k, _)| *k == kind) {
+                probe.usage = usage;
+            }
+        }
+    }
+
     fn report(&self, load: u32) -> MachineReport {
         let probes = self.probes.lock().expect("probes lock poisoned");
         MachineReport {
@@ -1608,10 +1642,15 @@ async fn probe(backend: &dyn AgentBackend) -> Probe {
                 version: None,
                 logged_in: false,
                 account_label: None,
+                usage: Vec::new(),
             }
         }
     }
 }
+
+/// How often plan usage is read again: often enough for a 5-hour window,
+/// rarely enough not to bother the providers.
+const USAGE_REFRESH: Duration = Duration::from_secs(5 * 60);
 
 /// What the final progress turn asks of a task's agent when its run is
 /// about to end without its progress file written (docs/milestone-5.md §1

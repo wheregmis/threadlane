@@ -146,14 +146,15 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// `less than a minute`, `12 min`, `2 h 5 min`.
+/// `less than a minute`, `12 min`, `2 h 5 min`, `1 d 15 h`.
 #[must_use]
 pub fn duration(duration: Duration) -> String {
     let minutes = duration.as_secs() / 60;
     match minutes {
         0 => UNDER_A_MINUTE.to_owned(),
         1..60 => format!("{minutes} min"),
-        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+        60..1440 => format!("{} h {} min", minutes / 60, minutes % 60),
+        _ => format!("{} d {} h", minutes / 1440, minutes % 1440 / 60),
     }
 }
 
@@ -211,6 +212,7 @@ mod tests {
         );
         assert_eq!(utc.since(now - Duration::from_secs(12 * 60)), "12 min");
         assert_eq!(utc.since(now - Duration::from_secs(125 * 60)), "2 h 5 min");
+        assert_eq!(utc.since(now - hour * 39), "1 d 15 h");
     }
 
     #[test]
