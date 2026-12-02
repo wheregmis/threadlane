@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.66](https://github.com/wheregmis/threadlane/compare/v0.1.65...v0.1.66) (2026-12-02)
+
+
+### Features
+
+* surface cache reuse and rank space usage ([a78f7f8](https://github.com/wheregmis/threadlane/commit/a78f7f8058655598b755401e150833efec020707))
+
+
+### Bug Fixes
+
+* keep generated Codex rules out of task checkpoints ([1af5e2e](https://github.com/wheregmis/threadlane/commit/1af5e2e005ea6f7f8f1c9194d3a2149002a0d473))
+
 ## [0.1.65](https://github.com/wheregmis/threadlane/compare/v0.1.64...v0.1.65) (2026-12-02)
 
 
