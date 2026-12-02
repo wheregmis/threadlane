@@ -12,7 +12,7 @@ use threadlane_core::ids::{
 use threadlane_core::memory::progress_path;
 use threadlane_core::model::{
     BackendKind, EventKind, Inserted, LaneKind, Lease, NewEvent, NewTask, Run, RunStatus,
-    SessionStatus, Task, TaskStatus, Trust,
+    SessionStatus, Task, TaskOrigin, TaskStatus, Trust,
 };
 use threadlane_core::store::{StoreError, StoreResult, TaskStore, TaskUpdate};
 use threadlane_core::time::Timestamp;
@@ -233,10 +233,26 @@ async fn published(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
         .any(|outcome| outcome["performed"] == true && outcome["branch"].is_string()))
 }
 
-/// Whether anything will wake the lane's sleeping task: an active timer
-/// of its own, or a published branch GitHub reports on.
-async fn will_wake(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
-    Ok(active_timer(conn, lane_id).await? || published(conn, lane_id).await?)
+/// The first child of a team parent whose result is not final.
+async fn open_team_child(conn: &Connection, task: &Task) -> StoreResult<Option<TaskId>> {
+    if task.origin != TaskOrigin::TeamRequest {
+        return Ok(None);
+    }
+    query_opt(
+        conn,
+        "SELECT id FROM tasks WHERE parent_task_id = ?1
+            AND status NOT IN ('done', 'failed', 'cancelled') ORDER BY id LIMIT 1",
+        params![task.id.get()],
+        |row| Cols(row).id(0),
+    )
+    .await
+}
+
+/// Whether anything will wake the sleeping task: a timer, GitHub, or a child.
+async fn will_wake(conn: &Connection, task: &Task) -> StoreResult<bool> {
+    Ok(open_team_child(conn, task).await?.is_some()
+        || active_timer(conn, task.lane_id).await?
+        || published(conn, task.lane_id).await?)
 }
 
 /// The number of events pending in the lane.
@@ -518,7 +534,7 @@ async fn result_key(conn: &Connection, id: TaskId) -> StoreResult<String> {
     })
 }
 
-/// Inserts a `task_result` event about `task` in its project's lead lane,
+/// Inserts a result event in its coordinating parent or its project's lead lane,
 /// once per `source_event_id`.
 async fn tell_lead(
     conn: &Connection,
@@ -527,13 +543,35 @@ async fn tell_lead(
     payload: Json,
     now: Timestamp,
 ) -> StoreResult<()> {
-    let lead_lane_id: LaneId = query_one(
-        conn,
-        "SELECT id FROM lanes WHERE project_id = ?1 AND kind = ?2",
-        params![task.project_id.get(), LaneKind::Lead.as_str()],
-        |row| Cols(row).id(0),
-    )
-    .await?;
+    let parent_lane: Option<LaneId> = match task.parent_task_id {
+        Some(parent) => {
+            query_opt(
+                conn,
+                "SELECT lane_id FROM tasks WHERE id = ?1 AND project_id = ?2 AND origin = ?3
+                 AND status NOT IN ('done', 'failed', 'cancelled')",
+                params![
+                    parent.get(),
+                    task.project_id.get(),
+                    TaskOrigin::TeamRequest.as_str()
+                ],
+                |row| Cols(row).id(0),
+            )
+            .await?
+        }
+        None => None,
+    };
+    let lead_lane_id: LaneId = match parent_lane {
+        Some(lane) => lane,
+        None => {
+            query_one(
+                conn,
+                "SELECT id FROM lanes WHERE project_id = ?1 AND kind = ?2",
+                params![task.project_id.get(), LaneKind::Lead.as_str()],
+                |row| Cols(row).id(0),
+            )
+            .await?
+        }
+    };
     insert_event_in(
         conn,
         &NewEvent {
@@ -627,6 +665,11 @@ async fn reassign_in(
     if has_started(conn, &task).await? {
         return Err(StoreError::Conflict(format!(
             "task {id} has already started; its session stays with its agent"
+        )));
+    }
+    if task.origin == TaskOrigin::TeamRequest && task.agent_id != agent {
+        return Err(StoreError::Conflict(format!(
+            "task {id} belongs to the project team and keeps its coordinator"
         )));
     }
     if task.agent_id == agent {
@@ -961,7 +1004,16 @@ pub(crate) async fn on_run_committed(
         return transition(conn, &task, TaskStatus::Queued).await;
     }
     transition(conn, &task, TaskStatus::Sleeping).await?;
-    if will_wake(conn, lane_id).await? {
+    if let Some(child) = open_team_child(conn, &task).await? {
+        exec(
+            conn,
+            "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2",
+            params![format!("Waiting for team child {child}"), task.id.get()],
+        )
+        .await?;
+        return Ok(());
+    }
+    if will_wake(conn, &task).await? {
         return Ok(());
     }
     exec(
@@ -1005,7 +1057,7 @@ async fn left_unwoken(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
         .is_none()
         && pending_decision(conn, lane_id).await?.is_none()
         && pending_events(conn, lane_id).await? == 0
-        && !will_wake(conn, lane_id).await?)
+        && !will_wake(conn, &task).await?)
 }
 
 /// [`SessionStore::fail_run`]: a running task is queued again, or fails when
@@ -1597,6 +1649,16 @@ pub(crate) async fn insert_task_in(
         return Ok(existing);
     }
     crate::org::require_active_project(conn, task.project_id).await?;
+    if let Some(parent) = task.parent_task_id {
+        let parent = existing_task(conn, parent).await?;
+        if parent.origin == TaskOrigin::TeamRequest
+            && (parent.status != TaskStatus::Running || parent.result.is_some())
+        {
+            return Err(StoreError::Conflict(
+                "the team parent is not accepting new children".to_owned(),
+            ));
+        }
+    }
     for other in task.depends_on.iter().chain(&task.parent_task_id) {
         let project = query_opt(
             conn,
@@ -2189,6 +2251,26 @@ impl TaskStore for HubDb {
                 "task {} is {}, not running",
                 task.id, task.status
             )));
+        }
+        if task.origin == TaskOrigin::TeamRequest && result["blocked"] != true {
+            if let Some(child) = open_team_child(conn, &task).await? {
+                return Err(StoreError::Conflict(format!(
+                    "team task {} still has an open child ({child})",
+                    task.id
+                )));
+            }
+            let child_count = query_one(
+                conn,
+                "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?1",
+                params![task.id.get()],
+                |row| Cols(row).i64(0),
+            )
+            .await?;
+            if child_count == 0 {
+                return Err(StoreError::Conflict(
+                    "delegate to at least one specialist before finishing a team task".to_owned(),
+                ));
+            }
         }
         let progress = progress_path(task.project_id, task.id);
         if live_in(conn, &progress).await?.is_none() {

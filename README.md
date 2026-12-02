@@ -307,6 +307,10 @@ threadlane agent add --template frontend-developer
 threadlane mode "Frontend Developer" on_request -p web
 ```
 
+### Assign a task to the project team
+
+In a project with an enabled lead and at least one specialist, choose **Tasks → New task → Assign to → Project team**. The lead owns one coordination task, delegates child tasks using the current project roster, and receives child results back in the parent timeline. It waits for open children instead of marking the parent complete. If the project has an independent Reviewer, implementation children use that existing review path; the parent records the coordination summary, not a second review. Publication still follows the configured approval rules.
+
 ### Agent skills
 
 In **Agents**, open **New agent** or edit an existing profile. Each provider's skills menu lists skills on the paired hub. Check a name to bind it, or uncheck it to remove it. An existing binding that disappears from the catalog remains removable.

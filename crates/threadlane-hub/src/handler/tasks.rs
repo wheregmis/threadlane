@@ -20,6 +20,7 @@ pub(super) async fn handle(api: &ClientApi, request: TaskRequest) -> Result<Task
             title,
             goal,
             agent,
+            team,
             repositories,
             depends_on,
             playbooks,
@@ -33,7 +34,33 @@ pub(super) async fn handle(api: &ClientApi, request: TaskRequest) -> Result<Task
                     .map_err(ApiError::Invalid)?;
             let project = api.project_named(project.as_deref()).await?;
             active_project(&project)?;
-            let agent = working_agent(api, &project, &agent).await?;
+            let agent = if team {
+                if !agent.trim().is_empty() {
+                    return Err(ApiError::Invalid(
+                        "Choose the project team or one agent, not both".to_owned(),
+                    ));
+                }
+                let ceiling = db.effective_ceiling(project.id).await.map_err(api_error)?;
+                let bindings = db.bindings(project.id).await.map_err(api_error)?;
+                let mut enabled = bindings
+                    .iter()
+                    .filter(|binding| binding.effective_mode(ceiling) != Mode::Off);
+                let lead = enabled
+                    .clone()
+                    .find(|binding| binding.is_lead)
+                    .ok_or_else(|| ApiError::Invalid("The project lead is off".to_owned()))?;
+                if !enabled.any(|binding| !binding.is_lead) {
+                    return Err(ApiError::Invalid(
+                        "Turn on a specialist before assigning to the project team".to_owned(),
+                    ));
+                }
+                db.agent(lead.agent_id)
+                    .await
+                    .map_err(api_error)?
+                    .ok_or_else(|| ApiError::NotFound(format!("project lead {}", lead.agent_id)))?
+            } else {
+                working_agent(api, &project, &agent).await?
+            };
             let registered = db.repositories(project.id).await.map_err(api_error)?;
             let mut repository_ids = Vec::with_capacity(repositories.len());
             for name in &repositories {
@@ -78,7 +105,11 @@ pub(super) async fn handle(api: &ClientApi, request: TaskRequest) -> Result<Task
                         repositories: repository_ids,
                         parent_task_id: None,
                         depends_on,
-                        origin: TaskOrigin::User,
+                        origin: if team {
+                            TaskOrigin::TeamRequest
+                        } else {
+                            TaskOrigin::User
+                        },
                         status: TaskStatus::Queued,
                         priority: 0,
                         created_by_call: Some(format!("client:{client_request_id}")),

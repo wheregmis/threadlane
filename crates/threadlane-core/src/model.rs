@@ -199,6 +199,8 @@ str_enum! {
     /// Where a task came from; drives the initiative rule (Plan.md §5.2).
     pub enum TaskOrigin {
         User => "user",
+        /// A user-assigned team coordinator task, never inherited by children.
+        TeamRequest => "team_request",
         UserRoutine => "user_routine",
         Event => "event",
         Agent => "agent",
@@ -212,7 +214,10 @@ impl TaskOrigin {
     /// rule, docs/milestone-3.md §1 item 2).
     #[must_use]
     pub const fn is_requested(self) -> bool {
-        matches!(self, Self::User | Self::UserRoutine | Self::Accepted)
+        matches!(
+            self,
+            Self::User | Self::TeamRequest | Self::UserRoutine | Self::Accepted
+        )
     }
 }
 

@@ -412,6 +412,7 @@ async fn lane_inspects_a_task_after_it_has_ended() {
             repositories: Vec::new(),
             depends_on: Vec::new(),
             playbooks: Vec::new(),
+            team: false,
             client_request_id: "inspect-ended-task".into(),
         })
         .await

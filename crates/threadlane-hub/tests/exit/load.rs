@@ -241,6 +241,7 @@ async fn scenario(seed: u64, project_count: usize, rounds: usize) {
                             repositories: Vec::new(),
                             depends_on: Vec::new(),
                             playbooks: Vec::new(),
+                            team: false,
                             client_request_id: key,
                         })
                         .await

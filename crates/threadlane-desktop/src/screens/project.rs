@@ -3162,6 +3162,22 @@ impl Desktop {
                 .child("Turn on an agent in the Team tab to assign this task.")
         } else {
             let mut row = h_flex().gap(XS).flex_wrap();
+            if self.state.can_assign_project_team(space, project) {
+                row = row.child(
+                    button("task-agent-project-team")
+                        .small()
+                        .label("Project team")
+                        .selected(form.team)
+                        .tooltip("Let the project lead coordinate enabled specialists")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let form = this.state.task_form_mut();
+                            form.team = true;
+                            form.agent = None;
+                            form.draft_pr = false;
+                            cx.notify();
+                        })),
+                );
+            }
             for agent in agents {
                 let picked = form.agent.as_deref() == Some(agent.as_str());
                 let chosen = agent.clone();
@@ -3171,7 +3187,9 @@ impl Desktop {
                         .label(agent)
                         .selected(picked)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.task_form_mut().agent = Some(chosen.clone());
+                            let form = this.state.task_form_mut();
+                            form.team = false;
+                            form.agent = Some(chosen.clone());
                             cx.notify();
                         })),
                 );
@@ -3333,12 +3351,7 @@ impl Desktop {
                     .child(meta("Title (optional, from the prompt's first line)", cx))
                     .child(field(&self.task_title).aria_label("Title")),
             )
-            .child(
-                h_flex()
-                    .gap(SM)
-                    .child(label("Assigned agent"))
-                    .child(agent_row),
-            )
+            .child(h_flex().gap(SM).child(label("Assign to")).child(agent_row))
             .child(
                 h_flex()
                     .gap(SM)
@@ -3347,24 +3360,30 @@ impl Desktop {
             )
             .child(h_flex().gap(SM).child(label("Waits for")).child(waits))
             .child(h_flex().gap(SM).child(label("Skills")).child(skills_row))
-            .child(
-                h_flex().gap(SM).child(label("When done")).child(
-                    button("task-draft-pr")
-                        .small()
-                        .label("Open a draft pull request")
-                        .selected(form.draft_pr)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let form = this.state.task_form_mut();
-                            form.draft_pr = !form.draft_pr;
-                            cx.notify();
-                        })),
-                ),
-            )
+            .when(!form.team, |el| {
+                el.child(
+                    h_flex().gap(SM).child(label("When done")).child(
+                        button("task-draft-pr")
+                            .small()
+                            .label("Open a draft pull request")
+                            .selected(form.draft_pr)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let form = this.state.task_form_mut();
+                                form.draft_pr = !form.draft_pr;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .text_size(TYPE_META)
                     .text_color(muted)
-                    .child("Creates a task directly and assigns it to the selected agent."),
+                    .child(if form.team {
+                        "The lead delegates to specialists and reports back on this task."
+                    } else {
+                        "Creates a task directly and assigns it to the selected agent."
+                    }),
             )
             .child(
                 h_flex()

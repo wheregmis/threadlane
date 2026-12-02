@@ -463,6 +463,7 @@ async fn space_playbooks_from_agents_tasks_and_mentions_reach_runs() {
             repositories: Vec::new(),
             depends_on: Vec::new(),
             playbooks: vec!["rust-pr-review".into()],
+            team: false,
             client_request_id: "t-playbook-1".into(),
         })
         .await

@@ -1404,6 +1404,9 @@ pub enum TaskRequest {
         title: String,
         goal: String,
         agent: String,
+        /// Use the project team rather than naming an individual agent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        team: bool,
         #[serde(default)]
         repositories: Vec<String>,
         #[serde(default)]

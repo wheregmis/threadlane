@@ -49,6 +49,7 @@ fn create(title: &str, depends_on: Vec<TaskId>, id: &str) -> TaskRequest {
         repositories: vec!["api".into()],
         depends_on,
         playbooks: Vec::new(),
+        team: false,
         client_request_id: id.into(),
     }
 }

@@ -46,6 +46,7 @@ async fn ended_task(hub: &TestHub, root: &Path, request: &str) -> (Task, PathBuf
             repositories: Vec::new(),
             depends_on: Vec::new(),
             playbooks: Vec::new(),
+            team: false,
             client_request_id: request.into(),
         })
         .await
@@ -86,6 +87,7 @@ async fn ended_task_with_repository(hub: &TestHub, root: &Path) -> (Task, PathBu
             repositories: vec!["app".into()],
             depends_on: Vec::new(),
             playbooks: Vec::new(),
+            team: false,
             client_request_id: "with-repo".into(),
         })
         .await

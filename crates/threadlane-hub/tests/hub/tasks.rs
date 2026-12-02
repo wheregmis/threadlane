@@ -4082,3 +4082,171 @@ async fn changes_requested_rounds_without_new_commits_pause_the_task_for_the_own
         Begin::Run(_)
     ));
 }
+
+#[tokio::test]
+async fn project_team_delegates_and_wakes_its_parent_after_review() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let request = TaskRequest::Create {
+        project: None,
+        title: "Ship the report".into(),
+        goal: "Draft and independently review the report".into(),
+        agent: String::new(),
+        team: true,
+        repositories: vec![],
+        depends_on: vec![],
+        playbooks: vec![],
+        client_request_id: "owner-team-request".into(),
+    };
+    assert!(matches!(
+        hub.api.tasks(request.clone()).await,
+        Err(ApiError::Invalid(_))
+    ));
+    let engineer_id = engineer(&hub, 1).await;
+    let project = hub.general().await;
+    let reviewer = hub
+        .db
+        .create_agent(&NewAgent::named("Reviewer", "reviewer"))
+        .await
+        .unwrap();
+    hub.db
+        .bind(&NewBinding {
+            project_id: project.id,
+            agent_id: reviewer.id,
+            mode: Some(Mode::OnRequest),
+            is_lead: false,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    let TaskReply::Task { task: parent } = hub.api.tasks(request.clone()).await.unwrap() else {
+        panic!("expected the coordination task")
+    };
+    let TaskReply::Task { task: repeated } = hub.api.tasks(request).await.unwrap() else {
+        panic!("expected the original coordination task")
+    };
+    assert_eq!(repeated.id, parent.id);
+    assert_eq!(parent.origin, TaskOrigin::TeamRequest);
+    assert_eq!(
+        parent.agent_id,
+        hub.db
+            .lead_binding(project.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_id
+    );
+    assert!(
+        hub.api
+            .tasks(TaskRequest::Reassign {
+                task: parent.id,
+                agent: ENGINEER.into()
+            })
+            .await
+            .is_err()
+    );
+
+    let (parent_lease, coordinator) = begin(&*hub.link).await;
+    assert_eq!(coordinator.task_id, Some(parent.id));
+    assert!(coordinator.prompt.contains("coordinate this parent task"));
+    assert!(coordinator.prompt.contains(ENGINEER));
+    let child_json = call(
+        &hub,
+        &parent_lease,
+        &coordinator,
+        "delegate",
+        CREATE_TASK,
+        task_args("Draft", &[]),
+    )
+    .await
+    .unwrap();
+    let child = task(&hub, child_json["task_id"].as_str().unwrap()).await;
+    assert_eq!(child.agent_id, engineer_id);
+    assert_eq!(child.parent_task_id, Some(parent.id));
+    assert_eq!(child.origin, TaskOrigin::User);
+    let premature = call(
+        &hub,
+        &parent_lease,
+        &coordinator,
+        "premature",
+        FINISH_TASK,
+        json!({"summary":"Premature final result"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{premature}").contains("still has an open child"));
+    finish_run(&hub, &parent_lease, &coordinator).await;
+    let parent_waiting = task(&hub, &parent.id.to_string()).await;
+    assert_eq!(parent_waiting.status, TaskStatus::Sleeping);
+    assert_eq!(
+        parent_waiting.waiting_reason,
+        Some(format!("Waiting for team child {}", child.id))
+    );
+
+    let (child_lease, worker) = begin(&*hub.link).await;
+    assert_eq!(worker.task_id, Some(child.id));
+    write_progress(&hub, &child_lease, &worker, &child.id.to_string()).await;
+    let submitted = call(
+        &hub,
+        &child_lease,
+        &worker,
+        "submit",
+        FINISH_TASK,
+        json!({"summary": "Draft produced"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["submitted_for_review"], true);
+    hub.link
+        .complete(&child_lease, worker.run_id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        task(&hub, &child.id.to_string()).await.status,
+        TaskStatus::InReview
+    );
+    assert!(
+        hub.db
+            .pending_events(parent.lane_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let Begin::Run(review) = hub.link.begin_run(&child_lease).await.unwrap() else {
+        panic!("expected independent review of the child")
+    };
+    assert_eq!(review.agent_name, "Reviewer");
+    call(&hub, &child_lease, &review, "review", threadlane_hub::FINISH_REVIEW,
+        json!({"verdict":"approved","feedback":"Report verified","checks":"not_applicable","checks_note":"Manual evidence review"})).await.unwrap();
+    finish_run(&hub, &child_lease, &review).await;
+    let returned = hub.db.pending_events(parent.lane_id).await.unwrap();
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].kind, EventKind::TaskResult);
+    assert_eq!(returned[0].payload["task"], child.id.to_string());
+    assert_eq!(returned[0].payload["status"], "done");
+    assert_eq!(
+        task(&hub, &parent.id.to_string()).await.status,
+        TaskStatus::Queued
+    );
+
+    let (parent_lease, coordinator) = begin(&*hub.link).await;
+    assert_eq!(coordinator.task_id, Some(parent.id));
+    write_progress(&hub, &parent_lease, &coordinator, &parent.id.to_string()).await;
+    let finished = call(
+        &hub,
+        &parent_lease,
+        &coordinator,
+        "finish-team",
+        FINISH_TASK,
+        json!({"summary": format!("Reviewed report from {}", child.id)}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished["finished"], true);
+    finish_run(&hub, &parent_lease, &coordinator).await;
+    assert_eq!(
+        task(&hub, &parent.id.to_string()).await.status,
+        TaskStatus::Done
+    );
+}

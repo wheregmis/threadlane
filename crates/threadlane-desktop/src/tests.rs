@@ -973,6 +973,7 @@ impl HubApi for FakeHub {
                 agent,
                 depends_on,
                 playbooks,
+                team,
                 ..
             } => {
                 if self.refused_agents.lock().expect("lock").contains(&agent) {
@@ -988,6 +989,9 @@ impl HubApi for FakeHub {
                 created.task.depends_on = depends_on;
                 created.task.playbooks = playbooks;
                 created.agent = agent;
+                if team {
+                    created.task.origin = TaskOrigin::TeamRequest;
+                }
                 tasks.push(created.clone());
                 Ok(TaskReply::Task { task: created.task })
             }
@@ -3280,6 +3284,7 @@ async fn a_new_task_goes_to_an_agent_that_is_on_and_waits_for_open_tasks() {
     state.apply_project(load_project(&core, "work", "api").await);
 
     assert_eq!(state.task_agents("work", "api"), ["Lead", "Engineer"]);
+    assert!(state.can_assign_project_team("work", "api"));
     let open: Vec<TaskId> = state
         .task_dependencies("work", "api")
         .into_iter()
@@ -3295,6 +3300,17 @@ async fn a_new_task_goes_to_an_agent_that_is_on_and_waits_for_open_tasks() {
         state.task_spec("work", "api", "Fix it", "Make it pass"),
         Err("Choose the agent that does it.".to_owned())
     );
+    state.task_form_mut().team = true;
+    let team = state
+        .task_spec("work", "api", "Team task", "Split the work")
+        .expect("team target");
+    assert!(team.team && team.agent.is_empty());
+    let created = core
+        .create_task(Some("work"), team)
+        .await
+        .expect("team task");
+    assert_eq!(created.origin, TaskOrigin::TeamRequest);
+    state.task_form_mut().team = false;
     state.task_form_mut().agent = Some("Engineer".to_owned());
     state.task_form_mut().toggle_dependency(TaskId(1));
     state.task_form_mut().draft_pr = true;
