@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.65](https://github.com/wheregmis/threadlane/compare/v0.1.64...v0.1.65) (2026-12-02)
+
+
+### Features
+
+* show provider plan usage in the sidebar ([64b321f](https://github.com/wheregmis/threadlane/commit/64b321fcc25348ff835c7af1196572d95b037443))
+* sync each backend's models and efforts for agent pickers ([b950316](https://github.com/wheregmis/threadlane/commit/b950316d37893bb1b5c4d14f46b5bc7e8ed11602))
+
+
+### Code Refactoring
+
+* make the hub the single authority for worker placement ([ea9e880](https://github.com/wheregmis/threadlane/commit/ea9e880b5c0484b244153597bcdc863cf0eef6d0))
+* unify worker membership and lane claims ([62db93a](https://github.com/wheregmis/threadlane/commit/62db93ab6f1fa8b950d098d78fdc2ef53941dae4))
+
 ## [0.1.64](https://github.com/wheregmis/threadlane/compare/v0.1.63...v0.1.64) (2026-12-02)
 
 
