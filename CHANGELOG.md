@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.67](https://github.com/wheregmis/threadlane/compare/v0.1.66...v0.1.67) (2026-12-02)
+
+
+### CI
+
+* publish release packages on a Linux runner ([b79b986](https://github.com/wheregmis/threadlane/commit/b79b9865312b86d48494d127ebe96f97bac22d60))
+* publish release packages on a Linux runner ([852b84c](https://github.com/wheregmis/threadlane/commit/852b84cac03a22b8102be329901291d4e1ec8437))
+
 ## [0.1.66](https://github.com/wheregmis/threadlane/compare/v0.1.65...v0.1.66) (2026-12-02)
 
 
