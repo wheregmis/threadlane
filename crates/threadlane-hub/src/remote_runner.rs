@@ -58,9 +58,10 @@ impl Routes {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         for (key, w) in workers {
-            let endpoint_id = key.to_string();
+            let client_key = key.to_string();
+            let endpoint_id = format!("runner:{client_key}");
             anyhow::ensure!(
-                core.db().admitted_key(&endpoint_id).await?.is_none(),
+                core.db().admitted_key(&client_key).await?.is_none(),
                 "worker key may not reuse an owner client identity"
             );
 
@@ -337,7 +338,7 @@ mod tests {
         worker.hello(&report).await.unwrap();
         let machine = core
             .db()
-            .machine_by_endpoint(&worker_key.to_string())
+            .machine_by_endpoint(&format!("runner:{worker_key}"))
             .await
             .unwrap()
             .unwrap();

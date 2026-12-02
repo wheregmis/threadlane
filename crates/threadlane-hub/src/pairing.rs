@@ -97,7 +97,7 @@ impl Gate for HubGate {
         let inner = &self.core.inner;
         if inner
             .db
-            .machine_by_endpoint(&key.to_string())
+            .machine_by_endpoint(&format!("runner:{key}"))
             .await
             .map_err(api_error)?
             .is_some()

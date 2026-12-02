@@ -272,7 +272,7 @@ impl HubDb {
         exec(
             tx.conn(),
             "UPDATE machines SET status = 'offline', load = 0
-            WHERE is_hub = 0 AND status = 'online' AND last_seen <= ?1",
+            WHERE endpoint_id LIKE 'runner:%' AND status = 'online' AND last_seen <= ?1",
             params![cutoff.as_millis()],
         )
         .await?;

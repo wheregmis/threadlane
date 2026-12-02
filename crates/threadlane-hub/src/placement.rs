@@ -36,7 +36,7 @@ impl LocalLink {
         for lane_id in lanes {
             // Once a task is claimed, keep its worktree on that machine.
             // That is also enforced transactionally for remote claims below.
-            if !self.routes.is_empty() || !machine.is_hub {
+            if !self.routes.is_empty() {
                 let Some(lane) = inner.db.lane(lane_id).await.map_err(link_error)? else {
                     continue;
                 };

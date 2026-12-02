@@ -609,7 +609,7 @@ impl InboxStore for HubDb {
         {
             query_one(
                 tx.conn(),
-                "SELECT EXISTS (SELECT 1 FROM machines WHERE id IN (?1, ?2) AND is_hub = 0)",
+                "SELECT EXISTS (SELECT 1 FROM machines WHERE id IN (?1, ?2) AND endpoint_id LIKE 'runner:%')",
                 params![previous.get(), machine_id.get()],
                 |row| Cols(row).bool(0),
             )
@@ -692,7 +692,8 @@ impl InboxStore for HubDb {
         check_lease(tx.conn(), lease).await?;
         let valid = query_one(
             tx.conn(),
-            "SELECT COALESCE(lease_expires_at > ?2, 0) FROM lanes WHERE id = ?1",
+            "SELECT COALESCE(l.lease_expires_at > ?2, 0) OR m.endpoint_id NOT LIKE 'runner:%'
+             FROM lanes l JOIN machines m ON m.id = l.lease_owner WHERE l.id = ?1",
             params![lease.lane_id.get(), now.as_millis()],
             |row| Cols(row).bool(0),
         )
