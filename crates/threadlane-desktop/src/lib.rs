@@ -795,6 +795,18 @@ pub struct Refresh {
 }
 
 impl Refresh {
+    /// A refresh containing only pending decisions for `space`.
+    #[must_use]
+    pub fn with_decisions(space: impl Into<String>, decisions: Vec<Decision>) -> Self {
+        Self {
+            decisions: vec![SpaceDecisions {
+                space: space.into(),
+                decisions: Ok(decisions),
+            }],
+            ..Self::default()
+        }
+    }
+
     /// The paired name of a single-hub result from [`refresh_each`].
     #[must_use]
     pub fn refreshed_space(&self) -> Option<&str> {

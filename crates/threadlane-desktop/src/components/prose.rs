@@ -86,6 +86,11 @@ impl ProseCache {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn entity_id(&self, id: &str) -> Option<EntityId> {
+        self.entries.get(id).map(|entry| entry.view.entity_id())
+    }
 }
 
 #[derive(IntoElement)]

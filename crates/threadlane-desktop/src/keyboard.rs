@@ -18,7 +18,7 @@ use crate::tokens::{FORM_WIDTH, MD, SCROLLBAR_GUTTER, SHORTCUTS_HEIGHT_FRACTION,
 use crate::{Desktop, Screen, Tab};
 
 /// Which part of the current card should be revealed after layout.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum DecisionScroll {
     #[default]
     None,

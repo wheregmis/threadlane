@@ -26,6 +26,7 @@ use threadlane_desktop::{
     task_outcome_banner, task_usage,
 };
 
+use super::decision::{DecisionRevealTarget, PendingRevealBounds};
 use super::{gap_line, menu_item};
 use crate::components::{
     ProseCache, PulseDot, button, decision_scroller, desktop_listener, icon_button, meta, section,
@@ -116,6 +117,61 @@ enum TaskRowKey {
     },
 }
 
+/// Stable row identity used to restore the visible scroll anchor when a task
+/// refresh changes rows both above and below the user's current reading spot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskRowAnchor {
+    TitleBlock,
+    PendingDecision(DecisionId),
+    WaitingBanner,
+    StoppedBanner,
+    OutcomeBanner,
+    ActivityHeader,
+    ActivityNotice(u8),
+    ActivityNewest,
+    ActivityRow {
+        at_ms: i64,
+        kind: MilestoneKind,
+        text_len: usize,
+    },
+    ActivityError,
+    ActivityEarlier,
+    TimelineHeader,
+    TimelineMoment(String),
+    PastDecisionsHeader,
+    PastDecision(DecisionId),
+}
+
+impl TaskRowKey {
+    fn anchor(&self) -> TaskRowAnchor {
+        match self {
+            Self::TitleBlock { .. } => TaskRowAnchor::TitleBlock,
+            Self::PendingDecision { id, .. } => TaskRowAnchor::PendingDecision(*id),
+            Self::WaitingBanner(_) => TaskRowAnchor::WaitingBanner,
+            Self::StoppedBanner(_) => TaskRowAnchor::StoppedBanner,
+            Self::OutcomeBanner { .. } => TaskRowAnchor::OutcomeBanner,
+            Self::ActivityHeader { .. } => TaskRowAnchor::ActivityHeader,
+            Self::ActivityNotice(kind) => TaskRowAnchor::ActivityNotice(*kind),
+            Self::ActivityNewest => TaskRowAnchor::ActivityNewest,
+            Self::ActivityRow {
+                at_ms,
+                kind,
+                text_len,
+            } => TaskRowAnchor::ActivityRow {
+                at_ms: *at_ms,
+                kind: *kind,
+                text_len: *text_len,
+            },
+            Self::ActivityError(_) => TaskRowAnchor::ActivityError,
+            Self::ActivityEarlier(_) => TaskRowAnchor::ActivityEarlier,
+            Self::TimelineHeader(_) => TaskRowAnchor::TimelineHeader,
+            Self::TimelineMoment { id, .. } => TaskRowAnchor::TimelineMoment(id.clone()),
+            Self::PastDecisionsHeader => TaskRowAnchor::PastDecisionsHeader,
+            Self::PastDecision { id, .. } => TaskRowAnchor::PastDecision(*id),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ActivityNoticeKind {
     Loading,
@@ -203,11 +259,18 @@ pub(crate) struct TaskMainView {
     desktop: WeakEntity<Desktop>,
     list_state: ListState,
     prose_cache: Rc<RefCell<ProseCache>>,
+    pending_reveal_bounds: PendingRevealBounds,
     task_key: Option<(String, TaskId)>,
     sync_key: Option<TaskSyncKey>,
     rem_size: Pixels,
+    last_viewport_width: Pixels,
+    initial_layout_refresh_scheduled: bool,
     row_keys: Vec<TaskRowKey>,
     snapshot: Arc<TaskMainSnapshot>,
+}
+
+fn is_scrolled(offset: ListOffset) -> bool {
+    offset.item_ix != 0 || offset.offset_in_item != Pixels::ZERO
 }
 
 impl TaskMainView {
@@ -216,9 +279,12 @@ impl TaskMainView {
             desktop,
             list_state: ListState::new(0, ListAlignment::Top, TASK_LIST_OVERDRAW),
             prose_cache: Rc::default(),
+            pending_reveal_bounds: PendingRevealBounds::default(),
             task_key: None,
             sync_key: None,
             rem_size: px(16.),
+            last_viewport_width: Pixels::ZERO,
+            initial_layout_refresh_scheduled: false,
             row_keys: Vec::new(),
             snapshot: Arc::new(TaskMainSnapshot::default()),
         }
@@ -227,6 +293,8 @@ impl TaskMainView {
     pub(crate) fn reset(&mut self) {
         self.task_key = None;
         self.sync_key = None;
+        self.initial_layout_refresh_scheduled = false;
+        self.pending_reveal_bounds.set(None);
         self.row_keys.clear();
         self.prose_cache.borrow_mut().clear();
         self.snapshot = Arc::new(TaskMainSnapshot::default());
@@ -248,6 +316,7 @@ impl TaskMainView {
         let task_key = (sync_key.space.clone(), sync_key.task);
         if self.task_key.as_ref() != Some(&task_key) {
             self.prose_cache.borrow_mut().clear();
+            self.pending_reveal_bounds.set(None);
             self.list_state
                 .reset_with_uniform_height(row_keys.len(), TASK_LIST_ESTIMATED_ROW_HEIGHT);
             self.task_key = Some(task_key);
@@ -275,7 +344,34 @@ impl TaskMainView {
                     self.list_state.remeasure_items(prefix..old_end);
                 }
             } else {
+                // Capture the visible row's stable identity before splicing: when
+                // one refresh adds rows both above and below the current reading
+                // spot (e.g. outcome banner + final result moment), `splice`
+                // covers the visible row and would collapse the anchor to `prefix`.
+                let scroll_top = self.list_state.logical_scroll_top();
+                let preserved_anchor = (reveal_index.is_none()
+                    && is_scrolled(scroll_top)
+                    && scroll_top.item_ix >= prefix
+                    && scroll_top.item_ix < old_end)
+                    .then(|| {
+                        self.row_keys.get(scroll_top.item_ix).map(|key| {
+                            (key.anchor(), scroll_top.item_ix, scroll_top.offset_in_item)
+                        })
+                    })
+                    .flatten();
                 self.list_state.splice(prefix..old_end, new_end - prefix);
+                if let Some((anchor, old_ix, offset_in_item)) = preserved_anchor
+                    && let Some((new_ix, _)) = row_keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, key)| key.anchor() == anchor)
+                        .min_by_key(|(ix, _)| ix.abs_diff(old_ix))
+                {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: new_ix,
+                        offset_in_item,
+                    });
+                }
             }
             self.row_keys = row_keys;
         }
@@ -306,20 +402,24 @@ impl TaskMainView {
             this.state.revision(),
             this.task_activity.revision(),
         );
-        let need_reveal = this.scroll_to_decision.get() != DecisionScroll::None;
+        let reveal_part = this.scroll_to_decision.get();
+        let need_reveal = reveal_part != DecisionScroll::None;
         if self.sync_key.as_ref() != Some(&sync_key) {
             let latest = task_header(detail, &when).latest;
             let (row_keys, snapshot, current_decision_row) =
                 this.build_task_main_snapshot(space, *task, detail, latest, &when);
             let reveal_index = if need_reveal {
-                this.scroll_to_decision.set(DecisionScroll::None);
                 current_decision_row
             } else {
                 None
             };
+            let keep_reveal = reveal_index
+                .is_some_and(|ix| can_reveal_decision_part(this, &snapshot, ix, reveal_part));
+            if need_reveal && !keep_reveal {
+                this.scroll_to_decision.set(DecisionScroll::None);
+            }
             self.apply_sync(sync_key, row_keys, snapshot, reveal_index);
         } else if need_reveal {
-            this.scroll_to_decision.set(DecisionScroll::None);
             let current_key = this.state.current_decision().map(DecisionKey::from);
             let reveal_index = current_key.and_then(|key| {
                 self.snapshot.rows.iter().position(|row| match row {
@@ -331,6 +431,11 @@ impl TaskMainView {
                     _ => false,
                 })
             });
+            let keep_reveal = reveal_index
+                .is_some_and(|ix| can_reveal_decision_part(this, &self.snapshot, ix, reveal_part));
+            if !keep_reveal {
+                this.scroll_to_decision.set(DecisionScroll::None);
+            }
             if let Some(ix) = reveal_index {
                 self.list_state.scroll_to_reveal_item(ix);
             }
@@ -343,6 +448,21 @@ impl TaskMainView {
     }
 
     #[cfg(test)]
+    pub(crate) fn max_scroll_px_y(&self) -> f32 {
+        f32::from(self.list_state.max_offset_for_scrollbar().y)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn logical_scroll_top(&self) -> ListOffset {
+        self.list_state.logical_scroll_top()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list_state.viewport_bounds()
+    }
+
+    #[cfg(test)]
     pub(crate) fn rendered_row_count(&self) -> usize {
         self.snapshot.rows.len()
     }
@@ -350,6 +470,42 @@ impl TaskMainView {
     #[cfg(test)]
     pub(crate) fn cached_prose_count(&self) -> usize {
         self.prose_cache.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_prose_entity_id(&self, id: &str) -> Option<EntityId> {
+        self.prose_cache.borrow().entity_id(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_anchor_at(&self, ix: usize) -> Option<String> {
+        self.row_keys
+            .get(ix)
+            .map(|key| format!("{:?}", key.anchor()))
+    }
+}
+
+fn can_reveal_decision_part(
+    this: &Desktop,
+    snapshot: &TaskMainSnapshot,
+    ix: usize,
+    part: DecisionScroll,
+) -> bool {
+    let Some(TaskRow::PendingDecision(idx)) = snapshot.rows.get(ix) else {
+        return false;
+    };
+    let Some(queued) = snapshot.pending_decisions.get(*idx) else {
+        return false;
+    };
+    match part {
+        DecisionScroll::None => false,
+        DecisionScroll::Card => this.reveal_linked_decision.is_none(),
+        DecisionScroll::Note => {
+            this.state.shows_decision_note(queued)
+                && this
+                    .decision_inputs
+                    .contains_key(&DecisionKey::from(queued))
+        }
     }
 }
 
@@ -361,8 +517,34 @@ impl Render for TaskMainView {
             self.rem_size = rem;
             self.list_state.remeasure();
         }
+        let viewport_width = self.list_state.viewport_bounds().size.width;
+        if !self.row_keys.is_empty() && viewport_width == Pixels::ZERO {
+            // `List::prepaint` clears `size_hint` on its first layout when no
+            // previous bounds exist. Schedule one local re-render after initial
+            // width is recorded so unmeasured tail rows keep their height hints.
+            if !self.initial_layout_refresh_scheduled {
+                self.initial_layout_refresh_scheduled = true;
+                let view = cx.entity().downgrade();
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            }
+        } else if viewport_width > Pixels::ZERO && self.last_viewport_width != viewport_width {
+            self.last_viewport_width = viewport_width;
+            self.initial_layout_refresh_scheduled = false;
+            if !self.row_keys.is_empty() {
+                let scroll_top = self.list_state.logical_scroll_top();
+                self.list_state
+                    .reset_with_uniform_height(self.row_keys.len(), TASK_LIST_ESTIMATED_ROW_HEIGHT);
+                if is_scrolled(scroll_top) {
+                    self.list_state.scroll_to(scroll_top);
+                }
+            }
+        }
         let desktop = self.desktop.clone();
         let prose_cache = Rc::clone(&self.prose_cache);
+        let list_state = self.list_state.clone();
+        let pending_reveal_bounds = Rc::clone(&self.pending_reveal_bounds);
         let snapshot = Arc::clone(&self.snapshot);
         div()
             .id("task")
@@ -377,7 +559,15 @@ impl Render for TaskMainView {
                         return div().into_any_element();
                     };
                     let this = desktop_entity.read(cx);
-                    this.render_task_virtual_row(&desktop, &prose_cache, &snapshot, ix, cx)
+                    this.render_task_virtual_row(
+                        &desktop,
+                        &prose_cache,
+                        &list_state,
+                        &pending_reveal_bounds,
+                        &snapshot,
+                        ix,
+                        cx,
+                    )
                 })
                 .size_full(),
             )
@@ -1143,10 +1333,16 @@ impl Desktop {
         (keys, snapshot, current_decision_row)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal row renderer forwarding weak desktop handle, caches, list reveal target, and snapshot"
+    )]
     fn render_task_virtual_row(
         &self,
         desktop: &WeakEntity<Self>,
         prose_cache: &Rc<RefCell<ProseCache>>,
+        list_state: &ListState,
+        pending_reveal_bounds: &PendingRevealBounds,
         snapshot: &TaskMainSnapshot,
         ix: usize,
         cx: &App,
@@ -1205,7 +1401,10 @@ impl Desktop {
                     Some(prose_cache),
                     self.state
                         .present_decision(queued, &snapshot.project, &snapshot.when),
-                    false,
+                    DecisionRevealTarget::List {
+                        list_state: list_state.clone(),
+                        pending_bounds: Rc::clone(pending_reveal_bounds),
+                    },
                     cx,
                 )
                 .into_any_element()
@@ -1567,7 +1766,7 @@ impl Desktop {
                     Some(prose_cache),
                     self.state
                         .present_decision(queued, &snapshot.project, &snapshot.when),
-                    false,
+                    DecisionRevealTarget::None,
                     cx,
                 )
                 .into_any_element()
@@ -2615,6 +2814,23 @@ mod tests {
             cx.run_until_parked();
             let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
 
+            let initial_max_scroll =
+                cx.update(|cx| view.read(cx).task_main_view.read(cx).max_scroll_px_y());
+            let goal_prose_before = cx.update(|cx| {
+                view.read(cx)
+                    .task_main_view
+                    .read(cx)
+                    .cached_prose_entity_id("task-goal-work-T-0042")
+            });
+            assert!(
+                goal_prose_before.is_some(),
+                "{label}: expected goal prose to be cached on initial draw"
+            );
+            assert!(
+                initial_max_scroll > 10_000.0,
+                "{label}: expected initial scroll range to include unmeasured tail, got {initial_max_scroll}"
+            );
+
             let renders_before = cx.update(|cx| view.read(cx).render_count.get());
             for step in 0..30 {
                 let _ = cx.update_window(window.into(), |_, window, cx| {
@@ -2662,6 +2878,12 @@ mod tests {
             let renders_after = cx.update(|cx| view.read(cx).render_count.get());
             let row_count =
                 cx.update(|cx| view.read(cx).task_main_view.read(cx).rendered_row_count());
+            let goal_prose_after = cx.update(|cx| {
+                view.read(cx)
+                    .task_main_view
+                    .read(cx)
+                    .cached_prose_entity_id("task-goal-work-T-0042")
+            });
 
             // Scrolling must actually move the list down and back to the top.
             assert!(
@@ -2676,6 +2898,12 @@ mod tests {
             assert_eq!(
                 renders_after, renders_before,
                 "{label}: scrolling task list should not re-render Desktop"
+            );
+            // Revisiting a row that scrolled out of view + overdraw must reuse its
+            // exact cached `TextViewState` entity rather than re-parsing Markdown.
+            assert_eq!(
+                goal_prose_after, goal_prose_before,
+                "{label}: returning to top must reuse cached goal prose entity"
             );
             // Only rows scrolled into view + overdraw should have populated the prose cache,
             // far fewer than all prose blocks on the full task page.
@@ -2926,6 +3154,338 @@ mod tests {
             );
             assert_eq!(d0, d1);
         });
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn task_refresh_adding_outcome_and_result_preserves_visible_timeline_row(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, ScrollDelta, ScrollWheelEvent, TouchPhase,
+            WindowBounds, WindowOptions, point, px, size,
+        };
+        use threadlane_client::{ClientCore, ClientDirs};
+        use threadlane_desktop::{AppState, TaskLoad};
+        use tokio::sync::{RwLock, mpsc};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+
+        // Start with a running task (no outcome banner and no final result moment).
+        let mut running_detail = long_task_detail(true);
+        running_detail.summary.task.result = None;
+        let mut completed_detail = running_detail.clone();
+        completed_detail.summary.task.status = TaskStatus::Done;
+        completed_detail.summary.running_since = None;
+        completed_detail.summary.latest_step = None;
+        completed_detail.summary.task.result = Some(serde_json::json!({
+            "summary": "Finished all checks and pushed the final revision.",
+        }));
+
+        let mut state = AppState::paired(["work"]);
+        state.apply_task(TaskLoad::loaded("work".into(), running_detail, Vec::new()));
+
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+        let screen = crate::Screen::Task {
+            space: "work".into(),
+            task: TaskId(42),
+        };
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(780.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        // Scroll down into the middle of the timeline.
+        for step in 0..25 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position: point(px(500.), px(400.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                        modifiers: Default::default(),
+                        touch_phase: if step == 0 {
+                            TouchPhase::Started
+                        } else {
+                            TouchPhase::Moved
+                        },
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        }
+
+        let (scroll_before, anchor_before) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (top, main.row_anchor_at(top.item_ix))
+        });
+        assert!(
+            anchor_before
+                .as_deref()
+                .is_some_and(|a| a.starts_with("TimelineMoment(")),
+            "expected to be scrolled into a timeline moment, got {anchor_before:?} at {scroll_before:?}"
+        );
+
+        // Complete the task in one refresh: adds OutcomeBanner above the timeline
+        // AND a final result moment below it.
+        cx.update(|cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.state.apply_task(TaskLoad::loaded(
+                    "work".into(),
+                    completed_detail,
+                    Vec::new(),
+                ));
+                cx.notify();
+            });
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let (scroll_after, anchor_after) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (top, main.row_anchor_at(top.item_ix))
+        });
+        assert_eq!(
+            anchor_after, anchor_before,
+            "completing task must keep the user on the same timeline row instead of jumping to OutcomeBanner"
+        );
+        assert_eq!(
+            scroll_after.offset_in_item, scroll_before.offset_in_item,
+            "pixel offset inside the preserved row must stay intact"
+        );
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn tall_task_decision_reply_reveals_note_field_in_viewport(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, ScrollDelta, ScrollWheelEvent, TouchPhase,
+            WindowBounds, WindowOptions, point, px, size,
+        };
+        use threadlane_client::{ClientCore, ClientDirs};
+        use threadlane_core::ids::DecisionId;
+        use threadlane_core::model::{DecisionOption, DecisionStatus};
+        use threadlane_desktop::{AppState, DecisionCommand, DecisionKey, Refresh, TaskLoad};
+        use tokio::sync::{RwLock, mpsc};
+
+        use crate::keyboard::DecisionScroll;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+
+        let mut detail = long_task_detail(false);
+        detail.summary.task.status = TaskStatus::WaitingOnYou;
+        let decision_id = DecisionId(900);
+        // Build a tall pending decision card whose bottom note field sits well
+        // below a 620px window height when the top of the card is at y = 0.
+        let mut tall_decision = detail.decisions[0].clone();
+        tall_decision.id = decision_id;
+        tall_decision.status = DecisionStatus::Pending;
+        tall_decision.answer = None;
+        tall_decision.question =
+            "Which rollout strategy should we pick for the tall decision card?".into();
+        tall_decision.options = (1..=16)
+            .map(|i| DecisionOption {
+                label: format!(
+                    "Option {i}: keep task-page scroll performance isolated while verifying decision layout"
+                ),
+                effect: serde_json::json!({ "option": i }),
+            })
+            .collect();
+        detail.decisions.push(tall_decision.clone());
+
+        let mut state = AppState::paired(["work"]);
+        state.apply_partial(Refresh::with_decisions("work", vec![tall_decision]));
+        state.apply_task(TaskLoad::loaded("work".into(), detail, Vec::new()));
+
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+        let screen = crate::Screen::Task {
+            space: "work".into(),
+            task: TaskId(42),
+        };
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(620.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+
+        for _ in 0..3 {
+            let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+
+        let viewport_height = f32::from(cx.update(|cx| {
+            view.read(cx)
+                .task_main_view
+                .read(cx)
+                .viewport_bounds()
+                .size
+                .height
+        }));
+        let top_before_reply = cx.update(|cx| view.read(cx).task_main_view.read(cx).scroll_px_y());
+
+        // Trigger Reply on the tall pending decision. The note field sits at the
+        // bottom of the card (below the viewport), so the task list must scroll
+        // down to reveal it and then clear `scroll_to_decision`.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.decision_shortcut(DecisionCommand::Reply, window, cx);
+            });
+        });
+        for _ in 0..3 {
+            let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+
+        let (after_reply_y, scroll_req_after_reply, pending_count, has_input, pending_bounds) = cx
+            .update(|cx| {
+                let desktop = view.read(cx);
+                let main = desktop.task_main_view.read(cx);
+                (
+                    main.scroll_px_y(),
+                    desktop.scroll_to_decision.get(),
+                    main.snapshot.pending_decisions.len(),
+                    desktop.decision_inputs.contains_key(&DecisionKey {
+                        space: "work".into(),
+                        id: decision_id,
+                    }),
+                    main.pending_reveal_bounds.get(),
+                )
+            });
+        assert_eq!(
+            scroll_req_after_reply,
+            DecisionScroll::None,
+            "note reveal must settle and clear scroll_to_decision (pending_count={pending_count}, has_input={has_input}, pending_bounds={pending_bounds:?}, after_reply_y={after_reply_y})"
+        );
+        assert!(
+            after_reply_y < top_before_reply - 100.0,
+            "Reply on a tall decision (viewport {viewport_height}px) must scroll down to reveal the note field; before={top_before_reply}, after={after_reply_y}"
+        );
+
+        // Scroll far below the decision card, then trigger Reply again: the list
+        // must bring the off-screen row back AND still reveal its note field
+        // rather than stopping at the top of the tall card.
+        for step in 0..25 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position: point(px(500.), px(300.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                        modifiers: Default::default(),
+                        touch_phase: if step == 0 {
+                            TouchPhase::Started
+                        } else {
+                            TouchPhase::Moved
+                        },
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        }
+        let scrolled_away_y = cx.update(|cx| view.read(cx).task_main_view.read(cx).scroll_px_y());
+        assert!(scrolled_away_y < after_reply_y - 500.0);
+
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |desktop, cx| {
+                let key = DecisionKey {
+                    space: "work".into(),
+                    id: decision_id,
+                };
+                desktop.focus_decision_note(&key, window, cx);
+            });
+        });
+        for _ in 0..3 {
+            let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        let (re_revealed_y, scroll_req_after_second) = cx.update(|cx| {
+            let desktop = view.read(cx);
+            (
+                desktop.task_main_view.read(cx).scroll_px_y(),
+                desktop.scroll_to_decision.get(),
+            )
+        });
+        assert_eq!(scroll_req_after_second, DecisionScroll::None);
+        assert!(
+            (re_revealed_y - after_reply_y).abs() < 40.0,
+            "re-revealing note from far below should land near the note field ({after_reply_y}), got {re_revealed_y}"
+        );
 
         let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
     }
