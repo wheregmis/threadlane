@@ -208,7 +208,7 @@ mod tests {
         client::{OrgRequest, TaskReply, TaskRequest},
         link::LinkError,
         model::{BackendKind, Lease, MachineReport, Mode},
-        store::InboxStore as _,
+        store::{InboxStore as _, TaskStore as _},
     };
     use threadlane_transport_iroh::{SecretKey, hub_endpoint, serve_with_runners};
 
@@ -303,11 +303,26 @@ mod tests {
         };
         let local_id = core.local_machine().await.unwrap();
         let local = LocalLink::new(core.clone(), local_id).with_routes(routes);
-        local.hello(&report).await.unwrap();
+        let no_backend = MachineReport {
+            backends: json!({}),
+            ..report.clone()
+        };
+        local.hello(&no_backend).await.unwrap();
         assert!(
             local.request_work().await.unwrap().is_none(),
             "the Mac/hub must not steal the remote project task"
         );
+        assert!(
+            core.db()
+                .task(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .waiting_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Linux test worker (offline)"))
+        );
+        local.hello(&report).await.unwrap();
 
         let outsider = RemoteRunnerLink::open(SecretKey::generate(), hub_key, address)
             .await

@@ -19,10 +19,11 @@ impl LocalLink {
             .await
             .map_err(link_error)?
             .ok_or_else(|| LinkError::Rejected(format!("machine {} not found", self.machine)))?;
+        let usable = !usable_backends(&machine.backends).is_empty();
         if matches!(
             machine.status,
             MachineStatus::Revoked | MachineStatus::Draining
-        ) || usable_backends(&machine.backends).is_empty()
+        ) || (!usable && (!machine.is_hub || self.routes.is_empty()))
         {
             return Ok(None);
         }
@@ -67,6 +68,9 @@ impl LocalLink {
                     }
                     continue;
                 }
+            }
+            if !usable {
+                continue;
             }
             let granted = match inner
                 .db
