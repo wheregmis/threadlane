@@ -4217,7 +4217,7 @@ async fn project_team_delegates_and_wakes_its_parent_after_review() {
         panic!("expected independent review of the child")
     };
     assert_eq!(review.agent_name, "Reviewer");
-    call(&hub, &child_lease, &review, "review", threadlane_hub::FINISH_REVIEW,
+    call(&hub, &child_lease, &review, "review", "finish_review",
         json!({"verdict":"approved","feedback":"Report verified","checks":"not_applicable","checks_note":"Manual evidence review"})).await.unwrap();
     finish_run(&hub, &child_lease, &review).await;
     let returned = hub.db.pending_events(parent.lane_id).await.unwrap();
