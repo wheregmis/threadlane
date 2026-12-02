@@ -116,7 +116,7 @@ jobs:
   publish:
     name: Publish release packages
     needs: build
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
