@@ -1832,12 +1832,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn remove_worker(
-        &mut self,
-        space: String,
-        machine: threadlane_core::ids::MachineId,
-        cx: &mut Context<Self>,
-    ) {
+    fn remove_worker(&mut self, space: String, machine: MachineId, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
         self.run(
             async move { core.read().await.revoke_worker(&space, machine).await },

@@ -387,12 +387,12 @@ impl Desktop {
                         .child(button(format!("copy-worker-command-{}",space.name))
                             .small().outline().label("Copy worker command")
                             .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied_command.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied_command.clone()));
                             })))
                         .child(button(format!("copy-worker-code-{}",space.name))
                             .small().outline().label(format!("Copy worker code for {project}"))
                             .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(secret.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(secret.clone()));
                             })));
                 }
                 part = part.child(form);
