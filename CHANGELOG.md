@@ -5,9 +5,7 @@
 
 ### Features
 
-* show provider plan usage in the sidebar ([e96a465](https://github.com/wheregmis/threadlane/commit/e96a465f64f8bc6483431b8609e63b5de015252d))
 * show provider plan usage in the sidebar ([64b321f](https://github.com/wheregmis/threadlane/commit/64b321fcc25348ff835c7af1196572d95b037443))
-* sync each backend's models and efforts for agent pickers ([bd0fda2](https://github.com/wheregmis/threadlane/commit/bd0fda23a8af3cf3db31663f4eeb62c35d9d12c6))
 * sync each backend's models and efforts for agent pickers ([b950316](https://github.com/wheregmis/threadlane/commit/b950316d37893bb1b5c4d14f46b5bc7e8ed11602))
 
 
