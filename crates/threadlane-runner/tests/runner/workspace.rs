@@ -308,6 +308,7 @@ async fn work_that_does_not_apply_on_the_task_branch_is_kept_aside() {
     git(&path, &["switch", "--quiet", "--detach", "HEAD~1"]);
     // Untracked here, tracked on the task branch: switching back would overwrite it.
     std::fs::write(path.join("task.txt"), "mine").unwrap();
+    write_rule(&path, &generated_rule());
     let refused = s
         .workspaces
         .checkpoint(T1, std::slice::from_ref(&s.repository), "x")
@@ -325,6 +326,14 @@ async fn work_that_does_not_apply_on_the_task_branch_is_kept_aside() {
     assert_eq!(
         git(&path, &["show", "threadlane/T-0001-switched:task.txt"]),
         "mine"
+    );
+    assert!(
+        !git(
+            &path,
+            &["ls-tree", "-r", "--name-only", "threadlane/T-0001-switched"]
+        )
+        .contains(RULES_FILE),
+        "the fallback snapshot also excludes runtime rules"
     );
 }
 

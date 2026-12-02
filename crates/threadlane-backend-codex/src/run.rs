@@ -148,7 +148,7 @@ impl Launch {
         args.into_iter().map(OsString::from).collect()
     }
 
-    fn spawn(&self, session: &NativeSession, token: Option<&str>) -> std::io::Result<Process> {
+    fn spawn(&self, session: &NativeSession, token: Option<&str>) -> io::Result<Process> {
         let mut command = Command::new(&self.program);
         command
             .args(self.args(session))
@@ -167,7 +167,7 @@ impl Launch {
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            return Err(std::io::Error::other("codex's pipes were not set up"));
+            return Err(io::Error::other("codex's pipes were not set up"));
         };
         let prompt = self.prompt.clone();
         let stdin_task = tokio::spawn(async move {
@@ -295,7 +295,7 @@ impl RulesFile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        use std::io::Write as _;
+        use io::Write as _;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -339,16 +339,14 @@ struct Process {
 
 impl Process {
     /// Kills the process unless it has already exited, and reaps it.
-    async fn kill(&mut self) -> std::io::Result<()> {
+    async fn kill(&mut self) -> io::Result<()> {
         if self.child.try_wait()?.is_some() {
             return Ok(());
         }
         self.child.start_kill()?;
         match tokio::time::timeout(KILL_WAIT, self.child.wait()).await {
             Ok(status) => status.map(drop),
-            Err(_) => Err(std::io::Error::other(
-                "codex did not exit after being killed",
-            )),
+            Err(_) => Err(io::Error::other("codex did not exit after being killed")),
         }
     }
 
@@ -422,7 +420,7 @@ impl CodexRun {
         server: Option<McpServer>,
         rules: Option<RulesFile>,
         scratch: Option<TempDir>,
-    ) -> std::io::Result<Self> {
+    ) -> io::Result<Self> {
         let process = launch.spawn(session, server.as_ref().map(McpServer::token))?;
         let resuming = match session {
             NativeSession::Resume { id } => Some(id.clone()),
