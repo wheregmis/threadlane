@@ -795,6 +795,18 @@ pub struct Refresh {
 }
 
 impl Refresh {
+    /// A refresh containing only pending decisions for `space`.
+    #[must_use]
+    pub fn with_decisions(space: impl Into<String>, decisions: Vec<Decision>) -> Self {
+        Self {
+            decisions: vec![SpaceDecisions {
+                space: space.into(),
+                decisions: Ok(decisions),
+            }],
+            ..Self::default()
+        }
+    }
+
     /// The paired name of a single-hub result from [`refresh_each`].
     #[must_use]
     pub fn refreshed_space(&self) -> Option<&str> {
@@ -1124,6 +1136,23 @@ pub struct TaskLoad {
     task: TaskId,
     detail: Result<TaskDetail, ClientError>,
     pulls: Result<Vec<threadlane_core::client::TaskPullRequest>, ClientError>,
+}
+
+impl TaskLoad {
+    /// Builds a loaded task snapshot directly, without a hub round-trip.
+    #[must_use]
+    pub fn loaded(
+        space: String,
+        detail: TaskDetail,
+        pulls: Vec<threadlane_core::client::TaskPullRequest>,
+    ) -> Self {
+        Self {
+            space,
+            task: detail.summary.task.id,
+            detail: Ok(detail),
+            pulls: Ok(pulls),
+        }
+    }
 }
 
 /// Asks the hub of `space` for task `task` in full.

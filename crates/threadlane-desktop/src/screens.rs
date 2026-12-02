@@ -7,7 +7,7 @@ use gpui_kit::component::{Sizable as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use threadlane_desktop::{Consequence, EmptyRegion, Gap};
 
-use crate::components::{button, empty_state};
+use crate::components::{button, desktop_listener, empty_state};
 use crate::icons::AppIcon;
 use crate::tokens::{MD, TYPE_BODY, XS};
 use crate::{Desktop, Screen};
@@ -26,6 +26,7 @@ mod settings;
 pub(crate) mod shell;
 mod skills;
 mod task;
+pub(crate) use task::TaskMainView;
 
 /// What a part shows instead of its contents: that it is loading, or the
 /// hub's error.
@@ -233,6 +234,15 @@ impl Desktop {
         text: String,
         cx: &mut Context<Self>,
     ) -> Button {
+        self.copyable_with(&cx.entity().downgrade(), id, text)
+    }
+
+    pub(super) fn copyable_with(
+        &self,
+        desktop: &WeakEntity<Self>,
+        id: impl Into<SharedString>,
+        text: String,
+    ) -> Button {
         button(id.into())
             .ghost()
             .small()
@@ -241,6 +251,8 @@ impl Desktop {
             .child(div().min_w_0().truncate().child(text.clone()))
             .tooltip(format!("Copy {text}"))
             .accessibility_label(format!("Copy {text}"))
-            .on_click(cx.listener(move |this, _, _, cx| this.copy(text.clone(), cx)))
+            .on_click(desktop_listener(desktop, move |this, _, _, cx| {
+                this.copy(text.clone(), cx)
+            }))
     }
 }

@@ -8,7 +8,7 @@ use gpui_kit::*;
 use threadlane_core::workspace::DiffPreview;
 use threadlane_desktop::{count_form, format_count};
 
-use super::{button, meta};
+use super::{button, desktop_listener, meta};
 use crate::Desktop;
 use crate::icons::AppIcon;
 use crate::tokens::{BADGE_RADIUS, MD, ROW_RADIUS, SM, Status, TABULAR, TYPE_META, XS, XXS};
@@ -19,7 +19,13 @@ const DIFF_MAX_HEIGHT: Rems = rems(17.5);
 impl Desktop {
     /// Renders a compact file-stat summary with an expandable unified diff
     /// preview using theme semantic status tokens.
-    pub(crate) fn diff_preview(&self, id: String, diff: &DiffPreview, cx: &Context<Self>) -> Div {
+    pub(crate) fn diff_preview_with(
+        &self,
+        desktop: &WeakEntity<Self>,
+        id: String,
+        diff: &DiffPreview,
+        cx: &App,
+    ) -> Div {
         let expanded = self.state.diff_expanded(&id);
         let toggle_id = id.clone();
         let (add_ink, add_tint) = Status::Done.colors(cx.theme());
@@ -85,7 +91,7 @@ impl Desktop {
                         AppIcon::ChevronRight
                     })
                     .label(if expanded { "Hide diff" } else { "Show diff" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(desktop_listener(desktop, move |this, _, _, cx| {
                         this.state.toggle_diff_expanded(toggle_id.clone());
                         cx.notify();
                     }))

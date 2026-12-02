@@ -31,6 +31,7 @@ struct Projection {
 pub struct ConversationState {
     state: AppState,
     projections: RefCell<Vec<Projection>>,
+    revision: u64,
 }
 
 impl From<AppState> for ConversationState {
@@ -38,6 +39,7 @@ impl From<AppState> for ConversationState {
         Self {
             state,
             projections: RefCell::new(Vec::new()),
+            revision: 0,
         }
     }
 }
@@ -53,16 +55,31 @@ impl Deref for ConversationState {
 impl DerefMut for ConversationState {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.projections.get_mut().clear();
+        self.revision = self.revision.wrapping_add(1);
         &mut self.state
     }
 }
 
 impl ConversationState {
+    /// Monotonic revision bumped on every general state mutation, excluding
+    /// unsubmitted draft edits via [`Self::edit_draft`].
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Typing changes only the composer's unsubmitted draft text/error, neither of
     /// which participates in conversation rows. Keep this explicit seam narrow:
     /// submissions and every other mutation still use conservative invalidation.
     pub fn edit_draft(&mut self, destination: &Destination, text: &str) {
         self.state.edit_draft(destination, text);
+    }
+
+    /// Remembered window dimensions are persisted UI preferences that do not
+    /// affect conversation rows or task views; keep projections and `revision`
+    /// intact even though `Desktop::render` calls this every frame.
+    pub fn set_window_size(&mut self, width: f32, height: f32) {
+        self.state.set_window_size(width, height);
     }
 
     /// Ordered rows for one conversation. Time labels depend on the local date
@@ -210,5 +227,37 @@ mod tests {
             &*first,
             state.state.conversation("work", "api", &when(0, 0))
         );
+    }
+
+    #[test]
+    fn set_window_size_and_edit_draft_preserve_revision_and_projections() {
+        let mut state = ConversationState::from(AppState::paired(["work"]));
+        state.sent(
+            "work",
+            "api",
+            "hello",
+            EventId(1),
+            Timestamp::from_millis(0),
+        );
+        let initial_rev = state.revision();
+        let rows = state.conversation("work", "api", &when(0, 0));
+
+        state.set_window_size(1280.0, 820.0);
+        assert_eq!(state.revision(), initial_rev);
+        assert!(Arc::ptr_eq(
+            &rows,
+            &state.conversation("work", "api", &when(0, 0))
+        ));
+
+        let destination = Destination::Lead("work".to_owned(), "api".to_owned());
+        state.edit_draft(&destination, "draft text");
+        assert_eq!(state.revision(), initial_rev);
+        assert!(Arc::ptr_eq(
+            &rows,
+            &state.conversation("work", "api", &when(0, 0))
+        ));
+
+        state.visit_conversation("work", "api");
+        assert_eq!(state.revision(), initial_rev + 1);
     }
 }

@@ -1,5 +1,8 @@
 //! One decision card for Home, project conversation, and task screens.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -12,13 +15,33 @@ use threadlane_desktop::{DecisionChoice, DecisionDisplay, ProseLimit, Queued, Wh
 
 use crate::Desktop;
 use crate::components::{
-    button, count_badge, decision_option, decision_ring, decision_surface, decision_title, field,
-    meta, status_badge,
+    ProseCache, button, count_badge, decision_option, decision_ring, decision_surface,
+    decision_title, desktop_listener, field, meta, status_badge,
 };
 use crate::keyboard::DecisionScroll;
 use crate::menus::{DecisionShortcut, shortcut_hint};
 use crate::tokens::{Status, XS};
 use threadlane_desktop::DecisionCommand;
+
+pub(super) type PendingRevealBounds = Rc<Cell<Option<(DecisionScroll, Bounds<Pixels>)>>>;
+
+#[derive(Clone)]
+pub(super) enum DecisionRevealTarget {
+    None,
+    Scroll(ScrollHandle),
+    List {
+        list_state: ListState,
+        pending_bounds: PendingRevealBounds,
+    },
+}
+
+fn reveal_delta(bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Pixels {
+    if bounds.top() < viewport.top() || bounds.size.height > viewport.size.height {
+        viewport.top() - bounds.top()
+    } else {
+        (viewport.bottom() - bounds.bottom()).min(Pixels::ZERO)
+    }
+}
 
 impl Desktop {
     pub(super) fn decision(&self, queued: &Queued, when: &When, cx: &mut Context<Self>) -> Div {
@@ -30,6 +53,23 @@ impl Desktop {
     }
 
     pub(super) fn decision_display(&self, display: DecisionDisplay, cx: &mut Context<Self>) -> Div {
+        self.decision_display_with(
+            &cx.entity().downgrade(),
+            None,
+            display,
+            DecisionRevealTarget::Scroll(self.decision_scroll.clone()),
+            cx,
+        )
+    }
+
+    pub(super) fn decision_display_with(
+        &self,
+        desktop: &WeakEntity<Self>,
+        prose_cache: Option<&Rc<RefCell<ProseCache>>>,
+        display: DecisionDisplay,
+        reveal_target: DecisionRevealTarget,
+        cx: &App,
+    ) -> Div {
         let DecisionDisplay {
             key,
             project,
@@ -47,10 +87,10 @@ impl Desktop {
             answering,
         } = display;
         let menu_id = key.id;
-        let menu_view = cx.entity().downgrade();
+        let menu_view = desktop.clone();
         let prefix = format!("{}-{}", key.space, key.id);
         let copy_id = self
-            .copyable(format!("copy-{prefix}"), key.id.to_string(), cx)
+            .copyable_with(desktop, format!("copy-{prefix}"), key.id.to_string())
             .font_family(cx.theme().mono_font_family.clone())
             .tab_stop(true);
         let option_rows = options
@@ -83,9 +123,9 @@ impl Desktop {
                         "Choose this option when the card is current  {hint}"
                     ))
                 })
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.submit_decision(choice.clone(), cx)),
-                )
+                .on_click(desktop_listener(desktop, move |this, _, _, cx| {
+                    this.submit_decision(choice.clone(), cx)
+                }))
             })
             .collect::<Vec<_>>();
         let mut card = decision_surface(contents.dashed, cx)
@@ -112,27 +152,35 @@ impl Desktop {
             )
             .child(decision_title(question))
             .children(body.map(|body| {
-                self.prose(
+                self.prose_with(
+                    desktop,
+                    prose_cache,
                     format!("question-{prefix}"),
                     &key.space,
                     Some(&project),
                     body,
-                    cx,
                 )
                 .limit(ProseLimit::Question)
             }))
             .children(contents.context.map(|line| {
-                self.decision_context(format!("context-{prefix}"), &key.space, &project, line, cx)
+                self.decision_context_with(
+                    desktop,
+                    prose_cache,
+                    format!("context-{prefix}"),
+                    &key.space,
+                    &project,
+                    line,
+                    cx,
+                )
             }))
             .children(contents.details.into_iter().map(|line| div().child(line)))
-            .children(
-                contents
-                    .diff
-                    .as_ref()
-                    .map(|diff| self.diff_preview(format!("decision-{prefix}"), diff, cx)),
-            )
+            .children(contents.diff.as_ref().map(|diff| {
+                self.diff_preview_with(desktop, format!("decision-{prefix}"), diff, cx)
+            }))
             .children(contents.would_run_as.map(|line| {
-                self.decision_context(
+                self.decision_context_with(
+                    desktop,
+                    prose_cache,
                     format!("would-run-{prefix}"),
                     &key.space,
                     &project,
@@ -145,12 +193,13 @@ impl Desktop {
             card = card
                 .child(meta(record.status, cx))
                 .children(record.note.map(|note| {
-                    self.prose(
+                    self.prose_with(
+                        desktop,
+                        prose_cache,
                         format!("note-{prefix}"),
                         &key.space,
                         Some(&project),
                         note,
-                        cx,
                     )
                 }));
         } else if show_note {
@@ -160,6 +209,7 @@ impl Desktop {
                         field(note).aria_label(contents.note_label),
                         current,
                         DecisionScroll::Note,
+                        &reveal_target,
                     ),
                 ));
             }
@@ -176,7 +226,7 @@ impl Desktop {
                         shortcut_hint(cx, &DecisionShortcut(DecisionCommand::Reply)),
                         |button, hint| button.tooltip(format!("Other instructions…  {hint}")),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(desktop_listener(desktop, move |this, _, window, cx| {
                         this.state.reveal_decision_note(reply.clone());
                         this.focus_decision_note(&reply, window, cx);
                     })),
@@ -189,7 +239,7 @@ impl Desktop {
                     .checked(checked)
                     .label(label.clone())
                     .accessibility_label(label)
-                    .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                    .on_click(desktop_listener(desktop, move |this, _: &bool, _, cx| {
                         this.state.toggle_always(&key.space, key.id);
                         cx.notify();
                     })),
@@ -205,6 +255,7 @@ impl Desktop {
                 }),
             linked || (current && self.reveal_linked_decision.is_none()),
             DecisionScroll::Card,
+            &reveal_target,
         )
     }
 
@@ -213,53 +264,103 @@ impl Desktop {
         element: impl IntoElement,
         current: bool,
         part: DecisionScroll,
+        target: &DecisionRevealTarget,
     ) -> Div {
-        let scroll = self.decision_scroll.clone();
         let request = self.scroll_to_decision.clone();
+        // Only attach `on_children_prepainted` on the single frame a reveal is
+        // pending; leaving it attached every frame opts the scroll container
+        // out of `gpui-fast` scroll layers via `note_uncarried`.
+        let pending =
+            current && request.get() == part && !matches!(target, DecisionRevealTarget::None);
+        let target = target.clone();
         div()
             .w_full()
             .flex_none()
             .child(element)
-            .when(current, |target| {
-                target.on_children_prepainted(move |children, window, _| {
+            .when(pending, |div| {
+                div.on_children_prepainted(move |children, window, cx| {
                     if request.get() != part {
                         return;
                     }
-                    request.set(DecisionScroll::None);
                     let Some(bounds) = children.first().copied() else {
                         return;
                     };
-                    let viewport = scroll.bounds();
-                    let delta = if bounds.top() < viewport.top()
-                        || bounds.size.height > viewport.size.height
-                    {
-                        viewport.top() - bounds.top()
-                    } else {
-                        (viewport.bottom() - bounds.bottom()).min(Pixels::ZERO)
-                    };
-                    if delta != Pixels::ZERO {
-                        let scroll = scroll.clone();
-                        window.on_next_frame(move |window, _| {
-                            let offset = scroll.offset();
-                            let y = (offset.y + delta).clamp(-scroll.max_offset().y, Pixels::ZERO);
-                            scroll.set_offset(point(offset.x, y));
-                            window.refresh();
-                        });
+                    match target.clone() {
+                        DecisionRevealTarget::None => {}
+                        DecisionRevealTarget::Scroll(scroll) => {
+                            request.set(DecisionScroll::None);
+                            let delta = reveal_delta(bounds, scroll.bounds());
+                            if delta != Pixels::ZERO {
+                                window.on_next_frame(move |window, _| {
+                                    let offset = scroll.offset();
+                                    let y = (offset.y + delta)
+                                        .clamp(-scroll.max_offset().y, Pixels::ZERO);
+                                    scroll.set_offset(point(offset.x, y));
+                                    window.refresh();
+                                });
+                            }
+                        }
+                        DecisionRevealTarget::List {
+                            list_state,
+                            pending_bounds,
+                        } => {
+                            // Defer all `ListState` reads/writes until after
+                            // `List::prepaint` drops its mutable borrow and
+                            // updates `viewport_bounds()`. Updating the shared
+                            // cell keeps the latest bounds if `List::prepaint`
+                            // runs a second autoscroll pass on the same frame.
+                            let already_scheduled =
+                                pending_bounds.replace(Some((part, bounds))).is_some();
+                            if !already_scheduled {
+                                let request = request.clone();
+                                window.defer(cx, move |window, _| {
+                                    let Some((pending_part, bounds)) = pending_bounds.take() else {
+                                        return;
+                                    };
+                                    if request.get() != pending_part {
+                                        return;
+                                    }
+                                    request.set(DecisionScroll::None);
+                                    let viewport = list_state.viewport_bounds();
+                                    if viewport.size.height <= Pixels::ZERO {
+                                        return;
+                                    }
+                                    let delta = reveal_delta(bounds, viewport);
+                                    if delta != Pixels::ZERO {
+                                        let offset = list_state.scroll_px_offset_for_scrollbar();
+                                        let max_offset = list_state.max_offset_for_scrollbar();
+                                        let target_y =
+                                            (offset.y + delta).clamp(-max_offset.y, Pixels::ZERO);
+                                        let applied = target_y - offset.y;
+                                        if applied != Pixels::ZERO {
+                                            list_state.scroll_by(-applied);
+                                            window.refresh();
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     }
                 })
             })
     }
 
-    fn decision_context(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper forwarding weak desktop handle, optional prose cache, and reveal flag"
+    )]
+    fn decision_context_with(
         &self,
+        desktop: &WeakEntity<Self>,
+        prose_cache: Option<&Rc<RefCell<ProseCache>>>,
         id: String,
         space: &str,
         project: &str,
         line: String,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> Div {
         div()
             .text_color(cx.theme().muted_foreground)
-            .child(self.prose(id, space, Some(project), line, cx))
+            .child(self.prose_with(desktop, prose_cache, id, space, Some(project), line))
     }
 }
