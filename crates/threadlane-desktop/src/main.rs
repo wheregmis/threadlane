@@ -330,6 +330,8 @@ impl Screen {
             ["machines"] => Self::Machines,
             ["routines"] => Self::Routines(None),
             ["settings"] => Self::Settings(None),
+            ["add-space"] => Self::AddSpace,
+            ["space-settings", space] => Self::Settings(Some((*space).to_owned())),
             [space, task] if TaskId::parse(task).is_some() && task.starts_with(['T', 't']) => {
                 Self::Task {
                     space: (*space).to_owned(),
@@ -468,6 +470,8 @@ struct Desktop {
     /// on the app's build: its toast offers to try again.
     hub_restart_failed: Option<u64>,
     join_error: Option<String>,
+    join_pending: bool,
+    custom_hub_folder: bool,
     routine_error: Option<String>,
     decision_scroll: ScrollHandle,
     task_main_view: Entity<screens::TaskMainView>,
@@ -513,6 +517,7 @@ struct Desktop {
         threadlane_client::IssuedCode,
     )>,
     worker_code_pending: bool,
+    worker_project_options: bool,
     worker_code_error: Option<String>,
     worker_copied: Option<&'static str>,
     /// Where a newly paired space's feed goes.
@@ -849,6 +854,8 @@ impl Desktop {
             last_activity_revision: 0,
             hub_restart_failed: None,
             join_error: None,
+            join_pending: false,
+            custom_hub_folder: false,
             routine_error: None,
             decision_scroll: ScrollHandle::default(),
             task_main_view,
@@ -890,6 +897,7 @@ impl Desktop {
             enroll_space: None,
             worker_code: None,
             worker_code_pending: false,
+            worker_project_options: false,
             worker_code_error: None,
             worker_copied: None,
             shown,
@@ -2031,17 +2039,19 @@ impl Desktop {
     /// Pairs this app with the hub of the join code under the name given,
     /// as `threadlane hub join <name> <code>` does; its feed follows.
     fn join_space(&mut self, cx: &mut Context<Self>) {
+        if self.join_pending {
+            return;
+        }
         let name = self.space_name.read(cx).value().trim().to_owned();
         let code = self.join_code.read(cx).value().trim().to_owned();
-        if name.is_empty() || code.is_empty() {
-            self.join_error = Some("Give the space a name and paste its join code.".to_owned());
+        if let Some(message) = screens::connections::join_input_error(&name, &code) {
+            self.join_error = Some(message.to_owned());
             cx.notify();
             return;
         }
         self.join_error = None;
+        self.join_pending = true;
         let (core, shown) = (Arc::clone(&self.core), self.shown.clone());
-        self.state
-            .report(Activity::Working(format!("Pairing {name}…")));
         self.run(
             async move {
                 let joined = {
@@ -2056,9 +2066,14 @@ impl Desktop {
                 });
                 (name, joined)
             },
-            |this, (name, joined), cx| match joined {
-                Ok(()) => this.space_paired(&name, format!("Paired {name}."), cx),
-                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            |this, (name, joined), cx| {
+                this.join_pending = false;
+                match joined {
+                    Ok(()) => this.space_paired(&name, format!("Connected to {name}."), cx),
+                    Err(error) => {
+                        this.join_error = Some(describe(&error));
+                    }
+                }
             },
             cx,
         );
@@ -2069,19 +2084,31 @@ impl Desktop {
     /// screen names, as `threadlane hub add <name> <dir>` does; its feed
     /// follows.
     fn pair_directory(&mut self, cx: &mut Context<Self>) {
+        if self.join_pending {
+            return;
+        }
         let name = self.space_name.read(cx).value().trim().to_owned();
-        let dir = self.hub_dir.read(cx).value().to_string();
+        let dir = if self.custom_hub_folder {
+            let dir = self.hub_dir.read(cx).value().to_string();
+            if dir.trim().is_empty() {
+                self.join_error = Some("Choose the local space’s folder first.".to_owned());
+                cx.notify();
+                return;
+            }
+            dir
+        } else {
+            String::new()
+        };
         if name.is_empty() {
             self.join_error = Some("Give the space a name.".to_owned());
             cx.notify();
             return;
         }
         self.join_error = None;
-        let dir = screens::machines::parse_hub_dir(&dir, std::env::var_os("HOME").as_deref());
+        self.join_pending = true;
+        let dir = screens::connections::parse_hub_dir(&dir, std::env::var_os("HOME").as_deref());
         let (core, shown) = (Arc::clone(&self.core), self.shown.clone());
         let client_dir = self.state.client_dir().map(std::path::Path::to_path_buf);
-        self.state
-            .report(Activity::Working(format!("Pairing {name}…")));
         self.run(
             async move {
                 let paired = {
@@ -2128,7 +2155,7 @@ impl Desktop {
                             }
                             None => (None, true),
                         };
-                        Ok(screens::machines::paired_directory_message(
+                        Ok(screens::connections::paired_directory_message(
                             &name,
                             data_dir.as_deref(),
                             running,
@@ -2138,9 +2165,14 @@ impl Desktop {
                 };
                 (name, paired)
             },
-            |this, (name, paired), cx| match paired {
-                Ok(message) => this.space_paired(&name, message, cx),
-                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            |this, (name, paired), cx| {
+                this.join_pending = false;
+                match paired {
+                    Ok(message) => this.space_paired(&name, message, cx),
+                    Err(error) => {
+                        this.join_error = Some(describe(&error));
+                    }
+                }
             },
             cx,
         );
@@ -2153,6 +2185,7 @@ impl Desktop {
         self.state.select_space(name);
         self.state.report(Activity::Done(message));
         self.clear_join = true;
+        self.custom_hub_folder = false;
         self.go(Screen::Home, cx);
         self.refresh(cx);
     }
@@ -2300,7 +2333,7 @@ impl Desktop {
                     this.nav_history.prune_space(&name);
                     this.state.space_removed(&name);
                     this.state
-                        .report(Activity::Done(format!("Unpaired {name}.")));
+                        .report(Activity::Done(format!("Disconnected from {name}.")));
                     let gone = match &this.screen {
                         Screen::Project { space, .. }
                         | Screen::Task { space, .. }
@@ -2313,7 +2346,7 @@ impl Desktop {
                         _ => false,
                     };
                     if gone {
-                        this.go(Screen::Machines, cx);
+                        this.go(Screen::Home, cx);
                     }
                     this.refresh(cx);
                 }
@@ -2432,11 +2465,9 @@ impl Render for Desktop {
             Screen::Settings(scope) => self.settings(scope.as_deref(), &when, cx),
             Screen::AddSpace => self.add_space(cx),
         };
-        // With no hub paired, every screen but Machines explains pairing.
-        let body = if self.state.first_run()
-            && !matches!(self.screen, Screen::Machines | Screen::AddSpace)
-        {
-            self.first_run(cx)
+        // With no space connected, show setup instead of empty screens.
+        let body = if self.state.first_run() && self.screen != Screen::AddSpace {
+            self.add_space(cx)
         } else {
             body
         };
