@@ -86,7 +86,11 @@ impl Launch {
         };
         args.extend([flag.into(), id.into()]);
         if let Some(model) = &self.model {
+            let (model, effort) = threadlane_core::backend::split_effort(model);
             args.extend(["--model".into(), model.into()]);
+            if let Some(effort) = effort {
+                args.extend(["--effort".into(), effort.into()]);
+            }
         }
         if !self.appended_instructions.is_empty() {
             args.extend([
