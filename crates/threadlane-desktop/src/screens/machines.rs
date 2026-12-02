@@ -284,11 +284,21 @@ impl Desktop {
                 cx,
             )
         });
+        let actions = div().child(
+            button("refresh-machines")
+                .small()
+                .ghost()
+                .icon(AppIcon::RotateCcw)
+                .label("Refresh")
+                .accessibility_label("Refresh machines")
+                .tab_stop(true)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+        );
         let mut screen = v_flex()
             .w_full()
             .max_w(READING_WIDTH)
             .gap_6()
-            .child(page_header("Machines", summary, None));
+            .child(page_header("Machines", summary, Some(actions)));
         if self.state.spaces().is_empty() {
             screen = screen.child(empty(EmptyRegion::Pairing, cx));
         }
@@ -330,13 +340,23 @@ impl Desktop {
                             button(format!("add-machine-{name}"))
                                 .outline()
                                 .small()
-                                .label("Add Machine")
-                                .accessibility_label(format!("Add Machine to {name}"))
+                                .label(if self.enroll_space.as_ref() == Some(&name) {
+                                    "Close setup"
+                                } else {
+                                    "Add Machine"
+                                })
+                                .accessibility_label(if self.enroll_space.as_ref() == Some(&name) {
+                                    format!("Close worker setup for {name}")
+                                } else {
+                                    format!("Add Machine to {name}")
+                                })
                                 .tab_stop(true)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.enroll_space = (this.enroll_space.as_ref() != Some(&name))
                                         .then(|| name.clone());
                                     this.worker_code = None;
+                                    this.worker_code_error = None;
+                                    this.worker_copied = None;
                                     cx.notify();
                                 }))
                         }),
@@ -349,7 +369,7 @@ impl Desktop {
                     .border_color(border)
                     .child(section("Add a worker machine"))
                     .child(meta(
-                        "Add compute for this space. Running tasks keep their original machines.",
+                        "A worker runs tasks on another computer. To open this space in another Threadlane app, use Paired apps below instead.",
                         cx,
                     ))
                     .child({
@@ -357,23 +377,29 @@ impl Desktop {
                         button(format!("worker-space-{name}"))
                             .small()
                             .primary()
-                            .label("Create worker code for this space")
+                            .label("This space")
+                            .accessibility_label(format!("Create worker code for {name}"))
+                            .self_start()
                             .disabled(self.worker_code_pending)
                             .tab_stop(true)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.issue_worker_code(name.clone(), None, "this space".into(), cx);
                             }))
                     })
-                    .child(meta("Or dedicate a worker to one project:", cx));
+                    ;
+                let mut projects = h_flex().gap_2().flex_wrap();
+                let mut has_projects = false;
                 for project in space.projects.iter().filter(|p| !p.archived) {
+                    has_projects = true;
                     let name = space.name.clone();
                     let project_name = project.name.clone();
                     let project_id = project.id;
-                    form = form.child(
+                    projects = projects.child(
                         button(format!("worker-project-{name}-{project_id}"))
                             .small()
                             .outline()
-                            .label(format!("Create worker code for {project_name}"))
+                            .label(project_name.clone())
+                            .accessibility_label(format!("Create worker code for {project_name}"))
                             .disabled(self.worker_code_pending)
                             .tab_stop(true)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -386,32 +412,66 @@ impl Desktop {
                             })),
                     );
                 }
+                if has_projects {
+                    form = form
+                        .child(meta("Or limit this worker to one project:", cx))
+                        .child(projects);
+                }
+                if self.worker_code_pending {
+                    form = form.child(meta("Creating a worker code…", cx));
+                }
+                if let Some(error) = &self.worker_code_error {
+                    form = form.child(meta(error.clone(), cx).text_color(cx.theme().danger));
+                }
                 if let Some((project_id, title, code)) = &self.worker_code
                     && code.space == space.name
-                    && code.expires_at > when.now
                 {
-                    let secret = code.code.clone();
-                    let namespace = secret.split('-').nth(1).unwrap_or_default();
-                    let scope = project_id.map_or_else(|| "pool".to_owned(), |id| id.to_string());
-                    let hub_short = namespace.chars().take(8).collect::<String>();
-                    let invitation = code.expires_at.as_millis();
-                    let command = format!(
-                        "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{scope}-{invitation} worker-join"
-                    );
-                    let copied_command = command.clone();
-                    form = form.child(meta(format!("On the other computer, run this command and then paste the worker code. Expires at {}.", when.time(code.expires_at)), cx))
-                        .child(div().font_family(cx.theme().mono_font_family.clone())
-                            .child(command))
-                        .child(button(format!("copy-worker-command-{}",space.name))
-                            .small().outline().label("Copy worker command")
-                            .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied_command.clone()));
-                            })))
-                        .child(button(format!("copy-worker-code-{}",space.name))
-                            .small().outline().label(format!("Copy worker code for {title}"))
-                            .tab_stop(true).on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(secret.clone()));
-                            })));
+                    if code.expires_at <= when.now {
+                        form = form.child(meta(
+                            "Worker code expired. Select a scope above to create another.",
+                            cx,
+                        ));
+                    } else {
+                        let secret = code.code.clone();
+                        let namespace = secret.split('-').nth(1).unwrap_or_default();
+                        let scope =
+                            project_id.map_or_else(|| "pool".to_owned(), |id| id.to_string());
+                        let hub_short = namespace.chars().take(8).collect::<String>();
+                        let invitation = code.expires_at.as_millis();
+                        let command = format!(
+                            "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{scope}-{invitation} worker-join"
+                        );
+                        let copy_action = |id: &'static str, label, value: String| {
+                            button(format!("copy-worker-{id}-{}", space.name))
+                                .small()
+                                .outline()
+                                .label(if self.worker_copied == Some(id) {
+                                    "Copied"
+                                } else {
+                                    label
+                                })
+                                .accessibility_label(label)
+                                .tab_stop(true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                    this.worker_copied = Some(id);
+                                    cx.notify();
+                                }))
+                        };
+                        form = form.child(
+                            card(cx)
+                                .gap_2()
+                                .child(section(format!("Worker code for {title}")))
+                                .child(meta("1. On the other computer, run this in a terminal with threadlane-hub installed.", cx))
+                                .child(div().whitespace_normal().font_family(cx.theme().mono_font_family.clone())
+                                    .child(command.clone()))
+                                .child(copy_action("command", "Copy command", command))
+                                .child(meta("2. Paste the worker code at the prompt. Leave the terminal running.", cx))
+                                .child(copy_action("code", "Copy worker code", secret))
+                                .child(meta("3. Look for the worker in this space’s machine list. Select Refresh if it has not appeared yet.", cx))
+                                .child(meta(format!("One-time code · expires at {}", when.time(code.expires_at)), cx)),
+                        );
+                    }
                 }
                 part = part.child(form);
             }
@@ -453,13 +513,16 @@ impl Desktop {
                     .last_seen
                     .filter(|_| machine.status == MachineStatus::Offline)
                     .map(|seen| format!("Last seen {}", when.moment(seen)));
-                let role = machine.is_hub.then(|| {
+                let role = if machine.is_hub {
                     if space.is_local_machine(machine) {
                         "Hub on this computer"
                     } else {
                         "Hub"
                     }
-                });
+                } else {
+                    "Worker"
+                };
+                let platform = machine.capabilities.get("os").and_then(|os| os.as_str());
                 part = part.child(
                     h_flex()
                         .flex_wrap()
@@ -494,7 +557,10 @@ impl Desktop {
                                             h_flex()
                                                 .flex_wrap()
                                                 .gap_x_2()
-                                                .children(role.map(|label| meta(label, cx)))
+                                                .child(meta(role, cx))
+                                                .children(
+                                                    platform.map(|os| meta(os.to_owned(), cx)),
+                                                )
                                                 .children(last_seen.map(|seen| meta(seen, cx))),
                                         ),
                                 ),
@@ -521,8 +587,8 @@ impl Desktop {
                                         .child(Icon::new(AppIcon::ChevronRight).size_4())
                                         .tooltip("View machine details")
                                         .accessibility_label(format!(
-                                            "View details for {} in {}. {task_limit}.",
-                                            machine.name, space.name,
+                                            "View details for {} in {}. {role}, {}. {task_limit}.",
+                                            machine.name, space.name, machine.status,
                                         ))
                                         .tab_stop(true)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -600,8 +666,8 @@ impl Desktop {
                             .child(
                                 button(format!("code-{name}"))
                                     .icon(AppIcon::KeyRound)
-                                    .label("New join code")
-                                    .accessibility_label(format!("New join code for {name}"))
+                                    .label("Pair another app")
+                                    .accessibility_label(format!("Pair another app with {name}"))
                                     .tooltip(
                                         "Pair another app with this space using a single-use code",
                                     )
@@ -646,26 +712,40 @@ impl Desktop {
             }
 
             if let Some(code) = self.state.code(&space.name) {
-                paired = paired.child(
-                    v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().muted)
-                        .child(
-                            div()
-                                .whitespace_normal()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(code.code.clone()),
-                        )
-                        .child(meta(
-                            format!(
-                                "Run `threadlane hub join <name> <code>` on the other computer before {}. The code works once.",
-                                when.time(code.expires_at)
+                let expires = code.expires_at;
+                let code = code.code.clone();
+                if expires > when.now {
+                    paired = paired.child(
+                        card(cx)
+                            .gap_2()
+                            .child(section("App join code"))
+                            .child(meta(
+                                "On the other computer, open Threadlane → Add space → Another computer, then paste the code.",
+                                cx,
+                            ))
+                            .child(meta(
+                                format!("One-time code · expires at {}", when.time(expires)),
+                                cx,
+                            ))
+                            .child(
+                                button(format!("copy-app-code-{}", space.name))
+                                    .small()
+                                    .outline()
+                                    .label("Copy app join code")
+                                    .tab_stop(true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                        this.state.copied("app join code");
+                                        cx.notify();
+                                    })),
                             ),
-                            cx,
-                        )),
-                );
+                    );
+                } else {
+                    paired = paired.child(meta(
+                        "App join code expired. Select Pair another app to create another.",
+                        cx,
+                    ));
+                }
             }
             screen = screen.child(part.child(paired));
         }
@@ -756,18 +836,22 @@ impl Desktop {
             .gap(SM)
             .child(meta("Where is the hub?", cx))
             .child(locations)
-            .child(meta("Space name", cx))
+            .child(meta(if remote { "Space name on this computer" } else { "Space name" }, cx))
             .child(div().max_w(SPACE_NAME_WIDTH).child(field(&self.space_name)))
             .child(meta(
                 if remote {
-                    "Join code"
+                    "App join code"
                 } else {
                     "Hub data directory"
                 },
                 cx,
             ))
             .child(if remote {
-                field(&self.join_code).into_any_element()
+                v_flex()
+                    .gap_2()
+                    .child(field(&self.join_code))
+                    .child(meta("Get this code from Machines → Paired apps on a connected Threadlane app. Worker codes are for terminals, not this screen.", cx))
+                    .into_any_element()
             } else {
                 h_flex()
                     .gap(SM)
@@ -826,7 +910,7 @@ impl Desktop {
                  hub it is paired with.",
             ))
             .child(step(FIRST_RUN_PAIR_STEP.0, FIRST_RUN_PAIR_STEP.1).child(join_form))
-            .child(
+            .children((!self.remote_pairing).then(|| {
                 step(FIRST_RUN_START_STEP.0, FIRST_RUN_START_STEP.1).child(
                     div()
                         .p(SM)
@@ -835,8 +919,8 @@ impl Desktop {
                         .bg(cx.theme().muted)
                         .rounded(ROW_RADIUS)
                         .child(command),
-                ),
-            );
+                )
+            }));
         v_flex()
             .flex_1()
             .min_h_0()

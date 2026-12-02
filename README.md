@@ -416,7 +416,7 @@ sets how long an account waits when the backend did not say.
 
 ## Add a worker machine
 
-Open **Machines → Add Machine → Create worker code for this space** to share a worker across projects. To dedicate the worker to one project instead, select that project in Add Machine. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
+Open **Machines → Add Machine → This space** to share a worker across projects. To dedicate the worker to one project instead, select that project in Add Machine. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
 
 ```sh
 threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-join

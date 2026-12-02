@@ -513,6 +513,8 @@ struct Desktop {
         threadlane_client::IssuedCode,
     )>,
     worker_code_pending: bool,
+    worker_code_error: Option<String>,
+    worker_copied: Option<&'static str>,
     /// Where a newly paired space's feed goes.
     shown: mpsc::UnboundedSender<SpaceFeedItem>,
     /// Text to put in the memory editor at the next render.
@@ -888,6 +890,8 @@ impl Desktop {
             enroll_space: None,
             worker_code: None,
             worker_code_pending: false,
+            worker_code_error: None,
+            worker_copied: None,
             shown,
             fill_editor: None,
             fill_skill_slug: None,
@@ -1864,6 +1868,8 @@ impl Desktop {
         let active_space = space.clone();
         let core = Arc::clone(&self.core);
         self.worker_code = None;
+        self.worker_code_error = None;
+        self.worker_copied = None;
         self.run(
             async move { core.read().await.worker_code(&space, project).await },
             move |this, issued, _| {
@@ -1873,7 +1879,13 @@ impl Desktop {
                         this.worker_code = Some((project, title, code))
                     }
                     Ok(_) => {}
-                    Err(error) => this.state.report(Activity::Failed(describe(&error))),
+                    Err(error) if this.enroll_space.as_ref() == Some(&active_space) => {
+                        this.worker_code_error = Some(format!(
+                            "Could not create a worker code. {}",
+                            describe(&error)
+                        ));
+                    }
+                    Err(_) => {}
                 }
             },
             cx,
