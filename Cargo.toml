@@ -13,6 +13,7 @@ publish = false
 threadlane-backend-antigravity = { path = "crates/threadlane-backend-antigravity" }
 threadlane-backend-claude = { path = "crates/threadlane-backend-claude" }
 threadlane-backend-codex = { path = "crates/threadlane-backend-codex" }
+threadlane-backend-opencode = { path = "crates/threadlane-backend-opencode" }
 threadlane-client = { path = "crates/threadlane-client" }
 threadlane-core = { path = "crates/threadlane-core" }
 threadlane-hub = { path = "crates/threadlane-hub" }

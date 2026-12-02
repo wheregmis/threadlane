@@ -9,6 +9,7 @@ use anyhow::Context;
 use threadlane_backend_antigravity::AntigravityBackend;
 use threadlane_backend_claude::ClaudeBackend;
 use threadlane_backend_codex::CodexBackend;
+use threadlane_backend_opencode::OpencodeBackend;
 use threadlane_core::admission::AdmissionStore;
 use threadlane_core::client::{PairingReply, PairingRequest};
 use threadlane_core::runtime::NoHooks;
@@ -110,6 +111,9 @@ impl Hub {
                     Arc::new(CodexBackend::new(self.config.backends.codex.codex_config())),
                     Arc::new(AntigravityBackend::new(
                         self.config.backends.antigravity.program.clone(),
+                    )),
+                    Arc::new(OpencodeBackend::new(
+                        self.config.backends.opencode.program.clone(),
                     )),
                 ])
         })
@@ -373,6 +377,7 @@ async fn start_embedded_runner(
         claude = %claude.program.display(),
         codex = %codex.program.display(),
         antigravity = %config.backends.antigravity.program.display(),
+        opencode = %config.backends.opencode.program.display(),
         lanes_dir = %runner_config.lanes_dir.display(),
         max_parallel = runner_config.max_parallel,
         "starting the embedded runner"
@@ -415,7 +420,7 @@ mod tests {
         HubConfig::parse(&format!(
             "[iroh]\nbind = \"127.0.0.1:0\"\nlocal_discovery = false\n\
              [github]\ngh = \"/nonexistent/gh\"\n\
-             [runner]\ndebounce_secs = 0\n[backends.claude]\nprogram = {:?}\n[backends.codex]\nprogram = {:?}\n[backends.antigravity]\nprogram = \"/nonexistent/agy\"",
+             [runner]\ndebounce_secs = 0\n[backends.claude]\nprogram = {:?}\n[backends.codex]\nprogram = {:?}\n[backends.antigravity]\nprogram = \"/nonexistent/agy\"\n[backends.opencode]\nprogram = \"/nonexistent/opencode\"",
             program.display().to_string(),
             codex.display().to_string()
         ))

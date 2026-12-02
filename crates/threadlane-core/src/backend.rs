@@ -392,6 +392,8 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
             BackendKind::Codex => "$",
             // Headless Antigravity runs use name-based activation with slash commands disabled.
             BackendKind::Antigravity => "",
+            // OpenCode lists no installed skills yet, so no bound skill reaches here.
+            BackendKind::Opencode => "",
         };
         let installed = match self.installed_skills(Some(&request.working_dir)).await {
             Ok(installed) => installed,

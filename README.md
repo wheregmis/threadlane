@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Your coding agents. Your machines. You approve what ships.</b><br>
-  Run Claude Code, Codex and Antigravity as a team, on the Macs and Linux boxes you already own.
+  Run Claude Code, Codex, Antigravity and OpenCode as a team, on the Macs and Linux boxes you already own.
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@ You message a project's **lead** agent in plain words. A **hub** queues the work
 
 ## Why Threadlane
 
-- **Your hardware, your logins.** Runners use the `claude`, `codex` and `agy` you already have, on your accounts. When one account hits its usage limit, work falls back to the next backend or waits and tells you when.
+- **Your hardware, your logins.** Runners use the `claude`, `codex`, `agy` and `opencode` you already have, on your accounts. When one account hits its usage limit, work falls back to the next backend or waits and tells you when.
 - **A team, not a chat.** A lead plans and delegates to agents with roles (Engineer, Reviewer, Chief of Staff, …). You choose how much each may do on its own, from *Off* to *Autonomous*, under a ceiling per project.
 - **You approve what ships.** Agents can't push. Publishing a branch, opening a pull request, merging or releasing becomes a decision card you answer with one key.
 - **Real projects, many repositories.** A project can span several repositories; a task gets its own worktree and branch in each one it touches.
@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/install.s
 
 This installs `threadlane` and `threadlane-hub` to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). Run the same command again to update to the latest release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
 
-You also need at least one agent CLI installed and logged in (`claude`, `codex` or `agy`), and `gh` logged in for tasks that work in repositories.
+You also need at least one agent CLI installed and logged in (`claude`, `codex`, `agy` or `opencode`), and `gh` logged in for tasks that work in repositories.
 
 ## Quick start
 
@@ -103,6 +103,7 @@ Then open Threadlane from `~/Applications` (macOS) or run `threadlane-desktop`. 
 | `threadlane-mcp` | `McpServer`: serves a run's tools to a backend over loopback HTTP |
 | `threadlane-backend-claude` | `ClaudeBackend`: drives `claude -p` |
 | `threadlane-backend-antigravity` | Drives Google Antigravity CLI (`agy`) |
+| `threadlane-backend-opencode` | Drives the OpenCode 2 CLI (`opencode`) |
 | `threadlane-backend-codex` | `CodexBackend`: drives `codex exec --json` |
 | `threadlane-transport-local` | `LocalClient` and `serve`: the client interface over a Unix socket |
 | `threadlane-transport-iroh` | `IrohClient`, `serve`, join codes: the client interface over iroh |
@@ -162,7 +163,7 @@ The data directory defaults to `$THREADLANE_HUB_DIR`, then
 `./.threadlane-dev/hub`. It holds `hub.db`, the socket `hub.sock`, the hub's
 iroh key `hub.key` (created on first start, readable only by you), and
 `lanes/` (one working directory per lane). The hub serves its socket, runs
-your messages through the selected CLI (`claude`, `codex`, or `agy`), and stops on Ctrl-C.
+your messages through the selected CLI (`claude`, `codex`, `agy`, or `opencode`), and stops on Ctrl-C.
 A run uses the first of its agent's backends (by default Claude, then Codex)
 that is installed, logged in, and on an account not at its usage limit.
 `threadlane-hub --data-dir DIR check` checks the database and exits.
@@ -196,6 +197,10 @@ program = "codex"     # path or name on PATH
 [backends.antigravity]
 program = "agy"
 # model = "..."       # use a slug from agy models
+
+[backends.opencode]
+program = "opencode"  # OpenCode 2 or later; set the path if it is installed as opencode2
+# model = "..."       # provider/model, as opencode models lists it
 
 [timing]
 session_max_age_secs = 86400   # a session older than this is closed and a fresh one started
@@ -281,6 +286,12 @@ and `curl` on its PATH for Threadlane tool calls. Antigravity accepts text
 input. Image attachments require another backend. Threadlane enforces the wall-time
 limit for Antigravity runs. The CLI has no model-turn limit flag.
 
+To use OpenCode, install OpenCode 2 on the runner machine and connect a provider
+with `opencode auth`, then select it with `threadlane agent edit Lead --backend opencode`.
+Each run starts its own private OpenCode server (`--standalone`), so the background
+service is not needed. OpenCode has no listed skills or model-turn limit yet;
+Threadlane enforces the wall-time limit.
+
 Starter agents (docs/agent-templates.md) come compiled into the hub: Chief of
 Staff, Engineer, Fullstack Developer, Backend Developer, Frontend Developer,
 Reviewer, Reporter and Architect. Adding one creates an
@@ -365,6 +376,7 @@ create`, `gh pr merge`, `gh release`, and `gh repo delete`: Claude through
 `--disallowedTools`, Codex through execution policy rules the runner writes to
 `.codex/rules/threadlane-deny.rules` in the worktree for the length of a run.
 Antigravity applies the command prefixes as session-scoped deny rules.
+OpenCode gets them as `deny` rules on its shell permission for the run.
 Tasks that work in repositories run only on a machine where `gh auth status`
 succeeds; elsewhere they wait, and say why.
 
@@ -452,6 +464,7 @@ tools, resume by id, each deny rule refusing its command, and the usage limit.
 ```sh
 cargo test -p threadlane-backend-claude --test live -- --ignored real_claude_passes_the_conformance_suite
 cargo test -p threadlane-backend-antigravity --test live -- --ignored
+THREADLANE_OPENCODE=opencode2 THREADLANE_OPENCODE_MODEL=<provider/model> cargo test -p threadlane-backend-opencode --test live -- --ignored
 THREADLANE_CODEX_MODEL=<model> cargo test -p threadlane-backend-codex --test live -- --ignored real_codex_conforms
 cargo test -p threadlane-backend-codex --test live -- --ignored the_deny_rules   # codex execpolicy check only; no model
 ```

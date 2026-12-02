@@ -305,6 +305,23 @@ impl Default for AntigravityTable {
     }
 }
 
+/// Settings for the OpenCode 2 CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpencodeTable {
+    pub program: PathBuf,
+    pub model: Option<String>,
+}
+
+impl Default for OpencodeTable {
+    fn default() -> Self {
+        Self {
+            program: "opencode".into(),
+            model: None,
+        }
+    }
+}
+
 /// The `[backends]` table: one sub-table per backend.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -312,6 +329,7 @@ pub struct BackendsConfig {
     pub claude: ClaudeTable,
     pub codex: CodexTable,
     pub antigravity: AntigravityTable,
+    pub opencode: OpencodeTable,
 }
 
 /// The `[iroh]` table: the client interface over iroh (Plan.md §3.5).
@@ -485,6 +503,13 @@ impl HubConfig {
                 "",
                 &self.backends.antigravity.model,
             ),
+            (
+                "opencode",
+                &self.backends.opencode.program,
+                &None,
+                "",
+                &self.backends.opencode.model,
+            ),
             ("codex", &codex.program, &codex.home, "home", &codex.model),
         ] {
             anyhow::ensure!(
@@ -558,6 +583,7 @@ impl HubConfig {
                 (BackendKind::Claude, &self.backends.claude.model),
                 (BackendKind::Codex, &self.backends.codex.model),
                 (BackendKind::Antigravity, &self.backends.antigravity.model),
+                (BackendKind::Opencode, &self.backends.opencode.model),
             ]
             .into_iter()
             .filter_map(|(kind, model)| Some((kind, model.clone()?)))
@@ -831,6 +857,8 @@ mod tests {
             "[backends.claude]\nmodle = \"haiku\"",
             "[backends.antigravity]\nprogram = \"\"",
             "[backends.antigravity]\nmodel = \" bad\"",
+            "[backends.opencode]\nprogram = \"\"",
+            "[backends.opencode]\nmodel = \" bad\"",
             "[backends.codex]\nprogram = \"\"",
             "[backends.codex]\nhome = \"\"",
             "[backends.codex]\nmodel = \" gpt\"",

@@ -72,6 +72,7 @@ pub(super) fn backend_picker(
         let input = &inputs[index];
         let presets: &[&str] = match kind {
             BackendKind::Antigravity => &[],
+            BackendKind::Opencode => &[],
             BackendKind::Claude => &["sonnet", "opus", "haiku"],
             BackendKind::Codex => &["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
         };
