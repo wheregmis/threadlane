@@ -23,7 +23,7 @@ use threadlane_client::ClientCore;
 use threadlane_core::{
     client::{OverviewReply, OverviewRequest},
     ids::{EventId, TaskId, TimerId},
-    work::{Occurrence, OutputSource, UsageGroup},
+    work::{CacheUsage, Occurrence, OutputSource, UsageGroup},
 };
 use threadlane_desktop::{Activity, When, count_form, format_count};
 
@@ -91,6 +91,7 @@ pub(super) struct WorkView {
     generation: u64,
     loaded_search: bool,
     expanded_usage: HashSet<(String, String, String)>,
+    usage_order: UsageOrder,
     search: Entity<InputState>,
     zone: String,
     manual: std::collections::HashMap<(String, TimerId), (String, bool)>,
@@ -106,6 +107,7 @@ impl WorkView {
             manual: Default::default(),
             loaded_search: false,
             expanded_usage: HashSet::new(),
+            usage_order: UsageOrder::default(),
             search,
             zone: local_zone().unwrap_or_else(|| "UTC".into()),
         }
@@ -128,6 +130,66 @@ impl WorkView {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum UsageOrder {
+    #[default]
+    Tokens,
+    Cost,
+    Project,
+}
+
+impl UsageOrder {
+    const OPTIONS: [(Self, &'static str, &'static str); 3] = [
+        (Self::Tokens, "usage-sort-tokens", "Most tokens"),
+        (Self::Cost, "usage-sort-cost", "Highest reported cost"),
+        (Self::Project, "usage-sort-project", "Project"),
+    ];
+
+    fn sorted(self, groups: &[UsageGroup]) -> Vec<&UsageGroup> {
+        let mut ordered = groups.iter().collect::<Vec<_>>();
+        ordered.sort_by(|a, b| {
+            let order = match self {
+                Self::Tokens => token_key(b).cmp(&token_key(a)),
+                Self::Cost => match (a.cost_reports > 0, b.cost_reports > 0) {
+                    (true, true) => b.cost.total_cmp(&a.cost),
+                    (a, b) => b.cmp(&a),
+                },
+                Self::Project => std::cmp::Ordering::Equal,
+            };
+            order
+                .then_with(|| a.project.cmp(&b.project))
+                .then_with(|| a.agent.cmp(&b.agent))
+                .then_with(|| a.backend.cmp(&b.backend))
+        });
+        ordered
+    }
+}
+
+#[derive(Default)]
+struct CacheTotals {
+    read: u128,
+    input: u128,
+    reports: u128,
+}
+
+impl CacheTotals {
+    fn add(mut self, sample: CacheUsage) -> Self {
+        self.read += u128::from(sample.read_tokens);
+        self.input += u128::from(sample.input_tokens);
+        self.reports += u128::from(sample.reports);
+        self
+    }
+
+    fn percent(&self) -> Option<String> {
+        let pct = (self.read.min(self.input).saturating_mul(100)).checked_div(self.input)?;
+        Some(format!("{pct}%"))
+    }
+}
+
+fn token_key(group: &UsageGroup) -> Option<u64> {
+    (group.tokens > 0 || group.token_reports > 0).then_some(group.tokens)
+}
+
 fn reported_cost(cost: f64, reports: u128) -> String {
     if reports == 0 {
         "—".to_owned()
@@ -139,23 +201,26 @@ fn reported_cost(cost: f64, reports: u128) -> String {
 fn usage_metrics(group: Option<&UsageGroup>, compact: bool, cx: &App) -> Div {
     let count = |n| format_count(u128::from(n));
     let cells = [
-        ("Runs", 4., group.map(|g| (count(g.runs), None))),
+        ("Runs", 4., group.map(|g| (count(g.runs), None, None))),
         (
             "Run time",
             5.,
-            group.map(|g| (format!("{} min", count(g.duration_ms / 60_000)), None)),
+            group.map(|g| (format!("{} min", count(g.duration_ms / 60_000)), None, None)),
         ),
         (
             "Reported tokens",
             8.,
             group.map(|g| {
                 (
-                    count(g.tokens),
+                    token_key(g).map_or_else(|| "—".to_owned(), count),
                     Some(format!(
                         "{} complete {}",
                         count(g.token_reports),
                         count_form(g.token_reports, "report", "reports")
                     )),
+                    g.cache
+                        .and_then(|cache| CacheTotals::default().add(cache).percent())
+                        .map(|percent| format!("{percent} input cached")),
                 )
             }),
         ),
@@ -170,6 +235,7 @@ fn usage_metrics(group: Option<&UsageGroup>, compact: bool, cx: &App) -> Div {
                         count(g.cost_reports),
                         count_form(g.cost_reports, "report", "reports")
                     )),
+                    None,
                 )
             }),
         ),
@@ -186,11 +252,12 @@ fn usage_metrics(group: Option<&UsageGroup>, compact: bool, cx: &App) -> Div {
                 .gap_1()
                 .when(!compact, |cell| cell.text_right())
                 .children((compact || group.is_none()).then(|| meta(label, cx)))
-                .children(value.map(|(value, detail)| {
+                .children(value.map(|(value, detail, cache)| {
                     v_flex()
                         .gap_1()
                         .child(div().child(value))
                         .children(detail.map(|detail| meta(detail, cx)))
+                        .children(cache.map(|cache| meta(cache, cx)))
                 }))
         }))
 }
@@ -348,6 +415,10 @@ impl Desktop {
                 let runs = groups.iter().map(|g| u128::from(g.runs)).sum();
                 let reports = groups.iter().map(|g| u128::from(g.cost_reports)).sum();
                 let cost: f64 = groups.iter().map(|g| g.cost).sum();
+                let cache = groups
+                    .iter()
+                    .filter_map(|group| group.cache)
+                    .fold(CacheTotals::default(), CacheTotals::add);
                 let runs = format_count(runs);
                 let cost = reported_cost(cost, reports);
                 body = body.child(
@@ -381,13 +452,61 @@ impl Desktop {
                                     ),
                                     cx,
                                 )),
-                        ),
+                        )
+                        .children(cache.percent().map(|percent| {
+                            v_flex()
+                                .flex_1()
+                                .flex_basis(rems(14.))
+                                .min_w_0()
+                                .gap_1()
+                                .child(meta("Cached input", cx))
+                                .child(section(percent).text_xl())
+                                .child(meta(
+                                    format!(
+                                        "{} of {runs} runs reported cache usage",
+                                        format_count(cache.reports)
+                                    ),
+                                    cx,
+                                ))
+                        })),
                 );
                 if groups.is_empty() {
                     body =
                         body.child(meta("No runs in this period. Try a longer range.", cx).py_4());
                 } else {
-                    body = body.child(section("Usage breakdown").pt_6().pb_3());
+                    let order = h_flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(meta("Sort by", cx))
+                        .children(UsageOrder::OPTIONS.map(|(order, id, label)| {
+                            let selected = self.work.usage_order == order;
+                            let choice = button(id)
+                                .small()
+                                .tab_stop(true)
+                                .label(label)
+                                .selected(selected)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.work.usage_order = order;
+                                    cx.notify();
+                                }));
+                            if selected {
+                                choice.secondary().outline()
+                            } else {
+                                choice.ghost()
+                            }
+                        }));
+                    body = body.child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .pt_6()
+                            .pb_3()
+                            .child(section("Usage breakdown"))
+                            .child(order),
+                    );
                     if !compact {
                         body = body.child(
                             h_flex()
@@ -399,8 +518,10 @@ impl Desktop {
                         );
                     }
                     body = body.children(
-                        groups
-                            .iter()
+                        self.work
+                            .usage_order
+                            .sorted(groups)
+                            .into_iter()
                             .map(|g| self.usage_group(space, g, compact, border, cx)),
                     );
                 }
@@ -939,7 +1060,75 @@ fn usage_is_compact(
 mod usage_tests {
     use gpui_kit::px;
 
-    use super::{reported_cost, usage_is_compact};
+    use super::{CacheTotals, CacheUsage, UsageGroup, UsageOrder, reported_cost, usage_is_compact};
+
+    #[test]
+    fn cache_percent_weights_by_input_and_preserves_reported_zero() {
+        assert_eq!(CacheTotals::default().percent(), None);
+        let cache = CacheTotals::default().add(CacheUsage {
+            read_tokens: 0,
+            input_tokens: 100,
+            reports: 1,
+        });
+        assert_eq!(cache.percent().as_deref(), Some("0%"));
+        let cache = cache.add(CacheUsage {
+            read_tokens: 900,
+            input_tokens: 900,
+            reports: 2,
+        });
+        assert_eq!(cache.percent().as_deref(), Some("90%"));
+        assert_eq!(cache.reports, 3);
+    }
+
+    #[test]
+    fn usage_sort_puts_measured_zero_before_unknown_and_breaks_ties_by_project() {
+        fn group(
+            project: &str,
+            tokens: u64,
+            token_reports: u64,
+            cost: f64,
+            cost_reports: u64,
+        ) -> UsageGroup {
+            UsageGroup {
+                project: project.into(),
+                agent: "Assistant".into(),
+                backend: "Codex".into(),
+                runs: 1,
+                duration_ms: 10,
+                tokens,
+                token_reports,
+                cost,
+                cost_reports,
+                cache: None,
+                tasks: vec![],
+            }
+        }
+        let groups = [
+            group("A unknown", 0, 0, 0.0, 0),
+            group("B free", 0, 1, 0.0, 1),
+            group("D big", 500, 1, 3.0, 1),
+            group("C big", 500, 1, 2.0, 1),
+        ];
+        let projects = |order: UsageOrder| {
+            order
+                .sorted(&groups)
+                .into_iter()
+                .map(|group| group.project.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            projects(UsageOrder::Tokens),
+            ["C big", "D big", "B free", "A unknown"]
+        );
+        assert_eq!(
+            projects(UsageOrder::Cost),
+            ["D big", "C big", "B free", "A unknown"]
+        );
+        assert_eq!(
+            projects(UsageOrder::Project),
+            ["A unknown", "B free", "C big", "D big"]
+        );
+    }
 
     #[test]
     fn missing_cost_differs_from_reported_zero() {

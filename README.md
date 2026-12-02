@@ -359,7 +359,11 @@ routine once. **Run history** shows when each occurrence started, its outcome,
 and any reply or delegated tasks. A manual run keeps the original cadence.
 In the space sidebar, **Routines → Agenda** shows recent and upcoming runs,
 including tomorrow in your local time zone. **Usage** groups runs by project, agent and
-backend and shows how often providers reported cost and tokens.
+backend. Sort by most tokens, highest reported cost, or project, and expand a row
+to open the tasks behind it. For Claude and Codex reports that include cache
+usage, **Cached input** shows what share of measured input was read from cache,
+alongside the number of runs with a usable measurement. Missing reports are not
+treated as zero or used to estimate billing.
 
 From a project's **Tasks**, open **Outputs** to search published pull
 requests, saved reports and attached images.
