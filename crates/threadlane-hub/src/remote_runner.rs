@@ -243,6 +243,7 @@ mod tests {
         .unwrap();
         let TaskReply::Task { task } = api
             .tasks(TaskRequest::Create {
+                team: false,
                 project: Some("Bench".into()),
                 title: "Verify worker".into(),
                 goal: "no external action".into(),
