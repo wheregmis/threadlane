@@ -543,6 +543,10 @@ impl HubCore {
             .db
             .expire_leases(now, self.inner.settings.lease_ttl)
             .await?;
+        let cutoff = Timestamp::from_millis(now.as_millis().saturating_sub(
+            i64::try_from(self.inner.settings.lease_ttl.as_millis()).unwrap_or(i64::MAX),
+        ));
+        self.inner.db.mark_remote_workers_offline(cutoff).await?;
         // A cooldown may have ended, or the space may have run out of
         // accounts without a notice yet (a crash in between).
         self.notice_accounts().await?;

@@ -1,7 +1,7 @@
 //! `threadlane-hub`: run the always-on node of one space.
 //!
 //! ```text
-//! threadlane-hub [--data-dir DIR] [run|check]
+//! threadlane-hub [--data-dir DIR] [run|check|worker-key|worker <address> <hub-public-key>]
 //! threadlane-hub --version
 //! ```
 //!
@@ -18,12 +18,17 @@ use anyhow::{Context, bail};
 use threadlane_hub::config::{DataDir, HubConfig};
 use threadlane_hub::{Hub, init_logging};
 
-const USAGE: &str = "usage: threadlane-hub [--data-dir DIR] [run|check] | --version";
+const USAGE: &str = "usage: threadlane-hub [--data-dir DIR] [run|check|worker-key|worker <address> <hub-public-key>] | --version";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Run,
     Check,
+    WorkerKey,
+    Worker {
+        address: std::net::SocketAddr,
+        key: String,
+    },
 }
 
 fn parse_args() -> anyhow::Result<(DataDir, Command)> {
@@ -37,6 +42,15 @@ fn parse_args() -> anyhow::Result<(DataDir, Command)> {
             }
             "run" => command = Command::Run,
             "check" => command = Command::Check,
+            "worker-key" => command = Command::WorkerKey,
+            "worker" => {
+                command = Command::Worker {
+                    address: args.next().context("worker requires address")?.parse()?,
+                    key: args
+                        .next()
+                        .context("worker requires the pinned hub public key")?,
+                }
+            }
             "--version" => {
                 let build = threadlane_hub::build();
                 println!("threadlane-hub {} {}", build.version, build.commit);
@@ -56,12 +70,19 @@ fn parse_args() -> anyhow::Result<(DataDir, Command)> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (data_dir, command) = parse_args()?;
+    if command == Command::WorkerKey {
+        return threadlane_hub::remote_runner::print_key(&data_dir);
+    }
     let config = HubConfig::load(data_dir.root())?;
     init_logging(&config.log)?;
+    if let Command::Worker { address, key } = &command {
+        return threadlane_hub::remote_runner::run(&data_dir, &config, *address, key).await;
+    }
     let hub = Hub::open(data_dir, config).await?;
     hub.check().await?;
     match command {
         Command::Check => Ok(()),
+        Command::WorkerKey | Command::Worker { .. } => unreachable!(),
         Command::Run => {
             let restart = hub
                 .run_updatable(async {

@@ -604,7 +604,20 @@ impl InboxStore for HubDb {
             |row| Cols(row).bool(0),
         )
         .await?;
-        if live || unavailable {
+        let wrong_workspace = if lane.kind == LaneKind::Task
+            && let Some(previous) = lane.last_machine_id.filter(|id| *id != machine_id)
+        {
+            query_one(
+                tx.conn(),
+                "SELECT EXISTS (SELECT 1 FROM machines WHERE id IN (?1, ?2) AND is_hub = 0)",
+                params![previous.get(), machine_id.get()],
+                |row| Cols(row).bool(0),
+            )
+            .await?
+        } else {
+            false
+        };
+        if live || unavailable || wrong_workspace {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -677,6 +690,20 @@ impl InboxStore for HubDb {
         let expires_at = Timestamp::from_millis(now.as_millis() + ttl_millis(ttl)?);
         let tx = self.db.begin().await?;
         check_lease(tx.conn(), lease).await?;
+        let valid = query_one(
+            tx.conn(),
+            "SELECT COALESCE(lease_expires_at > ?2, 0) FROM lanes WHERE id = ?1",
+            params![lease.lane_id.get(), now.as_millis()],
+            |row| Cols(row).bool(0),
+        )
+        .await?;
+        if !valid {
+            return Err(StoreError::StaleLease {
+                lane_id: lease.lane_id,
+                held: lease.epoch,
+                current: lease.epoch,
+            });
+        }
         exec(
             tx.conn(),
             "UPDATE lanes SET lease_expires_at = ?1 WHERE id = ?2",

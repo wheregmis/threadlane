@@ -66,7 +66,7 @@ pub struct ToolDefinition {
 }
 
 /// Why a tool call failed; returned to the agent as a tool error.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum ToolError {
     #[error("unknown tool {0}")]
@@ -95,6 +95,7 @@ pub enum ToolError {
     Failed(String),
     /// Crash injection stopped the hub mid-call. Only an in-process hub
     /// produces this; treat it as process death and propagate it.
+    #[serde(skip)]
     #[error(transparent)]
     Killed(#[from] Killed),
 }

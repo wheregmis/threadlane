@@ -24,6 +24,7 @@ pub(crate) struct LocalLink {
     pub(crate) core: HubCore,
     pub(crate) machine: MachineId,
     mailbox: Arc<Mailbox>,
+    pub(crate) routes: Arc<crate::remote_runner::Routes>,
 }
 
 impl LocalLink {
@@ -33,7 +34,13 @@ impl LocalLink {
             core,
             machine,
             mailbox,
+            routes: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_routes(mut self, routes: Arc<crate::remote_runner::Routes>) -> Self {
+        self.routes = routes;
+        self
     }
 
     pub(crate) fn check_machine(&self, lease: &Lease) -> Result<(), LinkError> {

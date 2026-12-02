@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use threadlane_core::admission::{AdmissionStore, KeyRole};
 use threadlane_core::client::{ApiError, PairingReply, PairingRequest};
+use threadlane_core::store::MachineStore as _;
 use threadlane_core::store::StoreError;
 use threadlane_transport_iroh::{EndpointId, Gate, JoinCode};
 use tokio::sync::watch;
@@ -94,6 +95,15 @@ impl Gate for HubGate {
 
     async fn join(&self, key: EndpointId, secret: &[u8; 32]) -> Result<(), ApiError> {
         let inner = &self.core.inner;
+        if inner
+            .db
+            .machine_by_endpoint(&key.to_string())
+            .await
+            .map_err(api_error)?
+            .is_some()
+        {
+            return Err(ApiError::Invalid(NOT_VALID.into()));
+        }
         let now = inner.clock.now();
         let presented = secret_hash(secret);
         let open = inner.db.open_join_codes(now).await.map_err(api_error)?;

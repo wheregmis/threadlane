@@ -264,3 +264,19 @@ impl MachineStore for HubDb {
         tx.commit().await
     }
 }
+
+impl HubDb {
+    /// Mark only stale remote workers offline; fresh reports win in the same transaction.
+    pub async fn mark_remote_workers_offline(&self, cutoff: Timestamp) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        exec(
+            tx.conn(),
+            "UPDATE machines SET status = 'offline', load = 0
+            WHERE is_hub = 0 AND status = 'online' AND last_seen <= ?1",
+            params![cutoff.as_millis()],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}

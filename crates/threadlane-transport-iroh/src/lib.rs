@@ -42,6 +42,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 
+mod runners;
+pub use runners::{RemoteRunnerLink, RunnerGate};
+
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 
 /// The client interface, for admitted keys.
@@ -109,7 +112,11 @@ async fn endpoint(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     }
     if serve {
-        builder = builder.alpns(vec![CLIENT_ALPN.to_vec(), JOIN_ALPN.to_vec()]);
+        builder = builder.alpns(vec![
+            CLIENT_ALPN.to_vec(),
+            JOIN_ALPN.to_vec(),
+            runners::RUNNER_ALPN.to_vec(),
+        ]);
     }
     if local_discovery {
         // Only hubs are ever dialed (Plan.md §3.5), so only they announce.
@@ -315,7 +322,18 @@ pub async fn serve(
     gate: Arc<dyn Gate>,
     shutdown: impl Future<Output = ()> + Send,
 ) {
-    tracing::debug!(id = %endpoint.id(), "serving the client interface over iroh");
+    serve_with_runners(endpoint, api, gate, None, shutdown).await;
+}
+
+/// Serves optional worker-only connections alongside the existing client API.
+pub async fn serve_with_runners(
+    endpoint: Endpoint,
+    api: Arc<dyn HubApi>,
+    gate: Arc<dyn Gate>,
+    runners: Option<Arc<dyn RunnerGate>>,
+    shutdown: impl Future<Output = ()> + Send,
+) {
+    tracing::debug!(id = %endpoint.id(), "serving iroh clients and configured runners");
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
@@ -323,7 +341,7 @@ pub async fn serve(
             () = &mut shutdown => break,
             incoming = endpoint.accept() => match incoming {
                 Some(incoming) => {
-                    connections.spawn(serve_incoming(incoming, Arc::clone(&api), Arc::clone(&gate)));
+                    connections.spawn(serve_incoming(incoming, Arc::clone(&api), Arc::clone(&gate), runners.clone()));
                 }
                 None => break,
             },
@@ -338,6 +356,7 @@ async fn serve_incoming(
     incoming: iroh::endpoint::Incoming,
     api: Arc<dyn HubApi>,
     gate: Arc<dyn Gate>,
+    runners: Option<Arc<dyn RunnerGate>>,
 ) {
     let connecting = match incoming.accept() {
         Ok(connecting) => connecting,
@@ -359,8 +378,12 @@ async fn serve_incoming(
         serve_client(connection, api, gate).await;
     } else if alpn == JOIN_ALPN {
         serve_join(connection, gate).await;
+    } else if alpn == runners::RUNNER_ALPN
+        && let Some(gate) = runners
+    {
+        runners::serve(connection, gate).await;
     } else {
-        connection.close(VarInt::from_u32(NOT_ADMITTED), b"unknown protocol");
+        connection.close(VarInt::from_u32(NOT_ADMITTED), b"protocol not enabled");
     }
 }
 

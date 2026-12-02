@@ -410,6 +410,16 @@ wait as blocked instead of failing, the feed gets one notice saying when work
 should resume, and one more when it does. `[timing] usage_limit_fallback_secs`
 sets how long an account waits when the backend did not say.
 
+## Remote runner preview
+
+A remote desktop pairing still only controls a hub. To add compute to the same space, run an isolated worker daemon with an owner-pinned machine key. Admin enrollment is manual in this preview; there is no cloud relay. Use only your own trusted Mac or Linux box.
+
+1. On the worker, run `threadlane-hub --data-dir ~/.local/share/threadlane/worker-work worker-key` and copy its **public** key. Keep a separate data directory from any hub.
+2. On the hub, set a reachable fixed LAN UDP address in `[iroh].bind`, then add one `[[remote_workers]]` entry with `name`, `public_key`, and the exact `project` name. Restart the hub and get its public endpoint ID from the startup log.
+3. On the worker, run `threadlane-hub --data-dir ~/.local/share/threadlane/worker-work worker HUB_LAN_IP:PORT HUB_PUBLIC_KEY`. The runner uses its local CLI logins and its own `hub.toml` backend settings. Use Machines to see status and set capacity.
+
+New task lanes in a configured project require that runner. Project lead chat stays on the hub. Previously claimed task lanes, including review of local commits, stay on their original host. A disconnected worker does not cause a move to another machine. This preview does not copy a checkout or credentials between machines. Removing a worker entry and restarting the hub revokes network access; do not reuse a key or delete a worktree that may contain unshipped work.
+
 ## Desktop app
 
 The app shows every paired space at once: Home with what needs you, what

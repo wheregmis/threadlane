@@ -885,7 +885,7 @@ pub struct NewMachine {
 }
 
 /// What a runner reports about its machine in `hello` and `heartbeat`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineReport {
     pub capabilities: Json,
     pub backends: Json,
