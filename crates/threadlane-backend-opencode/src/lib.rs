@@ -11,8 +11,8 @@ use std::{
 use tempfile::TempDir;
 use threadlane_core::{
     backend::{
-        AgentBackend, AskRequest, BackendError, BackendRun, NativeSession, Probe, RunRequest,
-        with_warnings,
+        AgentBackend, AskRequest, BackendError, BackendRun, ModelChoice, NativeSession, Probe,
+        RunRequest, with_warnings,
     },
     model::BackendKind,
 };
@@ -246,6 +246,34 @@ impl AgentBackend for OpencodeBackend {
         tokio::time::timeout(PROBE_TIMEOUT, probe)
             .await
             .map_err(|_| BackendError::Timeout)?
+    }
+
+    // shortcut: `opencode models` names no variants, so efforts stay empty; read the
+    // server's model.list when it reports them outside a long-lived service.
+    async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
+        let dir = tempfile::tempdir().map_err(failed)?;
+        let output = self
+            .command()
+            .current_dir(dir.path())
+            .arg("models")
+            .output();
+        let output = tokio::time::timeout(PROBE_TIMEOUT, output)
+            .await
+            .map_err(|_| BackendError::Timeout)?
+            .map_err(spawn_error)?;
+        if !output.status.success() {
+            return Err(failed("opencode models failed"));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|id| id.contains('/') && !id.contains(char::is_whitespace))
+            .map(|id| ModelChoice {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                efforts: Vec::new(),
+            })
+            .collect())
     }
 
     async fn run(&self, mut request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {

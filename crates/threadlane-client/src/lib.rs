@@ -300,6 +300,12 @@ impl SpaceFeedItem {
 
 /// Items from the feed of one hub or several, each labeled with its space.
 /// An error is one failed attempt to reach a hub; the stream goes on.
+/// Each backend's models, and the backends that could not list theirs.
+pub type ModelCatalog = (
+    BTreeMap<BackendKind, Vec<threadlane_core::backend::ModelChoice>>,
+    Vec<BackendKind>,
+);
+
 pub type FeedStream = mpsc::Receiver<Result<SpaceFeedItem, ClientError>>;
 
 /// A new join code from a hub.
@@ -926,6 +932,24 @@ impl ClientCore {
                 },
             ) => Ok((skills, unavailable)),
             (space, _) => Err(wrong_reply(&space, "installed skills")),
+        }
+    }
+
+    /// Lists the models each backend on the selected hub offers, with the
+    /// backends that could not list theirs.
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn models(&self, space: Option<&str>) -> Result<ModelCatalog, ClientError> {
+        match self.org(space, OrgRequest::Models).await? {
+            (
+                _,
+                OrgReply::Models {
+                    models,
+                    unavailable,
+                },
+            ) => Ok((models, unavailable)),
+            (space, _) => Err(wrong_reply(&space, "models")),
         }
     }
 

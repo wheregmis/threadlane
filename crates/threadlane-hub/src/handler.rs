@@ -1,7 +1,7 @@
 //! The client interface: handler (Plan.md §6.3), feed, info, projects, the
 //! organization, and the overview (Plan.md §11.2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -598,6 +598,24 @@ impl HubApi for ClientApi {
                 }
                 Ok(OrgReply::InstalledSkills {
                     skills,
+                    unavailable,
+                })
+            }
+            OrgRequest::Models => {
+                let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());
+                for backend in &self.core.inner.backends {
+                    match backend.list_models().await {
+                        Ok(listed) => {
+                            models.insert(backend.kind(), listed);
+                        }
+                        Err(error) => {
+                            tracing::warn!(backend = %backend.kind(), %error, "could not list models");
+                            unavailable.push(backend.kind());
+                        }
+                    }
+                }
+                Ok(OrgReply::Models {
+                    models,
                     unavailable,
                 })
             }

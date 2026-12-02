@@ -427,6 +427,8 @@ impl Desktop {
     /// in order of preference.
     fn agent_form(&self, space: &str, cx: &mut Context<Self>) -> GroupBox {
         let backends = backend_picker(
+            self,
+            space,
             "agent-backends",
             self.state.agent_form().backends,
             None,

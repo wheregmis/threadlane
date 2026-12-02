@@ -48,8 +48,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value as Json;
 use threadlane_core::backend::{
-    AgentBackend, AskRequest, BackendError, BackendEvent, BackendRun, NativeSession, Probe,
-    RunRequest, with_warnings,
+    AgentBackend, AskRequest, BackendError, BackendEvent, BackendRun, ModelChoice, NativeSession,
+    Probe, RunRequest, with_warnings,
 };
 use threadlane_core::model::BackendKind;
 use threadlane_mcp::McpServer;
@@ -112,7 +112,7 @@ impl CodexBackend {
 
     /// Runs `codex <args>` to completion, with its output thrown away (a
     /// login status may name the account's key), and returns its exit
-    /// status and the first line it printed.
+    /// status and what it printed.
     async fn status(
         &self,
         args: &[&str],
@@ -143,11 +143,7 @@ impl CodexBackend {
             ))),
             Ok(Ok(output)) => Ok((
                 output.status.success(),
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
             )),
         }
     }
@@ -189,10 +185,21 @@ impl AgentBackend for CodexBackend {
         Ok(Probe {
             installed: true,
             // "codex-cli 0.167.0"
-            version: version.split_whitespace().last().map(str::to_owned),
+            version: version
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().last())
+                .map(str::to_owned),
             logged_in,
             account_label: None,
         })
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
+        match self.status(&["debug", "models"], true).await? {
+            (true, catalog) => models(&catalog),
+            (false, _) => Err(BackendError::Failed("codex debug models failed".to_owned())),
+        }
     }
 
     async fn run(&self, mut request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
@@ -331,4 +338,50 @@ async fn answer(run: &mut dyn BackendRun) -> Result<Json, BackendError> {
     Err(BackendError::Failed(
         "codex ended without an answer".to_owned(),
     ))
+}
+
+/// The listed models in `codex debug models` output, with their efforts.
+fn models(catalog: &str) -> Result<Vec<ModelChoice>, BackendError> {
+    let catalog: Json = serde_json::from_str(catalog).map_err(|error| {
+        BackendError::Failed(format!(
+            "codex debug models printed something other than JSON: {error}"
+        ))
+    })?;
+    Ok(catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["visibility"] == "list")
+        .filter_map(|model| {
+            let id = model["slug"].as_str()?;
+            Some(ModelChoice {
+                id: id.to_owned(),
+                name: model["display_name"].as_str().unwrap_or(id).to_owned(),
+                efforts: model["supported_reasoning_levels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|level| level["effort"].as_str().map(str::to_owned))
+                    .collect(),
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod model_tests {
+    #[test]
+    fn listed_models_keep_their_efforts_and_hidden_ones_are_dropped() {
+        let models = super::models(
+            r#"{"models":[
+                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list",
+                 "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},
+                {"slug":"codex-auto-review","visibility":"hide"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-6.2-sol");
+        assert_eq!(models[0].name, "GPT-6.2-Sol");
+        assert_eq!(models[0].efforts, ["low", "high"]);
+    }
 }
