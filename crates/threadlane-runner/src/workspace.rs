@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use threadlane_core::codex_policy::{RULES_FILE, is_generated_rules};
 use threadlane_core::ids::{RepositoryId, TaskId};
 use threadlane_core::model::Repository;
 use threadlane_core::workspace::{
@@ -447,7 +448,11 @@ impl GitWorkspaces {
                 continue;
             }
             let left = git(Some(&path), ["ls-files", "--others", "--exclude-standard"]).await?;
-            let left: Vec<&str> = left.lines().collect();
+            let generated = has_generated_rules(&path).await?;
+            let left: Vec<&str> = left
+                .lines()
+                .filter(|file| !generated || *file != RULES_FILE)
+                .collect();
             if committed.is_empty() && left.is_empty() {
                 continue;
             }
@@ -483,11 +488,7 @@ impl GitWorkspaces {
         if head.trim() != branch {
             return_to_branch(path, &branch, head.trim(), message, untracked).await?;
         }
-        git(
-            Some(path),
-            ["add", if untracked { "--all" } else { "--update" }],
-        )
-        .await?;
+        stage_checkpoint(path, untracked).await?;
         let staged = git(Some(path), ["diff", "--cached", "--name-only"]).await?;
         let files: Vec<String> = staged.lines().map(str::to_owned).collect();
         if files.is_empty() {
@@ -609,11 +610,7 @@ async fn return_to_branch(
     {
         return Ok(());
     }
-    git(
-        Some(path),
-        ["add", if untracked { "--all" } else { "--update" }],
-    )
-    .await?;
+    stage_checkpoint(path, untracked).await?;
     if !git(Some(path), ["diff", "--cached", "--name-only"])
         .await?
         .trim()
@@ -644,6 +641,62 @@ async fn return_to_branch(
         "{} was on {at}, not on its branch {branch}, and its work there could not go on the task branch; it is committed on branch {saved}. Merge {saved} into {branch}",
         path.display()
     )))
+}
+
+/// Stage ordinary task changes without ingesting a Codex runtime artifact.
+/// This also covers the fallback checkpoint on a switched/detached branch.
+async fn stage_checkpoint(path: &Path, untracked: bool) -> Result<(), WorkspaceError> {
+    let indexed = git(Some(path), ["ls-files", "--", RULES_FILE]).await?;
+    let mode = if untracked { "--all" } else { "--update" };
+    if !indexed.is_empty() {
+        // A file committed in HEAD belongs to the task's history. Never hide
+        // modifications or rewrite an already-approved revision.
+        let tracked = git(Some(path), ["ls-tree", "HEAD", "--", RULES_FILE]).await?;
+        if tracked.is_empty() {
+            let blob = format!(":{RULES_FILE}");
+            if is_generated_rules(&git(Some(path), ["show", &blob]).await?) {
+                return Err(WorkspaceError(format!(
+                    "Generated Codex rules are staged at {RULES_FILE}; unstage them before checkpointing"
+                )));
+            }
+        }
+    } else if untracked {
+        let file = path.join(RULES_FILE);
+        let exclude = match tokio::fs::symlink_metadata(&file).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Ok(meta) if meta.is_file() => has_generated_rules(path).await?,
+            Ok(_) => false,
+            Err(error) => return Err(io_error("checking Codex rules in", &file, &error)),
+        };
+        if exclude {
+            let runtime = format!(":(top,literal,exclude){RULES_FILE}");
+            git(Some(path), ["add", mode, "--", ".", &runtime]).await?;
+            return Ok(());
+        }
+    }
+    git(Some(path), ["add", mode]).await?;
+    Ok(())
+}
+
+async fn has_generated_rules(path: &Path) -> Result<bool, WorkspaceError> {
+    let file = path.join(RULES_FILE);
+    match tokio::fs::symlink_metadata(&file).await {
+        Ok(meta) if meta.is_file() => match tokio::fs::read_to_string(&file).await {
+            Ok(contents) => Ok(is_generated_rules(&contents)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(io_error("reading Codex rules in", &file, &error)),
+        },
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error("checking Codex rules in", &file, &error)),
+    }
 }
 
 /// Maximum unified diff lines stored in a [`DiffPreview`].

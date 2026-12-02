@@ -223,9 +223,11 @@ impl AgentBackend for CodexBackend {
             None
         } else {
             Some(
-                RulesFile::write(&working_dir, &request.deny_rules).map_err(|error| {
-                    BackendError::Failed(format!("could not write the deny rules: {error}"))
-                })?,
+                RulesFile::write(&working_dir, &request.deny_rules)
+                    .await
+                    .map_err(|error| {
+                        BackendError::Failed(format!("could not write the deny rules: {error}"))
+                    })?,
             )
         };
         let scratch = if request.images.is_empty() {

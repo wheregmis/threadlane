@@ -5,11 +5,13 @@ use std::path::Path;
 
 use serde_json::json;
 use tempfile::TempDir;
+use threadlane_core::codex_policy::{RULE_SUFFIX, RULES_FILE};
+use threadlane_core::forge::{ApprovedBranch, Forge};
 use threadlane_core::ids::{ProjectId, RepositoryId, RunId, TaskId};
 use threadlane_core::link::{PROGRESS_WRITTEN, PullRequestReview, RunReview};
 use threadlane_core::model::{LaneKind, Repository};
-use threadlane_core::workspace::{ReviewCheckout, ReviewRevision, Workspaces};
-use threadlane_runner::GitWorkspaces;
+use threadlane_core::workspace::{ReviewCheckout, ReviewRevision, Workspaces, task_branch};
+use threadlane_runner::{GitForge, GitWorkspaces};
 use threadlane_testkit::Script;
 use threadlane_testkit::git::{bare_repository, git};
 
@@ -111,6 +113,122 @@ async fn a_task_gets_its_own_worktree_on_its_own_branch_and_setting_up_again_reu
     assert_eq!(branch(&other), "threadlane/T-0002");
     let clones: Vec<_> = std::fs::read_dir(s.clones()).unwrap().collect();
     assert_eq!(clones.len(), 1, "one clone per repository");
+}
+
+fn write_rule(path: &Path, contents: &str) {
+    let file = path.join(RULES_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, contents).unwrap();
+}
+
+fn generated_rule() -> String {
+    format!("prefix_rule(pattern = [\"echo\", \"fixture\"{RULE_SUFFIX}\n")
+}
+
+#[tokio::test]
+async fn runtime_rules_never_enter_a_publication_diff_or_change_its_approved_sha() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    let repositories = std::slice::from_ref(&s.repository);
+    write_rule(&path, &generated_rule());
+    std::fs::write(path.join(".codex/rules/project.rules"), "# real work\n").unwrap();
+    std::fs::write(path.join("work.txt"), "done\n").unwrap();
+    s.workspaces
+        .checkpoint_tracked(T1, repositories, "Interrupted")
+        .await
+        .unwrap();
+    let notes = s.workspaces.checkpoint_notes(T1, repositories).await;
+    assert!(!notes.contains(RULES_FILE));
+    assert!(notes.contains("work.txt"));
+
+    s.checkpoint(T1).await;
+    let branch = task_branch(T1);
+    let approved = s
+        .workspaces
+        .preview_publish(T1, &s.repository, None, &branch)
+        .await
+        .unwrap();
+    let diff = approved.diff.as_ref().unwrap();
+    assert_eq!(
+        diff.files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        [".codex/rules/project.rules", "work.txt"]
+    );
+    assert!(
+        path.join(RULES_FILE).is_file(),
+        "checkpoint leaves live rules in place"
+    );
+    std::fs::remove_file(path.join(RULES_FILE)).unwrap();
+    s.checkpoint(T1).await;
+    assert_eq!(
+        s.workspaces
+            .preview_publish(T1, &s.repository, None, &branch)
+            .await
+            .unwrap(),
+        approved,
+        "cleaning up a runtime file cannot move the approved revision",
+    );
+    GitForge::default()
+        .push(
+            &path,
+            ApprovedBranch {
+                name: &branch,
+                revision: &approved.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let remote = Path::new(&s.repository.remote_url);
+    assert_eq!(
+        git(remote, &["rev-parse", &branch]).trim(),
+        approved.revision
+    );
+    assert!(!git(remote, &["ls-tree", "-r", "--name-only", &branch]).contains(RULES_FILE));
+}
+
+#[tokio::test]
+async fn checkpoints_keep_an_ordinary_repo_file_at_the_rules_path() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    write_rule(&path, "# repository's own rule file\n");
+    s.checkpoint(T1).await;
+    assert_eq!(
+        git(&path, &["show", &format!("HEAD:{RULES_FILE}")]),
+        "# repository's own rule file\n"
+    );
+    // Even generated-looking contents at an already tracked path are not hidden.
+    write_rule(&path, &generated_rule());
+    s.checkpoint(T1).await;
+    assert_eq!(
+        git(&path, &["show", &format!("HEAD:{RULES_FILE}")]),
+        generated_rule()
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_refuse_a_new_generated_rule_already_in_the_index() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    write_rule(&path, &generated_rule());
+    git(&path, &["add", "--", RULES_FILE]);
+    let revision = git(&path, &["rev-parse", "HEAD"]);
+    let error = s
+        .workspaces
+        .checkpoint(T1, std::slice::from_ref(&s.repository), "Save")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Generated Codex rules are staged")
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), revision);
+    assert_eq!(
+        git(&path, &["diff", "--cached", "--name-only"]).trim(),
+        RULES_FILE
+    );
 }
 
 #[tokio::test]

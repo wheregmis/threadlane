@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
+use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -12,6 +13,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tempfile::TempDir;
 use threadlane_core::backend::{BackendError, BackendEvent, BackendRun, NativeSession};
+pub use threadlane_core::codex_policy::RULES_FILE;
+use threadlane_core::codex_policy::{RULE_SUFFIX, is_generated_rules};
 use threadlane_mcp::{McpServer, SERVER_NAME};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
@@ -23,11 +26,6 @@ use crate::stream::StreamParser;
 /// reads it through `bearer_token_env_var`. Codex leaves variables whose
 /// names contain `TOKEN` out of the shells it runs by default.
 pub(crate) const TOKEN_ENV: &str = "THREADLANE_MCP_TOKEN";
-
-/// Where a task run's deny rules are written, under its working directory:
-/// codex reads execution policy rules only from `rules/` of its own home and
-/// of a trusted project's `.codex/`.
-pub const RULES_FILE: &str = ".codex/rules/threadlane-deny.rules";
 
 /// How much of stderr is kept for error messages.
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
@@ -243,32 +241,76 @@ pub fn execution_policy(deny_rules: &[String]) -> String {
         .iter()
         .map(|rule| {
             let words: Vec<String> = rule.split_whitespace().map(toml_string).collect();
-            format!(
-                "prefix_rule(pattern = [{}], decision = \"forbidden\", justification = \"Shared effects go through the system's tools, such as publish_branch and open_pull_request.\")\n",
-                words.join(", ")
-            )
+            format!("prefix_rule(pattern = [{}{RULE_SUFFIX}\n", words.join(", "))
         })
         .collect()
 }
 
-/// The deny rules file of one run, removed when the run ends so the task's
-/// checkpoint never commits it.
-///
-/// shortcut: a process killed mid-run leaves the file for the next run to
-/// overwrite; a checkpoint taken before that run would commit it. Upgrade
-/// by excluding it in the clone's `info/exclude` if that is ever seen.
+/// A run's deny rules file. An interrupted run may leave it behind;
+/// Git checkpoints also exclude recognized, untracked runtime rules.
 #[derive(Debug)]
 pub(crate) struct RulesFile(PathBuf);
 
 impl RulesFile {
-    pub(crate) fn write(working_dir: &Path, deny_rules: &[String]) -> std::io::Result<Self> {
-        let path = working_dir.join(RULES_FILE);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    pub(crate) async fn write(working_dir: &Path, deny_rules: &[String]) -> io::Result<Self> {
+        // Reject an indexed path even if its checkout is missing or looks generated.
+        // Plain task directories are also supported and do not require Git.
+        if working_dir.ancestors().any(|dir| dir.join(".git").exists()) {
+            let indexed = Command::new("git")
+                .current_dir(working_dir)
+                .args(["ls-files", "--", RULES_FILE])
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            if !indexed.status.success() {
+                return Err(io::Error::other(
+                    "could not check whether the deny rules path is tracked",
+                ));
+            }
+            if !indexed.stdout.is_empty() {
+                return Err(rules_collision());
+            }
         }
-        std::fs::write(&path, execution_policy(deny_rules))?;
-        Ok(Self(path))
+        for dir in [working_dir.join(".codex"), working_dir.join(".codex/rules")] {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(rules_collision()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&dir)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let path = working_dir.join(RULES_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let contents = std::fs::read_to_string(&path)?;
+                if !is_generated_rules(&contents) {
+                    return Err(rules_collision());
+                }
+                // Replace only a leftover we recognize, without truncating a hard link.
+                std::fs::remove_file(&path)?;
+            }
+            Ok(_) => return Err(rules_collision()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let rules = Self(path);
+        file.write_all(execution_policy(deny_rules).as_bytes())?;
+        Ok(rules)
     }
+}
+
+fn rules_collision() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("refusing to overwrite repository content at {RULES_FILE}"),
+    )
 }
 
 impl Drop for RulesFile {
@@ -571,21 +613,68 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_rules_file_goes_away_with_its_directories_unless_they_hold_more() {
+    #[tokio::test]
+    async fn the_rules_file_goes_away_with_its_directories_unless_they_hold_more() {
         let dir = tempfile::tempdir().unwrap();
-        let rules = RulesFile::write(dir.path(), &["git push".into()]).unwrap();
+        let rules = RulesFile::write(dir.path(), &["git push".into()])
+            .await
+            .unwrap();
         assert!(dir.path().join(RULES_FILE).is_file());
         drop(rules);
         assert!(!dir.path().join(".codex").exists());
 
         std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
         std::fs::write(dir.path().join(".codex/config.toml"), "").unwrap();
-        drop(RulesFile::write(dir.path(), &["git push".into()]).unwrap());
+        drop(
+            RulesFile::write(dir.path(), &["git push".into()])
+                .await
+                .unwrap(),
+        );
         assert!(!dir.path().join(".codex/rules").exists());
         assert!(
             dir.path().join(".codex/config.toml").is_file(),
             "the repository's own file stays"
         );
+    }
+    #[tokio::test]
+    async fn writing_rules_recovers_a_recognizable_leftover_but_not_a_repo_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RULES_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, execution_policy(&["echo previous".into()])).unwrap();
+        let expected = execution_policy(&["echo fixture".into()]);
+        let rules = RulesFile::write(dir.path(), &["echo fixture".into()])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        drop(rules);
+        assert!(!path.exists());
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# repo-owned rules").unwrap();
+        let error = RulesFile::write(dir.path(), &["echo fixture".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# repo-owned rules"
+        );
+
+        let git = threadlane_testkit::git::git;
+        git(dir.path(), &["init", "--quiet", "--initial-branch", "main"]);
+        std::fs::write(&path, &expected).unwrap();
+        git(dir.path(), &["add", "--", RULES_FILE]);
+        let error = RulesFile::write(dir.path(), &["echo other".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        std::fs::remove_file(&path).unwrap();
+        let error = RulesFile::write(dir.path(), &["echo other".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!path.exists());
     }
 }
