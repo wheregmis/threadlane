@@ -216,13 +216,7 @@ impl Hub {
         updates: Option<Arc<HubUpdates>>,
     ) -> anyhow::Result<()> {
         let _awake = self.config.power.keep_awake.then(keep_awake).flatten();
-        let mut core = self.core().await?.with_manual_worker_projects(
-            self.config
-                .remote_workers
-                .iter()
-                .map(|worker| worker.project.clone())
-                .collect(),
-        );
+        let mut core = self.core().await?;
         let iroh = &self.config.iroh;
         anyhow::ensure!(
             iroh.enabled || self.config.remote_workers.is_empty(),
@@ -241,9 +235,9 @@ impl Hub {
         } else {
             None
         };
-        let routes =
-            crate::remote_runner::Routes::register(&core, &self.config.remote_workers).await?;
-        let worker_gate = routes.gate(&core);
+        crate::remote_runner::register_configured_workers(&core, &self.config.remote_workers)
+            .await?;
+        let worker_gate = Some(crate::remote_runner::worker_gate(&core));
         if endpoint.is_some() {
             print_first_join_code(&core).await?;
         }
@@ -293,7 +287,6 @@ impl Hub {
                         &self.config,
                         &self.data_dir,
                         Arc::clone(&self.clock),
-                        routes.clone(),
                         until_stopped(stopped.clone()),
                     )
                     .await;
@@ -381,7 +374,6 @@ async fn start_embedded_runner(
     config: &HubConfig,
     data_dir: &DataDir,
     clock: Arc<dyn Clock>,
-    routes: Arc<crate::remote_runner::Routes>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let machine = core
@@ -401,7 +393,7 @@ async fn start_embedded_runner(
         "starting the embedded runner"
     );
     let runner = Runner::new(
-        Arc::new(crate::link::LocalLink::new(core.clone(), machine).with_routes(routes)),
+        Arc::new(crate::link::LocalLink::new(core.clone(), machine)),
         core.inner.backends.clone(),
         core.inner
             .workspace_files

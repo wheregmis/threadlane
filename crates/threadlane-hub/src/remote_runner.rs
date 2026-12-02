@@ -1,5 +1,5 @@
 //! Owner-configured worker admission; workers never receive owner-client privileges.
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -9,9 +9,8 @@ use threadlane_backend_codex::CodexBackend;
 use threadlane_backend_opencode::OpencodeBackend;
 use threadlane_core::{
     admission::AdmissionStore as _,
-    ids::MachineId,
     link::HubLink,
-    model::{Lane, LaneKind, Machine, MachineStatus, MachineTrust, NewMachine},
+    model::{Machine, MachineStatus, MachineTrust, NewMachine},
     runtime::NoHooks,
     store::MachineStore as _,
     time::SystemClock,
@@ -29,134 +28,97 @@ use crate::{
     link::LocalLink,
 };
 
-#[derive(Debug, Default)]
-pub(crate) struct Routes {
-    projects: HashMap<String, MachineId>,
-    keys: HashMap<EndpointId, MachineId>,
+/// Translate legacy TOML workers into the same membership table as app workers.
+pub(crate) async fn register_configured_workers(
+    core: &HubCore,
+    workers: &[RemoteWorkerConfig],
+) -> anyhow::Result<()> {
+    // Validate all configuration before writing any memberships.
+    let mut keys = HashSet::new();
+    let mut projects = HashSet::new();
+    let workers = workers
+        .iter()
+        .map(|w| -> anyhow::Result<_> {
+            let key: EndpointId = w.public_key.parse().context("invalid runner public key")?;
+            anyhow::ensure!(
+                !w.project.trim().is_empty() && !w.name.trim().is_empty(),
+                "worker project and name must not be blank"
+            );
+            anyhow::ensure!(keys.insert(key), "each worker key may appear only once");
+            anyhow::ensure!(
+                projects.insert(&w.project),
+                "one remote worker per project is supported"
+            );
+            Ok((key, w))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    // Reject identity conflicts before writing any membership.
+    for (key, _) in &workers {
+        anyhow::ensure!(
+            core.inner.iroh.as_ref().is_none_or(|addr| addr.id != *key),
+            "worker key may not reuse the hub identity"
+        );
+        anyhow::ensure!(
+            core.db().admitted_key(&key.to_string()).await?.is_none(),
+            "worker key may not reuse an owner client identity"
+        );
+        if let Some(machine) = core
+            .db()
+            .machine_by_endpoint(&format!("runner:{key}"))
+            .await?
+        {
+            anyhow::ensure!(
+                !core.db().is_space_worker(machine.id).await?,
+                "a space-pooled key cannot also be configured as a project worker"
+            );
+        }
+    }
+    let mut pins = Vec::with_capacity(workers.len());
+    for (key, w) in workers {
+        let endpoint_id = format!("runner:{key}");
+        let machine = match core.db().machine_by_endpoint(&endpoint_id).await? {
+            Some(existing) => existing,
+            None => {
+                core.db()
+                    .register_machine(&NewMachine {
+                        name: w.name.clone(),
+                        endpoint_id,
+                        is_hub: false,
+                        trust: MachineTrust::Trusted,
+                        max_parallel: 1,
+                    })
+                    .await?
+            }
+        };
+        anyhow::ensure!(!machine.is_hub, "worker key may not reuse the hub identity");
+        pins.push((w.project.clone(), machine.id));
+    }
+    core.db().set_configured_workers(&pins).await?;
+    Ok(())
 }
 
-impl Routes {
-    pub(crate) async fn register(
-        core: &HubCore,
-        workers: &[RemoteWorkerConfig],
-    ) -> anyhow::Result<Arc<Self>> {
-        let mut routes = Self::default();
-        // Validate all configuration before writing any memberships.
-        let mut keys = std::collections::HashSet::new();
-        let mut projects = std::collections::HashSet::new();
-        let workers = workers
-            .iter()
-            .map(|w| -> anyhow::Result<_> {
-                let key: EndpointId = w.public_key.parse().context("invalid runner public key")?;
-                anyhow::ensure!(
-                    !w.project.trim().is_empty() && !w.name.trim().is_empty(),
-                    "worker project and name must not be blank"
-                );
-                anyhow::ensure!(keys.insert(key), "each worker key may appear only once");
-                anyhow::ensure!(
-                    projects.insert(&w.project),
-                    "one remote worker per project is supported"
-                );
-                Ok((key, w))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        // Reject identity conflicts before writing any membership.
-        for (key, _) in &workers {
-            anyhow::ensure!(
-                core.inner.iroh.as_ref().is_none_or(|addr| addr.id != *key),
-                "worker key may not reuse the hub identity"
-            );
-            anyhow::ensure!(
-                core.db().admitted_key(&key.to_string()).await?.is_none(),
-                "worker key may not reuse an owner client identity"
-            );
-            if let Some(machine) = core
-                .db()
-                .machine_by_endpoint(&format!("runner:{key}"))
-                .await?
-            {
-                anyhow::ensure!(
-                    !core.db().is_space_worker(machine.id).await?,
-                    "a space-pooled key cannot also be configured as a project worker"
-                );
-            }
-        }
-        for (key, w) in workers {
-            let endpoint_id = format!("runner:{key}");
-            let machine = match core.db().machine_by_endpoint(&endpoint_id).await? {
-                Some(existing) => existing,
-                None => {
-                    core.db()
-                        .register_machine(&NewMachine {
-                            name: w.name.clone(),
-                            endpoint_id,
-                            is_hub: false,
-                            trust: MachineTrust::Trusted,
-                            max_parallel: 1,
-                        })
-                        .await?
-                }
-            };
-            anyhow::ensure!(!machine.is_hub, "worker key may not reuse the hub identity");
-            routes.projects.insert(w.project.clone(), machine.id);
-            routes.keys.insert(key, machine.id);
-        }
-        Ok(Arc::new(routes))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.projects.is_empty()
-    }
-
-    pub(crate) fn gate(self: &Arc<Self>, core: &HubCore) -> Option<Arc<dyn RunnerGate>> {
-        Some({
-            Arc::new(Admission {
-                core: core.clone(),
-                routes: self.clone(),
-            }) as Arc<dyn RunnerGate>
-        })
-    }
-
-    pub(crate) fn target(&self, project: &str, lane: &Lane) -> Option<MachineId> {
-        if lane.kind == LaneKind::Lead {
-            return None;
-        }
-        lane.last_machine_id
-            .or_else(|| self.projects.get(project).copied())
-    }
-
-    pub(crate) fn allows(&self, machine: &Machine, project: &str, lane: &Lane) -> bool {
-        if lane.kind == LaneKind::Lead {
-            return machine.is_hub;
-        }
-        match self.target(project, lane) {
-            Some(owner) => owner == machine.id,
-            None => machine.is_hub,
-        }
-    }
+pub(crate) fn worker_gate(core: &HubCore) -> Arc<dyn RunnerGate> {
+    Arc::new(Admission { core: core.clone() })
 }
 
 struct Admission {
     core: HubCore,
-    routes: Arc<Routes>,
 }
 
 impl Admission {
     async fn admitted_machine(&self, key: EndpointId) -> Option<Machine> {
         let db = self.core.db();
-        let machine = if let Some(id) = self.routes.keys.get(&key) {
-            db.machine(*id).await.ok()??
-        } else {
-            let machine = db
-                .machine_by_endpoint(&format!("runner:{key}"))
-                .await
-                .ok()??;
-            if !db.is_paired_worker(machine.id).await.ok()? {
-                return None;
-            }
-            machine
-        };
-        (!machine.is_hub && machine.status != MachineStatus::Revoked).then_some(machine)
+        let machine = db
+            .machine_by_endpoint(&format!("runner:{key}"))
+            .await
+            .ok()??;
+        if machine.is_hub || machine.status == MachineStatus::Revoked {
+            return None;
+        }
+        db.worker_admitted(machine.id)
+            .await
+            .ok()?
+            .then_some(machine)
     }
 }
 
@@ -168,9 +130,7 @@ impl RunnerGate for Admission {
 
     async fn runner(&self, key: EndpointId) -> Option<Arc<dyn HubLink>> {
         let id = self.admitted_machine(key).await?.id;
-        Some(Arc::new(
-            LocalLink::new(self.core.clone(), id).with_routes(self.routes.clone()),
-        ))
+        Some(Arc::new(LocalLink::new(self.core.clone(), id)))
     }
 }
 
@@ -445,7 +405,7 @@ mod tests {
 
         let worker_secret = SecretKey::generate();
         let worker_key = worker_secret.public();
-        let routes = Routes::register(
+        register_configured_workers(
             &core,
             &[RemoteWorkerConfig {
                 name: "Linux test worker".into(),
@@ -466,7 +426,7 @@ mod tests {
             endpoint,
             api,
             core.gate(),
-            routes.gate(&core),
+            Some(worker_gate(&core)),
             async move {
                 let _ = stopped.await;
             },
@@ -486,7 +446,7 @@ mod tests {
             load: 0,
         };
         let local_id = core.local_machine().await.unwrap();
-        let local = LocalLink::new(core.clone(), local_id).with_routes(routes);
+        let local = LocalLink::new(core.clone(), local_id);
         let no_backend = MachineReport {
             backends: json!({}),
             ..report.clone()
@@ -595,6 +555,18 @@ mod tests {
             "existing sessions honor revocation"
         );
         assert!(core.db().lane(task.lane_id).await.unwrap().is_some());
+        register_configured_workers(&core, &[]).await.unwrap();
+        assert!(!core.db().worker_admitted(machine.id).await.unwrap());
+        assert_eq!(
+            core.db()
+                .lane(task.lane_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_machine_id,
+            Some(machine.id),
+            "removing a config pin does not forget an existing worktree"
+        );
         let _ = stop.send(());
         serving.await.unwrap();
     }
@@ -634,7 +606,7 @@ mod enrollment_tests {
                 project: "Beta".into(),
             },
         ];
-        assert!(Routes::register(&core, &workers).await.is_err());
+        assert!(register_configured_workers(&core, &workers).await.is_err());
         assert!(
             core.db()
                 .machine_by_endpoint(&format!("runner:{fresh}"))
@@ -676,13 +648,13 @@ mod enrollment_tests {
             .find(|p| p.name == "Enrollment")
             .unwrap()
             .id;
-        let routes = Routes::register(&core, &[]).await.unwrap();
+        register_configured_workers(&core, &[]).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(serve_with_runners(
             endpoint,
             api.clone(),
             core.gate(),
-            routes.gate(&core),
+            Some(worker_gate(&core)),
             async move {
                 let _ = stopped.await;
             },
@@ -756,11 +728,11 @@ mod enrollment_tests {
         assert!(pending_dir.root().join(SAVED_HUB).exists());
         assert!(!pending_dir.root().join(PENDING_HUB).exists());
         let restarted_core = hub.core().await.unwrap();
-        let new_routes = Routes::register(&restarted_core, &[]).await.unwrap();
+        register_configured_workers(&restarted_core, &[])
+            .await
+            .unwrap();
         assert!(
-            new_routes
-                .gate(&restarted_core)
-                .unwrap()
+            worker_gate(&restarted_core)
                 .is_allowed(worker.public())
                 .await
         );
@@ -790,7 +762,7 @@ mod enrollment_tests {
             backend::{Probe, encode_backends},
             client::{TaskReply, TaskRequest, UserMessage},
             link::Begin,
-            model::{BackendKind, MachineReport, Mode},
+            model::{BackendKind, LaneKind, MachineReport, Mode},
             store::{InboxStore as _, TaskStore as _},
         };
 
@@ -841,13 +813,13 @@ mod enrollment_tests {
             .find(|project| project.name == "Pinned")
             .unwrap()
             .id;
-        let routes = Routes::register(&core, &[]).await.unwrap();
+        register_configured_workers(&core, &[]).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(serve_with_runners(
             endpoint,
             api.clone(),
             core.gate(),
-            routes.gate(&core),
+            Some(worker_gate(&core)),
             async move {
                 let _ = stopped.await;
             },
@@ -890,7 +862,7 @@ mod enrollment_tests {
             .unwrap()
             .id;
         assert!(core.db().is_space_worker(worker_id).await.unwrap());
-        assert!(core.db().is_paired_worker(worker_id).await.unwrap());
+        assert!(core.db().worker_admitted(worker_id).await.unwrap());
 
         api.org(OrgRequest::AddRepository {
             project: Some("Two".into()),
@@ -942,8 +914,7 @@ mod enrollment_tests {
             gh_login,
             load: 0,
         };
-        let local = LocalLink::new(core.clone(), core.local_machine().await.unwrap())
-            .with_routes(routes.clone());
+        let local = LocalLink::new(core.clone(), core.local_machine().await.unwrap());
         local
             .hello(&report(BackendKind::Codex, true))
             .await
@@ -1044,11 +1015,7 @@ mod enrollment_tests {
 
         let restarted = hub.core().await.unwrap();
         assert!(
-            Routes::register(&restarted, &[])
-                .await
-                .unwrap()
-                .gate(&restarted)
-                .unwrap()
+            worker_gate(&restarted)
                 .is_allowed(worker_key.public())
                 .await
         );

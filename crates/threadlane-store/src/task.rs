@@ -1446,7 +1446,7 @@ async fn blocked(
     .await?;
     let backends = query_opt(
         conn,
-        "SELECT backends, EXISTS (SELECT 1 FROM space_workers)
+        "SELECT backends, EXISTS (SELECT 1 FROM worker_memberships WHERE source = 'app' AND project_id IS NULL)
          FROM machines WHERE id = ?1",
         params![machine_id.get()],
         |row| {
@@ -1601,18 +1601,7 @@ impl HubDb {
     /// queued or in review (#796). The next grant rechecks and replaces it.
     pub async fn hold_lane_task(&self, lane: LaneId, reason: &str) -> StoreResult<()> {
         let tx = self.db.begin().await?;
-        exec(
-            tx.conn(),
-            "UPDATE tasks SET waiting_reason = ?1
-             WHERE lane_id = ?2 AND status IN (?3, ?4)",
-            params![
-                reason,
-                lane.get(),
-                TaskStatus::Queued.as_str(),
-                TaskStatus::InReview.as_str()
-            ],
-        )
-        .await?;
+        hold_lane_task_in(tx.conn(), lane, reason).await?;
         tx.commit().await
     }
 
@@ -2462,4 +2451,24 @@ async fn add_playbooks_in(
         .await?;
     }
     Ok(task)
+}
+
+pub(crate) async fn hold_lane_task_in(
+    conn: &Connection,
+    lane: LaneId,
+    reason: &str,
+) -> StoreResult<()> {
+    exec(
+        conn,
+        "UPDATE tasks SET waiting_reason = ?1
+             WHERE lane_id = ?2 AND status IN (?3, ?4) AND waiting_reason IS NOT ?1",
+        params![
+            reason,
+            lane.get(),
+            TaskStatus::Queued.as_str(),
+            TaskStatus::InReview.as_str()
+        ],
+    )
+    .await?;
+    Ok(())
 }

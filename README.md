@@ -430,7 +430,13 @@ threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-run
 
 Both computers need to reach each other on the private network. New tasks in unpinned projects go to the first eligible machine to claim them: the hub or a worker pooled for the space. A pooled worker needs a compatible, logged-in coding CLI, a free run slot, and a GitHub CLI login for repository-backed tasks. It uses its own Git and SSH credentials; repository-specific access is verified by checkout, not by enrollment. Lead conversations stay on the hub. Explicit project pins stay in effect, and previously assigned work and reviews stay on their original hosts. Disconnecting or removing a worker does not move its unshipped worktrees. To remove an app-paired worker, use Machines.
 
-For manually configured installations, the `worker-key` and explicit-address `worker` commands still work with `[[remote_workers]]` in the hub config.
+The hub applies the same claim rules to every run. Lead conversations stay on the
+hub. For task runs, worktree ownership wins over a project pin; without either,
+the hub or an eligible space worker can claim the task. Existing enrollments and
+unexpired invitations carry forward on upgrade. For manually configured installations,
+the `worker-key` and explicit-address `worker` commands still work with
+`[[remote_workers]]` in the hub config. Those entries are loaded as project pins
+each time the hub starts. An existing app pin takes precedence over a legacy pin.
 
 ## Desktop app
 

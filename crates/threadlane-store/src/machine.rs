@@ -12,13 +12,13 @@ use turso::Row;
 use crate::HubDb;
 use crate::db::{exec, query_all, query_one, query_opt};
 use crate::inbox::check_lease;
-use crate::row::{Cols, json_text, opt_ts, params};
+use crate::row::{Cols, json_text, opt_raw, opt_ts, params};
 
 const MACHINE_FIELDS: &str = "id, name, endpoint_id, is_hub, trust, status, last_seen,
     capabilities, backends, gh_login, COALESCE(slot_limit, max_parallel), load";
 
-const APP_PAIRING: &str = "EXISTS (SELECT 1 FROM paired_workers w WHERE w.machine_id = machines.id)
-     OR EXISTS (SELECT 1 FROM space_workers w WHERE w.machine_id = machines.id)";
+const APP_PAIRING: &str = "EXISTS (SELECT 1 FROM worker_memberships w
+    WHERE w.machine_id = machines.id AND w.source = 'app')";
 
 fn decode_machine(row: &Row) -> StoreResult<Machine> {
     decode_machine_with_pairing(row, false)
@@ -294,58 +294,66 @@ impl HubDb {
 }
 
 impl HubDb {
-    /// Issues one active invitation for a non-archived project without a paired worker.
-    pub async fn issue_worker_invite(
+    /// Replaces config-derived pins without affecting app-paired workers or worktrees.
+    pub async fn set_configured_workers(&self, pins: &[(String, MachineId)]) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        exec(
+            conn,
+            "DELETE FROM worker_memberships WHERE source = 'config'",
+            (),
+        )
+        .await?;
+        for (project, machine) in pins {
+            exec(
+                conn,
+                "INSERT INTO worker_memberships (machine_id, source, config_project)
+                VALUES (?1, 'config', ?2)",
+                params![machine.get(), project.as_str()],
+            )
+            .await?;
+        }
+        tx.commit().await
+    }
+
+    /// Replaces the active invite for this scope; None is the shared pool.
+    pub async fn issue_worker_enrollment(
         &self,
-        project: ProjectId,
+        project: Option<ProjectId>,
         hash: &str,
         expires: Timestamp,
         now: Timestamp,
     ) -> StoreResult<()> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
-        let free = query_opt(
-            conn,
-            "SELECT archived_at IS NULL AND
-            NOT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = ?1)
-            FROM projects WHERE id = ?1",
-            params![project.get()],
-            |row| Cols(row).bool(0),
-        )
-        .await?;
-        if free != Some(true) {
-            return Err(StoreError::Conflict(
-                "Project is unavailable or already has a paired worker.".into(),
-            ));
+        if let Some(project) = project {
+            let free = query_opt(
+                conn,
+                "SELECT p.archived_at IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM worker_memberships w
+                    WHERE w.project_id = p.id OR w.config_project = p.name)
+                 FROM projects p WHERE p.id = ?1",
+                params![project.get()],
+                |row| Cols(row).bool(0),
+            )
+            .await?;
+            if free != Some(true) {
+                return Err(StoreError::Conflict(
+                    "Project is unavailable or already has a worker.".into(),
+                ));
+            }
         }
         exec(
             conn,
-            "DELETE FROM worker_invites WHERE project_id = ?1 OR expires_at <= ?2",
-            params![project.get(), now.as_millis()],
+            "DELETE FROM worker_enrollment_invites WHERE project_id IS ?1 OR expires_at <= ?2",
+            params![opt_raw(project, ProjectId::get), now.as_millis()],
         )
         .await?;
         exec(
             conn,
-            "INSERT INTO worker_invites (secret_hash, project_id, expires_at) VALUES (?1, ?2, ?3)",
-            params![hash, project.get(), expires.as_millis()],
-        )
-        .await?;
-        tx.commit().await
-    }
-
-    /// Issues one pool invitation; a replacement does not affect project invitations.
-    pub async fn issue_space_worker_invite(
-        &self,
-        hash: &str,
-        expires: Timestamp,
-    ) -> StoreResult<()> {
-        let tx = self.db.begin().await?;
-        let conn = tx.conn();
-        exec(conn, "DELETE FROM space_worker_invites", ()).await?;
-        exec(
-            conn,
-            "INSERT INTO space_worker_invites (secret_hash, expires_at) VALUES (?1, ?2)",
-            params![hash, expires.as_millis()],
+            "INSERT INTO worker_enrollment_invites (secret_hash, project_id, expires_at)
+             VALUES (?1, ?2, ?3)",
+            params![hash, opt_raw(project, ProjectId::get), expires.as_millis()],
         )
         .await?;
         tx.commit().await
@@ -386,39 +394,31 @@ impl HubDb {
             return Err(StoreError::Invalid(
                 "This worker key has already been registered. If the machine was removed, use a fresh worker data directory.".to_owned()));
         }
-        let project = query_opt(
+        let (project, name) = query_opt(
             conn,
-            "SELECT p.id, p.name FROM worker_invites i JOIN projects p ON p.id = i.project_id
-             WHERE i.secret_hash = ?1 AND i.expires_at > ?2 AND p.archived_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM paired_workers WHERE project_id = p.id)",
+            "SELECT i.project_id, p.name FROM worker_enrollment_invites i
+             LEFT JOIN projects p ON p.id = i.project_id
+             WHERE i.secret_hash = ?1 AND i.expires_at > ?2
+             AND (i.project_id IS NULL OR (p.id IS NOT NULL AND p.archived_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM worker_memberships w
+                 WHERE w.project_id = p.id OR w.config_project = p.name)))",
             params![hash, now.as_millis()],
             |row| {
                 let c = Cols(row);
-                Ok((c.i64(0)?, c.text(1)?))
+                Ok((c.opt_id::<ProjectId>(0)?, c.opt_text(1)?))
             },
         )
-        .await?;
-        let pool = project.is_none()
-            && query_opt(
-                conn,
-                "SELECT 1 FROM space_worker_invites WHERE secret_hash = ?1 AND expires_at > ?2",
-                params![hash, now.as_millis()],
-                |row| Cols(row).i64(0),
-            )
-            .await?
-            .is_some();
-        if project.is_none() && !pool {
-            return Err(StoreError::Conflict(
-                "Worker invitation is not valid.".into(),
-            ));
-        }
-        let name = match &project {
-            Some((_, name)) => format!("{name} worker"),
-            None => format!(
-                "Space worker {}",
-                owner_key.chars().take(8).collect::<String>()
-            ),
-        };
+        .await?
+        .ok_or_else(|| StoreError::Conflict("Worker invitation is not valid.".into()))?;
+        let name = name.map_or_else(
+            || {
+                format!(
+                    "Space worker {}",
+                    owner_key.chars().take(8).collect::<String>()
+                )
+            },
+            |name| format!("{name} worker"),
+        );
         let worker = query_one(
             conn,
             "INSERT INTO machines
@@ -428,33 +428,19 @@ impl HubDb {
             |row| Cols(row).i64(0),
         )
         .await?;
-        if let Some((project, _)) = project {
-            exec(
-                conn,
-                "INSERT INTO paired_workers(project_id, machine_id) VALUES (?1, ?2)",
-                params![project, worker],
-            )
-            .await?;
-            exec(
-                conn,
-                "DELETE FROM worker_invites WHERE secret_hash = ?1",
-                params![hash],
-            )
-            .await?;
-        } else {
-            exec(
-                conn,
-                "INSERT INTO space_workers(machine_id) VALUES (?1)",
-                params![worker],
-            )
-            .await?;
-            exec(
-                conn,
-                "DELETE FROM space_worker_invites WHERE secret_hash = ?1",
-                params![hash],
-            )
-            .await?;
-        }
+        exec(
+            conn,
+            "INSERT INTO worker_memberships (machine_id, source, project_id)
+             VALUES (?1, 'app', ?2)",
+            params![worker, opt_raw(project, ProjectId::get)],
+        )
+        .await?;
+        exec(
+            conn,
+            "DELETE FROM worker_enrollment_invites WHERE secret_hash = ?1",
+            params![hash],
+        )
+        .await?;
         tx.commit().await
     }
 
@@ -462,7 +448,7 @@ impl HubDb {
     pub async fn project_worker(&self, project: ProjectId) -> StoreResult<Option<MachineId>> {
         query_opt(
             &self.db.reader()?,
-            "SELECT machine_id FROM paired_workers WHERE project_id = ?1",
+            "SELECT machine_id FROM worker_memberships WHERE project_id = ?1",
             params![project.get()],
             |r| Cols(r).id(0),
         )
@@ -473,19 +459,19 @@ impl HubDb {
     pub async fn is_space_worker(&self, machine: MachineId) -> StoreResult<bool> {
         query_one(
             &self.db.reader()?,
-            "SELECT EXISTS (SELECT 1 FROM space_workers WHERE machine_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM worker_memberships
+                WHERE machine_id = ?1 AND source = 'app' AND project_id IS NULL)",
             params![machine.get()],
             |r| Cols(r).bool(0),
         )
         .await
     }
 
-    /// Whether a network runner has been persistently added from the app.
-    pub async fn is_paired_worker(&self, machine: MachineId) -> StoreResult<bool> {
+    /// Whether a network runner is admitted (app or current config).
+    pub async fn worker_admitted(&self, machine: MachineId) -> StoreResult<bool> {
         query_one(
             &self.db.reader()?,
-            "SELECT EXISTS (SELECT 1 FROM paired_workers WHERE machine_id = ?1)
-                   OR EXISTS (SELECT 1 FROM space_workers WHERE machine_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM worker_memberships WHERE machine_id = ?1)",
             params![machine.get()],
             |r| Cols(r).bool(0),
         )
@@ -497,19 +483,13 @@ impl HubDb {
     pub async fn revoke_paired_worker(&self, machine: MachineId) -> StoreResult<()> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
-        let scoped = exec(
+        let removed = exec(
             conn,
-            "DELETE FROM paired_workers WHERE machine_id = ?1",
+            "DELETE FROM worker_memberships WHERE machine_id = ?1 AND source = 'app'",
             params![machine.get()],
         )
         .await?;
-        let pooled = exec(
-            conn,
-            "DELETE FROM space_workers WHERE machine_id = ?1",
-            params![machine.get()],
-        )
-        .await?;
-        if scoped + pooled == 0 {
+        if removed == 0 {
             return Err(StoreError::not_found("paired worker", machine));
         }
         exec(
