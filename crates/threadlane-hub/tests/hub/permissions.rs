@@ -1702,6 +1702,135 @@ async fn the_lead_merges_only_the_reviewed_green_head_and_you_approve_it() {
     );
 }
 
+/// #835: the user can override red CI for one merge. Without the override a
+/// red head is still refused; with it, the head pin still applies, and the
+/// merge waits on your own approval even in Autonomous, with no standing rule.
+#[tokio::test]
+async fn the_lead_merges_a_red_head_only_with_an_override_you_approve_for_that_merge() {
+    let (hub, github, lease, run) = lead_after_review().await;
+    let merge = |head: &str, ci: Option<bool>| {
+        let mut arguments = json!({"repository": "widgets", "number": 42, "expected_head": head});
+        if let Some(ci) = ci {
+            arguments["override_red_ci"] = json!(ci);
+        }
+        arguments
+    };
+    let cards_before = cards(&hub).await;
+    let other = "b".repeat(40);
+    for (id, pull, arguments, why) in [
+        (
+            "red",
+            widgets_pull("threadlane/T-0001", &approved_head(), "failure"),
+            merge(&approved_head(), None),
+            "override_red_ci",
+        ),
+        (
+            "red-not-overridden",
+            widgets_pull("threadlane/T-0001", &approved_head(), "failure"),
+            merge(&approved_head(), Some(false)),
+            "not green",
+        ),
+        (
+            "red-moved",
+            widgets_pull("threadlane/T-0001", &other, "failure"),
+            merge(&approved_head(), Some(true)),
+            "not expected_head",
+        ),
+        (
+            "red-unreviewed",
+            widgets_pull("threadlane/T-0001", &other, "failure"),
+            merge(&other, Some(true)),
+            "no code review",
+        ),
+    ] {
+        github.set_pull_request("acme/widgets", 42, Ok(pull));
+        let refused = call(&hub, &lease, &run, id, threadlane_hub::MERGE, &arguments).await;
+        assert!(
+            matches!(&refused, Err(ToolError::Blocked(reason)) if reason.contains(why)),
+            "{id}: {refused:?}"
+        );
+        assert_eq!(cards(&hub).await, cards_before, "{id}: nothing reaches you");
+    }
+    let bad = call(
+        &hub,
+        &lease,
+        &run,
+        "bad-override",
+        threadlane_hub::MERGE,
+        &json!({"repository": "widgets", "number": 42, "expected_head": approved_head(),
+                "override_red_ci": "yes"}),
+    )
+    .await;
+    assert!(
+        matches!(bad, Err(ToolError::InvalidArguments(_))),
+        "{bad:?}"
+    );
+
+    github.set_pull_request(
+        "acme/widgets",
+        42,
+        Ok(widgets_pull(
+            "threadlane/T-0001",
+            &approved_head(),
+            "failure",
+        )),
+    );
+    // Autonomous merges a green head with no card, but an override is yours.
+    let asked = call(
+        &hub,
+        &lease,
+        &run,
+        "red-overridden",
+        threadlane_hub::MERGE,
+        &merge(&approved_head(), Some(true)),
+    )
+    .await;
+    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    assert_eq!(cards(&hub).await, cards_before + 1, "you are asked");
+    let decision = hub
+        .db
+        .lane_decisions(lease.lane_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(decision.tool, threadlane_hub::MERGE);
+    assert!(
+        decision.question.contains("CI override") && decision.question.contains(&approved_head()),
+        "{}",
+        decision.question
+    );
+    assert!(!decision.offers_standing_rule, "an override is per merge");
+    decide(
+        &hub,
+        DecisionRequest::Answer {
+            decision: decision.id,
+            option: "approve".into(),
+            note: None,
+        },
+    )
+    .await
+    .unwrap();
+    let begun = hub
+        .link
+        .begin_perform(&lease, run.run_id, decision.id)
+        .await
+        .unwrap();
+    let threadlane_core::link::Perform::Repository { remote, action } = begun else {
+        panic!("{begun:?}")
+    };
+    assert_eq!(remote, WIDGETS);
+    assert_eq!(
+        action,
+        threadlane_core::forge::RepositoryAction::Merge {
+            number: std::num::NonZeroU64::new(42).unwrap(),
+            expected_head: approved_head(),
+            method: None,
+        },
+        "the runner still merges only at the pinned head"
+    );
+}
+
 #[tokio::test]
 async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
     let (hub, github, lease, run) = lead_after_review().await;

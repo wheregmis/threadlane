@@ -182,7 +182,9 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
              head is unchanged and the pull request is cleanly mergeable it is retried under \
              the same approval, up to 3 times. merge_method picks how it merges (squash, merge \
              or rebase, for the whole batch); without it, the repository's default: the first \
-             of merge, squash and rebase that the repository allows.",
+             of merge, squash and rebase that the repository allows. A lead's merge is \
+             refused while checks are not green; set override_red_ci only when the user said \
+             to ignore CI for this merge, and the user then approves it on its own card.",
             json!({
                 "type":"object","properties":{
                     "repository":repository,
@@ -190,6 +192,8 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
                     "expected_head":{"type":"string","description":"The pull request's current full head SHA."},
                     "merge_method":{"type":"string","enum":["squash","merge","rebase"],
                         "description":"How to merge. Omit it for the repository's default or only-allowed method."},
+                    "override_red_ci":{"type":"boolean",
+                        "description":"Only when the user said CI is unavailable or should be ignored for this merge: merge even though its checks are not green. The user approves each such merge on its own card; the head must still be expected_head."},
                     "pulls":{"type":"array","minItems":1,"maxItems":MAX_MERGE_BATCH,"items":{
                         "type":"object","properties":{
                             "number":{"type":"integer","minimum":1},
@@ -783,7 +787,7 @@ pub(crate) async fn lead_merge_refusal(
                 pull.base_ref, repository.default_branch
             )));
         }
-        if !pull.green() {
+        if !pull.green() && !overrides_red_ci(MERGE, arguments) {
             let unfinished: Vec<String> = pull
                 .checks
                 .iter()
@@ -791,7 +795,10 @@ pub(crate) async fn lead_merge_refusal(
                 .map(|check| check.name.clone())
                 .collect();
             return Ok(Some(format!(
-                "#{number} is not green: mergeable_state is {:?} and the checks not passing                  are [{}]{}",
+                "#{number} is not green: mergeable_state is {:?} and the checks not passing \
+                 are [{}]{}. If the user said CI is unavailable or should be ignored for this \
+                 merge, call merge again with override_red_ci set to true; the user then \
+                 approves that merge on its own card",
                 pull.mergeable_state,
                 unfinished.join(", "),
                 if pull.checks.is_empty() {
@@ -844,6 +851,25 @@ async fn registered_github(
 
 /// The merge tool's argument naming how to merge (#795).
 const MERGE_METHOD: &str = "merge_method";
+
+/// The merge tool's argument by which the user overrides red CI for this
+/// one merge (#835).
+pub(crate) const OVERRIDE_RED_CI: &str = "override_red_ci";
+
+/// Whether a merge call's `override_red_ci` is set; it must be a boolean.
+fn red_ci_override(a: &Json) -> Result<bool, ToolError> {
+    match a.get(OVERRIDE_RED_CI) {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(set)) => Ok(*set),
+        Some(_) => Err(invalid("override_red_ci must be true or false")),
+    }
+}
+
+/// Whether `tool` is a merge that asks to override red CI (#835): it always
+/// goes to the user on its own card, never to a standing rule or a default.
+pub(crate) fn overrides_red_ci(tool: &str, arguments: &Json) -> bool {
+    tool == MERGE && arguments.get(OVERRIDE_RED_CI) == Some(&Json::Bool(true))
+}
 
 /// The optional `merge_method` of a merge call.
 fn merge_method(a: &Json) -> Result<Option<threadlane_core::forge::MergeMethod>, ToolError> {
@@ -1017,14 +1043,25 @@ pub(crate) fn repository_action_for_lane(
             })
         }
         MERGE if a.get("pulls").is_some() => {
-            fields(a, &["repository", "pulls", MERGE_METHOD])?;
+            fields(a, &["repository", "pulls", MERGE_METHOD, OVERRIDE_RED_CI])?;
+            red_ci_override(a)?;
             Ok(RepositoryAction::MergeBatch {
                 pulls: merge_batch(&a["pulls"])?,
                 method: merge_method(a)?,
             })
         }
         MERGE => {
-            fields(a, &["repository", "number", EXPECTED_HEAD, MERGE_METHOD])?;
+            fields(
+                a,
+                &[
+                    "repository",
+                    "number",
+                    EXPECTED_HEAD,
+                    MERGE_METHOD,
+                    OVERRIDE_RED_CI,
+                ],
+            )?;
+            red_ci_override(a)?;
             Ok(RepositoryAction::Merge {
                 number: number()?,
                 expected_head: commit(EXPECTED_HEAD)?,
@@ -1458,7 +1495,7 @@ pub(crate) async fn proposal(
         let slug = threadlane_core::github::normalize_remote(&repository.remote_url)
             .and_then(|remote| remote.strip_prefix("github.com/").map(str::to_owned))
             .unwrap_or_default();
-        let question = match &action {
+        let mut question = match &action {
             threadlane_core::forge::RepositoryAction::ClosePullRequest {
                 number,
                 expected_head,
@@ -1623,6 +1660,13 @@ pub(crate) async fn proposal(
                 _ => format!("Create issue {} in {name}?", arguments["title"]),
             },
         };
+        if overrides_red_ci(tool, arguments) {
+            question.push_str(
+                "\nCI override: merge even though its checks are not green. Approve only if you \
+                 said CI is unavailable or should be ignored for this merge. The head must still \
+                 be the one shown.",
+            );
+        }
         return Ok(Proposal {
             question,
             context: format!(
