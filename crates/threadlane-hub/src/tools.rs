@@ -447,7 +447,7 @@ impl HubTools {
         // attaches none would start with no worktree; say how to attach it.
         if accepted.is_none()
             && repositories.is_empty()
-            && !object.contains_key("repositories")
+            && object.get("repositories").is_none_or(Json::is_null)
             && !object.contains_key("pr_review")
         {
             let registered = self

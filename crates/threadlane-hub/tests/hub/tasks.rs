@@ -3074,6 +3074,14 @@ async fn a_task_naming_a_registered_repository_it_does_not_attach_is_refused() {
             && reason.contains("without a worktree"),
         "{reason}"
     );
+    // A null list names no repository either.
+    let mut null = args.clone();
+    null["repositories"] = Json::Null;
+    let refused = call(&hub, &lease, &run, "toolu_0", CREATE_TASK, null).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(reason)) if reason.contains("acme/widgets")),
+        "{refused:?}"
+    );
     assert!(tasks(&hub).await.is_empty(), "nothing was created");
 
     // A longer name that only starts with the slug is another repository.
