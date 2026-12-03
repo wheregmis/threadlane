@@ -137,8 +137,15 @@ impl LocalLink {
         let off_default = dream.is_none()
             && crate::publish::names_off_default_base(db, &lane, tool, arguments).await?;
         let autonomous = effective_mode == Mode::Autonomous;
+        // A merge that overrides red CI is yours to approve in every mode,
+        // never a rule's, a default's or the classifier's (#835).
+        let red_ci_override = dream.is_none() && crate::publish::overrides_red_ci(tool, arguments);
         let mut asked = match verdict {
             Verdict::Block { reason } => return Err(ToolError::Blocked(reason)),
+            _ if red_ci_override => Some(Asked::You {
+                offers_rule: false,
+                proposal: false,
+            }),
             _ if off_default => {
                 if autonomous {
                     Some(Asked::Review {
@@ -235,6 +242,7 @@ impl LocalLink {
         // this outcome instead of reading GitHub again.
         if dream.is_none()
             && !off_default
+            && !red_ci_override
             && matches!(asked, Some(Asked::You { .. } | Asked::Review { .. }))
         {
             let regated = match self.own_work(&lane, tool, arguments).await {
@@ -715,6 +723,7 @@ impl LocalLink {
         // Read here, once the call is recorded, so a repeated call replays
         // this outcome instead of reading GitHub again.
         if tool == crate::MERGE
+            && !crate::publish::overrides_red_ci(tool, arguments)
             && matches!(asked, Asked::You { .. } | Asked::Review { .. })
             && let Some(note) = self.base_moved_retry(lane, arguments).await?
         {

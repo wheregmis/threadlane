@@ -443,6 +443,22 @@ impl HubTools {
                 )
             }
         };
+        // #836: a task whose goal names a repository of the project but
+        // attaches none would start with no worktree; say how to attach it.
+        if accepted.is_none()
+            && repositories.is_empty()
+            && object.get("repositories").is_none_or(Json::is_null)
+            && !object.contains_key("pr_review")
+        {
+            let registered = self
+                .db
+                .repositories(context.project_id)
+                .await
+                .map_err(tool_error)?;
+            if let Some(refusal) = unattached_repository_refusal(&registered, &[title, goal]) {
+                return Err(invalid(&refusal));
+            }
+        }
         let (origin, created_by_call) = match accepted {
             Some(decision) => (
                 TaskOrigin::Accepted,
@@ -1300,6 +1316,53 @@ pub(crate) async fn bound_agent(
         "no agent {name:?} in this project; it has {}",
         names.join(", ")
     )))
+}
+
+/// Why a `create_task` call that attaches no repository is refused (#836):
+/// `texts` name the forge `owner/name` of one of the project's `registered`
+/// repositories, so the task would start without a worktree of it. `None`
+/// when they name none.
+pub(crate) fn unattached_repository_refusal(
+    registered: &[Repository],
+    texts: &[&str],
+) -> Option<String> {
+    let mut slugs: Vec<String> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    for repository in registered {
+        let Some(slug) = threadlane_core::github::normalize_remote(&repository.remote_url)
+            .and_then(|remote| remote.split_once('/').map(|(_, slug)| slug.to_owned()))
+        else {
+            continue;
+        };
+        if texts.iter().any(|text| names_slug(text, &slug)) {
+            if !slugs.contains(&slug) {
+                slugs.push(slug);
+            }
+            names.push(&repository.name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the task names {} but attaches no repository, so it would start without a worktree \
+         of it. Pass repositories with the registered name to work in ({}), or \
+         repositories: [] if the task changes no repository",
+        slugs.join(", "),
+        names.join(", ")
+    ))
+}
+
+/// Whether `text` names `slug` (a lowercase `owner/name`) as a whole word,
+/// in any case, as in `owner/name#12` or `github.com/owner/name/pull/3`.
+fn names_slug(text: &str, slug: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    text.match_indices(slug).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + slug.len()..].chars().next();
+        before.is_none_or(|c| !word(c)) && after.is_none_or(|c| !word(c))
+    })
 }
 
 /// The repositories a `create_task` call names, by their registered

@@ -119,7 +119,9 @@ pub fn may_start_unrequested(mode: Mode) -> bool {
 pub fn rule_pattern(tool: &str, arguments: &Json) -> Json {
     // A batch merge is approved once for its named, pinned list, never by a standing rule (#692).
     // A tag is decided each time: a rule would recreate a deleted tag unasked (#748).
+    // A red-CI override is the user's for that one merge (#835).
     if (tool == crate::MERGE && arguments.get("pulls").is_some())
+        || crate::publish::overrides_red_ci(tool, arguments)
         || tool == threadlane_core::forge::CREATE_TAG
     {
         return Json::Object(Map::new());
@@ -1069,6 +1071,24 @@ mod tests {
             V::AskOffer
         );
         assert_eq!(decide(crate::COMMENT, other_issue), V::AskOffer);
+    }
+
+    #[test]
+    fn no_standing_rule_covers_a_merge_that_overrides_red_ci() {
+        let one = json!({"repository":"app","number":7,"expected_head":"0".repeat(40)});
+        let mut overriding = one.clone();
+        overriding["override_red_ci"] = json!(true);
+        assert_eq!(rule_pattern(crate::MERGE, &overriding), json!({}));
+        let mut batch =
+            json!({"repository":"app","pulls":[{"number":7,"expected_head":"0".repeat(40)}]});
+        batch["override_red_ci"] = json!(true);
+        assert_eq!(rule_pattern(crate::MERGE, &batch), json!({}));
+        let mut not_set = one.clone();
+        not_set["override_red_ci"] = json!(false);
+        assert_eq!(
+            rule_pattern(crate::MERGE, &not_set),
+            rule_pattern(crate::MERGE, &one)
+        );
     }
 
     #[test]

@@ -3044,6 +3044,69 @@ async fn a_task_whose_target_repository_is_not_attached_is_blocked_and_does_not_
     );
 }
 
+/// #836: a task whose goal names a repository of its project but attaches
+/// none would start with no worktree, so `create_task` refuses it and says
+/// how to attach the repository; an explicit empty list still creates it.
+#[tokio::test]
+async fn a_task_naming_a_registered_repository_it_does_not_attach_is_refused() {
+    let (hub, lease, run) = lead_run(2).await;
+    let project = hub.general().await;
+    let widgets = hub
+        .db
+        .create_repository(&threadlane_core::model::NewRepository {
+            project_id: project.id,
+            name: "widgets-main".into(),
+            remote_url: "git@github.com:Acme/Widgets.git".into(),
+            default_branch: "main".into(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let mut args = task_args("Fix #12", &[]);
+    args["goal"] = json!("Fix issue #12 in acme/widgets and open a PR.");
+    let refused = call(&hub, &lease, &run, "toolu_1", CREATE_TASK, args.clone()).await;
+    let Err(ToolError::InvalidArguments(reason)) = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(
+        reason.contains("acme/widgets")
+            && reason.contains("widgets-main")
+            && reason.contains("without a worktree"),
+        "{reason}"
+    );
+    // A null list names no repository either.
+    let mut null = args.clone();
+    null["repositories"] = Json::Null;
+    let refused = call(&hub, &lease, &run, "toolu_0", CREATE_TASK, null).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(reason)) if reason.contains("acme/widgets")),
+        "{refused:?}"
+    );
+    assert!(tasks(&hub).await.is_empty(), "nothing was created");
+
+    // A longer name that only starts with the slug is another repository.
+    let mut other = task_args("Fix gadgets", &[]);
+    other["goal"] = json!("Fix acme/widgets-legacy, which is not registered here.");
+    call(&hub, &lease, &run, "toolu_2", CREATE_TASK, other)
+        .await
+        .unwrap();
+
+    let mut attached = args.clone();
+    attached["repositories"] = json!(["widgets-main"]);
+    call(&hub, &lease, &run, "toolu_3", CREATE_TASK, attached)
+        .await
+        .unwrap();
+    let mut none = args;
+    none["repositories"] = json!([]);
+    call(&hub, &lease, &run, "toolu_4", CREATE_TASK, none)
+        .await
+        .unwrap();
+    let created = tasks(&hub).await;
+    assert_eq!(created.len(), 3, "{created:?}");
+    assert_eq!(task(&hub, "T-0002").await.repositories, vec![widgets.id]);
+    assert!(task(&hub, "T-0003").await.repositories.is_empty());
+}
+
 #[tokio::test]
 async fn list_tasks_lists_unfinished_and_recent_tasks_in_pages_and_one_in_full() {
     let (hub, lease, run) = lead_run(2).await;
