@@ -1121,7 +1121,7 @@ pub fn task_usage(detail: &TaskDetail, when: &When) -> TaskUsage {
     let cost = costs
         .peek()
         .is_some()
-        .then(|| format!("${:.4}", costs.sum::<f64>()));
+        .then(|| crate::format_usd(costs.sum::<f64>()));
     let note = (input_tokens.is_none() && output_tokens.is_none() && cost.is_none())
         .then_some("The backend has not reported tokens or cost.");
     TaskUsage {
@@ -1414,7 +1414,7 @@ pub fn usage(detail: &TaskDetail, when: &When) -> Vec<String> {
     }
     let mut costs = reported.iter().filter_map(|u| u.cost_usd).peekable();
     if costs.peek().is_some() {
-        fields.push(format!("${:.4}", costs.sum::<f64>()));
+        fields.push(crate::format_usd(costs.sum::<f64>()));
     }
     let totals = if fields.is_empty() {
         "The backend has not reported tokens or cost.".to_owned()

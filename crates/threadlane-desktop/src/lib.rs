@@ -54,7 +54,7 @@ mod tasks;
 mod timeline;
 
 pub use agent_edit::{AgentBinding, AgentEdit, AgentFields, backend_summary};
-pub use clock::{When, duration, format_count, parse_iso_utc};
+pub use clock::{When, duration, format_count, format_usd, parse_iso_utc};
 pub use composer::{Destination, Draft, Outgoing, SEND_HOLD_SECONDS, SendRequest, sends_on_enter};
 pub use control::{
     AgentDraft, AgentForm, BACKENDS, Publication, Recorded, RecordedRow, TaskControl, TaskForm,
@@ -529,7 +529,7 @@ impl Tab {
         }
     }
 
-    /// What it shows, as the tooltip on its icon-only tab.
+    /// What it shows, as the tooltip on its tab.
     #[must_use]
     pub fn tooltip(self) -> &'static str {
         match self {

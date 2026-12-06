@@ -579,10 +579,17 @@ impl Desktop {
                     Tab::Routines => AppIcon::CalendarClock,
                     Tab::Setup => AppIcon::Settings,
                 };
+                // Icon and word together: an icon alone left people guessing
+                // which tab was which (docs/ui-ux-review.md).
                 KitTab::new()
-                    .label(label)
                     .aria_label(label)
-                    .icon(Icon::new(icon).small())
+                    .child(
+                        h_flex()
+                            .gap(XS)
+                            .items_center()
+                            .child(Icon::new(icon).small())
+                            .child(label),
+                    )
                     .tooltip(move |window, cx| Tooltip::new(tab.tooltip()).build(window, cx))
             }));
         let archived = self.state.is_archived(space, project);
@@ -633,7 +640,8 @@ impl Desktop {
                     .label("Space chat")
                     .on_click(cx.listener(move |this, _, _, cx| this.go(screen.clone(), cx)))
             }));
-        if matches!(tab, Tab::Tasks | Tab::Setup) {
+        // The same actions on every tab, so they stay where the eye left them.
+        {
             actions = actions.child(self.work_link(
                 "project-outputs",
                 "Outputs",
