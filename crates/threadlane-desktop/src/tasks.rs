@@ -354,7 +354,7 @@ impl AppState {
                                     summary
                                         .latest_step
                                         .as_ref()
-                                        .map(|step| step.description.clone())
+                                        .map(|step| step_words(&step.description))
                                 })
                                 .flatten(),
                             review: task
@@ -856,7 +856,11 @@ pub fn task_header(detail: &TaskDetail, when: &When) -> TaskHeader {
         let text = match (quiet, step, since) {
             (true, _, Some(at)) => format!("Quiet for {}", when.since(at)),
             (_, Some(step), _) => {
-                format!("{} · {} ago", step.description, when.since(step.at))
+                format!(
+                    "{} · {} ago",
+                    step_words(&step.description),
+                    when.since(step.at)
+                )
             }
             _ => "Waiting for the first step.".to_owned(),
         };
@@ -1156,6 +1160,8 @@ pub struct Milestone {
     /// The file, the command, or what failed.
     pub text: String,
     pub at: Timestamp,
+    /// A command the agent ran, whatever its outcome.
+    pub command: bool,
 }
 
 /// Tools that change files, by the names each backend reports.
@@ -1170,6 +1176,40 @@ const FILE_TOOLS: [&str; 6] = [
 
 /// Tools that run a shell command.
 const COMMAND_TOOLS: [&str; 4] = ["Bash", "command_execution", "shell", "exec_command"];
+
+/// A run step as a person would say it: `Running cargo test` for
+/// `Called Bash · cargo test`, and `Working on the next step` for the bare
+/// `Tool returned` that follows every call.
+#[must_use]
+pub fn step_words(description: &str) -> String {
+    match description {
+        "Tool returned" => return "Working on the next step".to_owned(),
+        "Tool failed" => return "A step failed; working around it".to_owned(),
+        _ => {}
+    }
+    let Some(called) = description.strip_prefix("Called ") else {
+        return description.to_owned();
+    };
+    let (tool, target) = called.split_once(" · ").unwrap_or((called, ""));
+    let tool = tool.rsplit("__").next().unwrap_or(tool);
+    let verb = if COMMAND_TOOLS.contains(&tool) {
+        "Running"
+    } else if FILE_TOOLS.contains(&tool) {
+        "Editing"
+    } else {
+        match tool {
+            "Read" => "Reading",
+            "Grep" | "Glob" => "Searching",
+            "WebFetch" | "WebSearch" => "Looking up",
+            _ => return format!("Using {}", called.rsplit("__").next().unwrap_or(called)),
+        }
+    };
+    if target.is_empty() {
+        verb.to_owned()
+    } else {
+        format!("{verb} {target}")
+    }
+}
 
 /// The milestones among a run's steps, oldest first: files touched,
 /// commands run, and whether test commands passed. Reading, thinking and
@@ -1186,6 +1226,7 @@ pub fn milestones<'a>(steps: impl IntoIterator<Item = &'a RunStep>) -> Vec<Miles
             kind,
             text: text.to_owned(),
             at: step.at,
+            command: false,
         };
         match step.kind.as_str() {
             "tool_use" => {
@@ -1196,7 +1237,10 @@ pub fn milestones<'a>(steps: impl IntoIterator<Item = &'a RunStep>) -> Vec<Miles
                 if FILE_TOOLS.contains(&tool) {
                     rows.push(row(MilestoneKind::File, target));
                 } else if COMMAND_TOOLS.contains(&tool) {
-                    rows.push(row(MilestoneKind::Command, target));
+                    rows.push(Milestone {
+                        command: true,
+                        ..row(MilestoneKind::Command, target)
+                    });
                     pending = Some(target.to_owned());
                 }
             }
@@ -1209,7 +1253,18 @@ pub fn milestones<'a>(steps: impl IntoIterator<Item = &'a RunStep>) -> Vec<Miles
                         (false, true) => MilestoneKind::Failed,
                         (false, false) => continue,
                     };
-                    rows.push(row(kind, &command));
+                    // One row per command: its outcome replaces the "Ran" row
+                    // instead of repeating the command under it.
+                    match rows.last_mut() {
+                        Some(last) if last.command && last.text == command => {
+                            last.kind = kind;
+                            last.at = step.at;
+                        }
+                        _ => rows.push(Milestone {
+                            command: true,
+                            ..row(kind, &command)
+                        }),
+                    }
                 }
             }
             "failed" => rows.push(row(MilestoneKind::Failed, &step.description)),
@@ -1239,10 +1294,7 @@ pub fn milestone_summary(rows: &[Milestone]) -> String {
         .collect();
     files.sort_unstable();
     files.dedup();
-    let commands = rows
-        .iter()
-        .filter(|row| row.kind == MilestoneKind::Command)
-        .count();
+    let commands = rows.iter().filter(|row| row.command).count();
     let mut parts = vec![
         format!(
             "{} {}",

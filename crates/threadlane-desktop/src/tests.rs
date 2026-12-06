@@ -6273,7 +6273,7 @@ async fn task_header_and_activity_use_journal_clock_and_finished_usage() {
     assert_eq!(
         header.latest.unwrap(),
         LatestStep {
-            text: "Called Bash · 2 min ago".to_owned(),
+            text: "Running · 2 min ago".to_owned(),
             quiet: false
         }
     );
@@ -9279,10 +9279,8 @@ async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() 
         [
             (MilestoneKind::File, "src/lib.rs"),
             (MilestoneKind::File, "src/lib.rs"),
-            (MilestoneKind::Command, "cargo test -p app"),
             (MilestoneKind::TestsFailed, "cargo test -p app"),
             (MilestoneKind::File, "src/main.rs"),
-            (MilestoneKind::Command, "cargo test -p app"),
             (MilestoneKind::TestsPassed, "cargo test -p app"),
             (MilestoneKind::Command, "git status"),
         ]
@@ -9296,7 +9294,7 @@ async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() 
     // The pulse line goes amber once the run is quiet for ten minutes.
     work.now.store(11_000 + 60_000, Ordering::SeqCst);
     let live = task_header(detail, &work.when()).latest.unwrap();
-    assert_eq!(live.text, "Tool returned · 1 min ago");
+    assert_eq!(live.text, "Working on the next step · 1 min ago");
     assert!(!live.quiet);
     work.now.store(11_000 + 600_000, Ordering::SeqCst);
     assert!(task_header(detail, &work.when()).latest.unwrap().quiet);
@@ -9343,7 +9341,7 @@ async fn board_cards_show_the_live_step_and_offer_only_changes_the_hub_makes() {
     assert_eq!(queued.reassign, ["Lead"]);
     assert_eq!(queued.step, None);
     let (_, running) = &cards[&TaskId(2)];
-    assert_eq!(running.step.as_deref(), Some("Called Bash · cargo test"));
+    assert_eq!(running.step.as_deref(), Some("Running cargo test"));
     assert!(
         running.reassign.is_empty(),
         "a started task keeps its agent"
@@ -9858,4 +9856,17 @@ async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
     *work.machines.lock().expect("lock") = vec![machine(1, MachineStatus::Online)];
     state.apply(refresh(&core).await);
     assert_eq!(state.lead_held_for_machine("work", "api", &[you(1)]), None);
+}
+
+#[test]
+fn run_steps_read_as_what_the_agent_is_doing() {
+    assert_eq!(step_words("Called Bash · cargo test"), "Running cargo test");
+    assert_eq!(step_words("Called Edit · src/lib.rs"), "Editing src/lib.rs");
+    assert_eq!(step_words("Called Read · src/lib.rs"), "Reading src/lib.rs");
+    assert_eq!(
+        step_words("Called mcp__threadlane__finish_task"),
+        "Using finish_task"
+    );
+    assert_eq!(step_words("Tool returned"), "Working on the next step");
+    assert_eq!(step_words("Checking the build."), "Checking the build.");
 }

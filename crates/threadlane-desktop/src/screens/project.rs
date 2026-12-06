@@ -920,7 +920,8 @@ impl Desktop {
                                         task_card.id, task_card.title
                                     ))
                                     .child(crate::components::work_label(
-                                        format!("{} {}", task_card.id, task_card.title),
+                                        task_card.id.to_string(),
+                                        task_card.title.clone(),
                                         task_card.elapsed,
                                         status,
                                         cx,
@@ -968,12 +969,12 @@ impl Desktop {
                                             .child(format!("+{overflow}"))
                                     }))
                             }))
-                            .children(task_card.step.clone().map(|step| {
-                                meta(step, cx)
-                                    .w_full()
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                            }))
+                            .children(
+                                task_card
+                                    .step
+                                    .clone()
+                                    .map(|step| meta(step, cx).w_full().truncate()),
+                            )
                             .children(task_card.merge.clone().map(|merge| meta(merge, cx)))
                             .children(self.pull_strip(space, task_card.id, cx))
                             .children(answer)
