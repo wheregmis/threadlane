@@ -288,12 +288,22 @@ impl Desktop {
         if wide_split && !queued_decisions.is_empty() {
             let mut queue_list = v_flex().w(INBOX_LIST_WIDTH).flex_none().gap(XS);
             let mut active_card = None;
+            // With room for the card beside the list, show the oldest one rather
+            // than an empty pane. It is only shown: number keys stay off until a
+            // row is picked or j/k steps, so a stray key never answers it.
+            let previewing = current.is_none();
+            let shown = current.clone().or_else(|| {
+                queued_decisions
+                    .iter()
+                    .min_by_key(|queued| queued.decision.created_at)
+                    .map(|queued| DecisionKey::from(*queued))
+            });
             for (index, queued) in queued_decisions.iter().enumerate() {
                 if AppState::later_starts(&queued_decisions, index) {
                     queue_list = queue_list.child(section("Later"));
                 }
                 let key = DecisionKey::from(*queued);
-                let open = current.as_ref() == Some(&key);
+                let open = shown.as_ref() == Some(&key);
                 let (question, _) = question_parts(&queued.decision.question);
                 let project = state.project_name(&key.space, queued.decision.project_id);
                 let place = inbox_place(&key.space, project);
@@ -319,6 +329,20 @@ impl Desktop {
                     })),
                 );
             }
+            // A previewed card's number keys are off: say how to turn them on.
+            let active_card = active_card.map(|card| {
+                if previewing {
+                    v_flex()
+                        .gap(XS)
+                        .child(meta(
+                            "Click an option, or press j to use the number keys.",
+                            cx,
+                        ))
+                        .child(card)
+                } else {
+                    card
+                }
+            });
             let detail = active_card.unwrap_or_else(|| {
                 crate::components::empty_state(
                     "Select a decision to review its details and options.",
@@ -877,7 +901,9 @@ fn inbox_row(
                         .min_w_0()
                         .child(
                             div()
-                                .truncate()
+                                .whitespace_normal()
+                                .line_clamp(2)
+                                .text_ellipsis()
                                 .text_size(TYPE_BODY)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),

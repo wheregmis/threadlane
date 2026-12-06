@@ -54,7 +54,7 @@ mod tasks;
 mod timeline;
 
 pub use agent_edit::{AgentBinding, AgentEdit, AgentFields, backend_summary};
-pub use clock::{When, duration, format_count, parse_iso_utc};
+pub use clock::{When, duration, format_count, format_usd, parse_iso_utc};
 pub use composer::{Destination, Draft, Outgoing, SEND_HOLD_SECONDS, SendRequest, sends_on_enter};
 pub use control::{
     AgentDraft, AgentForm, BACKENDS, Publication, Recorded, RecordedRow, TaskControl, TaskForm,
@@ -120,8 +120,8 @@ pub use tasks::{
     Moment, SpaceTaskFilter, SpaceTasksView, TaskDetails, TaskGroup, TaskHeader, TaskOutcomeBanner,
     TaskOutcomeTone, TaskTriageRow, TaskTriageSection, TaskUsage, WorkRow, activity_runs,
     board_move, changes, chips, merge_state, milestone_summary, milestones, running_elapsed,
-    status_label, task_details, task_goal, task_header, task_outcome_banner, task_usage, timeline,
-    usage, work_elapsed, work_started,
+    status_label, step_words, task_details, task_goal, task_header, task_outcome_banner,
+    task_usage, timeline, usage, work_elapsed, work_started,
 };
 pub use timeline::{
     Spoken, TIMELINE_PAGE, TimelineEntry, TimelineLoad, is_quiet_update, load_timeline,
@@ -529,7 +529,7 @@ impl Tab {
         }
     }
 
-    /// What it shows, as the tooltip on its icon-only tab.
+    /// What it shows, as the tooltip on its tab.
     #[must_use]
     pub fn tooltip(self) -> &'static str {
         match self {

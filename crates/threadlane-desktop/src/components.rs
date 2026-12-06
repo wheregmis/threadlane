@@ -176,8 +176,13 @@ pub(super) fn row(
         .w_full()
         .h(ROW_HEIGHT)
         .selected(selected)
+        // The dot is colour only: say what it means on hover too.
+        .tooltip(if running {
+            format!("{label} · work running")
+        } else {
+            label.to_string()
+        })
         .accessibility_label(name)
-        .tooltip(label.clone())
         .child(
             h_flex()
                 .w_full()
@@ -191,19 +196,34 @@ pub(super) fn row(
 }
 
 /// A compact title and elapsed time, with status kept adjacent to the title.
-pub(super) fn work_label(title: String, elapsed: Option<String>, status: Status, cx: &App) -> Div {
-    h_flex()
+pub(super) fn work_label(
+    id: String,
+    title: String,
+    elapsed: Option<String>,
+    status: Status,
+    cx: &App,
+) -> Div {
+    // The id and elapsed time share a line above the title, so every card's
+    // title starts at the same place and wraps as a block.
+    v_flex()
         .w_full()
         .gap(XS)
         .min_w_0()
-        .child(status_dot(status, cx))
-        // The elapsed time goes under the title: beside it, it squeezed a narrow card's title to a few letters.
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().whitespace_normal().child(title))
-                .children(elapsed.map(|elapsed| meta(elapsed, cx))),
+            h_flex()
+                .w_full()
+                .gap(XS)
+                .items_center()
+                .child(status_dot(status, cx))
+                .child(meta(id, cx).font_features(TABULAR.clone()))
+                .child(div().flex_1())
+                .children(elapsed.map(|elapsed| meta(elapsed, cx).font_features(TABULAR.clone()))),
+        )
+        .child(
+            div()
+                .whitespace_normal()
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
         )
 }
 

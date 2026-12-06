@@ -25,7 +25,7 @@ use threadlane_core::{
     ids::{EventId, TaskId, TimerId},
     work::{CacheUsage, Occurrence, OutputSource, UsageGroup},
 };
-use threadlane_desktop::{Activity, When, count_form, format_count};
+use threadlane_desktop::{Activity, When, count_form, format_count, format_usd};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WorkPage {
@@ -78,7 +78,7 @@ impl WorkPage {
         match self {
             Self::History { .. } => "Run history",
             Self::Agenda | Self::Tomorrow(_) => "Routine agenda",
-            Self::Usage(_) => "Space usage",
+            Self::Usage(_) => "Usage",
             Self::Outputs { .. } => "Project outputs",
             Self::Image { .. } => "Attachment",
         }
@@ -194,7 +194,7 @@ fn reported_cost(cost: f64, reports: u128) -> String {
     if reports == 0 {
         "—".to_owned()
     } else {
-        format!("USD {cost:.4}")
+        format_usd(cost)
     }
 }
 
@@ -560,7 +560,7 @@ impl Desktop {
                         .mx_auto()
                         .gap_2()
                         .child(page_header(
-                            "Space usage",
+                            "Usage",
                             Some(meta(space.to_owned(), cx)),
                             Some(h_flex().child(refresh.tab_stop(true))),
                         ))
@@ -1133,8 +1133,8 @@ mod usage_tests {
     #[test]
     fn missing_cost_differs_from_reported_zero() {
         assert_eq!(reported_cost(0.0, 0), "—");
-        assert_eq!(reported_cost(0.0, 2), "USD 0.0000");
-        assert_eq!(reported_cost(1.2345, 1), "USD 1.2345");
+        assert_eq!(reported_cost(0.0, 2), "$0.0000");
+        assert_eq!(reported_cost(1.2345, 1), "$1.23");
     }
 
     #[test]

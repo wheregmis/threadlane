@@ -75,6 +75,14 @@ impl AppState {
         if !waiting.is_empty() {
             return Some(format!("waits for {}", listed(&waiting)));
         }
+        self.machines_busy(space)
+            .map(|each| format!("every machine is busy: {each}"))
+    }
+
+    /// `hub runs 2 of 2, mac runs 1 of 1` when every online machine of
+    /// `space` is running all it may; `None` while any has room.
+    #[must_use]
+    pub fn machines_busy(&self, space: &str) -> Option<String> {
         let online: Vec<_> = self
             .space(space)
             .map(|known| known.machines.as_slice())
@@ -96,8 +104,39 @@ impl AppState {
                     )
                 })
                 .collect();
-            format!("every machine is busy: {}", each.join(", "))
+            each.join(", ")
         })
+    }
+
+    /// Why the lead has not picked up your last message yet, when the app can
+    /// tell: it is idle, your message is the newest line, and every machine is
+    /// full, so the hub holds the lead's run until one frees up.
+    #[must_use]
+    pub fn lead_held_for_machine(
+        &self,
+        space: &str,
+        project: &str,
+        lines: &[crate::Line],
+    ) -> Option<String> {
+        let view = self.project(space, project)?;
+        if view.lead.is_some()
+            || view.stopped
+            || self.is_space_paused(space)
+            || self.is_paused(space, project)
+        {
+            return None;
+        }
+        let last_said = lines
+            .iter()
+            .rev()
+            .find(|line| !matches!(line, crate::Line::Day(_) | crate::Line::New))?;
+        if !matches!(last_said, crate::Line::You { .. }) {
+            return None;
+        }
+        let each = self.machines_busy(space)?;
+        Some(format!(
+            "Your message is waiting for a free machine ({each}). The lead reads it when a run finishes."
+        ))
     }
 
     /// The agent that asked decision `queued`: its task's, else the lead's.

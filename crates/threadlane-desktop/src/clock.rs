@@ -82,6 +82,23 @@ pub fn format_count(value: u128) -> String {
     out
 }
 
+/// Formats a US dollar amount the way every screen shows money: whole cents
+/// from a dollar up (`$272.78`, `$1,204.50`), four places below it, where a
+/// single run's cost lives (`$0.0431`).
+#[must_use]
+pub fn format_usd(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".to_owned();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let value = value.abs();
+    if value < 1.0 {
+        return format!("{sign}${value:.4}");
+    }
+    let cents = (value * 100.0).round() as u128;
+    format!("{sign}${}.{:02}", format_count(cents / 100), cents % 100)
+}
+
 /// Parses an RFC 3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or with
 /// fractional seconds) into a [`Timestamp`].
 #[must_use]
@@ -223,6 +240,16 @@ mod tests {
         assert_eq!(format_count(1_000), "1,000");
         assert_eq!(format_count(241_900), "241,900");
         assert_eq!(format_count(1_234_567_890), "1,234,567,890");
+    }
+
+    #[test]
+    fn format_usd_shows_cents_from_a_dollar_up() {
+        assert_eq!(format_usd(0.0), "$0.0000");
+        assert_eq!(format_usd(0.0431), "$0.0431");
+        assert_eq!(format_usd(1.0), "$1.00");
+        assert_eq!(format_usd(272.7808), "$272.78");
+        assert_eq!(format_usd(1204.5), "$1,204.50");
+        assert_eq!(format_usd(-3.456), "-$3.46");
     }
 
     #[test]

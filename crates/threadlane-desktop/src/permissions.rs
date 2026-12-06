@@ -284,7 +284,7 @@ impl AppState {
                     selected: mode == current,
                     locked: (mode > space_ceiling).then(|| {
                         format!(
-                            "Above {space}'s ceiling, {}; raise it in Settings",
+                            "The {space} space allows up to {}; raise that in Settings",
                             mode_label(space_ceiling)
                         )
                     }),
@@ -335,9 +335,8 @@ impl AppState {
                             mode,
                             label,
                             selected: Some(mode) == binding.mode,
-                            locked: (mode > ceiling).then(|| {
-                                format!("Above this project's mode, {}", mode_label(ceiling))
-                            }),
+                            locked: (mode > ceiling)
+                                .then(|| format!("This project's mode is {}", mode_label(ceiling))),
                         })
                         .collect(),
                     own_open: binding.mode.is_some_and(|mode| mode != Mode::Off)

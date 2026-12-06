@@ -347,7 +347,9 @@ impl Desktop {
                     index += 1;
                     let mut button = row(id, icon, label.clone(), count, running, active, cx);
                     if !shortcuts.is_empty() {
-                        button = button.tooltip(format!("{label}  {}", shortcuts.join(" / ")));
+                        let running = if running { " · work running" } else { "" };
+                        button =
+                            button.tooltip(format!("{label}{running}  {}", shortcuts.join(" / ")));
                     }
                     let open = screen.clone();
                     let button = button
