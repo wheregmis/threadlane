@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::{Theme, scroll::Scrollbar};
-use gpui_kit::{FontFeatures, Hsla, Pixels, Rems, px, rems};
+use gpui_kit::{FontFeatures, Hsla, Pixels, Rems, px, rems, rgb};
 use threadlane_core::model::MachineStatus;
 
 /// Xxs in logical pixels.
@@ -50,6 +50,8 @@ pub(super) const TYPE_SECTION: Rems = rems(1.0);
 pub(super) const TYPE_EMPHASIS: Rems = rems(1.0625);
 /// Type title in rems (20px at 16px base).
 pub(super) const TYPE_TITLE: Rems = rems(1.25);
+/// Page title in rems (24px at 16px base): one per screen, above everything else.
+pub(super) const TYPE_PAGE_TITLE: Rems = rems(1.5);
 
 /// Control height in logical pixels.
 pub(super) const CONTROL_HEIGHT: Pixels = px(32.);
@@ -130,7 +132,8 @@ pub(super) enum Status {
 }
 
 impl Status {
-    /// The semantic color and its 10% overlay for the current theme.
+    /// The semantic color and its tint for the current theme: amber needs
+    /// you, blue runs, green is done, red failed, grey waits its turn.
     pub(super) fn colors(self, theme: &Theme) -> (Hsla, Hsla) {
         let ink = match self {
             Self::Running => theme.blue,
@@ -139,7 +142,21 @@ impl Status {
             Self::Failed => theme.red,
             Self::Idle => theme.muted_foreground,
         };
-        (ink, ink.opacity(0.10))
+        let tint = if theme.is_dark() { 0.18 } else { 0.14 };
+        (ink, ink.opacity(tint))
+    }
+
+    /// Text on the status tint: a deeper shade of the hue in light mode and
+    /// a paler one in dark mode, so labels keep 4.5:1 on the tint.
+    pub(super) fn text(self, theme: &Theme) -> Hsla {
+        let (light, dark) = match self {
+            Self::Running => (0x1e40af, 0xbfdbfe),
+            Self::Waiting => (0x92400e, 0xfde68a),
+            Self::Done => (0x166534, 0xbbf7d0),
+            Self::Failed => (0x991b1b, 0xfecaca),
+            Self::Idle => return theme.foreground,
+        };
+        rgb(if theme.is_dark() { dark } else { light }).into()
     }
 
     /// Map the labels shared by the state layer's board columns and task chips.

@@ -28,7 +28,7 @@ use crate::icons::AppIcon;
 use crate::tokens::{
     BADGE_RADIUS, BAR_HEIGHT, CONTROL_HEIGHT, DOT_SIZE, ICON_BUTTON_RADIUS, MD, ROW_HEIGHT,
     SCROLLBAR_GUTTER, SM, SMALL_CONTROL_HEIGHT, Status, TABULAR, TYPE_BODY, TYPE_META,
-    TYPE_SECTION, TYPE_TITLE, XS, XXL, XXS,
+    TYPE_PAGE_TITLE, TYPE_SECTION, XS, XXL, XXS,
 };
 
 /// Standard push button. Inherits the active theme's corner radius.
@@ -56,11 +56,22 @@ pub(super) fn field(state: &Entity<InputState>) -> Input {
 /// A kit Badge anchored on a small tinted circle.
 pub(super) fn status_dot(status: Status, cx: &App) -> Div {
     let (ink, tint) = status.colors(cx.theme());
-    h_flex()
+    let frame = h_flex()
         .justify_center()
         .flex_none()
         .size(TYPE_META)
-        .rounded_full()
+        .rounded_full();
+    // Waiting its turn is a hollow ring: it has not started, so nothing fills it.
+    if status == Status::Idle {
+        return frame.child(
+            div()
+                .size(DOT_SIZE)
+                .rounded_full()
+                .border_1()
+                .border_color(ink),
+        );
+    }
+    frame
         .bg(tint)
         .child(Badge::new().dot().color(ink).child(div().size(DOT_SIZE)))
 }
@@ -94,10 +105,11 @@ pub(super) fn count_badge(value: impl Into<SharedString>, cx: &App) -> Tag {
 /// A task or run label on the status tint for the active theme.
 pub(super) fn status_badge(label: impl Into<SharedString>, status: Status, cx: &App) -> Tag {
     let (ink, tint) = status.colors(cx.theme());
-    Tag::custom(tint, cx.theme().foreground, tint.opacity(0.))
+    Tag::custom(tint, status.text(cx.theme()), tint.opacity(0.))
         .small()
-        .rounded(BADGE_RADIUS)
+        .rounded_full()
         .text_size(TYPE_META)
+        .font_weight(FontWeight::MEDIUM)
         .gap(XS)
         .font_features(TABULAR.clone())
         .child(Icon::new(status_icon(status)).xsmall().text_color(ink))
@@ -135,8 +147,8 @@ pub(super) fn page_header(
                 .child(
                     div()
                         .min_w_0()
-                        .text_size(TYPE_TITLE)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(TYPE_PAGE_TITLE)
+                        .font_weight(FontWeight::BOLD)
                         .child(title.into()),
                 )
                 .children(chips),

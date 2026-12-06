@@ -37,7 +37,7 @@ use crate::keyboard::DecisionScroll;
 use crate::tokens::{
     BAR_HEIGHT, READING_WIDTH, SCROLLBAR_GUTTER, Status, TABULAR, TASK_DETAIL_LABEL_WIDTH,
     TASK_INSPECTOR_WIDTH, TASK_MAIN_MIN_WIDTH, TASK_TIME_LONG_WIDTH, TASK_TIME_SHORT_WIDTH,
-    TYPE_BODY, TYPE_META, TYPE_TITLE,
+    TYPE_BODY, TYPE_META, TYPE_PAGE_TITLE, TYPE_TITLE,
 };
 use crate::{Desktop, Screen, Tab};
 
@@ -1383,8 +1383,8 @@ impl Desktop {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(TYPE_TITLE)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(TYPE_PAGE_TITLE)
+                            .font_weight(FontWeight::BOLD)
                             .whitespace_normal()
                             .child(snapshot.title.clone()),
                     )

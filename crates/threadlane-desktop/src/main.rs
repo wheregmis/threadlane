@@ -35,6 +35,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{RwLock, mpsc};
 
 mod actions;
+mod brand;
 mod components;
 mod icons;
 mod keyboard;
@@ -212,6 +213,7 @@ fn appearance_override(appearance: Appearance) -> Option<WindowAppearance> {
 }
 
 fn apply_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
+    brand::install(cx);
     if let Some(appearance) = appearance_override(appearance) {
         Theme::change(appearance, Some(window), cx);
     } else {
