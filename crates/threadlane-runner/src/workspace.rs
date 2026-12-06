@@ -673,6 +673,11 @@ async fn stage_checkpoint(path: &Path, untracked: bool) -> Result<(), WorkspaceE
             git(Some(path), ["add", mode, "--", ".", &runtime]).await?;
             return Ok(());
         }
+        // The Codex backend lists the path in info/exclude (#838), which
+        // would hide the repository's own file there from `--all`.
+        git(Some(path), ["add", mode]).await?;
+        git(Some(path), ["add", "--force", "--", RULES_FILE]).await?;
+        return Ok(());
     }
     git(Some(path), ["add", mode]).await?;
     Ok(())

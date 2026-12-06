@@ -247,7 +247,9 @@ pub fn execution_policy(deny_rules: &[String]) -> String {
 }
 
 /// A run's deny rules file. An interrupted run may leave it behind;
-/// Git checkpoints also exclude recognized, untracked runtime rules.
+/// Git checkpoints also exclude recognized, untracked runtime rules, and
+/// the path is listed in the clone's `info/exclude` so the agent's own
+/// commits leave it out too (#838).
 #[derive(Debug)]
 pub(crate) struct RulesFile(PathBuf);
 
@@ -269,6 +271,11 @@ impl RulesFile {
             }
             if !indexed.stdout.is_empty() {
                 return Err(rules_collision());
+            }
+            // Best effort: without it the rules still work, but a `git add -A`
+            // in the run could commit them.
+            if let Err(error) = exclude_from_git(working_dir).await {
+                tracing::warn!(%error, "could not keep the deny rules out of Git");
             }
         }
         for dir in [working_dir.join(".codex"), working_dir.join(".codex/rules")] {
@@ -304,6 +311,58 @@ impl RulesFile {
         file.write_all(execution_policy(deny_rules).as_bytes())?;
         Ok(rules)
     }
+}
+
+/// Lists [`RULES_FILE`] in the repository's `info/exclude`, shared by all
+/// its worktrees, so an agent's own `git add -A` or `git add .` leaves the
+/// generated rules out of the task's commits (#838). A tracked file is not
+/// affected, and nothing outside this clone changes.
+async fn exclude_from_git(working_dir: &Path) -> io::Result<()> {
+    let output = Command::new("git")
+        .current_dir(working_dir)
+        .args(["rev-parse", "--show-prefix", "--git-path", "info/exclude"])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            "could not find the repository's info/exclude",
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| io::Error::other("the info/exclude path is not UTF-8"))?;
+    let mut lines = stdout.lines();
+    let (Some(prefix), Some(exclude)) = (lines.next(), lines.next()) else {
+        return Err(io::Error::other("git did not name the info/exclude path"));
+    };
+    // Anchored, so only this path and not a same-named file elsewhere.
+    let pattern = format!("/{prefix}{RULES_FILE}");
+    let path = working_dir.join(exclude);
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    if existing.lines().any(|line| line.trim_end() == pattern) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    use io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    write!(
+        file,
+        "{separator}# Threadlane writes this Codex rules file for each run.\n{pattern}\n"
+    )
 }
 
 fn rules_collision() -> io::Error {
@@ -634,6 +693,39 @@ mod tests {
             "the repository's own file stays"
         );
     }
+    #[tokio::test]
+    async fn an_agents_own_git_add_leaves_the_rules_out_of_its_commits() {
+        let git = threadlane_testkit::git::git;
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--quiet", "--initial-branch", "main"]);
+        let exclude = dir.path().join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log").unwrap();
+        let work = dir.path().join("app");
+        std::fs::create_dir(&work).unwrap();
+        for _ in 0..2 {
+            let rules = RulesFile::write(&work, &["git push".into()]).await.unwrap();
+            assert!(work.join(RULES_FILE).is_file());
+            std::fs::write(work.join("work.txt"), "done\n").unwrap();
+            git(dir.path(), &["add", "-A"]);
+            assert_eq!(
+                git(dir.path(), &["diff", "--cached", "--name-only"]).trim(),
+                "app/work.txt"
+            );
+            drop(rules);
+        }
+        let patterns = std::fs::read_to_string(&exclude).unwrap();
+        assert!(patterns.starts_with("*.log\n"), "{patterns}");
+        assert_eq!(
+            patterns
+                .lines()
+                .filter(|line| *line == format!("/app/{RULES_FILE}"))
+                .count(),
+            1,
+            "listed once: {patterns}"
+        );
+    }
+
     #[tokio::test]
     async fn writing_rules_recovers_a_recognizable_leftover_but_not_a_repo_collision() {
         let dir = tempfile::tempdir().unwrap();
