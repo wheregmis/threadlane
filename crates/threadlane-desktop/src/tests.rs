@@ -9870,3 +9870,11 @@ fn run_steps_read_as_what_the_agent_is_doing() {
     assert_eq!(step_words("Tool returned"), "Working on the next step");
     assert_eq!(step_words("Checking the build."), "Checking the build.");
 }
+
+#[test]
+fn a_tool_step_keeps_its_whole_target() {
+    assert_eq!(
+        step_words("Called mcp__fs__list_directory · src/cache__old"),
+        "Using list_directory · src/cache__old"
+    );
+}

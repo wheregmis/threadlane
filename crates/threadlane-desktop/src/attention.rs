@@ -119,7 +119,11 @@ impl AppState {
         lines: &[crate::Line],
     ) -> Option<String> {
         let view = self.project(space, project)?;
-        if view.lead.is_some() || view.stopped || self.is_paused(space, project) {
+        if view.lead.is_some()
+            || view.stopped
+            || self.is_space_paused(space)
+            || self.is_paused(space, project)
+        {
             return None;
         }
         let last_said = lines

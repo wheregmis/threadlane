@@ -1201,7 +1201,8 @@ pub fn step_words(description: &str) -> String {
             "Read" => "Reading",
             "Grep" | "Glob" => "Searching",
             "WebFetch" | "WebSearch" => "Looking up",
-            _ => return format!("Using {}", called.rsplit("__").next().unwrap_or(called)),
+            _ if target.is_empty() => return format!("Using {tool}"),
+            _ => return format!("Using {tool} · {target}"),
         }
     };
     if target.is_empty() {

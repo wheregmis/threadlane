@@ -291,9 +291,11 @@ impl Desktop {
             // With room for the card beside the list, show the oldest one rather
             // than an empty pane. It is only shown: number keys stay off until a
             // row is picked or j/k steps, so a stray key never answers it.
+            let previewing = current.is_none();
             let shown = current.clone().or_else(|| {
                 queued_decisions
-                    .first()
+                    .iter()
+                    .min_by_key(|queued| queued.decision.created_at)
                     .map(|queued| DecisionKey::from(*queued))
             });
             for (index, queued) in queued_decisions.iter().enumerate() {
@@ -327,6 +329,20 @@ impl Desktop {
                     })),
                 );
             }
+            // A previewed card's number keys are off: say how to turn them on.
+            let active_card = active_card.map(|card| {
+                if previewing {
+                    v_flex()
+                        .gap(XS)
+                        .child(meta(
+                            "Click an option, or press j to use the number keys.",
+                            cx,
+                        ))
+                        .child(card)
+                } else {
+                    card
+                }
+            });
             let detail = active_card.unwrap_or_else(|| {
                 crate::components::empty_state(
                     "Select a decision to review its details and options.",

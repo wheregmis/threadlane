@@ -581,15 +581,11 @@ impl Desktop {
                 };
                 // Icon and word together: an icon alone left people guessing
                 // which tab was which (docs/ui-ux-review.md).
+                // `label` stays set: the tab bar's overflow menu reads it.
                 KitTab::new()
+                    .label(label)
                     .aria_label(label)
-                    .child(
-                        h_flex()
-                            .gap(XS)
-                            .items_center()
-                            .child(Icon::new(icon).small())
-                            .child(label),
-                    )
+                    .prefix(Icon::new(icon).small())
                     .tooltip(move |window, cx| Tooltip::new(tab.tooltip()).build(window, cx))
             }));
         let archived = self.state.is_archived(space, project);
@@ -2209,13 +2205,21 @@ impl Desktop {
                             format!("side-decision-{}", queued.decision.id),
                             format!("{} {}", queued.decision.id, queued.decision.question),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Ring the card in the conversation and bring it into view.
-                            this.state.select_decision(key.clone());
-                            this.scroll_to_decision
-                                .set(crate::keyboard::DecisionScroll::Card);
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                // Ring the card in the conversation and bring it into
+                                // view, adding it when it is outside the loaded page.
+                                if in_sheet {
+                                    window.close_sheet(cx);
+                                    this.keyboard_focus.focus(window, cx);
+                                }
+                                this.reveal_linked_decision = Some(key.clone());
+                                this.state.select_decision(key.clone());
+                                this.scroll_to_decision
+                                    .set(crate::keyboard::DecisionScroll::Card);
+                                cx.notify();
+                            },
+                        )),
                     )
                     .child(meta(
                         format!("Asked {}", when.moment(queued.decision.created_at)),
