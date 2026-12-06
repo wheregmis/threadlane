@@ -257,7 +257,8 @@ impl RulesFile {
     pub(crate) async fn write(working_dir: &Path, deny_rules: &[String]) -> io::Result<Self> {
         // Reject an indexed path even if its checkout is missing or looks generated.
         // Plain task directories are also supported and do not require Git.
-        if working_dir.ancestors().any(|dir| dir.join(".git").exists()) {
+        let in_git = working_dir.ancestors().any(|dir| dir.join(".git").exists());
+        if in_git {
             let indexed = Command::new("git")
                 .current_dir(working_dir)
                 .args(["ls-files", "--", RULES_FILE])
@@ -271,11 +272,6 @@ impl RulesFile {
             }
             if !indexed.stdout.is_empty() {
                 return Err(rules_collision());
-            }
-            // Best effort: without it the rules still work, but a `git add -A`
-            // in the run could commit them.
-            if let Err(error) = exclude_from_git(working_dir).await {
-                tracing::warn!(%error, "could not keep the deny rules out of Git");
             }
         }
         for dir in [working_dir.join(".codex"), working_dir.join(".codex/rules")] {
@@ -309,6 +305,12 @@ impl RulesFile {
             .open(&path)?;
         let rules = Self(path);
         file.write_all(execution_policy(deny_rules).as_bytes())?;
+        // Only once the file is ours, so a refused run never hides a
+        // repository's own file. Best effort: without it the rules still
+        // work, but a `git add -A` in the run could commit them.
+        if in_git && let Err(error) = exclude_from_git(working_dir).await {
+            tracing::warn!(%error, "could not keep the deny rules out of Git");
+        }
         Ok(rules)
     }
 }
@@ -336,7 +338,7 @@ async fn exclude_from_git(working_dir: &Path) -> io::Result<()> {
         return Err(io::Error::other("git did not name the info/exclude path"));
     };
     // Anchored, so only this path and not a same-named file elsewhere.
-    let pattern = format!("/{prefix}{RULES_FILE}");
+    let pattern = format!("/{}{RULES_FILE}", escape_glob(prefix));
     let path = working_dir.join(exclude);
     let existing = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -363,6 +365,18 @@ async fn exclude_from_git(working_dir: &Path) -> io::Result<()> {
         file,
         "{separator}# Threadlane writes this Codex rules file for each run.\n{pattern}\n"
     )
+}
+
+/// Escapes gitignore glob syntax, so a directory name matches literally.
+fn escape_glob(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '!' | '#') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 fn rules_collision() -> io::Error {
@@ -701,7 +715,7 @@ mod tests {
         let exclude = dir.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
         std::fs::write(&exclude, "*.log").unwrap();
-        let work = dir.path().join("app");
+        let work = dir.path().join("app[1]");
         std::fs::create_dir(&work).unwrap();
         for _ in 0..2 {
             let rules = RulesFile::write(&work, &["git push".into()]).await.unwrap();
@@ -710,16 +724,25 @@ mod tests {
             git(dir.path(), &["add", "-A"]);
             assert_eq!(
                 git(dir.path(), &["diff", "--cached", "--name-only"]).trim(),
-                "app/work.txt"
+                "app[1]/work.txt"
             );
             drop(rules);
         }
         let patterns = std::fs::read_to_string(&exclude).unwrap();
         assert!(patterns.starts_with("*.log\n"), "{patterns}");
+
+        // A run refused over the repository's own file leaves Git as it was.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(other.join(".codex/rules")).unwrap();
+        std::fs::write(other.join(RULES_FILE), "# repo-owned rules").unwrap();
+        RulesFile::write(&other, &["git push".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read_to_string(&exclude).unwrap(), patterns);
         assert_eq!(
             patterns
                 .lines()
-                .filter(|line| *line == format!("/app/{RULES_FILE}"))
+                .filter(|line| *line == format!("/app\\[1\\]/{RULES_FILE}"))
                 .count(),
             1,
             "listed once: {patterns}"

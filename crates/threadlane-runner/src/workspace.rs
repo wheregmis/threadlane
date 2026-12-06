@@ -662,10 +662,13 @@ async fn stage_checkpoint(path: &Path, untracked: bool) -> Result<(), WorkspaceE
         }
     } else if untracked {
         let file = path.join(RULES_FILE);
-        let exclude = match tokio::fs::symlink_metadata(&file).await {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Ok(meta) if meta.is_file() => has_generated_rules(path).await?,
-            Ok(_) => false,
+        let (exclude, own_file) = match tokio::fs::symlink_metadata(&file).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (true, false),
+            Ok(meta) if meta.is_file() => {
+                let generated = has_generated_rules(path).await?;
+                (generated, !generated)
+            }
+            Ok(_) => (false, false),
             Err(error) => return Err(io_error("checking Codex rules in", &file, &error)),
         };
         if exclude {
@@ -673,10 +676,13 @@ async fn stage_checkpoint(path: &Path, untracked: bool) -> Result<(), WorkspaceE
             git(Some(path), ["add", mode, "--", ".", &runtime]).await?;
             return Ok(());
         }
-        // The Codex backend lists the path in info/exclude (#838), which
-        // would hide the repository's own file there from `--all`.
         git(Some(path), ["add", mode]).await?;
-        git(Some(path), ["add", "--force", "--", RULES_FILE]).await?;
+        if own_file {
+            // The Codex backend lists the path in info/exclude (#838), which
+            // would hide the repository's own file there from `--all`. Only a
+            // plain file: forcing a directory would stage what it ignores.
+            git(Some(path), ["add", "--force", "--", RULES_FILE]).await?;
+        }
         return Ok(());
     }
     git(Some(path), ["add", mode]).await?;
