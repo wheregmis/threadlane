@@ -192,6 +192,10 @@ async fn runtime_rules_never_enter_a_publication_diff_or_change_its_approved_sha
 async fn checkpoints_keep_an_ordinary_repo_file_at_the_rules_path() {
     let s = setup();
     let path = s.prepare(T1).await;
+    // As a Codex run leaves it (#838): the path is in info/exclude.
+    let exclude = path.join(git(&path, &["rev-parse", "--git-path", "info/exclude"]).trim());
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, format!("/{RULES_FILE}\n")).unwrap();
     write_rule(&path, "# repository's own rule file\n");
     s.checkpoint(T1).await;
     assert_eq!(
