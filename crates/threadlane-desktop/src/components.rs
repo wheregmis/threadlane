@@ -176,8 +176,13 @@ pub(super) fn row(
         .w_full()
         .h(ROW_HEIGHT)
         .selected(selected)
+        // The dot is colour only: say what it means on hover too.
+        .tooltip(if running {
+            format!("{label} · work running")
+        } else {
+            label.to_string()
+        })
         .accessibility_label(name)
-        .tooltip(label.clone())
         .child(
             h_flex()
                 .w_full()
