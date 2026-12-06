@@ -3980,7 +3980,7 @@ async fn the_agents_tab_locks_what_is_above_a_ceiling_and_states_the_matrix() {
     );
     assert_eq!(
         card.choices[3].locked.as_deref(),
-        Some("Above work's ceiling, Assisted; raise it in Settings")
+        Some("The work space allows up to Assisted; raise that in Settings")
     );
 
     // A project ceiling of On request locks Assisted for every agent.
@@ -3996,7 +3996,7 @@ async fn the_agents_tab_locks_what_is_above_a_ceiling_and_states_the_matrix() {
         .iter()
         .map(|choice| (choice.selected, choice.locked.clone()))
         .collect();
-    let above = Some("Above this project's mode, On request".to_owned());
+    let above = Some("This project's mode is On request".to_owned());
     assert_eq!(
         modes,
         [

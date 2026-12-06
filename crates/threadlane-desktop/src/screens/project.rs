@@ -2631,12 +2631,17 @@ impl Desktop {
                     .bg(cx.theme().muted)
                     .rounded(ROW_RADIUS)
                     .child(
-                        v_flex().min_w_0().child(section("Project mode")).child(
-                            div()
-                                .text_size(TYPE_BODY)
-                                .text_color(muted)
-                                .child(card.note.clone()),
-                        ),
+                        v_flex()
+                            .flex_1()
+                            .min_w(rems(14.))
+                            .gap(XS)
+                            .child(section("Project mode"))
+                            .child(
+                                div()
+                                    .text_size(TYPE_BODY)
+                                    .text_color(muted)
+                                    .child(card.note.clone()),
+                            ),
                     )
                     .child(ceiling.disabled(archived)),
             )
@@ -2814,8 +2819,7 @@ impl Desktop {
                                     .children(role.map(|role| meta(role, cx))),
                             )
                             .children(own)
-                            .child(on)
-                            .child(expand),
+                            .child(on),
                     )
                     .children(row.own_open.then(|| own_control.disabled(archived)))
                     .children(
@@ -2823,6 +2827,9 @@ impl Desktop {
                             .then(|| locked_note(&row.choices, muted))
                             .flatten(),
                     )
+                    // Below the row, so its right side holds only the mode
+                    // and the switch; the permissions open under it.
+                    .child(div().self_start().ml(-SM).child(expand))
                     .children(
                         row.open
                             .then(|| self.may_do(space, project, &agent, cx))
@@ -3094,12 +3101,12 @@ fn locked_note(choices: &[ModeChoice], muted: Hsla) -> Option<Div> {
     Some(div().text_size(TYPE_META).text_color(muted).child(
         match locked.iter().find(|choice| choice.selected) {
             Some(set) => format!(
-                "Set to {}, which is above the ceiling, so it acts at the ceiling. {} {verb} \
-                     locked: {why}.",
+                "Set to {}, which is above what is allowed here, so it acts at the limit. {} \
+                     {verb} unavailable. {why}.",
                 set.label,
                 names.join(" and ")
             ),
-            None => format!("{} {verb} locked: {why}.", names.join(" and ")),
+            None => format!("{} {verb} unavailable. {why}.", names.join(" and ")),
         },
     ))
 }
