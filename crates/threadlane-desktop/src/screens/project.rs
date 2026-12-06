@@ -1927,6 +1927,9 @@ impl Desktop {
             lines = lines.child(self.recorded_section(space, project, recorded, cx));
         }
 
+        let held = self
+            .state
+            .lead_held_for_machine(space, project, &conversation);
         let details = (!main_chat && details_in_sheet).then(|| {
             let (space, project) = (space.to_owned(), project.to_owned());
             button("conversation-details")
@@ -2008,6 +2011,15 @@ impl Desktop {
                             .pr(SCROLLBAR_GUTTER)
                             .border_t_1()
                             .border_color(cx.theme().border)
+                            .children(held.map(|why| {
+                                h_flex()
+                                    .gap(XS)
+                                    .pb_2()
+                                    .max_w(READING_WIDTH)
+                                    .when(main_chat, |el| el.mx_auto())
+                                    .child(status_dot(Status::Waiting, cx))
+                                    .child(meta(why, cx))
+                            }))
                             .child(
                                 self.render_composer(
                                     threadlane_desktop::Draft::Lead,
@@ -2047,27 +2059,30 @@ impl Desktop {
         in_sheet: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut side = v_flex().gap(SM);
-        side = side.child(section("From this conversation"));
+        // Three short sections with room between them; each sizes to what it
+        // holds, so none is pushed down or cut off by another.
+        let mut side = v_flex().gap(LG).pb(LG);
+        let mut tasks_section = v_flex().gap(SM);
         // The hub does not record which message made a task, so the tasks
         // are listed here rather than under the message.
-        if let Some(gap) = self.state.project_gap(space, project, Part::Tasks) {
-            side = side.child(gap_line(&gap, "tasks", space, cx));
-        }
         let tasks = self
             .state
             .project(space, project)
             .map(|view| view.tasks.as_slice())
             .unwrap_or_default();
-        if tasks.is_empty()
-            && self
-                .state
-                .project_gap(space, project, Part::Tasks)
-                .is_none()
-        {
-            side = side.child(empty(EmptyRegion::Board, cx));
-        }
         let total_tasks = tasks.len();
+        tasks_section = tasks_section.child(
+            h_flex()
+                .gap(XS)
+                .items_center()
+                .child(section("Tasks"))
+                .children((total_tasks > 0).then(|| count_badge(total_tasks.to_string(), cx))),
+        );
+        if let Some(gap) = self.state.project_gap(space, project, Part::Tasks) {
+            tasks_section = tasks_section.child(gap_line(&gap, "tasks", space, cx));
+        } else if tasks.is_empty() {
+            tasks_section = tasks_section.child(meta(EmptyRegion::Board.sentence(), cx));
+        }
         let mut sorted_tasks: Vec<_> = tasks.iter().collect();
         sorted_tasks.sort_by(|a, b| {
             let active = |status: threadlane_core::model::TaskStatus| match status {
@@ -2092,51 +2107,59 @@ impl Desktop {
         });
         const SIDEBAR_TASKS_SHOWN: usize = 10;
         // Capped with its own scroll so open decisions stay in view below.
-        let mut task_list = v_flex().gap(SM).pr(SCROLLBAR_GUTTER);
+        let mut task_list = v_flex().gap(MD).pr(SCROLLBAR_GUTTER);
         for summary in sorted_tasks.into_iter().take(SIDEBAR_TASKS_SHOWN) {
             let screen = Screen::Task {
                 space: space.to_owned(),
                 task: summary.task.id,
             };
             let status = status_label(summary.task.status, summary.task.waiting_reason.as_deref());
-            task_list = task_list
-                .child(
-                    link(
-                        format!("from-{}", summary.task.id),
-                        format!("{} {}", summary.task.id, summary.task.title),
+            task_list = task_list.child(
+                v_flex()
+                    .gap(XS)
+                    .min_w_0()
+                    .child(
+                        link(
+                            format!("from-{}", summary.task.id),
+                            format!("{} {}", summary.task.id, summary.task.title),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_conversation_detail(screen.clone(), in_sheet, window, cx);
+                            },
+                        )),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_conversation_detail(screen.clone(), in_sheet, window, cx);
-                    })),
-                )
-                .child(
-                    h_flex()
-                        .gap(XS)
-                        .justify_between()
-                        .w_full()
-                        .child(status_badge(status, Status::task(status), cx))
-                        .children(threadlane_desktop::work_started(summary).map(|since| {
-                            crate::components::Elapsed::new(
-                                format!("elapsed-{space}-{}", summary.task.id),
-                                since,
-                            )
-                        })),
-                );
+                    .child(
+                        h_flex()
+                            .gap(XS)
+                            .justify_between()
+                            .w_full()
+                            .child(status_badge(status, Status::task(status), cx))
+                            .children(threadlane_desktop::work_started(summary).map(|since| {
+                                crate::components::Elapsed::new(
+                                    format!("elapsed-{space}-{}", summary.task.id),
+                                    since,
+                                )
+                            })),
+                    ),
+            );
         }
-        side = side.child(
-            task_list
-                .id("conversation-sidebar-tasks")
-                .flex_none()
-                .max_h(SIDEBAR_SECTION_MAX_HEIGHT)
-                .overflow_y_scrollbar(),
-        );
+        if total_tasks > 0 {
+            tasks_section = tasks_section.child(
+                task_list
+                    .id("conversation-sidebar-tasks")
+                    .flex_none()
+                    .max_h(SIDEBAR_SECTION_MAX_HEIGHT)
+                    .overflow_y_scrollbar(),
+            );
+        }
         if total_tasks > SIDEBAR_TASKS_SHOWN {
             let all_screen = Screen::Project {
                 space: space.to_owned(),
                 project: project.to_owned(),
                 tab: Tab::Tasks,
             };
-            side = side.child(
+            tasks_section = tasks_section.child(
                 button("sidebar-all-tasks")
                     .small()
                     .ghost()
@@ -2147,7 +2170,8 @@ impl Desktop {
                     })),
             );
         }
-        side = side.child(section("Open decisions"));
+        side = side.child(tasks_section);
+
         let open: Vec<_> = self
             .state
             .queue()
@@ -2157,37 +2181,54 @@ impl Desktop {
                     && self.state.project_name(space, queued.decision.project_id) == Some(project)
             })
             .collect();
+        let mut decisions = v_flex().gap(SM).child(
+            h_flex()
+                .gap(XS)
+                .items_center()
+                .child(section("Open decisions"))
+                .children((!open.is_empty()).then(|| count_badge(open.len().to_string(), cx))),
+        );
         let decision_gap = self
             .state
             .space(space)
             .and_then(|space| space.gap(Part::Decisions));
         if let Some(gap) = decision_gap {
-            side = side.child(gap_line(&gap, "decisions", space, cx));
+            decisions = decisions.child(gap_line(&gap, "decisions", space, cx));
         } else if open.is_empty() {
-            side = side.child(empty(EmptyRegion::Decisions, cx));
+            decisions = decisions.child(meta(EmptyRegion::Decisions.sentence(), cx));
         }
         for queued in open {
-            side = side.child(
+            let key = threadlane_desktop::DecisionKey::from(queued);
+            decisions = decisions.child(
                 v_flex()
-                    .text_size(TYPE_BODY)
-                    .child(format!(
-                        "{} {}",
-                        queued.decision.id, queued.decision.question
-                    ))
+                    .gap(XS)
+                    .min_w_0()
                     .child(
-                        meta(
-                            format!("Asked {}", when.moment(queued.decision.created_at)),
-                            cx,
+                        link(
+                            format!("side-decision-{}", queued.decision.id),
+                            format!("{} {}", queued.decision.id, queued.decision.question),
                         )
-                        .text_right(),
-                    ),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Ring the card in the conversation and bring it into view.
+                            this.state.select_decision(key.clone());
+                            this.scroll_to_decision
+                                .set(crate::keyboard::DecisionScroll::Card);
+                            cx.notify();
+                        })),
+                    )
+                    .child(meta(
+                        format!("Asked {}", when.moment(queued.decision.created_at)),
+                        cx,
+                    )),
             );
         }
-        side = side.child(section("What the lead knows"));
+        side = side.child(decisions);
+
+        let mut knows_section = v_flex().gap(SM).child(section("What the lead knows"));
         match self.state.lead_knows(space, project) {
             Some(knows) => {
                 for line in knows.lines() {
-                    side = side.child(div().text_size(TYPE_BODY).child(line));
+                    knows_section = knows_section.child(div().text_size(TYPE_BODY).child(line));
                 }
             }
             None => {
@@ -2195,7 +2236,7 @@ impl Desktop {
                     .state
                     .memory_gap(space, project)
                     .unwrap_or(threadlane_desktop::Gap::Loading);
-                side = side.child(gap_line(&gap, "memory", space, cx));
+                knows_section = knows_section.child(gap_line(&gap, "memory", space, cx));
             }
         }
         let memory = Screen::Project {
@@ -2204,13 +2245,16 @@ impl Desktop {
             tab: Tab::Memory,
         };
         side.child(
-            button("open-memory")
-                .small()
-                .icon(AppIcon::BookOpen)
-                .label("Open memory")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_conversation_detail(memory.clone(), in_sheet, window, cx);
-                })),
+            knows_section.child(
+                button("open-memory")
+                    .small()
+                    .self_start()
+                    .icon(AppIcon::BookOpen)
+                    .label("Open memory")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_conversation_detail(memory.clone(), in_sheet, window, cx);
+                    })),
+            ),
         )
         .into_any_element()
     }
