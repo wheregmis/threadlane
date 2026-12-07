@@ -1,9 +1,8 @@
-//! The Inbox triages decisions across spaces and keeps task and conversation activity nearby.
+//! Home: what needs you across spaces first, then what runs, what failed and what was said.
 
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
 };
@@ -12,8 +11,8 @@ use gpui_kit::*;
 use threadlane_core::client::TaskSummary;
 use threadlane_core::model::OutboxKind;
 use threadlane_desktop::{
-    AppState, Author, DecisionKey, DecisionScope, Draft, Part, Spoken, TimelineEntry, When,
-    count_form, is_quiet_update, question_parts,
+    AppState, Author, DecisionKey, Draft, Part, Spoken, TimelineEntry, When, count_form,
+    is_quiet_update, question_parts,
 };
 
 use super::{gap_line, menu_item};
@@ -52,25 +51,8 @@ fn inbox_uses_split(
     available >= (INBOX_LIST_WIDTH + INBOX_DETAIL_MIN_WIDTH).to_pixels(rem) + LG
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum InboxTab {
-    #[default]
-    NeedsYou,
-    Activity,
-}
-
-impl InboxTab {
-    fn decision_scope(self) -> DecisionScope {
-        match self {
-            Self::NeedsYou => DecisionScope::Home,
-            Self::Activity => DecisionScope::None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Inbox {
-    tab: InboxTab,
     composer_return_focus: Option<FocusHandle>,
     composing: bool,
     open_update: Option<String>,
@@ -95,42 +77,38 @@ impl Desktop {
             })
             .on_click(cx.listener(|this, _, window, cx| this.focus_composer(window, cx)));
         let pending = self.state.needs_you().count();
-        let tabs = TabBar::new("inbox-tabs")
-            .underline()
-            .selected_index(usize::from(self.inbox.tab == InboxTab::Activity))
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                this.set_inbox_tab(
-                    if *index == 0 {
-                        InboxTab::NeedsYou
-                    } else {
-                        InboxTab::Activity
-                    },
-                    cx,
-                );
-            }))
-            .child(
-                Tab::new()
-                    .aria_label(format!("Needs you, {pending} pending"))
-                    .child(
-                        h_flex()
-                            .gap(SM)
-                            .child("Needs you")
-                            .children(count(pending, cx)),
-                    ),
-            )
-            .child(Tab::new().aria_label("Activity").child("Activity"));
-        let wide_split = self.inbox.tab == InboxTab::NeedsYou
-            && inbox_uses_split(
-                window.viewport_size().width,
-                window.rem_size(),
-                self.sidebar_collapsed,
-                self.sidebar_width,
-            )
-            && pending > 0;
-        let content = match self.inbox.tab {
-            InboxTab::NeedsYou => self.inbox_needs_you(when, wide_split, cx),
-            InboxTab::Activity => self.inbox_activity(when, cx),
+        let title = match pending {
+            0 => "You’re caught up".to_owned(),
+            1 => "1 thing needs you".to_owned(),
+            n => format!("{n} things need you"),
         };
+        let all_tasks = self.state.selected_space().map(|space| {
+            let screen = Screen::SpaceTasks {
+                space: space.name.clone(),
+            };
+            button("home-all-tasks")
+                .ghost()
+                .icon(AppIcon::Columns3)
+                .label("All tasks")
+                .tab_stop(true)
+                .on_click(cx.listener(move |this, _, _, cx| this.go(screen.clone(), cx)))
+        });
+        let wide_split = inbox_uses_split(
+            window.viewport_size().width,
+            window.rem_size(),
+            self.sidebar_collapsed,
+            self.sidebar_width,
+        ) && pending > 0;
+        // One page, most urgent first: what needs you, then what runs, what
+        // failed and what was said since.
+        let content = v_flex()
+            .gap(LG)
+            .child(self.inbox_needs_you(when, wide_split, cx))
+            .child(
+                self.inbox_activity(when, cx)
+                    .w_full()
+                    .when(wide_split, |activity| activity.max_w(READING_WIDTH)),
+            );
         let scrolled = div().w_full().child(
             content
                 .w_full()
@@ -150,8 +128,11 @@ impl Desktop {
                         .min_w_0()
                         .when(!wide_split, |header| header.max_w(READING_WIDTH).mx_auto())
                         .gap(SM)
-                        .child(page_header("Inbox", None, Some(h_flex().child(message))))
-                        .child(tabs)
+                        .child(page_header(
+                            title,
+                            None,
+                            Some(h_flex().gap(SM).children(all_tasks).child(message)),
+                        ))
                         .children(
                             (self.state.spaces().len() > 1).then(|| self.inbox_space_filter(cx)),
                         ),
@@ -174,18 +155,6 @@ impl Desktop {
                     )
             }))
             .into_any_element()
-    }
-
-    fn set_inbox_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
-        if self.inbox.tab == tab {
-            return;
-        }
-        self.inbox.tab = tab;
-        self.state.set_decision_scope(tab.decision_scope());
-        self.state.clear_current_decision();
-        self.decision_scroll = ScrollHandle::default();
-        self.scroll_to_decision.set(DecisionScroll::None);
-        cx.notify();
     }
 
     fn inbox_space_filter(&self, cx: &mut Context<Self>) -> Div {
@@ -263,22 +232,10 @@ impl Desktop {
         let gaps = state.gaps(Part::Decisions);
         let queued_decisions: Vec<_> = state.needs_you().collect();
         if banners.is_empty() && gaps.is_empty() && queued_decisions.is_empty() {
-            return needs
-                .pt(LG)
-                .items_start()
-                .child(section("You’re caught up"))
-                .child(meta("No decisions or blockers in the spaces shown.", cx))
-                .child(
-                    button("inbox-view-activity")
-                        .outline()
-                        .small()
-                        .tab_stop(true)
-                        .label("View activity")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_inbox_tab(InboxTab::Activity, cx);
-                            this.keyboard_focus.focus(window, cx);
-                        })),
-                );
+            return needs.child(meta("No decisions or blockers in the spaces shown.", cx));
+        }
+        if !queued_decisions.is_empty() {
+            needs = needs.child(section("Needs you").children(count(queued_decisions.len(), cx)));
         }
         needs = needs.children(banners);
         for (space, gap) in &gaps {
@@ -410,7 +367,7 @@ impl Desktop {
     fn inbox_activity(&self, when: &When, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let running = self.inbox_tasks(
-            "Running tasks",
+            "Running now",
             &state.running(),
             Part::Running,
             None,
@@ -882,8 +839,13 @@ fn inbox_row(
     trailing: Div,
     cx: &App,
 ) -> Button {
+    // Selected like a sidebar row: the accent tint, not a grey block.
+    let style = ButtonCustomVariant::new(cx)
+        .foreground(cx.theme().foreground)
+        .hover(cx.theme().muted)
+        .active(cx.theme().sidebar_accent);
     button(id)
-        .ghost()
+        .custom(style)
         .w_full()
         .h_auto()
         .min_h(ROW_HEIGHT)
@@ -905,7 +867,7 @@ fn inbox_row(
                                 .line_clamp(2)
                                 .text_ellipsis()
                                 .text_size(TYPE_BODY)
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(title),
                         )
                         .child(meta(context, cx).truncate()),

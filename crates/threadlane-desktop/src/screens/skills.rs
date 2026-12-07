@@ -415,7 +415,7 @@ impl Desktop {
         if let Some(why) = error {
             detail = detail.child(
                 meta(format!("Could not save skill: {why}"), cx)
-                    .text_color(Status::Failed.colors(cx.theme()).0),
+                    .text_color(Status::Failed.text(cx.theme())),
             );
         }
 
