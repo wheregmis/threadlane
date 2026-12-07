@@ -1557,7 +1557,7 @@ impl Desktop {
                         heading
                             .child(dot)
                             .child(if latest.quiet {
-                                line.text_color(Status::Waiting.colors(cx.theme()).0)
+                                line.text_color(Status::Waiting.text(cx.theme()))
                             } else {
                                 line
                             })
@@ -2048,7 +2048,7 @@ impl Desktop {
         let state_status = change_state_status(&change.state);
         let state_color = match state_status {
             Status::Idle => cx.theme().foreground,
-            other => other.colors(cx.theme()).0,
+            other => other.text(cx.theme()),
         };
         let mut changes_body = v_flex()
             .w_full()
@@ -2073,7 +2073,7 @@ impl Desktop {
                 }
             }))
             .children(change.merge.map(|merge| {
-                let (ink, _) = merge_line_status(&merge).colors(cx.theme());
+                let ink = merge_line_status(&merge).text(cx.theme());
                 div()
                     .w_full()
                     .min_w_0()

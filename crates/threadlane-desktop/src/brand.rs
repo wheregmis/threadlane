@@ -46,7 +46,8 @@ const LIGHT: &[(&str, &str)] = &[
 const DARK: &[(&str, &str)] = &[
     ("primary.background", "#818cf8"),
     ("primary.hover.background", "#a5b4fc"),
-    ("primary.active.background", "#6366f1"),
+    // Pressed lightens rather than darkens, so the dark label keeps 4.5:1.
+    ("primary.active.background", "#c7d2fe"),
     ("primary.foreground", "#1e1b4b"),
     ("progress_bar.background", "#818cf8"),
     ("slider.bar.background", "#818cf8"),

@@ -816,7 +816,7 @@ impl Desktop {
             .child(instructions)
             .children(edit.save_error().map(|error| {
                 meta(format!("Could not save agent: {error}"), cx)
-                    .text_color(Status::Failed.colors(cx.theme()).0)
+                    .text_color(Status::Failed.text(cx.theme()))
             }))
             .child(meta("Changes apply from the next run.", cx));
 
