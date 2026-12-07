@@ -1284,6 +1284,38 @@ fn is_test(command: &str) -> bool {
     })
 }
 
+/// A feed row and the identical rows just before it, folded into one:
+/// seven passing shards read as "Tests passed ×7", not seven rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedMilestone {
+    /// The newest of the run of rows.
+    pub row: Milestone,
+    /// How many rows it stands for, at least 1.
+    pub count: usize,
+    /// When the first of them happened.
+    pub first: Timestamp,
+}
+
+/// Folds runs of rows with the same kind and text, oldest first in and out.
+#[must_use]
+pub fn fold_repeats(rows: Vec<Milestone>) -> Vec<FoldedMilestone> {
+    let mut folded: Vec<FoldedMilestone> = Vec::new();
+    for row in rows {
+        match folded.last_mut() {
+            Some(last) if last.row.kind == row.kind && last.row.text == row.text => {
+                last.count += 1;
+                last.row = row;
+            }
+            _ => folded.push(FoldedMilestone {
+                first: row.at,
+                count: 1,
+                row,
+            }),
+        }
+    }
+    folded
+}
+
 /// The feed as one line once the task has finished: `3 files · 5 commands
 /// · tests passing`.
 #[must_use]

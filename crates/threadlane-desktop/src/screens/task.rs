@@ -20,17 +20,17 @@ use threadlane_core::client::TaskDetail;
 use threadlane_core::ids::{DecisionId, RepositoryId, TaskId};
 use threadlane_core::model::{RunStatus, TaskStatus};
 use threadlane_desktop::{
-    Consequence, DecisionKey, EmptyRegion, LatestStep, Milestone, MilestoneKind, Moment,
+    Consequence, DecisionKey, EmptyRegion, FoldedMilestone, LatestStep, MilestoneKind, Moment,
     ProseLimit, Queued, TaskControl, TaskOutcomeBanner, TaskOutcomeTone, When, changes,
-    milestone_summary, milestones, status_label, task_details, task_goal, task_header,
-    task_outcome_banner, task_usage,
+    fold_repeats, milestone_summary, milestones, status_label, task_details, task_goal,
+    task_header, task_outcome_banner, task_usage,
 };
 
 use super::decision::{DecisionRevealTarget, PendingRevealBounds};
 use super::{gap_line, menu_item};
 use crate::components::{
-    ProseCache, PulseDot, button, decision_scroller, desktop_listener, icon_button, meta, section,
-    status_badge, status_dot,
+    ProseCache, PulseDot, button, count_badge, decision_scroller, desktop_listener, icon_button,
+    meta, section, status_badge, status_dot,
 };
 use crate::icons::AppIcon;
 use crate::keyboard::DecisionScroll;
@@ -216,7 +216,7 @@ struct TaskMainSnapshot {
     live: Option<LatestStep>,
     activity_expanded: bool,
     activity_summary: Option<String>,
-    feed_rows: Vec<Milestone>,
+    feed_rows: Vec<FoldedMilestone>,
     timeline: Vec<Moment>,
     pending_decisions: Vec<Queued>,
     past_decisions: Vec<Queued>,
@@ -1170,8 +1170,15 @@ impl Desktop {
         } else {
             all_milestones.len()
         };
-        let feed_rows: Vec<Milestone> = all_milestones.into_iter().rev().take(shown_feed).collect();
-        let feed_times: Vec<String> = feed_rows.iter().map(|row| when.moment(row.at)).collect();
+        let feed_rows: Vec<FoldedMilestone> = fold_repeats(all_milestones)
+            .into_iter()
+            .rev()
+            .take(shown_feed)
+            .collect();
+        let feed_times: Vec<String> = feed_rows
+            .iter()
+            .map(|folded| when.moment(folded.row.at))
+            .collect();
         let time_width = task_timestamp_width(
             feed_times
                 .iter()
@@ -1260,11 +1267,12 @@ impl Desktop {
                 keys.push(TaskRowKey::ActivityNewest);
                 rows.push(TaskRow::ActivityNewest);
             }
-            for (idx, row) in feed_rows.iter().enumerate() {
+            for (idx, folded) in feed_rows.iter().enumerate() {
+                let row = &folded.row;
                 keys.push(TaskRowKey::ActivityRow {
                     at_ms: row.at.as_millis(),
                     kind: row.kind,
-                    text_len: row.text.len(),
+                    text_len: row.text.len() + folded.count,
                 });
                 rows.push(TaskRow::ActivityRow(idx));
             }
@@ -1539,7 +1547,7 @@ impl Desktop {
                     .gap_2()
                     .items_center()
                     .flex_wrap()
-                    .child(section("Activity"));
+                    .child(section("Steps"));
                 match &snapshot.live {
                     Some(latest) => {
                         let status = if latest.quiet {
@@ -1553,14 +1561,46 @@ impl Desktop {
                             PulseDot::new(format!("task-feed-pulse-{space}-{task}"), status)
                                 .into_any_element()
                         };
-                        let line = meta(latest.text.clone(), cx);
-                        heading
-                            .child(dot)
-                            .child(if latest.quiet {
-                                line.text_color(Status::Waiting.text(cx.theme()))
-                            } else {
-                                line
-                            })
+                        // Where the run stands leads the page, above its steps.
+                        let (ink, tint) = status.colors(cx.theme());
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .px_4()
+                                    .py_3()
+                                    .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(ink.opacity(0.30))
+                                    .bg(tint)
+                                    .child(
+                                        meta("Where it stands", cx)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(status.text(cx.theme())),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(dot)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(TYPE_BODY)
+                                                    .whitespace_normal()
+                                                    .child(latest.text.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(heading)
                             .into_any_element()
                     }
                     None => {
@@ -1608,9 +1648,20 @@ impl Desktop {
                 }))
                 .into_any_element(),
             TaskRow::ActivityRow(idx) => {
-                let Some(row) = snapshot.feed_rows.get(*idx) else {
+                let Some(folded) = snapshot.feed_rows.get(*idx) else {
                     return div().into_any_element();
                 };
+                let row = &folded.row;
+                let repeats = (folded.count > 1).then(|| {
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(count_badge(format!("×{}", folded.count), cx))
+                        .child(meta(
+                            format!("since {}", snapshot.when.moment(folded.first)),
+                            cx,
+                        ))
+                });
                 let mono = cx.theme().mono_font_family.clone();
                 let (icon, status, verb) = match row.kind {
                     MilestoneKind::File => (AppIcon::FileText, Status::Idle, "Changed"),
@@ -1658,7 +1709,8 @@ impl Desktop {
                                     .text_size(TYPE_META)
                                     .font_family(mono)
                                     .child(row.text.clone()),
-                            ),
+                            )
+                            .children(repeats),
                     )
                     .into_any_element()
             }

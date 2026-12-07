@@ -9878,3 +9878,39 @@ fn a_tool_step_keeps_its_whole_target() {
         "Using list_directory · src/cache__old"
     );
 }
+
+#[test]
+fn identical_steps_in_a_row_fold_into_one_with_a_count() {
+    let row = |kind, text: &str, ms| Milestone {
+        kind,
+        text: text.to_owned(),
+        at: Timestamp::from_millis(ms),
+        command: true,
+    };
+    let folded = fold_repeats(vec![
+        row(MilestoneKind::Command, "npm ci", 1),
+        row(MilestoneKind::TestsPassed, "npm test -- --shard", 2),
+        row(MilestoneKind::TestsPassed, "npm test -- --shard", 3),
+        row(MilestoneKind::TestsPassed, "npm test -- --shard", 4),
+        row(MilestoneKind::TestsFailed, "npm test -- --shard", 5),
+    ]);
+    let shape: Vec<_> = folded
+        .iter()
+        .map(|fold| {
+            (
+                fold.row.kind,
+                fold.count,
+                fold.first.as_millis(),
+                fold.row.at.as_millis(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (MilestoneKind::Command, 1, 1, 1),
+            (MilestoneKind::TestsPassed, 3, 2, 4),
+            (MilestoneKind::TestsFailed, 1, 5, 5),
+        ]
+    );
+}
