@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.68](https://github.com/wheregmis/threadlane/compare/v0.1.67...v0.1.68) (2026-12-07)
+
+
+### Features
+
+* **desktop:** a failure stays beside the work until you close it ([de77ee5](https://github.com/wheregmis/threadlane/commit/de77ee5384cb697ddcefec273021abaccb73d786))
+* **desktop:** give the chat side panel room, and say when a message waits for a machine ([e56a324](https://github.com/wheregmis/threadlane/commit/e56a324c791141c2f229a4c3ebf39d9f5f0ac76b))
+* **desktop:** Home replaces Inbox, and the sidebar is about work ([a982e14](https://github.com/wheregmis/threadlane/commit/a982e14acaae03d0c27bd5bbcd38a7252415e66d))
+* **desktop:** label project tabs, keep header actions steady, open the oldest decision in Inbox ([d513233](https://github.com/wheregmis/threadlane/commit/d51323374dd513487b685dec54082488da7ef498))
+* **desktop:** one activity row per command, step lines in plain words, ids above card titles ([62c6123](https://github.com/wheregmis/threadlane/commit/62c6123aafc635c74e23fa6f2a8ef5b301e68ded))
+* **desktop:** projects have three places: Conversation, Work, Setup ([d3ff9d0](https://github.com/wheregmis/threadlane/commit/d3ff9d0137e416166ebb58ce9ec175198234bf07))
+* **desktop:** say what the sidebar's running dot means on hover ([5d1c6c1](https://github.com/wheregmis/threadlane/commit/5d1c6c1ed969fb131b8e40fbfd721d78f727f736))
+* **desktop:** task page leads with where it stands, and repeats fold ([2d4c218](https://github.com/wheregmis/threadlane/commit/2d4c21818be8fd701fd5801810b0f292a344c1c7))
+* **desktop:** Team page reads clearly: full-width mode note, plain locked reasons, permissions under the row ([3e5bde6](https://github.com/wheregmis/threadlane/commit/3e5bde630fad852c41bf4f80f391ee396adc9d5a))
+* **desktop:** Threadlane theme and one status system ([6c458cf](https://github.com/wheregmis/threadlane/commit/6c458cf098503b959d8ec70d13eb693805e20e04))
+
+
+### Bug Fixes
+
+* address review on the Codex rules exclude ([1ea4a75](https://github.com/wheregmis/threadlane/commit/1ea4a7518cb1075f271576095287f6fb03597b20))
+* **desktop:** address review of the UI rework ([e1d4b51](https://github.com/wheregmis/threadlane/commit/e1d4b51983f6845870bdce1e78cf8a1d070b88db))
+* **desktop:** status text and pressed dark buttons keep 4.5:1 contrast ([c89f226](https://github.com/wheregmis/threadlane/commit/c89f22625b1d8c9bf420c5f1f60b8a8a203f4423))
+* keep generated Codex rules out of the agent's own commits ([10ab012](https://github.com/wheregmis/threadlane/commit/10ab01287357e3df239ee99d35fafd8461967470))
+
 ## [0.1.67](https://github.com/wheregmis/threadlane/compare/v0.1.66...v0.1.67) (2026-12-02)
 
 
