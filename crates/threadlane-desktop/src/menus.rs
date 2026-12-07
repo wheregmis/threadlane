@@ -113,7 +113,7 @@ fn shortcuts() -> Vec<Shortcut> {
         ),
         shortcut(
             "Navigate",
-            "Go to Inbox",
+            "Go to Home",
             [KeyBinding::new("g h", GoHome, Some(OUTSIDE_INPUT))],
         ),
         shortcut(
@@ -467,7 +467,7 @@ pub(crate) fn set(full_screen: bool, appearance: Appearance, cx: &App) {
             MenuItem::action("Back", NavigateBack),
             MenuItem::action("Forward", NavigateForward),
             MenuItem::separator(),
-            MenuItem::action("Go to Inbox", GoHome),
+            MenuItem::action("Go to Home", GoHome),
             MenuItem::action("Focus Composer", FocusComposer),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::submenu(

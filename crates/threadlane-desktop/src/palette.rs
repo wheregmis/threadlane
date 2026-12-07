@@ -47,9 +47,9 @@ pub(crate) fn build_sections(state: &AppState) -> Vec<PaletteSection> {
     // 1. Navigate
     let mut nav = vec![
         PaletteEntry {
-            label: "Inbox".into(),
-            keywords: vec!["home".into(), "decisions".into(), "needs you".into()],
-            icon: AppIcon::Inbox,
+            label: "Home".into(),
+            keywords: vec!["inbox".into(), "decisions".into(), "needs you".into()],
+            icon: AppIcon::House,
             action: PaletteAction::Go(Screen::Home),
         },
         PaletteEntry {
@@ -76,11 +76,16 @@ pub(crate) fn build_sections(state: &AppState) -> Vec<PaletteSection> {
         if let Some(chat) = space.main_chat_project() {
             nav.push(PaletteEntry {
                 label: if multi_space {
-                    format!("Chat ({name})")
+                    format!("Ask across projects ({name})")
                 } else {
-                    "Chat".into()
+                    "Ask across projects".into()
                 },
-                keywords: vec![name.clone(), "space lead".into(), "conversation".into()],
+                keywords: vec![
+                    name.clone(),
+                    "chat".into(),
+                    "space lead".into(),
+                    "conversation".into(),
+                ],
                 icon: AppIcon::MessagesSquare,
                 action: PaletteAction::Go(Screen::Project {
                     space: name.clone(),
@@ -91,9 +96,9 @@ pub(crate) fn build_sections(state: &AppState) -> Vec<PaletteSection> {
         }
         nav.push(PaletteEntry {
             label: if multi_space {
-                format!("Tasks ({name})")
+                format!("All tasks ({name})")
             } else {
-                "Tasks".into()
+                "All tasks".into()
             },
             keywords: vec![name.clone(), "board".into(), "graph".into()],
             icon: AppIcon::Columns3,

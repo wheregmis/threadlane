@@ -2512,6 +2512,7 @@ impl Render for Desktop {
                         .map(|text| component::alert::Alert::warning("unreachable-spaces", text)),
                 )
                 .children(self.page_connections(&when, cx))
+                .children(self.space_tabs(cx))
                 // The body takes the spare height so the activity line stays at the bottom.
                 .child(v_flex().flex_1().min_h_0().min_w_0().child(body))
                 .children(self.activity(cx))

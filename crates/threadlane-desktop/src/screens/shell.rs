@@ -6,6 +6,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tab::{Tab as KitTab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
@@ -45,8 +46,8 @@ enum SidebarEntry<'a> {
     Archived(&'a Space),
 }
 
-/// Inbox, then the selected space's rows: its Chat and Tasks, its
-/// projects, and what manages it.
+/// Home, then the selected space's rows: its chat across projects, its
+/// projects, and one row for what manages it.
 fn sidebar_entries(state: &AppState) -> Vec<SidebarEntry<'_>> {
     let row = |id: String, icon, label: String, count, running, screen| {
         SidebarEntry::Row(NavigationRow {
@@ -60,8 +61,8 @@ fn sidebar_entries(state: &AppState) -> Vec<SidebarEntry<'_>> {
     };
     let mut entries = vec![row(
         "go-home".into(),
-        AppIcon::Inbox,
-        "Inbox".into(),
+        AppIcon::House,
+        "Home".into(),
         positive_count(state.queue().len()),
         false,
         Screen::Home,
@@ -73,7 +74,7 @@ fn sidebar_entries(state: &AppState) -> Vec<SidebarEntry<'_>> {
         entries.push(row(
             format!("main-chat-{}", space.name),
             AppIcon::MessagesSquare,
-            "Chat".into(),
+            "Ask across projects".into(),
             positive_count(state.open_in(&space.name, project.id)),
             state.is_working(&space.name, &project.name),
             Screen::Project {
@@ -83,16 +84,6 @@ fn sidebar_entries(state: &AppState) -> Vec<SidebarEntry<'_>> {
             },
         ));
     }
-    entries.push(row(
-        format!("tasks-{}", space.name),
-        AppIcon::Columns3,
-        "Tasks".into(),
-        None,
-        false,
-        Screen::SpaceTasks {
-            space: space.name.clone(),
-        },
-    ));
     entries.push(SidebarEntry::Projects(space));
     entries.extend(
         space
@@ -116,43 +107,48 @@ fn sidebar_entries(state: &AppState) -> Vec<SidebarEntry<'_>> {
     if space.archived_projects().next().is_some() {
         entries.push(SidebarEntry::Archived(space));
     }
-    entries.push(SidebarEntry::Label("Manage"));
-    entries.extend(
-        [
-            (
-                "usage",
-                AppIcon::ChartColumn,
-                "Usage",
-                Screen::Work {
-                    space: space.name.clone(),
-                    page: crate::WorkPage::Usage(30),
-                },
-            ),
-            (
-                "agents",
-                AppIcon::Bot,
-                "Team",
-                Screen::Agents(Some(space.name.clone())),
-            ),
-            (
-                "routines",
-                AppIcon::CalendarClock,
-                "Routines",
-                Screen::Routines(Some(space.name.clone())),
-            ),
-        ]
-        .map(|(id, icon, label, screen)| {
-            row(
-                format!("{id}-{}", space.name),
-                icon,
-                label.into(),
-                None,
-                false,
-                screen,
-            )
-        }),
-    );
+    // Team, routines, usage and settings share one page with tabs, so the
+    // rail stays about work: Home, chat and projects.
+    entries.push(SidebarEntry::Label("Space"));
+    entries.push(row(
+        format!("manage-{}", space.name),
+        AppIcon::SlidersHorizontal,
+        "Team, routines, usage".into(),
+        None,
+        false,
+        Screen::Agents(Some(space.name.clone())),
+    ));
     entries
+}
+
+/// The pages of one space's "Team, routines, usage" area, in tab order.
+pub(crate) fn space_pages(space: &str) -> [(&'static str, Screen); 4] {
+    [
+        ("Team", Screen::Agents(Some(space.to_owned()))),
+        ("Routines", Screen::Routines(Some(space.to_owned()))),
+        (
+            "Usage",
+            Screen::Work {
+                space: space.to_owned(),
+                page: crate::WorkPage::Usage(30),
+            },
+        ),
+        ("Settings", Screen::Settings(Some(space.to_owned()))),
+    ]
+}
+
+/// Which tab of a space's management area `screen` is, if it is one.
+pub(crate) fn space_page(screen: &Screen) -> Option<(&str, usize)> {
+    match screen {
+        Screen::Agents(Some(space)) => Some((space, 0)),
+        Screen::Routines(Some(space)) => Some((space, 1)),
+        Screen::Work {
+            space,
+            page: crate::WorkPage::Usage(_),
+        } => Some((space, 2)),
+        Screen::Settings(Some(space)) => Some((space, 3)),
+        _ => None,
+    }
 }
 
 /// Selects the space `screen` belongs to, so the sidebar always matches the page.
@@ -334,6 +330,9 @@ impl Desktop {
                                 ..
                             },
                         ) => space == row_space && project == row_project,
+                        (current, Screen::Agents(Some(row_space))) => {
+                            space_page(current).is_some_and(|(space, _)| space == row_space)
+                        }
                         _ => self.screen == screen,
                     };
                     let command = match screen {
@@ -529,6 +528,31 @@ impl Desktop {
         )
         .children(self.usage_strip(when, cx))
         .child(self.sidebar_footer(cx))
+    }
+
+    /// Tabs across the top of a space's Team, Routines, Usage and Settings
+    /// pages, which share one sidebar row.
+    pub(crate) fn space_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (space, selected) = space_page(&self.screen)?;
+        let pages = space_pages(space);
+        let targets: Vec<Screen> = pages.iter().map(|(_, screen)| screen.clone()).collect();
+        let bar = TabBar::new(SharedString::from(format!("space-tabs-{space}")))
+            .underline()
+            .selected_index(selected)
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(screen) = targets.get(*index) {
+                    this.go(screen.clone(), cx);
+                }
+            }))
+            .children(pages.map(|(label, _)| KitTab::new().aria_label(label).child(label)));
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .gap(XS)
+                .child(meta(format!("Space · {space}"), cx))
+                .child(bar),
+        )
     }
 
     /// The selected space, and a menu to switch spaces, open the space's
@@ -907,25 +931,22 @@ mod tests {
     }
 
     #[test]
-    fn a_space_lists_chat_and_tasks_first_then_projects_then_manage() {
+    fn a_space_lists_home_and_chat_then_projects_then_one_manage_row() {
         let mut state = AppState::paired(["dev"]);
         project(&mut state, "dev", 1, "api", false);
         project(&mut state, "dev", 2, "General", true);
         assert_eq!(
             labels(&state),
             [
-                "Inbox",
-                "Chat",
-                "Tasks",
+                "Home",
+                "Ask across projects",
                 "PROJECTS + [dev]",
                 "api",
-                "MANAGE",
-                "Usage",
-                "Team",
-                "Routines",
+                "SPACE",
+                "Team, routines, usage",
             ]
         );
-        let Some(SidebarEntry::Row(api)) = sidebar_entries(&state).into_iter().nth(4) else {
+        let Some(SidebarEntry::Row(api)) = sidebar_entries(&state).into_iter().nth(3) else {
             panic!("the api row");
         };
         assert!(matches!(
@@ -1000,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn with_no_space_paired_only_inbox_is_listed() {
-        assert_eq!(labels(&AppState::default()), ["Inbox"]);
+    fn with_no_space_paired_only_home_is_listed() {
+        assert_eq!(labels(&AppState::default()), ["Home"]);
     }
 }
