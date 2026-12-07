@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState, Undo};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadlane_client::{ClientCore, ClientDirs, SpaceFeedItem};
@@ -468,6 +468,8 @@ struct Desktop {
     sidebar_width: Pixels,
     sidebar_resizing: bool,
     last_activity_revision: u64,
+    /// The failure the owner closed, by activity revision, so its banner stays shut.
+    failure_dismissed: u64,
     /// The activity that says a hub this app started could not be restarted
     /// on the app's build: its toast offers to try again.
     hub_restart_failed: Option<u64>,
@@ -854,6 +856,7 @@ impl Desktop {
             sidebar_width,
             sidebar_resizing: false,
             last_activity_revision: 0,
+            failure_dismissed: 0,
             hub_restart_failed: None,
             join_error: None,
             join_pending: false,
@@ -2371,31 +2374,9 @@ impl Desktop {
             Activity::Done(text) => {
                 window.push_notification(Notification::success(text).id::<ActivityToast>(), cx);
             }
-            Activity::Failed(why) => {
-                let mut toast = Notification::error(why)
-                    .title("Action failed")
-                    .id::<ActivityToast>()
-                    .autohide(false);
-                if self.hub_restart_failed == Some(rev) {
-                    let desktop = cx.entity().downgrade();
-                    toast = toast.action(move |_, _, cx| {
-                        let desktop = desktop.clone();
-                        components::button("restart-hub")
-                            .small()
-                            .label("Restart hub")
-                            .on_click(cx.listener(move |toast, _, window, cx| {
-                                toast.dismiss(window, cx);
-                                let _gone = desktop.update(cx, |this, cx| {
-                                    this.state.report(Activity::Working(
-                                        "Restarting the hub…".to_owned(),
-                                    ));
-                                    this.match_hub_builds(cx);
-                                });
-                            }))
-                    });
-                }
-                window.push_notification(toast, cx);
-            }
+            // A failure stays in the page, beside the work, as a banner the
+            // owner closes: a toast covered the header's buttons.
+            Activity::Failed(_) => window.clear_notifications(cx),
         }
     }
 }

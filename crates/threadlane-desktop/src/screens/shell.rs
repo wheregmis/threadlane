@@ -25,7 +25,9 @@ use crate::menus::{
     GoHome, NavigateBack, NavigateForward, OpenPalette, OpenSettings, SidebarShortcut,
     ToggleSidebar, shortcut_hint,
 };
-use crate::tokens::{BADGE_RADIUS, BAR_HEIGHT, LG, MD, ROW_HEIGHT, SM, Status, TYPE_EMPHASIS, XS};
+use crate::tokens::{
+    BADGE_RADIUS, BAR_HEIGHT, LG, MD, ROW_HEIGHT, SM, Status, TYPE_EMPHASIS, XS, XXS,
+};
 use crate::{Desktop, Screen, Tab};
 
 struct NavigationRow {
@@ -784,22 +786,86 @@ impl Desktop {
 
     /// Shows a compact status line only while an operation is actively in flight.
     /// Completed and failed results surface as non-blocking notifications.
-    pub(crate) fn activity(&self, cx: &App) -> Option<Div> {
-        let Activity::Working(text) = self.state.activity()? else {
-            return None;
-        };
-        Some(
-            v_flex()
-                .flex_none()
-                .gap(SM)
-                .child(Separator::horizontal())
-                .child(
-                    h_flex()
-                        .gap(SM)
-                        .child(status_dot(Status::Running, cx))
-                        .child(meta(text.clone(), cx)),
+    pub(crate) fn activity(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        match self.state.activity()? {
+            Activity::Working(text) => Some(
+                v_flex()
+                    .id("activity-working")
+                    .flex_none()
+                    .gap(SM)
+                    .child(Separator::horizontal())
+                    .child(
+                        h_flex()
+                            .gap(SM)
+                            .child(status_dot(Status::Running, cx))
+                            .child(meta(text.clone(), cx)),
+                    ),
+            ),
+            Activity::Failed(why) => {
+                let rev = self.state.activity_revision();
+                (rev != self.failure_dismissed).then(|| self.failure_banner(why.clone(), rev, cx))
+            }
+            Activity::Done(_) => None,
+        }
+    }
+
+    /// What failed, at the foot of the page it happened on, until closed.
+    fn failure_banner(&self, why: String, rev: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (ink, tint) = Status::Failed.colors(cx.theme());
+        let restart = (self.hub_restart_failed == Some(rev)).then(|| {
+            button("restart-hub")
+                .small()
+                .outline()
+                .label("Restart hub")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state
+                        .report(Activity::Working("Restarting the hub…".to_owned()));
+                    this.match_hub_builds(cx);
+                }))
+        });
+        h_flex()
+            .id("failure-banner")
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap(SM)
+            .px(MD)
+            .py(SM)
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(ink.opacity(0.30))
+            .bg(tint)
+            .role(Role::Alert)
+            .child(
+                Icon::new(AppIcon::CircleAlert)
+                    .small()
+                    .text_color(ink)
+                    .flex_none()
+                    .mt(px(2.)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(XXS)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Status::Failed.text(cx.theme()))
+                            .child("That didn’t work"),
+                    )
+                    .child(div().whitespace_normal().child(why)),
+            )
+            .children(restart)
+            .child(
+                icon_button("dismiss-failure", AppIcon::X, "Dismiss".to_owned()).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.failure_dismissed = rev;
+                        cx.notify();
+                    }),
                 ),
-        )
+            )
     }
 }
 
