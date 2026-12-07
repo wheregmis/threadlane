@@ -17,6 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use threadlane_core::ids::TaskId;
 use threadlane_core::model::Mode;
 use threadlane_desktop::{
     Consequence, EarlierStatus, EmptyRegion, Line, ModeChoice, Part, ProjectTasksViewMode,
@@ -552,42 +553,67 @@ impl Desktop {
                 .into_any_element();
         }
         let (in_space, named) = (space.to_owned(), project.to_owned());
+        // Three places: talk to the lead, see the work, set the project up.
         // Keyed by the tab shown, so the bar's sliding indicator starts fresh
         // under it instead of carrying a half-finished slide from another tab.
-        let bar = TabBar::new(SharedString::from(format!("project-tabs-{}", tab.label())))
-            .underline()
-            .menu(true)
-            .selected_index(tab.index())
-            .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                let tab = Tab::at(*index).unwrap_or(Tab::Tasks);
-                this.go(
-                    Screen::Project {
-                        space: in_space.clone(),
-                        project: named.clone(),
-                        tab,
-                    },
-                    cx,
-                );
-            }))
-            .children(Tab::ALL.map(|tab| {
-                let label = tab.label();
-                let icon = match tab {
-                    Tab::Tasks => AppIcon::Columns3,
-                    Tab::Conversation => AppIcon::MessagesSquare,
-                    Tab::Memory => AppIcon::BookOpen,
-                    Tab::Team => AppIcon::Bot,
-                    Tab::Routines => AppIcon::CalendarClock,
-                    Tab::Setup => AppIcon::Settings,
-                };
-                // Icon and word together: an icon alone left people guessing
-                // which tab was which (docs/ui-ux-review.md).
-                // `label` stays set: the tab bar's overflow menu reads it.
-                KitTab::new()
-                    .label(label)
-                    .aria_label(label)
-                    .prefix(Icon::new(icon).small())
-                    .tooltip(move |window, cx| Tooltip::new(tab.tooltip()).build(window, cx))
-            }));
+        let group = ProjectPlace::of(tab);
+        let bar = TabBar::new(SharedString::from(format!(
+            "project-tabs-{}",
+            group.label()
+        )))
+        .underline()
+        .selected_index(group as usize)
+        .on_click(cx.listener(move |this, index: &usize, _, cx| {
+            let tab = ProjectPlace::ALL
+                .get(*index)
+                .map_or(Tab::Conversation, |place| place.first_tab());
+            this.go(
+                Screen::Project {
+                    space: in_space.clone(),
+                    project: named.clone(),
+                    tab,
+                },
+                cx,
+            );
+        }))
+        .children(ProjectPlace::ALL.map(|place| {
+            let label = place.label();
+            KitTab::new()
+                .label(label)
+                .aria_label(label)
+                .prefix(Icon::new(place.icon()).small())
+                .tooltip(move |window, cx| Tooltip::new(place.tooltip()).build(window, cx))
+        }));
+        let setup_bar = (group == ProjectPlace::Setup).then(|| {
+            let (in_space, named) = (space.to_owned(), project.to_owned());
+            TabBar::new(SharedString::from(format!("project-setup-{}", tab.label())))
+                .segmented()
+                .small()
+                .selected_index(
+                    SETUP_TABS
+                        .iter()
+                        .position(|shown| *shown == tab)
+                        .unwrap_or(0),
+                )
+                .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                    let tab = SETUP_TABS.get(*index).copied().unwrap_or(Tab::Team);
+                    this.go(
+                        Screen::Project {
+                            space: in_space.clone(),
+                            project: named.clone(),
+                            tab,
+                        },
+                        cx,
+                    );
+                }))
+                .children(SETUP_TABS.map(|tab| {
+                    let label = setup_label(tab);
+                    KitTab::new()
+                        .label(label)
+                        .aria_label(label)
+                        .tooltip(move |window, cx| Tooltip::new(tab.tooltip()).build(window, cx))
+                }))
+        });
         let archived = self.state.is_archived(space, project);
         let paused = self.state.is_paused(space, project);
         let lead_gap = self.state.project_gap(space, project, Part::Lead);
@@ -625,17 +651,7 @@ impl Desktop {
         let (pause_space, pause_project) = (space.to_owned(), project.to_owned());
         let (task_space, task_project) = (space.to_owned(), project.to_owned());
         let form_open = self.state.task_form(space, project).is_some();
-        let mut actions = h_flex()
-            .gap(SM)
-            .flex_wrap()
-            .children(self.main_chat_screen(space).map(|screen| {
-                button("project-main-chat")
-                    .small()
-                    .ghost()
-                    .icon(AppIcon::MessagesSquare)
-                    .label("Space chat")
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(screen.clone(), cx)))
-            }));
+        let mut actions = h_flex().gap(SM).flex_wrap();
         // The same actions on every tab, so they stay where the eye left them.
         {
             actions = actions.child(self.work_link(
@@ -686,7 +702,7 @@ impl Desktop {
                 .child(
                     button("new-task")
                         .small()
-                        .outline()
+                        .primary()
                         .icon(AppIcon::ListPlus)
                         .label("New task…")
                         .accessibility_label("Create a task directly")
@@ -747,8 +763,9 @@ impl Desktop {
         let context = h_flex()
             .gap(SM)
             .flex_wrap()
-            .child(meta(space.to_owned(), cx))
-            .child(meta(format!("Mode · {}", mode_name(ceiling)), cx))
+            .items_center()
+            .children(self.work_summary(space, project, cx))
+            .child(meta(format!("{space} · Mode {}", mode_name(ceiling)), cx))
             .children(paused.then(|| status_badge("Paused", Status::Waiting, cx)))
             .children(archived.then(|| status_badge("Archived", Status::Idle, cx)))
             .children(lead.map(|line| meta(line, cx)))
@@ -765,6 +782,7 @@ impl Desktop {
                 Some(actions),
             ))
             .child(bar)
+            .children(setup_bar)
             .children(lead_error)
             .children(form)
             .child(v_flex().w_full().flex_1().min_h_0().min_w_0().child(body))
@@ -1574,25 +1592,28 @@ impl Desktop {
                     time,
                     images,
                 } => lines.child(
-                    div()
-                        .w_full()
-                        .px(MD)
-                        .py(SM)
-                        .rounded(ROW_RADIUS)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().group_box)
-                        .child(
-                            said(
-                                format!("you-{id}"),
-                                "You",
-                                None,
-                                time,
-                                text,
-                                !text.is_empty(),
-                            )
-                            .children(crate::components::chat_images::previews(images, cx)),
-                        ),
+                    // Yours sit on the right in the accent tint, so the
+                    // lead's replies read as the other side of the talk.
+                    h_flex().w_full().justify_end().child(
+                        div()
+                            .max_w(relative(0.85))
+                            .min_w(relative(0.4))
+                            .px(MD)
+                            .py(SM)
+                            .rounded(FIELD_RADIUS)
+                            .bg(cx.theme().sidebar_accent)
+                            .child(
+                                said(
+                                    format!("you-{id}"),
+                                    "You",
+                                    None,
+                                    time,
+                                    text,
+                                    !text.is_empty(),
+                                )
+                                .children(crate::components::chat_images::previews(images, cx)),
+                            ),
+                    ),
                 ),
                 Line::SpaceLead { id, text, time } => {
                     let toggle_key = format!("handoff-space-{space}-{project}-{id}");
@@ -1743,14 +1764,21 @@ impl Desktop {
                 }
                 Line::Lead { seq, text, time } => {
                     let speaker = if main_chat { "Space Lead" } else { "Lead" };
-                    lines.child(div().w_full().py(XS).child(said(
-                        format!("lead-{seq}"),
-                        speaker,
-                        Some(AppIcon::Bot),
-                        time,
-                        text,
-                        true,
-                    )))
+                    lines.child(
+                        v_flex()
+                            .w_full()
+                            .py(XS)
+                            .gap(SM)
+                            .child(said(
+                                format!("lead-{seq}"),
+                                speaker,
+                                Some(AppIcon::Bot),
+                                time,
+                                text,
+                                true,
+                            ))
+                            .children(self.mentioned_tasks(space, project, *seq, text, cx)),
+                    )
                 }
                 Line::Notice { seq, text, time } => lines.child(
                     h_flex()
@@ -1784,25 +1812,28 @@ impl Desktop {
                     time,
                     images,
                 } => lines.child(
-                    div()
-                        .w_full()
-                        .px(MD)
-                        .py(SM)
-                        .rounded(ROW_RADIUS)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().group_box)
-                        .child(
-                            said(
-                                format!("sending-{id}"),
-                                "You · Sending…",
-                                None,
-                                time,
-                                text,
-                                false,
-                            )
-                            .children(crate::components::chat_images::previews(images, cx)),
-                        ),
+                    // Yours sit on the right in the accent tint, so the
+                    // lead's replies read as the other side of the talk.
+                    h_flex().w_full().justify_end().child(
+                        div()
+                            .max_w(relative(0.85))
+                            .min_w(relative(0.4))
+                            .px(MD)
+                            .py(SM)
+                            .rounded(FIELD_RADIUS)
+                            .bg(cx.theme().sidebar_accent)
+                            .child(
+                                said(
+                                    format!("sending-{id}"),
+                                    "You · Sending…",
+                                    None,
+                                    time,
+                                    text,
+                                    false,
+                                )
+                                .children(crate::components::chat_images::previews(images, cx)),
+                            ),
+                    ),
                 ),
                 Line::Stopped { time } => lines.child(
                     h_flex()
@@ -3655,6 +3686,223 @@ fn handoff_preview(text: &str) -> String {
     first_line.to_owned()
 }
 
+/// The three places of a project: talk to its lead, see its work, set it up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectPlace {
+    Conversation,
+    Work,
+    Setup,
+}
+
+/// The pages under Setup, in the order its segmented bar shows them.
+const SETUP_TABS: [Tab; 4] = [Tab::Team, Tab::Routines, Tab::Memory, Tab::Setup];
+
+impl ProjectPlace {
+    const ALL: [Self; 3] = [Self::Conversation, Self::Work, Self::Setup];
+
+    fn of(tab: Tab) -> Self {
+        match tab {
+            Tab::Conversation => Self::Conversation,
+            Tab::Tasks => Self::Work,
+            Tab::Team | Tab::Routines | Tab::Memory | Tab::Setup => Self::Setup,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Conversation => "Conversation",
+            Self::Work => "Work",
+            Self::Setup => "Setup",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Conversation => "Conversation with the lead",
+            Self::Work => "Work: board, list and graph of its tasks",
+            Self::Setup => "Setup: team, routines, memory, repositories and machines",
+        }
+    }
+
+    fn icon(self) -> AppIcon {
+        match self {
+            Self::Conversation => AppIcon::MessagesSquare,
+            Self::Work => AppIcon::Columns3,
+            Self::Setup => AppIcon::SlidersHorizontal,
+        }
+    }
+
+    /// The page a click on this place opens.
+    fn first_tab(self) -> Tab {
+        match self {
+            Self::Conversation => Tab::Conversation,
+            Self::Work => Tab::Tasks,
+            Self::Setup => SETUP_TABS[0],
+        }
+    }
+}
+
+/// A Setup page's name on the segmented bar.
+fn setup_label(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Setup => "Repositories and machines",
+        other => other.label(),
+    }
+}
+
+/// Task ids such as `T-0004` in `text`, each once, in the order said.
+fn task_ids_in(text: &str) -> Vec<TaskId> {
+    let mut found = Vec::new();
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let Some(digits) = word.strip_prefix("T-") else {
+            continue;
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(id) = TaskId::parse(word)
+            && !found.contains(&id)
+        {
+            found.push(id);
+        }
+    }
+    found
+}
+
+impl Desktop {
+    /// "2 running · 1 needs you · 3 done" for a project's header, from its
+    /// tasks; nothing when it has none.
+    fn work_summary(&self, space: &str, project: &str, cx: &App) -> Option<Div> {
+        let tasks = &self.state.project(space, project)?.tasks;
+        let mut counts = [0_usize; 4];
+        for summary in tasks {
+            let slot = match Status::task(status_label(
+                summary.task.status,
+                summary.task.waiting_reason.as_deref(),
+            )) {
+                Status::Running => 0,
+                Status::Waiting => 1,
+                Status::Failed => 2,
+                Status::Done => 3,
+                Status::Idle => continue,
+            };
+            counts[slot] += 1;
+        }
+        let parts: Vec<_> = [
+            (counts[0], "running", Status::Running),
+            (counts[1], "needs you", Status::Waiting),
+            (counts[2], "failed", Status::Failed),
+            (counts[3], "done", Status::Done),
+        ]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let mut line = h_flex().gap(SM).items_center().text_size(TYPE_BODY);
+        for (index, (count, word, status)) in parts.into_iter().enumerate() {
+            if index > 0 {
+                line = line.child(meta("·", cx));
+            }
+            let ink = if status == Status::Done {
+                cx.theme().muted_foreground
+            } else {
+                status.text(cx.theme())
+            };
+            line = line.child(
+                div()
+                    .text_color(ink)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("{count} {word}")),
+            );
+        }
+        Some(line)
+    }
+
+    /// The tasks a lead message names, as live rows under it: each shows
+    /// where it stands now and opens the task.
+    fn mentioned_tasks(
+        &self,
+        space: &str,
+        project: &str,
+        seq: i64,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let tasks = &self.state.project(space, project)?.tasks;
+        let named: Vec<_> = task_ids_in(text)
+            .into_iter()
+            .filter_map(|id| tasks.iter().find(|summary| summary.task.id == id))
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        let mut list = v_flex()
+            .w_full()
+            .rounded(FIELD_RADIUS)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            .overflow_hidden();
+        for (index, summary) in named.into_iter().enumerate() {
+            let task = &summary.task;
+            let label = status_label(task.status, task.waiting_reason.as_deref());
+            let status = Status::task(label);
+            let screen = Screen::Task {
+                space: space.to_owned(),
+                task: task.id,
+            };
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("lead-{seq}-task-{}", task.id)))
+                    .w_full()
+                    .min_w_0()
+                    .gap(SM)
+                    .px(MD)
+                    .py(SM)
+                    .cursor_pointer()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(cx.theme().border)
+                    })
+                    .hover(|row| row.bg(cx.theme().muted))
+                    .child(status_dot(status, cx))
+                    .child(
+                        meta(task.id.to_string(), cx)
+                            .flex_none()
+                            .font_features(TABULAR.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(task.title.clone()),
+                    )
+                    .child(status_badge(label, status, cx).flex_none())
+                    .on_click(cx.listener(move |this, _, _, cx| this.go(screen.clone(), cx))),
+            );
+        }
+        // Indented under the lead's words, past its avatar.
+        Some(div().w_full().pl(rems(1.875)).child(list))
+    }
+}
+
+#[cfg(test)]
+mod task_mention_tests {
+    use super::task_ids_in;
+    use threadlane_core::ids::TaskId;
+
+    #[test]
+    fn task_ids_are_found_once_in_order() {
+        assert_eq!(
+            task_ids_in("I created T-0001, T-0004 and T-0001 again; see t-9 or T-."),
+            [TaskId(1), TaskId(4)]
+        );
+        assert!(task_ids_in("No tasks here, just T-shirts.").is_empty());
+    }
+}
+
 #[cfg(test)]
 mod chat_details_tests {
     use super::{SIDEBAR_WIDTH, chat_details_in_sheet, px};
@@ -3699,7 +3947,7 @@ mod chat_details_tests {
 #[derive(Clone)]
 pub(crate) struct BoardDrag {
     space: String,
-    id: threadlane_core::ids::TaskId,
+    id: TaskId,
     title: String,
     from: &'static str,
 }
