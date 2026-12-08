@@ -7,12 +7,15 @@ use threadlane_client::{ClientCore, ClientError};
 use threadlane_core::ids::{MachineId, RunId};
 use threadlane_core::model::{Run, RunStatus};
 
+use std::time::Duration;
+
 use threadlane_core::backend::{
     Probe, UsageWindow, account_label, reported_usage, usable_backends,
 };
 use threadlane_core::model::{Agent, BackendKind, Machine, MachineStatus};
+use threadlane_core::time::Timestamp;
 
-use crate::{AppState, Part, Reach, Space, When};
+use crate::{AppState, Part, Reach, Space, When, count_form};
 
 impl Space {
     /// Whether this membership is the runner of a hub reached over a local socket.
@@ -54,24 +57,228 @@ impl Space {
     }
 }
 
-/// One account's plan usage, as a provider reported it.
+/// A usage reading older than this is marked stale. Runners read their
+/// usage every five minutes, so this is about three missed readings.
+pub const USAGE_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// The display name of a provider.
+#[must_use]
+pub fn provider_name(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Claude => "Claude",
+        BackendKind::Codex => "Codex",
+        BackendKind::Antigravity => "Antigravity",
+        BackendKind::Opencode => "OpenCode",
+    }
+}
+
+/// What is left of the tightest of `windows`, 0 to 100.
+fn left_of(windows: &[UsageWindow]) -> u8 {
+    windows
+        .iter()
+        .map(|window| 100 - window.used_percent.min(100))
+        .min()
+        .unwrap_or(100)
+}
+
+/// Whether a reading received at `at` is too old to trust: unknown counts
+/// as old.
+#[must_use]
+pub fn usage_is_stale(at: Option<Timestamp>, when: &When) -> bool {
+    at.is_none_or(|at| when.now.saturating_since(at) >= USAGE_STALE_AFTER)
+}
+
+/// How old a reading received at `at` is: `3 min ago`, `age unknown`.
+#[must_use]
+pub fn usage_age(at: Option<Timestamp>, when: &When) -> String {
+    at.map_or_else(
+        || "age unknown".to_owned(),
+        |at| format!("{} ago", when.since(at)),
+    )
+}
+
+/// One machine's last reading of an account's plan usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageSource {
+    pub machine_id: MachineId,
+    pub machine: String,
+    pub status: MachineStatus,
+    /// What is left of the tightest window, 0 to 100.
+    pub left: u8,
+    /// When the hub received it. Hubs that predate storing readings send
+    /// none.
+    pub reported_at: Option<Timestamp>,
+}
+
+/// One account's plan usage across the space's machines: the newest
+/// reading any of them reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUsage {
     pub backend: BackendKind,
     pub account: Option<String>,
+    /// The newest reading's windows.
     pub windows: Vec<UsageWindow>,
+    /// When the hub received the newest reading.
+    pub reported_at: Option<Timestamp>,
+    /// Every machine reporting this account, freshest reading first.
+    pub sources: Vec<UsageSource>,
+    /// Every machine logged in to this account, reading or not, in machine
+    /// order. More than one means they share its limits.
+    pub machines: Vec<(MachineId, String)>,
+    key: String,
 }
 
 impl ProviderUsage {
     /// What is left of the tightest window, 0 to 100.
     #[must_use]
     pub fn left_percent(&self) -> u8 {
-        self.windows
-            .iter()
-            .map(|window| 100 - window.used_percent.min(100))
-            .min()
-            .unwrap_or(100)
+        left_of(&self.windows)
     }
+
+    /// Whether several machines draw on this one account, so no machine's
+    /// number is its own.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        self.machines.len() > 1
+    }
+
+    /// Whether the newest reading is too old to trust.
+    #[must_use]
+    pub fn is_stale(&self, when: &When) -> bool {
+        usage_is_stale(self.reported_at, when)
+    }
+}
+
+/// One backend's usage line on a machine's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineUsage {
+    pub backend: BackendKind,
+    /// `Claude 62% left · 3 min ago`, or for a shared account `Claude
+    /// 62% left on me@example.com, shared with mini · 3 min ago`.
+    pub label: String,
+    /// What is left of the tightest window, 0 to 100.
+    pub left: u8,
+    /// Whether the reading is too old to trust.
+    pub stale: bool,
+}
+
+/// A reading of one backend on one machine.
+struct Reading {
+    backend: BackendKind,
+    account: Option<String>,
+    windows: Vec<UsageWindow>,
+    reported_at: Option<Timestamp>,
+}
+
+/// The usage readings `machine` last reported: what the hub stored, or,
+/// from a hub that predates storing them, what an online machine's
+/// current report carries.
+fn readings(machine: &Machine) -> Vec<Reading> {
+    if machine.status == MachineStatus::Revoked {
+        return Vec::new();
+    }
+    if !machine.usage.is_empty() {
+        return machine
+            .usage
+            .iter()
+            .map(|usage| Reading {
+                backend: usage.backend,
+                account: usage.account_label.clone(),
+                windows: usage.windows.clone(),
+                reported_at: Some(usage.reported_at),
+            })
+            .collect();
+    }
+    if machine.status != MachineStatus::Online {
+        return Vec::new();
+    }
+    BackendKind::ALL
+        .iter()
+        .filter_map(|kind| {
+            let windows = reported_usage(&machine.backends, *kind);
+            (!windows.is_empty()).then(|| Reading {
+                backend: *kind,
+                account: machine.backends[kind.as_str()]["account_label"]
+                    .as_str()
+                    .map(str::to_owned),
+                windows,
+                reported_at: machine.last_seen,
+            })
+        })
+        .collect()
+}
+
+/// The accounts the machines of `space` report usage for, one entry per
+/// account, in backend order, each with its newest reading.
+fn space_usage(space: &Space) -> Vec<ProviderUsage> {
+    let mut usage: Vec<ProviderUsage> = Vec::new();
+    for kind in BackendKind::ALL {
+        for machine in &space.machines {
+            for reading in readings(machine)
+                .into_iter()
+                .filter(|reading| reading.backend == *kind)
+            {
+                let key = account_label(*kind, reading.account.as_deref(), machine.id);
+                let index = match usage
+                    .iter()
+                    .position(|known| known.backend == *kind && known.key == key)
+                {
+                    Some(index) => index,
+                    None => {
+                        usage.push(ProviderUsage {
+                            backend: *kind,
+                            account: reading.account.clone(),
+                            windows: reading.windows.clone(),
+                            reported_at: reading.reported_at,
+                            sources: Vec::new(),
+                            machines: account_machines(space, *kind, &key),
+                            key,
+                        });
+                        usage.len() - 1
+                    }
+                };
+                let account = &mut usage[index];
+                if reading.reported_at > account.reported_at {
+                    account.windows.clone_from(&reading.windows);
+                    account.reported_at = reading.reported_at;
+                }
+                if !account.machines.iter().any(|(id, _)| *id == machine.id) {
+                    account.machines.push((machine.id, machine.name.clone()));
+                }
+                account.sources.push(UsageSource {
+                    machine_id: machine.id,
+                    machine: machine.name.clone(),
+                    status: machine.status,
+                    left: left_of(&reading.windows),
+                    reported_at: reading.reported_at,
+                });
+            }
+        }
+    }
+    for account in &mut usage {
+        account
+            .sources
+            .sort_by_key(|source| std::cmp::Reverse(source.reported_at));
+    }
+    usage
+}
+
+/// The machines of `space` logged in to `kind` on the account `key`.
+fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<(MachineId, String)> {
+    space
+        .machines
+        .iter()
+        .filter(|machine| machine.status != MachineStatus::Revoked)
+        .filter(|machine| {
+            serde_json::from_value::<Probe>(machine.backends[kind.as_str()].clone()).is_ok_and(
+                |probe| {
+                    probe.usable()
+                        && account_label(kind, probe.account_label.as_deref(), machine.id) == key
+                },
+            )
+        })
+        .map(|machine| (machine.id, machine.name.clone()))
+        .collect()
 }
 
 /// One machine of one space.
@@ -234,33 +441,98 @@ impl AppState {
         }
     }
 
-    /// The plan usage the space's online machines report, one entry per
-    /// account, in backend order.
+    /// The plan usage the space's machines report, one entry per account,
+    /// in backend order, each with its newest reading and who reported it.
     #[must_use]
     pub fn provider_usage(&self, space: &str) -> Vec<ProviderUsage> {
+        self.space(space).map(space_usage).unwrap_or_default()
+    }
+
+    /// What `machine` of `space` last reported of each account's usage. A
+    /// shared account shows the account's newest number and who shares it,
+    /// since no machine's share of it is known.
+    #[must_use]
+    pub fn machine_usage(&self, space: &str, id: MachineId, when: &When) -> Vec<MachineUsage> {
         let Some(space) = self.space(space) else {
             return Vec::new();
         };
-        let mut seen = HashSet::new();
-        let mut usage = Vec::new();
-        for kind in BackendKind::ALL {
-            for machine in &space.machines {
-                if machine.status != MachineStatus::Online {
-                    continue;
+        let Some(machine) = space.machines.iter().find(|machine| machine.id == id) else {
+            return Vec::new();
+        };
+        space_usage(space)
+            .into_iter()
+            .filter(|account| account.machines.iter().any(|(id, _)| *id == machine.id))
+            .map(|account| {
+                let name = provider_name(account.backend);
+                let own = account
+                    .sources
+                    .iter()
+                    .find(|source| source.machine_id == machine.id);
+                let (left, at) = if account.is_shared() {
+                    (account.left_percent(), account.reported_at)
+                } else {
+                    own.map_or((account.left_percent(), account.reported_at), |own| {
+                        (own.left, own.reported_at)
+                    })
+                };
+                let stale = usage_is_stale(at, when);
+                let age = usage_age(at, when);
+                let age = if machine.status == MachineStatus::Offline {
+                    format!("last reported {age}")
+                } else if stale {
+                    format!("stale, {age}")
+                } else {
+                    age
+                };
+                let label = if account.is_shared() {
+                    let others: Vec<_> = account
+                        .machines
+                        .iter()
+                        .filter(|(other, _)| *other != machine.id)
+                        .map(|(_, name)| name.as_str())
+                        .collect();
+                    let on = account
+                        .account
+                        .as_deref()
+                        .map_or_else(|| "one account".to_owned(), str::to_owned);
+                    format!(
+                        "{name} {left}% left on {on}, shared with {} · {age}",
+                        others.join(", ")
+                    )
+                } else {
+                    format!("{name} {left}% left · {age}")
+                };
+                MachineUsage {
+                    backend: account.backend,
+                    label,
+                    left,
+                    stale,
                 }
-                let windows = reported_usage(&machine.backends, *kind);
-                let reported = machine.backends[kind.as_str()]["account_label"].as_str();
-                if windows.is_empty() || !seen.insert(account_label(*kind, reported, machine.id)) {
-                    continue;
-                }
-                usage.push(ProviderUsage {
-                    backend: *kind,
-                    account: reported.map(str::to_owned),
-                    windows,
-                });
-            }
+            })
+            .collect()
+    }
+
+    /// The Machines row of the sidebar: `2 of 3 online` in the selected
+    /// space, and the tasks running on this computer when known, labelled
+    /// as tasks. `None` while the count is unknown.
+    #[must_use]
+    pub fn machines_footer(&self) -> Option<String> {
+        let space = self.selected_space()?;
+        if space.reach != Reach::Reachable || space.gap(Part::Machines).is_some() {
+            return None;
         }
-        usage
+        let total = space.machine_total();
+        if total == 0 {
+            return None;
+        }
+        let mut line = format!("{} of {total} online", space.online());
+        if let Some(running) = self.local_running_tasks().filter(|running| *running > 0) {
+            line.push_str(&format!(
+                " · {running} {} running",
+                count_form(running, "task", "tasks")
+            ));
+        }
+        Some(line)
     }
 
     /// Which online machines in this space report a usable backend for the agent.
@@ -299,7 +571,7 @@ pub struct MachineRun {
     /// Whether the run still holds a slot.
     pub active: bool,
     id: RunId,
-    at: threadlane_core::time::Timestamp,
+    at: Timestamp,
     machine: MachineId,
 }
 

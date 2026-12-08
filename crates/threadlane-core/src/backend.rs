@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::ids::MachineId;
-use crate::model::BackendKind;
+use crate::model::{BackendKind, ReportedUsage};
 use crate::time::Timestamp;
 use crate::tools::ToolEndpoint;
 
@@ -64,6 +64,41 @@ pub fn reported_usage(backends: &Json, kind: BackendKind) -> Vec<UsageWindow> {
         .and_then(|probe| probe.get("usage"))
         .and_then(|usage| serde_json::from_value(usage.clone()).ok())
         .unwrap_or_default()
+}
+
+/// The usage to store for a machine after it reports `backends` at `now`:
+/// each usable backend that read its usage gets a new reading stamped `now`;
+/// one that could not read it keeps its earlier reading, with its earlier
+/// time, while the account is the same; a backend logged out, gone or on
+/// another account drops its reading.
+#[must_use]
+pub fn merge_usage(
+    previous: &[ReportedUsage],
+    backends: &Json,
+    now: Timestamp,
+) -> Vec<ReportedUsage> {
+    BackendKind::ALL
+        .iter()
+        .filter_map(|kind| {
+            let probe =
+                serde_json::from_value::<Probe>(backends.get(kind.as_str())?.clone()).ok()?;
+            if !probe.usable() {
+                return None;
+            }
+            if !probe.usage.is_empty() {
+                return Some(ReportedUsage {
+                    backend: *kind,
+                    account_label: probe.account_label,
+                    windows: probe.usage,
+                    reported_at: now,
+                });
+            }
+            previous
+                .iter()
+                .find(|old| old.backend == *kind && old.account_label == probe.account_label)
+                .cloned()
+        })
+        .collect()
 }
 
 impl Probe {
@@ -672,5 +707,78 @@ mod tests {
                 "tainted_autonomous: {cmd}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use serde_json::json;
+
+    use super::{UsageWindow, merge_usage};
+    use crate::model::{BackendKind, ReportedUsage};
+    use crate::time::Timestamp;
+
+    fn window(used: u8) -> UsageWindow {
+        UsageWindow {
+            label: "5-hour".into(),
+            used_percent: used,
+            resets_at: None,
+        }
+    }
+
+    fn probe(account: &str, usage: &[UsageWindow]) -> serde_json::Value {
+        json!({"installed": true, "version": null, "logged_in": true,
+               "account_label": account, "usage": usage})
+    }
+
+    #[test]
+    fn a_fresh_reading_is_stamped_and_an_unreadable_one_keeps_its_old_time() {
+        let earlier = Timestamp::from_millis(1_000);
+        let now = Timestamp::from_millis(9_000);
+        let previous = vec![
+            ReportedUsage {
+                backend: BackendKind::Claude,
+                account_label: Some("me@claude".into()),
+                windows: vec![window(10)],
+                reported_at: earlier,
+            },
+            ReportedUsage {
+                backend: BackendKind::Codex,
+                account_label: Some("me@codex".into()),
+                windows: vec![window(20)],
+                reported_at: earlier,
+            },
+        ];
+        let backends = json!({
+            "claude": probe("me@claude", &[window(40)]),
+            "codex": probe("me@codex", &[]),
+        });
+        let merged = merge_usage(&previous, &backends, now);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].windows, vec![window(40)]);
+        assert_eq!(merged[0].reported_at, now);
+        assert_eq!(merged[1], previous[1], "codex keeps its earlier reading");
+    }
+
+    #[test]
+    fn a_logged_out_missing_or_switched_backend_drops_its_reading() {
+        let earlier = Timestamp::from_millis(1_000);
+        let old = |backend| ReportedUsage {
+            backend,
+            account_label: Some("old".into()),
+            windows: vec![window(5)],
+            reported_at: earlier,
+        };
+        let previous = vec![
+            old(BackendKind::Claude),
+            old(BackendKind::Codex),
+            old(BackendKind::Antigravity),
+        ];
+        let backends = json!({
+            "claude": {"installed": true, "logged_in": false, "version": null,
+                       "account_label": "old"},
+            "antigravity": probe("new", &[]),
+        });
+        assert!(merge_usage(&previous, &backends, Timestamp::from_millis(2_000)).is_empty());
     }
 }
