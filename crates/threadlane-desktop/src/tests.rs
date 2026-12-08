@@ -9234,7 +9234,9 @@ async fn a_task_asked_from_the_chat_works_in_the_project_repositories() {
     let repositories = |state: &mut AppState, text: &str| {
         state.edit_draft(&to, text);
         state.pick_agent(&to, "Reviewer", 0);
-        state.dispatch_specs(&to, text, &when)[0].repositories.clone()
+        state.dispatch_specs(&to, text, &when)[0]
+            .repositories
+            .clone()
     };
     assert!(
         repositories(&mut state, "@Reviewer look").is_empty(),
