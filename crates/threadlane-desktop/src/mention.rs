@@ -321,6 +321,7 @@ impl AppState {
             self.referenced_context(&space, text)
         );
         let title = dispatch_title(&drop_picks(text, self.draft_picks(destination), |_| true).0);
+        let repositories = self.mention_repositories(destination, &space, &project, text);
         picks
             .into_iter()
             .map(|pick| NewTaskSpec {
@@ -328,9 +329,93 @@ impl AppState {
                 title: title.clone(),
                 goal: goal.clone(),
                 agent: pick.agent.clone(),
+                repositories: repositories.clone(),
                 request_id: Some(pick.key.clone()),
                 ..NewTaskSpec::default()
             })
+            .collect()
+    }
+
+    /// The repositories, by name, a task dispatched from `destination`
+    /// works in, so it never starts with an empty worktree in a project that
+    /// has some. The first of these that names any wins: the project's
+    /// repositories that `text` names; those of the task whose timeline it
+    /// was asked from; those of the `#tasks` it references; the project's
+    /// only repository; those of the project's newest task that has any;
+    /// every repository of the project.
+    fn mention_repositories(
+        &self,
+        destination: &Destination,
+        space: &str,
+        project: &str,
+        text: &str,
+    ) -> Vec<String> {
+        let Some(view) = self.project(space, project) else {
+            return Vec::new();
+        };
+        let registered = &view.repositories;
+        if registered.is_empty() {
+            return Vec::new();
+        }
+        let named: Vec<String> = registered
+            .iter()
+            .filter(|repository| names_word(text, &repository.name))
+            .map(|repository| repository.name.clone())
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
+        let summary = |id: TaskId| {
+            self.task(space, id)
+                .map(|detail| &detail.summary.task)
+                .or_else(|| {
+                    view.tasks
+                        .iter()
+                        .chain(
+                            self.space(space)
+                                .map_or(&[][..], |known| known.tasks.as_slice()),
+                        )
+                        .map(|summary| &summary.task)
+                        .find(|task| task.id == id)
+                })
+        };
+        let by_name = |ids: &[threadlane_core::ids::RepositoryId]| -> Vec<String> {
+            registered
+                .iter()
+                .filter(|repository| ids.contains(&repository.id))
+                .map(|repository| repository.name.clone())
+                .collect()
+        };
+        let mut from_tasks: Vec<TaskId> = Vec::new();
+        if let Destination::Task(_, id) = destination {
+            from_tasks.push(*id);
+        }
+        for tasks in [from_tasks, task_refs(text)] {
+            let ids: Vec<_> = tasks
+                .into_iter()
+                .filter_map(summary)
+                .flat_map(|task| task.repositories.iter().copied())
+                .collect();
+            let names = by_name(&ids);
+            if !names.is_empty() {
+                return names;
+            }
+        }
+        if let [only] = registered.as_slice() {
+            return vec![only.name.clone()];
+        }
+        let newest = view
+            .tasks
+            .iter()
+            .map(|summary| &summary.task)
+            .filter(|task| !by_name(&task.repositories).is_empty())
+            .max_by_key(|task| (task.created_at, task.id));
+        if let Some(task) = newest {
+            return by_name(&task.repositories);
+        }
+        registered
+            .iter()
+            .map(|repository| repository.name.clone())
             .collect()
     }
 
@@ -501,6 +586,26 @@ pub(crate) fn drop_picks(
     }
     out.push_str(&text[from..]);
     (out, kept)
+}
+
+/// Whether `text` holds `name` as a whole word, in any case, where `-`,
+/// `_` and `.` join a word: `threadlane-main` does not name `threadlane`.
+fn names_word(text: &str, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    text.match_indices(&name).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + name.len()..].chars().next();
+        // A sentence's full stop ends the word.
+        let after = after.filter(|c| {
+            *c != '.' || text[at + name.len() + 1..].starts_with(|c: char| c.is_alphanumeric())
+        });
+        before.is_none_or(|c| !word(c)) && after.is_none_or(|c| !word(c))
+    })
 }
 
 /// The first line of `text` without mentions, cut to a title's length.
