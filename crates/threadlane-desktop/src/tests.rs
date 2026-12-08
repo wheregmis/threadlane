@@ -9217,6 +9217,59 @@ async fn an_agent_name_with_spaces_dispatches_whole() {
 }
 
 #[tokio::test]
+async fn a_task_asked_from_the_chat_works_in_the_project_repositories() {
+    let (_work, _dir, _core, mut state, to) = mention_space().await;
+    let when = When {
+        now: Timestamp::from_millis(5_000),
+        offset_minutes: 0,
+    };
+    let repository = |id, name: &str| Repository {
+        id: RepositoryId(id),
+        project_id: ProjectId(1),
+        name: name.into(),
+        remote_url: format!("/srv/git/{name}"),
+        default_branch: "main".into(),
+        protected_branches: Vec::new(),
+    };
+    let repositories = |state: &mut AppState, text: &str| {
+        state.edit_draft(&to, text);
+        state.pick_agent(&to, "Reviewer", 0);
+        state.dispatch_specs(&to, text, &when)[0].repositories.clone()
+    };
+    assert!(
+        repositories(&mut state, "@Reviewer look").is_empty(),
+        "no repositories loaded"
+    );
+
+    state.apply_repositories("work", "api", Ok(vec![repository(1, "app")]));
+    assert_eq!(
+        repositories(&mut state, "@Reviewer look"),
+        ["app"],
+        "the only one"
+    );
+
+    state.apply_repositories(
+        "work",
+        "api",
+        Ok(vec![
+            repository(1, "app"),
+            repository(2, "app-main"),
+            repository(3, "docs"),
+        ]),
+    );
+    assert_eq!(
+        repositories(&mut state, "@Reviewer read app-main and Docs."),
+        ["app-main", "docs"],
+        "named, as whole words"
+    );
+    assert_eq!(
+        repositories(&mut state, "@Reviewer look"),
+        ["app", "app-main", "docs"],
+        "none named and no task to follow: all of them"
+    );
+}
+
+#[tokio::test]
 async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() {
     let work = FakeHub::new("Work", Vec::new());
     let mut running = task(1, TaskStatus::Running, None);
