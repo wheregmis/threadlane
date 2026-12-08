@@ -941,18 +941,20 @@ fn usage_ring(index: usize, usage: &ProviderUsage, when: &When, cx: &App) -> Hov
             format!(
                 "One account shared by {}: they draw on the same limits, so there is no \
                  per-machine number.",
-                usage.machines.join(", ")
+                usage
+                    .machines
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             cx,
         )
         .whitespace_normal()
         .max_w(px(400.))
     });
-    let breakdown = usage.machines.iter().map(|machine| {
-        let source = usage
-            .sources
-            .iter()
-            .find(|source| &source.machine == machine);
+    let breakdown = usage.machines.iter().map(|(id, machine)| {
+        let source = usage.sources.iter().find(|source| source.machine_id == *id);
         let reading = source.map_or_else(
             || "no reading".to_owned(),
             |source| {

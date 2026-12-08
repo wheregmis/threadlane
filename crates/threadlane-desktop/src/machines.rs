@@ -100,6 +100,7 @@ pub fn usage_age(at: Option<Timestamp>, when: &When) -> String {
 /// One machine's last reading of an account's plan usage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageSource {
+    pub machine_id: MachineId,
     pub machine: String,
     pub status: MachineStatus,
     /// What is left of the tightest window, 0 to 100.
@@ -123,7 +124,7 @@ pub struct ProviderUsage {
     pub sources: Vec<UsageSource>,
     /// Every machine logged in to this account, reading or not, in machine
     /// order. More than one means they share its limits.
-    pub machines: Vec<String>,
+    pub machines: Vec<(MachineId, String)>,
     key: String,
 }
 
@@ -241,10 +242,11 @@ fn space_usage(space: &Space) -> Vec<ProviderUsage> {
                     account.windows.clone_from(&reading.windows);
                     account.reported_at = reading.reported_at;
                 }
-                if !account.machines.contains(&machine.name) {
-                    account.machines.push(machine.name.clone());
+                if !account.machines.iter().any(|(id, _)| *id == machine.id) {
+                    account.machines.push((machine.id, machine.name.clone()));
                 }
                 account.sources.push(UsageSource {
+                    machine_id: machine.id,
                     machine: machine.name.clone(),
                     status: machine.status,
                     left: left_of(&reading.windows),
@@ -262,7 +264,7 @@ fn space_usage(space: &Space) -> Vec<ProviderUsage> {
 }
 
 /// The machines of `space` logged in to `kind` on the account `key`.
-fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<String> {
+fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<(MachineId, String)> {
     space
         .machines
         .iter()
@@ -275,7 +277,7 @@ fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<String> 
                 },
             )
         })
-        .map(|machine| machine.name.clone())
+        .map(|machine| (machine.id, machine.name.clone()))
         .collect()
 }
 
@@ -400,13 +402,13 @@ impl AppState {
         };
         space_usage(space)
             .into_iter()
-            .filter(|account| account.machines.contains(&machine.name))
+            .filter(|account| account.machines.iter().any(|(id, _)| *id == machine.id))
             .map(|account| {
                 let name = provider_name(account.backend);
                 let own = account
                     .sources
                     .iter()
-                    .find(|source| source.machine == machine.name);
+                    .find(|source| source.machine_id == machine.id);
                 let (left, at) = if account.is_shared() {
                     (account.left_percent(), account.reported_at)
                 } else {
@@ -427,8 +429,8 @@ impl AppState {
                     let others: Vec<_> = account
                         .machines
                         .iter()
-                        .filter(|other| **other != machine.name)
-                        .map(String::as_str)
+                        .filter(|(other, _)| *other != machine.id)
+                        .map(|(_, name)| name.as_str())
                         .collect();
                     let on = account
                         .account

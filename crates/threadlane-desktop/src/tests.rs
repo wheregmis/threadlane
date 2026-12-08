@@ -9836,7 +9836,12 @@ async fn a_shared_account_shows_its_newest_reading_and_who_shares_it() {
     assert_eq!(team.left_percent(), 30, "the newest reading wins");
     assert!(team.is_shared());
     assert!(!team.is_stale(&when));
-    assert_eq!(team.machines, ["machine-1", "machine-2"]);
+    let names: Vec<_> = team
+        .machines
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
+    assert_eq!(names, ["machine-1", "machine-2"]);
     let sources: Vec<_> = team
         .sources
         .iter()
@@ -9868,6 +9873,35 @@ async fn a_shared_account_shows_its_newest_reading_and_who_shares_it() {
             "Claude 90% left · last reported 55 min ago".to_owned(),
             true
         )]
+    );
+}
+
+#[tokio::test]
+async fn machines_with_one_name_keep_their_own_readings() {
+    let work = FakeHub::new("Work", Vec::new());
+    let first = claude_machine(1, MachineStatus::Online, "a@example.com", 10, 5);
+    let mut second = claude_machine(2, MachineStatus::Online, "b@example.com", 70, 5);
+    second.name.clone_from(&first.name);
+    work.machines.lock().unwrap().extend([first, second]);
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    let when = When {
+        now: Timestamp::from_millis(6 * 60_000),
+        offset_minutes: 0,
+    };
+    let label = |id| {
+        state.machine_usage("work", MachineId(id), &when)[0]
+            .label
+            .clone()
+    };
+    assert_eq!(label(1), "Claude 90% left · 1 min ago");
+    assert_eq!(label(2), "Claude 30% left · 1 min ago");
+    assert!(
+        state
+            .provider_usage("work")
+            .iter()
+            .all(|usage| !usage.is_shared())
     );
 }
 
