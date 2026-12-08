@@ -580,6 +580,37 @@ impl HubApi for ClientApi {
                     repositories: db.repositories(project.id).await.map_err(api_error)?,
                 })
             }
+            OrgRequest::SetRepositoryBranch {
+                project,
+                name,
+                default_branch,
+            } => {
+                let project = self.project_named(project.as_deref()).await?;
+                let default_branch = required("branch", &default_branch)?;
+                if !valid_branch_name(default_branch) {
+                    return Err(ApiError::Invalid(format!(
+                        "{default_branch:?} is not a valid branch name"
+                    )));
+                }
+                let repository = db
+                    .repositories(project.id)
+                    .await
+                    .map_err(api_error)?
+                    .into_iter()
+                    .find(|repository| repository.name == name)
+                    .ok_or_else(|| {
+                        ApiError::Invalid(format!(
+                            "project {:?} has no repository named {name:?}",
+                            project.name
+                        ))
+                    })?;
+                // New tasks start from it; running ones keep the base they started on.
+                let repository = db
+                    .set_repository_branch(repository.id, default_branch)
+                    .await
+                    .map_err(api_error)?;
+                Ok(OrgReply::Repository { repository })
+            }
             OrgRequest::InstalledSkills => {
                 let (mut skills, mut unavailable) = (Vec::new(), Vec::new());
                 for backend in &self.core.inner.backends {

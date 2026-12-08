@@ -199,6 +199,13 @@ pub enum OrgRequest {
     },
     /// The repositories of a project. `None` means the General project.
     Repositories { project: Option<String> },
+    /// Changes the branch new tasks in a registered repository start from
+    /// and open pull requests against. `None` means the General project.
+    SetRepositoryBranch {
+        project: Option<String>,
+        name: String,
+        default_branch: String,
+    },
     /// Every agent in the space.
     Agents,
     CreateAgent {

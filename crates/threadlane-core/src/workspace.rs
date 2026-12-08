@@ -29,6 +29,16 @@ pub struct WorkspaceRemoval {
     pub clones: Vec<RepositoryId>,
 }
 
+/// What [`Workspaces::remove_saved`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedRemoval {
+    /// Tasks whose worktrees were kept, each with why: uncommitted changes,
+    /// a commit on no remote branch, or a check that could not be made.
+    pub kept: Vec<(TaskId, String)>,
+    /// Paths that could not be removed, as [`Workspaces::remove`] reports.
+    pub leftovers: Vec<String>,
+}
+
 /// Actual directories found under a hub workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceCounts {
@@ -267,6 +277,13 @@ pub trait Workspaces: Send + Sync + fmt::Debug {
 
     /// Removes local worktrees and clones, reporting paths it could not remove.
     async fn remove(&self, removal: &WorkspaceRemoval) -> Vec<String>;
+
+    /// Removes local worktrees and clones as [`Workspaces::remove`] does,
+    /// but keeps each task's worktrees that hold uncommitted changes
+    /// (untracked files included) or a commit that no remote branch has, and
+    /// keeps every clone while any task's worktrees are kept. A task whose
+    /// worktrees cannot be checked is kept too.
+    async fn remove_saved(&self, removal: &WorkspaceRemoval) -> SavedRemoval;
 
     /// Removes an ended task's worktrees, its review rounds included, unless
     /// one holds uncommitted changes or a commit that no remote branch has.

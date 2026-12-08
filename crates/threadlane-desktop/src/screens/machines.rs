@@ -7,7 +7,8 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::*;
 use threadlane_core::{ids::MachineId, model::MachineStatus};
 use threadlane_desktop::{
-    Consequence, Destination, EmptyRegion, MachineRun, Part, Reach, When, count_form, login_hint,
+    Consequence, Destination, EmptyRegion, MachineRun, MachineUsage, Part, Reach, When, count_form,
+    login_hint,
 };
 
 use super::{empty, gap_line, link};
@@ -23,6 +24,25 @@ fn running_tasks_label(running: Option<usize>) -> String {
         || "Running task count unavailable".to_owned(),
         |count| format!("{count} {} running", count_form(count, "task", "tasks")),
     )
+}
+
+/// One backend's last usage reading on a machine, muted with a warning
+/// icon when it is stale.
+fn usage_line(usage: MachineUsage, cx: &App) -> Div {
+    let line = h_flex().gap(XS).min_w_0().child(
+        meta(usage.label, cx)
+            .whitespace_normal()
+            .font_features(TABULAR.clone()),
+    );
+    if usage.stale {
+        line.child(
+            Icon::new(AppIcon::CircleAlert)
+                .size_3()
+                .text_color(cx.theme().warning),
+        )
+    } else {
+        line
+    }
 }
 
 impl Desktop {
@@ -176,6 +196,14 @@ impl Desktop {
                     .child(gap_line(&gap, "machine runs", space, cx))
             }
         }
+        let usage = self.state.machine_usage(space, id, when);
+        if !usage.is_empty() {
+            page = page.child(section("Usage")).child(
+                v_flex()
+                    .gap(XS)
+                    .children(usage.into_iter().map(|usage| usage_line(usage, cx))),
+            );
+        }
         let page = page
             .child(section("Tools"))
             .child(if detail.tools_reported {
@@ -301,8 +329,8 @@ impl Desktop {
                     format!(
                         "{} of {} {} online",
                         space.online(),
-                        space.machines.len(),
-                        count_form(space.machines.len(), "machine", "machines")
+                        space.machine_total(),
+                        count_form(space.machine_total(), "machine", "machines")
                     )
                 } else {
                     "Space unavailable. Showing last known machines.".to_owned()
@@ -542,6 +570,16 @@ impl Desktop {
                     "Worker"
                 };
                 let platform = machine.capabilities.get("os").and_then(|os| os.as_str());
+                let usage = self.state.machine_usage(&space.name, machine.id, when);
+                let usage = (!usage.is_empty()).then(|| {
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_x_3()
+                        .gap_y_1()
+                        .pl(rems(2.25))
+                        .children(usage.into_iter().map(|usage| usage_line(usage, cx)))
+                });
                 let hint = login_hint(machine);
                 part = part.child(
                     h_flex()
@@ -620,7 +658,8 @@ impl Desktop {
                                             this.go(open.clone(), cx)
                                         })),
                                 ),
-                        ),
+                        )
+                        .children(usage),
                 );
             }
 

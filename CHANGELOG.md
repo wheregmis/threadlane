@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.69](https://github.com/wheregmis/threadlane/compare/v0.1.68...v0.1.69) (2026-12-08)
+
+
+### Features
+
+* change a registered repository's default branch ([0ecaab8](https://github.com/wheregmis/threadlane/commit/0ecaab86bd831de8051c567d511ec9208bfe6b4f))
+* **desktop:** Machines rows say when a machine has no coding CLI logged in ([c45e23a](https://github.com/wheregmis/threadlane/commit/c45e23a723e23ea14e7c9a049510e901369f0f56))
+* **desktop:** one legible typeface everywhere, a clearer type scale, and a lone decision shown open ([4932755](https://github.com/wheregmis/threadlane/commit/49327553bf9c6f4e874d18b61fc2f06f15d120a9))
+* **hub:** a lead answers while every task slot is busy ([e2161b8](https://github.com/wheregmis/threadlane/commit/e2161b81350bd7a88c1912dd2076d2b61174bd3c))
+* offer to move a task paused at a usage limit to another backend ([eb4b934](https://github.com/wheregmis/threadlane/commit/eb4b93472e2121180acdb2cd451e9cd1f35c1727))
+
+
+### Bug Fixes
+
+* **desktop:** a lead in its own slot no longer reads as over the limit ([cbfb060](https://github.com/wheregmis/threadlane/commit/cbfb06041eabcdf95e2cd728ea8c9df8faf610e0))
+* **desktop:** a task asked with [@agent](https://github.com/agent) works in the project's repositories ([b84e336](https://github.com/wheregmis/threadlane/commit/b84e336327b5693f5d4f2e2ce1f55f44eebb463b))
+* **desktop:** tasks asked with [@agent](https://github.com/agent) in chat get the project's repositories ([25f21f2](https://github.com/wheregmis/threadlane/commit/25f21f2842bd5bd074efd97d75d7a08fa0652315))
+* **runner:** never prune task worktrees that hold unsaved work ([46a0b53](https://github.com/wheregmis/threadlane/commit/46a0b531deeffb0095936a19842ff4e8d4e40e48))
+
+
+### Maintenance
+
+* point the usage-limit switch comments at [#847](https://github.com/wheregmis/threadlane/issues/847) ([eca26d4](https://github.com/wheregmis/threadlane/commit/eca26d41b67dd56a9d30ab010d1147049f17dc08))
+
 ## [0.1.68](https://github.com/wheregmis/threadlane/compare/v0.1.67...v0.1.68) (2026-12-07)
 
 

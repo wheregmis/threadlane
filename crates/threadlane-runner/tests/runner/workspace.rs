@@ -10,7 +10,9 @@ use threadlane_core::forge::{ApprovedBranch, Forge};
 use threadlane_core::ids::{ProjectId, RepositoryId, RunId, TaskId};
 use threadlane_core::link::{PROGRESS_WRITTEN, PullRequestReview, RunReview};
 use threadlane_core::model::{LaneKind, Repository};
-use threadlane_core::workspace::{ReviewCheckout, ReviewRevision, Workspaces, task_branch};
+use threadlane_core::workspace::{
+    ReviewCheckout, ReviewRevision, SavedRemoval, WorkspaceRemoval, Workspaces, task_branch,
+};
 use threadlane_runner::{GitForge, GitWorkspaces};
 use threadlane_testkit::Script;
 use threadlane_testkit::git::{bare_repository, git};
@@ -866,7 +868,7 @@ async fn a_review_uses_the_submitted_commit_after_the_implementation_branch_move
             .await
             .is_err()
     );
-    let removal = threadlane_core::workspace::WorkspaceRemoval {
+    let removal = WorkspaceRemoval {
         tasks: vec![T1],
         repositories: vec![(s.repository.id, s.repository.name.clone())],
         clones: vec![],
@@ -1219,6 +1221,141 @@ async fn an_ended_tasks_worktrees_go_only_once_nothing_in_them_would_be_lost() {
             None
         );
     }
+}
+
+impl Setup {
+    fn removal(&self, tasks: &[TaskId]) -> WorkspaceRemoval {
+        WorkspaceRemoval {
+            tasks: tasks.to_vec(),
+            repositories: vec![(self.repository.id, self.repository.name.clone())],
+            clones: vec![self.repository.id],
+        }
+    }
+
+    /// Commits everything in `path` and pushes the task branch.
+    fn push(&self, path: &Path, task: TaskId) {
+        git(path, &["add", "--all"]);
+        git(
+            path,
+            &[
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "Save",
+            ],
+        );
+        git(path, &["push", "--quiet", "origin", &task_branch(task)]);
+    }
+}
+
+/// T-0765: pruning removes a task's worktrees only when nothing in them
+/// would be lost, whatever else is in the same removal.
+#[tokio::test]
+async fn pruning_removes_a_clean_pushed_worktree_and_its_clone() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    std::fs::write(path.join("done.txt"), "finished").unwrap();
+    s.push(&path, T1);
+
+    let SavedRemoval { kept, leftovers } = s.workspaces.remove_saved(&s.removal(&[T1])).await;
+    assert_eq!(kept, Vec::new());
+    assert_eq!(leftovers, Vec::<String>::new());
+    assert!(!path.exists());
+    assert!(!s.clones().join(s.repository.id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn pruning_keeps_a_worktree_with_uncommitted_changes() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    std::fs::write(path.join("work.txt"), "first").unwrap();
+    s.push(&path, T1);
+    std::fs::write(path.join("work.txt"), "half done").unwrap();
+
+    let SavedRemoval { kept, leftovers } = s.workspaces.remove_saved(&s.removal(&[T1])).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, T1);
+    assert!(kept[0].1.contains("uncommitted"), "{}", kept[0].1);
+    assert_eq!(leftovers, Vec::<String>::new());
+    assert_eq!(
+        std::fs::read_to_string(path.join("work.txt")).unwrap(),
+        "half done"
+    );
+    assert!(
+        s.clones().join(s.repository.id.to_string()).is_dir(),
+        "the kept worktree's clone stays"
+    );
+}
+
+#[tokio::test]
+async fn pruning_keeps_a_worktree_with_an_untracked_file_even_when_git_hides_them() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    s.push(&path, T1);
+    git(&path, &["config", "status.showUntrackedFiles", "no"]);
+    std::fs::write(path.join("notes.txt"), "never added").unwrap();
+
+    let SavedRemoval { kept, .. } = s.workspaces.remove_saved(&s.removal(&[T1])).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].1.contains("uncommitted"), "{}", kept[0].1);
+    assert!(path.join("notes.txt").is_file());
+}
+
+#[tokio::test]
+async fn pruning_keeps_a_worktree_with_commits_on_no_remote_branch() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    s.push(&path, T1);
+    std::fs::write(path.join("later.txt"), "committed, never pushed").unwrap();
+    git(&path, &["add", "--all"]);
+    git(&path, &["commit", "--quiet", "--no-verify", "-m", "Later"]);
+
+    let SavedRemoval { kept, .. } = s.workspaces.remove_saved(&s.removal(&[T1])).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].1.contains("no remote branch"), "{}", kept[0].1);
+    assert!(path.join("later.txt").is_file());
+
+    // A commit on a local branch only (another task merged it, say) is
+    // still on no remote branch.
+    git(&path, &["push", "--quiet", "origin", &task_branch(T1)]);
+    git(&path, &["checkout", "--quiet", "-b", "side"]);
+    git(
+        &path,
+        &[
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "Local",
+        ],
+    );
+    let SavedRemoval { kept, .. } = s.workspaces.remove_saved(&s.removal(&[T1])).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].1.contains("no remote branch"), "{}", kept[0].1);
+}
+
+#[tokio::test]
+async fn pruning_removes_the_clean_tasks_and_keeps_the_unsaved_ones() {
+    let s = setup();
+    let clean = s.prepare(T1).await;
+    s.push(&clean, T1);
+    let dirty = s.prepare(T2).await;
+    std::fs::write(dirty.join("work.txt"), "unsaved").unwrap();
+
+    let SavedRemoval { kept, leftovers } = s.workspaces.remove_saved(&s.removal(&[T1, T2])).await;
+    assert_eq!(kept.iter().map(|(task, _)| *task).collect::<Vec<_>>(), [T2]);
+    assert_eq!(leftovers, Vec::<String>::new());
+    assert!(!clean.exists());
+    assert!(dirty.join("work.txt").is_file());
+    let clone = s.clones().join(s.repository.id.to_string());
+    assert!(clone.is_dir(), "kept while a worktree needs it");
+    assert!(
+        !git(&clone, &["worktree", "list", "--porcelain"]).contains("T-0001"),
+        "the removed worktree is unregistered"
+    );
 }
 
 /// #790: a task commits a separate finding on a side branch and hands it to
