@@ -112,6 +112,24 @@ impl ClientCore {
         self.one_task(space, TaskRequest::Retry { task: id }).await
     }
 
+    /// Archives finished task `task` (`T-0142`) of one space, or unarchives
+    /// it with `archived: false`. `None` means the only paired hub.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, an id that is not a
+    /// task's, or the hub's error, for example a task that has not ended.
+    pub async fn set_task_archived(
+        &self,
+        space: Option<&str>,
+        task: &str,
+        archived: bool,
+    ) -> Result<Task, ClientError> {
+        let id = self.task_id(space, task)?;
+        self.one_task(space, TaskRequest::SetArchived { task: id, archived })
+            .await
+    }
+
     /// Gives queued task `task` (`T-0142`) of one space, which has never
     /// run, to `agent`. `None` means the only paired hub.
     ///

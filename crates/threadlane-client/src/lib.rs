@@ -2346,6 +2346,43 @@ impl ClientCore {
             .await
     }
 
+    /// Reads after how many days the space archives finished tasks; `0`
+    /// means never.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn task_archiving(&self, space: Option<&str>) -> Result<u32, ClientError> {
+        self.task_archiving_request(space, OrgRequest::TaskArchiving)
+            .await
+    }
+
+    /// Sets after how many days the space archives finished tasks; `0`
+    /// turns it off.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn set_task_archiving(
+        &self,
+        space: Option<&str>,
+        days: u32,
+    ) -> Result<u32, ClientError> {
+        self.task_archiving_request(space, OrgRequest::SetTaskArchiving { days })
+            .await
+    }
+
+    async fn task_archiving_request(
+        &self,
+        space: Option<&str>,
+        request: OrgRequest,
+    ) -> Result<u32, ClientError> {
+        match self.org(space, request).await? {
+            (_, OrgReply::TaskArchiving { days }) => Ok(days),
+            (space, _) => Err(wrong_reply(&space, "task archiving")),
+        }
+    }
+
     async fn pacing_request(
         &self,
         space: Option<&str>,

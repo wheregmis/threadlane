@@ -422,6 +422,76 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Archives finished task `task` of `space`, or unarchives it.
+    pub(crate) fn set_task_archived(
+        &mut self,
+        space: String,
+        task: TaskId,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let core = Arc::clone(&self.core);
+        self.state.report(Activity::Working(format!(
+            "{} {space} / {task}…",
+            if archived { "Archiving" } else { "Unarchiving" }
+        )));
+        self.run(
+            async move {
+                let set = core
+                    .read()
+                    .await
+                    .set_task_archived(Some(&space), &task.to_string(), archived)
+                    .await;
+                (space, set)
+            },
+            |this, (space, set), cx| match set {
+                Ok(task) => {
+                    this.state.report(Activity::Done(if task.is_archived() {
+                        format!(
+                            "Archived {space} / {}. It is off the board; search still finds it.",
+                            task.id
+                        )
+                    } else {
+                        format!("{space} / {} is back on the board.", task.id)
+                    }));
+                    this.refresh(cx);
+                }
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Sets after how many days `space` archives finished tasks; `0` is off.
+    pub(crate) fn set_task_archiving(&mut self, space: String, days: u32, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let set = core
+                    .read()
+                    .await
+                    .set_task_archiving(Some(&space), days)
+                    .await;
+                (space, set)
+            },
+            |this, (space, set), cx| match set {
+                Ok(days) => {
+                    this.state.apply_task_archiving(space.clone(), Ok(days));
+                    this.state.report(Activity::Done(if days == 0 {
+                        format!("{space} no longer archives finished tasks.")
+                    } else {
+                        format!("{space} archives finished tasks after {days} days.")
+                    }));
+                    this.refresh(cx);
+                }
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Gives queued task `task` of `space` to `agent`.
     pub(crate) fn reassign_task(
         &mut self,

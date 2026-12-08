@@ -360,9 +360,10 @@ impl Desktop {
                                 .as_deref()
                                 .is_none_or(|p| summary.project == p)
                                 && filter.agent.as_deref().is_none_or(|a| summary.agent == a)
-                                && filter
-                                    .status
-                                    .is_none_or(|g| TaskGroup::of(summary.task.status) == g)
+                                && filter.status.map_or_else(
+                                    || !summary.task.is_archived(),
+                                    |g| TaskGroup::of_task(&summary.task) == g,
+                                )
                         })
                         .cloned()
                         .collect();
@@ -417,6 +418,36 @@ impl Desktop {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.toggle_done_tasks_expanded(&toggle_space);
+                                    cx.notify();
+                                })),
+                        );
+                    } else if group_section.group == TaskGroup::Archived
+                        && filter.status != Some(TaskGroup::Archived)
+                    {
+                        // Archived tasks stay out of the way until asked for.
+                        let archived_space = space.to_owned();
+                        block = block.child(
+                            button("tasks-show-archived")
+                                .ghost()
+                                .small()
+                                .self_start()
+                                .icon(AppIcon::ChevronRight)
+                                .accessibility_label(format!(
+                                    "Show {} archived tasks",
+                                    group_section.total
+                                ))
+                                .child(
+                                    h_flex()
+                                        .gap(SM)
+                                        .items_center()
+                                        .child(group_section.group.label())
+                                        .children(count(group_section.total, cx)),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.set_space_task_status_filter(
+                                        &archived_space,
+                                        Some(TaskGroup::Archived),
+                                    );
                                     cx.notify();
                                 })),
                         );
@@ -1135,11 +1166,18 @@ impl Desktop {
                 ),
         );
 
-        let project_tasks = self
+        // Archived tasks are off the board and lists; the space's Tasks
+        // screen and search still find them.
+        let project_tasks: Vec<_> = self
             .state
             .project(space, project)
             .map(|view| view.tasks.as_slice())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .iter()
+            .filter(|summary| !summary.task.is_archived())
+            .cloned()
+            .collect();
+        let project_tasks = project_tasks.as_slice();
 
         let board = match self.state.project_gap(space, project, Part::Tasks) {
             Some(gap) => div()
@@ -2093,11 +2131,14 @@ impl Desktop {
         let mut tasks_section = v_flex().gap(SM);
         // The hub does not record which message made a task, so the tasks
         // are listed here rather than under the message.
-        let tasks = self
+        let tasks: Vec<_> = self
             .state
             .project(space, project)
             .map(|view| view.tasks.as_slice())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .iter()
+            .filter(|summary| !summary.task.is_archived())
+            .collect();
         let total_tasks = tasks.len();
         tasks_section = tasks_section.child(
             h_flex()

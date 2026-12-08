@@ -565,6 +565,44 @@ impl AppState {
             .insert(space, pacing.map_err(|error| describe(&error)));
     }
 
+    /// Takes the task archiving setting reported by one hub.
+    pub fn apply_task_archiving(
+        &mut self,
+        space: String,
+        days: Result<u32, threadlane_client::ClientError>,
+    ) {
+        self.task_archiving
+            .insert(space, days.map_err(|error| describe(&error)));
+    }
+
+    /// The choices for archiving finished tasks in `space`, the reported
+    /// one selected; a value set elsewhere is offered as its own choice.
+    /// `Err` while it loads or when the hub could not say.
+    pub fn task_archiving_choices(&self, space: &str) -> Result<Vec<ArchiveChoice>, &str> {
+        let days = match self.task_archiving.get(space) {
+            Some(Ok(days)) => *days,
+            Some(Err(why)) => return Err(why),
+            None => return Err("Loading…"),
+        };
+        let mut offered = ARCHIVE_DAYS.to_vec();
+        if !offered.contains(&days) {
+            offered.push(days);
+            offered.sort_unstable();
+        }
+        Ok(offered
+            .into_iter()
+            .map(|choice| ArchiveChoice {
+                days: choice,
+                label: if choice == 0 {
+                    "Off".to_owned()
+                } else {
+                    format!("{choice} days")
+                },
+                selected: choice == days,
+            })
+            .collect())
+    }
+
     /// The reason pacing is not currently available.
     #[must_use]
     pub fn pacing_gap(&self, space: &str) -> crate::Gap {
@@ -658,6 +696,18 @@ impl AppState {
             Err(error) => self.report(crate::Activity::Failed(describe(&error))),
         }
     }
+}
+
+/// The archiving choices Settings offers: off, then days.
+pub const ARCHIVE_DAYS: [u32; 5] = [0, 7, 14, 30, 90];
+
+/// One choice of after how many days finished tasks are archived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveChoice {
+    /// `0` means off.
+    pub days: u32,
+    pub label: String,
+    pub selected: bool,
 }
 
 /// Reads the space-wide metrics used in Settings.

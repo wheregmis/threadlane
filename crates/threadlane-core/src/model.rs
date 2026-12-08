@@ -825,6 +825,19 @@ pub struct Task {
     /// Space-wide composable skill playbook slugs active on this task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub playbooks: Vec<String>,
+    /// When the finished task was archived: it leaves the board and task
+    /// lists but stays searchable and viewable, and nothing is deleted.
+    /// Cleared when it is unarchived or reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<Timestamp>,
+}
+
+impl Task {
+    /// Whether the task is archived: finished, and archived since.
+    #[must_use]
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some() && self.status.is_terminal()
+    }
 }
 
 /// Input for [`crate::store::TaskStore::create_task`].

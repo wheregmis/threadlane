@@ -1387,12 +1387,16 @@ impl Desktop {
                 self.run(
                     async move {
                         let core = core.read().await;
-                        let (pacing, metrics) =
-                            tokio::join!(core.pacing(Some(&scope)), load_metrics(&core, &scope));
-                        (scope, pacing, metrics)
+                        let (pacing, metrics, archiving) = tokio::join!(
+                            core.pacing(Some(&scope)),
+                            load_metrics(&core, &scope),
+                            core.task_archiving(Some(&scope))
+                        );
+                        (scope, pacing, metrics, archiving)
                     },
-                    |this, (space, pacing, metrics), _| {
+                    |this, (space, pacing, metrics, archiving), _| {
                         this.state.apply_pacing(space.clone(), pacing);
+                        this.state.apply_task_archiving(space.clone(), archiving);
                         this.state.apply_metrics(space, metrics);
                     },
                     cx,

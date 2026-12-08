@@ -6,7 +6,7 @@ use threadlane_core::client::{ConversationEntry, RunStep, TaskDetail, TaskSummar
 use threadlane_core::ids::{DecisionId, TaskId};
 use threadlane_core::link::MERGE_CHECKS;
 use threadlane_core::model::{
-    DecisionKind, DecisionStatus, RunOutcome, RunStatus, TaskOrigin, TaskStatus,
+    DecisionKind, DecisionStatus, RunOutcome, RunStatus, Task, TaskOrigin, TaskStatus,
 };
 use threadlane_core::time::Timestamp;
 use threadlane_core::workspace::{DiffPreview, MergeCheck};
@@ -162,16 +162,19 @@ pub enum TaskGroup {
     Running,
     Queued,
     Done,
+    /// Finished tasks that were archived: off the board, still findable.
+    Archived,
 }
 
 impl TaskGroup {
     /// All groups in triage order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::NeedsYou,
         Self::Failed,
         Self::Running,
         Self::Queued,
         Self::Done,
+        Self::Archived,
     ];
 
     /// Section / chip label.
@@ -183,6 +186,17 @@ impl TaskGroup {
             Self::Running => "Running",
             Self::Queued => "Queued",
             Self::Done => "Done",
+            Self::Archived => "Archived",
+        }
+    }
+
+    /// The triage group of a task: archived ones in their own group.
+    #[must_use]
+    pub fn of_task(task: &Task) -> Self {
+        if task.is_archived() {
+            Self::Archived
+        } else {
+            Self::of(task.status)
         }
     }
 
@@ -275,8 +289,11 @@ impl AppState {
                 let mut matching: Vec<_> = tasks
                     .iter()
                     .filter(|summary| {
-                        column_of(summary.task.status, summary.task.waiting_reason.as_deref())
-                            == title
+                        !summary.task.is_archived()
+                            && column_of(
+                                summary.task.status,
+                                summary.task.waiting_reason.as_deref(),
+                            ) == title
                     })
                     .collect();
                 let total = matching.len();
@@ -430,16 +447,19 @@ impl AppState {
             .map(|group| {
                 let count = base_filtered
                     .iter()
-                    .filter(|summary| TaskGroup::of(summary.task.status) == group)
+                    .filter(|summary| TaskGroup::of_task(&summary.task) == group)
                     .count();
                 (group, count)
             })
             .filter(|(_, count)| *count > 0)
             .collect();
 
-        let has_active_work = base_filtered
-            .iter()
-            .any(|summary| TaskGroup::of(summary.task.status) != TaskGroup::Done);
+        let has_active_work = base_filtered.iter().any(|summary| {
+            !matches!(
+                TaskGroup::of_task(&summary.task),
+                TaskGroup::Done | TaskGroup::Archived
+            )
+        });
         let done_expanded = self.is_done_tasks_expanded(space);
 
         let mut sections = Vec::new();
@@ -451,7 +471,7 @@ impl AppState {
             let mut matching: Vec<&TaskSummary> = base_filtered
                 .iter()
                 .copied()
-                .filter(|summary| TaskGroup::of(summary.task.status) == group)
+                .filter(|summary| TaskGroup::of_task(&summary.task) == group)
                 .collect();
             if matching.is_empty() {
                 continue;
@@ -465,10 +485,14 @@ impl AppState {
             });
             let total = matching.len();
             matched += total;
-            let collapsed = group == TaskGroup::Done
-                && filter.status != Some(TaskGroup::Done)
-                && has_active_work
-                && !done_expanded;
+            // Archived tasks show only when you ask for them by their filter.
+            let collapsed = match group {
+                TaskGroup::Done => {
+                    filter.status != Some(TaskGroup::Done) && has_active_work && !done_expanded
+                }
+                TaskGroup::Archived => filter.status != Some(TaskGroup::Archived),
+                _ => false,
+            };
             let rows = if collapsed {
                 Vec::new()
             } else {
@@ -488,7 +512,7 @@ impl AppState {
                             status,
                             group,
                             time,
-                            quiet: task.status == TaskStatus::Done,
+                            quiet: task.status == TaskStatus::Done || task.is_archived(),
                         }
                     })
                     .collect()
@@ -575,6 +599,7 @@ impl AppState {
             })
             .filter(|(_, summary)| {
                 summary.task.status == TaskStatus::Failed
+                    && !summary.task.is_archived()
                     && summary.completed_at.unwrap_or(summary.task.created_at) >= since
             })
             .collect();

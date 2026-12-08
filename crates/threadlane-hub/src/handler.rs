@@ -1000,6 +1000,26 @@ impl HubApi for ClientApi {
                 inner.wake.wake(WakeTarget::Dispatcher);
                 Ok(OrgReply::Pacing { pacing })
             }
+            OrgRequest::TaskArchiving => Ok(OrgReply::TaskArchiving {
+                days: db.archive_finished_days().await.map_err(api_error)?,
+            }),
+            OrgRequest::SetTaskArchiving { days } => {
+                if days > threadlane_store::MAX_ARCHIVE_FINISHED_DAYS {
+                    return Err(ApiError::Invalid(format!(
+                        "archive finished tasks after at most {} days, or 0 for never",
+                        threadlane_store::MAX_ARCHIVE_FINISHED_DAYS
+                    )));
+                }
+                db.set_archive_finished_days(days)
+                    .await
+                    .map_err(api_error)?;
+                // Apply the new setting now rather than at the next hourly pass.
+                self.core
+                    .archive_finished_tasks_once()
+                    .await
+                    .map_err(|error| ApiError::Internal(error.to_string()))?;
+                Ok(OrgReply::TaskArchiving { days })
+            }
             OrgRequest::Stop {
                 target,
                 client_request_id,

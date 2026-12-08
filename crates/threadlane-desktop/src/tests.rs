@@ -56,6 +56,8 @@ struct FakeHub {
     lead: Mutex<Option<Timestamp>>,
     stopped: Mutex<Vec<LaneTarget>>,
     pacing: Mutex<Pacing>,
+    /// Days after which finished tasks are archived; 30 until set.
+    archive_days: Mutex<Option<u32>>,
     held: Mutex<Option<HeldResults>>,
     lead_runs: Mutex<Vec<LeadRun>>,
     task_runs: Mutex<Vec<RunSummary>>,
@@ -247,6 +249,13 @@ impl HubApi for FakeHub {
             OrgRequest::SetPacing { pacing } => {
                 *self.pacing.lock().unwrap() = pacing.clone();
                 Ok(OrgReply::Pacing { pacing })
+            }
+            OrgRequest::TaskArchiving => Ok(OrgReply::TaskArchiving {
+                days: self.archive_days.lock().unwrap().unwrap_or(30),
+            }),
+            OrgRequest::SetTaskArchiving { days } => {
+                *self.archive_days.lock().unwrap() = Some(days);
+                Ok(OrgReply::TaskArchiving { days })
             }
             OrgRequest::Stop { target, .. } => {
                 self.stopped.lock().unwrap().push(target);
@@ -1005,6 +1014,19 @@ impl HubApi for FakeHub {
                     task: summary.task.clone(),
                 })
             }
+            TaskRequest::SetArchived { task: id, archived } => {
+                let summary = tasks
+                    .iter_mut()
+                    .find(|summary| summary.task.id == id)
+                    .ok_or_else(|| ApiError::NotFound(format!("task {id}")))?;
+                if archived && !summary.task.status.is_terminal() {
+                    return Err(ApiError::Invalid(format!("task {id} has not ended")));
+                }
+                summary.task.archived_at = archived.then(|| self.when().now);
+                Ok(TaskReply::Task {
+                    task: summary.task.clone(),
+                })
+            }
             TaskRequest::Retry { task: id } => {
                 let summary = tasks
                     .iter_mut()
@@ -1198,6 +1220,7 @@ fn task(id: i64, status: TaskStatus, waiting_reason: Option<&str>) -> TaskSummar
             created_at: Timestamp::from_millis(1_000),
             playbooks: Vec::new(),
             publication_blocker: None,
+            archived_at: None,
         },
         project: "api".to_owned(),
         agent: "Engineer".to_owned(),
@@ -7939,6 +7962,113 @@ async fn space_tasks_view_groups_sorts_newest_first_collapses_done_and_filters()
 
     state.clear_space_task_filter("work");
     assert!(!state.space_task_filter("work").is_active());
+}
+
+#[tokio::test]
+async fn archived_tasks_leave_the_board_and_lists_but_can_be_shown_and_unarchived() {
+    let mut archived = task(1, TaskStatus::Done, None);
+    archived.task.archived_at = Some(Timestamp::from_millis(5));
+    let work = FakeHub::new("Work", Vec::new());
+    work.tasks.lock().expect("lock").extend([
+        archived,
+        task(2, TaskStatus::Done, None),
+        task(3, TaskStatus::Running, None),
+    ]);
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work"]);
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+
+    let done = state
+        .board("work", "api", &when())
+        .into_iter()
+        .find(|column| column.title == "Done")
+        .unwrap();
+    let ids: Vec<TaskId> = done.cards.iter().map(|card| card.id).collect();
+    assert_eq!(ids, vec![TaskId(2)], "archived tasks are off the board");
+    assert_eq!(done.count, 1);
+
+    let view = state.space_tasks_view("work", &when());
+    let section = |view: &crate::SpaceTasksView, group| {
+        view.sections
+            .iter()
+            .find(|section| section.group == group)
+            .cloned()
+    };
+    let shelf = section(&view, TaskGroup::Archived).expect("an Archived section");
+    assert!(shelf.collapsed, "out of the way until asked for");
+    assert_eq!(shelf.total, 1);
+    assert_eq!(section(&view, TaskGroup::Done).unwrap().total, 1);
+    assert!(
+        view.group_counts.contains(&(TaskGroup::Archived, 1)),
+        "its own filter chip"
+    );
+
+    state.set_space_task_status_filter("work", Some(TaskGroup::Archived));
+    let shown = state.space_tasks_view("work", &when());
+    let rows = &section(&shown, TaskGroup::Archived).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, TaskId(1));
+    assert!(rows[0].quiet);
+
+    // Still opens in full.
+    state.apply_task(load_task(&core, "work", TaskId(1)).await);
+    assert!(
+        state
+            .task("work", TaskId(1))
+            .unwrap()
+            .summary
+            .task
+            .is_archived()
+    );
+
+    let restored = core
+        .set_task_archived(Some("work"), "T-0001", false)
+        .await
+        .expect("unarchived");
+    assert!(!restored.is_archived());
+    state.clear_space_task_filter("work");
+    state.apply(refresh(&core).await);
+    let view = state.space_tasks_view("work", &when());
+    assert!(section(&view, TaskGroup::Archived).is_none());
+    assert_eq!(section(&view, TaskGroup::Done).unwrap().total, 2);
+
+    let refused = core.set_task_archived(Some("work"), "T-0003", true).await;
+    assert!(refused.is_err(), "only a finished task is archived");
+}
+
+#[tokio::test]
+async fn settings_offer_archiving_choices_with_off_and_the_hub_value_selected() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work"]);
+    assert!(state.task_archiving_choices("work").is_err(), "loading");
+
+    state.apply_task_archiving("work".into(), core.task_archiving(Some("work")).await);
+    let choices = state.task_archiving_choices("work").unwrap();
+    let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+    assert_eq!(labels, ["Off", "7 days", "14 days", "30 days", "90 days"]);
+    let selected: Vec<u32> = choices
+        .iter()
+        .filter(|choice| choice.selected)
+        .map(|choice| choice.days)
+        .collect();
+    assert_eq!(selected, [30], "the default");
+
+    // A value set elsewhere is shown as its own choice.
+    let set = core.set_task_archiving(Some("work"), 45).await;
+    state.apply_task_archiving("work".into(), set);
+    let choices = state.task_archiving_choices("work").unwrap();
+    let chosen = choices.iter().find(|choice| choice.selected).unwrap();
+    assert_eq!((chosen.days, chosen.label.as_str()), (45, "45 days"));
+    assert_eq!(choices.len(), 6);
+
+    state.apply_task_archiving(
+        "work".into(),
+        core.set_task_archiving(Some("work"), 0).await,
+    );
+    let off = state.task_archiving_choices("work").unwrap();
+    assert!(off[0].selected && off[0].label == "Off");
 }
 
 #[test]

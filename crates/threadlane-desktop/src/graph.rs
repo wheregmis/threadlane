@@ -532,10 +532,11 @@ impl AppState {
                 .tasks
                 .iter()
                 .any(|t| t.project == *project && t.task.status == TaskStatus::WaitingOnYou);
-            let failed = space
-                .tasks
-                .iter()
-                .any(|t| t.project == *project && t.task.status == TaskStatus::Failed);
+            let failed = space.tasks.iter().any(|t| {
+                t.project == *project
+                    && t.task.status == TaskStatus::Failed
+                    && !t.task.is_archived()
+            });
             let active_count = space
                 .tasks
                 .iter()
@@ -602,6 +603,7 @@ impl AppState {
                 t.agent == agent.name
                     && matches_scope(&t.project)
                     && t.task.status == TaskStatus::Failed
+                    && !t.task.is_archived()
             });
             let mode = selected_project
                 .as_deref()
@@ -703,6 +705,7 @@ impl AppState {
                     t.project == "General"
                         && t.agent == agent.name
                         && matches!(t.task.status, TaskStatus::WaitingOnYou | TaskStatus::Failed)
+                        && !t.task.is_archived()
                 });
                 if active_task.is_none() && !waiting_or_failed {
                     continue;
@@ -745,6 +748,7 @@ impl AppState {
                     t.project == *project
                         && t.agent == agent.name
                         && matches!(t.task.status, TaskStatus::WaitingOnYou | TaskStatus::Failed)
+                        && !t.task.is_archived()
                 });
                 // Connect if bound (mode != Off) OR currently has an active/blocked task.
                 let connected = mode.is_some_and(|m| m != Mode::Off)

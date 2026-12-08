@@ -1413,7 +1413,7 @@ pub(crate) async fn named_repositories(
 
 /// A task as the agent sees it, with ids in their short form.
 pub(crate) fn task_json(task: &Task) -> Json {
-    json!({
+    let mut entry = json!({
         "task_id": task.id.to_string(),
         "title": task.title,
         "goal": task.goal,
@@ -1424,7 +1424,16 @@ pub(crate) fn task_json(task: &Task) -> Json {
         "waiting_reason": task.waiting_reason,
         "publication_blocker": task.publication_blocker,
         "result": task.result,
-    })
+    });
+    mark_archived(&mut entry, task);
+    entry
+}
+
+/// Says a task is archived, only when it is, so other entries are unchanged.
+fn mark_archived(entry: &mut Json, task: &Task) {
+    if task.is_archived() {
+        entry["archived"] = json!(true);
+    }
 }
 
 /// The tasks `list_tasks` lists by default besides the unfinished ones.
@@ -1445,7 +1454,7 @@ pub(crate) fn task_line(task: &Task) -> Json {
             Some(summary) => line(summary),
             None => line(&result.to_string()),
         });
-    json!({
+    let mut entry = json!({
         "task_id": task.id.to_string(),
         "title": line(&task.title),
         "status": task.status,
@@ -1455,7 +1464,9 @@ pub(crate) fn task_line(task: &Task) -> Json {
         "waiting_reason": task.waiting_reason.as_deref().map(line),
         "publication_blocker": task.publication_blocker.as_deref().map(line),
         "result": result,
-    })
+    });
+    mark_archived(&mut entry, task);
+    entry
 }
 
 pub(crate) fn invalid(message: &str) -> ToolError {
@@ -2129,6 +2140,7 @@ mod tests {
             result: Some(json!({ "summary": summary, "review": { "feedback": "x" } })),
             created_at: threadlane_core::time::Timestamp::from_millis(0),
             publication_blocker: None,
+            archived_at: None,
             playbooks: vec![],
         };
         let line = task_line(&task);

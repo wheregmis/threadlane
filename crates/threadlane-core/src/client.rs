@@ -286,6 +286,14 @@ pub enum OrgRequest {
     Pacing,
     /// Replaces delivery pacing for the space.
     SetPacing { pacing: crate::model::Pacing },
+    /// Reads after how many days finished tasks are archived. Answered
+    /// with [`OrgReply::TaskArchiving`].
+    TaskArchiving,
+    /// Sets after how many days done, cancelled and failed tasks are
+    /// archived; `0` turns automatic archiving off. Archiving hides a task
+    /// from the board and lists but deletes nothing, and is independent of
+    /// worktree cleanup. Answered with [`OrgReply::TaskArchiving`].
+    SetTaskArchiving { days: u32 },
     /// Stops the target lane, retaining its work and pending events.
     Stop {
         target: LaneTarget,
@@ -518,6 +526,10 @@ pub enum OrgReply {
     /// The current pacing settings.
     Pacing {
         pacing: crate::model::Pacing,
+    },
+    /// After how many days finished tasks are archived; `0` means never.
+    TaskArchiving {
+        days: u32,
     },
     /// A stop or resume was recorded.
     LaneUpdated,
@@ -1451,6 +1463,11 @@ pub enum TaskRequest {
         task: TaskId,
         repositories: Vec<String>,
     },
+    /// Archives a finished task, or unarchives it with `archived: false`.
+    /// An archived task leaves the board and task lists but can still be
+    /// found and opened; nothing is deleted. Unarchiving restarts the
+    /// automatic archiving clock. Setting the state it has changes nothing.
+    SetArchived { task: TaskId, archived: bool },
 }
 
 /// The answer to a [`TaskRequest`].
