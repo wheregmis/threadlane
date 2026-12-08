@@ -22,7 +22,9 @@ use threadlane_core::ids::{DecisionId, RunId};
 use threadlane_core::link::{
     Begin, HubLink, HubMessage, LinkError, PUBLISH_REVISION, Perform, RunAssignment, RunFailure,
 };
-use threadlane_core::model::{BackendKind, EventKind, LaneKind, Lease, MachineReport};
+use threadlane_core::model::{
+    BackendKind, EventKind, LaneKind, Lease, MachineReport, lane_capacity,
+};
 use threadlane_core::runtime::steps::perform;
 use threadlane_core::runtime::steps::runner::{
     AFTER_BACKEND_RUN, AFTER_BACKEND_START, AFTER_CHECKPOINT, AFTER_CLAIM, AFTER_COMMIT,
@@ -197,10 +199,12 @@ impl Runner {
         self.shut_down(lanes).await
     }
 
-    /// Asks for lanes until the hub has none or `max_parallel` are running.
+    /// Asks for lanes until the hub has none or the machine's task limit plus
+    /// its lead slots are running.
     async fn claim(&self, lanes: &mut JoinSet<Result<(), Killed>>) -> Result<(), RunnerError> {
+        // The hub keeps tasks within its limit; the extra lanes are for leads.
         let limit = match self.inner.link.max_parallel().await {
-            Ok(Some(limit)) => limit,
+            Ok(Some(limit)) => lane_capacity(limit),
             Ok(None) => self.inner.config.max_parallel,
             Err(LinkError::Killed(killed)) => return Err(killed.into()),
             Err(_) => self.inner.config.max_parallel,

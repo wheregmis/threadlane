@@ -882,6 +882,22 @@ pub struct Machine {
     pub load: u32,
 }
 
+/// Lanes a machine keeps for leads on top of its task limit, so a message to
+/// a lead is answered while every task slot is busy. A machine whose limit is
+/// 0 runs nothing and keeps none.
+pub const LEAD_SLOTS: u32 = 1;
+
+/// How many lanes a runner may hold at once for a task limit: the limit plus
+/// [`LEAD_SLOTS`], or 0 when the limit is 0.
+#[must_use]
+pub const fn lane_capacity(task_limit: u32) -> u32 {
+    if task_limit == 0 {
+        0
+    } else {
+        task_limit.saturating_add(LEAD_SLOTS)
+    }
+}
+
 /// Input for [`crate::store::MachineStore::register_machine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewMachine {
