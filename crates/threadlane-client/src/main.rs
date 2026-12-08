@@ -323,6 +323,23 @@ enum TaskCommand {
         /// The task, for example T-0001.
         task: String,
     },
+    /// Archive a finished task: it leaves the board and lists but can still
+    /// be found and opened. Nothing is deleted.
+    Archive {
+        /// The space (paired hub name); may be left out if only one is paired.
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The task, for example T-0001.
+        task: String,
+    },
+    /// Put an archived task back on the board and lists.
+    Unarchive {
+        /// The space (paired hub name); may be left out if only one is paired.
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The task, for example T-0001.
+        task: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -751,6 +768,22 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
         } => {
             let task = core.retry_task(space.as_deref(), &task).await?;
             println!("{} is {}", task.id, task.status);
+        }
+        Command::Task {
+            command: TaskCommand::Archive { space, task },
+        } => {
+            let task = core
+                .set_task_archived(space.as_deref(), &task, true)
+                .await?;
+            println!("{} is archived", task.id);
+        }
+        Command::Task {
+            command: TaskCommand::Unarchive { space, task },
+        } => {
+            let task = core
+                .set_task_archived(space.as_deref(), &task, false)
+                .await?;
+            println!("{} is back on the board", task.id);
         }
         Command::Repo {
             command:

@@ -7989,7 +7989,7 @@ async fn archived_tasks_leave_the_board_and_lists_but_can_be_shown_and_unarchive
     assert_eq!(done.count, 1);
 
     let view = state.space_tasks_view("work", &when());
-    let section = |view: &crate::SpaceTasksView, group| {
+    let section = |view: &SpaceTasksView, group| {
         view.sections
             .iter()
             .find(|section| section.group == group)
