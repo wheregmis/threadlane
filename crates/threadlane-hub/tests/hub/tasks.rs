@@ -2317,6 +2317,11 @@ async fn one_agent_can_fill_machine_slots() {
     let lead = hub.link.request_work().await.unwrap().unwrap();
     assert_eq!(lead.lane_id, lease.lane_id);
     assert_eq!(hub.link.request_work().await.unwrap(), None);
+    let machine = threadlane_core::store::MachineStore::machine(&hub.db, lead.machine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.leads, 1, "the machine says a lead is running");
 }
 
 #[tokio::test]

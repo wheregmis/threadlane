@@ -86,8 +86,24 @@ pub struct MachineRow {
     pub backends: Vec<String>,
     /// `gh logged in` or `gh not logged in`.
     pub gh: String,
-    /// `1 of 2 running`.
+    /// `1 of 2 running`, and `2 of 2 running · 1 lead replying` when a lead
+    /// runs in the slot kept for leads.
     pub load: String,
+}
+
+/// Its tasks against its task limit, then any lead runs, which use the slot
+/// kept for leads and so never fill it.
+fn load_label(machine: &Machine) -> String {
+    let tasks = format!(
+        "{} of {} running",
+        machine.running_tasks(),
+        machine.max_parallel
+    );
+    match machine.leads {
+        0 => tasks,
+        1 => format!("{tasks} · 1 lead replying"),
+        leads => format!("{tasks} · {leads} leads replying"),
+    }
 }
 
 /// How the machines screen shows `machine`.
@@ -136,7 +152,7 @@ pub fn machine_row(machine: &Machine, when: &When) -> MachineRow {
         } else {
             "gh not logged in".to_owned()
         },
-        load: format!("{} of {} running", machine.load, machine.max_parallel),
+        load: load_label(machine),
     }
 }
 
@@ -462,7 +478,7 @@ impl AppState {
                 && machine.last_seen.is_some()
                 && machine.max_parallel != 0)
                 .then(|| {
-                    100. * machine.load.min(machine.max_parallel) as f32
+                    100. * machine.running_tasks().min(machine.max_parallel) as f32
                         / machine.max_parallel as f32
                 }),
             accounts: space
