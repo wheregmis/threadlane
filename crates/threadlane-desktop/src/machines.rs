@@ -140,6 +140,49 @@ pub fn machine_row(machine: &Machine, when: &When) -> MachineRow {
     }
 }
 
+/// Why the scheduler will not give `machine` any task, and how to fix it:
+/// an online machine whose report names no coding CLI that is both installed
+/// and logged in. `None` when it has one, is not online, or has not reported
+/// its tools yet.
+#[must_use]
+pub fn login_hint(machine: &Machine) -> Option<String> {
+    if machine.status != MachineStatus::Online
+        || machine
+            .backends
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+        || !usable_backends(&machine.backends).is_empty()
+    {
+        return None;
+    }
+    let restart = if machine.is_hub {
+        "restart Threadlane"
+    } else {
+        "restart the worker"
+    };
+    let installed: Vec<&str> = BackendKind::ALL
+        .iter()
+        .filter(|kind| {
+            machine
+                .backends
+                .get(kind.as_str())
+                .and_then(|value| serde_json::from_value::<Probe>(value.clone()).ok())
+                .is_some_and(|probe| probe.installed)
+        })
+        .map(|kind| kind.as_str())
+        .collect();
+    Some(if installed.is_empty() {
+        format!(
+            "No coding CLI installed, so no tasks run here. Install one on this machine, then {restart}."
+        )
+    } else {
+        format!(
+            "No coding CLI logged in, so no tasks run here. Log in to {} on this machine as the user that runs it, then {restart}.",
+            installed.join(" or ")
+        )
+    })
+}
+
 impl AppState {
     /// Active tasks on local hub runners across paired spaces, regardless of the Inbox filter.
     #[must_use]

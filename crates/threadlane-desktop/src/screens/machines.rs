@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::*;
 use threadlane_core::{ids::MachineId, model::MachineStatus};
 use threadlane_desktop::{
-    Consequence, Destination, EmptyRegion, MachineRun, Part, Reach, When, count_form,
+    Consequence, Destination, EmptyRegion, MachineRun, Part, Reach, When, count_form, login_hint,
 };
 
 use super::{empty, gap_line, link};
@@ -542,6 +542,7 @@ impl Desktop {
                     "Worker"
                 };
                 let platform = machine.capabilities.get("os").and_then(|os| os.as_str());
+                let hint = login_hint(machine);
                 part = part.child(
                     h_flex()
                         .flex_wrap()
@@ -581,7 +582,12 @@ impl Desktop {
                                                     platform.map(|os| meta(os.to_owned(), cx)),
                                                 )
                                                 .children(last_seen.map(|seen| meta(seen, cx))),
-                                        ),
+                                        )
+                                        .children(hint.map(|hint| {
+                                            meta(hint, cx)
+                                                .whitespace_normal()
+                                                .text_color(cx.theme().warning)
+                                        })),
                                 ),
                         )
                         .child(

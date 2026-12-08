@@ -9914,3 +9914,41 @@ fn identical_steps_in_a_row_fold_into_one_with_a_count() {
         ]
     );
 }
+
+#[test]
+fn machines_without_a_logged_in_cli_say_how_to_fix_it() {
+    let mut worker = machine(2, MachineStatus::Online);
+    assert_eq!(login_hint(&worker), None, "nothing reported yet");
+
+    worker.backends = json!({
+        "claude": {"installed": true, "version": "2.1", "logged_in": false, "account_label": null},
+        "codex": {"installed": false, "version": null, "logged_in": false, "account_label": null},
+    });
+    assert_eq!(
+        login_hint(&worker).as_deref(),
+        Some(
+            "No coding CLI logged in, so no tasks run here. Log in to claude on this machine \
+             as the user that runs it, then restart the worker."
+        )
+    );
+
+    worker.backends = json!({
+        "claude": {"installed": false, "version": null, "logged_in": false, "account_label": null},
+    });
+    assert_eq!(
+        login_hint(&worker).as_deref(),
+        Some(
+            "No coding CLI installed, so no tasks run here. Install one on this machine, \
+             then restart the worker."
+        )
+    );
+
+    worker.status = MachineStatus::Offline;
+    assert_eq!(login_hint(&worker), None, "offline machines say so already");
+
+    worker.status = MachineStatus::Online;
+    worker.backends = json!({
+        "claude": {"installed": true, "version": "2.1", "logged_in": true, "account_label": null},
+    });
+    assert_eq!(login_hint(&worker), None);
+}
