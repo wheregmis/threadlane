@@ -30,8 +30,8 @@ use threadlane_core::ids::{RepositoryId, TaskId};
 use threadlane_core::model::Repository;
 use threadlane_core::workspace::{
     DiffFileStat, DiffPreview, MAX_START_PATCH, MergeCheck, PublishPreview, ReviewCheckout,
-    ReviewRevision, StartPatch, WorkspaceCounts, WorkspaceError, WorkspaceRemoval, Workspaces,
-    task_branch, valid_branch_name, valid_commit_id, valid_repository_name,
+    ReviewRevision, SavedRemoval, StartPatch, WorkspaceCounts, WorkspaceError, WorkspaceRemoval,
+    Workspaces, task_branch, valid_branch_name, valid_commit_id, valid_repository_name,
 };
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -1218,6 +1218,38 @@ impl Workspaces for GitWorkspaces {
         self.remove_locked(removal).await
     }
 
+    async fn remove_saved(&self, removal: &WorkspaceRemoval) -> SavedRemoval {
+        let _repos = self.lock_removal(removal).await;
+        let names: Vec<&str> = removal
+            .repositories
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let mut kept = Vec::new();
+        let mut tasks = Vec::new();
+        for &task in &removal.tasks {
+            match unsaved_work(&self.task_dir(task), &names).await {
+                Ok(None) => tasks.push(task),
+                Ok(Some(reason)) => kept.push((task, reason)),
+                Err(error) => kept.push((task, format!("they could not be checked: {error}"))),
+            }
+        }
+        // A kept worktree still needs its clone's git directory.
+        let clones = if kept.is_empty() {
+            removal.clones.clone()
+        } else {
+            Vec::new()
+        };
+        let leftovers = self
+            .remove_locked(&WorkspaceRemoval {
+                tasks,
+                repositories: removal.repositories.clone(),
+                clones,
+            })
+            .await;
+        SavedRemoval { kept, leftovers }
+    }
+
     async fn remove_finished(
         &self,
         task: TaskId,
@@ -1233,7 +1265,11 @@ impl Workspaces for GitWorkspaces {
         };
         let _repos = self.lock_removal(&removal).await;
         let dir = self.task_dir(task);
-        if let Some(reason) = unsaved_work(&dir, repositories).await? {
+        let names: Vec<&str> = repositories
+            .iter()
+            .map(|repository| repository.name.as_str())
+            .collect();
+        if let Some(reason) = unsaved_work(&dir, &names).await? {
             return Ok(Some(reason));
         }
         match self.remove_locked(&removal).await.as_slice() {
@@ -1388,11 +1424,8 @@ async fn checked_dir(root: &Path, path: &Path) -> Result<bool, WorkspaceError> {
 
 /// What in the task's directory, review rounds included, would be lost if it
 /// were removed: uncommitted changes, a commit on no remote branch, or a
-/// directory that is not one of `repositories`' worktrees.
-async fn unsaved_work(
-    dir: &Path,
-    repositories: &[Repository],
-) -> Result<Option<String>, WorkspaceError> {
+/// directory that is not a worktree of one of the repositories `names`.
+async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, WorkspaceError> {
     let mut sets = vec![dir.to_path_buf()];
     let mut index = 0;
     while let Some(set) = sets.get(index).cloned() {
@@ -1415,9 +1448,9 @@ async fn unsaved_work(
                 .map_err(|error| io_error("checking", &path, &error))?
                 .is_dir();
             let marker = |suffix: &str| {
-                repositories
+                names
                     .iter()
-                    .any(|repository| name == format!(".{}.{suffix}", repository.name).as_str())
+                    .any(|repository| name == format!(".{repository}.{suffix}").as_str())
             };
             if !is_dir && (marker("ready") || marker("checkpoint")) {
                 continue;
@@ -1435,9 +1468,7 @@ async fn unsaved_work(
                 }
                 continue;
             }
-            let known = repositories
-                .iter()
-                .any(|repository| name == repository.name.as_str());
+            let known = names.iter().any(|repository| name == *repository);
             // Without its `.git` file, git would look in a parent directory.
             if !known || !is_dir || !path.join(".git").is_file() {
                 return Ok(Some(format!("{} is not a known worktree", path.display())));
