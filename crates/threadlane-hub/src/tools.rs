@@ -615,13 +615,18 @@ impl HubTools {
     /// the review round whose Reviewer failed so, on another agent if it
     /// names one.
     async fn retry_task(&self, context: &ToolContext, arguments: &Json) -> Result<Json, ToolError> {
-        let object = fields(arguments, &["task_id", "agent"])?;
+        let object = fields(arguments, &["task_id", "agent", "backend"])?;
         let task = self
             .project_task(
                 context,
                 object.get("task_id").ok_or_else(|| missing("task_id"))?,
             )
             .await?;
+        if let Some(backend) = text_field(object, "backend")? {
+            return self
+                .move_task_backend(context, arguments, &task, backend)
+                .await;
+        }
         let named = text_field(object, "agent")?;
         let (agent, name) = match named {
             Some(name) => (
@@ -713,6 +718,53 @@ impl HubTools {
             .map_err(tool_error)?;
         self.waker.wake(WakeTarget::Lane(retried.lane_id));
         Ok(task_json(&retried))
+    }
+
+    /// The lead moves a queued task paused at its agent's usage limit to
+    /// another backend, once you agreed, so it can finish now (#845).
+    async fn move_task_backend(
+        &self,
+        context: &ToolContext,
+        arguments: &Json,
+        task: &Task,
+        backend: &str,
+    ) -> Result<Json, ToolError> {
+        if arguments.get("agent").is_some() {
+            return Err(ToolError::InvalidArguments(
+                "name either an agent or a backend, not both".to_owned(),
+            ));
+        }
+        let backend: BackendKind = backend.parse().map_err(|_| {
+            ToolError::InvalidArguments(format!(
+                "unknown backend {backend:?}; use one of {}",
+                BackendKind::ALL
+                    .iter()
+                    .map(|kind| kind.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
+        if task.status != TaskStatus::Queued {
+            return Err(ToolError::InvalidArguments(format!(
+                "{} is {}; only a queued task paused at a usage limit can move to another backend",
+                task.id, task.status
+            )));
+        }
+        let run = self.run(context).await?;
+        let moved = self
+            .db
+            .lead_move_task_backend(
+                &context.lease,
+                task.id,
+                backend,
+                &effect_key(context, &run, RETRY_TASK, arguments),
+                self.clock.now(),
+            )
+            .await
+            .map_err(tool_error)?;
+        self.waker.wake(WakeTarget::Lane(moved.lane_id));
+        self.waker.wake(WakeTarget::Runners);
+        Ok(task_json(&moved))
     }
 
     async fn cancel_task(
@@ -1683,7 +1735,10 @@ fn task_definitions() -> Vec<ToolDefinition> {
              review again. Name another agent to reassign the task or the review, or none once \
              the agent is fixed. The tasks waiting for it stay blocked until it is done. Naming \
              an agent also reassigns a queued task that has not started, such as one blocked \
-             because its agent's model account is at its usage limit.",
+             because its agent's model account is at its usage limit. Name a backend instead, \
+             only after the user agreed, to move a queued task paused at a usage limit, even \
+             one that has started, to that backend: it keeps its agent and its work and \
+             continues there in a new session.",
             Tier::Local,
             json!({
                 "type": "object",
@@ -1692,6 +1747,11 @@ fn task_definitions() -> Vec<ToolDefinition> {
                     "agent": {
                         "type": "string",
                         "description": "Exact name of an enabled project agent to run it, or review it, instead."
+                    },
+                    "backend": {
+                        "type": "string",
+                        "enum": ["claude", "codex", "antigravity", "opencode"],
+                        "description": "Backend to move a task paused at a usage limit to, once the user agreed."
                     }
                 },
                 "required": ["task_id"],

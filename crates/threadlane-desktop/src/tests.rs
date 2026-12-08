@@ -2002,7 +2002,8 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
             status,
             outcome,
             rationale: None,
-            error: (status == RunStatus::Failed).then(|| "usage limit".to_owned()),
+            error: (status == RunStatus::Failed)
+                .then(|| "the account reached its usage limit".to_owned()),
             started_at: Timestamp::from_millis(started),
             ended_at: Some(Timestamp::from_millis(ended)),
         },
@@ -2076,7 +2077,8 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
         moments,
         [
             "00:00 Created: Task 7. Requested by you.",
-            "00:01 Engineer on linux-box with claude: worked for 1 min, failed: usage limit",
+            // A usage limit pauses the task; only the run stopped (#845).
+            "00:01 Engineer on linux-box with claude: worked for 1 min, paused at the model account's usage limit; its work is kept",
             "00:02 Engineer on linux-box with claude: worked for 29 min, stopped to ask you",
             "00:03 Asked D-0003: Question 3?",
             "00:05 You answered D-0003: approve with the note \"draft\"",

@@ -17,6 +17,10 @@ use crate::{AppState, Destination, When, count_form, duration, format_count, pro
 /// (`threadlane-store`'s `BLOCKED_REASON`, Plan.md §5.3).
 const BLOCKED: &str = "blocked";
 
+/// The `error` of a run that stopped at its account's usage limit
+/// (`threadlane-store`'s `USAGE_LIMIT_ERROR`, Plan.md §5.3).
+const USAGE_LIMIT_STOP: &str = "the account reached its usage limit";
+
 /// One column of the board.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
@@ -1710,6 +1714,13 @@ fn task_moments(
                     }
                     (RunStatus::Committed, _) => "ended quietly".to_owned(),
                     (RunStatus::Stopped, _) => "stopped by you".to_owned(),
+                    // The task waits for the reset or another backend,
+                    // keeping its work (#845); only the run stopped.
+                    (RunStatus::Failed, _)
+                        if run_summary.error.as_deref() == Some(USAGE_LIMIT_STOP) =>
+                    {
+                        "paused at the model account's usage limit; its work is kept".to_owned()
+                    }
                     (RunStatus::Failed, _) => format!(
                         "failed: {}",
                         run_summary.error.as_deref().unwrap_or("no reason given")

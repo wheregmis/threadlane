@@ -695,11 +695,22 @@ impl LocalLink {
                 (agent_id, binding, Some(task))
             }
         };
-        let agent = db
+        let mut agent = db
             .agent(agent_id)
             .await
             .map_err(link_error)?
             .ok_or_else(|| LinkError::Rejected(format!("agent {agent_id} not found")))?;
+        // A task the lead moved to another backend at a usage limit runs
+        // only there; its review runs on the Reviewer's own (#845).
+        if reviewer.is_none()
+            && let Some(task) = &task
+            && let Some(moved) = db
+                .task_backend_override(task.id)
+                .await
+                .map_err(link_error)?
+        {
+            agent.backends = vec![moved];
+        }
         Ok((agent, binding, task))
     }
 

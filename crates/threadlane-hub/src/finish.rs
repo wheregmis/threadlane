@@ -11,7 +11,7 @@ use threadlane_core::model::{
 use threadlane_core::runtime::{WakeTarget, Waker};
 use threadlane_core::store::{DecisionStore, LeadReply, OutboxStore, SessionStore};
 
-use crate::error::link_error;
+use crate::error::{HubError, link_error};
 use crate::link::LocalLink;
 use crate::tools::{CLIENT_CHANNEL, STAY_SILENT, silent_reason};
 
@@ -251,6 +251,17 @@ impl LocalLink {
             db.hold_lane_task(lease.lane_id, &crate::accounts::usage_limit_reason(until))
                 .await
                 .map_err(link_error)?;
+        }
+        if *failure == RunFailure::UsageLimit {
+            // The lead may offer you another backend for the paused task (#845).
+            match self.core.offer_backend_switches().await {
+                Ok(()) => {}
+                Err(HubError::Killed(killed)) => return Err(killed.into()),
+                // The sweep tries again on its next pass.
+                Err(error) => {
+                    tracing::warn!(%error, "could not offer a paused task another backend");
+                }
+            }
         }
         if !failed.dead.is_empty() {
             // A notice was queued, or a failure event reached a lead lane.
