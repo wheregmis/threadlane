@@ -216,6 +216,10 @@ three by default), and `0` keeps them all. To keep ended tasks' worktrees
 around for a while to look at, set `worktree_retention_days` (`0` by default:
 removed at the next sweep). Task pruning by age or count also waits out the
 retention for a task with repositories, since pruning removes its worktrees.
+Neither ever removes a worktree with uncommitted changes (untracked files
+included) or a commit on no remote branch: it is kept, and you get one notice
+naming the task and why. A pruned task's kept worktrees stay until you delete
+them yourself.
 
 When the disk holding the worktrees has less than `low_disk_space_mb` free
 (5120 by default, `0` never checks), you get one notice, ended tasks'

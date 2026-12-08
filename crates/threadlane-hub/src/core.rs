@@ -12,13 +12,13 @@ use threadlane_core::client::{HubApi, TaskPullRequest};
 use threadlane_core::github::{GithubSource, PullRequestFile};
 use threadlane_core::ids::{LaneId, MachineId, ProjectId, SessionId, TaskId};
 use threadlane_core::link::HubLink;
-use threadlane_core::model::RunStatus;
+use threadlane_core::model::{NewOutboxMessage, OutboxKind, RunStatus, Urgency};
 use threadlane_core::runtime::{StepHook, WakeTarget, Waker};
 use threadlane_core::store::OutboxStore;
 use threadlane_core::store::{InboxStore, MachineStore, OrgStore, SessionStore, TaskStore};
 use threadlane_core::time::{Clock, Timestamp};
 use threadlane_core::tools::ToolRegistry;
-use threadlane_core::workspace::{WorkspaceRemoval, Workspaces, task_ref};
+use threadlane_core::workspace::{SavedRemoval, WorkspaceRemoval, Workspaces, task_ref};
 use threadlane_runner::GitWorkspaces;
 use threadlane_runner::disk::format_bytes;
 use threadlane_store::{HubDb, TaskPruningPolicy, TaskPruningReport};
@@ -31,7 +31,7 @@ use crate::handler::ClientApi;
 use crate::link::LocalLink;
 use crate::pairing::HubGate;
 use crate::settings::HubSettings;
-use crate::tools::HubTools;
+use crate::tools::{CLIENT_CHANNEL, HubTools};
 use crate::wake::WakeHub;
 
 #[derive(Debug, Clone)]
@@ -383,6 +383,33 @@ impl HubCore {
             .ok_or(HubError::NoHubMachine)
     }
 
+    /// Tells the owner, once per task, that its worktrees were kept rather
+    /// than removed because of unsaved work. The key makes a later sweep
+    /// that keeps them again send nothing. Like the disk notice, a failure
+    /// to queue it does not hold up the cleanup.
+    async fn notice_kept_worktrees(&self, task: TaskId, text: &str, now: Timestamp) {
+        let message = NewOutboxMessage {
+            project_id: None,
+            lane_id: None,
+            session_id: None,
+            run_id: None,
+            tool_call_id: Some(kept_worktrees_key(task)),
+            kind: OutboxKind::SystemNotice,
+            decision_id: None,
+            channel: CLIENT_CHANNEL.to_owned(),
+            body: json!({ "text": text }),
+            urgency: Urgency::High,
+            not_before: None,
+            created_at: now,
+        };
+        match self.inner.db.enqueue(&message).await {
+            Ok(_) => self.inner.wake.wake(WakeTarget::Dispatcher),
+            Err(error) => {
+                tracing::warn!(%task, %error, "could not queue the kept worktrees notice")
+            }
+        }
+    }
+
     /// Removes the worktrees of ended tasks with no active run once nothing
     /// in them would be lost (see [`Workspaces::remove_finished`]). A task
     /// whose worktrees were kept is checked again after `worktree_cleanup`,
@@ -451,6 +478,17 @@ impl HubCore {
                 Ok(Some(reason)) => {
                     inner.kept_worktrees.lock().await.insert(id, now);
                     tracing::info!(task = %task.id, %reason, "kept an ended task's worktrees");
+                    self.notice_kept_worktrees(
+                        task.id,
+                        &format!(
+                            "Kept the worktrees of ended task {} instead of removing them: \
+                             {reason}. Commit and push that work, or discard it; they are removed \
+                             on a later cleanup once nothing in them would be lost.",
+                            task.id
+                        ),
+                        now,
+                    )
+                    .await;
                 }
                 Err(error) => {
                     inner.kept_worktrees.lock().await.insert(id, now);
@@ -489,7 +527,29 @@ impl HubCore {
         {
             let _removal = self.inner.project_removal.lock().await;
             for removal in &report.workspace_removals {
-                let leftovers = files.remove(removal).await;
+                // The task's records are gone, but unsaved work in its
+                // worktrees is never deleted with them.
+                let SavedRemoval { kept, leftovers } = files.remove_saved(removal).await;
+                for (task, reason) in kept {
+                    tracing::warn!(%task, %reason, "kept a pruned task's worktrees");
+                    let dir = self
+                        .inner
+                        .workspaces
+                        .as_ref()
+                        .map(|root| root.join("worktrees").join(task.to_string()));
+                    let place =
+                        dir.map_or_else(String::new, |dir| format!(" in {}", dir.display()));
+                    self.notice_kept_worktrees(
+                        task,
+                        &format!(
+                            "Task {task} was pruned, but its worktrees{place} were kept: {reason}. \
+                             Nothing removes them now. Save that work (its branch stays in the \
+                             repository), then delete the folder yourself."
+                        ),
+                        now,
+                    )
+                    .await;
+                }
                 if !leftovers.is_empty() {
                     tracing::warn!(?removal.tasks, ?leftovers, "leftover workspace files after task prune");
                 }
@@ -661,4 +721,11 @@ impl HubCore {
             }
         }
     }
+}
+
+/// The outbox key of the one notice that task `task`'s worktrees were kept
+/// for unsaved work.
+#[must_use]
+pub fn kept_worktrees_key(task: TaskId) -> String {
+    format!("system:worktree-kept:{task}")
 }
