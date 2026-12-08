@@ -1,6 +1,7 @@
 //! Disk space for task worktrees (#803): ended tasks' worktrees are kept
 //! for their retention, then removed; a disk low on space is reported once
-//! per change and removes them without waiting.
+//! per change and removes them without waiting. Neither ever removes
+//! unsaved work (T-0765).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,10 @@ use threadlane_core::client::{TaskReply, TaskRequest};
 use threadlane_core::model::{NewRepository, OutboxKind, Task};
 use threadlane_core::runtime::NoHooks;
 use threadlane_core::store::{OrgStore, TaskStore};
+use threadlane_core::workspace::Workspaces;
 use threadlane_hub::{DiskSpace, HubCore, HubSettings};
+use threadlane_runner::GitWorkspaces;
+use threadlane_testkit::git::{bare_repository, git};
 
 use crate::common::TestHub;
 
@@ -309,4 +313,209 @@ async fn a_restart_with_the_disk_check_off_forgets_a_low_disk() {
         "pruning keeps the retention: the disk is not checked"
     );
     assert!(work.is_dir());
+}
+
+/// A cancelled task of a real repository with a real worktree on its
+/// branch, set up as a run would (T-0765).
+async fn ended_task_with_worktree(
+    hub: &TestHub,
+    root: &Path,
+    remotes: &Path,
+    request: &str,
+) -> (Task, PathBuf) {
+    hub.dreaming_off(None).await;
+    let general = hub.general().await;
+    let repository = match hub
+        .db
+        .repositories(general.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|repository| repository.name == "app")
+    {
+        Some(repository) => repository,
+        None => hub
+            .db
+            .create_repository(&NewRepository {
+                project_id: general.id,
+                name: "app".to_owned(),
+                remote_url: bare_repository(remotes, "app").display().to_string(),
+                default_branch: "main".to_owned(),
+                protected_branches: Vec::new(),
+            })
+            .await
+            .unwrap(),
+    };
+    let TaskReply::Task { task } = hub
+        .api
+        .tasks(TaskRequest::Create {
+            project: None,
+            title: "Fix the page".into(),
+            goal: "The page loads.".into(),
+            agent: "Lead".into(),
+            repositories: vec!["app".into()],
+            depends_on: Vec::new(),
+            playbooks: Vec::new(),
+            team: false,
+            client_request_id: request.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a task");
+    };
+    let path = GitWorkspaces::new(root.to_path_buf())
+        .prepare(task.id, std::slice::from_ref(&repository))
+        .await
+        .unwrap()
+        .remove(0);
+    hub.api
+        .tasks(TaskRequest::Cancel { task: task.id })
+        .await
+        .unwrap();
+    (task, path)
+}
+
+/// Commits everything in the worktree `path` and pushes its branch.
+fn push(path: &Path) {
+    git(path, &["add", "--all"]);
+    git(
+        path,
+        &[
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "Save",
+        ],
+    );
+    git(path, &["push", "--quiet", "origin", "HEAD"]);
+}
+
+/// The texts of the kept-worktree notices sent so far.
+async fn kept_notices(hub: &TestHub) -> Vec<String> {
+    while hub.core.dispatch_once().await.unwrap() > 0 {}
+    hub.feed()
+        .await
+        .into_iter()
+        .filter(|item| item.message.kind == OutboxKind::SystemNotice)
+        .filter(|item| {
+            item.message
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|key| key.starts_with("system:worktree-kept:"))
+        })
+        .map(|item| item.message.body["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// T-0765: pruning an ended task never deletes unsaved work in its
+/// worktrees: a clean, pushed one goes with the task; dirty, untracked
+/// and unpushed ones stay, each with one notice naming the task and why.
+#[tokio::test]
+async fn pruning_a_task_keeps_worktrees_with_unsaved_work_and_says_so_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspaces");
+    let remotes = dir.path().join("remotes");
+    let free = Arc::new(AtomicU64::new(100 * GB));
+    let settings = HubSettings {
+        // Only the pruning path removes worktrees here.
+        worktree_cleanup: None,
+        max_terminal_tasks_per_project: Some(0),
+        ..HubSettings::default()
+    };
+    let hub = hub(settings, &root, &free).await;
+
+    let (clean, clean_path) = ended_task_with_worktree(&hub, &root, &remotes, "clean").await;
+    push(&clean_path);
+    let (dirty, dirty_path) = ended_task_with_worktree(&hub, &root, &remotes, "dirty").await;
+    push(&dirty_path);
+    std::fs::write(dirty_path.join("README.md"), "edited, not committed").unwrap();
+    let (untracked, untracked_path) =
+        ended_task_with_worktree(&hub, &root, &remotes, "untracked").await;
+    push(&untracked_path);
+    std::fs::write(untracked_path.join("notes.txt"), "never added").unwrap();
+    let (unpushed, unpushed_path) =
+        ended_task_with_worktree(&hub, &root, &remotes, "unpushed").await;
+    std::fs::write(unpushed_path.join("fix.txt"), "committed only").unwrap();
+    git(&unpushed_path, &["add", "--all"]);
+    git(
+        &unpushed_path,
+        &["commit", "--quiet", "--no-verify", "-m", "Fix"],
+    );
+
+    hub.core.sweep_once().await.unwrap();
+    for task in [&clean, &dirty, &untracked, &unpushed] {
+        assert!(
+            hub.db.task(task.id).await.unwrap().is_none(),
+            "{} pruned",
+            task.id
+        );
+    }
+    assert!(!clean_path.exists(), "nothing to lose, so it goes");
+    assert_eq!(
+        std::fs::read_to_string(dirty_path.join("README.md")).unwrap(),
+        "edited, not committed"
+    );
+    assert!(untracked_path.join("notes.txt").is_file());
+    assert!(unpushed_path.join("fix.txt").is_file());
+
+    hub.core.sweep_once().await.unwrap();
+    hub.clock.advance(DAY);
+    hub.core.sweep_once().await.unwrap();
+    let notices = kept_notices(&hub).await;
+    assert_eq!(notices.len(), 3, "one per kept task: {notices:?}");
+    for (task, reason) in [
+        (&dirty, "uncommitted changes"),
+        (&untracked, "uncommitted changes"),
+        (&unpushed, "commits on no remote branch"),
+    ] {
+        let id = task.id.to_string();
+        let notice = notices
+            .iter()
+            .find(|notice| notice.contains(&id))
+            .unwrap_or_else(|| panic!("no notice for {id}: {notices:?}"));
+        assert!(notice.contains(reason), "{notice}");
+        assert!(notice.contains("was pruned"), "{notice}");
+    }
+    assert!(
+        !notices
+            .iter()
+            .any(|notice| notice.contains(&clean.id.to_string())),
+        "{notices:?}"
+    );
+}
+
+/// T-0765: the cleanup of ended tasks' worktrees keeps one with unsaved
+/// work, tells the owner once however often it checks again, and removes
+/// it once the work is saved.
+#[tokio::test]
+async fn an_ended_tasks_unsaved_worktree_is_kept_with_one_notice_until_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspaces");
+    let remotes = dir.path().join("remotes");
+    let free = Arc::new(AtomicU64::new(100 * GB));
+    let settings = HubSettings {
+        worktree_cleanup: Some(DAY),
+        ..HubSettings::default()
+    };
+    let hub = hub(settings, &root, &free).await;
+    let (task, path) = ended_task_with_worktree(&hub, &root, &remotes, "kept").await;
+    std::fs::write(path.join("work.txt"), "half done").unwrap();
+
+    for _ in 0..3 {
+        hub.core.sweep_once().await.unwrap();
+        assert!(path.join("work.txt").is_file());
+        hub.clock.advance(DAY + Duration::from_secs(1));
+    }
+    let notices = kept_notices(&hub).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&task.id.to_string()), "{}", notices[0]);
+    assert!(notices[0].contains("uncommitted changes"), "{}", notices[0]);
+
+    push(&path);
+    hub.core.sweep_once().await.unwrap();
+    assert!(!path.exists(), "removed once nothing would be lost");
+    assert_eq!(kept_notices(&hub).await.len(), 1);
 }

@@ -427,6 +427,46 @@ async fn repositories_are_registered_per_project_and_a_remote_only_once_in_the_s
 }
 
 #[tokio::test]
+async fn a_repository_registered_on_the_wrong_branch_can_be_moved_to_another() {
+    let hub = TestHub::start().await;
+    let Ok(OrgReply::Repository { repository }) = org(
+        &hub,
+        OrgRequest::AddRepository {
+            project: None,
+            name: "app".into(),
+            remote_url: "git@example.com:me/app.git".into(),
+            default_branch: Some("v2".into()),
+        },
+    )
+    .await
+    else {
+        panic!("registered");
+    };
+    let set = |name: &str, branch: &str| OrgRequest::SetRepositoryBranch {
+        project: None,
+        name: name.into(),
+        default_branch: branch.into(),
+    };
+
+    let Ok(OrgReply::Repository { repository: moved }) = org(&hub, set("app", "main")).await else {
+        panic!("moved");
+    };
+    assert_eq!(moved.id, repository.id);
+    assert_eq!(moved.default_branch, "main");
+    let Ok(OrgReply::Repositories { repositories }) =
+        org(&hub, OrgRequest::Repositories { project: None }).await
+    else {
+        panic!("listed");
+    };
+    assert_eq!(repositories, vec![moved]);
+
+    for (name, branch) in [("app", "--orphan"), ("app", " "), ("nope", "main")] {
+        let refused = org(&hub, set(name, branch)).await;
+        assert!(matches!(refused, Err(ApiError::Invalid(_))), "{refused:?}");
+    }
+}
+
+#[tokio::test]
 async fn legacy_agent_limit_points_to_machine_configuration() {
     let hub = TestHub::start().await;
     let result = org(

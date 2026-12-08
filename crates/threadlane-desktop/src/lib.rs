@@ -81,8 +81,9 @@ pub use graph::{
     TopologyNode, TopologyNodeKind, build_task_dag,
 };
 pub use machines::{
-    MachineDetail, MachineHistory, MachineRow, MachineRun, ProviderUsage, load_machine_history,
-    login_hint, machine_row,
+    MachineDetail, MachineHistory, MachineRow, MachineRun, MachineUsage, ProviderUsage,
+    USAGE_STALE_AFTER, UsageSource, load_machine_history, login_hint, machine_row, provider_name,
+    usage_age, usage_is_stale,
 };
 pub use memory::{
     LeadKnows, MemoryChange, MemoryGroup, MemoryLoad, MemoryRow, MemoryVersionRow, change_memory,
@@ -355,6 +356,15 @@ impl Space {
         self.machines
             .iter()
             .filter(|machine| machine.status == MachineStatus::Online)
+            .count()
+    }
+
+    /// Machines that are still members: every one but the revoked.
+    #[must_use]
+    pub fn machine_total(&self) -> usize {
+        self.machines
+            .iter()
+            .filter(|machine| machine.status != MachineStatus::Revoked)
             .count()
     }
 
