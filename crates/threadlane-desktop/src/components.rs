@@ -27,8 +27,8 @@ use crate::Desktop;
 use crate::icons::AppIcon;
 use crate::tokens::{
     BADGE_RADIUS, BAR_HEIGHT, CONTROL_HEIGHT, DOT_SIZE, ICON_BUTTON_RADIUS, MD, ROW_HEIGHT,
-    SCROLLBAR_GUTTER, SM, SMALL_CONTROL_HEIGHT, Status, TABULAR, TYPE_BODY, TYPE_META,
-    TYPE_PAGE_TITLE, TYPE_SECTION, XS, XXL, XXS,
+    SCROLLBAR_GUTTER, SM, SMALL_CONTROL_HEIGHT, Status, TABULAR, TITLE_LEADING, TYPE_BODY,
+    TYPE_META, TYPE_PAGE_TITLE, TYPE_SECTION, XS, XXL, XXS,
 };
 
 /// Standard push button. Inherits the active theme's corner radius.
@@ -148,6 +148,7 @@ pub(super) fn page_header(
                     div()
                         .min_w_0()
                         .text_size(TYPE_PAGE_TITLE)
+                        .line_height(TITLE_LEADING)
                         .font_weight(FontWeight::BOLD)
                         .child(title.into()),
                 )

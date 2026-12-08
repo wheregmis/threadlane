@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::{Theme, scroll::Scrollbar};
-use gpui_kit::{FontFeatures, Hsla, Pixels, Rems, px, rems, rgb};
+use gpui_kit::{DefiniteLength, FontFeatures, Hsla, Pixels, Rems, px, relative, rems, rgb};
 use threadlane_core::model::MachineStatus;
 
 /// Xxs in logical pixels.
@@ -40,18 +40,25 @@ pub(super) const BADGE_RADIUS: Pixels = px(5.);
 /// Key radius in logical pixels.
 pub(super) const KEY_RADIUS: Pixels = px(4.);
 
+// The type scale is the classic one (12, 14, 16, 18, 21, 28): each step is
+// far enough from its neighbours to read as a different level, and the page
+// title stands clear of every section under it.
+
 /// Type meta in rems (12px at 16px base).
 pub(super) const TYPE_META: Rems = rems(0.75);
 /// Type body in rems (14px at 16px base).
 pub(super) const TYPE_BODY: Rems = rems(0.875);
 /// Type section in rems (16px at 16px base).
 pub(super) const TYPE_SECTION: Rems = rems(1.0);
-/// Type emphasis in rems (17px at 16px base).
-pub(super) const TYPE_EMPHASIS: Rems = rems(1.0625);
-/// Type title in rems (20px at 16px base).
-pub(super) const TYPE_TITLE: Rems = rems(1.25);
-/// Page title in rems (24px at 16px base): one per screen, above everything else.
-pub(super) const TYPE_PAGE_TITLE: Rems = rems(1.5);
+/// Type emphasis in rems (18px at 16px base).
+pub(super) const TYPE_EMPHASIS: Rems = rems(1.125);
+/// Type title in rems (21px at 16px base).
+pub(super) const TYPE_TITLE: Rems = rems(1.3125);
+/// Page title in rems (28px at 16px base): one per screen, above everything else.
+pub(super) const TYPE_PAGE_TITLE: Rems = rems(1.75);
+/// Leading for titles: display sizes set solid enough that a title that
+/// wraps still reads as one line of thought, not two paragraphs.
+pub(super) const TITLE_LEADING: DefiniteLength = relative(1.2);
 
 /// Control height in logical pixels.
 pub(super) const CONTROL_HEIGHT: Pixels = px(32.);

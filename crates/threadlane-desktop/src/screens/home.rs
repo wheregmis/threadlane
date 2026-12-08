@@ -98,7 +98,7 @@ impl Desktop {
             window.rem_size(),
             self.sidebar_collapsed,
             self.sidebar_width,
-        ) && pending > 0;
+        ) && pending > 1;
         // One page, most urgent first: what needs you, then what runs, what
         // failed and what was said since.
         let content = v_flex()
@@ -234,9 +234,8 @@ impl Desktop {
         if banners.is_empty() && gaps.is_empty() && queued_decisions.is_empty() {
             return needs.child(meta("No decisions or blockers in the spaces shown.", cx));
         }
-        if !queued_decisions.is_empty() {
-            needs = needs.child(section("Needs you").children(count(queued_decisions.len(), cx)));
-        }
+        // The page title already counts what needs you, so the queue carries
+        // no heading of its own.
         needs = needs.children(banners);
         for (space, gap) in &gaps {
             needs = needs.child(gap_line(gap, "decisions", space, cx));
@@ -286,20 +285,7 @@ impl Desktop {
                     })),
                 );
             }
-            // A previewed card's number keys are off: say how to turn them on.
-            let active_card = active_card.map(|card| {
-                if previewing {
-                    v_flex()
-                        .gap(XS)
-                        .child(meta(
-                            "Click an option, or press j to use the number keys.",
-                            cx,
-                        ))
-                        .child(card)
-                } else {
-                    card
-                }
-            });
+            let active_card = active_card.map(|card| previewed(card, previewing, cx));
             let detail = active_card.unwrap_or_else(|| {
                 crate::components::empty_state(
                     "Select a decision to review its details and options.",
@@ -316,6 +302,12 @@ impl Desktop {
                     .child(queue_list)
                     .child(v_flex().flex_1().min_w_0().child(detail)),
             );
+        }
+        // One question has nothing to pick between: show it, not a row that
+        // has to be opened first.
+        if let [queued] = queued_decisions.as_slice() {
+            let previewing = current.is_none();
+            return needs.child(previewed(self.decision(queued, when, cx), previewing, cx));
         }
         for (index, queued) in queued_decisions.iter().enumerate() {
             if AppState::later_starts(&queued_decisions, index) {
@@ -830,6 +822,20 @@ fn disclosure(open: bool, time: String, cx: &App) -> Div {
         .small()
         .text_color(cx.theme().muted_foreground),
     )
+}
+
+/// A previewed card's number keys are off: say how to turn them on.
+fn previewed(card: Div, previewing: bool, cx: &App) -> Div {
+    if !previewing {
+        return card;
+    }
+    v_flex()
+        .gap(XS)
+        .child(meta(
+            "Click an option, or press j to use the number keys.",
+            cx,
+        ))
+        .child(card)
 }
 
 fn inbox_row(
