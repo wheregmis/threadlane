@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use serde_json::Value as Json;
-use threadlane_core::ids::{AgentId, BindingId, LaneId, ProjectId, TaskId};
+use threadlane_core::ids::{AgentId, BindingId, LaneId, ProjectId, RepositoryId, TaskId};
 use threadlane_core::model::{
     Agent, Binding, LaneKind, Mode, NewAgent, NewBinding, NewProject, NewRepository, Project,
     Repository, SpaceSettings,
@@ -404,6 +404,27 @@ impl OrgStore for HubDb {
             decode_repository,
         )
         .await
+    }
+
+    async fn set_repository_branch(
+        &self,
+        id: RepositoryId,
+        default_branch: &str,
+    ) -> StoreResult<Repository> {
+        let tx = self.db.begin().await?;
+        let updated = query_opt(
+            tx.conn(),
+            &format!(
+                "UPDATE repositories SET default_branch = ?2 WHERE id = ?1 \
+                 RETURNING {REPOSITORY_FIELDS}"
+            ),
+            params![id.get(), default_branch],
+            decode_repository,
+        )
+        .await?
+        .ok_or_else(|| StoreError::not_found("repository", id))?;
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn repository_by_remote(&self, remote_url: &str) -> StoreResult<Option<Repository>> {

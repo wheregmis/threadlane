@@ -101,6 +101,13 @@ pub trait OrgStore: Send + Sync {
     /// Registers a repository; its remote URL must be new to this space.
     async fn create_repository(&self, repository: &NewRepository) -> StoreResult<Repository>;
     async fn repositories(&self, project_id: ProjectId) -> StoreResult<Vec<Repository>>;
+    /// Changes a repository's default branch. A missing repository is
+    /// [`StoreError::NotFound`].
+    async fn set_repository_branch(
+        &self,
+        id: RepositoryId,
+        default_branch: &str,
+    ) -> StoreResult<Repository>;
     /// The repository with this remote URL, used to route outside events.
     async fn repository_by_remote(&self, remote_url: &str) -> StoreResult<Option<Repository>>;
 

@@ -866,6 +866,32 @@ impl ClientCore {
         }
     }
 
+    /// Changes the branch a registered repository's new tasks start from and
+    /// open pull requests against. `space: None` means the only paired hub;
+    /// `project: None` means the General project.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error, for
+    /// example no repository of that name.
+    pub async fn set_repository_branch(
+        &self,
+        space: Option<&str>,
+        project: Option<&str>,
+        name: &str,
+        default_branch: &str,
+    ) -> Result<Repository, ClientError> {
+        let request = OrgRequest::SetRepositoryBranch {
+            project: project.map(str::to_owned),
+            name: name.to_owned(),
+            default_branch: default_branch.to_owned(),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::Repository { repository }) => Ok(repository),
+            (space, _) => Err(wrong_reply(&space, "set repository branch")),
+        }
+    }
+
     /// The repositories of a project. `space: None` means the only paired
     /// hub; `project: None` means the General project.
     ///

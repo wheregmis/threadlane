@@ -420,6 +420,19 @@ enum RepoCommand {
         /// Where `git` clones it from; it must be new to the space.
         remote: String,
     },
+    /// Change the branch new tasks start from and open pull requests against.
+    SetBranch {
+        /// The space (paired hub name); may be left out if only one is paired.
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The project; the General project if left out.
+        #[arg(short, long)]
+        project: Option<String>,
+        /// The repository's name in the project.
+        name: String,
+        /// The new default branch, for example `main`.
+        branch: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -774,6 +787,23 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
             println!(
                 "registered repository {} ({}, branch {})",
                 repository.name, repository.remote_url, repository.default_branch
+            );
+        }
+        Command::Repo {
+            command:
+                RepoCommand::SetBranch {
+                    space,
+                    project,
+                    name,
+                    branch,
+                },
+        } => {
+            let repository = core
+                .set_repository_branch(space.as_deref(), project.as_deref(), &name, &branch)
+                .await?;
+            println!(
+                "repository {} now starts new tasks from {}",
+                repository.name, repository.default_branch
             );
         }
         Command::Repos { space, project } => {

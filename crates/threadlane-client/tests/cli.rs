@@ -270,6 +270,13 @@ impl HubApi for FakeHub {
             OrgRequest::Repositories { .. } => OrgReply::Repositories {
                 repositories: vec![repository("app", "git@example.com:me/app.git", None)],
             },
+            OrgRequest::SetRepositoryBranch {
+                name,
+                default_branch,
+                ..
+            } => OrgReply::Repository {
+                repository: repository(&name, "git@example.com:me/app.git", Some(&default_branch)),
+            },
             OrgRequest::SetMode { agent, mode, .. } => OrgReply::Binding {
                 binding: BindingSummary {
                     agent,
@@ -1058,6 +1065,12 @@ async fn the_cli_registers_and_lists_repositories() {
         "app git@example.com:me/app.git (main)\n",
     )
     .await;
+    expect_success(
+        client_dir,
+        &["repo", "set-branch", "app", "main", "-p", "web"],
+        "repository app now starts new tasks from main\n",
+    )
+    .await;
     assert_eq!(
         *hub.fake.0.org.lock().expect("lock"),
         vec![
@@ -1069,6 +1082,11 @@ async fn the_cli_registers_and_lists_repositories() {
             },
             OrgRequest::Repositories {
                 project: Some("web".to_owned()),
+            },
+            OrgRequest::SetRepositoryBranch {
+                project: Some("web".to_owned()),
+                name: "app".to_owned(),
+                default_branch: "main".to_owned(),
             },
         ]
     );
