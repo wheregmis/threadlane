@@ -91,16 +91,18 @@ impl AppState {
             .filter(|machine| machine.status == MachineStatus::Online)
             .collect();
         let busy = !online.is_empty()
-            && online
-                .iter()
-                .all(|machine| machine.max_parallel > 0 && machine.load >= machine.max_parallel);
+            && online.iter().all(|machine| {
+                machine.max_parallel > 0 && machine.running_tasks() >= machine.max_parallel
+            });
         busy.then(|| {
             let each: Vec<String> = online
                 .iter()
                 .map(|machine| {
                     format!(
                         "{} runs {} of {}",
-                        machine.name, machine.load, machine.max_parallel
+                        machine.name,
+                        machine.running_tasks(),
+                        machine.max_parallel
                     )
                 })
                 .collect();

@@ -604,6 +604,8 @@ impl HubCore {
         // A cooldown may have ended, or the space may have run out of
         // accounts without a notice yet (a crash in between).
         self.notice_accounts().await?;
+        // A paused task's lead hears of an account that is free again (#847).
+        self.offer_backend_switches().await?;
         if expired.is_empty() && !self.inner.db.ready_lanes(now).await?.is_empty() {
             self.inner.wake.wake(WakeTarget::Runners);
         }

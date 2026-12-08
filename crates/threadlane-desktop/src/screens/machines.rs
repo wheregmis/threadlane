@@ -104,7 +104,7 @@ impl Desktop {
         let mut capacity = card(cx)
             .child(section(running_tasks_label(detail.running_tasks)))
             .children(detail.occupancy.map(|value| {
-                let label = format!("{} (including lead runs)", report.load);
+                let label = report.load.clone();
                 v_flex().gap(XS).child(meta(label.clone(), cx)).child(
                     Progress::new("machine-occupancy")
                         .value(value)

@@ -194,3 +194,111 @@ async fn at_a_usage_limit_the_task_goes_on_on_the_other_backend_in_a_fresh_sessi
     assert_quiet(&sim, "usage limit on each backend").await;
     assert_invariants(&sim, "usage limit on each backend").await;
 }
+
+#[tokio::test]
+async fn a_started_task_paused_at_a_usage_limit_is_offered_to_the_lead_and_finishes_on_the_backend_it_is_moved_to()
+ {
+    // #847: an agent pinned to Codex does not move by itself. Its task
+    // keeps its work and waits, the lead hears that Claude is free, and once
+    // it moves the task there the task goes on in a fresh Claude session.
+    let mut world = World::new().await.with_codex();
+    world.runner_config.debounce = Duration::ZERO;
+    let agent = world
+        .db
+        .create_agent(&NewAgent {
+            backends: vec![BackendKind::Codex],
+            models: serde_json::json!({"codex": "preferred-model"}),
+            ..NewAgent::named(ENGINEER, "engineer")
+        })
+        .await
+        .unwrap();
+    world
+        .db
+        .bind(&NewBinding {
+            project_id: world.db.general_project().await.unwrap().id,
+            agent_id: agent.id,
+            mode: Some(Mode::OnRequest),
+            is_lead: false,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    for backend in [&world.backend, codex(&world)] {
+        backend.route("task_result", reply_script());
+        backend.route("Your task", finish_after(Duration::ZERO));
+        backend.set_default(plan_tasks(&[("page", &[])]));
+    }
+    let sim = world.boot(CrashPlan::new()).await;
+    let codex = codex(&sim.world).clone();
+    let claude = sim.backend().clone();
+    sim.send("m-1", "Build the page").await;
+    assert!(sim.work_once().await.unwrap(), "the lead plans, on Claude");
+
+    // Codex works on the task, then its account reaches its limit.
+    let resets = sim.clock().now() + Duration::from_secs(3_600);
+    codex.push(
+        Script::new()
+            .text("Half of the page is written.")
+            .then(ScriptStep::UsageLimit(Some(resets))),
+    );
+    assert!(sim.work_once().await.unwrap());
+    let paused = sim.task("T-0001").await;
+    assert_eq!(paused.status, TaskStatus::Queued, "paused, not failed");
+
+    // The lead is told, and moves the task to Claude.
+    claude.push(
+        Script::new()
+            .call(
+                "toolu_move",
+                threadlane_hub::RETRY_TASK,
+                serde_json::json!({"task_id": "T-0001", "backend": "claude"}),
+            )
+            .finish("Moved T-0001 to Claude."),
+    );
+    assert!(
+        sim.work_once().await.unwrap(),
+        "the lead hears of the pause"
+    );
+    let lead_run = claude.received().pop().unwrap();
+    assert!(
+        lead_run.prompt.contains("is paused, not failed")
+            && lead_run
+                .prompt
+                .contains("A free account is available now on claude"),
+        "{}",
+        lead_run.prompt
+    );
+
+    sim.work_until_idle().await.unwrap();
+    sim.dispatch().await.unwrap();
+    assert_eq!(
+        task_backends(&sim).await,
+        [Some(BackendKind::Codex), Some(BackendKind::Claude)]
+    );
+    let moved_run = claude
+        .received()
+        .into_iter()
+        .find(|run| run.prompt.contains("Your task, T-0001:"))
+        .expect("the task ran on Claude");
+    assert!(
+        matches!(moved_run.session, NativeSession::Start { .. }),
+        "a fresh session: {:?}",
+        moved_run.session
+    );
+    assert!(
+        moved_run.prompt.contains("moved T-0001 to claude"),
+        "{}",
+        moved_run.prompt
+    );
+    assert_eq!(sim.task("T-0001").await.status, TaskStatus::Done);
+    // The lead is told once per pause, however often the sweep runs.
+    sim.core.sweep_once().await.unwrap();
+    let offers = sim
+        .events()
+        .await
+        .into_iter()
+        .filter(|event| event.payload["usage_limit_paused"] == true)
+        .count();
+    assert_eq!(offers, 1);
+    assert_invariants(&sim, "usage limit moved to another backend").await;
+}

@@ -892,7 +892,36 @@ pub struct Machine {
     pub backends: Json,
     pub gh_login: bool,
     pub max_parallel: u32,
+    /// Lanes the runner reports running, lead runs included.
     pub load: u32,
+    /// Lead runs leased to it now. They use the slots kept for leads
+    /// ([`LEAD_SLOTS`]), not its task limit. 0 from hubs that do not say.
+    #[serde(default)]
+    pub leads: u32,
+}
+
+impl Machine {
+    /// Tasks it runs now: its load without its lead runs.
+    #[must_use]
+    pub const fn running_tasks(&self) -> u32 {
+        self.load.saturating_sub(self.leads)
+    }
+}
+
+/// Lanes a machine keeps for leads on top of its task limit, so a message to
+/// a lead is answered while every task slot is busy. A machine whose limit is
+/// 0 runs nothing and keeps none.
+pub const LEAD_SLOTS: u32 = 1;
+
+/// How many lanes a runner may hold at once for a task limit: the limit plus
+/// [`LEAD_SLOTS`], or 0 when the limit is 0.
+#[must_use]
+pub const fn lane_capacity(task_limit: u32) -> u32 {
+    if task_limit == 0 {
+        0
+    } else {
+        task_limit.saturating_add(LEAD_SLOTS)
+    }
 }
 
 /// Input for [`crate::store::MachineStore::register_machine`].
