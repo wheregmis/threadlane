@@ -10080,8 +10080,10 @@ fn synced_models_are_saved_and_a_failed_backend_keeps_its_last_list() {
 #[tokio::test]
 async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
     let work = FakeHub::new("Work", Vec::new());
+    // Its one task slot and its one lead slot are both in use.
     *work.machines.lock().expect("lock") = vec![Machine {
-        load: 1,
+        load: 2,
+        leads: 1,
         ..machine(1, MachineStatus::Online)
     }];
     let (_dir, core) = core(&[("work", &work)]);
@@ -10100,7 +10102,7 @@ async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
             .lead_held_for_machine("work", "api", &[Line::Day("Today".into()), you(1)])
             .as_deref(),
         Some(
-            "Your message is waiting for a free machine (machine-1 runs 1 of 1). \
+            "Your message is waiting for a free machine (machine-1 runs 2 of 2). \
              The lead reads it when a run finishes."
         )
     );
@@ -10110,6 +10112,31 @@ async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
     *work.machines.lock().expect("lock") = vec![machine(1, MachineStatus::Online)];
     state.apply(refresh(&core).await);
     assert_eq!(state.lead_held_for_machine("work", "api", &[you(1)]), None);
+}
+
+#[tokio::test]
+async fn tasks_filling_every_machine_leave_the_lead_slot_free() {
+    // Tasks fill the one task slot; the slot kept for leads is free, so the
+    // hub starts the lead and the message is not held (#856).
+    let work = FakeHub::new("Work", Vec::new());
+    *work.machines.lock().expect("lock") = vec![Machine {
+        load: 1,
+        ..machine(1, MachineStatus::Online)
+    }];
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+    let you = Line::You {
+        images: Vec::new(),
+        id: EventId(1),
+        text: "Plan the landing page".to_owned(),
+        time: "14:20".to_owned(),
+    };
+
+    assert!(state.machines_busy("work").is_some());
+    assert_eq!(state.lead_slots_full("work"), None);
+    assert_eq!(state.lead_held_for_machine("work", "api", &[you]), None);
 }
 
 #[test]
