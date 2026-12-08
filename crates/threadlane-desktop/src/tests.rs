@@ -2002,7 +2002,8 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
             status,
             outcome,
             rationale: None,
-            error: (status == RunStatus::Failed).then(|| "usage limit".to_owned()),
+            error: (status == RunStatus::Failed)
+                .then(|| "the account reached its usage limit".to_owned()),
             started_at: Timestamp::from_millis(started),
             ended_at: Some(Timestamp::from_millis(ended)),
         },
@@ -2076,7 +2077,8 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
         moments,
         [
             "00:00 Created: Task 7. Requested by you.",
-            "00:01 Engineer on linux-box with claude: worked for 1 min, failed: usage limit",
+            // A usage limit pauses the task; only the run stopped (#847).
+            "00:01 Engineer on linux-box with claude: worked for 1 min, paused at the model account's usage limit; its work is kept",
             "00:02 Engineer on linux-box with claude: worked for 29 min, stopped to ask you",
             "00:03 Asked D-0003: Question 3?",
             "00:05 You answered D-0003: approve with the note \"draft\"",
@@ -2085,6 +2087,27 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
             "00:31 Done:\n\nRefunds are idempotent.",
         ]
     );
+}
+
+#[test]
+fn a_lead_in_its_own_slot_does_not_fill_the_machine() {
+    let row = |load, leads| {
+        machine_row(
+            &Machine {
+                max_parallel: 2,
+                load,
+                leads,
+                ..machine(1, MachineStatus::Online)
+            },
+            &when(),
+        )
+        .load
+    };
+    assert_eq!(row(2, 0), "2 of 2 running");
+    assert_eq!(row(3, 1), "2 of 2 running · 1 lead replying");
+    assert_eq!(row(2, 2), "0 of 2 running · 2 leads replying");
+    // The lease can show before the runner's next report counts the lead.
+    assert_eq!(row(0, 1), "0 of 2 running · 1 lead replying");
 }
 
 fn machine(id: i64, status: MachineStatus) -> Machine {
@@ -2103,6 +2126,7 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         max_parallel: 1,
         load: 0,
         usage: Vec::new(),
+        leads: 0,
     }
 }
 
@@ -9216,6 +9240,61 @@ async fn an_agent_name_with_spaces_dispatches_whole() {
 }
 
 #[tokio::test]
+async fn a_task_asked_from_the_chat_works_in_the_project_repositories() {
+    let (_work, _dir, _core, mut state, to) = mention_space().await;
+    let when = When {
+        now: Timestamp::from_millis(5_000),
+        offset_minutes: 0,
+    };
+    let repository = |id, name: &str| Repository {
+        id: RepositoryId(id),
+        project_id: ProjectId(1),
+        name: name.into(),
+        remote_url: format!("/srv/git/{name}"),
+        default_branch: "main".into(),
+        protected_branches: Vec::new(),
+    };
+    let repositories = |state: &mut AppState, text: &str| {
+        state.edit_draft(&to, text);
+        state.pick_agent(&to, "Reviewer", 0);
+        state.dispatch_specs(&to, text, &when)[0]
+            .repositories
+            .clone()
+    };
+    assert!(
+        repositories(&mut state, "@Reviewer look").is_empty(),
+        "no repositories loaded"
+    );
+
+    state.apply_repositories("work", "api", Ok(vec![repository(1, "app")]));
+    assert_eq!(
+        repositories(&mut state, "@Reviewer look"),
+        ["app"],
+        "the only one"
+    );
+
+    state.apply_repositories(
+        "work",
+        "api",
+        Ok(vec![
+            repository(1, "app"),
+            repository(2, "app-main"),
+            repository(3, "docs"),
+        ]),
+    );
+    assert_eq!(
+        repositories(&mut state, "@Reviewer read app-main and Docs."),
+        ["app-main", "docs"],
+        "named, as whole words"
+    );
+    assert_eq!(
+        repositories(&mut state, "@Reviewer look"),
+        ["app", "app-main", "docs"],
+        "none named and no task to follow: all of them"
+    );
+}
+
+#[tokio::test]
 async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() {
     let work = FakeHub::new("Work", Vec::new());
     let mut running = task(1, TaskStatus::Running, None);
@@ -10088,4 +10167,42 @@ fn identical_steps_in_a_row_fold_into_one_with_a_count() {
             (MilestoneKind::TestsFailed, 1, 5, 5),
         ]
     );
+}
+
+#[test]
+fn machines_without_a_logged_in_cli_say_how_to_fix_it() {
+    let mut worker = machine(2, MachineStatus::Online);
+    assert_eq!(login_hint(&worker), None, "nothing reported yet");
+
+    worker.backends = json!({
+        "claude": {"installed": true, "version": "2.1", "logged_in": false, "account_label": null},
+        "codex": {"installed": false, "version": null, "logged_in": false, "account_label": null},
+    });
+    assert_eq!(
+        login_hint(&worker).as_deref(),
+        Some(
+            "No coding CLI logged in, so no tasks run here. Log in to claude on this machine \
+             as the user that runs it, then restart the worker."
+        )
+    );
+
+    worker.backends = json!({
+        "claude": {"installed": false, "version": null, "logged_in": false, "account_label": null},
+    });
+    assert_eq!(
+        login_hint(&worker).as_deref(),
+        Some(
+            "No coding CLI installed, so no tasks run here. Install one on this machine, \
+             then restart the worker."
+        )
+    );
+
+    worker.status = MachineStatus::Offline;
+    assert_eq!(login_hint(&worker), None, "offline machines say so already");
+
+    worker.status = MachineStatus::Online;
+    worker.backends = json!({
+        "claude": {"installed": true, "version": "2.1", "logged_in": true, "account_label": null},
+    });
+    assert_eq!(login_hint(&worker), None);
 }

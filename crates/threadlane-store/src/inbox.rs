@@ -7,7 +7,8 @@ use serde_json::{Value as Json, json};
 use threadlane_core::backend::usable_backends;
 use threadlane_core::ids::{EventId, LaneId, MachineId, ProjectId};
 use threadlane_core::model::{
-    Event, EventKind, EventStatus, Inserted, Lane, LaneKind, Lease, MachineStatus, NewEvent, Trust,
+    Event, EventKind, EventStatus, Inserted, LEAD_SLOTS, Lane, LaneKind, Lease, MachineStatus,
+    NewEvent, Trust,
 };
 use threadlane_core::store::{InboxStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
@@ -869,11 +870,22 @@ impl HubDb {
             }
             return Ok(None);
         }
+        // A machine runs its task limit plus `LEAD_SLOTS` lanes. The extra
+        // slots are for leads only, so a lead's reply never waits behind
+        // running tasks; an idle task slot can serve a lead too. A limit of 0
+        // runs nothing, leads included.
         let full = query_one(
             tx.conn(),
-            "SELECT (SELECT COUNT(*) FROM lanes WHERE lease_owner = ?1 AND lease_expires_at > ?2)
-                >= COALESCE(slot_limit, max_parallel) FROM machines WHERE id = ?1",
-            params![machine_id.get(), now.as_millis()],
+            "SELECT m.lim = 0 OR c.total >= m.lim + ?3 OR (NOT ?4 AND c.tasks >= m.lim)
+             FROM (SELECT COALESCE(slot_limit, max_parallel) AS lim FROM machines WHERE id = ?1) m,
+                  (SELECT COUNT(*) AS total, COALESCE(SUM(kind = 'task'), 0) AS tasks FROM lanes
+                   WHERE lease_owner = ?1 AND lease_expires_at > ?2) c",
+            params![
+                machine_id.get(),
+                now.as_millis(),
+                i64::from(LEAD_SLOTS),
+                i64::from(lane.kind == LaneKind::Lead)
+            ],
             |row| Cols(row).bool(0),
         )
         .await?;

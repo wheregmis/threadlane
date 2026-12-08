@@ -8,6 +8,7 @@ use gpui_kit::*;
 use threadlane_core::{ids::MachineId, model::MachineStatus};
 use threadlane_desktop::{
     Consequence, Destination, EmptyRegion, MachineRun, MachineUsage, Part, Reach, When, count_form,
+    login_hint,
 };
 
 use super::{empty, gap_line, link};
@@ -123,7 +124,7 @@ impl Desktop {
         let mut capacity = card(cx)
             .child(section(running_tasks_label(detail.running_tasks)))
             .children(detail.occupancy.map(|value| {
-                let label = format!("{} (including lead runs)", report.load);
+                let label = report.load.clone();
                 v_flex().gap(XS).child(meta(label.clone(), cx)).child(
                     Progress::new("machine-occupancy")
                         .value(value)
@@ -579,6 +580,7 @@ impl Desktop {
                         .pl(rems(2.25))
                         .children(usage.into_iter().map(|usage| usage_line(usage, cx)))
                 });
+                let hint = login_hint(machine);
                 part = part.child(
                     h_flex()
                         .flex_wrap()
@@ -618,7 +620,12 @@ impl Desktop {
                                                     platform.map(|os| meta(os.to_owned(), cx)),
                                                 )
                                                 .children(last_seen.map(|seen| meta(seen, cx))),
-                                        ),
+                                        )
+                                        .children(hint.map(|hint| {
+                                            meta(hint, cx)
+                                                .whitespace_normal()
+                                                .text_color(cx.theme().warning)
+                                        })),
                                 ),
                         )
                         .child(

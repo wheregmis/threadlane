@@ -19,18 +19,23 @@ const MACHINE_FIELDS: &str = "id, name, endpoint_id, is_hub, trust, status, last
     capabilities, backends, gh_login, COALESCE(slot_limit, max_parallel), load,
     COALESCE(usage, '[]')";
 
+/// Lead lanes leased to the machine; follows [`MACHINE_FIELDS`] in listings.
+const LEADS: &str = "(SELECT COUNT(*) FROM lanes
+    WHERE lanes.lease_owner = machines.id AND lanes.kind = 'lead')";
+
 const APP_PAIRING: &str = "EXISTS (SELECT 1 FROM worker_memberships w
     WHERE w.machine_id = machines.id AND w.source = 'app')";
 
 fn decode_machine(row: &Row) -> StoreResult<Machine> {
-    decode_machine_with_pairing(row, false)
+    decode_machine_with(row, 0, false)
 }
 
 fn decode_listed_machine(row: &Row) -> StoreResult<Machine> {
-    decode_machine_with_pairing(row, Cols(row).bool(13)?)
+    let c = Cols(row);
+    decode_machine_with(row, c.u32(13)?, c.bool(14)?)
 }
 
-fn decode_machine_with_pairing(row: &Row, app_paired: bool) -> StoreResult<Machine> {
+fn decode_machine_with(row: &Row, leads: u32, app_paired: bool) -> StoreResult<Machine> {
     let c = Cols(row);
     Ok(Machine {
         id: c.id(0)?,
@@ -47,6 +52,7 @@ fn decode_machine_with_pairing(row: &Row, app_paired: bool) -> StoreResult<Machi
         max_parallel: c.u32(10)?,
         load: c.u32(11)?,
         usage: c.de(12)?,
+        leads,
     })
 }
 
@@ -127,7 +133,7 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_opt(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS}, {APP_PAIRING} FROM machines WHERE id = ?1"),
+            &format!("SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines WHERE id = ?1"),
             params![id.get()],
             decode_listed_machine,
         )
@@ -138,7 +144,7 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_opt(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS}, {APP_PAIRING} FROM machines WHERE endpoint_id = ?1"),
+            &format!("SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines WHERE endpoint_id = ?1"),
             params![endpoint_id],
             decode_listed_machine,
         )
@@ -149,7 +155,7 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_all(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS}, {APP_PAIRING} FROM machines ORDER BY id"),
+            &format!("SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines ORDER BY id"),
             (),
             decode_listed_machine,
         )

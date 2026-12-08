@@ -2280,11 +2280,12 @@ async fn a_dependency_and_the_parallel_limits_hold_tasks_back_with_their_reason(
         "the older task takes the slot"
     );
     assert_eq!(task(&hub, "T-0003").await.waiting_reason, None);
+    let woken = hub.link.request_work().await.unwrap().unwrap();
     assert_eq!(
-        hub.link.request_work().await.unwrap(),
-        None,
-        "the lead also waits for a machine slot"
+        woken.lane_id, lease.lane_id,
+        "the lead takes the slot kept for leads"
     );
+    assert_eq!(hub.link.request_work().await.unwrap(), None);
     assert_eq!(
         task(&hub, "T-0004").await.waiting_reason.as_deref(),
         Some("the project already runs its limit of 2 tasks at once")
@@ -2310,6 +2311,17 @@ async fn one_agent_can_fill_machine_slots() {
     begin(&*hub.link).await;
     begin(&*hub.link).await;
     assert_eq!(hub.link.request_work().await.unwrap(), None);
+
+    // Every task slot is busy, yet a message to the lead is answered.
+    hub.send("m-2", "How is it going?").await;
+    let lead = hub.link.request_work().await.unwrap().unwrap();
+    assert_eq!(lead.lane_id, lease.lane_id);
+    assert_eq!(hub.link.request_work().await.unwrap(), None);
+    let machine = threadlane_core::store::MachineStore::machine(&hub.db, lead.machine_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.leads, 1, "the machine says a lead is running");
 }
 
 #[tokio::test]

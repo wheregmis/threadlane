@@ -242,10 +242,10 @@ async fn old_worker_scopes_and_pending_invites_survive_upgrade() {
             .unwrap();
         let conn = raw.connect().unwrap();
         conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
-        // Every migration before 0041_worker_memberships.
+        // The schema just before worker memberships replaced the old scopes.
         let memberships = crate::migrate::MIGRATIONS
             .iter()
-            .position(|sql| *sql == include_str!("../migrations/0041_worker_memberships.sql"))
+            .position(|sql| sql.contains("CREATE TABLE worker_memberships"))
             .unwrap();
         let old = &crate::migrate::MIGRATIONS[..memberships];
         for sql in old {
