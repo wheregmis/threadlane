@@ -133,7 +133,7 @@ impl HubCore {
             Some(task) => db.pending_task_review(task).await?,
             None => None,
         };
-        // A task moved to another backend waits only for that one (#845).
+        // A task moved to another backend waits only for that one (#847).
         let moved = match task {
             Some(task) if review.is_none() => db.task_backend_override(task).await?,
             _ => None,
@@ -190,7 +190,7 @@ impl HubCore {
     /// Tells the lead of each task paused at a usage limit, once per pause,
     /// when a backend its agent does not use has a free account where the
     /// task can run, so the lead can ask you whether to move it there
-    /// (#845). Only the machine that holds a task's worktree counts once it
+    /// (#847). Only the machine that holds a task's worktree counts once it
     /// has run. Called after every usage limit and on every sweep, so the
     /// lead hears of an account that frees up later too.
     pub(crate) async fn offer_backend_switches(&self) -> Result<(), HubError> {

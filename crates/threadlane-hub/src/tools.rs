@@ -721,7 +721,7 @@ impl HubTools {
     }
 
     /// The lead moves a queued task paused at its agent's usage limit to
-    /// another backend, once you agreed, so it can finish now (#845).
+    /// another backend, once you agreed, so it can finish now (#847).
     async fn move_task_backend(
         &self,
         context: &ToolContext,

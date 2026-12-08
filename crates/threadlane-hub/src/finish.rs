@@ -253,7 +253,7 @@ impl LocalLink {
                 .map_err(link_error)?;
         }
         if *failure == RunFailure::UsageLimit {
-            // The lead may offer you another backend for the paused task (#845).
+            // The lead may offer you another backend for the paused task (#847).
             match self.core.offer_backend_switches().await {
                 Ok(()) => {}
                 Err(HubError::Killed(killed)) => return Err(killed.into()),

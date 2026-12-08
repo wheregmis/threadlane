@@ -198,7 +198,7 @@ async fn at_a_usage_limit_the_task_goes_on_on_the_other_backend_in_a_fresh_sessi
 #[tokio::test]
 async fn a_started_task_paused_at_a_usage_limit_is_offered_to_the_lead_and_finishes_on_the_backend_it_is_moved_to()
  {
-    // #845: an agent pinned to Codex does not move by itself. Its task
+    // #847: an agent pinned to Codex does not move by itself. Its task
     // keeps its work and waits, the lead hears that Claude is free, and once
     // it moves the task there the task goes on in a fresh Claude session.
     let mut world = World::new().await.with_codex();

@@ -1715,7 +1715,7 @@ fn task_moments(
                     (RunStatus::Committed, _) => "ended quietly".to_owned(),
                     (RunStatus::Stopped, _) => "stopped by you".to_owned(),
                     // The task waits for the reset or another backend,
-                    // keeping its work (#845); only the run stopped.
+                    // keeping its work (#847); only the run stopped.
                     (RunStatus::Failed, _)
                         if run_summary.error.as_deref() == Some(USAGE_LIMIT_STOP) =>
                     {

@@ -1634,7 +1634,7 @@ impl HubDb {
     }
 
     /// The backend task `id` was moved to while its agent's accounts were at
-    /// their usage limit, if it was (#845).
+    /// their usage limit, if it was (#847).
     pub async fn task_backend_override(&self, id: TaskId) -> StoreResult<Option<BackendKind>> {
         Ok(query_opt(
             &self.db.reader()?,
@@ -1647,7 +1647,7 @@ impl HubDb {
     }
 
     /// The queued tasks whose latest run stopped at a usage limit, each with
-    /// the first run of that streak, which names the pause (#845).
+    /// the first run of that streak, which names the pause (#847).
     pub async fn usage_paused_tasks(&self) -> StoreResult<Vec<(TaskId, RunId)>> {
         query_all(
             &self.db.reader()?,
@@ -1665,7 +1665,7 @@ impl HubDb {
     }
 
     /// Tells the lead of `task` once per `key` that the task is paused at a
-    /// usage limit while another backend could run it (#845). Returns
+    /// usage limit while another backend could run it (#847). Returns
     /// whether the lead was told now.
     pub async fn offer_backend_switch(
         &self,
@@ -1692,7 +1692,7 @@ impl HubDb {
 
     /// The lead moves queued task `id`, paused because its agent's accounts
     /// are at their usage limit, to `backend`, where it runs until it ends
-    /// (#845). Its session cannot move between backends, so the next run
+    /// (#847). Its session cannot move between backends, so the next run
     /// starts a fresh one and is told to continue from the worktree and the
     /// task's progress file. Repeating the call `call_key` moves it once.
     pub async fn lead_move_task_backend(
