@@ -768,6 +768,7 @@ impl HubDb {
                     project: row.text(0)?,
                     running_since: row.opt_ts(1)?,
                     stopped: row.bool(2)?,
+                    latest_step: None,
                 })
             },
         )

@@ -463,6 +463,8 @@ struct Desktop {
     refresh_gate: RefreshGate,
     project_load: Option<Task<()>>,
     project_load_pending: Option<PendingProjectLoad>,
+    /// A lead status read the open conversation asked for between refreshes.
+    lead_poll: Option<Task<()>>,
     keyboard_focus: FocusHandle,
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
@@ -791,6 +793,16 @@ impl Desktop {
                 }
             }
         });
+        let lead_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(threadlane_desktop::LEAD_POLL_EVERY)
+                    .await;
+                if this.update(cx, |this, cx| this.poll_lead(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let screen = start.unwrap_or(Screen::Home);
         screens::shell::follow_screen(&mut state, &screen);
         state.set_decision_scope(screen.decision_scope());
@@ -851,6 +863,7 @@ impl Desktop {
             refresh_gate: RefreshGate::default(),
             project_load: None,
             project_load_pending: None,
+            lead_poll: None,
             keyboard_focus,
             sidebar_collapsed,
             sidebar_width,
@@ -947,7 +960,7 @@ impl Desktop {
             render_count: Cell::new(0),
             desktop_updatable: threadlane_updater::Component::Desktop.available(),
             updates: HashMap::new(),
-            _tasks: vec![follow, refresh_loop, clock],
+            _tasks: vec![follow, refresh_loop, clock, lead_poll],
             _subscriptions: subscriptions,
         }
     }
@@ -1008,6 +1021,45 @@ impl Desktop {
             }
         })
         .detach();
+    }
+
+    /// Asks after the open conversation's lead while it works or a message
+    /// waits for it, so its status does not lag a full refresh behind.
+    fn poll_lead(&mut self, cx: &mut Context<Self>) {
+        let Screen::Project {
+            space,
+            project,
+            tab: Tab::Conversation,
+        } = &self.screen
+        else {
+            return;
+        };
+        if self.lead_poll.is_some()
+            || !self
+                .state
+                .lead_polls_fast(space, project, SystemClock.now())
+        {
+            return;
+        }
+        let (space, project) = (space.clone(), project.clone());
+        let core = Arc::clone(&self.core);
+        let (in_space, named) = (space.clone(), project.clone());
+        let job = self.tokio.spawn(async move {
+            core.read()
+                .await
+                .lead_status(Some(&in_space), Some(&named))
+                .await
+        });
+        self.lead_poll = Some(cx.spawn(async move |this, cx| {
+            let status = job.await;
+            let _gone = this.update(cx, |this, cx| {
+                this.lead_poll = None;
+                if let Ok(status) = status {
+                    this.state.apply_lead_status(&space, &project, status);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {

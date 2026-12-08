@@ -16,8 +16,9 @@ use threadlane_client::{
 };
 use threadlane_core::admission::AdmittedKey;
 use threadlane_core::client::{
-    BindingSummary, ConversationEntry, HeldResults, HubInfo, LaneTarget, LeadRun, ProjectSummary,
-    RecordedEvent, StandingRuleSummary, TaskDetail, TaskSummary,
+    BindingSummary, ConversationEntry, HeldResults, HubInfo, LaneTarget, LeadRun,
+    ProjectLeadStatus, ProjectSummary, RecordedEvent, RunStep, StandingRuleSummary, TaskDetail,
+    TaskSummary,
 };
 use threadlane_core::ids::{DecisionId, EventId, ProjectId, RunId, TaskId};
 use threadlane_core::model::{
@@ -787,7 +788,7 @@ pub struct Refresh {
     clients: Vec<(String, Result<Vec<AdmittedKey>, ClientError>)>,
     decisions: Vec<SpaceDecisions>,
     running: Vec<SpaceListing<Vec<TaskSummary>>>,
-    leads: Vec<(String, threadlane_core::client::ProjectLeadStatus)>,
+    leads: Vec<(String, ProjectLeadStatus)>,
     machines: Vec<SpaceListing<SpaceMachines>>,
     recent: Vec<SpaceListing<Vec<SpaceFeedItem>>>,
     recorded: Vec<SpaceListing<u64>>,
@@ -945,15 +946,14 @@ async fn refresh_work(core: &ClientCore, hub: &threadlane_client::PairedHub) -> 
                         part.tasks
                             .push((name.to_owned(), all_tasks(core, name, listed).await));
                         for project in listed.iter().filter(|project| !project.archived) {
-                            if let Ok((running_since, stopped)) =
+                            if let Ok(status) =
                                 core.lead_status(Some(name), Some(&project.name)).await
                             {
                                 part.leads.push((
                                     name.to_owned(),
-                                    threadlane_core::client::ProjectLeadStatus {
+                                    ProjectLeadStatus {
                                         project: project.name.clone(),
-                                        running_since,
-                                        stopped,
+                                        ..status
                                     },
                                 ));
                             }
@@ -1001,7 +1001,7 @@ pub struct ProjectLoad {
     bindings: Option<Result<Vec<BindingSummary>, ClientError>>,
     history: Option<Result<Vec<ConversationEntry>, ClientError>>,
     decision_records: Vec<Decision>,
-    lead: Option<Result<(Option<Timestamp>, bool), ClientError>>,
+    lead: Option<Result<ProjectLeadStatus, ClientError>>,
     recorded: Option<Result<(Vec<RecordedEvent>, u64), ClientError>>,
     rules: Option<Result<Vec<StandingRuleSummary>, ClientError>>,
     lead_runs: Option<Result<Vec<LeadRun>, ClientError>>,
@@ -1258,7 +1258,12 @@ pub struct ProjectView {
     pub bindings: Vec<BindingSummary>,
     /// When the run its lead is working on started; `None` while idle.
     pub lead: Option<Timestamp>,
+    /// The latest step of the lead's run in progress, when its hub said.
+    pub lead_step: Option<RunStep>,
     stopped: bool,
+    /// When you last sent its idle lead a message, so the app asks after
+    /// the lead often until a run picks it up.
+    awaiting: Option<Timestamp>,
     answers: BTreeMap<Part, Answer>,
     /// The events it recorded and did not act on, and how many in all, or
     /// why its hub could not say. Kept out of `answers`: a hub from before
@@ -1268,6 +1273,29 @@ pub struct ProjectView {
     pub rules: Vec<StandingRuleSummary>,
     lead_runs: Vec<LeadRun>,
 }
+
+impl ProjectView {
+    /// Takes what its hub said about the lead. A run in progress answers a
+    /// message you were waiting on.
+    fn take_lead(&mut self, status: ProjectLeadStatus) {
+        self.lead = status.running_since;
+        self.stopped = status.stopped;
+        self.lead_step = status
+            .latest_step
+            .filter(|_| status.running_since.is_some());
+        if self.lead.is_some() {
+            self.awaiting = None;
+        }
+    }
+}
+
+/// How often the open conversation asks after a lead that is working or
+/// awaited, instead of waiting for the next full refresh.
+pub const LEAD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after you message an idle lead the app keeps asking after it
+/// often, in case no run picks the message up.
+pub const AWAIT_LEAD_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Who wrote a message on the asking side of a lead's conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2462,9 +2490,21 @@ impl AppState {
                 if let Some(start) = lead.running_since {
                     spaces[at].leads.push((lead.project.clone(), start));
                 }
-                let view = self.projects.entry((name, lead.project)).or_default();
-                view.lead = lead.running_since;
-                view.stopped = lead.stopped;
+                let view = self
+                    .projects
+                    .entry((name, lead.project.clone()))
+                    .or_default();
+                // The work overview carries no steps: keep the one a lead
+                // status read gave for the same run.
+                let step = lead.latest_step.clone().or_else(|| {
+                    (lead.running_since.is_some() && view.lead == lead.running_since)
+                        .then(|| view.lead_step.take())
+                        .flatten()
+                });
+                view.take_lead(ProjectLeadStatus {
+                    latest_step: step,
+                    ..lead
+                });
                 view.answers.insert(Part::Lead, Answer::Answered);
             }
         }
@@ -2722,7 +2762,8 @@ impl AppState {
             view.bindings = take(&mut view.answers, Part::Bindings, bindings);
         }
         if let Some(lead) = lead {
-            (view.lead, view.stopped) = take(&mut view.answers, Part::Lead, lead);
+            let lead = take(&mut view.answers, Part::Lead, lead);
+            view.take_lead(lead);
         }
         if let Some(recorded) = recorded {
             view.recorded = Some(recorded.map_err(|error| describe(&error)));
@@ -3269,11 +3310,52 @@ impl AppState {
                 by: Author::You,
                 images,
             });
-        if let Some(view) = self
+        let view = self
             .projects
-            .get_mut(&(space.to_owned(), project.to_owned()))
-        {
-            view.stopped = false;
+            .entry((space.to_owned(), project.to_owned()))
+            .or_default();
+        view.stopped = false;
+        if view.lead.is_none() {
+            view.awaiting = Some(at);
+        }
+    }
+
+    /// Whether the app should ask after `project`'s lead every
+    /// [`LEAD_POLL_EVERY`] rather than wait for the next full refresh: its
+    /// lead is working, or you sent its idle lead a message less than
+    /// [`AWAIT_LEAD_FOR`] ago and no run has picked it up yet.
+    #[must_use]
+    pub fn lead_polls_fast(&self, space: &str, project: &str, now: Timestamp) -> bool {
+        self.project(space, project).is_some_and(|view| {
+            view.lead.is_some()
+                || view
+                    .awaiting
+                    .is_some_and(|at| now.saturating_since(at) < AWAIT_LEAD_FOR)
+        })
+    }
+
+    /// Takes a lead status read on its own, between full refreshes.
+    pub fn apply_lead_status(
+        &mut self,
+        space: &str,
+        project: &str,
+        status: Result<ProjectLeadStatus, ClientError>,
+    ) {
+        if self.project_absent(space, project) {
+            return;
+        }
+        let view = self
+            .projects
+            .entry((space.to_owned(), project.to_owned()))
+            .or_default();
+        let status = take(&mut view.answers, Part::Lead, status);
+        let running_since = status.running_since;
+        view.take_lead(status);
+        if let Some(known) = self.spaces.iter_mut().find(|known| known.name == space) {
+            known.leads.retain(|(name, _)| name != project);
+            if let Some(start) = running_since {
+                known.leads.push((project.to_owned(), start));
+            }
         }
     }
 
