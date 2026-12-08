@@ -2,8 +2,8 @@
 
 Status: proposed. Changes `Plan.md` §2.3 (modes, matrix, standing rules)
 and the gate in `crates/threadlane-hub/src/gate.rs`. Each stage below
-lands on its own, leaves `cargo test --workspace`, clippy with
-`-D warnings` and `cargo fmt --check` passing, and can ship before the
+lands on its own, leaves `forge test --workspace`, clippy with
+`-D warnings` and `forge fmt --check` passing, and can ship before the
 next one.
 
 ## 1. Why
