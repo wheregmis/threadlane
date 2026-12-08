@@ -1316,6 +1316,7 @@ impl Desktop {
                     );
                 }
                 let pulls_for = (tab == Tab::Tasks).then(|| (space.clone(), project.clone()));
+                let lead_reads = self.state.lead_reads(&space, &project);
                 let job = self.tokio.spawn(async move {
                     load_project_tab(
                         &*core.read().await,
@@ -1333,6 +1334,7 @@ impl Desktop {
                         this.project_load = None;
                         let pending = this.project_load_pending.take();
                         if let Ok(mut loaded) = loaded {
+                            loaded.started_after_lead_reads(lead_reads);
                             if let Some(pending) = &pending {
                                 loaded.keep_refreshed_parts(pending.refreshed);
                             }

@@ -1015,9 +1015,19 @@ pub struct ProjectLoad {
     recorded: Option<Result<(Vec<RecordedEvent>, u64), ClientError>>,
     rules: Option<Result<Vec<StandingRuleSummary>, ClientError>>,
     lead_runs: Option<Result<Vec<LeadRun>, ClientError>>,
+    /// How many lead status reads the project had taken when this load
+    /// started, so a read that lands during the load is not undone by the
+    /// load's older answer. `None` when the caller did not say.
+    lead_reads: Option<u64>,
 }
 
 impl ProjectLoad {
+    /// Marks this load as started when its project had taken `reads` lead
+    /// status reads ([`AppState::lead_reads`]).
+    pub fn started_after_lead_reads(&mut self, reads: u64) {
+        self.lead_reads = Some(reads);
+    }
+
     /// Keeps work already applied by a refresh that arrived during this load.
     pub fn keep_refreshed_parts(&mut self, (tasks, lead): (bool, bool)) {
         if tasks {
@@ -1113,6 +1123,7 @@ pub async fn load_project_tab(
         recorded,
         rules,
         lead_runs,
+        lead_reads: None,
     }
 }
 
@@ -1282,6 +1293,8 @@ pub struct ProjectView {
     /// Its standing rules, revoked ones included.
     pub rules: Vec<StandingRuleSummary>,
     lead_runs: Vec<LeadRun>,
+    /// How many lead status reads between refreshes it has taken.
+    lead_reads: u64,
 }
 
 impl ProjectView {
@@ -2745,6 +2758,7 @@ impl AppState {
             recorded,
             rules,
             lead_runs,
+            lead_reads,
         } = load;
         if self.project_absent(&space, &project) {
             return;
@@ -2771,6 +2785,9 @@ impl AppState {
         if let Some(bindings) = bindings {
             view.bindings = take(&mut view.answers, Part::Bindings, bindings);
         }
+        // A lead status read that landed while this load was out is newer
+        // than the load's own answer.
+        let lead = lead.filter(|_| lead_reads.is_none_or(|reads| reads == view.lead_reads));
         if let Some(lead) = lead {
             let lead = take(&mut view.answers, Part::Lead, lead);
             view.take_lead(lead);
@@ -3344,7 +3361,17 @@ impl AppState {
         })
     }
 
-    /// Takes a lead status read on its own, between full refreshes.
+    /// How many lead status reads between refreshes `project` has taken;
+    /// pass it to [`ProjectLoad::started_after_lead_reads`].
+    #[must_use]
+    pub fn lead_reads(&self, space: &str, project: &str) -> u64 {
+        self.project(space, project)
+            .map_or(0, |view| view.lead_reads)
+    }
+
+    /// Takes a lead status read on its own, between full refreshes. A read
+    /// that failed is recorded and keeps the last known status: only a
+    /// read that answered can say the lead went idle.
     pub fn apply_lead_status(
         &mut self,
         space: &str,
@@ -3358,7 +3385,16 @@ impl AppState {
             .projects
             .entry((space.to_owned(), project.to_owned()))
             .or_default();
-        let status = take(&mut view.answers, Part::Lead, status);
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                view.answers
+                    .insert(Part::Lead, Answer::Failed(describe(&error)));
+                return;
+            }
+        };
+        view.answers.insert(Part::Lead, Answer::Answered);
+        view.lead_reads += 1;
         let running_since = status.running_since;
         view.take_lead(status);
         if let Some(known) = self.spaces.iter_mut().find(|known| known.name == space) {
