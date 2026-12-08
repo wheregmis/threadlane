@@ -81,7 +81,7 @@ pub use graph::{
 };
 pub use machines::{
     MachineDetail, MachineHistory, MachineRow, MachineRun, ProviderUsage, load_machine_history,
-    machine_row,
+    login_hint, machine_row,
 };
 pub use memory::{
     LeadKnows, MemoryChange, MemoryGroup, MemoryLoad, MemoryRow, MemoryVersionRow, change_memory,
