@@ -36,8 +36,9 @@ jobs:
             libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
             libjavascriptcoregtk-4.1-dev
       # Forge's prebuilt backends link against Rust 1.100.1 (and 1.99.1).
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
       # Forge's store does not hold Cargo registry or Git downloads.
       - name: Cache Cargo downloads
