@@ -2089,6 +2089,27 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
     );
 }
 
+#[test]
+fn a_lead_in_its_own_slot_does_not_fill_the_machine() {
+    let row = |load, leads| {
+        machine_row(
+            &Machine {
+                max_parallel: 2,
+                load,
+                leads,
+                ..machine(1, MachineStatus::Online)
+            },
+            &when(),
+        )
+        .load
+    };
+    assert_eq!(row(2, 0), "2 of 2 running");
+    assert_eq!(row(3, 1), "2 of 2 running · 1 lead replying");
+    assert_eq!(row(2, 2), "0 of 2 running · 2 leads replying");
+    // The lease can show before the runner's next report counts the lead.
+    assert_eq!(row(0, 1), "0 of 2 running · 1 lead replying");
+}
+
 fn machine(id: i64, status: MachineStatus) -> Machine {
     Machine {
         id: MachineId(id),
@@ -2104,6 +2125,7 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         gh_login: false,
         max_parallel: 1,
         load: 0,
+        leads: 0,
     }
 }
 

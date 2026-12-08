@@ -879,7 +879,20 @@ pub struct Machine {
     pub backends: Json,
     pub gh_login: bool,
     pub max_parallel: u32,
+    /// Lanes the runner reports running, lead runs included.
     pub load: u32,
+    /// Lead runs leased to it now. They use the slots kept for leads
+    /// ([`LEAD_SLOTS`]), not its task limit. 0 from hubs that do not say.
+    #[serde(default)]
+    pub leads: u32,
+}
+
+impl Machine {
+    /// Tasks it runs now: its load without its lead runs.
+    #[must_use]
+    pub const fn running_tasks(&self) -> u32 {
+        self.load.saturating_sub(self.leads)
+    }
 }
 
 /// Lanes a machine keeps for leads on top of its task limit, so a message to
