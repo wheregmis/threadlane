@@ -2149,6 +2149,36 @@ async fn a_task_lane_is_granted_only_when_its_task_is_eligible() {
 }
 
 #[tokio::test]
+async fn a_machine_keeps_its_last_usage_reading_with_when_it_arrived() {
+    let hub = hub().await;
+    let id = machine(&hub, "mac").await;
+    let report = |usage: serde_json::Value| MachineReport {
+        capabilities: json!({}),
+        backends: json!({ "claude": {
+            "installed": true, "version": "2.1", "logged_in": true,
+            "account_label": "me@work", "usage": usage
+        } }),
+        gh_login: false,
+        load: 0,
+    };
+    assert!(hub.machine(id).await.unwrap().unwrap().usage.is_empty());
+    let read = json!([{ "label": "5-hour", "used_percent": 30, "resets_at": null }]);
+    hub.report(id, &report(read), T0).await.unwrap();
+    let later = T0 + Duration::from_secs(600);
+    // A heartbeat whose usage could not be read keeps the earlier reading.
+    hub.report(id, &report(json!([])), later).await.unwrap();
+    let machine = hub.machine(id).await.unwrap().unwrap();
+    assert_eq!(machine.last_seen, Some(later));
+    assert_eq!(machine.usage.len(), 1);
+    let usage = &machine.usage[0];
+    assert_eq!(usage.backend, BackendKind::Claude);
+    assert_eq!(usage.account_label.as_deref(), Some("me@work"));
+    assert_eq!(usage.windows[0].used_percent, 30);
+    assert_eq!(usage.reported_at, T0);
+    assert_eq!(hub.machines().await.unwrap()[0].usage, machine.usage);
+}
+
+#[tokio::test]
 async fn machines_report_and_accounts_cool_down() {
     let hub = hub().await;
     let id = machine(&hub, "mac").await;

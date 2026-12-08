@@ -1,9 +1,10 @@
 //! [`MachineStore`] on the hub database (Plan.md §5.3).
 
 use async_trait::async_trait;
+use threadlane_core::backend::merge_usage;
 use threadlane_core::ids::{MachineId, ProjectId};
 use threadlane_core::model::{
-    Account, BackendKind, Lease, Machine, MachineReport, MachineStatus, NewMachine,
+    Account, BackendKind, Lease, Machine, MachineReport, MachineStatus, NewMachine, ReportedUsage,
 };
 use threadlane_core::store::{MachineStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
@@ -15,7 +16,8 @@ use crate::inbox::check_lease;
 use crate::row::{Cols, json_text, opt_raw, opt_ts, params};
 
 const MACHINE_FIELDS: &str = "id, name, endpoint_id, is_hub, trust, status, last_seen,
-    capabilities, backends, gh_login, COALESCE(slot_limit, max_parallel), load";
+    capabilities, backends, gh_login, COALESCE(slot_limit, max_parallel), load,
+    COALESCE(usage, '[]')";
 
 const APP_PAIRING: &str = "EXISTS (SELECT 1 FROM worker_memberships w
     WHERE w.machine_id = machines.id AND w.source = 'app')";
@@ -25,7 +27,7 @@ fn decode_machine(row: &Row) -> StoreResult<Machine> {
 }
 
 fn decode_listed_machine(row: &Row) -> StoreResult<Machine> {
-    decode_machine_with_pairing(row, Cols(row).bool(12)?)
+    decode_machine_with_pairing(row, Cols(row).bool(13)?)
 }
 
 fn decode_machine_with_pairing(row: &Row, app_paired: bool) -> StoreResult<Machine> {
@@ -44,6 +46,7 @@ fn decode_machine_with_pairing(row: &Row, app_paired: bool) -> StoreResult<Machi
         gh_login: c.bool(9)?,
         max_parallel: c.u32(10)?,
         load: c.u32(11)?,
+        usage: c.de(12)?,
     })
 }
 
@@ -160,10 +163,19 @@ impl MachineStore for HubDb {
         now: Timestamp,
     ) -> StoreResult<()> {
         let tx = self.db.begin().await?;
+        let previous: Vec<ReportedUsage> = query_opt(
+            tx.conn(),
+            "SELECT COALESCE(usage, '[]') FROM machines WHERE id = ?1",
+            params![id.get()],
+            |row| Cols(row).de(0),
+        )
+        .await?
+        .unwrap_or_default();
+        let usage = merge_usage(&previous, &report.backends, now);
         let changed = exec(
             tx.conn(),
             "UPDATE machines SET capabilities = ?1, backends = ?2, gh_login = ?3, load = ?4,
-                 last_seen = ?5, max_parallel = COALESCE(?7, max_parallel),
+                 last_seen = ?5, max_parallel = COALESCE(?7, max_parallel), usage = ?8,
                  status = CASE WHEN status = 'offline' THEN 'online' ELSE status END
              WHERE id = ?6 AND status != 'revoked'",
             params![
@@ -178,6 +190,7 @@ impl MachineStore for HubDb {
                     .and_then(|n| u32::try_from(n).ok())
                     .filter(|n| *n > 0)
                     .map(i64::from),
+                json_text(&usage)?,
             ],
         )
         .await?;

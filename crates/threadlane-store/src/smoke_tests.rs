@@ -242,7 +242,12 @@ async fn old_worker_scopes_and_pending_invites_survive_upgrade() {
             .unwrap();
         let conn = raw.connect().unwrap();
         conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
-        let old = &crate::migrate::MIGRATIONS[..crate::migrate::MIGRATIONS.len() - 1];
+        // Every migration before 0041_worker_memberships.
+        let memberships = crate::migrate::MIGRATIONS
+            .iter()
+            .position(|sql| *sql == include_str!("../migrations/0041_worker_memberships.sql"))
+            .unwrap();
+        let old = &crate::migrate::MIGRATIONS[..memberships];
         for sql in old {
             conn.execute_batch(sql).await.unwrap();
         }

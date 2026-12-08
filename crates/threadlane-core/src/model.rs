@@ -880,6 +880,23 @@ pub struct Machine {
     pub gh_login: bool,
     pub max_parallel: u32,
     pub load: u32,
+    /// The plan usage this machine last reported per backend, each with the
+    /// time the hub received it. Kept when a later report cannot read it,
+    /// so its age shows how stale it is. Older hubs send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<ReportedUsage>,
+}
+
+/// One backend's plan usage as a machine last reported it (Plan.md §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedUsage {
+    pub backend: BackendKind,
+    /// The account the machine's login uses, when the backend reported one.
+    #[serde(default)]
+    pub account_label: Option<String>,
+    pub windows: Vec<crate::backend::UsageWindow>,
+    /// When the hub received this reading.
+    pub reported_at: Timestamp,
 }
 
 /// Input for [`crate::store::MachineStore::register_machine`].

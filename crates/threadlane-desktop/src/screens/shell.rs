@@ -12,10 +12,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::*;
-use threadlane_core::model::BackendKind;
 use threadlane_desktop::{
     Activity, AppState, Connection, ConnectionStatus, Consequence, EmptyRegion, Part,
-    ProviderUsage, Space, When, duration,
+    ProviderUsage, Space, When, duration, provider_name, usage_age, usage_is_stale,
 };
 
 use super::{delete_project::delete_project_item, empty, gap_line, menu_item};
@@ -678,10 +677,10 @@ impl Desktop {
 
     /// Machines and app settings, pinned below the scrolling list.
     fn sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
-        let running = self.state.local_running_tasks();
-        let machine_label = running.map_or_else(
+        let status = self.state.machines_footer();
+        let machine_label = status.as_ref().map_or_else(
             || "Machines and task limits".to_owned(),
-            |running| format!("Machines · {running} running on this computer"),
+            |status| format!("Machines · {status}"),
         );
         let style = ButtonCustomVariant::new(cx)
             .foreground(cx.theme().sidebar_foreground)
@@ -719,10 +718,11 @@ impl Desktop {
                                 .gap(SM)
                                 .child(Icon::new(AppIcon::Monitor).small())
                                 .child(
-                                    v_flex().items_start().min_w_0().child("Machines").children(
-                                        running
-                                            .map(|running| meta(format!("{running} running"), cx)),
-                                    ),
+                                    v_flex()
+                                        .items_start()
+                                        .min_w_0()
+                                        .child("Machines")
+                                        .children(status.map(|status| meta(status, cx))),
                                 ),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Machines, cx))),
@@ -869,15 +869,6 @@ impl Desktop {
     }
 }
 
-fn provider_name(kind: BackendKind) -> &'static str {
-    match kind {
-        BackendKind::Claude => "Claude",
-        BackendKind::Codex => "Codex",
-        BackendKind::Antigravity => "Antigravity",
-        BackendKind::Opencode => "OpenCode",
-    }
-}
-
 fn left_color(left: u8, cx: &App) -> Hsla {
     match left {
         0..=10 => cx.theme().danger,
@@ -889,11 +880,22 @@ fn left_color(left: u8, cx: &App) -> Hsla {
 fn usage_ring(index: usize, usage: &ProviderUsage, when: &When, cx: &App) -> HoverCard {
     let name = provider_name(usage.backend);
     let left = usage.left_percent();
+    let stale = usage.is_stale(when);
+    let age = usage_age(usage.reported_at, when);
+    let color = if stale {
+        cx.theme().muted_foreground
+    } else {
+        left_color(left, cx)
+    };
     let ring = ProgressCircle::new(SharedString::from(format!("usage-ring-{index}")))
         .value(f32::from(left))
-        .color(left_color(left, cx))
+        .color(color)
         .size_8()
-        .accessibility_label(format!("{name} usage: {left}% left"))
+        .accessibility_label(if stale {
+            format!("{name} usage: {left}% left, stale, {age}")
+        } else {
+            format!("{name} usage: {left}% left")
+        })
         .child(Icon::new(ProviderIcon(usage.backend)).small());
     let windows = usage.windows.iter().enumerate().map(|(row, window)| {
         let left = 100 - window.used_percent.min(100);
@@ -929,6 +931,52 @@ fn usage_ring(index: usize, usage: &ProviderUsage, when: &When, cx: &App) -> Hov
                     .children(resets.map(|at| meta(at, cx))),
             )
     });
+    let freshness = if stale {
+        format!("Newest reading {age}, stale")
+    } else {
+        format!("Newest reading {age}")
+    };
+    let shared = usage.is_shared().then(|| {
+        meta(
+            format!(
+                "One account shared by {}: they draw on the same limits, so there is no \
+                 per-machine number.",
+                usage.machines.join(", ")
+            ),
+            cx,
+        )
+        .whitespace_normal()
+        .max_w(px(400.))
+    });
+    let breakdown = usage.machines.iter().map(|machine| {
+        let source = usage
+            .sources
+            .iter()
+            .find(|source| &source.machine == machine);
+        let reading = source.map_or_else(
+            || "no reading".to_owned(),
+            |source| {
+                let age = usage_age(source.reported_at, when);
+                let stale = if usage_is_stale(source.reported_at, when) {
+                    ", stale"
+                } else {
+                    ""
+                };
+                format!("{}% left · {age}{stale}", source.left)
+            },
+        );
+        let status = source.map_or_else(String::new, |source| format!(" · {}", source.status));
+        h_flex()
+            .gap(MD)
+            .child(
+                div()
+                    .w(px(140.))
+                    .flex_none()
+                    .truncate()
+                    .child(format!("{machine}{status}")),
+            )
+            .child(meta(reading, cx))
+    });
     HoverCard::new(SharedString::from(format!("usage-{index}")))
         .anchor(Anchor::BottomLeft)
         .trigger(
@@ -953,7 +1001,11 @@ fn usage_ring(index: usize, usage: &ProviderUsage, when: &When, cx: &App) -> Hov
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
                         .children(usage.account.clone().map(|account| meta(account, cx))),
                 )
-                .children(windows),
+                .children(windows)
+                .child(meta(freshness, cx))
+                .children(shared)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("By machine"))
+                .children(breakdown),
         )
 }
 

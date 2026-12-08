@@ -2102,6 +2102,7 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         gh_login: false,
         max_parallel: 1,
         load: 0,
+        usage: Vec::new(),
     }
 }
 
@@ -9784,6 +9785,146 @@ async fn provider_usage_lists_each_online_account_once_with_its_tightest_window(
             (BackendKind::Codex, None, 70),
         ]
     );
+}
+
+/// A machine logged in to Claude on `account`, with a stored reading of
+/// `used` percent received `minutes` after the epoch.
+fn claude_machine(
+    id: i64,
+    status: MachineStatus,
+    account: &str,
+    used: u8,
+    minutes: i64,
+) -> Machine {
+    use threadlane_core::backend::UsageWindow;
+    use threadlane_core::model::ReportedUsage;
+    Machine {
+        backends: json!({ "claude": {
+            "installed": true, "version": "2.1", "logged_in": true, "account_label": account
+        } }),
+        usage: vec![ReportedUsage {
+            backend: BackendKind::Claude,
+            account_label: Some(account.to_owned()),
+            windows: vec![UsageWindow::new("5-hour", f64::from(used), None)],
+            reported_at: Timestamp::from_millis(minutes * 60_000),
+        }],
+        ..machine(id, status)
+    }
+}
+
+#[tokio::test]
+async fn a_shared_account_shows_its_newest_reading_and_who_shares_it() {
+    let work = FakeHub::new("Work", Vec::new());
+    // Two machines on one account: the newer reading is the account's.
+    let older = claude_machine(1, MachineStatus::Online, "team@example.com", 20, 30);
+    let newer = claude_machine(2, MachineStatus::Online, "team@example.com", 70, 58);
+    // An offline machine on its own account keeps its last, now stale, reading.
+    let away = claude_machine(3, MachineStatus::Offline, "solo@example.com", 10, 5);
+    work.machines.lock().unwrap().extend([older, newer, away]);
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    let when = When {
+        now: Timestamp::from_millis(60 * 60_000),
+        offset_minutes: 0,
+    };
+
+    let usage = state.provider_usage("work");
+    assert_eq!(usage.len(), 2);
+    let team = &usage[0];
+    assert_eq!(team.account.as_deref(), Some("team@example.com"));
+    assert_eq!(team.left_percent(), 30, "the newest reading wins");
+    assert!(team.is_shared());
+    assert!(!team.is_stale(&when));
+    assert_eq!(team.machines, ["machine-1", "machine-2"]);
+    let sources: Vec<_> = team
+        .sources
+        .iter()
+        .map(|source| (source.machine.as_str(), source.left))
+        .collect();
+    assert_eq!(sources, [("machine-2", 30), ("machine-1", 80)]);
+    let solo = &usage[1];
+    assert!(!solo.is_shared());
+    assert!(solo.is_stale(&when));
+
+    let labels = |id| {
+        state
+            .machine_usage("work", MachineId(id), &when)
+            .into_iter()
+            .map(|usage| (usage.label, usage.stale))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        labels(1),
+        [(
+            "Claude 30% left on team@example.com, shared with machine-2 · 2 min ago".to_owned(),
+            false
+        )],
+        "a shared account shows the account's number, not machine-1's older one"
+    );
+    assert_eq!(
+        labels(3),
+        [(
+            "Claude 90% left · last reported 55 min ago".to_owned(),
+            true
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_lone_machine_marks_an_old_reading_stale() {
+    let work = FakeHub::new("Work", Vec::new());
+    work.machines.lock().unwrap().push(claude_machine(
+        1,
+        MachineStatus::Online,
+        "me@example.com",
+        40,
+        10,
+    ));
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    let at = |minutes: i64| When {
+        now: Timestamp::from_millis(minutes * 60_000),
+        offset_minutes: 0,
+    };
+    let label = |when: &When| state.machine_usage("work", MachineId(1), when)[0].clone();
+    let fresh = label(&at(13));
+    assert_eq!(fresh.label, "Claude 60% left · 3 min ago");
+    assert!(!fresh.stale);
+    let stale = label(&at(40));
+    assert_eq!(stale.label, "Claude 60% left · stale, 30 min ago");
+    assert!(stale.stale);
+}
+
+#[tokio::test]
+async fn the_sidebar_counts_machines_online_and_names_running_work_as_tasks() {
+    let work = FakeHub::new("Work", Vec::new());
+    let mut hub = machine(1, MachineStatus::Online);
+    hub.load = 1;
+    *work.machines.lock().unwrap() = vec![
+        hub.clone(),
+        machine(2, MachineStatus::Offline),
+        machine(3, MachineStatus::Online),
+        machine(4, MachineStatus::Revoked),
+    ];
+    let mut running = task(1, TaskStatus::Running, None);
+    running.machine = Some(hub.name.clone());
+    running.active_machine_id = Some(hub.id);
+    *work.tasks.lock().unwrap() = vec![running];
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work"]);
+    assert_eq!(state.machines_footer(), None, "unknown, not 0 of 0");
+    state.apply(refresh(&core).await);
+    assert_eq!(
+        state.machines_footer().as_deref(),
+        Some("2 of 3 online · 1 task running"),
+        "the revoked machine is not counted"
+    );
+
+    work.down.store(true, Ordering::SeqCst);
+    state.apply(refresh(&core).await);
+    assert_eq!(state.machines_footer(), None);
 }
 
 #[test]
