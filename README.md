@@ -121,7 +121,8 @@ wherever you would type `cargo`:
 
 ```sh
 forge build --workspace
-forge test --workspace
+forge test --fast --workspace      # each test in its own process, in parallel
+forge test --doc --workspace       # doctests, which --fast skips
 forge clippy --workspace --all-targets -- -D warnings
 forge fmt --all -- --check
 ```
@@ -130,8 +131,6 @@ Without Forge, `scripts/forge.sh` runs the same command with Cargo (it drops
 Forge-only flags such as `--llvm` and `--fast`), and plain `cargo` works as
 before. CI and the release workflow run through `scripts/forge.sh`, so a
 failed Forge install falls back to Cargo with a warning instead of failing.
-`forge test --fast` runs each test in its own process, in parallel, but skips
-doctests.
 
 `forge test` runs nothing that calls a model. The milestone 1 exit tests are
 in `crates/threadlane-hub/tests/exit/` and run the real hub and runner on an
