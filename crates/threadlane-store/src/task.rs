@@ -1433,15 +1433,25 @@ async fn blocked(
     machine_id: MachineId,
     now: Timestamp,
 ) -> StoreResult<Option<String>> {
+    // A task moved to another backend runs only there; its review does not.
     let preferred = query_opt(
         conn,
-        "SELECT a.backends FROM lanes l JOIN agents a ON a.id = COALESCE(
+        "SELECT a.backends, (SELECT t.backend_override FROM tasks t WHERE t.lane_id = l.id
+             AND NOT EXISTS (SELECT 1 FROM task_reviews r
+                 WHERE r.task_id = t.id AND r.state = 'pending'))
+         FROM lanes l JOIN agents a ON a.id = COALESCE(
              (SELECT reviewer FROM task_reviews WHERE task_id = l.task_id AND state = 'pending'),
              (SELECT agent_id FROM tasks WHERE lane_id = l.id),
              (SELECT agent_id FROM bindings WHERE project_id = l.project_id AND is_lead = 1))
          WHERE l.id = ?1",
         params![lane_id.get()],
-        |row| Cols(row).de::<Vec<BackendKind>>(0),
+        |row| {
+            let c = Cols(row);
+            Ok(match c.opt_parse::<BackendKind>(1)? {
+                Some(moved) => vec![moved],
+                None => c.de::<Vec<BackendKind>>(0)?,
+            })
+        },
     )
     .await?;
     let backends = query_opt(
@@ -1621,6 +1631,129 @@ impl HubDb {
         )
         .await?;
         Ok(u32::try_from(streak).unwrap_or(cap))
+    }
+
+    /// The backend task `id` was moved to while its agent's accounts were at
+    /// their usage limit, if it was (#847).
+    pub async fn task_backend_override(&self, id: TaskId) -> StoreResult<Option<BackendKind>> {
+        Ok(query_opt(
+            &self.db.reader()?,
+            "SELECT backend_override FROM tasks WHERE id = ?1",
+            params![id.get()],
+            |row| Cols(row).opt_parse::<BackendKind>(0),
+        )
+        .await?
+        .flatten())
+    }
+
+    /// The queued tasks whose latest run stopped at a usage limit, each with
+    /// the first run of that streak, which names the pause (#847).
+    pub async fn usage_paused_tasks(&self) -> StoreResult<Vec<(TaskId, RunId)>> {
+        query_all(
+            &self.db.reader()?,
+            "SELECT t.id, (SELECT MIN(r.id) FROM runs r WHERE r.lane_id = t.lane_id
+                     AND r.id > COALESCE((SELECT MAX(o.id) FROM runs o WHERE o.lane_id = t.lane_id
+                         AND (o.status != 'failed' OR o.error IS NULL OR o.error != ?2)), 0))
+             FROM tasks t
+             WHERE t.status = ?1 AND EXISTS (SELECT 1 FROM runs r WHERE r.id = (
+                     SELECT MAX(id) FROM runs WHERE lane_id = t.lane_id)
+                 AND r.status = 'failed' AND r.error = ?2)",
+            params![TaskStatus::Queued.as_str(), USAGE_LIMIT_ERROR],
+            |row| Ok((Cols(row).id(0)?, Cols(row).id(1)?)),
+        )
+        .await
+    }
+
+    /// Tells the lead of `task` once per `key` that the task is paused at a
+    /// usage limit while another backend could run it (#847). Returns
+    /// whether the lead was told now.
+    pub async fn offer_backend_switch(
+        &self,
+        task: &Task,
+        key: String,
+        payload: Json,
+        now: Timestamp,
+    ) -> StoreResult<bool> {
+        let tx = self.db.begin().await?;
+        let told = query_opt(
+            tx.conn(),
+            "SELECT 1 FROM events WHERE source = ?1 AND source_event_id = ?2",
+            params![TASK_SOURCE, key.as_str()],
+            |row| Cols(row).i64(0),
+        )
+        .await?
+        .is_none();
+        if told {
+            tell_lead(tx.conn(), task, key, payload, now).await?;
+        }
+        tx.commit().await?;
+        Ok(told)
+    }
+
+    /// The lead moves queued task `id`, paused because its agent's accounts
+    /// are at their usage limit, to `backend`, where it runs until it ends
+    /// (#847). Its session cannot move between backends, so the next run
+    /// starts a fresh one and is told to continue from the worktree and the
+    /// task's progress file. Repeating the call `call_key` moves it once.
+    pub async fn lead_move_task_backend(
+        &self,
+        lease: &Lease,
+        id: TaskId,
+        backend: BackendKind,
+        call_key: &str,
+        now: Timestamp,
+    ) -> StoreResult<Task> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let task = existing_task(conn, id).await?;
+        check_run_lease(conn, Some(lease), task.project_id).await?;
+        if lead_call_done(conn, id, call_key).await? {
+            tx.rollback().await?;
+            return Ok(task);
+        }
+        if task.status != TaskStatus::Queued {
+            return Err(StoreError::Conflict(format!(
+                "task {id} is {}; only a queued task can move to another backend",
+                task.status
+            )));
+        }
+        exec(
+            conn,
+            "UPDATE tasks SET backend_override = ?1 WHERE id = ?2",
+            params![backend.as_str(), id.get()],
+        )
+        .await?;
+        insert_event_in(
+            conn,
+            &NewEvent {
+                project_id: task.project_id,
+                lane_id: task.lane_id,
+                source: TASK_SOURCE.to_owned(),
+                source_event_id: reassign_key(id, call_key),
+                kind: EventKind::System,
+                payload: json!({
+                    "text": format!(
+                        "The project lead moved {id} to {backend}, because the model account \
+                         it ran on reached its usage limit. This is a new session: your earlier \
+                         changes are still in the worktree and your notes are in the task's \
+                         progress file. Read them and continue from where the last run \
+                         stopped; do not start over."
+                    ),
+                    "call_key": call_key,
+                    "backend": backend,
+                }),
+                trust: Trust::System,
+                requested: task.origin.is_requested(),
+                session_ref: None,
+                decision_ref: None,
+                reply_to_ref: None,
+                received_at: now,
+            },
+        )
+        .await?;
+        let moved = existing_task(conn, id).await?;
+        tx.commit().await?;
+        Ok(moved)
     }
 
     /// Creates a task and records the space Lead's ask in the same transaction.

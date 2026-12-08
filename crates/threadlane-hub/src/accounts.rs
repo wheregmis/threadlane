@@ -8,7 +8,9 @@ use threadlane_core::link::LinkError;
 use threadlane_core::model::{Account, BackendKind, Lease, MachineStatus, Run};
 use threadlane_core::runtime::steps::account as step;
 use threadlane_core::runtime::{WakeTarget, Waker};
-use threadlane_core::store::{InboxStore, MachineStore, OrgStore, OutboxStore, StoreResult};
+use threadlane_core::store::{
+    InboxStore, MachineStore, OrgStore, OutboxStore, StoreResult, TaskStore,
+};
 use threadlane_core::time::Timestamp;
 
 use crate::context::format_time;
@@ -121,26 +123,31 @@ impl HubCore {
         let db = &inner.db;
         let accounts = db.accounts().await?;
         let cooling = cooling(&accounts, now);
-        let preferred = match run.agent_id {
-            Some(id) => db.agent(id).await?.map(|agent| agent.backends),
-            None => None,
-        }
-        .unwrap_or_default();
-        let wanted = |kind: &BackendKind| preferred.is_empty() || preferred.contains(kind);
         // A review of committed revisions runs only on the machine that has
         // them, as eligibility requires, so only its accounts can help.
         let task = match db.lane(run.lane_id).await? {
             Some(lane) => lane.task_id,
             None => None,
         };
-        let only = match task {
-            Some(task) => db
-                .pending_task_review(task)
-                .await?
-                .filter(|review| !review.revisions.is_empty())
-                .map(|review| review.machine),
+        let review = match task {
+            Some(task) => db.pending_task_review(task).await?,
             None => None,
         };
+        // A task moved to another backend waits only for that one (#847).
+        let moved = match task {
+            Some(task) if review.is_none() => db.task_backend_override(task).await?,
+            _ => None,
+        };
+        let preferred = match (moved, run.agent_id) {
+            (Some(moved), _) => Some(vec![moved]),
+            (None, Some(id)) => db.agent(id).await?.map(|agent| agent.backends),
+            (None, None) => None,
+        }
+        .unwrap_or_default();
+        let wanted = |kind: &BackendKind| preferred.is_empty() || preferred.contains(kind);
+        let only = review
+            .filter(|review| !review.revisions.is_empty())
+            .map(|review| review.machine);
         let free = db.machines().await?.iter().any(|machine| {
             only.is_none_or(|only| only == machine.id)
                 && !matches!(
@@ -178,6 +185,123 @@ impl HubCore {
             backoff,
             shown: reset.max(backoff),
         })
+    }
+
+    /// Tells the lead of each task paused at a usage limit, once per pause,
+    /// when a backend its agent does not use has a free account where the
+    /// task can run, so the lead can ask you whether to move it there
+    /// (#847). Only the machine that holds a task's worktree counts once it
+    /// has run. Called after every usage limit and on every sweep, so the
+    /// lead hears of an account that frees up later too.
+    pub(crate) async fn offer_backend_switches(&self) -> Result<(), HubError> {
+        let inner = &self.inner;
+        let db = &inner.db;
+        let paused = db.usage_paused_tasks().await?;
+        if paused.is_empty() {
+            return Ok(());
+        }
+        let now = inner.clock.now();
+        let accounts = db.accounts().await?;
+        let cooling = cooling(&accounts, now);
+        let machines: Vec<_> = db
+            .machines()
+            .await?
+            .into_iter()
+            .filter(|machine| {
+                !matches!(
+                    machine.status,
+                    MachineStatus::Revoked | MachineStatus::Offline
+                )
+            })
+            .collect();
+        let mut told = false;
+        for (task_id, pause) in paused {
+            let Some(task) = db.task(task_id).await? else {
+                continue;
+            };
+            let Some(agent) = db.agent(task.agent_id).await? else {
+                continue;
+            };
+            let current = match db.task_backend_override(task.id).await? {
+                Some(moved) => vec![moved],
+                None => agent.backends.clone(),
+            };
+            // An agent that may use any backend already moves by itself.
+            if current.is_empty() {
+                continue;
+            }
+            let holder = db
+                .lane(task.lane_id)
+                .await?
+                .and_then(|lane| lane.last_machine_id);
+            let mut free: Vec<BackendKind> = Vec::new();
+            for machine in machines
+                .iter()
+                .filter(|machine| holder.is_none_or(|id| id == machine.id))
+            {
+                for kind in free_backends(&machine.backends, machine.id, &cooling) {
+                    if !current.contains(&kind) && !free.contains(&kind) {
+                        free.push(kind);
+                    }
+                }
+            }
+            if free.is_empty() {
+                continue;
+            }
+            free.sort_by_key(|kind| BackendKind::ALL.iter().position(|k| k == kind));
+            let resets = accounts
+                .iter()
+                .filter(|account| current.contains(&account.backend))
+                .filter_map(|account| account.cooldown_until)
+                .filter(|until| *until > now)
+                .min()
+                .map_or_else(
+                    || "when its limit resets".to_owned(),
+                    |at| format!("at about {}", format_time(at)),
+                );
+            let named = |kinds: &[BackendKind]| {
+                kinds
+                    .iter()
+                    .map(
+                        |kind| match agent.models.get(kind.as_str()).and_then(|m| m.as_str()) {
+                            Some(model) => format!("{kind} ({model})"),
+                            None => kind.to_string(),
+                        },
+                    )
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let out = named(&current);
+            let options = named(&free);
+            let text = format!(
+                "{id} \"{title}\" is paused, not failed: {agent_name} ran it on {out}, and that \
+                 model account reached its usage limit. Its work so far is kept, and it resumes \
+                 by itself on {out} {resets}. A free account is available now on {options}. \
+                 Ask the user with ask_user whether to switch {id} to one of these so it can \
+                 finish now, or wait for the reset. If they choose a backend, call retry_task \
+                 with task_id {id} and that backend; if they choose to wait, do nothing.",
+                id = task.id,
+                title = task.title,
+                agent_name = agent.name,
+            );
+            let payload = json!({
+                "text": text,
+                "task_id": task.id,
+                "task": task.id.to_string(),
+                "title": task.title,
+                "status": task.status,
+                "usage_limit_paused": true,
+                "paused_on": current,
+                "available": free,
+            });
+            let key = format!("usage-switch:{}:{}", task.id.get(), pause.get());
+            told |= db.offer_backend_switch(&task, key, payload, now).await?;
+        }
+        if told {
+            inner.wake.wake(WakeTarget::Dispatcher);
+            inner.wake.wake(WakeTarget::Runners);
+        }
+        Ok(())
     }
 
     /// When the next cooldown ends, if one is in progress.
