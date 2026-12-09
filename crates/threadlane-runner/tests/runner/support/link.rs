@@ -76,6 +76,8 @@ struct State {
     unwoken_asked: usize,
     begin_run: VecDeque<Result<Begin, LinkError>>,
     append: VecDeque<Result<(), LinkError>>,
+    /// Unscripted drafts are delivered; with `drafts_fail`, every one fails.
+    drafts_fail: bool,
     call_tool: VecDeque<Result<Json, ToolError>>,
     complete: VecDeque<Result<RunOutcome, LinkError>>,
     fail: VecDeque<Result<(), LinkError>>,
@@ -159,6 +161,11 @@ impl FakeLink {
 
     pub fn push_fail(&self, answer: Result<(), LinkError>) {
         self.state().fail.push_back(answer);
+    }
+
+    /// Every later `reply_draft` fails as if the hub were unreachable.
+    pub fn fail_drafts(&self) {
+        self.state().drafts_fail = true;
     }
 
     pub fn push_append(&self, answer: Result<(), LinkError>) {
@@ -257,11 +264,16 @@ impl HubLink for FakeLink {
         run_id: RunId,
         text: &str,
     ) -> Result<(), LinkError> {
-        self.record(Call::Draft {
+        let mut state = self.state();
+        state.calls.push(Call::Draft {
             run: run_id,
             text: text.to_owned(),
         });
-        Ok(())
+        if state.drafts_fail {
+            Err(LinkError::Unreachable)
+        } else {
+            Ok(())
+        }
     }
 
     async fn append(&self, _lease: &Lease, entries: &[JournalEntry]) -> Result<(), LinkError> {

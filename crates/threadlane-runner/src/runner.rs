@@ -690,7 +690,7 @@ impl Inner {
                             buffered = 0;
                         }
                         () = &mut draft_timer, if draft.pending() => {
-                            self.send_draft(lane, assignment, &mut draft).await;
+                            self.send_draft(lane, assignment, &mut draft, draft_timer.as_mut()).await;
                         }
                         event = &mut event => break Next::Event(event),
                     }
@@ -720,7 +720,8 @@ impl Inner {
                     let now = tokio::time::Instant::now();
                     let due = draft.due(now);
                     if due <= now {
-                        self.send_draft(lane, assignment, &mut draft).await;
+                        self.send_draft(lane, assignment, &mut draft, draft_timer.as_mut())
+                            .await;
                     } else {
                         // Coalesced: sent when due, or with the next block.
                         draft_timer.as_mut().reset(due);
@@ -777,7 +778,8 @@ impl Inner {
                     _ => {}
                 }
                 if !event.is_terminal() {
-                    self.send_draft(lane, assignment, &mut draft).await;
+                    self.send_draft(lane, assignment, &mut draft, draft_timer.as_mut())
+                        .await;
                 }
             }
             if event.is_terminal() {
@@ -803,12 +805,17 @@ impl Inner {
     }
 
     /// Shows live followers the reply as it stands now. Best effort: a
-    /// lost draft only delays what the next one shows.
+    /// lost draft only delays what the next one shows. A failed send is
+    /// retried by `timer`, re-armed here so retries keep [`DRAFT_INTERVAL`]
+    /// apart instead of spinning while the hub is unreachable.
+    ///
+    /// [`DRAFT_INTERVAL`]: crate::draft::DRAFT_INTERVAL
     async fn send_draft(
         &self,
         lane: &LaneState,
         assignment: &RunAssignment,
         draft: &mut ReplyDraft,
+        timer: std::pin::Pin<&mut tokio::time::Sleep>,
     ) {
         let Some(text) = draft.take(tokio::time::Instant::now()) else {
             return;
@@ -820,8 +827,10 @@ impl Inner {
         {
             Ok(()) => draft.delivered(),
             Err(error) => {
-                // Kept pending: the next event or a later delta sends it again.
+                // Kept pending: the timer, the next event or a later delta
+                // sends it again, no sooner than the interval allows.
                 draft.failed();
+                timer.reset(draft.due(tokio::time::Instant::now()));
                 debug!(run = %assignment.run_id, %error, "could not stream the reply draft");
             }
         }

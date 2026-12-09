@@ -926,3 +926,33 @@ async fn deltas_are_dropped_when_the_reply_does_not_stream() {
             .any(|event| matches!(event, BackendEvent::TextDelta { .. }))
     );
 }
+
+#[tokio::test]
+async fn a_failing_draft_is_retried_at_the_interval_not_in_a_spin() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    h.link.fail_drafts();
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Hel"))
+            // The backend thinks while the hub stays unreachable.
+            .then(ScriptStep::Wait(Duration::from_secs(1)))
+            .then(ScriptStep::Text("Hello".into()))
+            .finish("Hello"),
+    );
+
+    let task = h.spawn_work_once();
+    eventually("the backend waits", || h.clock.sleepers() > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // About one retry per 60 ms interval; a spin would send thousands.
+    let sent = drafts(&h);
+    assert!(sent.len() >= 2, "retried: {sent:?}");
+    assert!(sent.len() <= 8, "spaced by the interval: {}", sent.len());
+    assert!(sent.iter().all(|text| text == "Hel"), "{sent:?}");
+
+    h.clock.advance(Duration::from_secs(1));
+    assert!(task.await.expect("task").expect("work_once"));
+}
