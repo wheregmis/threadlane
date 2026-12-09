@@ -39,6 +39,7 @@ mod brand;
 mod components;
 mod icons;
 mod keyboard;
+mod lead_poll;
 mod local_hub;
 mod menus;
 mod navigation;
@@ -53,6 +54,7 @@ use work::{WorkPage, WorkView};
 
 use icons::DesktopAssets;
 use keyboard::{DecisionScroll, HistoryScroll};
+use lead_poll::LeadPollSlot;
 use refresh_gate::RefreshGate;
 use tokens::{
     LG, MD, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, TABULAR, TYPE_BODY,
@@ -463,6 +465,8 @@ struct Desktop {
     refresh_gate: RefreshGate,
     project_load: Option<Task<()>>,
     project_load_pending: Option<PendingProjectLoad>,
+    /// A lead status read the open conversation asked for between refreshes.
+    lead_poll: LeadPollSlot<(Task<()>, tokio::task::AbortHandle)>,
     keyboard_focus: FocusHandle,
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
@@ -791,6 +795,16 @@ impl Desktop {
                 }
             }
         });
+        let lead_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(threadlane_desktop::LEAD_POLL_EVERY)
+                    .await;
+                if this.update(cx, |this, cx| this.poll_lead(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let screen = start.unwrap_or(Screen::Home);
         screens::shell::follow_screen(&mut state, &screen);
         state.set_decision_scope(screen.decision_scope());
@@ -851,6 +865,7 @@ impl Desktop {
             refresh_gate: RefreshGate::default(),
             project_load: None,
             project_load_pending: None,
+            lead_poll: LeadPollSlot::default(),
             keyboard_focus,
             sidebar_collapsed,
             sidebar_width,
@@ -947,7 +962,7 @@ impl Desktop {
             render_count: Cell::new(0),
             desktop_updatable: threadlane_updater::Component::Desktop.available(),
             updates: HashMap::new(),
-            _tasks: vec![follow, refresh_loop, clock],
+            _tasks: vec![follow, refresh_loop, clock, lead_poll],
             _subscriptions: subscriptions,
         }
     }
@@ -1008,6 +1023,56 @@ impl Desktop {
             }
         })
         .detach();
+    }
+
+    /// Asks after the open conversation's lead while it works or a message
+    /// waits for it, so its status does not lag a full refresh behind.
+    fn poll_lead(&mut self, cx: &mut Context<Self>) {
+        let Screen::Project {
+            space,
+            project,
+            tab: Tab::Conversation,
+        } = &self.screen
+        else {
+            return;
+        };
+        if !self
+            .state
+            .lead_polls_fast(space, project, SystemClock.now())
+        {
+            return;
+        }
+        let Some((id, old)) = self.lead_poll.begin(space, project) else {
+            return;
+        };
+        // A read for a conversation you left must not hold up this one.
+        if let Some((task, abort)) = old {
+            abort.abort();
+            drop(task);
+        }
+        let (space, project) = (space.clone(), project.clone());
+        let core = Arc::clone(&self.core);
+        let (in_space, named) = (space.clone(), project.clone());
+        let job = self.tokio.spawn(async move {
+            core.read()
+                .await
+                .lead_status(Some(&in_space), Some(&named))
+                .await
+        });
+        let abort = job.abort_handle();
+        let (held_space, held_project) = (space.clone(), project.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let status = job.await;
+            let _gone = this.update(cx, |this, cx| {
+                this.lead_poll.finish(id);
+                if let Ok(status) = status {
+                    this.state.apply_lead_status(&space, &project, status);
+                    cx.notify();
+                }
+            });
+        });
+        self.lead_poll
+            .hold(id, &held_space, &held_project, (task, abort));
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1112,9 +1177,14 @@ impl Desktop {
         cx.notify();
         let core = Arc::clone(&self.core);
         let (send, mut receive) = mpsc::unbounded_channel();
+        let lead_polls = self.state.lead_polls();
         let job = self.tokio.spawn(async move {
             let core = core.read().await;
-            refresh_each(&core, |_, part| send.send(part).is_ok()).await;
+            refresh_each(&core, |_, mut part| {
+                part.started_after_lead_polls(lead_polls);
+                send.send(part).is_ok()
+            })
+            .await;
             core.hubs()
                 .iter()
                 .map(|hub| hub.name.clone())
@@ -1264,6 +1334,7 @@ impl Desktop {
                     );
                 }
                 let pulls_for = (tab == Tab::Tasks).then(|| (space.clone(), project.clone()));
+                let lead_reads = self.state.lead_reads(&space, &project);
                 let job = self.tokio.spawn(async move {
                     load_project_tab(
                         &*core.read().await,
@@ -1281,6 +1352,7 @@ impl Desktop {
                         this.project_load = None;
                         let pending = this.project_load_pending.take();
                         if let Ok(mut loaded) = loaded {
+                            loaded.started_after_lead_reads(lead_reads);
                             if let Some(pending) = &pending {
                                 loaded.keep_refreshed_parts(pending.refreshed);
                             }

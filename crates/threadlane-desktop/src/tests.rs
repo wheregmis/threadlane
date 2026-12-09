@@ -54,6 +54,7 @@ struct FakeHub {
     machines: Mutex<Vec<Machine>>,
     accounts: Mutex<Vec<Account>>,
     lead: Mutex<Option<Timestamp>>,
+    lead_step: Mutex<Option<RunStep>>,
     stopped: Mutex<Vec<LaneTarget>>,
     pacing: Mutex<Pacing>,
     held: Mutex<Option<HeldResults>>,
@@ -673,7 +674,7 @@ impl HubApi for FakeHub {
                 Err(ApiError::Internal("lead status unavailable".to_owned()))
             }
             OverviewRequest::Lead { project } => Ok(OverviewReply::Lead {
-                latest_step: None,
+                latest_step: self.lead_step.lock().unwrap().clone(),
                 running_since: *self.lead.lock().expect("lock"),
                 stopped: self
                     .stopped
@@ -743,6 +744,7 @@ impl HubApi for FakeHub {
                         project: project.name.clone(),
                         running_since: *self.lead.lock().unwrap(),
                         stopped: false,
+                        latest_step: None,
                     })
                     .collect();
                 Ok(OverviewReply::Work {
@@ -10137,6 +10139,257 @@ async fn tasks_filling_every_machine_leave_the_lead_slot_free() {
     assert!(state.machines_busy("work").is_some());
     assert_eq!(state.lead_slots_full("work"), None);
     assert_eq!(state.lead_held_for_machine("work", "api", &[you]), None);
+}
+
+#[test]
+fn lead_tool_steps_read_as_what_the_lead_is_doing() {
+    for (step, words) in [
+        ("Called mcp__threadlane__list_tasks", "Checking tasks"),
+        (
+            "Called mcp__threadlane__memory_view · project/notes/INDEX.md",
+            "Reading project/notes/INDEX.md",
+        ),
+        ("Called mcp__threadlane__memory_view", "Reading memory"),
+        ("Called mcp__threadlane__create_task", "Creating a task"),
+        ("Called mcp__threadlane__github_cli", "Checking GitHub"),
+        (
+            "Called mcp__threadlane__pr_review_status",
+            "Checking PR review",
+        ),
+        ("Called mcp__threadlane__send_message", "Writing reply"),
+        ("Called send_message", "Writing reply"),
+    ] {
+        assert_eq!(step_words(step), words, "{step}");
+    }
+}
+
+fn lead_step(description: &str, at: i64) -> RunStep {
+    RunStep {
+        kind: "tool_use".to_owned(),
+        description: description.to_owned(),
+        at: Timestamp::from_millis(at),
+    }
+}
+
+#[tokio::test]
+async fn the_lead_status_carries_its_latest_step_into_the_project() {
+    let work = FakeHub::new("Work", Vec::new());
+    let since = Timestamp::from_millis(60_000);
+    *work.lead.lock().unwrap() = Some(since);
+    let step = lead_step("Called mcp__threadlane__list_tasks", 61_000);
+    *work.lead_step.lock().unwrap() = Some(step.clone());
+    let (_dir, core) = core(&[("work", &work)]);
+
+    let status = core.lead_status(Some("work"), Some("api")).await.unwrap();
+    assert_eq!(status.project, "api");
+    assert_eq!(status.running_since, Some(since));
+    assert_eq!(status.latest_step.as_ref(), Some(&step));
+
+    let mut state = AppState::default();
+    state.apply_project(load_project(&core, "work", "api").await);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!(view.lead, Some(since));
+    assert_eq!(view.lead_step.as_ref(), Some(&step));
+
+    // A batched work refresh has no steps; the same run keeps its step.
+    work.batched_work.store(true, Ordering::SeqCst);
+    state.apply(refresh(&core).await);
+    assert_eq!(
+        state.project("work", "api").unwrap().lead_step.as_ref(),
+        Some(&step)
+    );
+
+    // A step read between refreshes replaces it, and an idle lead has none.
+    let next = lead_step("Called mcp__threadlane__send_message", 62_000);
+    *work.lead_step.lock().unwrap() = Some(next.clone());
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.project("work", "api").unwrap().lead_step.as_ref(),
+        Some(&next)
+    );
+    *work.lead.lock().unwrap() = None;
+    *work.lead_step.lock().unwrap() = None;
+    state.apply(refresh(&core).await);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
+}
+
+#[tokio::test]
+async fn the_app_asks_after_a_lead_often_only_while_it_works_or_is_awaited() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+    let sent = Timestamp::from_millis(100_000);
+    let later = |ms: u64| Timestamp::from_millis(sent.as_millis() + i64::try_from(ms).unwrap());
+    assert!(!state.lead_polls_fast("work", "api", sent), "idle");
+
+    state.sent("work", "api", "hello", EventId(1), sent);
+    assert!(
+        state.lead_polls_fast("work", "api", later(2_000)),
+        "awaited"
+    );
+    let limit = u64::try_from(AWAIT_LEAD_FOR.as_millis()).unwrap();
+    assert!(
+        !state.lead_polls_fast("work", "api", later(limit)),
+        "gives up when no run picks it up"
+    );
+
+    // Once a run picks the message up, it polls while the run works, and
+    // stops when it ends.
+    *work.lead.lock().unwrap() = Some(later(1_000));
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert!(
+        state.lead_polls_fast("work", "api", later(limit * 2)),
+        "running"
+    );
+    *work.lead.lock().unwrap() = None;
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert!(
+        !state.lead_polls_fast("work", "api", later(3_000)),
+        "answered"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_lead_poll_keeps_the_last_known_lead_status() {
+    let work = FakeHub::new("Work", Vec::new());
+    let since = Timestamp::from_millis(60_000);
+    *work.lead.lock().unwrap() = Some(since);
+    let step = lead_step("Called mcp__threadlane__list_tasks", 61_000);
+    *work.lead_step.lock().unwrap() = Some(step.clone());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+
+    work.lead_fail.store(true, Ordering::SeqCst);
+    let failed = core.lead_status(Some("work"), Some("api")).await;
+    assert!(failed.is_err());
+    state.apply_lead_status("work", "api", failed);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!(
+        (view.lead, view.lead_step.as_ref()),
+        (Some(since), Some(&step))
+    );
+    assert!(matches!(
+        state.project_gap("work", "api", Part::Lead),
+        Some(Gap::Failed(_))
+    ));
+    assert!(state.lead_polls_fast("work", "api", since), "keeps polling");
+    assert_eq!(state.lead_reads("work", "api"), 0);
+
+    // Only a read that answers can say the lead went idle.
+    work.lead_fail.store(false, Ordering::SeqCst);
+    *work.lead.lock().unwrap() = None;
+    *work.lead_step.lock().unwrap() = None;
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    let view = state.project("work", "api").unwrap();
+    assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
+    assert_eq!(state.project_gap("work", "api", Part::Lead), None);
+}
+
+#[tokio::test]
+async fn a_project_load_older_than_a_lead_poll_keeps_the_polled_status() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+
+    // A load starts while the lead is idle ...
+    let reads = state.lead_reads("work", "api");
+    let mut older = load_project(&core, "work", "api").await;
+    older.started_after_lead_reads(reads);
+
+    // ... a poll sees the run that started meanwhile ...
+    let since = Timestamp::from_millis(60_000);
+    let step = lead_step("Called mcp__threadlane__create_task", 61_000);
+    *work.lead.lock().unwrap() = Some(since);
+    *work.lead_step.lock().unwrap() = Some(step.clone());
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+
+    // ... and the load's idle answer, arriving last, does not undo it.
+    state.apply_project(older);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!(
+        (view.lead, view.lead_step.as_ref()),
+        (Some(since), Some(&step))
+    );
+
+    // A load that started after the poll is applied as usual.
+    *work.lead.lock().unwrap() = None;
+    *work.lead_step.lock().unwrap() = None;
+    let mut newer = load_project(&core, "work", "api").await;
+    newer.started_after_lead_reads(state.lead_reads("work", "api"));
+    state.apply_project(newer);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
+}
+
+#[tokio::test]
+async fn a_refresh_older_than_a_lead_poll_keeps_the_polled_status() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+
+    // A refresh starts while the lead is idle ...
+    let polls = state.lead_polls();
+    let mut older = refresh(&core).await;
+    older.started_after_lead_polls(polls);
+
+    // ... a poll sees the run that started meanwhile ...
+    let since = Timestamp::from_millis(60_000);
+    let step = lead_step("Called mcp__threadlane__list_tasks", 61_000);
+    *work.lead.lock().unwrap() = Some(since);
+    *work.lead_step.lock().unwrap() = Some(step.clone());
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+
+    // ... and the refresh's idle answer, arriving last, does not undo it.
+    state.apply_partial(older);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!(
+        (view.lead, view.lead_step.as_ref()),
+        (Some(since), Some(&step))
+    );
+    assert_eq!(state.running_leads().len(), 1);
+
+    // A refresh that started after the poll is applied as usual.
+    *work.lead.lock().unwrap() = None;
+    *work.lead_step.lock().unwrap() = None;
+    let mut newer = refresh(&core).await;
+    newer.started_after_lead_polls(state.lead_polls());
+    state.apply_partial(newer);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
+    assert!(state.running_leads().is_empty());
 }
 
 #[test]

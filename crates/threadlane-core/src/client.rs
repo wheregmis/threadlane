@@ -938,11 +938,14 @@ pub struct WorkOverview {
     pub leads: Vec<ProjectLeadStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectLeadStatus {
     pub project: String,
     pub running_since: Option<Timestamp>,
     pub stopped: bool,
+    /// The latest journal step of the lead's active run, when the hub said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_step: Option<RunStep>,
 }
 
 /// Exclusive position in the newest-first task activity.

@@ -27,8 +27,8 @@ use threadlane_core::admission::AdmittedKey;
 use threadlane_core::client::{
     Accepted, AgentTemplate, ApiError, BindingSummary, ConversationEntry, DecisionReply,
     DecisionRequest, FeedItem, HubApi, HubInfo, LeadRun, MemoryReply, MemoryRequest, OrgReply,
-    OrgRequest, OverviewReply, OverviewRequest, PairingReply, PairingRequest, ProjectSummary,
-    TaskDetail, TaskSummary, UserMessage,
+    OrgRequest, OverviewReply, OverviewRequest, PairingReply, PairingRequest, ProjectLeadStatus,
+    ProjectSummary, TaskDetail, TaskSummary, UserMessage,
 };
 use threadlane_core::ids::{DecisionId, TaskId};
 use threadlane_core::model::{
@@ -1603,10 +1603,12 @@ impl ClientCore {
     ) -> Result<Option<Timestamp>, ClientError> {
         self.lead_status(space, project)
             .await
-            .map(|(since, _)| since)
+            .map(|status| status.running_since)
     }
 
-    /// Reads when the lead started its current run and whether its lane is stopped.
+    /// Reads when the lead started its current run, whether its lane is
+    /// stopped, and the latest step of that run. `project` is as asked:
+    /// empty for General.
     ///
     /// # Errors
     ///
@@ -1615,7 +1617,7 @@ impl ClientCore {
         &self,
         space: Option<&str>,
         project: Option<&str>,
-    ) -> Result<(Option<Timestamp>, bool), ClientError> {
+    ) -> Result<ProjectLeadStatus, ClientError> {
         let request = OverviewRequest::Lead {
             project: project.map(str::to_owned),
         };
@@ -1624,10 +1626,16 @@ impl ClientCore {
                 _,
                 OverviewReply::Lead {
                     running_since,
+                    latest_step,
                     stopped,
                     ..
                 },
-            ) => Ok((running_since, stopped)),
+            ) => Ok(ProjectLeadStatus {
+                project: project.unwrap_or_default().to_owned(),
+                running_since,
+                stopped,
+                latest_step,
+            }),
             (space, _) => Err(wrong_reply(&space, "lead")),
         }
     }

@@ -1182,7 +1182,8 @@ const FILE_TOOLS: [&str; 6] = [
 const COMMAND_TOOLS: [&str; 4] = ["Bash", "command_execution", "shell", "exec_command"];
 
 /// A run step as a person would say it: `Running cargo test` for
-/// `Called Bash · cargo test`, and `Working on the next step` for the bare
+/// `Called Bash · cargo test`, `Checking tasks` for the lead's
+/// `list_tasks`, and `Working on the next step` for the bare
 /// `Tool returned` that follows every call.
 #[must_use]
 pub fn step_words(description: &str) -> String {
@@ -1202,8 +1203,14 @@ pub fn step_words(description: &str) -> String {
         "Editing"
     } else {
         match tool {
-            "Read" => "Reading",
+            "memory_view" if target.is_empty() => return "Reading memory".to_owned(),
+            "Read" | "memory_view" => "Reading",
             "Grep" | "Glob" => "Searching",
+            "list_tasks" => return "Checking tasks".to_owned(),
+            "create_task" => return "Creating a task".to_owned(),
+            "github_cli" => return "Checking GitHub".to_owned(),
+            "pr_review_status" => return "Checking PR review".to_owned(),
+            "send_message" => return "Writing reply".to_owned(),
             "WebFetch" | "WebSearch" => "Looking up",
             _ if target.is_empty() => return format!("Using {tool}"),
             _ => return format!("Using {tool} · {target}"),
