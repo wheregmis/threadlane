@@ -301,11 +301,6 @@ impl TaskMainView {
         self.list_state.reset(0);
     }
 
-    pub(crate) fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
-        self.list_state.scroll_to_end();
-        cx.notify();
-    }
-
     fn apply_sync(
         &mut self,
         sync_key: TaskSyncKey,
@@ -339,39 +334,41 @@ impl TaskMainView {
                 .count();
             let old_end = self.row_keys.len() - suffix;
             let new_end = row_keys.len() - suffix;
+            // Capture the visible row's stable identity before splicing or
+            // remeasuring: when one refresh adds or removes rows on both sides
+            // of the current reading spot (including a net-zero count change),
+            // rows inside `prefix..old_end` can shift indices and `splice`
+            // would otherwise collapse the anchor to `prefix`.
+            let scroll_top = self.list_state.logical_scroll_top();
+            let preserved_anchor = (reveal_index.is_none()
+                && is_scrolled(scroll_top)
+                && scroll_top.item_ix >= prefix
+                && scroll_top.item_ix < old_end)
+                .then(|| {
+                    self.row_keys
+                        .get(scroll_top.item_ix)
+                        .map(|key| (key.anchor(), scroll_top.item_ix, scroll_top.offset_in_item))
+                })
+                .flatten();
             if old_end == new_end {
                 if prefix < old_end {
                     self.list_state.remeasure_items(prefix..old_end);
                 }
             } else {
-                // Capture the visible row's stable identity before splicing: when
-                // one refresh adds rows both above and below the current reading
-                // spot (e.g. outcome banner + final result moment), `splice`
-                // covers the visible row and would collapse the anchor to `prefix`.
-                let scroll_top = self.list_state.logical_scroll_top();
-                let preserved_anchor = (reveal_index.is_none()
-                    && is_scrolled(scroll_top)
-                    && scroll_top.item_ix >= prefix
-                    && scroll_top.item_ix < old_end)
-                    .then(|| {
-                        self.row_keys.get(scroll_top.item_ix).map(|key| {
-                            (key.anchor(), scroll_top.item_ix, scroll_top.offset_in_item)
-                        })
-                    })
-                    .flatten();
                 self.list_state.splice(prefix..old_end, new_end - prefix);
-                if let Some((anchor, old_ix, offset_in_item)) = preserved_anchor
-                    && let Some((new_ix, _)) = row_keys
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, key)| key.anchor() == anchor)
-                        .min_by_key(|(ix, _)| ix.abs_diff(old_ix))
-                {
-                    self.list_state.scroll_to(ListOffset {
-                        item_ix: new_ix,
-                        offset_in_item,
-                    });
-                }
+            }
+            if let Some((anchor, old_ix, offset_in_item)) = preserved_anchor
+                && let Some((new_ix, _)) = row_keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, key)| key.anchor() == anchor)
+                    .min_by_key(|(ix, _)| ix.abs_diff(old_ix))
+                && (old_end != new_end || new_ix != old_ix)
+            {
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: new_ix,
+                    offset_in_item,
+                });
             }
             self.row_keys = row_keys;
         }
@@ -3358,7 +3355,7 @@ mod tests {
         );
 
         // Complete the task in one refresh: adds OutcomeBanner above the timeline
-        // AND a final result moment below it.
+        // AND prepends the final result moment to the top of the timeline.
         cx.update(|cx| {
             view.update(cx, |desktop, cx| {
                 desktop.state.apply_task(TaskLoad::loaded(
@@ -3576,6 +3573,681 @@ mod tests {
             (re_revealed_y - after_reply_y).abs() < 40.0,
             "re-revealing note from far below should land near the note field ({after_reply_y}), got {re_revealed_y}"
         );
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn task_timeline_renders_newest_first_and_created_last(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use threadlane_client::{ClientCore, ClientDirs};
+        use threadlane_desktop::{AppState, TaskLoad};
+        use tokio::sync::{RwLock, mpsc};
+
+        use super::TaskRowKey;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+
+        let mut state = AppState::paired(["work"]);
+        state.apply_task(TaskLoad::loaded(
+            "work".into(),
+            long_task_detail(false),
+            Vec::new(),
+        ));
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+        let screen = crate::Screen::Task {
+            space: "work".into(),
+            task: TaskId(42),
+        };
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(780.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let header_ix = main
+                .row_keys
+                .iter()
+                .position(|key| matches!(key, TaskRowKey::TimelineHeader(false)))
+                .expect("timeline header");
+            let moment_ids: Vec<&str> = main.row_keys[header_ix + 1..]
+                .iter()
+                .map_while(|key| match key {
+                    TaskRowKey::TimelineMoment { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                moment_ids.len() > 20,
+                "expected long task timeline, got {}",
+                moment_ids.len()
+            );
+            assert_eq!(
+                moment_ids.first().copied(),
+                Some("ended-D-0040"),
+                "newest event must sit directly under Timeline header"
+            );
+            assert_eq!(
+                moment_ids.last().copied(),
+                Some("created"),
+                "Created must sit last in the Timeline"
+            );
+            assert!(
+                moment_ids.iter().position(|id| *id == "run-30")
+                    < moment_ids.iter().position(|id| *id == "run-1"),
+                "newer runs must appear above older runs"
+            );
+            assert_eq!(
+                main.snapshot.timeline.last().map(|m| m.id.as_str()),
+                Some("created")
+            );
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn task_timeline_live_events_appear_at_top_without_jumping_scroll(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, ScrollDelta, ScrollWheelEvent, TouchPhase,
+            WindowBounds, WindowOptions, point, px, size,
+        };
+        use threadlane_client::{ClientCore, ClientDirs};
+        use threadlane_core::client::ConversationEntry;
+        use threadlane_core::ids::{DecisionId, EventId};
+        use threadlane_core::model::DecisionStatus;
+        use threadlane_desktop::{AppState, TaskLoad};
+        use tokio::sync::{RwLock, mpsc};
+
+        use super::TaskRowKey;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+
+        let base_ms = 1_795_000_000_000i64;
+        let mut detail = long_task_detail(false);
+        detail.summary.task.status = TaskStatus::WaitingOnYou;
+        detail.summary.task.waiting_reason = Some("Waiting for follow-up".into());
+        detail.summary.task.result = None;
+        detail.stopped = true;
+
+        let mut state = AppState::paired(["work"]);
+        state.apply_task(TaskLoad::loaded("work".into(), detail.clone(), Vec::new()));
+
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+        let screen = crate::Screen::Task {
+            space: "work".into(),
+            task: TaskId(42),
+        };
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(780.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+
+        let draw = |cx: &mut TestAppContext| {
+            let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+
+        // 1. At the top of the page, a new live event prepends to Timeline and stays at top.
+        detail.messages.push(ConversationEntry::You {
+            event_id: EventId(901),
+            text: "Latest live update while viewing the top.".into(),
+            at: Timestamp::from_millis(base_ms + 5_000_000),
+            images: Vec::new(),
+        });
+        cx.update(|cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.state.apply_task(TaskLoad::loaded(
+                    "work".into(),
+                    detail.clone(),
+                    Vec::new(),
+                ));
+                cx.notify();
+            });
+        });
+        draw(cx);
+
+        cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            assert!(
+                main.scroll_px_y().abs() < 1.0,
+                "live event at top should keep viewport at top, got {}",
+                main.scroll_px_y()
+            );
+            let header_ix = main
+                .row_keys
+                .iter()
+                .position(|key| matches!(key, TaskRowKey::TimelineHeader(false)))
+                .expect("timeline header");
+            assert!(
+                matches!(
+                    main.row_keys.get(header_ix + 1),
+                    Some(TaskRowKey::TimelineMoment { id, .. }) if id == "you-901"
+                ),
+                "expected new live event at top of timeline, got {:?}",
+                main.row_keys.get(header_ix + 1)
+            );
+        });
+
+        // 2. Scroll down into the Timeline, then prepend another live event:
+        //    the new event appears at top while the visible row stays pinned.
+        for step in 0..25 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position: point(px(500.), px(400.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                        modifiers: Default::default(),
+                        touch_phase: if step == 0 {
+                            TouchPhase::Started
+                        } else {
+                            TouchPhase::Moved
+                        },
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        }
+
+        let (scroll_before, anchor_before) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (top, main.row_anchor_at(top.item_ix))
+        });
+        assert!(
+            anchor_before
+                .as_deref()
+                .is_some_and(|a| a.starts_with("TimelineMoment(")),
+            "expected scrolled anchor in Timeline, got {anchor_before:?}"
+        );
+
+        detail.messages.push(ConversationEntry::You {
+            event_id: EventId(902),
+            text: "Second live update while scrolled into older history.".into(),
+            at: Timestamp::from_millis(base_ms + 5_100_000),
+            images: Vec::new(),
+        });
+        cx.update(|cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.state.apply_task(TaskLoad::loaded(
+                    "work".into(),
+                    detail.clone(),
+                    Vec::new(),
+                ));
+                cx.notify();
+            });
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let (scroll_after, anchor_after, first_moment) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            let header_ix = main
+                .row_keys
+                .iter()
+                .position(|key| matches!(key, TaskRowKey::TimelineHeader(false)))
+                .expect("timeline header");
+            let first = match main.row_keys.get(header_ix + 1) {
+                Some(TaskRowKey::TimelineMoment { id, .. }) => Some(id.clone()),
+                _ => None,
+            };
+            (top, main.row_anchor_at(top.item_ix), first)
+        });
+        assert_eq!(first_moment.as_deref(), Some("you-902"));
+        assert_eq!(
+            anchor_after, anchor_before,
+            "prepending live Timeline event must not jump the visible Timeline row"
+        );
+        assert_eq!(scroll_after.item_ix, scroll_before.item_ix + 1);
+        assert_eq!(scroll_after.offset_in_item, scroll_before.offset_in_item);
+
+        // 3. Net-zero row count delta with shifted rows on both sides of the visible row:
+        //    remove WaitingBanner and StoppedBanner above (-2) while adding an auto-allowed
+        //    decision (+1 TimelineMoment above, +1 PastDecision below) => total delta 0,
+        //    visible Timeline row shifted up by 1 and must stay pinned.
+        let rows_before_zero_delta =
+            cx.update(|cx| view.read(cx).task_main_view.read(cx).rendered_row_count());
+        detail.stopped = false;
+        detail.summary.task.status = TaskStatus::InReview;
+        detail.summary.task.waiting_reason = None;
+        let mut auto_decision = detail.decisions[0].clone();
+        auto_decision.id = DecisionId(903);
+        auto_decision.status = DecisionStatus::Answered;
+        auto_decision.created_at = Timestamp::from_millis(base_ms + 5_200_000);
+        auto_decision.answer = Some(serde_json::json!({ "by_default": true }));
+        detail.decisions.push(auto_decision);
+        cx.update(|cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.state.apply_task(TaskLoad::loaded(
+                    "work".into(),
+                    detail.clone(),
+                    Vec::new(),
+                ));
+                cx.notify();
+            });
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let (rows_after_zero_delta, scroll_zero, anchor_zero) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (
+                main.rendered_row_count(),
+                top,
+                main.row_anchor_at(top.item_ix),
+            )
+        });
+        assert_eq!(rows_after_zero_delta, rows_before_zero_delta);
+        assert_eq!(
+            anchor_zero, anchor_after,
+            "net-zero row count refresh must preserve the visible Timeline row"
+        );
+        assert_eq!(scroll_zero.item_ix, scroll_after.item_ix - 1);
+        assert_eq!(scroll_zero.offset_in_item, scroll_after.offset_in_item);
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn task_steps_load_earlier_keeps_scroll_stable_and_timeline_newest_first(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, ScrollDelta, ScrollWheelEvent, TouchPhase,
+            WindowBounds, WindowOptions, point, px, size,
+        };
+        use threadlane_client::{ClientCore, ClientDirs};
+        use threadlane_core::client::{ActivityCursor, RunStep, TaskActivityEntry};
+        use threadlane_core::ids::RunId;
+        use threadlane_desktop::{AppState, TaskLoad};
+        use tokio::sync::{RwLock, mpsc};
+
+        use super::TaskRowKey;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+
+        let make_entries = |from: i64, to: i64| -> Vec<TaskActivityEntry> {
+            (from..=to)
+                .rev()
+                .map(|seq| TaskActivityEntry {
+                    position: ActivityCursor { run: RunId(1), seq },
+                    step: RunStep {
+                        kind: "tool_use".into(),
+                        description: format!("Called Edit · src/file_{seq}.rs"),
+                        at: Timestamp::from_millis(1_795_000_000_000 + seq * 1_000),
+                    },
+                })
+                .collect()
+        };
+
+        let mut state = AppState::paired(["work"]);
+        state.apply_task(TaskLoad::loaded(
+            "work".into(),
+            long_task_detail(false),
+            Vec::new(),
+        ));
+        state.toggle_activity("work", TaskId(42));
+
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+        let screen = crate::Screen::Task {
+            space: "work".into(),
+            task: TaskId(42),
+        };
+        let initial_entries = make_entries(41, 60);
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(780.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop.task_activity.apply_page(
+                            None,
+                            initial_entries,
+                            Some(ActivityCursor {
+                                run: RunId(1),
+                                seq: 41,
+                            }),
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        // Scroll into Steps (above "Load earlier activity") and load an earlier page.
+        for step in 0..8 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position: point(px(500.), px(400.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                        modifiers: Default::default(),
+                        touch_phase: if step == 0 {
+                            TouchPhase::Started
+                        } else {
+                            TouchPhase::Moved
+                        },
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        }
+        let (steps_scroll_before, steps_anchor_before) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (top, main.row_anchor_at(top.item_ix))
+        });
+        assert!(
+            steps_anchor_before
+                .as_deref()
+                .is_some_and(|a| a.starts_with("ActivityRow")),
+            "expected anchor in Steps, got {steps_anchor_before:?}"
+        );
+
+        let page2 = make_entries(21, 40);
+        cx.update(|cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.task_activity.apply_page(
+                    Some(ActivityCursor {
+                        run: RunId(1),
+                        seq: 41,
+                    }),
+                    page2,
+                    Some(ActivityCursor {
+                        run: RunId(1),
+                        seq: 21,
+                    }),
+                );
+                cx.notify();
+            });
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let (steps_scroll_after, steps_anchor_after) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (top, main.row_anchor_at(top.item_ix))
+        });
+        assert_eq!(steps_anchor_after, steps_anchor_before);
+        assert_eq!(steps_scroll_after.item_ix, steps_scroll_before.item_ix);
+        assert_eq!(
+            steps_scroll_after.offset_in_item,
+            steps_scroll_before.offset_in_item
+        );
+
+        // Now scroll down into the newest-first Timeline and load another earlier
+        // Steps page above it: the visible Timeline row must remain pinned.
+        for step in 0..35 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position: point(px(500.), px(400.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                        modifiers: Default::default(),
+                        touch_phase: if step == 0 {
+                            TouchPhase::Started
+                        } else {
+                            TouchPhase::Moved
+                        },
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        }
+        let (tl_scroll_before, tl_anchor_before) = cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            (top, main.row_anchor_at(top.item_ix))
+        });
+        assert!(
+            tl_anchor_before
+                .as_deref()
+                .is_some_and(|a| a.starts_with("TimelineMoment(")),
+            "expected anchor in Timeline, got {tl_anchor_before:?}"
+        );
+
+        let page3 = make_entries(1, 20);
+        cx.update(|cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.task_activity.apply_page(
+                    Some(ActivityCursor {
+                        run: RunId(1),
+                        seq: 21,
+                    }),
+                    page3,
+                    None,
+                );
+                cx.notify();
+            });
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|cx| {
+            let main = view.read(cx).task_main_view.read(cx);
+            let top = main.logical_scroll_top();
+            assert_eq!(main.row_anchor_at(top.item_ix), tl_anchor_before);
+            assert_eq!(top.offset_in_item, tl_scroll_before.offset_in_item);
+            // Steps are newest first and Timeline below stays newest first with Created last.
+            assert_eq!(
+                main.snapshot.feed_rows.first().map(|f| f.row.text.as_str()),
+                Some("src/file_60.rs")
+            );
+            assert_eq!(
+                main.snapshot.feed_rows.last().map(|f| f.row.text.as_str()),
+                Some("src/file_1.rs")
+            );
+            assert!(
+                !main
+                    .row_keys
+                    .iter()
+                    .any(|key| matches!(key, TaskRowKey::ActivityEarlier(_)))
+            );
+            assert_eq!(
+                main.snapshot.timeline.last().map(|m| m.id.as_str()),
+                Some("created")
+            );
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn focus_composer_on_task_keeps_scroll_position_at_top(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Focusable as _, Point, WindowBounds, WindowOptions, px, size,
+        };
+        use threadlane_client::{ClientCore, ClientDirs};
+        use threadlane_desktop::{AppState, TaskLoad};
+        use tokio::sync::{RwLock, mpsc};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+
+        let mut state = AppState::paired(["work"]);
+        state.apply_task(TaskLoad::loaded(
+            "work".into(),
+            long_task_detail(false),
+            Vec::new(),
+        ));
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+        let screen = crate::Screen::Task {
+            space: "work".into(),
+            task: TaskId(42),
+        };
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(780.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |desktop, cx| desktop.focus_composer(window, cx));
+            window.draw(cx).clear(cx);
+        });
+
+        let (scroll_y, focused) = cx
+            .update_window(window.into(), |_, window, cx| {
+                let desktop = view.read(cx);
+                (
+                    desktop.task_main_view.read(cx).scroll_px_y(),
+                    desktop.task_composer.focus_handle(cx).is_focused(window),
+                )
+            })
+            .expect("window update");
+        assert!(
+            scroll_y.abs() < 1.0,
+            "focusing the docked task composer must not jump down to Created, got {scroll_y}"
+        );
+        assert!(focused, "task composer should receive focus");
 
         let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
     }

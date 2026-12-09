@@ -157,6 +157,7 @@ fn main() -> ExitCode {
                 };
                 let mut desktop = Desktop::new(state, core, tokio, feed, start, window, cx);
                 desktop.match_hub_builds(cx);
+                desktop.match_clis(cx);
                 desktop
             })
         });
@@ -454,6 +455,8 @@ struct Desktop {
     state: threadlane_desktop::ConversationState,
     desktop_updatable: bool,
     updates: HashMap<Option<String>, updates::UpdateState>,
+    /// CLIs an older installer left, which App Settings offers to update.
+    earlier_clis: Vec<threadlane_updater::cli::Earlier>,
     core: Arc<RwLock<ClientCore>>,
     tokio: tokio::runtime::Handle,
     screen: Screen,
@@ -479,6 +482,10 @@ struct Desktop {
     /// The activity that says a hub this app started could not be restarted
     /// on the app's build: its toast offers to try again.
     hub_restart_failed: Option<u64>,
+    /// The revision of the last result [Desktop::match_hub_builds] and
+    /// [Desktop::match_clis] reported, so the other one's joins it.
+    hub_report: Option<u64>,
+    cli_report: Option<u64>,
     join_error: Option<String>,
     join_pending: bool,
     custom_hub_folder: bool,
@@ -887,6 +894,8 @@ impl Desktop {
             last_activity_revision: 0,
             failure_dismissed: 0,
             hub_restart_failed: None,
+            hub_report: None,
+            cli_report: None,
             join_error: None,
             join_pending: false,
             custom_hub_folder: false,
@@ -976,6 +985,7 @@ impl Desktop {
             render_count: Cell::new(0),
             desktop_updatable: threadlane_updater::Component::Desktop.available(),
             updates: HashMap::new(),
+            earlier_clis: Vec::new(),
             _tasks: vec![follow, refresh_loop, clock, lead_poll],
             _subscriptions: subscriptions,
         }
@@ -1012,6 +1022,12 @@ impl Desktop {
                 0u8.hash(&mut hasher);
                 self.state
                     .lead_polls_fast(space, project, now)
+                    .hash(&mut hasher);
+                // A sent draft lingering for its message goes after DRAFT_LINGER.
+                let when = When { now, ..self.when() };
+                self.state
+                    .lead_draft(space, project, &when)
+                    .is_some()
                     .hash(&mut hasher);
             }
         }
@@ -1106,7 +1122,8 @@ impl Desktop {
                         let api = core.read().await.space_api(&named).map_err(|error| {
                             threadlane_core::client::ApiError::Unreachable(error.to_string())
                         })?;
-                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT).await
+                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT, true)
+                            .await
                     })
                     .await
                     .unwrap_or_else(|error| {
@@ -1227,68 +1244,60 @@ impl Desktop {
         self.start_refresh(true, cx);
     }
 
+    /// Brings each CLI an installer recorded onto the app's build, and
+    /// says what changed. Runs on its own, so a CLI folder locked by an
+    /// installer or a slow Linux catch-up download never holds back the
+    /// hub restarts of [Self::match_hub_builds].
+    fn match_clis(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            async move {
+                // The CLIs the installer put in `~/.local/bin` or a listed
+                // folder follow too.
+                tokio::task::spawn_blocking(local_hub::match_cli)
+                    .await
+                    .unwrap_or_default()
+            },
+            |this, (notices, earlier), cx| {
+                this.earlier_clis = earlier;
+                cx.notify();
+                if notices.is_empty() {
+                    return;
+                }
+                let ok = notices.iter().all(Result::is_ok);
+                let text = notices
+                    .into_iter()
+                    .map(|notice| notice.unwrap_or_else(|text| text))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let shown = this.state.activity_revision();
+                let revision = this.state.report_beside(
+                    this.hub_report,
+                    if ok {
+                        Activity::Done(text)
+                    } else {
+                        Activity::Failed(text)
+                    },
+                );
+                // A hub restart that failed keeps its retry button.
+                if this.hub_restart_failed == Some(shown) {
+                    this.hub_restart_failed = Some(revision);
+                }
+                if this.hub_report == Some(shown) {
+                    this.hub_report = Some(revision);
+                }
+                this.cli_report = Some(revision);
+            },
+            cx,
+        );
+    }
+
     /// Brings each hub this app started onto the app's build, and says
     /// which hubs run another build it leaves alone.
     fn match_hub_builds(&mut self, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
         let root = self.state.client_dir().map(std::path::Path::to_path_buf);
         self.run(
-            async move {
-                let app = local_hub::app_build();
-                let statuses = core.read().await.status().await;
-                let mut said = Vec::new();
-                let mut retry = false;
-                for status in statuses {
-                    let Ok(info) = status.info else { continue };
-                    let socket = match status.reach {
-                        threadlane_client::Reach::Socket { socket } => Some(socket),
-                        threadlane_client::Reach::Iroh { .. } => None,
-                    };
-                    let ours = match (&root, &socket) {
-                        (Some(root), Some(socket)) => local_hub::ours(root, socket, info.pid),
-                        _ => None,
-                    };
-                    let name = status.name;
-                    let was = info.build.as_ref().map_or_else(
-                        || "an older build".to_owned(),
-                        |build| format!("build {build}"),
-                    );
-                    match local_hub::plan(&name, &app, info.build.as_ref(), ours.is_some()) {
-                        local_hub::Plan::Keep => {}
-                        local_hub::Plan::Notice(notice) => said.push((false, notice)),
-                        local_hub::Plan::Restart => {
-                            let (Some(root), Some(socket), Some(pid)) =
-                                (root.clone(), socket, ours)
-                            else {
-                                continue;
-                            };
-                            let space = name.clone();
-                            let restarted = tokio::task::spawn_blocking(move || {
-                                local_hub::restart(&root, &socket, &space, pid)
-                            })
-                            .await
-                            .map_err(|error| error.to_string())
-                            .flatten();
-                            retry |= restarted.is_err();
-                            said.push(match restarted {
-                                Ok(()) => (
-                                    true,
-                                    format!(
-                                        "Restarted the hub of {name} on build {app}; it was on {was}."
-                                    ),
-                                ),
-                                Err(why) => (
-                                    false,
-                                    format!(
-                                        "The hub of {name} is on {was}; this app is on build {app}. It was not restarted: {why}."
-                                    ),
-                                ),
-                            });
-                        }
-                    }
-                }
-                (said, retry)
-            },
+            reconcile_hubs(core, root),
             |this, (said, retry), cx| {
                 if said.is_empty() {
                     // Asked for from the toast: answer it, as launch stays quiet.
@@ -1305,12 +1314,20 @@ impl Desktop {
                     .map(|(_, text)| text)
                     .collect::<Vec<_>>()
                     .join(" ");
-                this.state.report(if ok {
-                    Activity::Done(text)
-                } else {
-                    Activity::Failed(text)
-                });
-                this.hub_restart_failed = retry.then(|| this.state.activity_revision());
+                let shown = this.state.activity_revision();
+                let revision = this.state.report_beside(
+                    this.cli_report,
+                    if ok {
+                        Activity::Done(text)
+                    } else {
+                        Activity::Failed(text)
+                    },
+                );
+                if this.cli_report == Some(shown) {
+                    this.cli_report = Some(revision);
+                }
+                this.hub_report = Some(revision);
+                this.hub_restart_failed = retry.then_some(revision);
                 this.refresh(cx);
             },
             cx,
@@ -1609,16 +1626,18 @@ impl Desktop {
                 self.run(
                     async move {
                         let core = core.read().await;
-                        let (pacing, metrics, archiving) = tokio::join!(
+                        let (pacing, metrics, archiving, streaming) = tokio::join!(
                             core.pacing(Some(&scope)),
                             load_metrics(&core, &scope),
-                            core.task_archiving(Some(&scope))
+                            core.task_archiving(Some(&scope)),
+                            core.reply_streaming(Some(&scope))
                         );
-                        (scope, pacing, metrics, archiving)
+                        (scope, pacing, metrics, (archiving, streaming))
                     },
-                    |this, (space, pacing, metrics, archiving), _| {
+                    |this, (space, pacing, metrics, (archiving, streaming)), _| {
                         this.state.apply_pacing(space.clone(), pacing);
                         this.state.apply_task_archiving(space.clone(), archiving);
+                        this.state.apply_reply_streaming(space.clone(), streaming);
                         this.state.apply_metrics(space, metrics);
                     },
                     cx,
@@ -2912,6 +2931,137 @@ mod project_load_tests {
         assert_eq!(pending.refreshed, (true, true));
         assert_eq!(pending.latest, (false, false));
     }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use threadlane_client::{ClientCore, ClientDirs};
+    use threadlane_testkit::script::write_executable;
+    use threadlane_updater::cli;
+    use tokio::sync::RwLock;
+
+    use super::{local_hub, reconcile_hubs};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_cli_update_does_not_hold_back_the_hubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = |version: &str| format!("#!/bin/sh\necho 'threadlane {version}'\n");
+        let bundled = dir.path().join("bundled");
+        write_executable(&bundled, &script("0.1.58"));
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let target = bin.join(cli::CLI);
+        write_executable(&target, &script("0.1.57"));
+        // As install.sh records it: `<sha256> <version> <device>:<inode>`.
+        let hash = cli::published_digest(&target).unwrap().unwrap();
+        let file = fs::metadata(&target).unwrap();
+        fs::write(
+            bin.join(cli::RECORD),
+            format!("{hash} 0.1.57 {}:{}\n", file.dev(), file.ino()),
+        )
+        .unwrap();
+        // An installer paused while holding the CLI folder's lock.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(bin.join(cli::LOCK))
+            .unwrap();
+        lock.lock().unwrap();
+        let clis = {
+            let (bundled, target) = (bundled.clone(), target.clone());
+            tokio::task::spawn_blocking(move || local_hub::sync_clis(&bundled, &[target]))
+        };
+
+        let core = ClientCore::load(ClientDirs::new(dir.path().join("client"))).unwrap();
+        let hubs = tokio::time::timeout(
+            Duration::from_secs(10),
+            reconcile_hubs(Arc::new(RwLock::new(core)), None),
+        )
+        .await
+        .expect("hub reconciliation waited for the CLI");
+        assert_eq!(hubs, (Vec::new(), false));
+        assert!(
+            !clis.is_finished(),
+            "the CLI sync did not wait for the lock"
+        );
+
+        // Once the installer is done, the CLI sync finishes on its own.
+        drop(lock);
+        let (notices, _) = clis.await.unwrap();
+        assert!(
+            notices.iter().any(|notice| notice
+                .as_ref()
+                .is_ok_and(|text| text.contains("from 0.1.57 to 0.1.58"))),
+            "{notices:?}"
+        );
+    }
+}
+
+/// What [Desktop::match_hub_builds] found and did for each hub, as
+/// `(ok, text)`, and whether a restart failed and may be retried. It reads
+/// only hubs, never a CLI, so nothing a CLI sync waits for delays it.
+async fn reconcile_hubs(
+    core: Arc<RwLock<ClientCore>>,
+    root: Option<std::path::PathBuf>,
+) -> (Vec<(bool, String)>, bool) {
+    let app = local_hub::app_build();
+    let statuses = core.read().await.status().await;
+    let mut said = Vec::new();
+    let mut retry = false;
+    for status in statuses {
+        let Ok(info) = status.info else { continue };
+        let socket = match status.reach {
+            threadlane_client::Reach::Socket { socket } => Some(socket),
+            threadlane_client::Reach::Iroh { .. } => None,
+        };
+        let ours = match (&root, &socket) {
+            (Some(root), Some(socket)) => local_hub::ours(root, socket, info.pid),
+            _ => None,
+        };
+        let name = status.name;
+        let was = info.build.as_ref().map_or_else(
+            || "an older build".to_owned(),
+            |build| format!("build {build}"),
+        );
+        match local_hub::plan(&name, &app, info.build.as_ref(), ours.is_some()) {
+            local_hub::Plan::Keep => {}
+            local_hub::Plan::Notice(notice) => said.push((false, notice)),
+            local_hub::Plan::Restart => {
+                let (Some(root), Some(socket), Some(pid)) = (root.clone(), socket, ours) else {
+                    continue;
+                };
+                let space = name.clone();
+                let restarted = tokio::task::spawn_blocking(move || {
+                    local_hub::restart(&root, &socket, &space, pid)
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .flatten();
+                retry |= restarted.is_err();
+                said.push(match restarted {
+                        Ok(()) => (
+                            true,
+                            format!(
+                                "Restarted the hub of {name} on build {app}; it was on {was}."
+                            ),
+                        ),
+                        Err(why) => (
+                            false,
+                            format!(
+                                "The hub of {name} is on {was}; this app is on build {app}. It was not restarted: {why}."
+                            ),
+                        ),
+                    });
+            }
+        }
+    }
+    (said, retry)
 }
 
 /// Whether a hub that was just started answers on `socket` within ten seconds.

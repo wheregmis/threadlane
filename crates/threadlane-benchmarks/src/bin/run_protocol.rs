@@ -70,6 +70,7 @@ fn main() {
         deny_rules: vec![],
         wall_time_limit: Duration::from_secs(600),
         max_turns: Some(40),
+        stream_reply: false,
         trace_id: "trace-1".into(),
     }));
     let wire = serde_json::to_vec(&assignment).expect("encode fixture");

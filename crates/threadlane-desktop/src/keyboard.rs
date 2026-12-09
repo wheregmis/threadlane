@@ -252,9 +252,6 @@ impl Desktop {
             Screen::Task { space, task } if self.state.task(space, *task).is_some() => {
                 if self.state.review(space, *task).is_some() {
                     self.decision_scroll.scroll_to_bottom();
-                } else {
-                    self.task_main_view
-                        .update(cx, |view, cx| view.scroll_to_end(cx));
                 }
                 &self.task_composer
             }

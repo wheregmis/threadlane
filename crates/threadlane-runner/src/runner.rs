@@ -23,7 +23,7 @@ use threadlane_core::link::{
     Begin, HubLink, HubMessage, LinkError, PUBLISH_REVISION, Perform, RunAssignment, RunFailure,
 };
 use threadlane_core::model::{
-    BackendKind, EventKind, LaneKind, Lease, MachineReport, lane_capacity,
+    BackendKind, EventKind, LaneKind, Lease, MachineReport, Urgency, lane_capacity,
 };
 use threadlane_core::runtime::steps::perform;
 use threadlane_core::runtime::steps::runner::{
@@ -40,6 +40,7 @@ use tokio::task::{JoinError, JoinSet};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::config::RunnerConfig;
+use crate::draft::{DRAFT_SEND_LIMIT, ReplyDraft};
 use crate::error::RunnerError;
 use crate::lane::{LaneExit, LaneState, Stop};
 use crate::mirror::{Flush, Mirror};
@@ -669,6 +670,13 @@ impl Inner {
         let flush_timer = tokio::time::sleep(JOURNAL_FLUSH_DELAY);
         tokio::pin!(flush_timer);
         let mut buffered = 0;
+        // The lead's reply as it is written, when it streams (#860).
+        let mut draft = ReplyDraft::default();
+        let draft_timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(draft_timer);
+        // At most one draft is on its way, raced with the events, so a slow
+        // hub delays only the next draft, never a stop or the run's end.
+        let mut draft_send: Option<DraftSend> = None;
         loop {
             // The timer may flush while the backend is producing its next event.
             // Keep that read alive across a flush: it can include a tool call.
@@ -683,6 +691,13 @@ impl Inner {
                         () = &mut flush_timer, if buffered > 0 => {
                             mirror.flush(self.link.as_ref(), &lane.lease(), Flush::WhenReachable).await?;
                             buffered = 0;
+                        }
+                        delivered = draft_sent(&mut draft_send) => {
+                            draft_send = None;
+                            draft_answered(&mut draft, delivered, draft_timer.as_mut());
+                        }
+                        () = &mut draft_timer, if draft.pending() && draft_send.is_none() => {
+                            draft_send = self.start_draft(lane, assignment, &mut draft);
                         }
                         event = &mut event => break Next::Event(event),
                     }
@@ -704,6 +719,31 @@ impl Inner {
                 Next::WallTime => return Ok(Ended::WallTime),
                 Next::Event(event) => event,
             };
+            // A piece of the reply being written is shown, never journaled,
+            // and too frequent for the per-event checks below.
+            if let Some(BackendEvent::TextDelta { .. } | BackendEvent::ReplyDraft { .. }) = &event {
+                if assignment.stream_reply {
+                    match &event {
+                        Some(BackendEvent::ReplyDraft { text, urgency }) => {
+                            draft.reply(text, *urgency);
+                        }
+                        Some(BackendEvent::TextDelta { text }) => draft.delta(text),
+                        _ => {}
+                    }
+                    // With a draft on its way, its answer re-arms the timer.
+                    if draft_send.is_none() {
+                        let now = tokio::time::Instant::now();
+                        let due = draft.due(now);
+                        if due <= now {
+                            draft_send = self.start_draft(lane, assignment, &mut draft);
+                        } else {
+                            // Coalesced: sent when due, or with the next block.
+                            draft_timer.as_mut().reset(due);
+                        }
+                    }
+                }
+                continue;
+            }
             // A tool call made while producing this event may have been
             // killed or lost the lease; the backend only saw a tool error.
             lane.check()?;
@@ -745,6 +785,23 @@ impl Inner {
                 self.native_session(lane, assignment, native_session_id)
                     .await?;
             }
+            if assignment.stream_reply {
+                match &event {
+                    BackendEvent::Text { text } => draft.block(text),
+                    // The reply itself, which shows until it is delivered.
+                    BackendEvent::ToolUse { name, input, .. } if name == SEND_MESSAGE => {
+                        if let Some(text) = input["text"].as_str() {
+                            draft.sent(text, sent_urgency(input));
+                        }
+                    }
+                    // Text before another tool call was narration, not the reply.
+                    BackendEvent::ToolUse { .. } => draft.withdraw(),
+                    _ => {}
+                }
+                if !event.is_terminal() && draft_send.is_none() {
+                    draft_send = self.start_draft(lane, assignment, &mut draft);
+                }
+            }
             if event.is_terminal() {
                 return Ok(Ended::Terminal(event));
             }
@@ -753,8 +810,10 @@ impl Inner {
                 && assignment.space_lead_ask.is_none()
                 && lane.deferred().is_none()
                 && event == BackendEvent::TurnBoundary
+                && self.fold_in(lane, assignment, run).await?
             {
-                self.fold_in(lane, assignment, run).await?;
+                // The follow-up's answer is a reply of its own.
+                draft.new_turn();
             }
             // Further hub calls of the turn, as in a parallel batch, are the
             // hub's to answer; any other tool means the agent went on working.
@@ -767,16 +826,46 @@ impl Inner {
         }
     }
 
+    /// Starts showing live followers the reply as it stands now, if they
+    /// have not seen it. Best effort: a lost draft only delays what the
+    /// next one shows. The send is bounded by [`DRAFT_SEND_LIMIT`] and its
+    /// answer goes to [`draft_answered`].
+    fn start_draft(
+        &self,
+        lane: &LaneState,
+        assignment: &RunAssignment,
+        draft: &mut ReplyDraft,
+    ) -> Option<DraftSend> {
+        let shown = draft.take(tokio::time::Instant::now())?;
+        let link = Arc::clone(&self.link);
+        let lease = lane.lease();
+        let run_id = assignment.run_id;
+        Some(Box::pin(async move {
+            let send = link.reply_draft(&lease, run_id, &shown.text, shown.urgency);
+            match tokio::time::timeout(DRAFT_SEND_LIMIT, send).await {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) => {
+                    debug!(run = %run_id, %error, "could not stream the reply draft");
+                    false
+                }
+                Err(_elapsed) => {
+                    debug!(run = %run_id, "the reply draft was not answered in time");
+                    false
+                }
+            }
+        }))
+    }
+
     async fn fold_in(
         &self,
         lane: &LaneState,
         assignment: &RunAssignment,
         run: &mut dyn BackendRun,
-    ) -> Result<(), LaneExit> {
+    ) -> Result<bool, LaneExit> {
         let lease = lane.lease();
         let pending = match self.link.pending(&lease).await {
             Ok(pending) => pending,
-            Err(LinkError::Unreachable) => return Ok(()),
+            Err(LinkError::Unreachable) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
         let mut events = Vec::new();
@@ -802,7 +891,7 @@ impl Inner {
             }
         }
         if messages.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let input = messages.join("\n\n");
         let accepted = tokio::select! {
@@ -816,11 +905,14 @@ impl Inner {
                     .folded_in(&lease, assignment.run_id, &events)
                     .await?;
                 self.reach(threadlane_core::runtime::steps::runner::AFTER_FOLD_IN)?;
+                Ok(true)
             }
-            Ok(false) => {}
-            Err(error) => warn!(%error, "backend could not accept user input"),
+            Ok(false) => Ok(false),
+            Err(error) => {
+                warn!(%error, "backend could not accept user input");
+                Ok(false)
+            }
         }
-        Ok(())
     }
 
     /// Whether the hub says the task would be left with nothing to wake it.
@@ -1212,6 +1304,7 @@ impl Inner {
             wall_time_limit: assignment.wall_time_limit,
             max_turns: assignment.max_turns,
             single_use: assignment.review.is_some(),
+            stream_text: assignment.stream_reply,
         }
     }
 
@@ -1712,6 +1805,49 @@ fn describe(decision: DecisionId, outcome: &Json) -> String {
     }
     told.push('\n');
     told
+}
+
+/// The system tool a lead replies with; its text is the reply's draft.
+const SEND_MESSAGE: &str = "send_message";
+
+/// A reply draft on its way to the hub; resolves to whether it arrived.
+type DraftSend = std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// The answer to the draft on its way; never resolves while there is none.
+async fn draft_sent(send: &mut Option<DraftSend>) -> bool {
+    match send {
+        Some(send) => send.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The urgency of a finished `send_message` call, as the hub reads it:
+/// normal when left out, `None` when it is not one the hub takes.
+fn sent_urgency(input: &Json) -> Option<Urgency> {
+    match &input["urgency"] {
+        Json::Null => Some(Urgency::Normal),
+        Json::String(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Takes the answer to a draft sent. A failed one stays pending, and the
+/// timer is re-armed so the next send, a retry or newer text, keeps
+/// [`DRAFT_INTERVAL`] after the last instead of spinning while the hub is
+/// unreachable.
+///
+/// [`DRAFT_INTERVAL`]: crate::draft::DRAFT_INTERVAL
+fn draft_answered(
+    draft: &mut ReplyDraft,
+    delivered: bool,
+    timer: std::pin::Pin<&mut tokio::time::Sleep>,
+) {
+    if delivered {
+        draft.delivered();
+    } else {
+        draft.failed();
+    }
+    timer.reset(draft.due(tokio::time::Instant::now()));
 }
 
 async fn stop_backend(run: &mut dyn BackendRun) {

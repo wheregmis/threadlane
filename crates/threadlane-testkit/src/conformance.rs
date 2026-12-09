@@ -125,6 +125,7 @@ impl Conformance {
             wall_time_limit: self.limit,
             max_turns: Some(8),
             single_use: false,
+            stream_text: false,
         }
     }
 

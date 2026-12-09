@@ -196,8 +196,9 @@ pub trait InboxStore: Send + Sync {
     async fn release_lease(&self, lease: &Lease) -> StoreResult<()>;
     /// Releases every lease that expired at or before `now`. Their claimed
     /// events return to pending and their active runs are abandoned, with
-    /// their host counted live if it reported in within `ttl`.
-    async fn expire_leases(&self, now: Timestamp, ttl: Duration) -> StoreResult<Vec<LaneId>>;
+    /// their host counted live if it reported in within `ttl`. Returns the
+    /// leases that ended, by lane.
+    async fn expire_leases(&self, now: Timestamp, ttl: Duration) -> StoreResult<Vec<Lease>>;
     /// The cursor a pulling source keeps under `source` (Plan.md §6.6), if
     /// it has saved one.
     async fn source_cursor(&self, source: &str) -> StoreResult<Option<String>>;

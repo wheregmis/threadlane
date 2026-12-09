@@ -196,10 +196,12 @@ impl HubApi for LocalClient {
         &self,
         after: Option<LiveCursor>,
         wait: Duration,
+        drafts: bool,
     ) -> Result<LiveRunUpdate, ApiError> {
         let request = ClientRequest::LiveRuns {
             after,
             wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            drafts,
         };
         let limit = wait.min(MAX_FEED_WAIT) + FEED_MARGIN;
         match self.call(&request, limit).await? {
@@ -462,9 +464,14 @@ pub fn cap_wait(request: ClientRequest) -> ClientRequest {
             after,
             wait_ms: wait_ms.min(max_ms),
         },
-        ClientRequest::LiveRuns { after, wait_ms } => ClientRequest::LiveRuns {
+        ClientRequest::LiveRuns {
+            after,
+            wait_ms,
+            drafts,
+        } => ClientRequest::LiveRuns {
             after,
             wait_ms: wait_ms.min(max_ms),
+            drafts,
         },
         other => other,
     }
@@ -499,11 +506,13 @@ mod tests {
         assert_eq!(
             cap_wait(ClientRequest::LiveRuns {
                 after: None,
-                wait_ms: 3_600_000
+                wait_ms: 3_600_000,
+                drafts: true,
             }),
             ClientRequest::LiveRuns {
                 after: None,
-                wait_ms: 60_000
+                wait_ms: 60_000,
+                drafts: true,
             }
         );
         assert_eq!(cap_wait(ClientRequest::Info), ClientRequest::Info);

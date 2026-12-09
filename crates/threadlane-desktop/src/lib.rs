@@ -84,7 +84,7 @@ pub use graph::{
     SpaceTasksViewMode, TOPO_NODE_H, TOPO_NODE_W, TaskDag, TeamViewMode, TopologyGraph,
     TopologyNode, TopologyNodeKind, build_task_dag,
 };
-pub use live::{LIVE_BACKOFF, LIVE_RETRY_UNSUPPORTED, LIVE_WAIT, LiveNext};
+pub use live::{DRAFT_LINGER, LIVE_BACKOFF, LIVE_RETRY_UNSUPPORTED, LIVE_WAIT, LiveNext};
 pub use machines::{
     MachineDetail, MachineHistory, MachineRow, MachineRun, MachineUsage, ProviderUsage,
     USAGE_STALE_AFTER, UsageSource, load_machine_history, login_hint, machine_row, provider_name,
@@ -1312,6 +1312,23 @@ pub struct ProjectView {
     /// [`AppState::lead_polls`] after its last lead status read between
     /// refreshes; changes only when it takes one.
     lead_reads: u64,
+    /// The reply its lead is writing, streamed live (#860).
+    lead_draft: Option<LeadDraft>,
+    /// The last reply that arrived in the feed, with its run: a draft of
+    /// it is not shown again while the live channel catches up. A run that
+    /// took a follow-up writes another reply, whose draft still shows.
+    replied: Option<(RunId, String)>,
+}
+
+/// A lead reply as it is being written, shown until the finished message
+/// arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LeadDraft {
+    pub(crate) run_id: RunId,
+    pub(crate) text: String,
+    /// When its run ended having sent it; it stays until the message
+    /// arrives, at most [`DRAFT_LINGER`].
+    pub(crate) ended_at: Option<Timestamp>,
 }
 
 impl ProjectView {
@@ -1505,6 +1522,8 @@ pub struct AppState {
     pacing: HashMap<String, Result<Pacing, String>>,
     /// Each space's days after which finished tasks are archived.
     task_archiving: HashMap<String, Result<u32, String>>,
+    /// Whether each space streams the Lead's replies as they are written.
+    reply_streaming: HashMap<String, Result<bool, String>>,
     pacing_edit: Option<String>,
     pacing_saving: bool,
     stopping: Vec<InSpace<LaneTarget>>,
@@ -2310,6 +2329,30 @@ impl AppState {
         self.activity = Some(activity);
     }
 
+    /// Records `activity`, a finished result, beside the result reported
+    /// at revision `beside`, when that is still what the status area shows:
+    /// both texts stay shown, and it reads as failed if either did. Two jobs
+    /// that report on their own, such as CLI and hub reconciliation at
+    /// start, so never hide each other's result. Gives the new revision.
+    pub fn report_beside(&mut self, beside: Option<u64>, activity: Activity) -> u64 {
+        let shown = self
+            .activity
+            .as_ref()
+            .filter(|_| beside == Some(self.activity_revision));
+        let joined = match (shown, activity) {
+            (Some(Activity::Done(before)), Activity::Done(text)) => {
+                Activity::Done(format!("{before} {text}"))
+            }
+            (
+                Some(Activity::Done(before) | Activity::Failed(before)),
+                Activity::Done(text) | Activity::Failed(text),
+            ) => Activity::Failed(format!("{before} {text}")),
+            (_, activity) => activity,
+        };
+        self.report(joined);
+        self.activity_revision
+    }
+
     /// Records that `text` (an id, a branch, a link) was put on the
     /// clipboard: the status area says so.
     pub fn copied(&mut self, text: &str) {
@@ -2969,6 +3012,18 @@ impl AppState {
     pub fn project_gap(&self, space: &str, project: &str, part: Part) -> Option<Gap> {
         self.project(space, project)
             .map_or(Some(Gap::Loading), |view| gap_in(&view.answers, part))
+    }
+
+    /// The reply `project`'s lead is writing, streamed as it is written
+    /// (#860), or `None`. A sent draft stays until its message arrives, at
+    /// most [`DRAFT_LINGER`] after its run ended.
+    #[must_use]
+    pub fn lead_draft(&self, space: &str, project: &str, when: &When) -> Option<&str> {
+        let draft = self.project(space, project)?.lead_draft.as_ref()?;
+        draft
+            .ended_at
+            .is_none_or(|ended| when.now.saturating_since(ended) < DRAFT_LINGER)
+            .then_some(draft.text.as_str())
     }
 
     /// What the inline Lead presence row below the newest message in `project`'s
@@ -3655,9 +3710,36 @@ impl AppState {
         {
             view.awaiting = None;
         }
+        // The finished reply replaces the draft streamed while it was written.
+        if let Some(project) = item.item.project_name.as_deref()
+            && let Some(run_id) = item.item.message.run_id
+            && let Some(view) = self
+                .projects
+                .get_mut(&(item.space.clone(), project.to_owned()))
+        {
+            let text = item.item.message.body["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if view
+                .lead_draft
+                .as_ref()
+                .is_some_and(|draft| draft_of(draft.run_id, &draft.text, run_id, &text))
+            {
+                view.lead_draft = None;
+            }
+            view.replied = Some((run_id, text));
+        }
         self.delivered
             .insert((item.space.clone(), item.item.seq), item);
     }
+}
+
+/// Whether a draft of `draft_run` showing `draft` is the reply `text` run
+/// `run_id` delivered, as written so far: the next reply of the same run
+/// is a draft of its own (#860).
+pub(crate) fn draft_of(draft_run: RunId, draft: &str, run_id: RunId, text: &str) -> bool {
+    draft_run == run_id && text.trim_end().starts_with(draft.trim_end())
 }
 
 /// Moves feed items from `stream` to `shown` until either side closes, and

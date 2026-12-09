@@ -16,9 +16,9 @@ package_id=$("$cargo" pkgid --locked -p threadlane-desktop)
 version=${package_id##*#}
 version=${version##*@}
 if [ "$profile" = release ]; then
-    "$cargo" build --locked --release $flags -p threadlane-desktop -p threadlane-hub
+    "$cargo" build --locked --release $flags -p threadlane-desktop -p threadlane-hub -p threadlane-client
 else
-    "$cargo" build --locked $flags -p threadlane-desktop -p threadlane-hub
+    "$cargo" build --locked $flags -p threadlane-desktop -p threadlane-hub -p threadlane-client
 fi
 
 target_dir="${CARGO_TARGET_DIR:-target}"
@@ -29,6 +29,8 @@ cp crates/threadlane-desktop/resources/Threadlane.icns "$app/Contents/Resources/
 cp "$target_dir/$profile/threadlane-desktop" "$app/Contents/MacOS/threadlane-desktop"
 # The app starts this hub for the spaces it creates.
 cp "$target_dir/$profile/threadlane-hub" "$app/Contents/MacOS/threadlane-hub"
+# On start the app brings the CLI that install.sh put in ~/.local/bin to this one.
+cp "$target_dir/$profile/threadlane" "$app/Contents/MacOS/threadlane"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

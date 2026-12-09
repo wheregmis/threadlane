@@ -575,6 +575,26 @@ impl AppState {
             .insert(space, days.map_err(|error| describe(&error)));
     }
 
+    /// Takes whether one hub streams the Lead's replies (#860).
+    pub fn apply_reply_streaming(
+        &mut self,
+        space: String,
+        on: Result<bool, threadlane_client::ClientError>,
+    ) {
+        self.reply_streaming
+            .insert(space, on.map_err(|error| describe(&error)));
+    }
+
+    /// Whether `space` streams the Lead's replies as they are written.
+    /// `Err` while it loads or when the hub could not say.
+    pub fn reply_streaming(&self, space: &str) -> Result<bool, &str> {
+        match self.reply_streaming.get(space) {
+            Some(Ok(on)) => Ok(*on),
+            Some(Err(why)) => Err(why),
+            None => Err("Loading…"),
+        }
+    }
+
     /// The choices for archiving finished tasks in `space`, the reported
     /// one selected; a value set elsewhere is offered as its own choice.
     /// `Err` while it loads or when the hub could not say.

@@ -21,6 +21,7 @@ fn request(dir: &std::path::Path, session: NativeSession) -> RunRequest {
         wall_time_limit: Duration::from_secs(5),
         max_turns: Some(1),
         single_use: false,
+        stream_text: false,
     }
 }
 

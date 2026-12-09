@@ -179,6 +179,8 @@ pub struct ReceivedRun {
     pub remove_builtin_tools: bool,
     pub wall_time_limit: Duration,
     pub max_turns: Option<u32>,
+    /// Whether the request asked for text as it is written.
+    pub stream_text: bool,
     /// Names of the tools the request's endpoint offered; empty if none.
     pub tools: Vec<String>,
 }
@@ -422,6 +424,7 @@ impl AgentBackend for ScriptedBackend {
                 remove_builtin_tools: request.remove_builtin_tools,
                 wall_time_limit: request.wall_time_limit,
                 max_turns: request.max_turns,
+                stream_text: request.stream_text,
                 tools,
             });
             script
@@ -675,6 +678,7 @@ mod tests {
             wall_time_limit: Duration::from_secs(600),
             max_turns: Some(40),
             single_use: false,
+            stream_text: false,
         }
     }
 
@@ -902,6 +906,7 @@ mod tests {
                 remove_builtin_tools: true,
                 wall_time_limit: Duration::from_secs(600),
                 max_turns: Some(40),
+                stream_text: false,
                 tools: Vec::new(),
             }
         );

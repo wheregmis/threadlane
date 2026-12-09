@@ -8,6 +8,7 @@
 
 mod config;
 pub mod disk;
+mod draft;
 mod error;
 mod forge;
 mod lane;

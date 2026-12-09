@@ -344,6 +344,7 @@ impl AgentBackend for ClaudeBackend {
             max_turns: request.max_turns,
             user_settings,
             single_use: request.single_use,
+            stream_text: request.stream_text,
         };
         match ClaudeRun::start(launch, request.session, server, config_dir) {
             Ok(run) => Ok(with_warnings(warnings, Box::new(run))),

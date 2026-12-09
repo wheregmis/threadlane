@@ -302,6 +302,13 @@ pub enum OrgRequest {
     /// from the board and lists but deletes nothing, and is independent of
     /// worktree cleanup. Answered with [`OrgReply::TaskArchiving`].
     SetTaskArchiving { days: u32 },
+    /// Reads whether the Lead's long direct replies stream to the client as
+    /// they are written. Answered with [`OrgReply::ReplyStreaming`].
+    ReplyStreaming,
+    /// Turns streaming of the Lead's direct replies on or off (#860). The
+    /// streamed text is shown live and never stored; the finished reply is
+    /// delivered as before. Answered with [`OrgReply::ReplyStreaming`].
+    SetReplyStreaming { on: bool },
     /// Stops the target lane, retaining its work and pending events.
     Stop {
         target: LaneTarget,
@@ -538,6 +545,10 @@ pub enum OrgReply {
     /// After how many days finished tasks are archived; `0` means never.
     TaskArchiving {
         days: u32,
+    },
+    /// Whether the Lead's direct replies stream to the client.
+    ReplyStreaming {
+        on: bool,
     },
     /// A stop or resume was recorded.
     LaneUpdated,
@@ -1217,12 +1228,15 @@ pub trait HubApi: Send + Sync + fmt::Debug {
     /// The live run-status channel (#857): what changed in the active runs
     /// after `after`, or a snapshot of them when `after` is `None` or no
     /// longer usable. Waits up to `wait` for a change when there is none.
-    /// Nothing it returns is durable. The default refuses, as a hub from
-    /// before the channel does; clients then poll instead.
+    /// Nothing it returns is durable. Reply drafts (#860) are left out
+    /// unless `drafts` says the follower understands them. The default
+    /// refuses, as a hub from before the channel does; clients then poll
+    /// instead.
     async fn live_runs(
         &self,
         _after: Option<LiveCursor>,
         _wait: Duration,
+        _drafts: bool,
     ) -> Result<LiveRunUpdate, ApiError> {
         Err(ApiError::Invalid(
             "live run status is not offered here".into(),
@@ -1286,6 +1300,11 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<LiveCursor>,
         wait_ms: u64,
+        /// Whether the follower understands reply drafts (#860). A client
+        /// from before them omits it and is never sent one, which it could
+        /// not parse; a hub from before them ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drafts: bool,
     },
     Org {
         request: OrgRequest,
@@ -1360,8 +1379,12 @@ pub async fn dispatch(api: &dyn HubApi, request: ClientRequest) -> ClientRespons
             .feed(after, Duration::from_millis(wait_ms))
             .await
             .map(|items| ClientResponse::Feed { items }),
-        ClientRequest::LiveRuns { after, wait_ms } => api
-            .live_runs(after, Duration::from_millis(wait_ms))
+        ClientRequest::LiveRuns {
+            after,
+            wait_ms,
+            drafts,
+        } => api
+            .live_runs(after, Duration::from_millis(wait_ms), drafts)
             .await
             .map(|update| ClientResponse::LiveRuns { update }),
         ClientRequest::Org { request } => api

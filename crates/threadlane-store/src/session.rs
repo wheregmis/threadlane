@@ -800,6 +800,7 @@ impl HubDb {
                     task_id: row.opt_id(5)?,
                     started_at: row.ts(6)?,
                     latest_step: None,
+                    reply_draft: None,
                     acts: Vec::new(),
                 })
             },
