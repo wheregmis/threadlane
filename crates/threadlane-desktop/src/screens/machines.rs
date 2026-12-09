@@ -10,10 +10,11 @@ use gpui_kit::*;
 use threadlane_core::{
     ids::MachineId,
     model::{Machine, MachineStatus},
+    time::Timestamp,
 };
 use threadlane_desktop::{
-    Consequence, Destination, EmptyRegion, Login, MachineRun, MachineUsage, Part, Space, When,
-    count_form, login_hint,
+    Consequence, Destination, EmptyRegion, Login, MachineRun, MachineUsage, Part, Reach, Space,
+    When, count_form, login_hint,
 };
 
 use super::shell::left_color;
@@ -597,17 +598,24 @@ impl Desktop {
             .flat_map(|space| space.other_machines().map(move |machine| (space, machine)))
             .collect();
         let is_online = |machine: &Machine| machine.status == MachineStatus::Online;
-        let total = usize::from(!local.is_empty()) + others.len();
+        let member = |machine: &Machine| machine.status != MachineStatus::Revoked;
+        let total = usize::from(local.iter().any(|(_, machine)| member(machine)))
+            + others.iter().filter(|(_, machine)| member(machine)).count();
         let online = usize::from(local.iter().any(|(_, machine)| is_online(machine)))
             + others
                 .iter()
                 .filter(|(_, machine)| is_online(machine))
                 .count();
+        // A space out of reach shows the machines it last reported, which
+        // are no count of what is online now.
+        let current = spaces
+            .iter()
+            .all(|space| space.reach == Reach::Reachable && space.gap(Part::Machines).is_none());
         let summary = [
             self.state
                 .local_running_tasks()
                 .map(|running| format!("{} on this computer", running_tasks_label(Some(running)))),
-            (total > 0).then(|| {
+            (current && total > 0).then(|| {
                 format!(
                     "{online} of {total} {} online",
                     count_form(total, "machine", "machines")
@@ -742,7 +750,11 @@ impl Desktop {
             .small()
             .disabled(self.worker_code_pending)
             .tab_stop(true);
-        if let Some(open) = self.enroll_space.clone() {
+        if let Some(open) = self
+            .enroll_space
+            .clone()
+            .filter(|open| names.contains(open))
+        {
             return base
                 .icon(AppIcon::X)
                 .label("Close setup")
@@ -795,15 +807,20 @@ impl Desktop {
                 Some(read) if login.stale => format!("{on} · usage read {read}"),
                 _ => on,
             };
-            let limit = login.limited.first().map(|(_, until)| {
-                let at = format!("Limit reached until {}", when.moment(*until));
-                if several_spaces && login.spaces.len() > login.limited.len() {
-                    let names: Vec<_> = login
-                        .limited
-                        .iter()
-                        .map(|(name, _)| name.as_str())
-                        .collect();
-                    format!("{at} in {}", names.join(", "))
+            // One badge per deadline; it names its spaces when only some of
+            // the spaces that use the login are at their limit there.
+            let mut deadlines: Vec<(Timestamp, Vec<&str>)> = Vec::new();
+            for (space, until) in &login.limited {
+                match deadlines.iter_mut().find(|(at, _)| at == until) {
+                    Some((_, spaces)) => spaces.push(space),
+                    None => deadlines.push((*until, vec![space])),
+                }
+            }
+            let name_spaces = several_spaces && login.spaces.len() > 1;
+            let limits = deadlines.into_iter().map(|(until, spaces)| {
+                let at = format!("Limit reached until {}", when.moment(until));
+                if name_spaces && spaces.len() < login.spaces.len() {
+                    format!("{at} in {}", spaces.join(", "))
                 } else {
                     at
                 }
@@ -844,7 +861,7 @@ impl Desktop {
                                 .child(meta(detail, cx).whitespace_normal()),
                         ),
                 )
-                .children(limit.map(|limit| status_badge(limit, Status::Waiting, cx)))
+                .children(limits.map(|limit| status_badge(limit, Status::Waiting, cx)))
                 .children(login.left.map(|left| {
                     h_flex()
                         .flex_none()

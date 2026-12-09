@@ -12236,18 +12236,66 @@ async fn each_login_shows_once_with_its_usage_and_where_it_is_at_its_limit() {
                 vec!["this computer".to_owned(), "mini".to_owned()]
             ),
             ("codex@machine-1", Vec::new()),
-            ("me@example.com", vec!["this computer".to_owned()]),
         ],
-        "one login per account and machines; home has no mini"
+        "a reported account is one login in every space that uses it"
     );
     let shared = &logins[0];
     assert_eq!(shared.left, Some(30), "the newest reading, from mini");
     assert_eq!(shared.read.as_deref(), Some("3 min ago"));
-    assert_eq!(shared.spaces, ["work"]);
-    assert!(shared.limited.is_empty());
-    assert_eq!(logins[1].left, None, "nobody reads an account nobody uses");
+    assert_eq!(shared.spaces, ["work", "home"]);
     assert_eq!(
-        logins[2].limited,
+        shared.limited,
         [("home".to_owned(), Timestamp::from_millis(60 * 60_000))]
+    );
+    assert_eq!(logins[1].left, None, "nobody reads an account nobody uses");
+}
+
+#[tokio::test]
+async fn a_logged_in_cli_is_a_login_before_it_has_a_reading_and_fallbacks_stay_per_hub() {
+    let work = FakeHub::new("Work", Vec::new());
+    let home = FakeHub::new("Home", Vec::new());
+    let probe = json!({ "opencode": {
+        "installed": true, "version": "1.0", "logged_in": true, "account_label": null
+    } });
+    let mut hub = machine(1, MachineStatus::Online);
+    hub.backends = probe.clone();
+    let mut worker = machine(2, MachineStatus::Online);
+    worker.is_hub = false;
+    worker.backends = probe;
+    // Machine 2 of work and machine 2 of home are different computers.
+    *work.machines.lock().unwrap() = vec![hub.clone(), worker.clone()];
+    worker.name = "other".to_owned();
+    *home.machines.lock().unwrap() = vec![hub, worker];
+    let (_dir, core) = core(&[("work", &work), ("home", &home)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    let when = When {
+        now: Timestamp::from_millis(0),
+        offset_minutes: 0,
+    };
+    let shown: Vec<_> = state
+        .logins(&when)
+        .into_iter()
+        .map(|login| (login.label, login.machines, login.left))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "opencode@machine-1".to_owned(),
+                vec!["this computer".to_owned()],
+                None
+            ),
+            (
+                "opencode@machine-2".to_owned(),
+                vec!["machine-2".to_owned()],
+                None
+            ),
+            (
+                "opencode@machine-2".to_owned(),
+                vec!["other".to_owned()],
+                None
+            ),
+        ]
     );
 }

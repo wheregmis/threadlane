@@ -298,6 +298,14 @@ fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<(Machine
         .collect()
 }
 
+/// Whether `label` is the stand-in [`account_label`] makes for a CLI that
+/// named no account: `claude@machine-1`.
+fn is_fallback_label(kind: BackendKind, label: &str) -> bool {
+    label
+        .strip_prefix(&format!("{kind}@machine-"))
+        .is_some_and(|id| id.parse::<i64>().is_ok())
+}
+
 /// One model login as the machines screen lists it: once, however many
 /// spaces use it, with its usage and where it is at its limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +338,26 @@ impl AppState {
         let mut at_of: Vec<Option<Timestamp>> = Vec::new();
         for space in &self.spaces {
             let usage = space_usage(space);
+            // A login shows once a machine is logged in to it, before it has
+            // a reading or an account record.
+            let probed = space
+                .machines
+                .iter()
+                .filter(|machine| machine.status != MachineStatus::Revoked)
+                .flat_map(|machine| {
+                    BackendKind::ALL.iter().filter_map(|kind| {
+                        let probe = serde_json::from_value::<Probe>(
+                            machine.backends[kind.as_str()].clone(),
+                        )
+                        .ok()
+                        .filter(Probe::usable)?;
+                        Some((
+                            *kind,
+                            account_label(*kind, probe.account_label.as_deref(), machine.id),
+                        ))
+                    })
+                })
+                .collect::<Vec<_>>();
             let labels = usage
                 .iter()
                 .map(|usage| (usage.backend, usage.key.clone()))
@@ -338,7 +366,8 @@ impl AppState {
                         .accounts
                         .iter()
                         .map(|account| (account.backend, account.label.clone())),
-                );
+                )
+                .chain(probed);
             for (backend, label) in labels {
                 let machines: Vec<String> = account_machines(space, backend, &label)
                     .into_iter()
@@ -354,10 +383,24 @@ impl AppState {
                         }
                     })
                     .collect();
+                // A label the CLI reported names one account wherever it is
+                // used; a fallback label names a machine of one hub, so it is
+                // the same login only on the same machines.
+                let named = !is_fallback_label(backend, &label);
                 let index = match logins.iter().position(|login| {
-                    login.backend == backend && login.label == label && login.machines == machines
+                    login.backend == backend
+                        && login.label == label
+                        && (named || login.machines == machines)
                 }) {
-                    Some(index) => index,
+                    Some(index) => {
+                        let login = &mut logins[index];
+                        for machine in machines {
+                            if !login.machines.contains(&machine) {
+                                login.machines.push(machine);
+                            }
+                        }
+                        index
+                    }
                     None => {
                         logins.push(Login {
                             backend,
