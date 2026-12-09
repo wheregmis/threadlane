@@ -62,10 +62,9 @@ jobs:
             forge-store-${{ runner.os }}-
       - run: scripts/forge.sh fmt --all -- --check
       - run: scripts/forge.sh clippy --workspace --all-targets -- -D warnings
-      # --fast runs each test in its own process, in parallel, and reports
-      # every failure; it skips doctests, so they run in the next step.
-      - run: scripts/forge.sh test --fast --no-fail-fast --workspace
-      - run: scripts/forge.sh test --doc --workspace
+      # Plain `forge test`, not --fast: one process per test ran the suite
+      # about 1.3 minutes slower here (PR 865), and --fast skips doctests.
+      - run: scripts/forge.sh test --workspace
       - name: Prune and save Forge store
         if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
