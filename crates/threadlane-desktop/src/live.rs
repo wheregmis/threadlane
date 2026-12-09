@@ -12,7 +12,9 @@ use threadlane_core::live::{LiveCursor, LiveRunEvent, LiveRunUpdate, LiveRuns};
 use threadlane_core::model::LaneKind;
 use threadlane_core::time::Timestamp;
 
-use crate::{Answer, AppState, Part};
+use threadlane_core::ids::RunId;
+
+use crate::{Answer, AppState, LeadDraft, Part};
 
 /// How long one live-status request waits for a change.
 pub const LIVE_WAIT: Duration = Duration::from_secs(25);
@@ -20,6 +22,10 @@ pub const LIVE_WAIT: Duration = Duration::from_secs(25);
 /// How long the app waits before reconnecting after a live-status request
 /// failed.
 pub const LIVE_BACKOFF: Duration = Duration::from_secs(2);
+
+/// How long a streamed reply stays after its run ended having sent it,
+/// waiting for the finished message to arrive in the feed (#860).
+pub const DRAFT_LINGER: Duration = Duration::from_secs(10);
 
 /// How long the app keeps polling a hub that does not offer live status
 /// before asking it again.
@@ -95,6 +101,20 @@ impl AppState {
                 return LiveNext::Backoff;
             }
         };
+        // The last draft each run sent in this answer, for a run that also
+        // ended in it; a snapshot drops every draft whose run is gone.
+        let drafted = Drafted {
+            snapshot: update.snapshot.is_some(),
+            last: update
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    LiveRunEvent::ReplyDraft { run_id, text } => Some((*run_id, text.clone())),
+                    _ => None,
+                })
+                .collect(),
+            now,
+        };
         let started: Vec<String> = update
             .snapshot
             .iter()
@@ -113,14 +133,14 @@ impl AppState {
         }
         follow.connected = true;
         follow.unsupported_at = None;
-        self.take_live_leads(space, &started);
+        self.take_live_leads(space, &started, &drafted);
         LiveNext::Follow
     }
 
     /// Sets every project's lead status in `space` from its live follower.
     /// A lead that started answers a message you were waiting on, even if
     /// its run already ended.
-    fn take_live_leads(&mut self, space: &str, started: &[String]) {
+    fn take_live_leads(&mut self, space: &str, started: &[String], drafted: &Drafted) {
         let Some(follow) = self.live.get(space) else {
             return;
         };
@@ -136,6 +156,12 @@ impl AppState {
                     )
                 })
                 .collect();
+        let drafts: HashMap<String, (RunId, Option<String>)> = follow
+            .runs
+            .runs()
+            .filter(|run| run.lane_kind == LaneKind::Lead)
+            .map(|run| (run.project.clone(), (run.run_id, run.reply_draft.clone())))
+            .collect();
         let mut projects: Vec<String> = self
             .projects
             .keys()
@@ -159,6 +185,7 @@ impl AppState {
                 .projects
                 .entry((space.to_owned(), project.clone()))
                 .or_default();
+            take_draft(view, drafts.get(&project), drafted);
             if started.contains(&project) {
                 view.awaiting = None;
             }
@@ -184,5 +211,52 @@ impl AppState {
                 .collect();
             known.leads.sort();
         }
+    }
+}
+
+/// What one answer said about drafts, besides the runs' state after it.
+struct Drafted {
+    snapshot: bool,
+    last: HashMap<RunId, String>,
+    now: Timestamp,
+}
+
+/// Takes what the live channel says about the reply `view`'s lead is
+/// writing: `draft` is its active run and that run's draft, if it runs.
+fn take_draft(
+    view: &mut crate::ProjectView,
+    draft: Option<&(RunId, Option<String>)>,
+    drafted: &Drafted,
+) {
+    match draft {
+        Some((run_id, Some(text))) if view.replied_run != Some(*run_id) => {
+            view.lead_draft = Some(LeadDraft {
+                run_id: *run_id,
+                text: text.clone(),
+                ended_at: None,
+            });
+        }
+        // Its run ended. The hub withdraws a draft it did not send, so one
+        // still held was sent: it waits for its message. A snapshot after a
+        // reconnect cannot tell, so it drops it.
+        None => {
+            let Some(held) = view.lead_draft.as_mut() else {
+                return;
+            };
+            if held.ended_at.is_some() {
+                return;
+            }
+            match drafted.last.get(&held.run_id) {
+                _ if drafted.snapshot => view.lead_draft = None,
+                Some(text) if text.is_empty() => view.lead_draft = None,
+                Some(text) => {
+                    held.text.clone_from(text);
+                    held.ended_at = Some(drafted.now);
+                }
+                None => held.ended_at = Some(drafted.now),
+            }
+        }
+        // Running with nothing to show, or already replied.
+        Some(_) => view.lead_draft = None,
     }
 }

@@ -40,6 +40,7 @@ use tokio::task::{JoinError, JoinSet};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::config::RunnerConfig;
+use crate::draft::ReplyDraft;
 use crate::error::RunnerError;
 use crate::lane::{LaneExit, LaneState, Stop};
 use crate::mirror::{Flush, Mirror};
@@ -669,6 +670,10 @@ impl Inner {
         let flush_timer = tokio::time::sleep(JOURNAL_FLUSH_DELAY);
         tokio::pin!(flush_timer);
         let mut buffered = 0;
+        // The lead's reply as it is written, when it streams (#860).
+        let mut draft = ReplyDraft::default();
+        let draft_timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(draft_timer);
         loop {
             // The timer may flush while the backend is producing its next event.
             // Keep that read alive across a flush: it can include a tool call.
@@ -683,6 +688,9 @@ impl Inner {
                         () = &mut flush_timer, if buffered > 0 => {
                             mirror.flush(self.link.as_ref(), &lane.lease(), Flush::WhenReachable).await?;
                             buffered = 0;
+                        }
+                        () = &mut draft_timer, if draft.pending() => {
+                            self.send_draft(lane, assignment, &mut draft).await;
                         }
                         event = &mut event => break Next::Event(event),
                     }
@@ -704,6 +712,22 @@ impl Inner {
                 Next::WallTime => return Ok(Ended::WallTime),
                 Next::Event(event) => event,
             };
+            // A piece of the reply being written is shown, never journaled,
+            // and too frequent for the per-event checks below.
+            if let Some(BackendEvent::TextDelta { text }) = &event {
+                if assignment.stream_reply {
+                    draft.delta(text);
+                    let now = tokio::time::Instant::now();
+                    let due = draft.due(now);
+                    if due <= now {
+                        self.send_draft(lane, assignment, &mut draft).await;
+                    } else {
+                        // Coalesced: sent when due, or with the next block.
+                        draft_timer.as_mut().reset(due);
+                    }
+                }
+                continue;
+            }
             // A tool call made while producing this event may have been
             // killed or lost the lease; the backend only saw a tool error.
             lane.check()?;
@@ -745,6 +769,17 @@ impl Inner {
                 self.native_session(lane, assignment, native_session_id)
                     .await?;
             }
+            if assignment.stream_reply {
+                match &event {
+                    BackendEvent::Text { text } => draft.block(text),
+                    // Text before a tool call was narration, not the reply.
+                    BackendEvent::ToolUse { .. } => draft.withdraw(),
+                    _ => {}
+                }
+                if !event.is_terminal() {
+                    self.send_draft(lane, assignment, &mut draft).await;
+                }
+            }
             if event.is_terminal() {
                 return Ok(Ended::Terminal(event));
             }
@@ -764,6 +799,26 @@ impl Inner {
             {
                 return Ok(Ended::Deferred);
             }
+        }
+    }
+
+    /// Shows live followers the reply as it stands now. Best effort: a
+    /// lost draft only delays what the next one shows.
+    async fn send_draft(
+        &self,
+        lane: &LaneState,
+        assignment: &RunAssignment,
+        draft: &mut ReplyDraft,
+    ) {
+        let Some(text) = draft.take(tokio::time::Instant::now()) else {
+            return;
+        };
+        if let Err(error) = self
+            .link
+            .reply_draft(&lane.lease(), assignment.run_id, &text)
+            .await
+        {
+            debug!(run = %assignment.run_id, %error, "could not stream the reply draft");
         }
     }
 
@@ -1212,6 +1267,7 @@ impl Inner {
             wall_time_limit: assignment.wall_time_limit,
             max_turns: assignment.max_turns,
             single_use: assignment.review.is_some(),
+            stream_text: assignment.stream_reply,
         }
     }
 

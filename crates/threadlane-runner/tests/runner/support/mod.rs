@@ -84,6 +84,7 @@ pub fn assignment(run: i64) -> RunAssignment {
         deny_rules: vec!["rm -rf".into()],
         wall_time_limit: WALL_TIME,
         max_turns: Some(40),
+        stream_reply: false,
     }
 }
 

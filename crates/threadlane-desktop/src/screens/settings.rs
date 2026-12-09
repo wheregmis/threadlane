@@ -66,6 +66,7 @@ impl Desktop {
             let ceiling = self.space_ceiling(&row.paired_as, cx);
             let pacing = self.space_pacing(&row.paired_as, cx);
             let archiving = self.task_archiving(&row.paired_as, cx);
+            let streaming = self.reply_streaming(&row.paired_as, cx);
             let mut metrics = v_flex().gap(XS).pt(SM).child(section("Metrics"));
             metrics = match self.state.metrics_rows(&row.paired_as, when) {
                 Ok(rows) => {
@@ -109,6 +110,7 @@ impl Desktop {
                     ))
                     .child(ceiling)
                     .child(archiving)
+                    .child(streaming)
                     .child(pacing)
                     .child(metrics),
             );
@@ -371,6 +373,65 @@ impl Desktop {
 }
 
 impl Desktop {
+    /// Whether the Lead's direct replies stream into the chat as they are
+    /// written (#860). Off by default.
+    fn reply_streaming(&self, space: &str, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let control = match self.state.reply_streaming(space) {
+            Ok(on) => {
+                let named = space.to_owned();
+                ButtonGroup::new(SharedString::from(format!("reply-streaming-{space}")))
+                    .outline()
+                    .compact()
+                    .child(
+                        button(SharedString::from(format!("reply-streaming-{space}-off")))
+                            .label("Off")
+                            .accessibility_label(format!(
+                                "Show the lead's replies in {space} when finished"
+                            ))
+                            .selected(!on),
+                    )
+                    .child(
+                        button(SharedString::from(format!("reply-streaming-{space}-on")))
+                            .label("On")
+                            .accessibility_label(format!(
+                                "Stream the lead's replies in {space} as they are written"
+                            ))
+                            .selected(on),
+                    )
+                    .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+                        if let Some(index) = clicked.first() {
+                            this.set_reply_streaming(named.clone(), *index == 1, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            Err(why) => meta(why.to_owned(), cx).into_any_element(),
+        };
+        v_flex()
+            .gap(XS)
+            .pt(SM)
+            .child(
+                h_flex()
+                    .gap(MD)
+                    .text_size(TYPE_BODY)
+                    .child(
+                        div()
+                            .w(LABEL_WIDTH)
+                            .flex_none()
+                            .text_color(muted)
+                            .child("Stream lead replies"),
+                    )
+                    .child(control),
+            )
+            .child(meta(
+                "Show the lead's reply in the chat as it is written. The draft is never \
+                 stored, is withdrawn if the lead stops to use a tool, and does not \
+                 stream while quiet hours or the delivery rate hold messages.",
+                cx,
+            ))
+    }
+
     fn space_pacing(&self, space: &str, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let mut panel = v_flex()

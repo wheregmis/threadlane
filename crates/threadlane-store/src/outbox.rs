@@ -446,6 +446,31 @@ impl HubDb {
         tx.commit().await
     }
 
+    /// Whether the Lead's direct replies stream to the client as they are
+    /// written (#860).
+    pub async fn stream_replies(&self) -> StoreResult<bool> {
+        let conn = self.db.reader()?;
+        query_one(
+            &conn,
+            "SELECT stream_replies FROM space WHERE id = 1",
+            (),
+            |row| Ok(Cols(row).i64(0)? != 0),
+        )
+        .await
+    }
+
+    /// Turns streaming of the Lead's direct replies on or off.
+    pub async fn set_stream_replies(&self, on: bool) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        exec(
+            tx.conn(),
+            "UPDATE space SET stream_replies = ?1 WHERE id = 1",
+            params![i64::from(on)],
+        )
+        .await?;
+        tx.commit().await
+    }
+
     /// Reads due messages with their current pacing hold, oldest first.
     pub async fn dispatchable(
         &self,

@@ -35,6 +35,10 @@ pub enum Call {
     Append {
         seqs: Vec<i64>,
     },
+    Draft {
+        run: RunId,
+        text: String,
+    },
     Tool {
         run: RunId,
         call_id: Option<String>,
@@ -243,6 +247,19 @@ impl HubLink for FakeLink {
         self.record(Call::NativeSession {
             session: session_id,
             native: native_session_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    async fn reply_draft(
+        &self,
+        _lease: &Lease,
+        run_id: RunId,
+        text: &str,
+    ) -> Result<(), LinkError> {
+        self.record(Call::Draft {
+            run: run_id,
+            text: text.to_owned(),
         });
         Ok(())
     }

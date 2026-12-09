@@ -83,10 +83,12 @@ impl LocalLink {
         }
     }
 
-    /// Tells live followers that `run_id` ended.
-    fn announce_end(&self, run_id: RunId) {
+    /// Tells live followers that `run_id` ended. Unless it `replied`, the
+    /// reply it was writing is withdrawn first, so a follower does not keep
+    /// it waiting for a message that will not come (#860).
+    fn announce_end(&self, run_id: RunId, replied: bool) {
         let inner = &self.core.inner;
-        inner.live.ended(run_id, inner.clock.now());
+        inner.live.ended(run_id, replied, inner.clock.now());
     }
 }
 
@@ -232,6 +234,18 @@ impl HubLink for LocalLink {
         Ok(())
     }
 
+    async fn reply_draft(
+        &self,
+        lease: &Lease,
+        run_id: RunId,
+        text: &str,
+    ) -> Result<(), LinkError> {
+        // In memory only: a draft is never written to the database (#860).
+        self.check_machine(lease)?;
+        self.core.inner.live.draft(lease.lane_id, run_id, text);
+        Ok(())
+    }
+
     async fn call_tool(
         &self,
         lease: &Lease,
@@ -249,8 +263,9 @@ impl HubLink for LocalLink {
         run_id: RunId,
         final_text: Option<&str>,
     ) -> Result<RunOutcome, LinkError> {
-        let outcome = self.commit(lease, run_id, final_text).await?;
-        self.announce_end(run_id);
+        let (outcome, replied) = self.commit(lease, run_id, final_text).await?;
+        // Only the final text delivered as the reply replaces the draft.
+        self.announce_end(run_id, replied);
         Ok(outcome)
     }
 
@@ -291,7 +306,7 @@ impl HubLink for LocalLink {
         failure: &RunFailure,
     ) -> Result<(), LinkError> {
         self.fail_run(lease, run_id, failure).await?;
-        self.announce_end(run_id);
+        self.announce_end(run_id, false);
         Ok(())
     }
 

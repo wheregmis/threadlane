@@ -168,6 +168,7 @@ impl Fake {
             wall_time_limit: Duration::from_secs(60),
             max_turns: None,
             single_use: false,
+            stream_text: false,
         }
     }
 

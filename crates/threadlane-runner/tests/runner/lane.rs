@@ -137,6 +137,7 @@ async fn the_request_matches_the_assignment_field_for_field() {
     assert_eq!(request.remove_builtin_tools, expected.remove_builtin_tools);
     assert_eq!(request.wall_time_limit, expected.wall_time_limit);
     assert_eq!(request.max_turns, expected.max_turns);
+    assert!(!request.stream_text, "streaming is the hub's to turn on");
     assert_eq!(request.tools, vec!["send_message".to_owned()]);
     assert_eq!(request.working_dir, lane_dir);
     assert!(lane_dir.is_dir(), "the lane directory was created");
@@ -836,5 +837,92 @@ async fn a_rejected_fail_still_releases_once() {
     assert_eq!(
         h.calls().last(),
         Some(&Call::Release { lease: lease(LANE) })
+    );
+}
+
+fn delta(text: &str) -> ScriptStep {
+    ScriptStep::Emit(BackendEvent::TextDelta { text: text.into() })
+}
+
+fn drafts(h: &Harness) -> Vec<String> {
+    h.calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Draft { run, text } => {
+                assert_eq!(run, RunId(11));
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_reply_is_sent_as_drafts_and_never_journaled() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Let me "))
+            .then(delta("check."))
+            .then(ScriptStep::Text("Let me check.".into()))
+            .call("toolu_1", "send_message", json!({"text": "hi"}))
+            .then(delta("The answer"))
+            .then(delta(" is 4."))
+            .then(ScriptStep::Text("The answer is 4.".into()))
+            .finish("The answer is 4."),
+    );
+
+    assert!(h.runner.work_once().await.expect("work_once"));
+
+    let request = &h.backend.scripted.received()[0];
+    assert!(request.stream_text, "the backend is asked for deltas");
+    // The first delta goes at once; one within the interval waits and is
+    // taken up by the finished block. Narration before a tool call is
+    // withdrawn. A slow machine may send a delta or two more.
+    let sent = drafts(&h);
+    let withdrawn = sent.iter().position(String::is_empty).expect("withdrawn");
+    assert_eq!(sent[0], "Let me ");
+    assert_eq!(sent[withdrawn - 1], "Let me check.");
+    assert_eq!(sent.last().map(String::as_str), Some("The answer is 4."));
+    assert!(
+        sent[withdrawn + 1..]
+            .iter()
+            .all(|text| "The answer is 4.".starts_with(text.as_str())),
+        "{sent:?}"
+    );
+    assert!(sent.len() <= 7, "coalesced: {sent:?}");
+    let journal = journal_events(&h.link);
+    assert!(
+        !journal
+            .iter()
+            .any(|event| matches!(event, BackendEvent::TextDelta { .. })),
+        "no row per delta: {journal:?}"
+    );
+    assert!(journal.contains(&BackendEvent::Text {
+        text: "The answer is 4.".into()
+    }));
+}
+
+#[tokio::test]
+async fn deltas_are_dropped_when_the_reply_does_not_stream() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    h.link.push_begin(Ok(run(assignment(11))));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Hel"))
+            .then(ScriptStep::Text("Hello".into()))
+            .finish("Hello"),
+    );
+    assert!(h.runner.work_once().await.expect("work_once"));
+    assert!(drafts(&h).is_empty());
+    assert!(
+        !journal_events(&h.link)
+            .iter()
+            .any(|event| matches!(event, BackendEvent::TextDelta { .. }))
     );
 }

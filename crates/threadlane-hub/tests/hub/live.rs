@@ -205,3 +205,157 @@ async fn a_failed_or_stopped_run_ends_for_followers() {
     assert!(follower.apply(live(&hub.api, follower.cursor()).await));
     assert!(follower.lead("General").is_none());
 }
+
+async fn stream_replies(hub: &TestHub, on: bool) {
+    use threadlane_core::client::{OrgReply, OrgRequest};
+    let reply = hub
+        .api
+        .org(OrgRequest::SetReplyStreaming { on })
+        .await
+        .unwrap();
+    assert!(matches!(reply, OrgReply::ReplyStreaming { on: set } if set == on));
+}
+
+fn drafts(update: &LiveRunUpdate) -> Vec<String> {
+    update
+        .events
+        .iter()
+        .map(|event| match event {
+            LiveRunEvent::RunStarted { .. } => "started".to_owned(),
+            LiveRunEvent::RunStep { .. } => "step".to_owned(),
+            LiveRunEvent::RunEnded { .. } => "ended".to_owned(),
+            LiveRunEvent::ReplyDraft { text, .. } => format!("draft {text:?}"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_reply_is_shown_live_and_only_the_final_reply_is_stored() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    stream_replies(&hub, true).await;
+    let cursor = live(&hub.api, None).await.cursor;
+    hub.send("m-1", "What is 2 + 2?").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert!(run.stream_reply, "a lead answering you streams");
+
+    for text in ["The ans", "The answer is 4."] {
+        hub.link
+            .reply_draft(&lease, run.run_id, text)
+            .await
+            .unwrap();
+    }
+    // A follower that connects now gets the draft in its snapshot.
+    let snapshot = live(&hub.api, None).await.snapshot.unwrap();
+    assert_eq!(
+        snapshot[0].reply_draft.as_deref(),
+        Some("The answer is 4.")
+    );
+    // Nothing of it is stored.
+    assert_eq!(
+        hub.db.latest_journal_entry(run.run_id, None).await.unwrap(),
+        None,
+        "no journal row per draft"
+    );
+
+    hub.link
+        .complete(&lease, run.run_id, Some("The answer is 4."))
+        .await
+        .unwrap();
+    let update = live(&hub.api, Some(cursor)).await;
+    assert_eq!(
+        drafts(&update),
+        [
+            "started",
+            "draft \"The ans\"",
+            "draft \"The answer is 4.\"",
+            "ended"
+        ],
+        "a delivered reply's draft is not withdrawn: the message replaces it"
+    );
+    hub.core.dispatch_once().await.unwrap();
+    let feed = hub.feed().await;
+    let [reply] = feed.as_slice() else {
+        panic!("{feed:?}")
+    };
+    assert_eq!(reply.message.body["text"], "The answer is 4.");
+    assert_eq!(reply.message.run_id, Some(run.run_id));
+}
+
+#[tokio::test]
+async fn a_draft_is_withdrawn_when_the_run_ends_without_that_reply() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    stream_replies(&hub, true).await;
+    hub.send("m-1", "Anything new?").await;
+    let (lease, run) = begin(&*hub.link).await;
+    let cursor = live(&hub.api, None).await.cursor;
+    hub.link
+        .reply_draft(&lease, run.run_id, "Let me look")
+        .await
+        .unwrap();
+    // The run ends with no reply (as after stay_silent): the draft goes.
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    let update = live(&hub.api, Some(cursor)).await;
+    assert_eq!(
+        drafts(&update),
+        ["draft \"Let me look\"", "draft \"\"", "ended"]
+    );
+    hub.core.dispatch_once().await.unwrap();
+    assert!(hub.feed().await.is_empty());
+
+    // A draft after the end is ignored.
+    hub.link
+        .reply_draft(&lease, run.run_id, "late")
+        .await
+        .unwrap();
+    assert!(live(&hub.api, Some(update.cursor)).await.events.is_empty());
+}
+
+#[tokio::test]
+async fn replies_stream_only_when_turned_on_and_not_while_pacing_holds_them() {
+    use threadlane_core::client::OrgRequest;
+    use threadlane_core::model::{Pacing, QuietHours};
+    let hub = TestHub::start().await;
+    hub.hello().await;
+
+    // Off by default.
+    hub.send("m-1", "one").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert!(!run.stream_reply);
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    hub.link.release(&lease).await.unwrap();
+
+    // On, but quiet hours hold messages now (the fake clock starts at
+    // midnight UTC).
+    stream_replies(&hub, true).await;
+    hub.api
+        .org(OrgRequest::SetPacing {
+            pacing: Pacing {
+                quiet: Some(QuietHours {
+                    start_minute: 0,
+                    end_minute: 60,
+                    time_zone: "UTC".to_owned(),
+                }),
+                ..Pacing::default()
+            },
+        })
+        .await
+        .unwrap();
+    hub.send("m-2", "two").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert!(!run.stream_reply, "a held reply must not show early");
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    hub.link.release(&lease).await.unwrap();
+
+    hub.api
+        .org(OrgRequest::SetPacing {
+            pacing: Pacing::default(),
+        })
+        .await
+        .unwrap();
+    hub.send("m-3", "three").await;
+    let (_lease, run) = begin(&*hub.link).await;
+    assert!(run.stream_reply);
+}

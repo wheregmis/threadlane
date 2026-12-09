@@ -47,6 +47,11 @@ pub struct LiveRun {
     /// Its latest step, if any was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_step: Option<RunStep>,
+    /// The direct reply a lead run is writing, as it stands, when the
+    /// space streams replies (#860). Never stored: the finished reply
+    /// arrives through the feed, and this ends with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_draft: Option<String>,
 }
 
 /// One change to the set of active runs.
@@ -60,6 +65,10 @@ pub enum LiveRunEvent {
     RunStep { run_id: RunId, step: RunStep },
     /// A run ended, however it ended.
     RunEnded { run_id: RunId, ended_at: Timestamp },
+    /// The reply a lead run is writing, in full as it stands (#860). An
+    /// empty `text` withdraws it: the text was narration before a tool
+    /// call, not the reply.
+    ReplyDraft { run_id: RunId, text: String },
 }
 
 /// The answer to a live-runs request.
@@ -133,6 +142,11 @@ impl LiveRuns {
             LiveRunEvent::RunEnded { run_id, .. } => {
                 self.runs.remove(&run_id);
             }
+            LiveRunEvent::ReplyDraft { run_id, text } => {
+                if let Some(run) = self.runs.get_mut(&run_id) {
+                    run.reply_draft = Some(text).filter(|text| !text.is_empty());
+                }
+            }
         }
     }
 
@@ -164,6 +178,7 @@ mod tests {
             task_id: None,
             started_at: Timestamp::from_millis(id),
             latest_step: None,
+            reply_draft: None,
         }
     }
 
@@ -268,6 +283,61 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_draft_grows_is_withdrawn_and_ends_with_its_run() {
+        let mut live = LiveRuns::default();
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 0),
+            snapshot: Some(vec![run(1, 10, "api")]),
+            events: Vec::new(),
+        });
+        let draft = |text: &str| LiveRunEvent::ReplyDraft {
+            run_id: RunId(1),
+            text: text.to_owned(),
+        };
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 2),
+            snapshot: None,
+            events: vec![draft("Let me"), draft("Let me check.")],
+        });
+        assert_eq!(
+            live.lead("api").unwrap().reply_draft.as_deref(),
+            Some("Let me check.")
+        );
+        // Narration before a tool call is withdrawn.
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 3),
+            snapshot: None,
+            events: vec![draft("")],
+        });
+        assert_eq!(live.lead("api").unwrap().reply_draft, None);
+        // A draft for a run the follower does not hold changes nothing.
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 5),
+            snapshot: None,
+            events: vec![
+                draft("The answer is 4."),
+                LiveRunEvent::ReplyDraft {
+                    run_id: RunId(9),
+                    text: "stray".to_owned(),
+                },
+            ],
+        });
+        assert_eq!(
+            live.lead("api").unwrap().reply_draft.as_deref(),
+            Some("The answer is 4.")
+        );
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 6),
+            snapshot: None,
+            events: vec![LiveRunEvent::RunEnded {
+                run_id: RunId(1),
+                ended_at: Timestamp::from_millis(9),
+            }],
+        });
+        assert!(live.lead("api").is_none());
+    }
+
+    #[test]
     fn updates_round_trip_through_json() {
         let update = LiveRunUpdate {
             cursor: cursor(1, 2),
@@ -280,11 +350,17 @@ mod tests {
                     run_id: RunId(1),
                     step: step("Ran tests"),
                 },
+                LiveRunEvent::ReplyDraft {
+                    run_id: RunId(1),
+                    text: "Done".to_owned(),
+                },
             ],
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(json["events"][0]["event"], "run_started");
         assert_eq!(json["events"][1]["event"], "run_step");
+        assert_eq!(json["events"][2]["event"], "reply_draft");
+        assert!(json["events"][0]["run"].get("reply_draft").is_none());
         assert_eq!(
             serde_json::from_value::<LiveRunUpdate>(json).unwrap(),
             update

@@ -309,6 +309,10 @@ pub struct RunRequest {
     /// The session ends with this run and is never resumed (a review), so a backend
     /// need not pay to keep its prompt cache for long.
     pub single_use: bool,
+    /// Also report assistant text as it is written, as
+    /// [`BackendEvent::TextDelta`], for a Lead reply streamed to the
+    /// client (#860). A backend that cannot may ignore it.
+    pub stream_text: bool,
 }
 
 impl fmt::Debug for RunRequest {
@@ -327,6 +331,7 @@ impl fmt::Debug for RunRequest {
             .field("remove_builtin_tools", &self.remove_builtin_tools)
             .field("wall_time_limit", &self.wall_time_limit)
             .field("max_turns", &self.max_turns)
+            .field("stream_text", &self.stream_text)
             .finish()
     }
 }
@@ -342,6 +347,11 @@ pub enum BackendEvent {
     SessionMissing,
     /// Assistant text.
     Text { text: String },
+    /// A piece of assistant text still being written, produced only when
+    /// [`RunRequest::stream_text`] asks for it (#860). The finished block
+    /// follows as [`Self::Text`]. Never journaled: the runner sends the
+    /// text so far to live followers and keeps no row of it.
+    TextDelta { text: String },
     /// The model reasoned before its next step: a Claude `thinking` block
     /// or a Codex `reasoning` item. Only a signal: the reasoning itself is
     /// never kept, since it would be stored in the journal.

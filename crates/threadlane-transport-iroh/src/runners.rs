@@ -79,6 +79,7 @@ wire! {
     Fold => folded_in(lease: Lease => ref, run: RunId, events: Vec<EventId> => ref) -> ();
     Native => native_session(lease: Lease => ref, session: SessionId, native: String => ref) -> ();
     Append => append(lease: Lease => ref, entries: Vec<JournalEntry> => ref) -> ();
+    Draft => reply_draft(lease: Lease => ref, run: RunId, text: String => ref) -> ();
     Complete => complete(lease: Lease => ref, run: RunId, text: Option<String> => opt) -> RunOutcome;
     Account => account(lease: Lease => ref, backend: BackendKind, label: Option<String> => opt, resets: Option<Timestamp>) -> ();
     BeginPerform => begin_perform(lease: Lease => ref, run: RunId, decision: DecisionId) -> Perform;
@@ -330,6 +331,14 @@ impl HubLink for RemoteRunnerLink {
         self.call(Request::Append {
             lease: *lease,
             entries: entries.to_vec(),
+        })
+        .await?
+    }
+    async fn reply_draft(&self, lease: &Lease, run: RunId, text: &str) -> Result<(), LinkError> {
+        self.call(Request::Draft {
+            lease: *lease,
+            run,
+            text: text.into(),
         })
         .await?
     }

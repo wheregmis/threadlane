@@ -235,6 +235,26 @@ impl HubCore {
         Ok((sent, full_batch))
     }
 
+    /// Whether a lead's direct reply may stream to the client now (#860):
+    /// the space turned streaming on, and pacing would deliver a reply now
+    /// rather than hold it for quiet hours or the hourly rate. A held reply
+    /// must not show early as it is written.
+    pub(crate) async fn reply_streams_now(&self) -> Result<bool, HubError> {
+        let inner = &self.inner;
+        if !inner.db.stream_replies().await? {
+            return Ok(false);
+        }
+        let pacing = inner.db.pacing().await?;
+        let now = inner.clock.now();
+        if let Some(quiet) = pacing.quiet.as_ref() {
+            let quiet = Quiet::new(quiet).map_err(StoreError::Corrupt)?;
+            if quiet.end_at(now).map_err(StoreError::Corrupt)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(self.rate_hold(&pacing, now).await?.is_none())
+    }
+
     async fn rate_hold(
         &self,
         pacing: &Pacing,

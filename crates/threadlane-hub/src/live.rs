@@ -37,6 +37,9 @@ struct State {
     /// The run each lane is known to be running, to end it when the lane's
     /// lease ends without a run ending (a crash, an expired lease).
     lanes: HashMap<LaneId, RunId>,
+    /// The reply each streaming lead run is writing, as it stands (#860),
+    /// for a follower that starts from a snapshot. Gone when the run ends.
+    drafts: HashMap<RunId, String>,
 }
 
 #[derive(Debug)]
@@ -68,6 +71,20 @@ impl LiveLog {
         self.changed.send_replace(seq);
     }
 
+    /// Forgets the draft of a run that ended, withdrawing it from followers
+    /// unless the run `replied`.
+    fn end_draft(&self, state: &mut State, run_id: RunId, replied: bool) {
+        if state.drafts.remove(&run_id).is_some() && !replied {
+            self.record(
+                state,
+                LiveRunEvent::ReplyDraft {
+                    run_id,
+                    text: String::new(),
+                },
+            );
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("live log lock poisoned")
     }
@@ -78,6 +95,7 @@ impl LiveLog {
         if let Some(previous) = state.lanes.insert(run.lane_id, run.run_id)
             && previous != run.run_id
         {
+            self.end_draft(&mut state, previous, false);
             self.record(
                 &mut state,
                 LiveRunEvent::RunEnded {
@@ -95,10 +113,13 @@ impl LiveLog {
         self.record(&mut state, LiveRunEvent::RunStep { run_id, step });
     }
 
-    /// A run ended.
-    pub(crate) fn ended(&self, run_id: RunId, at: Timestamp) {
+    /// A run ended. Unless it `replied`, the reply it was writing is
+    /// withdrawn first; a follower keeps a replied draft until the message
+    /// arrives.
+    pub(crate) fn ended(&self, run_id: RunId, replied: bool, at: Timestamp) {
         let mut state = self.lock();
         state.lanes.retain(|_, run| *run != run_id);
+        self.end_draft(&mut state, run_id, replied);
         self.record(
             &mut state,
             LiveRunEvent::RunEnded {
@@ -112,6 +133,7 @@ impl LiveLog {
     pub(crate) fn lane_ended(&self, lane: LaneId, at: Timestamp) {
         let mut state = self.lock();
         if let Some(run_id) = state.lanes.remove(&lane) {
+            self.end_draft(&mut state, run_id, false);
             self.record(
                 &mut state,
                 LiveRunEvent::RunEnded {
@@ -122,12 +144,43 @@ impl LiveLog {
         }
     }
 
-    /// Remembers the runs a snapshot found, so a lane whose lease ends
-    /// later ends its run for followers too, across a hub restart.
-    pub(crate) fn known(&self, runs: &[LiveRun]) {
+    /// The reply `run_id`, running on `lane`, is writing, in full as it
+    /// stands; empty withdraws it (#860). Kept in memory only. Ignored
+    /// unless the run is the one the lane is known to run, so a draft that
+    /// arrives after its run ended cannot bring it back. Returns whether it
+    /// was taken.
+    pub(crate) fn draft(&self, lane: LaneId, run_id: RunId, text: &str) -> bool {
         let mut state = self.lock();
-        for run in runs {
+        if state.lanes.get(&lane) != Some(&run_id) {
+            return false;
+        }
+        let held = state.drafts.get(&run_id).map_or("", String::as_str);
+        if held == text {
+            return true;
+        }
+        if text.is_empty() {
+            state.drafts.remove(&run_id);
+        } else {
+            state.drafts.insert(run_id, text.to_owned());
+        }
+        self.record(
+            &mut state,
+            LiveRunEvent::ReplyDraft {
+                run_id,
+                text: text.to_owned(),
+            },
+        );
+        true
+    }
+
+    /// Remembers the runs a snapshot found, so a lane whose lease ends
+    /// later ends its run for followers too, across a hub restart, and
+    /// fills in the replies they are writing.
+    pub(crate) fn known(&self, runs: &mut [LiveRun]) {
+        let mut state = self.lock();
+        for run in runs.iter_mut() {
             state.lanes.entry(run.lane_id).or_insert(run.run_id);
+            run.reply_draft = state.drafts.get(&run.run_id).cloned();
         }
     }
 
@@ -177,6 +230,7 @@ mod tests {
             task_id: None,
             started_at: Timestamp::from_millis(0),
             latest_step: None,
+            reply_draft: None,
         }
     }
 
@@ -193,7 +247,7 @@ mod tests {
         };
         assert_eq!(cursor.seq, 1);
         assert_eq!(log.since(Some(cursor)), Since::Events(cursor, Vec::new()));
-        log.ended(RunId(1), at(2));
+        log.ended(RunId(1), false, at(2));
         let Since::Events(next, events) = log.since(Some(cursor)) else {
             panic!("events")
         };
@@ -243,7 +297,7 @@ mod tests {
     #[test]
     fn a_lane_whose_lease_ends_ends_its_run_once() {
         let log = LiveLog::default();
-        log.known(&[run(1, 10)]);
+        log.known(&mut [run(1, 10)]);
         log.started(run(2, 10), at(3));
         log.lane_ended(LaneId(10), at(4));
         log.lane_ended(LaneId(10), at(5));
@@ -265,6 +319,99 @@ mod tests {
                     run_id: RunId(2),
                     ended_at: at(4)
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_draft_streams_only_for_the_lanes_run_and_ends_with_it() {
+        let log = LiveLog::default();
+        assert!(!log.draft(LaneId(10), RunId(1), "early"), "no run yet");
+        log.started(run(1, 10), at(1));
+        assert!(!log.draft(LaneId(10), RunId(2), "another run"));
+        assert!(log.draft(LaneId(10), RunId(1), "Hel"));
+        assert!(log.draft(LaneId(10), RunId(1), "Hello"));
+        assert!(log.draft(LaneId(10), RunId(1), "Hello"), "same text: no event");
+        // A follower starting now gets the draft in its snapshot.
+        let mut snapshot = [run(1, 10)];
+        log.known(&mut snapshot);
+        assert_eq!(snapshot[0].reply_draft.as_deref(), Some("Hello"));
+        assert!(log.draft(LaneId(10), RunId(1), ""), "withdrawn");
+        log.known(&mut snapshot);
+        assert_eq!(snapshot[0].reply_draft, None);
+        log.draft(LaneId(10), RunId(1), "Done.");
+        log.ended(RunId(1), true, at(2));
+        assert!(!log.draft(LaneId(10), RunId(1), "late"), "after the end");
+        log.known(&mut snapshot);
+        assert_eq!(snapshot[0].reply_draft, None);
+        let Since::Events(_, events) = log.since(Some(LiveCursor {
+            epoch: log.epoch,
+            seq: 1,
+        })) else {
+            panic!("events")
+        };
+        let draft = |text: &str| LiveRunEvent::ReplyDraft {
+            run_id: RunId(1),
+            text: text.to_owned(),
+        };
+        assert_eq!(
+            events,
+            vec![
+                draft("Hel"),
+                draft("Hello"),
+                draft(""),
+                draft("Done."),
+                LiveRunEvent::RunEnded {
+                    run_id: RunId(1),
+                    ended_at: at(2)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_that_ends_without_replying_withdraws_its_draft() {
+        let log = LiveLog::default();
+        let draft = |run: i64, text: &str| LiveRunEvent::ReplyDraft {
+            run_id: RunId(run),
+            text: text.to_owned(),
+        };
+        // Failed or stopped, a lost lease, and a run replaced on its lane.
+        log.started(run(1, 10), at(1));
+        log.draft(LaneId(10), RunId(1), "Half a");
+        log.ended(RunId(1), false, at(2));
+        log.started(run(2, 10), at(3));
+        log.draft(LaneId(10), RunId(2), "Half b");
+        log.lane_ended(LaneId(10), at(4));
+        log.started(run(3, 10), at(5));
+        log.draft(LaneId(10), RunId(3), "Half c");
+        log.started(run(4, 10), at(6));
+        let Since::Events(_, events) = log.since(Some(LiveCursor {
+            epoch: log.epoch,
+            seq: 0,
+        })) else {
+            panic!("events")
+        };
+        let ended = |run: i64, millis: i64| LiveRunEvent::RunEnded {
+            run_id: RunId(run),
+            ended_at: at(millis),
+        };
+        assert_eq!(
+            events,
+            vec![
+                LiveRunEvent::RunStarted { run: run(1, 10) },
+                draft(1, "Half a"),
+                draft(1, ""),
+                ended(1, 2),
+                LiveRunEvent::RunStarted { run: run(2, 10) },
+                draft(2, "Half b"),
+                draft(2, ""),
+                ended(2, 4),
+                LiveRunEvent::RunStarted { run: run(3, 10) },
+                draft(3, "Half c"),
+                draft(3, ""),
+                ended(3, 6),
+                LiveRunEvent::RunStarted { run: run(4, 10) },
             ]
         );
     }

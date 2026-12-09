@@ -112,6 +112,7 @@ impl Fake {
             wall_time_limit: Duration::from_secs(60),
             max_turns: None,
             single_use: false,
+            stream_text: false,
         }
     }
 
@@ -792,6 +793,7 @@ async fn a_missing_program_is_not_installed() {
         wall_time_limit: Duration::from_secs(1),
         max_turns: None,
         single_use: false,
+        stream_text: false,
     };
     assert_eq!(
         backend.run(request).await.map(drop),

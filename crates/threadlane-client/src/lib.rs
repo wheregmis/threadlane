@@ -2417,6 +2417,42 @@ impl ClientCore {
             .await
     }
 
+    /// Reads whether the space streams the Lead's direct replies to the
+    /// client as they are written (#860).
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn reply_streaming(&self, space: Option<&str>) -> Result<bool, ClientError> {
+        self.reply_streaming_request(space, OrgRequest::ReplyStreaming)
+            .await
+    }
+
+    /// Turns streaming of the Lead's direct replies on or off.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn set_reply_streaming(
+        &self,
+        space: Option<&str>,
+        on: bool,
+    ) -> Result<bool, ClientError> {
+        self.reply_streaming_request(space, OrgRequest::SetReplyStreaming { on })
+            .await
+    }
+
+    async fn reply_streaming_request(
+        &self,
+        space: Option<&str>,
+        request: OrgRequest,
+    ) -> Result<bool, ClientError> {
+        match self.org(space, request).await? {
+            (_, OrgReply::ReplyStreaming { on }) => Ok(on),
+            (space, _) => Err(wrong_reply(&space, "reply streaming")),
+        }
+    }
+
     async fn task_archiving_request(
         &self,
         space: Option<&str>,

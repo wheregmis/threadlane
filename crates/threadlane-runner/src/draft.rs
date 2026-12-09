@@ -1,0 +1,106 @@
+//! The reply a lead run is writing, streamed to live followers (#860).
+//!
+//! Text deltas are coalesced so a follower gets the text so far at most
+//! about [`DRAFT_INTERVAL`] apart, not once per token. Nothing here is
+//! journaled: the finished reply still reaches the outbox when the run ends.
+
+use tokio::time::Instant;
+
+/// The least time between two drafts sent: about 16 a second, so the client
+/// does not reparse its markdown per token.
+pub(crate) const DRAFT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// The draft as written so far and as last sent.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyDraft {
+    text: String,
+    sent: String,
+    /// The text is a finished block; the next delta starts a new one.
+    closed: bool,
+    last_sent: Option<Instant>,
+}
+
+impl ReplyDraft {
+    /// A piece of text being written.
+    pub(crate) fn delta(&mut self, piece: &str) {
+        if self.closed {
+            self.text.clear();
+            self.closed = false;
+        }
+        self.text.push_str(piece);
+    }
+
+    /// A finished text block: it replaces what the deltas built.
+    pub(crate) fn block(&mut self, text: &str) {
+        text.clone_into(&mut self.text);
+        self.closed = true;
+    }
+
+    /// The text written so far was narration before a tool call, not the
+    /// reply: withdraw it.
+    pub(crate) fn withdraw(&mut self) {
+        self.text.clear();
+        self.closed = false;
+    }
+
+    /// Whether the followers have not seen the text as it stands.
+    pub(crate) fn pending(&self) -> bool {
+        self.text != self.sent
+    }
+
+    /// When the pending text may be sent: now, or [`DRAFT_INTERVAL`] after
+    /// the last send.
+    pub(crate) fn due(&self, now: Instant) -> Instant {
+        self.last_sent
+            .map_or(now, |sent| (sent + DRAFT_INTERVAL).max(now))
+    }
+
+    /// The text to send now, if there is anything new; marks it sent.
+    pub(crate) fn take(&mut self, now: Instant) -> Option<String> {
+        if !self.pending() {
+            return None;
+        }
+        self.sent.clone_from(&self.text);
+        self.last_sent = Some(now);
+        Some(self.sent.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deltas_build_the_text_and_a_block_replaces_it() {
+        let now = Instant::now();
+        let mut draft = ReplyDraft::default();
+        assert_eq!(draft.take(now), None, "nothing written");
+        draft.delta("Hel");
+        draft.delta("lo");
+        assert_eq!(draft.due(now), now);
+        assert_eq!(draft.take(now).as_deref(), Some("Hello"));
+        assert_eq!(draft.take(now), None, "already sent");
+        draft.delta(" there");
+        assert_eq!(draft.due(now), now + DRAFT_INTERVAL, "coalesced");
+        draft.block("Hello there.");
+        assert_eq!(draft.take(now).as_deref(), Some("Hello there."));
+        // The next block starts afresh.
+        draft.delta("Next");
+        assert_eq!(draft.take(now).as_deref(), Some("Next"));
+    }
+
+    #[test]
+    fn withdrawing_sends_an_empty_draft_once() {
+        let now = Instant::now();
+        let mut draft = ReplyDraft::default();
+        draft.withdraw();
+        assert_eq!(draft.take(now), None, "nothing was shown");
+        draft.delta("Let me check.");
+        draft.take(now);
+        draft.withdraw();
+        assert_eq!(draft.take(now).as_deref(), Some(""));
+        assert_eq!(draft.take(now), None);
+        draft.delta("The answer");
+        assert_eq!(draft.take(now).as_deref(), Some("The answer"));
+    }
+}

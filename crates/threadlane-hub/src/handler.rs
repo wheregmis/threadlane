@@ -306,7 +306,7 @@ impl ClientApi {
                 .as_ref()
                 .and_then(journal_step);
         }
-        inner.live.known(&runs);
+        inner.live.known(&mut runs);
         Ok(runs)
     }
 
@@ -1113,6 +1113,13 @@ impl HubApi for ClientApi {
                     .await
                     .map_err(|error| ApiError::Internal(error.to_string()))?;
                 Ok(OrgReply::TaskArchiving { days })
+            }
+            OrgRequest::ReplyStreaming => Ok(OrgReply::ReplyStreaming {
+                on: db.stream_replies().await.map_err(api_error)?,
+            }),
+            OrgRequest::SetReplyStreaming { on } => {
+                db.set_stream_replies(on).await.map_err(api_error)?;
+                Ok(OrgReply::ReplyStreaming { on })
             }
             OrgRequest::Stop {
                 target,

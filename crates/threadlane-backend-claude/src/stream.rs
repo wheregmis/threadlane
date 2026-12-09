@@ -91,6 +91,7 @@ impl StreamParser {
             Some("system") => self.system(message),
             Some("assistant") => self.assistant(message),
             Some("user") => user(message),
+            Some("stream_event") => stream_event(message),
             Some("rate_limit_event") => {
                 self.rate_limit(message);
                 Vec::new()
@@ -256,6 +257,26 @@ impl StreamParser {
     }
 }
 
+/// A partial-message line, printed with `--include-partial-messages`: only
+/// a text block's delta is kept, as [`BackendEvent::TextDelta`]. Tool input
+/// and thinking deltas are dropped; their blocks arrive whole later.
+fn stream_event(message: &Map<String, Json>) -> Vec<BackendEvent> {
+    let Some(event) = message.get("event") else {
+        return Vec::new();
+    };
+    let delta = &event["delta"];
+    if event["type"] == "content_block_delta"
+        && delta["type"] == "text_delta"
+        && let Some(text) = delta["text"].as_str()
+        && !text.is_empty()
+    {
+        return vec![BackendEvent::TextDelta {
+            text: text.to_owned(),
+        }];
+    }
+    Vec::new()
+}
+
 fn user(message: &Map<String, Json>) -> Vec<BackendEvent> {
     content_blocks(message)
         .filter(|block| block.get("type").and_then(Json::as_str) == Some("tool_result"))
@@ -387,6 +408,33 @@ mod tests {
                     name: "Bash".to_owned(),
                     input: json!({"command": "ls"}),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_text_is_read_as_deltas_and_other_deltas_are_dropped() {
+        // As printed by `claude -p --include-partial-messages`.
+        let mut parser = StreamParser::new(false);
+        let line = |event: Json| json!({"type": "stream_event", "event": event, "session_id": SESSION}).to_string();
+        let lines = [
+            line(json!({"type": "message_start", "message": {"id": "msg_01"}})),
+            line(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+            line(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hel"}})),
+            line(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ""}})),
+            line(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo."}})),
+            line(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"te"}})),
+            line(json!({"type": "content_block_delta", "index": 2, "delta": {"type": "thinking_delta", "thinking": "secret"}})),
+            line(json!({"type": "content_block_stop", "index": 0})),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Hello."}]}}).to_string(),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            feed(&mut parser, &lines),
+            vec![
+                BackendEvent::TextDelta { text: "Hel".to_owned() },
+                BackendEvent::TextDelta { text: "lo.".to_owned() },
+                BackendEvent::Text { text: "Hello.".to_owned() },
             ]
         );
     }

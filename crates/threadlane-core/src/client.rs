@@ -302,6 +302,13 @@ pub enum OrgRequest {
     /// from the board and lists but deletes nothing, and is independent of
     /// worktree cleanup. Answered with [`OrgReply::TaskArchiving`].
     SetTaskArchiving { days: u32 },
+    /// Reads whether the Lead's long direct replies stream to the client as
+    /// they are written. Answered with [`OrgReply::ReplyStreaming`].
+    ReplyStreaming,
+    /// Turns streaming of the Lead's direct replies on or off (#860). The
+    /// streamed text is shown live and never stored; the finished reply is
+    /// delivered as before. Answered with [`OrgReply::ReplyStreaming`].
+    SetReplyStreaming { on: bool },
     /// Stops the target lane, retaining its work and pending events.
     Stop {
         target: LaneTarget,
@@ -538,6 +545,10 @@ pub enum OrgReply {
     /// After how many days finished tasks are archived; `0` means never.
     TaskArchiving {
         days: u32,
+    },
+    /// Whether the Lead's direct replies stream to the client.
+    ReplyStreaming {
+        on: bool,
     },
     /// A stop or resume was recorded.
     LaneUpdated,
