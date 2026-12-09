@@ -66,6 +66,15 @@ for f in threadlane threadlane-hub threadlane-desktop; do
   echo "Installed $BIN_DIR/$f"
 done
 
+# Records the CLI written here, so the app's updates may bring it to the app's
+# build. A CLI changed since (built, linked or installed another way) no longer
+# matches, and the app leaves it alone.
+if [ -f "$tmp/x/threadlane" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$BIN_DIR/threadlane" | awk '{ print $1 }')
+  else sum=$(shasum -a 256 "$BIN_DIR/threadlane" | awk '{ print $1 }'); fi
+  echo "$sum" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"
+fi
+
 if [ -d "$tmp/x/Threadlane.app" ]; then
   mkdir -p "$APP_DIR"
   rm -rf "$APP_DIR/Threadlane.app"

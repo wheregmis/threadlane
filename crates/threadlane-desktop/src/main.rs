@@ -1113,8 +1113,9 @@ impl Desktop {
         self.start_refresh(true, cx);
     }
 
-    /// Brings each hub this app started onto the app's build, and says
-    /// which hubs run another build it leaves alone.
+    /// Brings each hub this app started, and the CLI an installer put in
+    /// `~/.local/bin`, onto the app's build, and says which hubs run another
+    /// build it leaves alone.
     fn match_hub_builds(&mut self, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
         let root = self.state.client_dir().map(std::path::Path::to_path_buf);
@@ -1124,6 +1125,12 @@ impl Desktop {
                 let statuses = core.read().await.status().await;
                 let mut said = Vec::new();
                 let mut retry = false;
+                // The CLI the installer put in `~/.local/bin` follows too.
+                match tokio::task::spawn_blocking(local_hub::match_cli).await {
+                    Ok(Some(Ok(text))) => said.push((true, text)),
+                    Ok(Some(Err(text))) => said.push((false, text)),
+                    _ => {}
+                }
                 for status in statuses {
                     let Ok(info) = status.info else { continue };
                     let socket = match status.reach {

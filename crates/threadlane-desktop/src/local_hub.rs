@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use threadlane_client::{PairedHub, Reach};
 use threadlane_core::client::HubBuild;
+use threadlane_updater::cli;
 
 const HUB: &str = "threadlane-hub";
 
@@ -167,6 +168,40 @@ fn parse_version(text: &str) -> Option<HubBuild> {
         version: words.next()?.to_owned(),
         commit: words.next()?.to_owned(),
     })
+}
+
+/// Brings the `threadlane` CLI a Threadlane installer put on this computer to
+/// the CLI bundled with this app. Says what changed, or why it could not;
+/// `None` when nothing needs saying.
+pub(crate) fn match_cli() -> Option<Result<String, String>> {
+    let bundled = std::env::current_exe().ok()?.parent()?.join(cli::CLI);
+    let target = cli::default_target()?;
+    // On Linux the app sits beside its CLI: its update replaces both.
+    let same = fs::canonicalize(&bundled).ok() == fs::canonicalize(&target).ok();
+    if !bundled.is_file() || same {
+        return None;
+    }
+    cli_notice(
+        &target,
+        cli::sync(&bundled, &target).map_err(|error| format!("{error:#}")),
+    )
+}
+
+pub(crate) fn cli_notice(
+    target: &Path,
+    synced: Result<cli::Sync, String>,
+) -> Option<Result<String, String>> {
+    let shown = target.display();
+    match synced {
+        Ok(cli::Sync::Updated { from, to }) => Some(Ok(match from {
+            Some(from) => format!("Updated the threadlane CLI at {shown} from {from} to {to}."),
+            None => format!("Updated the threadlane CLI at {shown} to {to}."),
+        })),
+        Ok(cli::Sync::Current | cli::Sync::Missing | cli::Sync::NotOurs(_)) => None,
+        Err(error) => Some(Err(format!(
+            "The threadlane CLI at {shown} was not updated: {error}."
+        ))),
+    }
 }
 
 /// Starts a hub for the space `name` in `data_dir`, detached from this app
@@ -433,5 +468,35 @@ mod tests {
             Some(build("0.1.57", "cbe0ada0f29c"))
         );
         assert_eq!(parse_version("error: unknown argument \"--version\""), None);
+    }
+
+    #[test]
+    fn says_only_when_the_cli_changed_or_could_not() {
+        let target = Path::new("/home/a/.local/bin/threadlane");
+        let updated = cli::Sync::Updated {
+            from: Some(semver::Version::new(0, 1, 57)),
+            to: semver::Version::new(0, 1, 58),
+        };
+        assert_eq!(
+            cli_notice(target, Ok(updated)),
+            Some(Ok(
+                "Updated the threadlane CLI at /home/a/.local/bin/threadlane from 0.1.57 to 0.1.58."
+                    .to_owned()
+            ))
+        );
+        for quiet in [
+            cli::Sync::Current,
+            cli::Sync::Missing,
+            cli::Sync::NotOurs("it is a symbolic link"),
+        ] {
+            assert_eq!(cli_notice(target, Ok(quiet)), None);
+        }
+        assert_eq!(
+            cli_notice(target, Err("Permission denied".to_owned())),
+            Some(Err(
+                "The threadlane CLI at /home/a/.local/bin/threadlane was not updated: Permission denied."
+                    .to_owned()
+            ))
+        );
     }
 }

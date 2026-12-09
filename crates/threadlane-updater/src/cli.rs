@@ -1,0 +1,269 @@
+//! Keeps the `threadlane` CLI that came with a release package on the
+//! app's build.
+//!
+//! A release package carries the CLI beside the app. `install.sh` puts it in
+//! its bin folder (`~/.local/bin` unless `THREADLANE_BIN_DIR` says
+//! otherwise) and writes [RECORD] there: the SHA-256 of the file it wrote.
+//! [sync] replaces the CLI only while that record still matches it, so a
+//! CLI you built, linked or installed another way is never touched. It
+//! never downgrades, and it swaps the file with a rename, so a `threadlane`
+//! still running keeps its old file and is never stopped.
+
+use std::fs::{self, File, Permissions};
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, ensure};
+use semver::Version;
+use sha2::{Digest as _, Sha256};
+
+/// The CLI's file name.
+pub const CLI: &str = "threadlane";
+
+/// Beside the CLI: the SHA-256 of the copy a Threadlane installer wrote.
+pub const RECORD: &str = ".threadlane.sha256";
+
+/// What [sync] found or did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sync {
+    /// The CLI was on `from` (`None`: too old to say) and is now on `to`.
+    Updated { from: Option<Version>, to: Version },
+    /// Already on this build or a newer one.
+    Current,
+    /// No CLI there.
+    Missing,
+    /// A CLI a Threadlane installer did not write, or one changed since:
+    /// left as it is, for the reason given.
+    NotOurs(&'static str),
+}
+
+/// Where `install.sh` puts the CLI by default: `~/.local/bin/threadlane`.
+pub fn default_target() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(Path::new(&home).join(".local/bin").join(CLI))
+}
+
+/// Brings the CLI at `target` to the build of `source`, when a Threadlane
+/// installer wrote `target` and it is older.
+pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Sync::Missing),
+        Err(error) => return Err(error).context("Cannot read the installed threadlane CLI"),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(Sync::NotOurs("it is a symbolic link"));
+    }
+    if !metadata.is_file() {
+        return Ok(Sync::NotOurs("it is not a regular file"));
+    }
+    let record = record_path(target)?;
+    let Ok(recorded) = fs::read_to_string(&record) else {
+        return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
+    };
+    if recorded.trim() != digest(target)? {
+        return Ok(Sync::NotOurs(
+            "it changed since a Threadlane installer wrote it",
+        ));
+    }
+
+    let to = version(source).context("The bundled threadlane CLI reports no version")?;
+    let from = version(target);
+    if from.as_ref().is_some_and(|from| from >= &to) {
+        return Ok(Sync::Current);
+    }
+
+    let dir = target.parent().context("The CLI has no folder")?;
+    let staged = dir.join(format!(".{CLI}.new"));
+    fs::copy(source, &staged).context("Cannot stage the threadlane CLI")?;
+    fs::set_permissions(
+        &staged,
+        Permissions::from_mode(metadata.permissions().mode() & 0o777),
+    )?;
+    File::open(&staged)?.sync_all()?;
+    let written = digest(&staged)?;
+    // Renamed into place: a `threadlane` still running keeps its old file.
+    fs::rename(&staged, target).context("Cannot replace the threadlane CLI")?;
+    let staged_record = dir.join(format!("{RECORD}.new"));
+    fs::write(&staged_record, format!("{written}\n"))?;
+    fs::rename(&staged_record, &record)?;
+    Ok(Sync::Updated { from, to })
+}
+
+fn record_path(target: &Path) -> Result<PathBuf> {
+    Ok(target
+        .parent()
+        .context("The CLI has no folder")?
+        .join(RECORD))
+}
+
+fn digest(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let size = file.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&buffer[..size]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// The version `program --version` reports as `threadlane <version>`.
+fn version(program: &Path) -> Option<Version> {
+    let output = Command::new(program).arg("--version").output().ok()?;
+    output.status.success().then_some(())?;
+    parse_version(&String::from_utf8(output.stdout).ok()?)
+}
+
+fn parse_version(text: &str) -> Option<Version> {
+    let mut words = text.split_whitespace();
+    (words.next()? == CLI).then_some(())?;
+    Version::parse(words.next()?).ok()
+}
+
+/// Checks that `source` is a non-empty regular file, for a package's CLI.
+pub(crate) fn packaged(source: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "The release package has no threadlane CLI"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use threadlane_testkit::script::write_executable;
+
+    fn cli(path: &Path, version: &str) {
+        write_executable(
+            path,
+            &format!("#!/bin/sh\n[ \"$1\" = --version ] && echo 'threadlane {version}'\n"),
+        );
+    }
+
+    /// A bin folder whose CLI an installer wrote, and a bundled CLI.
+    fn setup(installed: &str, bundled: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let target = bin.join(CLI);
+        cli(&target, installed);
+        fs::write(bin.join(RECORD), format!("{}\n", digest(&target).unwrap())).unwrap();
+        let source = dir.path().join("bundled");
+        cli(&source, bundled);
+        (dir, source, target)
+    }
+
+    #[test]
+    fn updates_an_older_cli_an_installer_wrote() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        let synced = sync(&source, &target).unwrap();
+        assert_eq!(
+            synced,
+            Sync::Updated {
+                from: Some(Version::new(0, 1, 57)),
+                to: Version::new(0, 1, 58)
+            }
+        );
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // The record follows the new file, so the next update applies too.
+        let record = fs::read_to_string(target.with_file_name(RECORD)).unwrap();
+        assert_eq!(record.trim(), digest(&target).unwrap());
+        assert!(!target.with_file_name(".threadlane.new").exists());
+    }
+
+    #[test]
+    fn never_downgrades() {
+        for installed in ["0.1.58", "0.1.59", "0.2.0"] {
+            let (_dir, source, target) = setup(installed, "0.1.58");
+            let before = fs::read(&target).unwrap();
+            assert_eq!(
+                sync(&source, &target).unwrap(),
+                Sync::Current,
+                "{installed}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn updates_a_cli_too_old_to_report_its_version() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        write_executable(&target, "#!/bin/sh\nexit 2\n");
+        fs::write(target.with_file_name(RECORD), digest(&target).unwrap()).unwrap();
+        assert!(matches!(
+            sync(&source, &target).unwrap(),
+            Sync::Updated { from: None, .. }
+        ));
+    }
+
+    #[test]
+    fn leaves_a_cli_no_installer_recorded() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        let before = fs::read(&target).unwrap();
+        assert!(matches!(sync(&source, &target).unwrap(), Sync::NotOurs(_)));
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn leaves_a_cli_replaced_since_it_was_installed() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        // Say `cargo install --root ~/.local` wrote over it.
+        cli(&target, "0.1.40");
+        let before = fs::read(&target).unwrap();
+        assert!(matches!(sync(&source, &target).unwrap(), Sync::NotOurs(_)));
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn leaves_a_symlinked_cli_and_what_it_points_to() {
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
+        let own = dir.path().join("my-build");
+        fs::rename(&target, &own).unwrap();
+        std::os::unix::fs::symlink(&own, &target).unwrap();
+        // Even a record matching the linked file does not make it ours.
+        fs::write(target.with_file_name(RECORD), digest(&own).unwrap()).unwrap();
+        let before = fs::read(&own).unwrap();
+        assert_eq!(
+            sync(&source, &target).unwrap(),
+            Sync::NotOurs("it is a symbolic link")
+        );
+        assert!(
+            fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&own).unwrap(), before);
+    }
+
+    #[test]
+    fn installs_nothing_where_there_is_no_cli() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        fs::remove_file(&target).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::Missing);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn reads_the_cli_version_line() {
+        assert_eq!(
+            parse_version("threadlane 0.1.58\n"),
+            Some(Version::new(0, 1, 58))
+        );
+        assert_eq!(parse_version("threadlane-hub 0.1.58 abc"), None);
+        assert_eq!(parse_version("threadlane"), None);
+    }
+}

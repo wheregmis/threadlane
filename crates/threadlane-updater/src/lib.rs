@@ -17,6 +17,8 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
+pub mod cli;
+
 const RELEASES: &str = "https://github.com/wheregmis/threadlane/releases";
 const MANIFEST: &str = "threadlane-update.json";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -147,6 +149,15 @@ impl Component {
         )?;
         File::open(&binary)?.sync_all()?;
         fs::rename(binary, &target).context("Cannot replace the installed executable")?;
+        // The package's CLI goes beside the app, as `install.sh` put it.
+        if self == Self::Desktop {
+            let cli = unpacked.join(cli::CLI);
+            let synced = cli::packaged(&cli)
+                .and_then(|()| cli::sync(&cli, &target.with_file_name(cli::CLI)));
+            if let Err(error) = synced {
+                eprintln!("threadlane-desktop: the threadlane CLI was not updated: {error:#}");
+            }
+        }
         Ok(target)
     }
 }
