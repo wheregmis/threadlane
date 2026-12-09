@@ -10365,6 +10365,220 @@ async fn a_refresh_older_than_a_lead_poll_keeps_the_polled_status() {
     assert!(state.running_leads().is_empty());
 }
 
+#[tokio::test]
+async fn lead_presence_covers_waiting_running_quiet_stopping_and_idle() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+
+    let at = |ms: i64| When {
+        now: Timestamp::from_millis(ms),
+        offset_minutes: 0,
+    };
+
+    // Idle lead has no presence row.
+    assert_eq!(state.lead_presence("work", "api", &at(100_000)), None);
+
+    // Immediately after Send: quiet Waiting state, clearing after AWAIT_LEAD_FOR.
+    let sent = Timestamp::from_millis(100_000);
+    state.sent("work", "api", "Check open PRs", EventId(1), sent);
+    assert_eq!(
+        state.lead_presence("work", "api", &at(100_500)),
+        Some(LeadPresence::Waiting)
+    );
+    let await_ms = i64::try_from(AWAIT_LEAD_FOR.as_millis()).unwrap();
+    assert_eq!(
+        state.lead_presence("work", "api", &at(100_000 + await_ms)),
+        None,
+        "gives up once the awaiting window expires"
+    );
+
+    // A fast reply from the lead clears Waiting immediately, while older
+    // deliveries before the send do not.
+    state.receive(SpaceFeedItem {
+        space: "work".to_owned(),
+        item: feed_item(1, OutboxKind::Message, json!({ "text": "Old" }), 90_000),
+    });
+    assert_eq!(
+        state.lead_presence("work", "api", &at(101_000)),
+        Some(LeadPresence::Waiting),
+        "older delivery must not clear waiting"
+    );
+    state.receive(SpaceFeedItem {
+        space: "work".to_owned(),
+        item: feed_item(2, OutboxKind::Message, json!({ "text": "Done" }), 101_500),
+    });
+    assert_eq!(
+        state.lead_presence("work", "api", &at(102_000)),
+        None,
+        "reply clears waiting"
+    );
+
+    // Paused project does not show Waiting after Send.
+    let paused = core
+        .set_paused(Some("work"), Some("api"), true)
+        .await
+        .expect("paused");
+    state.project_updated("work", paused);
+    state.sent(
+        "work",
+        "api",
+        "While paused",
+        EventId(2),
+        Timestamp::from_millis(200_000),
+    );
+    assert_eq!(state.lead_presence("work", "api", &at(201_000)), None);
+    let resumed = core
+        .set_paused(Some("work"), Some("api"), false)
+        .await
+        .expect("resumed");
+    state.project_updated("work", resumed);
+
+    // Running without a step yet shows "Working" and ticks every second.
+    let start = Timestamp::from_millis(300_000);
+    *work.lead.lock().unwrap() = Some(start);
+    *work.lead_step.lock().unwrap() = None;
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(301_000)),
+        Some(LeadPresence::Running {
+            step: "Working".to_owned(),
+            elapsed: "1 s".to_owned(),
+            stopping: false,
+        })
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(365_000)),
+        Some(LeadPresence::Running {
+            step: "Working".to_owned(),
+            elapsed: "1 min 05 s".to_owned(),
+            stopping: false,
+        })
+    );
+
+    // Humanized Lead tool step from T-0769's plumbing.
+    let step_at = 310_000;
+    *work.lead_step.lock().unwrap() =
+        Some(lead_step("Called mcp__threadlane__list_tasks", step_at));
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(314_000)),
+        Some(LeadPresence::Running {
+            step: "Checking tasks".to_owned(),
+            elapsed: "14 s".to_owned(),
+            stopping: false,
+        })
+    );
+
+    // Raw assistant text (rationale / intermediate narration) and stay_silent never leak.
+    *work.lead_step.lock().unwrap() = Some(RunStep {
+        kind: "text".to_owned(),
+        description: "Secret internal rationale before staying silent".to_owned(),
+        at: Timestamp::from_millis(315_000),
+    });
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(316_000)),
+        Some(LeadPresence::Running {
+            step: "Working".to_owned(),
+            elapsed: "16 s".to_owned(),
+            stopping: false,
+        })
+    );
+    *work.lead_step.lock().unwrap() =
+        Some(lead_step("Called mcp__threadlane__stay_silent", 317_000));
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(318_000)),
+        Some(LeadPresence::Running {
+            step: "Working".to_owned(),
+            elapsed: "18 s".to_owned(),
+            stopping: false,
+        })
+    );
+
+    // Silence of 10 min or more switches to Quiet, matching the Task screen.
+    let quiet_ms = i64::try_from(QUIET_AFTER.as_millis()).unwrap();
+    *work.lead_step.lock().unwrap() =
+        Some(lead_step("Called mcp__threadlane__github_cli", step_at));
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(step_at + quiet_ms - 1_000)),
+        Some(LeadPresence::Running {
+            step: "Checking GitHub".to_owned(),
+            elapsed: "10 min 09 s".to_owned(),
+            stopping: false,
+        })
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(step_at + quiet_ms)),
+        Some(LeadPresence::Quiet {
+            label: "Quiet for 10 min".to_owned(),
+            elapsed: "10 min 10 s".to_owned(),
+        })
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(step_at + quiet_ms + 120_000)),
+        Some(LeadPresence::Quiet {
+            label: "Quiet for 12 min".to_owned(),
+            elapsed: "12 min 10 s".to_owned(),
+        })
+    );
+
+    // Stopping while still running flips to Stopping… and drops the Stop target.
+    let target = state.lead_stop("work", "api").unwrap();
+    assert!(state.begin_stop("work", &target));
+    state.finish_stop(
+        "work",
+        &target,
+        core.stop(Some("work"), target.clone()).await,
+    );
+    assert!(state.lead_stop("work", "api").is_none());
+    assert_eq!(
+        state.lead_presence("work", "api", &at(step_at + quiet_ms + 125_000)),
+        Some(LeadPresence::Running {
+            step: "Stopping…".to_owned(),
+            elapsed: "12 min 15 s".to_owned(),
+            stopping: true,
+        })
+    );
+
+    // When the run ends, the presence row disappears completely.
+    *work.lead.lock().unwrap() = None;
+    *work.lead_step.lock().unwrap() = None;
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(step_at + quiet_ms + 130_000)),
+        None
+    );
+}
+
 #[test]
 fn run_steps_read_as_what_the_agent_is_doing() {
     assert_eq!(step_words("Called Bash · cargo test"), "Running cargo test");

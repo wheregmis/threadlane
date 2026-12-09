@@ -55,7 +55,7 @@ mod tasks;
 mod timeline;
 
 pub use agent_edit::{AgentBinding, AgentEdit, AgentFields, backend_summary};
-pub use clock::{When, duration, format_count, format_usd, parse_iso_utc};
+pub use clock::{When, duration, elapsed_seconds, format_count, format_usd, parse_iso_utc};
 pub use composer::{Destination, Draft, Outgoing, SEND_HOLD_SECONDS, SendRequest, sends_on_enter};
 pub use control::{
     AgentDraft, AgentForm, BACKENDS, Publication, Recorded, RecordedRow, TaskControl, TaskForm,
@@ -119,11 +119,12 @@ pub use skills::{
 };
 pub use tasks::{
     BoardCard, BoardMove, Changes, Column, FoldedMilestone, InProgress, LatestStep, Milestone,
-    MilestoneKind, Moment, SpaceTaskFilter, SpaceTasksView, TaskDetails, TaskGroup, TaskHeader,
-    TaskOutcomeBanner, TaskOutcomeTone, TaskTriageRow, TaskTriageSection, TaskUsage, WorkRow,
-    activity_runs, board_move, changes, chips, fold_repeats, merge_state, milestone_summary,
-    milestones, running_elapsed, status_label, step_words, task_details, task_goal, task_header,
-    task_outcome_banner, task_usage, timeline, usage, work_elapsed, work_started,
+    MilestoneKind, Moment, QUIET_AFTER, SpaceTaskFilter, SpaceTasksView, TaskDetails, TaskGroup,
+    TaskHeader, TaskOutcomeBanner, TaskOutcomeTone, TaskTriageRow, TaskTriageSection, TaskUsage,
+    WorkRow, activity_runs, board_move, changes, chips, fold_repeats, merge_state,
+    milestone_summary, milestones, running_elapsed, status_label, step_words, task_details,
+    task_goal, task_header, task_outcome_banner, task_usage, timeline, usage, work_elapsed,
+    work_started,
 };
 pub use timeline::{
     Spoken, TIMELINE_PAGE, TimelineEntry, TimelineLoad, is_quiet_update, load_timeline,
@@ -1330,6 +1331,50 @@ pub const LEAD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(
 /// How long after you message an idle lead the app keeps asking after it
 /// often, in case no run picks the message up.
 pub const AWAIT_LEAD_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What the inline presence row below the newest chat message shows while a
+/// lead reply is awaited or a lead run is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeadPresence {
+    /// A message was just sent to an idle lead and no run has claimed it yet.
+    Waiting,
+    /// A lead run is active and recently reported progress (or is winding down
+    /// after Stop was requested).
+    Running {
+        /// Humanized current step (never raw assistant text or rationale).
+        step: String,
+        /// Elapsed time since the run started, ticking on the 1 s clock.
+        elapsed: String,
+        /// True after the owner requested a stop while the run winds down.
+        stopping: bool,
+    },
+    /// A lead run is active but has recorded no step for [`QUIET_AFTER`] or more.
+    Quiet {
+        /// `Quiet for N min`, matching the Task screen.
+        label: String,
+        /// Elapsed time since the run started, ticking on the 1 s clock.
+        elapsed: String,
+    },
+}
+
+/// Humanized current step for the inline Lead presence row.
+///
+/// Raw assistant text (`kind == "text"`) is never shown here because it can
+/// carry uncommitted narration or rationale before a reply or `stay_silent`.
+fn lead_step_words(step: Option<&RunStep>) -> String {
+    let Some(step) = step else {
+        return "Working".to_owned();
+    };
+    if step.kind == "text" {
+        return "Working".to_owned();
+    }
+    let words = step_words(&step.description);
+    if words.trim().is_empty() || words == "Using stay_silent" {
+        "Working".to_owned()
+    } else {
+        words
+    }
+}
 
 /// Who wrote a message on the asking side of a lead's conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2821,6 +2866,13 @@ impl AppState {
             view.rules = take(&mut view.answers, Part::Rules, rules);
         }
         if let Some(Ok(runs)) = lead_runs {
+            if let Some(at) = view.awaiting
+                && runs
+                    .iter()
+                    .any(|run| run.run.ended_at.is_some_and(|end| end >= at))
+            {
+                view.awaiting = None;
+            }
             view.lead_runs = runs;
         }
         if let Some(history) = history {
@@ -2907,6 +2959,47 @@ impl AppState {
     pub fn project_gap(&self, space: &str, project: &str, part: Part) -> Option<Gap> {
         self.project(space, project)
             .map_or(Some(Gap::Loading), |view| gap_in(&view.answers, part))
+    }
+
+    /// What the inline Lead presence row below the newest message in `project`'s
+    /// conversation should show, or `None` when the lead is idle and no reply
+    /// is awaited.
+    #[must_use]
+    pub fn lead_presence(&self, space: &str, project: &str, when: &When) -> Option<LeadPresence> {
+        let view = self.project(space, project)?;
+        if let Some(since) = view.lead {
+            let elapsed = when.elapsed_seconds(since);
+            if view.stopped {
+                return Some(LeadPresence::Running {
+                    step: "Stopping…".to_owned(),
+                    elapsed,
+                    stopping: true,
+                });
+            }
+            let activity_at = view.lead_step.as_ref().map_or(since, |step| step.at);
+            if when.now.saturating_since(activity_at) >= QUIET_AFTER {
+                return Some(LeadPresence::Quiet {
+                    label: format!("Quiet for {}", when.since(activity_at)),
+                    elapsed,
+                });
+            }
+            return Some(LeadPresence::Running {
+                step: lead_step_words(view.lead_step.as_ref()),
+                elapsed,
+                stopping: false,
+            });
+        }
+        if !view.stopped
+            && !self.is_space_paused(space)
+            && !self.is_paused(space, project)
+            && !self.is_archived(space, project)
+            && view
+                .awaiting
+                .is_some_and(|at| when.now.saturating_since(at) < AWAIT_LEAD_FOR)
+        {
+            return Some(LeadPresence::Waiting);
+        }
+        None
     }
 
     /// The conversation header's line about the lead: `Lead is working ·
@@ -3538,6 +3631,15 @@ impl AppState {
     }
 
     fn deliver(&mut self, item: SpaceFeedItem) {
+        if let Some(project) = item.item.project_name.as_deref()
+            && matches!(item.kind(), OutboxKind::Message | OutboxKind::Decision)
+            && let Some(view) = self
+                .projects
+                .get_mut(&(item.space.clone(), project.to_owned()))
+            && view.awaiting.is_some_and(|at| item.item.delivered_at >= at)
+        {
+            view.awaiting = None;
+        }
         self.delivered
             .insert((item.space.clone(), item.item.seq), item);
     }

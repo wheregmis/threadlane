@@ -753,6 +753,7 @@ impl Desktop {
         let clock = cx.spawn(async move |this, cx| {
             let mut last_minute = None;
             let mut last_task_signature = None;
+            let mut last_conversation_signature = None;
             loop {
                 cx.background_executor().timer(CLOCK_EVERY).await;
                 if this
@@ -760,19 +761,22 @@ impl Desktop {
                         let now = SystemClock.now();
                         let minute = now.as_millis().div_euclid(60_000);
                         let minute_changed = last_minute.replace(minute) != Some(minute);
-                        // Chat history uses calendar labels. Its elapsed labels tick independently.
-                        if matches!(
-                            this.screen,
-                            Screen::Project {
-                                tab: Tab::Conversation,
-                                ..
-                            }
-                        ) {
+                        // Chat history uses calendar labels, while an active Lead presence row
+                        // ticks every second and an awaiting row hides when its window expires.
+                        if let Screen::Project {
+                            space,
+                            project,
+                            tab: Tab::Conversation,
+                        } = &this.screen
+                        {
                             last_task_signature = None;
-                            if minute_changed {
+                            let signature = this.conversation_clock_signature(space, project, now);
+                            if minute_changed || last_conversation_signature != Some(signature) {
+                                last_conversation_signature = Some(signature);
                                 cx.notify();
                             }
                         } else if let Screen::Task { space, task } = &this.screen {
+                            last_conversation_signature = None;
                             // Task durations render at minute granularity, so only repaint
                             // when the local minute or a displayed minute bucket actually rolls over.
                             let signature = this.task_clock_signature(space, *task, now);
@@ -782,6 +786,7 @@ impl Desktop {
                             }
                         } else {
                             last_task_signature = None;
+                            last_conversation_signature = None;
                             if this.state.has_ticking_work()
                                 || this.state.visible_decisions().next().is_some()
                             {
@@ -973,6 +978,35 @@ impl Desktop {
             now: SystemClock.now(),
             offset_minutes: self.offset_minutes,
         }
+    }
+
+    /// Signature of live timing on the open conversation's inline Lead presence
+    /// row so the 1-second clock timer repaints each second while the Lead is
+    /// running, once when an awaiting window expires, and never unnecessarily
+    /// while the Lead is idle.
+    fn conversation_clock_signature(&self, space: &str, project: &str, now: Timestamp) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        space.hash(&mut hasher);
+        project.hash(&mut hasher);
+        if let Some(view) = self.state.project(space, project) {
+            if let Some(since) = view.lead {
+                1u8.hash(&mut hasher);
+                now.saturating_since(since).as_secs().hash(&mut hasher);
+                let activity_at = view.lead_step.as_ref().map_or(since, |step| step.at);
+                let silent = now.saturating_since(activity_at);
+                (silent >= threadlane_desktop::QUIET_AFTER).hash(&mut hasher);
+                (silent.as_secs() / 60).hash(&mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
+                self.state
+                    .lead_polls_fast(space, project, now)
+                    .hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     /// Minute-granularity signature of displayed durations on the open task

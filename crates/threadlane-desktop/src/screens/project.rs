@@ -20,15 +20,15 @@ use gpui_kit::*;
 use threadlane_core::ids::TaskId;
 use threadlane_core::model::Mode;
 use threadlane_desktop::{
-    Consequence, EarlierStatus, EmptyRegion, Line, ModeChoice, Part, ProjectTasksViewMode,
-    SpaceTasksViewMode, TaskGroup, When, build_task_dag, message_limit, newest_message,
-    status_label, work_elapsed,
+    Consequence, EarlierStatus, EmptyRegion, LeadPresence, Line, ModeChoice, Part,
+    ProjectTasksViewMode, SpaceTasksViewMode, TaskGroup, When, build_task_dag, message_limit,
+    newest_message, status_label, work_elapsed,
 };
 
 use super::{delete_project::delete_project_item, empty, gap_line, link, menu_item};
 use crate::components::{
-    button, card, count, count_badge, decision_scroller, field, meta, page_header, section,
-    status_badge, status_dot,
+    PulseDot, button, card, count, count_badge, decision_scroller, field, meta, page_header,
+    section, status_badge, status_dot,
 };
 use crate::icons::AppIcon;
 use crate::tokens::{
@@ -533,9 +533,8 @@ impl Desktop {
                     .lead_line(space, project, when)
                     .map(|line| meta(line, cx)),
             );
-            let actions = self.state.lead_stop(space, project).map(|target| {
-                h_flex().child(self.stop_button(space, target, "Stop the space Lead".into(), cx))
-            });
+            // Stop lives on the inline Lead presence row inside the transcript
+            // so the Chat header never renders a duplicate Stop control.
             return v_flex()
                 .flex_1()
                 .min_h_0()
@@ -544,7 +543,7 @@ impl Desktop {
                 .gap(MD)
                 .child(
                     div().flex_none().w_full().pr(SCROLLBAR_GUTTER).child(
-                        page_header("Chat", Some(context), actions)
+                        page_header("Chat", Some(context), None)
                             .max_w(READING_WIDTH)
                             .mx_auto(),
                     ),
@@ -624,9 +623,14 @@ impl Desktop {
         let lead_error = lead_gap
             .filter(|gap| matches!(gap, threadlane_desktop::Gap::Failed(_)))
             .map(|gap| gap_line(&gap, "lead status", space, cx));
-        let stop = self.state.lead_stop(space, project).map(|target| {
-            self.stop_button(space, target, format!("Stop the lead of {project}"), cx)
-        });
+        // On Conversation, the inline Lead presence row owns the Stop button so
+        // the header does not duplicate it. Other tabs keep Stop in the header.
+        let stop = (tab != Tab::Conversation && !archived)
+            .then(|| self.state.lead_stop(space, project))
+            .flatten()
+            .map(|target| {
+                self.stop_button(space, target, format!("Stop the lead of {project}"), cx)
+            });
         let ceiling = self.state.project_ceiling(space, project);
         let body = match tab {
             Tab::Tasks => self.tasks_tab(space, project, when, cx),
@@ -769,7 +773,7 @@ impl Desktop {
             .children(paused.then(|| status_badge("Paused", Status::Waiting, cx)))
             .children(archived.then(|| status_badge("Archived", Status::Idle, cx)))
             .children(lead.map(|line| meta(line, cx)))
-            .children(stop.filter(|_| !archived));
+            .children(stop);
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1492,7 +1496,9 @@ impl Desktop {
             .pb_2()
             .children(has_header.then_some(history));
         let conversation = self.state.conversation(space, project, when);
+        let presence = self.state.lead_presence(space, project, when);
         if conversation.is_empty()
+            && presence.is_none()
             && self
                 .state
                 .project_gap(space, project, Part::Conversation)
@@ -1951,6 +1957,9 @@ impl Desktop {
                 self.decision_display(self.state.present_decision(&queued, project, when), cx),
             );
         }
+        if let Some(presence) = presence {
+            lines = lines.child(self.lead_presence_row(space, project, main_chat, presence, cx));
+        }
         if let Some(recorded) = recorded {
             lines = lines.child(self.recorded_section(space, project, recorded, cx));
         }
@@ -2063,6 +2072,192 @@ impl Desktop {
             )
             .children(side)
             .into_any_element()
+    }
+
+    /// Inline Lead presence row rendered right below the newest chat message on
+    /// the Lead spine: waiting after Send, active running step with pulsing dot,
+    /// ticking elapsed time and inline Stop, or amber quiet warning after 10 min.
+    fn lead_presence_row(
+        &self,
+        space: &str,
+        project: &str,
+        main_chat: bool,
+        presence: LeadPresence,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let speaker = if main_chat { "Space Lead" } else { "Lead" };
+        let archived = self.state.is_archived(space, project);
+        let stop = (!archived)
+            .then(|| self.state.lead_stop(space, project))
+            .flatten()
+            .map(|target| {
+                let aria = if main_chat {
+                    "Stop the space Lead".to_owned()
+                } else {
+                    format!("Stop the lead of {project}")
+                };
+                self.inline_stop_button(
+                    SharedString::from(format!("lead-presence-stop-{space}-{project}")),
+                    space,
+                    target,
+                    aria,
+                    cx,
+                )
+            });
+
+        let (indicator, bg, border, content, elapsed, action): (
+            AnyElement,
+            Hsla,
+            Hsla,
+            AnyElement,
+            Option<String>,
+            Option<Button>,
+        ) = match presence {
+            LeadPresence::Waiting => (
+                status_dot(Status::Idle, cx).into_any_element(),
+                cx.theme().background.opacity(0.),
+                cx.theme().border.opacity(0.),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(TYPE_BODY)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Waiting for lead…")
+                    .into_any_element(),
+                None,
+                None,
+            ),
+            LeadPresence::Running {
+                step,
+                elapsed,
+                stopping,
+            } => {
+                let status = Status::Running;
+                let (ink, tint) = status.colors(cx.theme());
+                let dot = PulseDot::new(format!("lead-presence-pulse-{space}-{project}"), status)
+                    .into_any_element();
+                let step_tip = step.clone();
+                let body = h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(XS)
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(TYPE_BODY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(status.text(cx.theme()))
+                            .child(speaker),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(TYPE_META)
+                            .text_color(status.text(cx.theme()).opacity(0.65))
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "lead-presence-step-{space}-{project}"
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TYPE_BODY)
+                            .text_color(cx.theme().foreground)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(step_tip.clone()).build(window, cx)
+                            })
+                            .child(step),
+                    )
+                    .into_any_element();
+                (
+                    dot,
+                    tint,
+                    ink.opacity(0.30),
+                    body,
+                    Some(elapsed),
+                    (!stopping).then_some(stop).flatten(),
+                )
+            }
+            LeadPresence::Quiet { label, elapsed } => {
+                let status = Status::Waiting;
+                let (ink, tint) = status.colors(cx.theme());
+                // Distinct clock shape (and no pulsing motion) alongside amber
+                // tint and explicit text so quiet status is never color-only.
+                let icon = Icon::new(AppIcon::Clock)
+                    .xsmall()
+                    .text_color(ink)
+                    .into_any_element();
+                let body = h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(XS)
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(TYPE_BODY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(status.text(cx.theme()))
+                            .child(speaker),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(TYPE_META)
+                            .text_color(status.text(cx.theme()).opacity(0.65))
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TYPE_BODY)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status.text(cx.theme()))
+                            .child(label),
+                    )
+                    .into_any_element();
+                (icon, tint, ink.opacity(0.30), body, Some(elapsed), stop)
+            }
+        };
+
+        h_flex()
+            .id(SharedString::from(format!(
+                "lead-presence-{space}-{project}"
+            )))
+            .w_full()
+            .min_w_0()
+            .gap(SM)
+            .px_3()
+            .py_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .items_center()
+            .child(
+                // Fixed indicator slot keeps text aligned on one spine across all three states.
+                h_flex()
+                    .size(rems(1.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .child(indicator),
+            )
+            .child(content)
+            .children(elapsed.map(|elapsed| {
+                meta(elapsed, cx)
+                    .flex_none()
+                    .font_features(TABULAR.clone())
+                    .text_right()
+            }))
+            .children(action.map(|btn| btn.flex_none()))
+            .test_support()
     }
 
     fn open_conversation_detail(
@@ -3940,6 +4135,487 @@ mod chat_details_tests {
             SIDEBAR_WIDTH
         ));
         assert!(chat_details_in_sheet(px(1024.), px(16.), false, px(400.)));
+    }
+}
+
+#[cfg(test)]
+mod lead_presence_ui_tests {
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Bounds, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
+        WindowBounds, WindowOptions, gpui, point, px, size,
+    };
+    use threadlane_client::{ClientCore, ClientDirs};
+    use threadlane_core::client::{ProjectLeadStatus, RunStep};
+    use threadlane_core::ids::EventId;
+    use threadlane_core::time::{Clock as _, SystemClock, Timestamp};
+    use threadlane_desktop::{AWAIT_LEAD_FOR, AppState, LeadPresence, QUIET_AFTER};
+    use tokio::sync::{RwLock, mpsc};
+
+    fn test_desktop(
+        cx: &mut TestAppContext,
+        state: AppState,
+        screen: crate::Screen,
+    ) -> (
+        tempfile::TempDir,
+        tokio::runtime::Runtime,
+        gpui_kit::WindowHandle<gpui_kit::base::Root>,
+        gpui_kit::Entity<crate::Desktop>,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+        let (shown, received) = mpsc::unbounded_channel();
+        let feed = crate::Feed { shown, received };
+
+        let (window, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1180.), px(780.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut desktop = crate::Desktop::new(
+                            state,
+                            core,
+                            tokio_handle,
+                            feed,
+                            Some(screen),
+                            window,
+                            cx,
+                        );
+                        desktop._tasks.clear();
+                        desktop
+                    })
+                },
+            )
+            .expect("open window");
+            (window.downcast::<gpui_kit::base::Root>().unwrap(), view)
+        });
+        (dir, runtime, window, view)
+    }
+
+    fn lead_status(
+        project: &str,
+        running_since: Option<Timestamp>,
+        step: Option<(&str, &str, Timestamp)>,
+    ) -> ProjectLeadStatus {
+        ProjectLeadStatus {
+            project: project.to_owned(),
+            running_since,
+            stopped: false,
+            latest_step: step.map(|(kind, description, at)| RunStep {
+                kind: kind.to_owned(),
+                description: description.to_owned(),
+                at,
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn conversation_clock_signature_ticks_only_while_lead_runs_or_awaiting_expires(
+        cx: &mut TestAppContext,
+    ) {
+        let state = AppState::paired(["work"]);
+        let screen = crate::Screen::Project {
+            space: "work".into(),
+            project: "api".into(),
+            tab: crate::Tab::Conversation,
+        };
+        let (_dir, _rt, window, view) = test_desktop(cx, state, screen);
+        let base_ms = 1_795_000_000_000i64;
+        let ts = |delta_secs: i64| Timestamp::from_millis(base_ms + delta_secs * 1_000);
+
+        // Idle lead: stable across seconds.
+        cx.update(|cx| {
+            let desktop = view.read(cx);
+            assert_eq!(
+                desktop.conversation_clock_signature("work", "api", ts(0)),
+                desktop.conversation_clock_signature("work", "api", ts(10))
+            );
+        });
+
+        // Waiting after Send: stable during window, changes at expiry.
+        cx.update(|cx| {
+            view.update(cx, |this, _| {
+                this.state
+                    .sent("work", "api", "Hello lead", EventId(1), ts(0));
+            });
+            let desktop = view.read(cx);
+            let w0 = desktop.conversation_clock_signature("work", "api", ts(1));
+            let w1 = desktop.conversation_clock_signature("work", "api", ts(30));
+            let limit = i64::try_from(AWAIT_LEAD_FOR.as_secs()).unwrap();
+            let expired = desktop.conversation_clock_signature("work", "api", ts(limit));
+            assert_eq!(w0, w1, "waiting does not repaint every second");
+            assert_ne!(w0, expired, "waiting expiry triggers repaint");
+        });
+
+        // Running lead: changes every second to drive the live elapsed timer.
+        cx.update(|cx| {
+            view.update(cx, |this, _| {
+                this.state.apply_lead_status(
+                    "work",
+                    "api",
+                    Ok(lead_status("api", Some(ts(0)), None)),
+                );
+            });
+            let desktop = view.read(cx);
+            let r0 = desktop.conversation_clock_signature("work", "api", ts(5));
+            let r1 = desktop.conversation_clock_signature("work", "api", ts(6));
+            let quiet = i64::try_from(QUIET_AFTER.as_secs()).unwrap();
+            let q0 = desktop.conversation_clock_signature("work", "api", ts(quiet - 1));
+            let q1 = desktop.conversation_clock_signature("work", "api", ts(quiet));
+            assert_ne!(r0, r1, "running elapsed ticks every second");
+            assert_ne!(q0, q1, "quiet threshold triggers repaint");
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn lead_presence_renders_all_three_states_with_single_stop_and_auto_follows_bottom(
+        cx: &mut TestAppContext,
+    ) {
+        let mut state = AppState::paired(["work"]);
+        let now = SystemClock.now();
+        // Enough messages to overflow the viewport so scroll auto-follow is exercised.
+        for i in 1..=30i64 {
+            state.sent(
+                "work",
+                "api",
+                &format!("Message {i}: reviewing conversation layout and status updates."),
+                EventId(i),
+                Timestamp::from_millis(now.as_millis() - (40 - i) * 60_000),
+            );
+        }
+        // Clear awaiting from the historical setup messages.
+        state.apply_lead_status("work", "api", Ok(lead_status("api", None, None)));
+        let screen = crate::Screen::Project {
+            space: "work".into(),
+            project: "api".into(),
+            tab: crate::Tab::Conversation,
+        };
+        let (_dir, _rt, window, view) = test_desktop(cx, state, screen);
+        let draw = |cx: &mut TestAppContext| {
+            for _ in 0..4 {
+                let _ = cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+        };
+        draw(cx);
+
+        // Idle: no presence row and no Stop button anywhere.
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(window.try_find("lead-presence-work-api").is_none());
+            assert!(window.try_find("lead-presence-stop-work-api").is_none());
+            assert!(window.try_find("stop-run").is_none());
+        })
+        .unwrap();
+
+        // State 1: Waiting right after Send (auto-followed at bottom, no Stop yet).
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.state.sent(
+                    "work",
+                    "api",
+                    "Can you check open PRs?",
+                    EventId(99),
+                    SystemClock.now(),
+                );
+                cx.notify();
+            });
+        });
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let row = window.find("lead-presence-work-api");
+            let desktop = view.read(cx);
+            assert!(
+                row.visible(),
+                "Waiting presence row should be visible: bounds={:?} viewport={:?} offset={:?} max_offset={:?} at_bottom={}",
+                row.bounds(),
+                window.viewport_size(),
+                desktop.decision_scroll.offset(),
+                desktop.decision_scroll.max_offset(),
+                desktop.conversation_at_bottom,
+            );
+            assert!(window.try_find("lead-presence-stop-work-api").is_none());
+            assert!(window.try_find("stop-run").is_none());
+            let desktop = view.read(cx);
+            assert_eq!(
+                desktop.state.lead_presence("work", "api", &desktop.when()),
+                Some(LeadPresence::Waiting)
+            );
+            assert!(
+                desktop.conversation_at_bottom,
+                "chat at bottom stays pinned when Waiting row appears"
+            );
+        })
+        .unwrap();
+
+        // State 2: Running with humanized step and inline Stop ghost button,
+        // NO duplicate Stop in the header.
+        let started = Timestamp::from_millis(SystemClock.now().as_millis() - 14_000);
+        let step_at = Timestamp::from_millis(SystemClock.now().as_millis() - 3_000);
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.state.apply_lead_status(
+                    "work",
+                    "api",
+                    Ok(lead_status(
+                        "api",
+                        Some(started),
+                        Some(("tool_use", "Called mcp__threadlane__list_tasks", step_at)),
+                    )),
+                );
+                cx.notify();
+            });
+        });
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let row = window.find("lead-presence-work-api");
+            assert!(row.visible(), "Running presence row should be visible");
+            let inline_stop = window.find("lead-presence-stop-work-api");
+            assert!(
+                inline_stop.visible(),
+                "inline Stop button should be visible"
+            );
+            assert!(
+                window.try_find("stop-run").is_none(),
+                "Conversation header must not duplicate the Stop button"
+            );
+            let desktop = view.read(cx);
+            assert!(matches!(
+                desktop.state.lead_presence("work", "api", &desktop.when()),
+                Some(LeadPresence::Running { ref step, stopping: false, .. })
+                    if step == "Checking tasks"
+            ));
+        })
+        .unwrap();
+
+        // Switching to Tasks tab keeps Stop in the header (no presence row there).
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.go(
+                    crate::Screen::Project {
+                        space: "work".into(),
+                        project: "api".into(),
+                        tab: crate::Tab::Tasks,
+                    },
+                    cx,
+                );
+                // Prevent the empty test ClientCore from overwriting state with a missing-hub error.
+                this.project_load = None;
+            });
+        });
+        draw(cx);
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(window.try_find("lead-presence-work-api").is_none());
+            assert!(
+                window.try_find("stop-run").is_some(),
+                "non-Conversation tabs keep Stop in the project header"
+            );
+        })
+        .unwrap();
+
+        // Return to Conversation and test State 3: Quiet (>= 10 min silent).
+        let quiet_started = Timestamp::from_millis(SystemClock.now().as_millis() - 12 * 60_000);
+        let quiet_step_at = Timestamp::from_millis(SystemClock.now().as_millis() - 10 * 60_000);
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.state.apply_lead_status(
+                    "work",
+                    "api",
+                    Ok(lead_status(
+                        "api",
+                        Some(quiet_started),
+                        Some((
+                            "tool_use",
+                            "Called mcp__threadlane__github_cli",
+                            quiet_step_at,
+                        )),
+                    )),
+                );
+                this.go(
+                    crate::Screen::Project {
+                        space: "work".into(),
+                        project: "api".into(),
+                        tab: crate::Tab::Conversation,
+                    },
+                    cx,
+                );
+                this.project_load = None;
+            });
+        });
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let row = window.find("lead-presence-work-api");
+            assert!(row.visible(), "Quiet presence row should be visible");
+            assert!(window.find("lead-presence-stop-work-api").visible());
+            assert!(window.try_find("stop-run").is_none());
+            let desktop = view.read(cx);
+            assert!(matches!(
+                desktop.state.lead_presence("work", "api", &desktop.when()),
+                Some(LeadPresence::Quiet { ref label, .. }) if label == "Quiet for 10 min"
+            ));
+        })
+        .unwrap();
+
+        // Clicking the inline Stop ghost button requests a stop via pointer dispatch.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("lead-presence-stop-work-api", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let desktop = view.read(cx);
+            let target = threadlane_core::client::LaneTarget::Lead {
+                project: Some("api".to_owned()),
+            };
+            assert!(
+                desktop.state.stopping("work", &target),
+                "clicking inline Stop must start a stop request for the lead"
+            );
+        });
+        draw(cx);
+
+        // Scroll up so the user is reading older history, then update step:
+        // must not hijack scroll back to bottom.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position: point(px(500.), px(400.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(400.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Started,
+                }),
+                cx,
+            );
+        });
+        draw(cx);
+        let scrolled_y = cx.update(|cx| view.read(cx).decision_scroll.offset().y);
+        assert!(
+            scrolled_y > -view.read_with(cx, |d, _| d.decision_scroll.max_offset().y),
+            "should have scrolled away from bottom"
+        );
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.state.apply_lead_status(
+                    "work",
+                    "api",
+                    Ok(lead_status(
+                        "api",
+                        Some(quiet_started),
+                        Some((
+                            "tool_use",
+                            "Called mcp__threadlane__send_message",
+                            SystemClock.now(),
+                        )),
+                    )),
+                );
+                cx.notify();
+            });
+        });
+        draw(cx);
+        let after_update_y = cx.update(|cx| view.read(cx).decision_scroll.offset().y);
+        assert_eq!(
+            after_update_y, scrolled_y,
+            "presence update must not jump scroll when user scrolled up"
+        );
+
+        // Run ends: presence row disappears.
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.state
+                    .apply_lead_status("work", "api", Ok(lead_status("api", None, None)));
+                cx.notify();
+            });
+        });
+        draw(cx);
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(
+                window.try_find("lead-presence-work-api").is_none(),
+                "presence row must disappear when the run ends"
+            );
+            assert!(window.try_find("lead-presence-stop-work-api").is_none());
+            assert!(window.try_find("stop-run").is_none());
+        })
+        .unwrap();
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn main_space_chat_shows_inline_presence_without_duplicate_header_stop(
+        cx: &mut TestAppContext,
+    ) {
+        use threadlane_core::client::ProjectSummary;
+        use threadlane_core::ids::ProjectId;
+        use threadlane_core::model::Mode;
+
+        let mut state = AppState::paired(["work"]);
+        let now = SystemClock.now();
+        let general = ProjectSummary {
+            id: ProjectId(1),
+            name: "General".to_owned(),
+            is_general: true,
+            paused: false,
+            mode_ceiling: Some(Mode::Autonomous),
+            archived: false,
+        };
+        state.project_created("work", general);
+        state.apply_lead_status(
+            "work",
+            "General",
+            Ok(lead_status(
+                "General",
+                Some(Timestamp::from_millis(now.as_millis() - 18_000)),
+                Some((
+                    "tool_use",
+                    "Called mcp__threadlane__list_tasks",
+                    Timestamp::from_millis(now.as_millis() - 2_000),
+                )),
+            )),
+        );
+        let screen = crate::Screen::Project {
+            space: "work".into(),
+            project: "General".into(),
+            tab: crate::Tab::Conversation,
+        };
+        let (_dir, _rt, window, view) = test_desktop(cx, state, screen);
+        for _ in 0..3 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                view.read(cx).is_main_chat("work", "General"),
+                "General should take the main Space Chat header branch"
+            );
+            assert!(window.find("lead-presence-work-General").visible());
+            assert!(window.find("lead-presence-stop-work-General").visible());
+            assert!(
+                window.try_find("stop-run").is_none(),
+                "Main Space Chat header must not render a duplicate Stop button"
+            );
+        })
+        .unwrap();
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
     }
 }
 
