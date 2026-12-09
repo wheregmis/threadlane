@@ -1121,6 +1121,7 @@ impl Desktop {
                     if next == threadlane_desktop::LiveNext::Unsupported {
                         this.live.remove(&space);
                     }
+                    this.take_live_acts(&space, cx);
                     cx.notify();
                     next
                 }) else {
@@ -1137,6 +1138,39 @@ impl Desktop {
                 }
             }
         })
+    }
+
+    /// Reads what pushed acts name (#859), so their cards show now rather
+    /// than on the next refresh: a new task or decision refreshes the
+    /// space's tasks and decisions, and a changed pull request is read again.
+    fn take_live_acts(&mut self, space: &str, cx: &mut Context<Self>) {
+        use threadlane_core::live::LiveAct;
+        let acts = self.state.take_live_acts(space);
+        let mut refresh = false;
+        let mut pulls = Vec::new();
+        for act in acts {
+            match act {
+                LiveAct::PullRequest { task_id } => {
+                    if !pulls.contains(&task_id) {
+                        pulls.push(task_id);
+                    }
+                }
+                _ => refresh = true,
+            }
+        }
+        if refresh {
+            // Reloads the open screen when done, so its task list too.
+            self.refresh(cx);
+        }
+        if !pulls.is_empty() {
+            let core = Arc::clone(&self.core);
+            let space = space.to_owned();
+            self.run(
+                async move { threadlane_desktop::load_pulls(&*core.read().await, &space, pulls).await },
+                |this, loaded, _| this.state.apply_pulls(loaded),
+                cx,
+            );
+        }
     }
 
     /// Asks after the open conversation's lead while it works or a message
@@ -1447,7 +1481,9 @@ impl Desktop {
                         cx,
                     );
                 }
-                let pulls_for = (tab == Tab::Tasks).then(|| (space.clone(), project.clone()));
+                // The board's strips and the conversation's task cards (#859).
+                let pulls_for = matches!(tab, Tab::Tasks | Tab::Conversation)
+                    .then(|| (space.clone(), project.clone()));
                 let lead_reads = self.state.lead_reads(&space, &project);
                 let job = self.tokio.spawn(async move {
                     load_project_tab(

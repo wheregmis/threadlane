@@ -386,6 +386,9 @@ mod tests {
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["act"]["act"], "task_created");
         let Before::RunStep { run_id, step } = serde_json::from_value(json).unwrap();
-        assert_eq!((run_id, step.description.as_str()), (RunId(1), "Created T-0765: Fix login"));
+        assert_eq!(
+            (run_id, step.description.as_str()),
+            (RunId(1), "Created T-0765: Fix login")
+        );
     }
 }

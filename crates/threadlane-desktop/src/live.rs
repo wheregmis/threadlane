@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use threadlane_core::client::{ApiError, ProjectLeadStatus};
-use threadlane_core::live::{LiveCursor, LiveRunEvent, LiveRunUpdate, LiveRuns};
+use threadlane_core::client::{ApiError, ProjectLeadStatus, RunStep};
+use threadlane_core::ids::TaskId;
+use threadlane_core::live::{LiveAct, LiveCursor, LiveRun, LiveRunEvent, LiveRunUpdate, LiveRuns};
 use threadlane_core::model::LaneKind;
 use threadlane_core::time::Timestamp;
 
@@ -33,6 +34,8 @@ pub(crate) struct LiveFollow {
     connected: bool,
     /// When the hub said it does not offer live status.
     unsupported_at: Option<Timestamp>,
+    /// Acts pushed since the app last took them (#859), oldest first.
+    acts: Vec<LiveAct>,
 }
 
 /// What the follower of a space does after an answer.
@@ -106,6 +109,14 @@ impl AppState {
             .filter(|run| run.lane_kind == LaneKind::Lead)
             .map(|run| run.project.clone())
             .collect();
+        let acts: Vec<LiveAct> = update
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                LiveRunEvent::RunStep { act, .. } => act.clone(),
+                _ => None,
+            })
+            .collect();
         if !follow.runs.apply(update) {
             // An answer out of step: start over from a snapshot.
             follow.runs.reset();
@@ -113,8 +124,60 @@ impl AppState {
         }
         follow.connected = true;
         follow.unsupported_at = None;
+        follow.acts.extend(acts);
         self.take_live_leads(space, &started);
         LiveNext::Follow
+    }
+
+    /// The acts pushed for `space` since this was last called (#859), so the
+    /// app reads what they name: decisions and tasks, or pull requests.
+    pub fn take_live_acts(&mut self, space: &str) -> Vec<LiveAct> {
+        self.live
+            .get_mut(space)
+            .map(|follow| std::mem::take(&mut follow.acts))
+            .unwrap_or_default()
+    }
+
+    fn live_runs_in(&self, space: &str) -> impl Iterator<Item = &LiveRun> {
+        self.live
+            .get(space)
+            .into_iter()
+            .filter(|follow| follow.connected)
+            .flat_map(|follow| follow.runs.runs())
+    }
+
+    /// The latest step of task `task`'s active run, as pushed live.
+    #[must_use]
+    pub fn live_task_step(&self, space: &str, task: TaskId) -> Option<&RunStep> {
+        self.live_runs_in(space)
+            .find(|run| run.task_id == Some(task))
+            .and_then(|run| run.latest_step.as_ref())
+    }
+
+    /// The tasks `project`'s active lead run created, as pushed live, with
+    /// when it last stepped (#859).
+    pub(crate) fn live_created_tasks(
+        &self,
+        space: &str,
+        project: &str,
+    ) -> Vec<(Timestamp, TaskId, String, String)> {
+        self.live_runs_in(space)
+            .filter(|run| run.lane_kind == LaneKind::Lead && run.project == project)
+            .flat_map(|run| {
+                let at = run
+                    .latest_step
+                    .as_ref()
+                    .map_or(run.started_at, |step| step.at.max(run.started_at));
+                run.acts.iter().filter_map(move |act| match act {
+                    LiveAct::TaskCreated {
+                        task_id,
+                        title,
+                        agent,
+                    } => Some((at, *task_id, title.clone(), agent.clone())),
+                    _ => None,
+                })
+            })
+            .collect()
     }
 
     /// Sets every project's lead status in `space` from its live follower.
@@ -124,18 +187,17 @@ impl AppState {
         let Some(follow) = self.live.get(space) else {
             return;
         };
-        let running: HashMap<String, (Timestamp, Option<threadlane_core::client::RunStep>)> =
-            follow
-                .runs
-                .runs()
-                .filter(|run| run.lane_kind == LaneKind::Lead)
-                .map(|run| {
-                    (
-                        run.project.clone(),
-                        (run.started_at, run.latest_step.clone()),
-                    )
-                })
-                .collect();
+        let running: HashMap<String, (Timestamp, Option<RunStep>)> = follow
+            .runs
+            .runs()
+            .filter(|run| run.lane_kind == LaneKind::Lead)
+            .map(|run| {
+                (
+                    run.project.clone(),
+                    (run.started_at, run.latest_step.clone()),
+                )
+            })
+            .collect();
         let mut projects: Vec<String> = self
             .projects
             .keys()

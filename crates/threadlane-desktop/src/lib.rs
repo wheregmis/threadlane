@@ -63,7 +63,8 @@ pub use control::{
     add_repository, can_confirm_deletion, copy_agent, same_remote,
 };
 pub use conversation::{
-    Digest, Line, belongs_in_conversation, follow_latest, message_limit, newest_message,
+    ActedTask, Digest, Line, belongs_in_conversation, follow_latest, made_by_a_run, message_limit,
+    newest_message,
 };
 pub use conversation_cache::ConversationState;
 pub use decision_keys::{
