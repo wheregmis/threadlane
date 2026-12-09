@@ -327,6 +327,9 @@ pub struct Login {
     pub spaces: Vec<String>,
     /// The spaces where it is at its limit now, and until when.
     pub limited: Vec<(String, Timestamp)>,
+    /// The machines by identity: this computer, or a machine of one space.
+    /// Names are not identities across hubs.
+    holders: Vec<String>,
 }
 
 impl AppState {
@@ -369,20 +372,21 @@ impl AppState {
                 )
                 .chain(probed);
             for (backend, label) in labels {
-                let machines: Vec<String> = account_machines(space, backend, &label)
-                    .into_iter()
-                    .map(|(id, name)| {
-                        let local = space
-                            .machines
-                            .iter()
-                            .any(|machine| machine.id == id && space.is_local_machine(machine));
-                        if local {
-                            "this computer".to_owned()
-                        } else {
-                            name
-                        }
-                    })
-                    .collect();
+                let mut machines = Vec::new();
+                let mut holders = Vec::new();
+                for (id, name) in account_machines(space, backend, &label) {
+                    let local = space
+                        .machines
+                        .iter()
+                        .any(|machine| machine.id == id && space.is_local_machine(machine));
+                    if local {
+                        machines.push("this computer".to_owned());
+                        holders.push("this computer".to_owned());
+                    } else {
+                        machines.push(name);
+                        holders.push(format!("{}/{id}", space.name));
+                    }
+                }
                 // A label the CLI reported names one account wherever it is
                 // used; a fallback label names a machine of one hub, so it is
                 // the same login only on the same machines.
@@ -390,12 +394,13 @@ impl AppState {
                 let index = match logins.iter().position(|login| {
                     login.backend == backend
                         && login.label == label
-                        && (named || login.machines == machines)
+                        && (named || login.holders == holders)
                 }) {
                     Some(index) => {
                         let login = &mut logins[index];
-                        for machine in machines {
-                            if !login.machines.contains(&machine) {
+                        for (machine, holder) in machines.into_iter().zip(holders) {
+                            if !login.holders.contains(&holder) {
+                                login.holders.push(holder);
                                 login.machines.push(machine);
                             }
                         }
@@ -412,6 +417,7 @@ impl AppState {
                             stale: false,
                             spaces: Vec::new(),
                             limited: Vec::new(),
+                            holders,
                         });
                         at_of.push(None);
                         logins.len() - 1

@@ -12262,9 +12262,9 @@ async fn a_logged_in_cli_is_a_login_before_it_has_a_reading_and_fallbacks_stay_p
     let mut worker = machine(2, MachineStatus::Online);
     worker.is_hub = false;
     worker.backends = probe;
-    // Machine 2 of work and machine 2 of home are different computers.
+    // Machine 2 of work and machine 2 of home are different computers,
+    // though they share a name.
     *work.machines.lock().unwrap() = vec![hub.clone(), worker.clone()];
-    worker.name = "other".to_owned();
     *home.machines.lock().unwrap() = vec![hub, worker];
     let (_dir, core) = core(&[("work", &work), ("home", &home)]);
     let mut state = AppState::default();
@@ -12293,7 +12293,7 @@ async fn a_logged_in_cli_is_a_login_before_it_has_a_reading_and_fallbacks_stay_p
             ),
             (
                 "opencode@machine-2".to_owned(),
-                vec!["other".to_owned()],
+                vec!["machine-2".to_owned()],
                 None
             ),
         ]
