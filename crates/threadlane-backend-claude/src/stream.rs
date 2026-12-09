@@ -162,6 +162,8 @@ impl StreamParser {
                         .unwrap_or_default()
                         .to_owned(),
                 }),
+                // Only the fact of reasoning is kept, never its text.
+                Some("thinking" | "redacted_thinking") => Some(BackendEvent::Thinking),
                 Some("tool_use") => {
                     let name = block.get("name").and_then(Json::as_str).unwrap_or_default();
                     Some(BackendEvent::ToolUse {
@@ -374,6 +376,7 @@ mod tests {
                 BackendEvent::Text {
                     text: "On it.".to_owned()
                 },
+                BackendEvent::Thinking,
                 BackendEvent::ToolUse {
                     call_id: Some("toolu_01X".to_owned()),
                     name: "send_message".to_owned(),
@@ -386,6 +389,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn thinking_blocks_are_a_signal_without_their_text() {
+        // Recorded from claude 2.x with `--effort high`: each block comes on
+        // its own line, and the thinking text is empty with a signature.
+        let mut parser = StreamParser::new(false);
+        let thinking = json!({"type": "assistant", "message": {"id": "msg_01", "role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", "signature": "CAQS4wYKEAgUGAI4AUIIdGhpbmtpbm"},
+        ]}, "session_id": SESSION}).to_string();
+        let redacted = json!({"type": "assistant", "message": {"content": [
+            {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+        ]}})
+        .to_string();
+        let worded = json!({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "The user's secret plan is", "signature": "x"},
+        ]}})
+        .to_string();
+        let text = json!({"type": "assistant", "message": {"id": "msg_01", "content": [
+            {"type": "text", "text": "9.9 is larger."},
+        ]}})
+        .to_string();
+        let events = feed(&mut parser, &[&thinking, &redacted, &worded, &text]);
+        assert_eq!(
+            events,
+            vec![
+                BackendEvent::Thinking,
+                BackendEvent::Thinking,
+                BackendEvent::Thinking,
+                BackendEvent::Text {
+                    text: "9.9 is larger.".to_owned()
+                },
+            ]
+        );
+        let journaled = serde_json::to_string(&events).unwrap();
+        assert!(!journaled.contains("secret"), "{journaled}");
+        assert!(!journaled.contains("signature"), "{journaled}");
+        assert!(!parser.ended());
     }
 
     #[test]
