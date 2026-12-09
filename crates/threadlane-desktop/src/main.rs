@@ -2563,6 +2563,9 @@ impl Desktop {
                     this.refresh_gate.pairing_changed();
                     this.nav_history.prune_space(&name);
                     this.state.space_removed(&name);
+                    // Drop its live follower now, so a hub paired again under
+                    // the same name never gets this one's late answers (#859).
+                    this.live.remove(&name);
                     this.state
                         .report(Activity::Done(format!("Disconnected from {name}.")));
                     let gone = match &this.screen {
