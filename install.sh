@@ -70,14 +70,15 @@ for f in threadlane threadlane-hub threadlane-desktop; do
 done
 
 # Records the CLI written here, so the app's updates may bring it to the app's
-# build. A CLI changed since (built, linked or installed another way) no longer
-# matches, and the app leaves it alone.
+# build. The hash is of the verified release's file, never of what sits in
+# $BIN_DIR now: a CLI changed since (built, linked or installed another way)
+# does not match it, and the app leaves that CLI alone.
 if [ -f "$tmp/x/threadlane" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$BIN_DIR/threadlane" | awk '{ print $1 }')
-  else sum=$(shasum -a 256 "$BIN_DIR/threadlane" | awk '{ print $1 }'); fi
-  [ -n "$sum" ] || die "cannot hash $BIN_DIR/threadlane"
-  { echo "$sum" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
-    || die "cannot record $BIN_DIR/threadlane"
+  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$tmp/x/threadlane" | awk '{ print $1 }')
+  else sum=$(shasum -a 256 "$tmp/x/threadlane" | awk '{ print $1 }'); fi
+  [ -n "$sum" ] || die "cannot hash the release's threadlane"
+  { echo "$sum $version" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
+    || { rm -f "$BIN_DIR/.threadlane.sha256.new"; die "cannot record $BIN_DIR/threadlane"; }
 fi
 
 if [ -d "$tmp/x/Threadlane.app" ]; then

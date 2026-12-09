@@ -170,15 +170,22 @@ fn parse_version(text: &str) -> Option<HubBuild> {
     })
 }
 
-/// Brings the `threadlane` CLI a Threadlane installer put on this computer to
-/// the CLI bundled with this app. Says what changed, or why it could not;
-/// `None` when nothing needs saying.
+/// Brings the `threadlane` CLI a Threadlane installer put in `~/.local/bin`
+/// to the CLI inside this app's macOS bundle. Says what changed, or why it
+/// could not; `None` when nothing needs saying.
+///
+/// Only the macOS app does this. On Linux the app's own update brings the
+/// verified package's CLI into the app's install folder, and a CLI found
+/// beside the app is never taken as a source for another folder: it may sit
+/// in a separate install and be someone's own build.
 pub(crate) fn match_cli() -> Option<Result<String, String>> {
-    let bundled = std::env::current_exe().ok()?.parent()?.join(cli::CLI);
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let bundled = bundled_cli(&std::env::current_exe().ok()?)?;
     let target = cli::default_target()?;
-    // On Linux the app sits beside its CLI: its update replaces both.
-    let same = fs::canonicalize(&bundled).ok() == fs::canonicalize(&target).ok();
-    if !bundled.is_file() || same {
+    let regular = fs::symlink_metadata(&bundled).is_ok_and(|metadata| metadata.is_file());
+    if !regular {
         return None;
     }
     cli_notice(
@@ -187,17 +194,32 @@ pub(crate) fn match_cli() -> Option<Result<String, String>> {
     )
 }
 
+/// The CLI in the macOS bundle that `exe` runs from, when `exe` is a
+/// bundle's `Contents/MacOS/threadlane-desktop`.
+fn bundled_cli(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let bundle = exe.ancestors().nth(3)?;
+    let in_bundle = exe.file_name()? == "threadlane-desktop"
+        && bundle.extension()? == "app"
+        && macos == bundle.join("Contents/MacOS");
+    in_bundle.then(|| macos.join(cli::CLI))
+}
+
 pub(crate) fn cli_notice(
     target: &Path,
     synced: Result<cli::Sync, String>,
 ) -> Option<Result<String, String>> {
     let shown = target.display();
     match synced {
-        Ok(cli::Sync::Updated { from, to }) => Some(Ok(match from {
-            Some(from) => format!("Updated the threadlane CLI at {shown} from {from} to {to}."),
-            None => format!("Updated the threadlane CLI at {shown} to {to}."),
-        })),
-        Ok(cli::Sync::Current | cli::Sync::Missing | cli::Sync::NotOurs(_)) => None,
+        Ok(cli::Sync::Updated { from, to }) => Some(Ok(format!(
+            "Updated the threadlane CLI at {shown} from {from} to {to}."
+        ))),
+        Ok(
+            cli::Sync::Current
+            | cli::Sync::UnknownVersion
+            | cli::Sync::Missing
+            | cli::Sync::NotOurs(_),
+        ) => None,
         Err(error) => Some(Err(format!(
             "The threadlane CLI at {shown} was not updated: {error}."
         ))),
@@ -471,10 +493,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_cli_inside_a_macos_bundle_is_a_source() {
+        assert_eq!(
+            bundled_cli(Path::new(
+                "/Applications/Threadlane.app/Contents/MacOS/threadlane-desktop"
+            )),
+            Some(PathBuf::from(
+                "/Applications/Threadlane.app/Contents/MacOS/threadlane"
+            ))
+        );
+        // A Linux desktop in the default or a custom THREADLANE_BIN_DIR:
+        // the CLI beside it is never used to update another folder's CLI.
+        for linux in [
+            "/home/a/.local/bin/threadlane-desktop",
+            "/opt/threadlane/bin/threadlane-desktop",
+            "/opt/Contents/MacOS/threadlane-desktop",
+            "/Applications/Threadlane.app/Contents/MacOS/threadlane-hub",
+        ] {
+            assert_eq!(bundled_cli(Path::new(linux)), None, "{linux}");
+        }
+    }
+
+    #[test]
     fn says_only_when_the_cli_changed_or_could_not() {
         let target = Path::new("/home/a/.local/bin/threadlane");
         let updated = cli::Sync::Updated {
-            from: Some(semver::Version::new(0, 1, 57)),
+            from: semver::Version::new(0, 1, 57),
             to: semver::Version::new(0, 1, 58),
         };
         assert_eq!(
@@ -486,6 +530,7 @@ mod tests {
         );
         for quiet in [
             cli::Sync::Current,
+            cli::Sync::UnknownVersion,
             cli::Sync::Missing,
             cli::Sync::NotOurs("it is a symbolic link"),
         ] {

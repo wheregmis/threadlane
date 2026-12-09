@@ -137,29 +137,36 @@ impl Component {
                 .context("Cannot replace the installed app")?;
             return Ok(target);
         }
-        let binary = unpacked.join(target.file_name().context("Missing executable name")?);
-        let metadata = fs::symlink_metadata(&binary)?;
-        ensure!(
-            metadata.is_file() && metadata.len() > 0,
-            "The release executable is missing"
-        );
-        fs::set_permissions(
-            &binary,
-            Permissions::from_mode(fs::metadata(&target)?.permissions().mode() & 0o777),
-        )?;
-        File::open(&binary)?.sync_all()?;
-        fs::rename(binary, &target).context("Cannot replace the installed executable")?;
-        // The package's CLI goes beside the app, as `install.sh` put it.
-        if self == Self::Desktop {
-            let cli = unpacked.join(cli::CLI);
-            let synced = cli::packaged(&cli)
-                .and_then(|()| cli::sync(&cli, &target.with_file_name(cli::CLI)));
-            if let Err(error) = synced {
-                eprintln!("threadlane-desktop: the threadlane CLI was not updated: {error:#}");
-            }
-        }
+        replace_executable(&unpacked, &target, self == Self::Desktop)?;
         Ok(target)
     }
+}
+
+/// Replaces the executable `target` with its namesake in the unpacked
+/// package. With `with_cli`, the package's CLI beside `target`, where
+/// `install.sh` put it, is brought to the package's build first: should
+/// that fail, `target` stays on its old build, so the same release is
+/// offered again and the CLI is never stranded on the old one.
+fn replace_executable(unpacked: &Path, target: &Path, with_cli: bool) -> Result<()> {
+    let binary = unpacked.join(target.file_name().context("Missing executable name")?);
+    let metadata = fs::symlink_metadata(&binary)?;
+    ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "The release executable is missing"
+    );
+    if with_cli {
+        let cli = unpacked.join(cli::CLI);
+        cli::packaged(&cli)?;
+        cli::sync(&cli, &target.with_file_name(cli::CLI))
+            .context("Cannot update the threadlane CLI beside the app")?;
+    }
+    fs::set_permissions(
+        &binary,
+        Permissions::from_mode(fs::metadata(target)?.permissions().mode() & 0o777),
+    )?;
+    File::open(&binary)?.sync_all()?;
+    fs::rename(binary, target).context("Cannot replace the installed executable")?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -320,5 +327,110 @@ mod tests {
         }
         let changed = String::from_utf8_lossy(MANIFEST).replace("example", "tampered");
         assert!(verified_update(changed.as_bytes(), SIGNATURE, KEY, "1.2.2").is_err());
+    }
+
+    mod linux_install {
+        use super::super::*;
+        use threadlane_testkit::script::write_executable;
+
+        fn cli(path: &Path, version: &str) {
+            write_executable(
+                path,
+                &format!("#!/bin/sh\n[ \"$1\" = --version ] && echo 'threadlane {version}'\n"),
+            );
+        }
+
+        /// An install folder as `install.sh` leaves it: the desktop and a
+        /// recorded CLI on `version`.
+        fn installed(dir: &Path, version: &str) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("threadlane-desktop"), format!("desktop {version}")).unwrap();
+            let target = dir.join(cli::CLI);
+            cli(&target, version);
+            let hash = cli::digest(&target).unwrap();
+            fs::write(dir.join(cli::RECORD), format!("{hash} {version}\n")).unwrap();
+        }
+
+        /// An unpacked release package on `version`.
+        fn package(dir: &Path, version: &str) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("threadlane-desktop"), format!("desktop {version}")).unwrap();
+            cli(&dir.join(cli::CLI), version);
+        }
+
+        #[test]
+        fn updates_the_cli_beside_the_desktop() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed(&bin, "0.1.57");
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let packaged = fs::read(unpacked.join(cli::CLI)).unwrap();
+            replace_executable(&unpacked, &bin.join("threadlane-desktop"), true).unwrap();
+            assert_eq!(
+                fs::read_to_string(bin.join("threadlane-desktop")).unwrap(),
+                "desktop 0.1.58"
+            );
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), packaged);
+        }
+
+        #[test]
+        fn a_failed_cli_update_keeps_the_desktop_on_its_old_build() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed(&bin, "0.1.57");
+            let before = fs::read(bin.join(cli::CLI)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            // The package's CLI cannot say its version, so the sync fails.
+            write_executable(&unpacked.join(cli::CLI), "#!/bin/sh\nexit 1\n");
+            let target = bin.join("threadlane-desktop");
+            assert!(replace_executable(&unpacked, &target, true).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+
+            // A package without a CLI is refused the same way.
+            fs::remove_file(unpacked.join(cli::CLI)).unwrap();
+            assert!(replace_executable(&unpacked, &target, true).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
+
+            // Once the CLI can be updated, the same release applies.
+            package(&unpacked, "0.1.58");
+            replace_executable(&unpacked, &target, true).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
+        }
+
+        #[test]
+        fn updates_only_the_cli_of_its_own_install_folder() {
+            let dir = tempfile::tempdir().unwrap();
+            // One install in a custom THREADLANE_BIN_DIR, one in the default.
+            let custom = dir.path().join("opt/bin");
+            let default = dir.path().join(".local/bin");
+            installed(&custom, "0.1.57");
+            installed(&default, "0.1.57");
+            let other = fs::read(default.join(cli::CLI)).unwrap();
+            let other_record = fs::read(default.join(cli::RECORD)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let packaged = fs::read(unpacked.join(cli::CLI)).unwrap();
+            replace_executable(&unpacked, &custom.join("threadlane-desktop"), true).unwrap();
+            assert_eq!(fs::read(custom.join(cli::CLI)).unwrap(), packaged);
+            assert_eq!(fs::read(default.join(cli::CLI)).unwrap(), other);
+            assert_eq!(fs::read(default.join(cli::RECORD)).unwrap(), other_record);
+        }
+
+        #[test]
+        fn a_hub_update_leaves_the_cli_alone() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed(&bin, "0.1.57");
+            fs::write(bin.join("threadlane-hub"), "hub 0.1.57").unwrap();
+            let before = fs::read(bin.join(cli::CLI)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            fs::write(unpacked.join("threadlane-hub"), "hub 0.1.58").unwrap();
+            replace_executable(&unpacked, &bin.join("threadlane-hub"), false).unwrap();
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+        }
     }
 }

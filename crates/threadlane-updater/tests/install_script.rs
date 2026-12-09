@@ -14,7 +14,8 @@ struct Release {
 }
 
 impl Release {
-    /// A Linux x86_64 release package holding `threadlane` and its sums.
+    /// A Linux x86_64 release package holding `threadlane` and
+    /// `threadlane-hub`, and its sums.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -23,6 +24,10 @@ impl Release {
         write_executable(
             &package.join("threadlane"),
             &format!("#!/bin/sh\necho 'threadlane {VERSION}'\n"),
+        );
+        write_executable(
+            &package.join("threadlane-hub"),
+            &format!("#!/bin/sh\necho 'threadlane-hub {VERSION} abc'\n"),
         );
         let release = root.join("release");
         fs::create_dir(&release).unwrap();
@@ -33,6 +38,7 @@ impl Release {
             .arg("-C")
             .arg(&package)
             .arg("threadlane")
+            .arg("threadlane-hub")
             .status()
             .unwrap();
         assert!(tar.success());
@@ -58,6 +64,11 @@ impl Release {
         );
         fs::create_dir(root.join("bin")).unwrap();
         Self { dir }
+    }
+
+    /// The release's own CLI, as packaged.
+    fn packaged_cli(&self) -> PathBuf {
+        self.dir.path().join("package/threadlane")
     }
 
     fn bin(&self) -> PathBuf {
@@ -114,7 +125,40 @@ fn records_the_cli_it_installed() {
     );
     let cli = release.bin().join("threadlane");
     let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
-    assert_eq!(record.trim(), sha256(&cli));
+    assert_eq!(record, format!("{} {VERSION}\n", sha256(&cli)));
+    assert_eq!(sha256(&cli), sha256(&release.packaged_cli()));
+}
+
+#[test]
+fn never_records_a_cli_put_in_place_during_a_later_step() {
+    let release = Release::new();
+    let cli = release.bin().join("threadlane");
+    // While the hub is being installed, after the CLI, someone puts their
+    // own build where the CLI is.
+    let mine = release.dir.path().join("mine");
+    write_executable(&mine, "#!/bin/sh\necho 'threadlane 0.0.1-mine'\n");
+    write_executable(
+        &release.fakes().join("chmod"),
+        &format!(
+            "#!/bin/sh\ncase \"$2\" in */.threadlane-hub.new) /bin/cp \"{}\" \"{}\" ;; esac\n\
+             exec /bin/chmod \"$@\"\n",
+            mine.display(),
+            cli.display()
+        ),
+    );
+    let out = release.install();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&cli).unwrap(), fs::read(&mine).unwrap());
+    let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
+    assert!(!record.contains(&sha256(&mine)), "{record}");
+    assert_eq!(
+        record,
+        format!("{} {VERSION}\n", sha256(&release.packaged_cli()))
+    );
 }
 
 #[test]

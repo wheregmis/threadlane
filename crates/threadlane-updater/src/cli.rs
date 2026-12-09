@@ -3,12 +3,13 @@
 //!
 //! A release package carries the CLI beside the app. `install.sh` puts it in
 //! its bin folder (`~/.local/bin` unless `THREADLANE_BIN_DIR` says
-//! otherwise) and writes [RECORD] there: the SHA-256 of the file it wrote,
-//! one hash per line. [sync] replaces the CLI only while a hash in that
-//! record still matches it, so a
-//! CLI you built, linked or installed another way is never touched. It
-//! never downgrades, and it swaps the file with a rename, so a `threadlane`
-//! still running keeps its old file and is never stopped.
+//! otherwise) and writes [RECORD] there: one line per file it wrote, the
+//! SHA-256 of the release's CLI and that release's version. [sync] replaces
+//! the CLI only while a hash in that record still matches it, so a CLI you
+//! built, linked or installed another way is never touched. It never
+//! downgrades: a CLI whose version neither the record nor the CLI itself
+//! can tell is left as it is. It swaps the file with a rename, so a
+//! `threadlane` still running keeps its old file and is never stopped.
 
 use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, Read as _};
@@ -27,7 +28,8 @@ use sha2::{Digest as _, Sha256};
 /// The CLI's file name.
 pub const CLI: &str = "threadlane";
 
-/// Beside the CLI: the SHA-256 of the copy a Threadlane installer wrote.
+/// Beside the CLI: `<sha256> <version>` of each copy a Threadlane installer
+/// wrote.
 pub const RECORD: &str = ".threadlane.sha256";
 
 /// How long a CLI gets to answer `--version`.
@@ -36,10 +38,13 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// What [sync] found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sync {
-    /// The CLI was on `from` (`None`: too old to say) and is now on `to`.
-    Updated { from: Option<Version>, to: Version },
+    /// The CLI was on `from` and is now on `to`.
+    Updated { from: Version, to: Version },
     /// Already on this build or a newer one.
     Current,
+    /// Ours, but neither the record nor the CLI says which version it is,
+    /// so it is left as it is rather than risk a downgrade.
+    UnknownVersion,
     /// No CLI there.
     Missing,
     /// A CLI a Threadlane installer did not write, or one changed since:
@@ -77,15 +82,19 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
         return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
     };
     let installed = digest(target)?;
-    if !recorded.lines().any(|line| line.trim() == installed) {
+    let Some(entry) = recorded.lines().find_map(|line| entry(line, &installed)) else {
         return Ok(Sync::NotOurs(
             "it changed since a Threadlane installer wrote it",
         ));
-    }
+    };
 
     let to = version(source).context("The bundled threadlane CLI reports no version")?;
-    let from = version(target);
-    if from.as_ref().is_some_and(|from| from >= &to) {
+    // The record's version is tied to these exact bytes; a record without
+    // one falls back to asking the CLI.
+    let Some(from) = Version::parse(entry).ok().or_else(|| version(target)) else {
+        return Ok(Sync::UnknownVersion);
+    };
+    if from >= to {
         return Ok(Sync::Current);
     }
 
@@ -103,18 +112,18 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     }
     // The record names both files before the swap, so whichever one is in
     // place if the app stops here, the next start still knows it as ours.
-    write_record(dir, &record, &[&installed, &written])?;
+    write_record(dir, &record, &[(&installed, &from), (&written, &to)])?;
     // Checked once more right before the rename. A user replacing the CLI
     // in the moment between this check and the rename can still have it
     // overwritten; no rename can compare and swap a file's content.
     if !still_ours(target, &installed)? {
-        write_record(dir, &record, &[&installed])?;
+        write_record(dir, &record, &[(&installed, &from)])?;
         return Ok(Sync::NotOurs("it changed while it was being updated"));
     }
     // Renamed into place: a `threadlane` still running keeps its old file.
     fs::rename(&staged.0, target).context("Cannot replace the threadlane CLI")?;
     sync_dir(dir)?;
-    write_record(dir, &record, &[&written])?;
+    write_record(dir, &record, &[(&written, &to)])?;
     Ok(Sync::Updated { from, to })
 }
 
@@ -155,14 +164,24 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 /// Replaces the record in one rename, so it is never half written.
-fn write_record(dir: &Path, record: &Path, hashes: &[&str]) -> Result<()> {
+fn write_record(dir: &Path, record: &Path, entries: &[(&str, &Version)]) -> Result<()> {
     let staged = Staged(staging_path(dir, RECORD.trim_start_matches('.')));
-    let mut text = hashes.join("\n");
-    text.push('\n');
+    let text: String = entries
+        .iter()
+        .map(|(hash, version)| format!("{hash} {version}\n"))
+        .collect();
     fs::write(&staged.0, text)?;
     File::open(&staged.0)?.sync_all()?;
     fs::rename(&staged.0, record).context("Cannot record the threadlane CLI")?;
     sync_dir(dir)
+}
+
+/// For a record line naming `hash`: the version it gives, if any (empty
+/// when it gives none).
+fn entry<'a>(line: &'a str, hash: &str) -> Option<&'a str> {
+    let mut words = line.split_whitespace();
+    (words.next()? == hash).then_some(())?;
+    Some(words.next().unwrap_or(""))
 }
 
 fn record_path(target: &Path) -> Result<PathBuf> {
@@ -172,7 +191,7 @@ fn record_path(target: &Path) -> Result<PathBuf> {
         .join(RECORD))
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(crate) fn digest(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 32 * 1024];
@@ -254,7 +273,11 @@ mod tests {
         fs::create_dir(&bin).unwrap();
         let target = bin.join(CLI);
         cli(&target, installed);
-        fs::write(bin.join(RECORD), format!("{}\n", digest(&target).unwrap())).unwrap();
+        fs::write(
+            bin.join(RECORD),
+            format!("{} {installed}\n", digest(&target).unwrap()),
+        )
+        .unwrap();
         let source = dir.path().join("bundled");
         cli(&source, bundled);
         (dir, source, target)
@@ -267,7 +290,7 @@ mod tests {
         assert_eq!(
             synced,
             Sync::Updated {
-                from: Some(Version::new(0, 1, 57)),
+                from: Version::new(0, 1, 57),
                 to: Version::new(0, 1, 58)
             }
         );
@@ -278,7 +301,7 @@ mod tests {
         );
         // The record follows the new file, so the next update applies too.
         let record = fs::read_to_string(target.with_file_name(RECORD)).unwrap();
-        assert_eq!(record.trim(), digest(&target).unwrap());
+        assert_eq!(record, format!("{} 0.1.58\n", digest(&target).unwrap()));
         // Nothing staged is left behind.
         let left: Vec<_> = fs::read_dir(target.parent().unwrap())
             .unwrap()
@@ -302,14 +325,59 @@ mod tests {
         }
     }
 
+    /// Makes `target` fail to report its version, as a CLI that lost its
+    /// execute bit would.
+    fn unreadable(target: &Path) {
+        fs::set_permissions(target, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(version(target), None);
+    }
+
     #[test]
-    fn updates_a_cli_too_old_to_report_its_version() {
-        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+    fn never_downgrades_a_newer_cli_whose_version_probe_fails() {
+        // The record says 0.1.59: trusted, as it names these exact bytes.
+        let (_dir, source, target) = setup("0.1.59", "0.1.58");
+        unreadable(&target);
+        let before = fs::read(&target).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::Current);
+        assert_eq!(fs::read(&target).unwrap(), before);
+
+        // A record without a version, and a CLI that cannot say: left alone.
+        let (_dir, source, target) = setup("0.1.59", "0.1.58");
+        fs::write(target.with_file_name(RECORD), digest(&target).unwrap()).unwrap();
+        unreadable(&target);
+        assert_eq!(sync(&source, &target).unwrap(), Sync::UnknownVersion);
+        assert_eq!(fs::read(&target).unwrap(), before);
+
+        // Nor is a CLI replaced whose `--version` fails, with no version recorded.
+        let (_dir, source, target) = setup("0.1.59", "0.1.58");
         write_executable(&target, "#!/bin/sh\nexit 2\n");
+        fs::write(target.with_file_name(RECORD), digest(&target).unwrap()).unwrap();
+        let before = fs::read(&target).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::UnknownVersion);
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn updates_an_older_recorded_cli_whose_version_probe_fails() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        unreadable(&target);
+        assert_eq!(
+            sync(&source, &target).unwrap(),
+            Sync::Updated {
+                from: Version::new(0, 1, 57),
+                to: Version::new(0, 1, 58)
+            }
+        );
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+    }
+
+    #[test]
+    fn falls_back_to_asking_a_cli_recorded_without_a_version() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
         fs::write(target.with_file_name(RECORD), digest(&target).unwrap()).unwrap();
         assert!(matches!(
             sync(&source, &target).unwrap(),
-            Sync::Updated { from: None, .. }
+            Sync::Updated { .. }
         ));
     }
 
@@ -368,14 +436,18 @@ mod tests {
         let (dir, source, target) = setup("0.1.57", "0.1.58");
         let old = digest(&target).unwrap();
         let record = target.with_file_name(RECORD);
-        fs::write(&record, format!("{old}\n{}\n", digest(&source).unwrap())).unwrap();
+        fs::write(
+            &record,
+            format!("{old} 0.1.57\n{} 0.1.58\n", digest(&source).unwrap()),
+        )
+        .unwrap();
         assert!(matches!(
             sync(&source, &target).unwrap(),
             Sync::Updated { .. }
         ));
         assert_eq!(
-            fs::read_to_string(&record).unwrap().trim(),
-            digest(&target).unwrap()
+            fs::read_to_string(&record).unwrap(),
+            format!("{} 0.1.58\n", digest(&target).unwrap())
         );
 
         // The app stopped after the rename, before the record was narrowed:
@@ -384,7 +456,11 @@ mod tests {
         let old = digest(&target).unwrap();
         fs::copy(&source, &target).unwrap();
         let new = digest(&target).unwrap();
-        fs::write(target.with_file_name(RECORD), format!("{old}\n{new}\n")).unwrap();
+        fs::write(
+            target.with_file_name(RECORD),
+            format!("{old} 0.1.57\n{new} 0.1.58\n"),
+        )
+        .unwrap();
         assert_eq!(sync(&source, &target).unwrap(), Sync::Current);
         // And a later build still updates it.
         let newer = dir.path().join("newer");
@@ -429,11 +505,11 @@ mod tests {
         });
         let installed = fs::read(&target).unwrap();
         assert!(sources.iter().any(|s| fs::read(s).unwrap() == installed));
+        let record = fs::read_to_string(target.with_file_name(RECORD)).unwrap();
+        assert_eq!(record.lines().count(), 1, "{record}");
         assert_eq!(
-            fs::read_to_string(target.with_file_name(RECORD))
-                .unwrap()
-                .trim(),
-            digest(&target).unwrap()
+            record.split_whitespace().next(),
+            Some(digest(&target).unwrap().as_str())
         );
     }
 
@@ -450,6 +526,14 @@ mod tests {
         cli(&own, "0.1.57");
         std::os::unix::fs::symlink(&own, &target).unwrap();
         assert!(!still_ours(&target, &digest(&own).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn reads_record_lines() {
+        assert_eq!(entry("abc 0.1.58", "abc"), Some("0.1.58"));
+        assert_eq!(entry("abc", "abc"), Some(""));
+        assert_eq!(entry("abd 0.1.58", "abc"), None);
+        assert_eq!(entry("", "abc"), None);
     }
 
     #[test]
