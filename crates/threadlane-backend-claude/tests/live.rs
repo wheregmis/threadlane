@@ -80,6 +80,7 @@ fn request(work: &std::path::Path, prompt: &str, session: NativeSession) -> RunR
         wall_time_limit: RUN_LIMIT,
         max_turns: Some(4),
         single_use: false,
+        stream_text: false,
     }
 }
 

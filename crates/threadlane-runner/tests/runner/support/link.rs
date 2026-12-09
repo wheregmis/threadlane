@@ -35,6 +35,10 @@ pub enum Call {
     Append {
         seqs: Vec<i64>,
     },
+    Draft {
+        run: RunId,
+        text: String,
+    },
     Tool {
         run: RunId,
         call_id: Option<String>,
@@ -72,6 +76,10 @@ struct State {
     unwoken_asked: usize,
     begin_run: VecDeque<Result<Begin, LinkError>>,
     append: VecDeque<Result<(), LinkError>>,
+    /// Unscripted drafts are delivered; with `drafts_fail`, every one fails.
+    drafts_fail: bool,
+    /// With `drafts_stall`, every draft waits forever for its answer.
+    drafts_stall: bool,
     call_tool: VecDeque<Result<Json, ToolError>>,
     complete: VecDeque<Result<RunOutcome, LinkError>>,
     fail: VecDeque<Result<(), LinkError>>,
@@ -155,6 +163,16 @@ impl FakeLink {
 
     pub fn push_fail(&self, answer: Result<(), LinkError>) {
         self.state().fail.push_back(answer);
+    }
+
+    /// Every later `reply_draft` fails as if the hub were unreachable.
+    pub fn fail_drafts(&self) {
+        self.state().drafts_fail = true;
+    }
+
+    /// Every later `reply_draft` never answers, as over a stalled link.
+    pub fn stall_drafts(&self) {
+        self.state().drafts_stall = true;
     }
 
     pub fn push_append(&self, answer: Result<(), LinkError>) {
@@ -245,6 +263,41 @@ impl HubLink for FakeLink {
             native: native_session_id.to_owned(),
         });
         Ok(())
+    }
+
+    async fn folded_in(
+        &self,
+        _lease: &Lease,
+        _run: RunId,
+        _events: &[threadlane_core::ids::EventId],
+    ) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn reply_draft(
+        &self,
+        _lease: &Lease,
+        run_id: RunId,
+        text: &str,
+        _urgency: Option<threadlane_core::model::Urgency>,
+    ) -> Result<(), LinkError> {
+        let stall = {
+            let mut state = self.state();
+            state.calls.push(Call::Draft {
+                run: run_id,
+                text: text.to_owned(),
+            });
+            state.drafts_stall
+        };
+        if stall {
+            std::future::pending::<()>().await;
+        }
+        let state = self.state();
+        if state.drafts_fail {
+            Err(LinkError::Unreachable)
+        } else {
+            Ok(())
+        }
     }
 
     async fn append(&self, _lease: &Lease, entries: &[JournalEntry]) -> Result<(), LinkError> {

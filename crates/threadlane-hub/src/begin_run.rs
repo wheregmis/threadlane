@@ -581,6 +581,30 @@ impl LocalLink {
             None
         };
         inner.hook.reach(step::AFTER_ASSEMBLE_CONTEXT)?;
+        // Only a lead's own reply to you streams (#860); best effort.
+        let stream_reply = lane.kind == LaneKind::Lead
+            && !dreaming
+            // Only Claude's partial text is streamed as ephemeral deltas;
+            // the others print journaled fragments (#860).
+            && backend == BackendKind::Claude
+            // Only a reply to you is delivered from the run's final text.
+            && events.iter().any(|event| {
+                event.kind == threadlane_core::model::EventKind::UserMessage
+                    || (event.kind == threadlane_core::model::EventKind::DecisionAnswer
+                        && event.trust == threadlane_core::model::Trust::User)
+            })
+            && review.is_none()
+            && space_lead_ask.is_none()
+            // Under a digest a normal reply still streams; a low one is held
+            // when its urgency is written.
+            && self
+                .core
+                .reply_streams_now(Some(threadlane_core::model::Urgency::Normal))
+                .await
+                .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read whether replies stream");
+                false
+            });
 
         // 8. The assignment.
         Ok(Begin::Run(Box::new(RunAssignment {
@@ -650,6 +674,7 @@ impl LocalLink {
             },
             wall_time_limit: inner.settings.wall_time_limit,
             max_turns: inner.settings.max_turns,
+            stream_reply,
         })))
     }
 

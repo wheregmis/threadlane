@@ -1535,8 +1535,10 @@ impl Desktop {
             .children(has_header.then_some(history));
         let conversation = self.state.conversation(space, project, when);
         let presence = self.state.lead_presence(space, project, when);
+        let draft = self.state.lead_draft(space, project, when);
         if conversation.is_empty()
             && presence.is_none()
+            && draft.is_none()
             && self
                 .state
                 .project_gap(space, project, Part::Conversation)
@@ -2003,6 +2005,9 @@ impl Desktop {
                 self.decision_display(self.state.present_decision(&queued, project, when), cx),
             );
         }
+        if let Some(draft) = draft {
+            lines = lines.child(self.lead_draft_message(space, project, main_chat, draft, cx));
+        }
         if let Some(presence) = presence {
             lines = lines.child(self.lead_presence_row(space, project, main_chat, presence, cx));
         }
@@ -2117,6 +2122,58 @@ impl Desktop {
                     })),
             )
             .children(side)
+            .into_any_element()
+    }
+
+    /// The reply the lead is writing, streamed as it is written (#860). It
+    /// reads like the finished message, marked as still being written, and
+    /// is replaced by that message when it arrives.
+    fn lead_draft_message(
+        &self,
+        space: &str,
+        project: &str,
+        main_chat: bool,
+        draft: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let speaker = if main_chat { "Space Lead" } else { "Lead" };
+        let (run_ink, run_tint) = Status::Running.colors(cx.theme());
+        v_flex()
+            .id("lead-draft")
+            .w_full()
+            .py(XS)
+            .gap(XS)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(SM)
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .size(rems(1.375))
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(run_tint)
+                            .child(Icon::new(AppIcon::Bot).xsmall().text_color(run_ink)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .child(speaker),
+                    )
+                    .child(div().flex_1())
+                    .child(meta("Writing…".to_owned(), cx).text_right()),
+            )
+            .child(self.prose(
+                format!("conversation-{space}-{project}-draft"),
+                space,
+                Some(project),
+                draft.to_owned(),
+                cx,
+            ))
             .into_any_element()
     }
 

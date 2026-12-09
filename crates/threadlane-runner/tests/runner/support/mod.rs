@@ -84,6 +84,7 @@ pub fn assignment(run: i64) -> RunAssignment {
         deny_rules: vec!["rm -rf".into()],
         wall_time_limit: WALL_TIME,
         max_turns: Some(40),
+        stream_reply: false,
     }
 }
 
@@ -202,6 +203,10 @@ struct CountingRun {
 impl BackendRun for CountingRun {
     async fn next_event(&mut self) -> Option<BackendEvent> {
         self.inner.next_event().await
+    }
+
+    async fn fold_in(&mut self, message: &str) -> Result<bool, BackendError> {
+        self.inner.fold_in(message).await
     }
 
     async fn stop(&mut self) -> Result<(), BackendError> {

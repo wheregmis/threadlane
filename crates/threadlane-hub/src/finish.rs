@@ -31,7 +31,7 @@ impl LocalLink {
         lease: &Lease,
         run_id: RunId,
         final_text: Option<&str>,
-    ) -> Result<RunOutcome, LinkError> {
+    ) -> Result<(RunOutcome, bool), LinkError> {
         let inner = &self.core.inner;
         let db = &inner.db;
         let lane = self.check_lease(lease).await?;
@@ -50,7 +50,7 @@ impl LocalLink {
                 },
             )
             .await?;
-            return Ok(RunOutcome::Silent);
+            return Ok((RunOutcome::Silent, false));
         }
         let dreaming = events.iter().any(crate::dreaming::is_dream);
         let silenced = db
@@ -139,6 +139,8 @@ impl LocalLink {
         )
         .await
         .map_err(link_error)?;
+        // It replied with send_message or its final text (#860).
+        let replied = outcome == RunOutcome::Sent;
         if let Some(reply) = reply {
             inner.wake.wake(WakeTarget::Dispatcher);
             if let Some(route) = reply.route {
@@ -154,7 +156,7 @@ impl LocalLink {
             inner.wake.wake(WakeTarget::Runners);
             inner.wake.wake_reviews();
         }
-        Ok(outcome)
+        Ok((outcome, replied))
     }
 
     pub(crate) async fn fail_run(

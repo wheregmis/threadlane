@@ -137,6 +137,7 @@ async fn the_request_matches_the_assignment_field_for_field() {
     assert_eq!(request.remove_builtin_tools, expected.remove_builtin_tools);
     assert_eq!(request.wall_time_limit, expected.wall_time_limit);
     assert_eq!(request.max_turns, expected.max_turns);
+    assert!(!request.stream_text, "streaming is the hub's to turn on");
     assert_eq!(request.tools, vec!["send_message".to_owned()]);
     assert_eq!(request.working_dir, lane_dir);
     assert!(lane_dir.is_dir(), "the lane directory was created");
@@ -837,4 +838,245 @@ async fn a_rejected_fail_still_releases_once() {
         h.calls().last(),
         Some(&Call::Release { lease: lease(LANE) })
     );
+}
+
+fn delta(text: &str) -> ScriptStep {
+    ScriptStep::Emit(BackendEvent::TextDelta { text: text.into() })
+}
+
+fn drafts(h: &Harness) -> Vec<String> {
+    h.calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Draft { run, text } => {
+                assert_eq!(run, RunId(11));
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_reply_is_sent_as_drafts_and_never_journaled() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Let me "))
+            .then(delta("check."))
+            .then(ScriptStep::Text("Let me check.".into()))
+            .call("toolu_1", "create_task", json!({"title": "Look"}))
+            .then(delta("The answer"))
+            .then(delta(" is 4."))
+            .then(ScriptStep::Text("The answer is 4.".into()))
+            .finish("The answer is 4."),
+    );
+
+    assert!(h.runner.work_once().await.expect("work_once"));
+
+    let request = &h.backend.scripted.received()[0];
+    assert!(request.stream_text, "the backend is asked for deltas");
+    // The first delta goes at once; one within the interval waits and is
+    // taken up by the finished block. Narration before a tool call is
+    // withdrawn. A slow machine may send a delta or two more.
+    let sent = drafts(&h);
+    let withdrawn = sent.iter().position(String::is_empty).expect("withdrawn");
+    assert_eq!(sent[0], "Let me ");
+    assert_eq!(sent[withdrawn - 1], "Let me check.");
+    assert_eq!(sent.last().map(String::as_str), Some("The answer is 4."));
+    assert!(
+        sent[withdrawn + 1..]
+            .iter()
+            .all(|text| "The answer is 4.".starts_with(text.as_str())),
+        "{sent:?}"
+    );
+    assert!(sent.len() <= 7, "coalesced: {sent:?}");
+    let journal = journal_events(&h.link);
+    assert!(
+        !journal
+            .iter()
+            .any(|event| matches!(event, BackendEvent::TextDelta { .. })),
+        "no row per delta: {journal:?}"
+    );
+    assert!(journal.contains(&BackendEvent::Text {
+        text: "The answer is 4.".into()
+    }));
+}
+
+#[tokio::test]
+async fn a_reply_sent_with_send_message_streams_and_stays_shown() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    let reply = |text: &str| {
+        ScriptStep::Emit(BackendEvent::ReplyDraft {
+            text: text.into(),
+            urgency: None,
+        })
+    };
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Let me answer."))
+            .then(reply("The ans"))
+            .then(reply("The answer is 4."))
+            .call(
+                "toolu_1",
+                "send_message",
+                json!({"text": "The answer is 4."}),
+            )
+            // What follows the call is not the reply.
+            .then(delta("Sent."))
+            .then(ScriptStep::Text("Sent.".into()))
+            .finish("Sent."),
+    );
+
+    assert!(h.runner.work_once().await.expect("work_once"));
+
+    let sent = drafts(&h);
+    assert_eq!(sent.first().map(String::as_str), Some("Let me answer."));
+    assert_eq!(sent.last().map(String::as_str), Some("The answer is 4."));
+    assert!(
+        !sent
+            .iter()
+            .any(|text| text.is_empty() || text.contains("Sent")),
+        "never withdrawn nor replaced after the call: {sent:?}"
+    );
+    assert!(
+        !journal_events(&h.link)
+            .iter()
+            .any(|event| matches!(event, BackendEvent::ReplyDraft { .. })),
+        "no row per draft"
+    );
+}
+
+#[tokio::test]
+async fn a_follow_up_folded_into_the_run_streams_its_own_reply() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    // Nothing waits before the run; a follow-up arrives during the first answer.
+    h.link.push_pending(Ok(Vec::new()));
+    h.link.push_pending(Ok(vec![event(EventKind::UserMessage)]));
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    let reply = |text: &str| {
+        ScriptStep::Emit(BackendEvent::ReplyDraft {
+            text: text.into(),
+            urgency: None,
+        })
+    };
+    h.backend.scripted.push(
+        Script::new()
+            .then(reply("First."))
+            .call("toolu_1", "send_message", json!({"text": "First."}))
+            .then(ScriptStep::TurnBoundary)
+            .then(reply("Sec"))
+            .then(reply("Second answer."))
+            .call("toolu_2", "send_message", json!({"text": "Second answer."}))
+            .finish(""),
+    );
+
+    assert!(h.runner.work_once().await.expect("work_once"));
+
+    let sent = drafts(&h);
+    let first = sent
+        .iter()
+        .position(|text| text == "First.")
+        .expect("first");
+    let second = sent
+        .iter()
+        .position(|text| text == "Second answer.")
+        .unwrap_or_else(|| panic!("the second reply streams too: {sent:?}"));
+    assert!(first < second);
+    assert!(
+        sent[first..second].iter().all(|text| !text.is_empty()),
+        "the first reply is replaced, never blanked: {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn deltas_are_dropped_when_the_reply_does_not_stream() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    h.link.push_begin(Ok(run(assignment(11))));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Hel"))
+            .then(ScriptStep::Text("Hello".into()))
+            .finish("Hello"),
+    );
+    assert!(h.runner.work_once().await.expect("work_once"));
+    assert!(drafts(&h).is_empty());
+    assert!(
+        !journal_events(&h.link)
+            .iter()
+            .any(|event| matches!(event, BackendEvent::TextDelta { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_draft_does_not_hold_up_the_end_of_the_run() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    h.link.stall_drafts();
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Hel"))
+            .then(delta("lo"))
+            .then(ScriptStep::Text("Hello".into()))
+            .finish("Hello"),
+    );
+
+    // Well within the draft's own send limit: the end does not wait for it.
+    let worked = tokio::time::timeout(Duration::from_secs(1), h.runner.work_once())
+        .await
+        .expect("the run ends while its draft is stalled");
+    assert!(worked.expect("work_once"));
+    assert!(
+        h.calls()
+            .iter()
+            .any(|call| matches!(call, Call::Complete { .. })),
+        "the reply is committed"
+    );
+    // One draft at a time: the stalled one keeps newer text waiting.
+    assert_eq!(drafts(&h), ["Hel"]);
+}
+
+#[tokio::test]
+async fn a_failing_draft_is_retried_at_the_interval_not_in_a_spin() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    h.link.fail_drafts();
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Hel"))
+            // The backend thinks while the hub stays unreachable.
+            .then(ScriptStep::Wait(Duration::from_secs(1)))
+            .then(ScriptStep::Text("Hello".into()))
+            .finish("Hello"),
+    );
+
+    let task = h.spawn_work_once();
+    eventually("the backend waits", || h.clock.sleepers() > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // About one retry per 60 ms interval; a spin would send thousands.
+    let sent = drafts(&h);
+    assert!(sent.len() >= 2, "retried: {sent:?}");
+    assert!(sent.len() <= 8, "spaced by the interval: {}", sent.len());
+    assert!(sent.iter().all(|text| text == "Hel"), "{sent:?}");
+
+    h.clock.advance(Duration::from_secs(1));
+    assert!(task.await.expect("task").expect("work_once"));
 }

@@ -53,6 +53,11 @@ pub struct LiveRun {
     /// Its latest step, if any was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_step: Option<RunStep>,
+    /// The direct reply a lead run is writing, as it stands, when the
+    /// space streams replies (#860). Never stored: the finished reply
+    /// arrives through the feed, and this ends with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_draft: Option<String>,
     /// What it did so far that shows as a card, oldest first (#859).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acts: Vec<LiveAct>,
@@ -109,6 +114,10 @@ pub enum LiveRunEvent {
     },
     /// A run ended, however it ended.
     RunEnded { run_id: RunId, ended_at: Timestamp },
+    /// The reply a lead run is writing, in full as it stands (#860). An
+    /// empty `text` withdraws it: the text was narration before a tool
+    /// call, not the reply.
+    ReplyDraft { run_id: RunId, text: String },
 }
 
 /// The answer to a live-runs request.
@@ -187,6 +196,11 @@ impl LiveRuns {
             LiveRunEvent::RunEnded { run_id, .. } => {
                 self.runs.remove(&run_id);
             }
+            LiveRunEvent::ReplyDraft { run_id, text } => {
+                if let Some(run) = self.runs.get_mut(&run_id) {
+                    run.reply_draft = Some(text).filter(|text| !text.is_empty());
+                }
+            }
         }
     }
 
@@ -218,6 +232,7 @@ mod tests {
             task_id: None,
             started_at: Timestamp::from_millis(id),
             latest_step: None,
+            reply_draft: None,
             acts: Vec::new(),
         }
     }
@@ -324,6 +339,61 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_draft_grows_is_withdrawn_and_ends_with_its_run() {
+        let mut live = LiveRuns::default();
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 0),
+            snapshot: Some(vec![run(1, 10, "api")]),
+            events: Vec::new(),
+        });
+        let draft = |text: &str| LiveRunEvent::ReplyDraft {
+            run_id: RunId(1),
+            text: text.to_owned(),
+        };
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 2),
+            snapshot: None,
+            events: vec![draft("Let me"), draft("Let me check.")],
+        });
+        assert_eq!(
+            live.lead("api").unwrap().reply_draft.as_deref(),
+            Some("Let me check.")
+        );
+        // Narration before a tool call is withdrawn.
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 3),
+            snapshot: None,
+            events: vec![draft("")],
+        });
+        assert_eq!(live.lead("api").unwrap().reply_draft, None);
+        // A draft for a run the follower does not hold changes nothing.
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 5),
+            snapshot: None,
+            events: vec![
+                draft("The answer is 4."),
+                LiveRunEvent::ReplyDraft {
+                    run_id: RunId(9),
+                    text: "stray".to_owned(),
+                },
+            ],
+        });
+        assert_eq!(
+            live.lead("api").unwrap().reply_draft.as_deref(),
+            Some("The answer is 4.")
+        );
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 6),
+            snapshot: None,
+            events: vec![LiveRunEvent::RunEnded {
+                run_id: RunId(1),
+                ended_at: Timestamp::from_millis(9),
+            }],
+        });
+        assert!(live.lead("api").is_none());
+    }
+
+    #[test]
     fn updates_round_trip_through_json() {
         let update = LiveRunUpdate {
             cursor: cursor(1, 2),
@@ -337,11 +407,17 @@ mod tests {
                     step: step("Ran tests"),
                     act: None,
                 },
+                LiveRunEvent::ReplyDraft {
+                    run_id: RunId(1),
+                    text: "Done".to_owned(),
+                },
             ],
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(json["events"][0]["event"], "run_started");
         assert_eq!(json["events"][1]["event"], "run_step");
+        assert_eq!(json["events"][2]["event"], "reply_draft");
+        assert!(json["events"][0]["run"].get("reply_draft").is_none());
         assert_eq!(
             serde_json::from_value::<LiveRunUpdate>(json).unwrap(),
             update
@@ -390,5 +466,80 @@ mod tests {
             (run_id, step.description.as_str()),
             (RunId(1), "Created T-0765: Fix login")
         );
+    }
+
+    /// The events as a client from before drafts (#860) defined them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    #[allow(
+        dead_code,
+        clippy::enum_variant_names,
+        reason = "only parsed, under the previous names"
+    )]
+    enum PreviousEvent {
+        RunStarted {
+            run: LiveRun,
+        },
+        RunStep {
+            run_id: RunId,
+            step: RunStep,
+            #[serde(default)]
+            act: Option<LiveAct>,
+        },
+        RunEnded {
+            run_id: RunId,
+            ended_at: Timestamp,
+        },
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "only parsed")]
+    struct PreviousUpdate {
+        cursor: LiveCursor,
+        #[serde(default)]
+        snapshot: Option<Vec<LiveRun>>,
+        #[serde(default)]
+        events: Vec<PreviousEvent>,
+    }
+
+    #[test]
+    fn a_client_from_before_drafts_asks_without_them_and_reads_what_it_gets() {
+        use crate::client::ClientRequest;
+        // Its request, which never named drafts, asks for none.
+        let old: ClientRequest = serde_json::from_str(r#"{"op":"live_runs","wait_ms":5}"#).unwrap();
+        assert_eq!(
+            old,
+            ClientRequest::LiveRuns {
+                after: None,
+                wait_ms: 5,
+                drafts: false
+            }
+        );
+        // A new client asking without drafts sends what an old hub expects.
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"op":"live_runs","wait_ms":5}"#
+        );
+        // What a hub sends a follower without drafts parses as before.
+        let update = LiveRunUpdate {
+            cursor: cursor(7, 2),
+            snapshot: Some(vec![run(1, 10, "api")]),
+            events: vec![LiveRunEvent::RunEnded {
+                run_id: RunId(1),
+                ended_at: Timestamp::from_millis(9),
+            }],
+        };
+        let wire = serde_json::to_string(&update).unwrap();
+        serde_json::from_str::<PreviousUpdate>(&wire).unwrap();
+        // A draft would not: hence the hub leaves it out for that client.
+        let draft = LiveRunUpdate {
+            events: vec![LiveRunEvent::ReplyDraft {
+                run_id: RunId(1),
+                text: "Hi".to_owned(),
+            }],
+            ..update
+        };
+        let wire = serde_json::to_string(&draft).unwrap();
+        assert!(serde_json::from_str::<PreviousUpdate>(&wire).is_err());
     }
 }

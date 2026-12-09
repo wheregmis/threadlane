@@ -642,7 +642,7 @@ impl InboxStore for HubDb {
         tx.commit().await
     }
 
-    async fn expire_leases(&self, now: Timestamp, ttl: Duration) -> StoreResult<Vec<LaneId>> {
+    async fn expire_leases(&self, now: Timestamp, ttl: Duration) -> StoreResult<Vec<Lease>> {
         let has_expired = query_one(
             &self.db.reader()?,
             "SELECT EXISTS(SELECT 1 FROM lanes WHERE lease_owner IS NOT NULL AND lease_expires_at <= ?1)",
@@ -654,18 +654,27 @@ impl InboxStore for HubDb {
             return Ok(Vec::new());
         }
         let tx = self.db.begin().await?;
-        let expired: Vec<LaneId> = query_all(
+        let expired: Vec<Lease> = query_all(
             tx.conn(),
-            "SELECT id FROM lanes WHERE lease_owner IS NOT NULL AND lease_expires_at <= ?1 ORDER BY id",
+            "SELECT id, lease_owner, lease_epoch, lease_expires_at FROM lanes
+             WHERE lease_owner IS NOT NULL AND lease_expires_at <= ?1 ORDER BY id",
             params![now.as_millis()],
-            |row| Cols(row).id(0),
+            |row| {
+                let c = Cols(row);
+                Ok(Lease {
+                    lane_id: c.id(0)?,
+                    machine_id: c.id(1)?,
+                    epoch: c.i64(2)?,
+                    expires_at: c.ts(3)?,
+                })
+            },
         )
         .await?;
         if expired.is_empty() {
             tx.rollback().await?;
             return Ok(expired);
         }
-        for lane_id in &expired {
+        for Lease { lane_id, .. } in &expired {
             reclaim_lane(tx.conn(), *lane_id, LeaseEnd::Expired { ttl }, now).await?;
             exec(
                 tx.conn(),

@@ -17,6 +17,7 @@ use crate::backend::NativeSession;
 use crate::ids::{DecisionId, EventId, LaneId, ProjectId, RunId, SessionId, TaskId};
 use crate::model::{
     BackendKind, Event, JournalEntry, LaneKind, Lease, MachineReport, Repository, RunOutcome,
+    Urgency,
 };
 use crate::runtime::Killed;
 use crate::time::Timestamp;
@@ -121,6 +122,10 @@ pub struct RunAssignment {
     /// The run's durable trace ID, for correlation with hub records.
     #[serde(default)]
     pub trace_id: String,
+    /// Stream the lead's direct reply to the client as it is written
+    /// (#860): the space turned it on, and pacing would not hold the reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream_reply: bool,
 }
 
 /// The head a standalone review task inspects, including PRs from forks.
@@ -300,6 +305,22 @@ pub trait HubLink: Send + Sync + fmt::Debug {
         session_id: SessionId,
         native_session_id: &str,
     ) -> Result<(), LinkError>;
+
+    /// Shows live followers the reply a lead run is writing, as it stands
+    /// (#860). Best effort and never stored: the finished reply still
+    /// arrives through the outbox. An empty `text` withdraws the draft.
+    /// `urgency` is the reply's, or `None` while it is not yet known: the
+    /// hub keeps hidden a reply pacing may hold. The default drops it, as a
+    /// hub from before streaming does.
+    async fn reply_draft(
+        &self,
+        _lease: &Lease,
+        _run_id: RunId,
+        _text: &str,
+        _urgency: Option<Urgency>,
+    ) -> Result<(), LinkError> {
+        Ok(())
+    }
 
     /// Appends mirrored backend events in order (Plan.md §4.6).
     async fn append(&self, lease: &Lease, entries: &[JournalEntry]) -> Result<(), LinkError>;

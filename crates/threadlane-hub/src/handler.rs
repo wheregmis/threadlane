@@ -35,7 +35,7 @@ use crate::error::api_error;
 use crate::gate;
 use crate::live::Since;
 use crate::tools::CLIENT_CHANNEL;
-use threadlane_core::live::{LiveCursor, LiveRun, LiveRunUpdate};
+use threadlane_core::live::{LiveCursor, LiveRun, LiveRunEvent, LiveRunUpdate};
 
 mod memory;
 mod overview;
@@ -308,7 +308,7 @@ impl ClientApi {
                 .and_then(journal_step);
             run.acts = inner.db.run_acts(run.run_id).await.map_err(api_error)?;
         }
-        inner.live.known(&runs);
+        inner.live.known(&mut runs);
         Ok(runs)
     }
 
@@ -521,6 +521,7 @@ impl HubApi for ClientApi {
         &self,
         after: Option<LiveCursor>,
         wait: Duration,
+        drafts: bool,
     ) -> Result<LiveRunUpdate, ApiError> {
         let inner = &self.core.inner;
         let clock = &inner.clock;
@@ -530,15 +531,31 @@ impl HubApi for ClientApi {
             // Mark the current position seen before reading, so an event
             // between the read and the wait is not missed.
             changes.borrow_and_update();
+            // A draft held while pacing closed since it was written must
+            // not reach a follower now, from a snapshot or the log (#860).
+            self.core.fence_drafts().await;
+            // Quiet hours starting while a draft shows must hide it from a
+            // follower already waiting, with no new event to wake it.
+            let fence_at = self.core.draft_fence_at().await;
             match inner.live.since(after) {
                 Since::Snapshot(cursor) => {
+                    let mut snapshot = self.live_snapshot().await?;
+                    if !drafts {
+                        for run in &mut snapshot {
+                            run.reply_draft = None;
+                        }
+                    }
                     return Ok(LiveRunUpdate {
                         cursor,
-                        snapshot: Some(self.live_snapshot().await?),
+                        snapshot: Some(snapshot),
                         events: Vec::new(),
                     });
                 }
-                Since::Events(cursor, events) => {
+                Since::Events(cursor, mut events) => {
+                    // A follower from before drafts could not parse one.
+                    if !drafts {
+                        events.retain(|event| !matches!(event, LiveRunEvent::ReplyDraft { .. }));
+                    }
                     if !events.is_empty() || clock.now() >= deadline {
                         return Ok(LiveRunUpdate {
                             cursor,
@@ -548,13 +565,14 @@ impl HubApi for ClientApi {
                     }
                 }
             }
+            let wake = fence_at.map_or(deadline, |at| at.min(deadline));
             tokio::select! {
                 changed = changes.changed() => {
                     if changed.is_err() {
-                        clock.sleep_until(deadline).await;
+                        clock.sleep_until(wake).await;
                     }
                 }
-                () = clock.sleep_until(deadline) => {}
+                () = clock.sleep_until(wake) => {}
             }
         }
     }
@@ -1094,6 +1112,8 @@ impl HubApi for ClientApi {
                 let _dispatch = inner.dispatch.lock().await;
                 db.set_pacing(&pacing).await.map_err(api_error)?;
                 inner.wake.wake(WakeTarget::Dispatcher);
+                // A reply the new pacing holds stops showing now (#860).
+                self.core.fence_drafts().await;
                 Ok(OrgReply::Pacing { pacing })
             }
             OrgRequest::TaskArchiving => Ok(OrgReply::TaskArchiving {
@@ -1115,6 +1135,15 @@ impl HubApi for ClientApi {
                     .await
                     .map_err(|error| ApiError::Internal(error.to_string()))?;
                 Ok(OrgReply::TaskArchiving { days })
+            }
+            OrgRequest::ReplyStreaming => Ok(OrgReply::ReplyStreaming {
+                on: db.stream_replies().await.map_err(api_error)?,
+            }),
+            OrgRequest::SetReplyStreaming { on } => {
+                db.set_stream_replies(on).await.map_err(api_error)?;
+                // Turned off, what shows is withdrawn now (#860).
+                self.core.fence_drafts().await;
+                Ok(OrgReply::ReplyStreaming { on })
             }
             OrgRequest::Stop {
                 target,

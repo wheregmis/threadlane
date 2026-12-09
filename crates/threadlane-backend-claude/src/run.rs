@@ -61,6 +61,8 @@ pub(crate) struct Launch {
     /// Load the user's own Claude settings: only a run with bound personal skills needs them.
     pub(crate) user_settings: bool,
     pub(crate) single_use: bool,
+    /// Ask claude for partial messages, read as text deltas (#860).
+    pub(crate) stream_text: bool,
 }
 
 impl Launch {
@@ -123,6 +125,9 @@ impl Launch {
         }
         if let Some(max_turns) = self.max_turns {
             args.extend(["--max-turns".into(), max_turns.to_string().into()]);
+        }
+        if self.stream_text {
+            args.push("--include-partial-messages".into());
         }
         args
     }
@@ -554,6 +559,7 @@ mod tests {
             max_turns: None,
             user_settings: false,
             single_use: false,
+            stream_text: false,
         }
     }
 
@@ -610,6 +616,22 @@ mod tests {
         let args = launch.args(&NativeSession::Resume { id: "abc".into() });
         assert!(!args.contains(&OsString::from("--setting-sources")));
         assert!(args.contains(&OsString::from("--strict-mcp-config")));
+    }
+
+    #[test]
+    fn a_streamed_reply_asks_for_partial_messages_after_the_list_flags() {
+        let plain = launch().args(&NativeSession::Resume { id: "abc".into() });
+        assert!(!plain.contains(&OsString::from("--include-partial-messages")));
+        let launch = Launch {
+            stream_text: true,
+            deny_rules: vec!["Bash(git push".to_owned()],
+            ..launch()
+        };
+        let args = launch.args(&NativeSession::Resume { id: "abc".into() });
+        assert_eq!(
+            args.last(),
+            Some(&OsString::from("--include-partial-messages"))
+        );
     }
 
     #[test]

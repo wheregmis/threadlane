@@ -1023,6 +1023,12 @@ impl Desktop {
                 self.state
                     .lead_polls_fast(space, project, now)
                     .hash(&mut hasher);
+                // A sent draft lingering for its message goes after DRAFT_LINGER.
+                let when = When { now, ..self.when() };
+                self.state
+                    .lead_draft(space, project, &when)
+                    .is_some()
+                    .hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -1116,7 +1122,8 @@ impl Desktop {
                         let api = core.read().await.space_api(&named).map_err(|error| {
                             threadlane_core::client::ApiError::Unreachable(error.to_string())
                         })?;
-                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT).await
+                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT, true)
+                            .await
                     })
                     .await
                     .unwrap_or_else(|error| {
@@ -1619,16 +1626,18 @@ impl Desktop {
                 self.run(
                     async move {
                         let core = core.read().await;
-                        let (pacing, metrics, archiving) = tokio::join!(
+                        let (pacing, metrics, archiving, streaming) = tokio::join!(
                             core.pacing(Some(&scope)),
                             load_metrics(&core, &scope),
-                            core.task_archiving(Some(&scope))
+                            core.task_archiving(Some(&scope)),
+                            core.reply_streaming(Some(&scope))
                         );
-                        (scope, pacing, metrics, archiving)
+                        (scope, pacing, metrics, (archiving, streaming))
                     },
-                    |this, (space, pacing, metrics, archiving), _| {
+                    |this, (space, pacing, metrics, (archiving, streaming)), _| {
                         this.state.apply_pacing(space.clone(), pacing);
                         this.state.apply_task_archiving(space.clone(), archiving);
+                        this.state.apply_reply_streaming(space.clone(), streaming);
                         this.state.apply_metrics(space, metrics);
                     },
                     cx,

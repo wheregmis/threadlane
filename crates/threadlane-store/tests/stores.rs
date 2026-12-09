@@ -861,7 +861,12 @@ async fn expired_leases_return_claimed_events_and_abandon_runs() {
         .unwrap();
     assert!(hub.expire_leases(T0, LEASE_TTL).await.unwrap().is_empty());
     assert_eq!(
-        hub.expire_leases(T0 + LEASE_TTL, LEASE_TTL).await.unwrap(),
+        hub.expire_leases(T0 + LEASE_TTL, LEASE_TTL)
+            .await
+            .unwrap()
+            .iter()
+            .map(|lease| lease.lane_id)
+            .collect::<Vec<_>>(),
         vec![lane]
     );
     assert_eq!(

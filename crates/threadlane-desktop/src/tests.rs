@@ -59,6 +59,8 @@ struct FakeHub {
     pacing: Mutex<Pacing>,
     /// Days after which finished tasks are archived; 30 until set.
     archive_days: Mutex<Option<u32>>,
+    /// Whether the Lead's replies stream (#860).
+    stream_replies: Mutex<bool>,
     held: Mutex<Option<HeldResults>>,
     lead_runs: Mutex<Vec<LeadRun>>,
     task_runs: Mutex<Vec<RunSummary>>,
@@ -257,6 +259,13 @@ impl HubApi for FakeHub {
             OrgRequest::SetTaskArchiving { days } => {
                 *self.archive_days.lock().unwrap() = Some(days);
                 Ok(OrgReply::TaskArchiving { days })
+            }
+            OrgRequest::ReplyStreaming => Ok(OrgReply::ReplyStreaming {
+                on: *self.stream_replies.lock().unwrap(),
+            }),
+            OrgRequest::SetReplyStreaming { on } => {
+                *self.stream_replies.lock().unwrap() = on;
+                Ok(OrgReply::ReplyStreaming { on })
             }
             OrgRequest::Stop { target, .. } => {
                 self.stopped.lock().unwrap().push(target);
@@ -10979,6 +10988,7 @@ mod live_status {
             task_id: None,
             started_at: Timestamp::from_millis(started),
             latest_step: None,
+            reply_draft: None,
             acts: Vec::new(),
         }
     }
@@ -11105,7 +11115,7 @@ mod live_status {
         let answer = core
             .space_api("work")
             .unwrap()
-            .live_runs(None, Duration::ZERO)
+            .live_runs(None, Duration::ZERO, true)
             .await;
         assert!(matches!(answer, Err(ApiError::Invalid(_))));
         assert_eq!(
@@ -11207,6 +11217,225 @@ mod live_status {
             Some(Timestamp::from_millis(99_000))
         );
     }
+
+    fn draft(run: i64, text: &str) -> LiveRunEvent {
+        LiveRunEvent::ReplyDraft {
+            run_id: RunId(run),
+            text: text.to_owned(),
+        }
+    }
+
+    fn at(millis: i64) -> When {
+        When {
+            now: Timestamp::from_millis(millis),
+            offset_minutes: 0,
+        }
+    }
+
+    fn reply_from(seq: i64, run: i64, text: &str) -> SpaceFeedItem {
+        let mut item = feed_item(seq, OutboxKind::Message, json!({ "text": text }), 101_000);
+        item.message.run_id = Some(RunId(run));
+        SpaceFeedItem {
+            space: "work".to_owned(),
+            item,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_grows_then_its_message_replaces_it() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs("work", update(7, 0, Some(Vec::new()), Vec::new()), now);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                3,
+                None,
+                vec![
+                    LiveRunEvent::RunStarted {
+                        run: lead_run(1, "api", 100_000),
+                    },
+                    draft(1, "The ans"),
+                    draft(1, "The answer is 4."),
+                ],
+            ),
+            now,
+        );
+        assert_eq!(
+            state.lead_draft("work", "api", &at(100_000)),
+            Some("The answer is 4.")
+        );
+        // The run ends having sent it: the draft stays until the message.
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                4,
+                None,
+                vec![LiveRunEvent::RunEnded {
+                    run_id: RunId(1),
+                    ended_at: now,
+                }],
+            ),
+            now,
+        );
+        assert_eq!(
+            state.lead_draft("work", "api", &at(101_000)),
+            Some("The answer is 4.")
+        );
+        // A message from another run leaves it; its own replaces it.
+        state.receive(reply_from(40, 9, "other"));
+        assert!(state.lead_draft("work", "api", &at(101_000)).is_some());
+        state.receive(reply_from(41, 1, "The answer is 4."));
+        assert_eq!(state.lead_draft("work", "api", &at(101_000)), None);
+    }
+
+    #[tokio::test]
+    async fn a_second_reply_of_the_same_run_streams_after_the_first_arrives() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs("work", update(7, 0, Some(Vec::new()), Vec::new()), now);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                2,
+                None,
+                vec![
+                    LiveRunEvent::RunStarted {
+                        run: lead_run(1, "api", 100_000),
+                    },
+                    draft(1, "First."),
+                ],
+            ),
+            now,
+        );
+        // The first reply arrives while the run, given a follow-up, writes
+        // the second.
+        state.apply_live_runs("work", update(7, 3, None, vec![draft(1, "Sec")]), now);
+        state.receive(reply_from(41, 1, "First."));
+        assert_eq!(
+            state.lead_draft("work", "api", &at(101_000)),
+            Some("Sec"),
+            "not the reply that arrived"
+        );
+        state.apply_live_runs(
+            "work",
+            update(7, 4, None, vec![draft(1, "Second answer.")]),
+            now,
+        );
+        assert_eq!(
+            state.lead_draft("work", "api", &at(101_000)),
+            Some("Second answer.")
+        );
+        // The first reply's draft, replayed, does not come back.
+        state.apply_live_runs("work", update(7, 5, None, vec![draft(1, "First.")]), now);
+        assert_eq!(state.lead_draft("work", "api", &at(101_000)), None);
+        state.receive(reply_from(42, 1, "Second answer."));
+        assert_eq!(state.lead_draft("work", "api", &at(101_000)), None);
+    }
+
+    #[tokio::test]
+    async fn a_sent_draft_whose_message_never_comes_goes_after_the_linger() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs(
+            "work",
+            update(7, 0, Some(vec![lead_run(1, "api", 99_000)]), Vec::new()),
+            now,
+        );
+        state.apply_live_runs("work", update(7, 1, None, vec![draft(1, "Hi")]), now);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                2,
+                None,
+                vec![LiveRunEvent::RunEnded {
+                    run_id: RunId(1),
+                    ended_at: now,
+                }],
+            ),
+            now,
+        );
+        let linger = i64::try_from(DRAFT_LINGER.as_millis()).unwrap();
+        assert!(
+            state
+                .lead_draft("work", "api", &at(100_000 + linger - 1))
+                .is_some()
+        );
+        assert_eq!(state.lead_draft("work", "api", &at(100_000 + linger)), None);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_draft_disappears_at_once_even_as_its_run_ends() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs(
+            "work",
+            update(7, 0, Some(vec![lead_run(1, "api", 99_000)]), Vec::new()),
+            now,
+        );
+        state.apply_live_runs("work", update(7, 1, None, vec![draft(1, "Let me")]), now);
+        // Narration before a tool call is withdrawn while the run goes on.
+        state.apply_live_runs("work", update(7, 2, None, vec![draft(1, "")]), now);
+        assert_eq!(state.lead_draft("work", "api", &at(100_000)), None);
+        assert!(state.project("work", "api").unwrap().lead.is_some());
+        // Retracted (stay_silent, a stop) in the same answer as the end.
+        state.apply_live_runs("work", update(7, 3, None, vec![draft(1, "Half")]), now);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                5,
+                None,
+                vec![
+                    draft(1, ""),
+                    LiveRunEvent::RunEnded {
+                        run_id: RunId(1),
+                        ended_at: now,
+                    },
+                ],
+            ),
+            now,
+        );
+        assert_eq!(state.lead_draft("work", "api", &at(100_000)), None);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_shows_the_current_draft_and_drops_an_ended_one() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        let mut writing = lead_run(1, "api", 99_000);
+        writing.reply_draft = Some("Half way".to_owned());
+        state.apply_live_runs("work", update(7, 0, Some(vec![writing]), Vec::new()), now);
+        assert_eq!(
+            state.lead_draft("work", "api", &at(100_000)),
+            Some("Half way"),
+            "a follower joining mid-reply sees it"
+        );
+        // The connection drops; the run ends meanwhile; a fresh snapshot
+        // cannot say whether it was sent, so the draft goes.
+        assert_eq!(
+            state.apply_live_runs("work", Err(ApiError::Unreachable("gone".to_owned())), now),
+            LiveNext::Backoff
+        );
+        state.apply_live_runs("work", update(8, 0, Some(Vec::new()), Vec::new()), now);
+        assert_eq!(state.lead_draft("work", "api", &at(100_000)), None);
+    }
+
+    #[tokio::test]
+    async fn the_reply_streaming_setting_loads_and_saves() {
+        let (work, _dir, core, mut state) = loaded().await;
+        assert_eq!(state.reply_streaming("work"), Err("Loading…"));
+        state.apply_reply_streaming("work".to_owned(), core.reply_streaming(Some("work")).await);
+        assert_eq!(state.reply_streaming("work"), Ok(false), "off by default");
+        let on = core.set_reply_streaming(Some("work"), true).await;
+        assert!(*work.stream_replies.lock().unwrap());
+        state.apply_reply_streaming("work".to_owned(), on);
+        assert_eq!(state.reply_streaming("work"), Ok(true));
+    }
 }
 
 mod live_cards {
@@ -11235,6 +11464,7 @@ mod live_cards {
             task_id: task_id.map(TaskId),
             started_at: Timestamp::from_millis(3_000),
             latest_step: None,
+            reply_draft: None,
             acts,
         }
     }

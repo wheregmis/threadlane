@@ -492,6 +492,35 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Turns streaming of the Lead's replies in `space` on or off (#860).
+    pub(crate) fn set_reply_streaming(&mut self, space: String, on: bool, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let set = core
+                    .read()
+                    .await
+                    .set_reply_streaming(Some(&space), on)
+                    .await;
+                (space, set)
+            },
+            |this, (space, set), cx| match set {
+                Ok(on) => {
+                    this.state.apply_reply_streaming(space.clone(), Ok(on));
+                    this.state.report(Activity::Done(if on {
+                        format!("{space} streams the lead's replies as they are written.")
+                    } else {
+                        format!("{space} shows the lead's replies when they are finished.")
+                    }));
+                    cx.notify();
+                }
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Gives queued task `task` of `space` to `agent`.
     pub(crate) fn reassign_task(
         &mut self,
