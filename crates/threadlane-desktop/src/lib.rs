@@ -2365,6 +2365,7 @@ impl AppState {
     pub fn space_removed(&mut self, name: &str) {
         self.unpairing = None;
         self.forgotten.insert(name.to_owned());
+        self.live.remove(name);
         self.new_home_replies.remove(name);
         self.spaces.retain(|space| space.name != name);
         self.queue.retain(|queued| queued.space != name);

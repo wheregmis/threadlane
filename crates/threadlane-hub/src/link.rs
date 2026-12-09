@@ -10,7 +10,9 @@ use threadlane_core::model::{
     BackendKind, Event, JournalEntry, Lane, Lease, MachineReport, RunOutcome,
 };
 use threadlane_core::runtime::{WakeTarget, Waker};
-use threadlane_core::store::{InboxStore, MachineStore, SessionStore, StoreError, TaskStore};
+use threadlane_core::store::{
+    DecisionStore, InboxStore, MachineStore, SessionStore, StoreError, TaskStore,
+};
 use threadlane_core::time::Timestamp;
 use threadlane_core::tools::ToolError;
 
@@ -334,7 +336,21 @@ impl HubLink for LocalLink {
         decision: DecisionId,
         outcome: &Json,
     ) -> Result<(), LinkError> {
-        LocalLink::finish_perform(self, lease, run_id, decision, outcome).await
+        LocalLink::finish_perform(self, lease, run_id, decision, outcome).await?;
+        // An approved call performed now acts as the call itself would have.
+        if outcome.get("performed") == Some(&Json::Bool(true)) {
+            match self.core.inner.db.decision(decision).await {
+                Ok(Some(asked)) => {
+                    self.announce_act(run_id, &asked.tool, &Ok(outcome.clone()))
+                        .await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, %decision, "could not read a performed decision")
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn fail(

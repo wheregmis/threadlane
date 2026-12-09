@@ -36,6 +36,9 @@ pub(crate) struct LiveFollow {
     unsupported_at: Option<Timestamp>,
     /// Acts pushed since the app last took them (#859), oldest first.
     acts: Vec<LiveAct>,
+    /// When the app first saw each task a run created, so its card keeps
+    /// its place while the run steps on.
+    first_seen: HashMap<TaskId, Timestamp>,
 }
 
 /// What the follower of a space does after an answer.
@@ -83,6 +86,10 @@ impl AppState {
         answer: Result<LiveRunUpdate, ApiError>,
         now: Timestamp,
     ) -> LiveNext {
+        // An answer for a space unpaired meanwhile must not bring it back.
+        if self.forgotten.contains(space) {
+            return LiveNext::Unsupported;
+        }
         let follow = self.live.entry(space.to_owned()).or_default();
         let update = match answer {
             Ok(update) => update,
@@ -125,6 +132,19 @@ impl AppState {
         follow.connected = true;
         follow.unsupported_at = None;
         follow.acts.extend(acts);
+        let created: Vec<TaskId> = follow
+            .runs
+            .runs()
+            .flat_map(|run| &run.acts)
+            .filter_map(|act| match act {
+                LiveAct::TaskCreated { task_id, .. } => Some(*task_id),
+                _ => None,
+            })
+            .collect();
+        follow.first_seen.retain(|task, _| created.contains(task));
+        for task in created {
+            follow.first_seen.entry(task).or_insert(now);
+        }
         self.take_live_leads(space, &started);
         LiveNext::Follow
     }
@@ -154,26 +174,35 @@ impl AppState {
             .and_then(|run| run.latest_step.as_ref())
     }
 
-    /// The tasks `project`'s active lead run created, as pushed live, with
-    /// when it last stepped (#859).
+    /// The tasks `project`'s active lead run created, as pushed live, each
+    /// with when the app first saw it (#859).
     pub(crate) fn live_created_tasks(
         &self,
         space: &str,
         project: &str,
     ) -> Vec<(Timestamp, TaskId, String, String)> {
-        self.live_runs_in(space)
+        let Some(follow) = self.live.get(space).filter(|follow| follow.connected) else {
+            return Vec::new();
+        };
+        follow
+            .runs
+            .runs()
             .filter(|run| run.lane_kind == LaneKind::Lead && run.project == project)
             .flat_map(|run| {
-                let at = run
-                    .latest_step
-                    .as_ref()
-                    .map_or(run.started_at, |step| step.at.max(run.started_at));
                 run.acts.iter().filter_map(move |act| match act {
                     LiveAct::TaskCreated {
                         task_id,
                         title,
                         agent,
-                    } => Some((at, *task_id, title.clone(), agent.clone())),
+                    } => {
+                        let at = follow
+                            .first_seen
+                            .get(task_id)
+                            .copied()
+                            .unwrap_or(run.started_at)
+                            .max(run.started_at);
+                        Some((at, *task_id, title.clone(), agent.clone()))
+                    }
                     _ => None,
                 })
             })

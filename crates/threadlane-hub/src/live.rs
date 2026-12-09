@@ -164,12 +164,8 @@ impl LiveLog {
         let mut state = self.lock();
         for run in runs {
             state.lanes.entry(run.lane_id).or_insert(run.run_id);
-            let seen = state.acts.entry(run.run_id).or_default();
-            for act in &run.acts {
-                if !seen.contains(act) {
-                    seen.push(act.clone());
-                }
-            }
+            // Its acts stay out of the sent set: one follower's snapshot must
+            // not keep an act from the others, who follow the log.
         }
     }
 
@@ -340,11 +336,12 @@ mod tests {
                 act: Some(act.clone()),
             }]
         );
-        // A run a snapshot found with the act already is not told it again.
+        // A snapshot that already held the act does not keep it from the
+        // followers of the log.
         let mut known = run(2, 11);
         known.acts.push(act.clone());
         log.known(&[known]);
         log.acted(RunId(2), act, at(4));
-        assert_eq!(log.lock().seq, 2);
+        assert_eq!(log.lock().seq, 3);
     }
 }
