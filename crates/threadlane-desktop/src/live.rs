@@ -1,0 +1,188 @@
+//! Following each space's live run-status channel (#857), so the Lead chat
+//! row changes as soon as a run starts, steps or ends instead of on the
+//! next poll. A hub from before the channel answers that it does not offer
+//! it; the app then keeps the stage-1 fast poll for that space and asks
+//! again after [`LIVE_RETRY_UNSUPPORTED`], in case the hub was updated.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use threadlane_core::client::{ApiError, ProjectLeadStatus};
+use threadlane_core::live::{LiveCursor, LiveRunEvent, LiveRunUpdate, LiveRuns};
+use threadlane_core::model::LaneKind;
+use threadlane_core::time::Timestamp;
+
+use crate::{Answer, AppState, Part};
+
+/// How long one live-status request waits for a change.
+pub const LIVE_WAIT: Duration = Duration::from_secs(25);
+
+/// How long the app waits before reconnecting after a live-status request
+/// failed.
+pub const LIVE_BACKOFF: Duration = Duration::from_secs(2);
+
+/// How long the app keeps polling a hub that does not offer live status
+/// before asking it again.
+pub const LIVE_RETRY_UNSUPPORTED: Duration = Duration::from_secs(300);
+
+/// One space's live follower.
+#[derive(Debug, Default)]
+pub(crate) struct LiveFollow {
+    runs: LiveRuns,
+    /// The last request answered, so the lead status comes from it.
+    connected: bool,
+    /// When the hub said it does not offer live status.
+    unsupported_at: Option<Timestamp>,
+}
+
+/// What the follower of a space does after an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveNext {
+    /// Ask again now.
+    Follow,
+    /// Wait [`LIVE_BACKOFF`], then ask again for a snapshot.
+    Backoff,
+    /// The hub does not offer it: stop and keep polling.
+    Unsupported,
+}
+
+impl AppState {
+    /// The cursor the follower of `space` asks with next; `None` asks for a
+    /// snapshot.
+    #[must_use]
+    pub fn live_cursor(&self, space: &str) -> Option<LiveCursor> {
+        self.live.get(space).and_then(|follow| follow.runs.cursor())
+    }
+
+    /// Whether the app should follow `space`'s live status now: always,
+    /// except for [`LIVE_RETRY_UNSUPPORTED`] after its hub said it does not
+    /// offer it.
+    #[must_use]
+    pub fn live_wanted(&self, space: &str, now: Timestamp) -> bool {
+        self.live
+            .get(space)
+            .and_then(|follow| follow.unsupported_at)
+            .is_none_or(|at| now.saturating_since(at) >= LIVE_RETRY_UNSUPPORTED)
+    }
+
+    /// Whether `space`'s lead status currently comes from its live channel,
+    /// so it needs no fast poll.
+    #[must_use]
+    pub fn lead_is_live(&self, space: &str) -> bool {
+        self.live.get(space).is_some_and(|follow| follow.connected)
+    }
+
+    /// Takes the answer to a live-status request for `space` and says what
+    /// its follower does next.
+    pub fn apply_live_runs(
+        &mut self,
+        space: &str,
+        answer: Result<LiveRunUpdate, ApiError>,
+        now: Timestamp,
+    ) -> LiveNext {
+        let follow = self.live.entry(space.to_owned()).or_default();
+        let update = match answer {
+            Ok(update) => update,
+            // A hub from before the channel cannot parse the request.
+            Err(ApiError::Invalid(_)) => {
+                follow.connected = false;
+                follow.unsupported_at = Some(now);
+                return LiveNext::Unsupported;
+            }
+            Err(_) => {
+                follow.connected = false;
+                follow.runs.reset();
+                return LiveNext::Backoff;
+            }
+        };
+        let started: Vec<String> = update
+            .snapshot
+            .iter()
+            .flatten()
+            .chain(update.events.iter().filter_map(|event| match event {
+                LiveRunEvent::RunStarted { run } => Some(run),
+                _ => None,
+            }))
+            .filter(|run| run.lane_kind == LaneKind::Lead)
+            .map(|run| run.project.clone())
+            .collect();
+        if !follow.runs.apply(update) {
+            // An answer out of step: start over from a snapshot.
+            follow.runs.reset();
+            return LiveNext::Follow;
+        }
+        follow.connected = true;
+        follow.unsupported_at = None;
+        self.take_live_leads(space, &started);
+        LiveNext::Follow
+    }
+
+    /// Sets every project's lead status in `space` from its live follower.
+    /// A lead that started answers a message you were waiting on, even if
+    /// its run already ended.
+    fn take_live_leads(&mut self, space: &str, started: &[String]) {
+        let Some(follow) = self.live.get(space) else {
+            return;
+        };
+        let running: HashMap<String, (Timestamp, Option<threadlane_core::client::RunStep>)> =
+            follow
+                .runs
+                .runs()
+                .filter(|run| run.lane_kind == LaneKind::Lead)
+                .map(|run| {
+                    (
+                        run.project.clone(),
+                        (run.started_at, run.latest_step.clone()),
+                    )
+                })
+                .collect();
+        let mut projects: Vec<String> = self
+            .projects
+            .keys()
+            .filter(|(known, _)| known == space)
+            .map(|(_, project)| project.clone())
+            .collect();
+        projects.extend(
+            running
+                .keys()
+                .filter(|project| !self.project_absent(space, project))
+                .cloned(),
+        );
+        projects.sort();
+        projects.dedup();
+        for project in projects {
+            let (since, step) = running
+                .get(&project)
+                .cloned()
+                .map_or((None, None), |(since, step)| (Some(since), step));
+            let view = self
+                .projects
+                .entry((space.to_owned(), project.clone()))
+                .or_default();
+            if started.contains(&project) {
+                view.awaiting = None;
+            }
+            if view.lead == since && view.lead_step == step {
+                continue;
+            }
+            view.answers.insert(Part::Lead, Answer::Answered);
+            // Newer than any refresh that started before it.
+            self.lead_polls += 1;
+            view.lead_reads = self.lead_polls;
+            let stopped = since.is_none() && view.stopped;
+            view.take_lead(ProjectLeadStatus {
+                project,
+                running_since: since,
+                stopped,
+                latest_step: step,
+            });
+        }
+        if let Some(known) = self.spaces.iter_mut().find(|known| known.name == space) {
+            known.leads = running
+                .iter()
+                .map(|(project, (since, _))| (project.clone(), *since))
+                .collect();
+            known.leads.sort();
+        }
+    }
+}

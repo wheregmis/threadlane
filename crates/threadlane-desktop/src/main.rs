@@ -467,6 +467,8 @@ struct Desktop {
     project_load_pending: Option<PendingProjectLoad>,
     /// A lead status read the open conversation asked for between refreshes.
     lead_poll: LeadPollSlot<(Task<()>, tokio::task::AbortHandle)>,
+    /// One live run-status follower per space (#857), by space name.
+    live: HashMap<String, Task<()>>,
     keyboard_focus: FocusHandle,
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
@@ -805,7 +807,13 @@ impl Desktop {
                 cx.background_executor()
                     .timer(threadlane_desktop::LEAD_POLL_EVERY)
                     .await;
-                if this.update(cx, |this, cx| this.poll_lead(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        this.follow_live(cx);
+                        this.poll_lead(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -871,6 +879,7 @@ impl Desktop {
             project_load: None,
             project_load_pending: None,
             lead_poll: LeadPollSlot::default(),
+            live: HashMap::new(),
             keyboard_focus,
             sidebar_collapsed,
             sidebar_width,
@@ -1057,6 +1066,77 @@ impl Desktop {
             }
         })
         .detach();
+    }
+
+    /// Starts a live run-status follower (#857) for each space that has
+    /// none and wants one, and drops followers of spaces no longer paired.
+    fn follow_live(&mut self, cx: &mut Context<Self>) {
+        let now = SystemClock.now();
+        let spaces: Vec<String> = self
+            .state
+            .spaces()
+            .iter()
+            .map(|space| space.name.clone())
+            .collect();
+        self.live.retain(|space, _| spaces.contains(space));
+        for space in spaces {
+            if self.live.contains_key(&space) || !self.state.live_wanted(&space, now) {
+                continue;
+            }
+            let task = self.follow_space(space.clone(), cx);
+            self.live.insert(space, task);
+        }
+    }
+
+    /// Follows `space`'s live run status until its hub says it does not
+    /// offer it; the app then polls, and asks again later.
+    fn follow_space(&self, space: String, cx: &mut Context<Self>) -> Task<()> {
+        let core = Arc::clone(&self.core);
+        let tokio = self.tokio.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(cursor) = this.read_with(cx, |this, _| this.state.live_cursor(&space))
+                else {
+                    return;
+                };
+                let (core, named) = (Arc::clone(&core), space.clone());
+                let answer = tokio
+                    .spawn(async move {
+                        // Hold the client only to find the hub, not during the wait.
+                        let api = core.read().await.space_api(&named).map_err(|error| {
+                            threadlane_core::client::ApiError::Unreachable(error.to_string())
+                        })?;
+                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT).await
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(threadlane_core::client::ApiError::Internal(
+                            error.to_string(),
+                        ))
+                    });
+                let Ok(next) = this.update(cx, |this, cx| {
+                    let next = this
+                        .state
+                        .apply_live_runs(&space, answer, SystemClock.now());
+                    if next == threadlane_desktop::LiveNext::Unsupported {
+                        this.live.remove(&space);
+                    }
+                    cx.notify();
+                    next
+                }) else {
+                    return;
+                };
+                match next {
+                    threadlane_desktop::LiveNext::Follow => {}
+                    threadlane_desktop::LiveNext::Backoff => {
+                        cx.background_executor()
+                            .timer(threadlane_desktop::LIVE_BACKOFF)
+                            .await;
+                    }
+                    threadlane_desktop::LiveNext::Unsupported => return,
+                }
+            }
+        })
     }
 
     /// Asks after the open conversation's lead while it works or a message

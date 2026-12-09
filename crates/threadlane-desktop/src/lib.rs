@@ -42,6 +42,7 @@ mod decision_record;
 mod dreaming;
 mod edges;
 mod graph;
+mod live;
 mod machines;
 mod memory;
 mod mention;
@@ -80,6 +81,7 @@ pub use graph::{
     SpaceTasksViewMode, TOPO_NODE_H, TOPO_NODE_W, TaskDag, TeamViewMode, TopologyGraph,
     TopologyNode, TopologyNodeKind, build_task_dag,
 };
+pub use live::{LIVE_BACKOFF, LIVE_RETRY_UNSUPPORTED, LIVE_WAIT, LiveNext};
 pub use machines::{
     MachineDetail, MachineHistory, MachineRow, MachineRun, MachineUsage, ProviderUsage,
     USAGE_STALE_AFTER, UsageSource, load_machine_history, login_hint, machine_row, provider_name,
@@ -1426,6 +1428,8 @@ pub struct AppState {
     /// How many lead status reads between refreshes answered, across all
     /// projects; each project keeps the count after its own last read.
     lead_polls: u64,
+    /// Each space's live run-status follower (#857).
+    live: HashMap<String, live::LiveFollow>,
     machine_history: HashMap<String, Result<Vec<MachineRun>, String>>,
     queue: Vec<Queued>,
     decision_keys: decision_keys::DecisionKeys,
@@ -3467,9 +3471,14 @@ impl AppState {
     /// Whether the app should ask after `project`'s lead every
     /// [`LEAD_POLL_EVERY`] rather than wait for the next full refresh: its
     /// lead is working, or you sent its idle lead a message less than
-    /// [`AWAIT_LEAD_FOR`] ago and no run has picked it up yet.
+    /// [`AWAIT_LEAD_FOR`] ago and no run has picked it up yet. Never while
+    /// the space's live status is connected.
     #[must_use]
     pub fn lead_polls_fast(&self, space: &str, project: &str, now: Timestamp) -> bool {
+        // Live status pushes every change; polling is the fallback (#857).
+        if self.lead_is_live(space) {
+            return false;
+        }
         self.project(space, project).is_some_and(|view| {
             view.lead.is_some()
                 || view

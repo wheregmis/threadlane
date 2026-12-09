@@ -77,6 +77,9 @@ pub(crate) struct Inner {
     // shortcut: in memory, so a hub restart resends it once per session, and a run that
     // never reaches the backend still counts as sent; keep it in the database if either costs.
     pub(crate) sent_preferences: Arc<tokio::sync::Mutex<HashMap<SessionId, String>>>,
+    /// Run starts, steps and ends for the live run-status channel (#857);
+    /// in memory only.
+    pub(crate) live: Arc<crate::live::LiveLog>,
 }
 
 /// How the hub reads the free bytes on the disk holding a path: the file
@@ -176,6 +179,7 @@ impl HubCore {
                 pull_status: Arc::default(),
                 pull_files: Arc::default(),
                 sent_preferences: Arc::default(),
+                live: Arc::default(),
                 backends: Vec::new(),
             }),
         };
@@ -656,6 +660,9 @@ impl HubCore {
         ));
         if let Err(error) = self.inner.db.mark_remote_workers_offline(cutoff).await {
             tracing::warn!(%error, "could not update remote worker status");
+        }
+        for lane in &expired {
+            self.inner.live.lane_ended(*lane, now);
         }
         // Release already committed above. Wake runners before optional maintenance.
         if !expired.is_empty() {

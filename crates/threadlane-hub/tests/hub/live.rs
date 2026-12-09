@@ -1,0 +1,207 @@
+//! The live run-status channel (#857): run starts, steps and ends pushed
+//! over a long poll, kept in memory only, with a snapshot on reconnect.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use threadlane_core::client::HubApi;
+use threadlane_core::live::{LiveCursor, LiveRunEvent, LiveRunUpdate, LiveRuns};
+use threadlane_core::model::{JournalEntry, LaneKind};
+use threadlane_core::runtime::NoHooks;
+use threadlane_core::time::Clock;
+use threadlane_hub::HubSettings;
+
+use crate::common::{TestHub, begin, eventually};
+
+async fn live(api: &Arc<dyn HubApi>, after: Option<LiveCursor>) -> LiveRunUpdate {
+    api.live_runs(after, Duration::ZERO).await.unwrap()
+}
+
+fn entry(
+    run: threadlane_core::ids::RunId,
+    seq: i64,
+    hub: &TestHub,
+    entry: serde_json::Value,
+) -> JournalEntry {
+    JournalEntry {
+        run_id: run,
+        seq,
+        at: hub.clock.now(),
+        entry,
+    }
+}
+
+#[tokio::test]
+async fn a_follower_sees_a_lead_start_step_and_end_in_order() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let mut follower = LiveRuns::default();
+    let first = live(&hub.api, None).await;
+    assert_eq!(first.snapshot, Some(Vec::new()), "nothing runs yet");
+    assert!(follower.apply(first));
+
+    hub.send("m-1", "Check the code").await;
+    let (lease, run) = begin(&*hub.link).await;
+    hub.link
+        .append(
+            &lease,
+            &[
+                entry(run.run_id, 1, &hub, json!({"type": "thinking"})),
+                entry(
+                    run.run_id,
+                    2,
+                    &hub,
+                    json!({"type": "tool_use", "name": "list_tasks", "input": {}}),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+
+    let update = live(&hub.api, follower.cursor()).await;
+    assert!(update.snapshot.is_none(), "events, not a snapshot");
+    let kinds: Vec<_> = update
+        .events
+        .iter()
+        .map(|event| match event {
+            LiveRunEvent::RunStarted { run } => format!("started {}", run.project),
+            LiveRunEvent::RunStep { step, .. } => format!("step {}", step.description),
+            LiveRunEvent::RunEnded { .. } => "ended".to_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["started General", "step Called list_tasks", "ended"],
+        "one step per append: only the newest"
+    );
+    let LiveRunEvent::RunStarted { run: started } = &update.events[0] else {
+        unreachable!()
+    };
+    assert_eq!(started.lane_kind, LaneKind::Lead);
+    assert_eq!(started.run_id, run.run_id);
+    assert!(follower.apply(update));
+    assert!(follower.lead("General").is_none(), "the run ended");
+}
+
+#[tokio::test]
+async fn a_long_poll_returns_as_soon_as_a_run_starts() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let start = hub.clock.now();
+    let cursor = live(&hub.api, None).await.cursor;
+    let api = hub.api.clone();
+    let waiting =
+        tokio::spawn(async move { api.live_runs(Some(cursor), Duration::from_secs(60)).await });
+    let clock = hub.clock.clone();
+    eventually("the follower waits", || {
+        let clock = clock.clone();
+        async move { clock.sleepers() >= 1 }
+    })
+    .await;
+    assert!(!waiting.is_finished());
+
+    hub.send("m-1", "ping").await;
+    let (_lease, run) = begin(&*hub.link).await;
+    let update = waiting.await.unwrap().unwrap();
+    assert!(matches!(
+        update.events.as_slice(),
+        [LiveRunEvent::RunStarted { run: started }] if started.run_id == run.run_id
+    ));
+    assert_eq!(hub.clock.now(), start, "no time passed");
+
+    // Nothing more happens: the wait runs out with no events.
+    let api = hub.api.clone();
+    let quiet = tokio::spawn(async move {
+        api.live_runs(Some(update.cursor), Duration::from_secs(30))
+            .await
+    });
+    let clock = hub.clock.clone();
+    eventually("the follower waits again", || {
+        let clock = clock.clone();
+        async move { clock.sleepers() >= 1 }
+    })
+    .await;
+    hub.clock.advance(Duration::from_secs(30));
+    let quiet = quiet.await.unwrap().unwrap();
+    assert!(quiet.events.is_empty() && quiet.snapshot.is_none());
+    assert_eq!(quiet.cursor, update.cursor);
+}
+
+#[tokio::test]
+async fn a_reconnect_after_a_restart_shows_the_current_state_only() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let cursor = live(&hub.api, None).await.cursor;
+    hub.send("m-1", "Check the code").await;
+    let (lease, run) = begin(&*hub.link).await;
+    hub.link
+        .append(
+            &lease,
+            &[entry(
+                run.run_id,
+                1,
+                &hub,
+                json!({"type": "tool_use", "name": "Read", "input": {"file_path": "a.rs"}}),
+            )],
+        )
+        .await
+        .unwrap();
+
+    // The hub restarts while the run goes on: the old log is gone, and the
+    // follower's cursor is from another process.
+    let fresh = hub.restart(Arc::new(NoHooks)).await;
+    let update = live(&fresh.api, Some(cursor)).await;
+    assert!(update.events.is_empty(), "no old transient states replayed");
+    let snapshot = update.snapshot.expect("a snapshot");
+    let [active] = snapshot.as_slice() else {
+        panic!("{snapshot:?}")
+    };
+    assert_eq!(active.run_id, run.run_id);
+    assert_eq!(active.project, "General");
+    assert_eq!(
+        active
+            .latest_step
+            .as_ref()
+            .map(|step| step.description.as_str()),
+        Some("Called Read · a.rs"),
+        "the latest step is read from the run's own journal"
+    );
+
+    // Its lease runs out without the run ending: the sweep ends it live.
+    let cursor = update.cursor;
+    hub.clock
+        .advance(HubSettings::default().lease_ttl + Duration::from_secs(1));
+    fresh.core.sweep_once().await.unwrap();
+    let ended = live(&fresh.api, Some(cursor)).await;
+    assert!(matches!(
+        ended.events.as_slice(),
+        [LiveRunEvent::RunEnded { run_id, .. }] if *run_id == run.run_id
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_or_stopped_run_ends_for_followers() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let mut follower = LiveRuns::default();
+    follower.apply(live(&hub.api, None).await);
+    hub.send("m-1", "Check the code").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert!(follower.apply(live(&hub.api, follower.cursor()).await));
+    assert!(follower.lead("General").is_some());
+    hub.link
+        .fail(
+            &lease,
+            run.run_id,
+            &threadlane_core::link::RunFailure::Error {
+                message: "boom".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(follower.apply(live(&hub.api, follower.cursor()).await));
+    assert!(follower.lead("General").is_none());
+}

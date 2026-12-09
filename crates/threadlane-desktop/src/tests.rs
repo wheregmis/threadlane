@@ -10856,3 +10856,248 @@ fn machines_without_a_logged_in_cli_say_how_to_fix_it() {
     });
     assert_eq!(login_hint(&worker), None);
 }
+
+mod live_status {
+    use threadlane_core::ids::ProjectId;
+    use threadlane_core::live::{LiveCursor, LiveRun, LiveRunEvent, LiveRunUpdate};
+    use threadlane_core::model::LaneKind;
+
+    use super::*;
+
+    fn lead_run(run: i64, project: &str, started: i64) -> LiveRun {
+        LiveRun {
+            run_id: RunId(run),
+            lane_id: LaneId(run * 10),
+            lane_kind: LaneKind::Lead,
+            project_id: ProjectId(1),
+            project: project.to_owned(),
+            task_id: None,
+            started_at: Timestamp::from_millis(started),
+            latest_step: None,
+        }
+    }
+
+    fn update(
+        epoch: u64,
+        seq: u64,
+        snapshot: Option<Vec<LiveRun>>,
+        events: Vec<LiveRunEvent>,
+    ) -> Result<LiveRunUpdate, ApiError> {
+        Ok(LiveRunUpdate {
+            cursor: LiveCursor { epoch, seq },
+            snapshot,
+            events,
+        })
+    }
+
+    async fn loaded() -> (Arc<FakeHub>, TempDir, ClientCore, AppState) {
+        let work = FakeHub::new("Work", Vec::new());
+        let (dir, core) = core(&[("work", &work)]);
+        let mut state = AppState::default();
+        state.apply(refresh(&core).await);
+        state.apply_project(load_project(&core, "work", "api").await);
+        (work, dir, core, state)
+    }
+
+    #[tokio::test]
+    async fn pushed_run_events_drive_the_lead_row_without_polling() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        assert_eq!(
+            state.apply_live_runs("work", update(7, 0, Some(Vec::new()), Vec::new()), now),
+            LiveNext::Follow
+        );
+        assert!(state.lead_is_live("work"));
+        state.sent("work", "api", "hello", EventId(1), now);
+        assert!(
+            !state.lead_polls_fast("work", "api", now),
+            "a live space needs no fast poll"
+        );
+
+        // The run starts and steps: the row shows it at once.
+        let step = lead_step("Called mcp__threadlane__list_tasks", 100_500);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                2,
+                None,
+                vec![
+                    LiveRunEvent::RunStarted {
+                        run: lead_run(1, "api", 100_100),
+                    },
+                    LiveRunEvent::RunStep {
+                        run_id: RunId(1),
+                        step: step.clone(),
+                    },
+                ],
+            ),
+            now,
+        );
+        let view = state.project("work", "api").unwrap();
+        assert_eq!(view.lead, Some(Timestamp::from_millis(100_100)));
+        assert_eq!(view.lead_step.as_ref(), Some(&step));
+        assert_eq!(view.awaiting, None, "the run answers the message");
+        assert_eq!(
+            state.space("work").unwrap().leads,
+            [("api".to_owned(), Timestamp::from_millis(100_100))]
+        );
+
+        // It ends.
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                3,
+                None,
+                vec![LiveRunEvent::RunEnded {
+                    run_id: RunId(1),
+                    ended_at: now,
+                }],
+            ),
+            now,
+        );
+        let view = state.project("work", "api").unwrap();
+        assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
+        assert!(state.space("work").unwrap().leads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_starts_and_ends_between_answers_still_answers_the_message() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs("work", update(7, 0, Some(Vec::new()), Vec::new()), now);
+        state.sent("work", "api", "hello", EventId(1), now);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                2,
+                None,
+                vec![
+                    LiveRunEvent::RunStarted {
+                        run: lead_run(1, "api", 100_100),
+                    },
+                    LiveRunEvent::RunEnded {
+                        run_id: RunId(1),
+                        ended_at: now,
+                    },
+                ],
+            ),
+            now,
+        );
+        let view = state.project("work", "api").unwrap();
+        assert_eq!((view.lead, view.awaiting), (None, None));
+    }
+
+    #[tokio::test]
+    async fn an_older_hub_falls_back_to_polling_and_is_asked_again_later() {
+        let (_work, _dir, core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        // The fake hub, like a hub from before #857, does not offer it.
+        let answer = core
+            .space_api("work")
+            .unwrap()
+            .live_runs(None, Duration::ZERO)
+            .await;
+        assert!(matches!(answer, Err(ApiError::Invalid(_))));
+        assert_eq!(
+            state.apply_live_runs("work", answer, now),
+            LiveNext::Unsupported
+        );
+        assert!(!state.lead_is_live("work"));
+        assert!(!state.live_wanted("work", now));
+        state.sent("work", "api", "hello", EventId(1), now);
+        assert!(state.lead_polls_fast("work", "api", now), "polls instead");
+        let retry = Timestamp::from_millis(
+            now.as_millis() + i64::try_from(LIVE_RETRY_UNSUPPORTED.as_millis()).unwrap(),
+        );
+        assert!(state.live_wanted("work", retry), "asks again later");
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_polls_until_a_snapshot_reconnects_it() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs(
+            "work",
+            update(7, 4, Some(vec![lead_run(1, "api", 90_000)]), Vec::new()),
+            now,
+        );
+        assert_eq!(
+            state.live_cursor("work"),
+            Some(LiveCursor { epoch: 7, seq: 4 })
+        );
+        assert_eq!(
+            state.apply_live_runs("work", Err(ApiError::Unreachable("gone".to_owned())), now),
+            LiveNext::Backoff
+        );
+        assert_eq!(state.live_cursor("work"), None, "asks for a snapshot");
+        assert!(!state.lead_is_live("work"));
+        assert!(
+            state.lead_polls_fast("work", "api", now),
+            "polls the running lead meanwhile"
+        );
+
+        // The hub restarted meanwhile: the snapshot is all that counts.
+        state.apply_live_runs(
+            "work",
+            update(8, 0, Some(vec![lead_run(2, "api", 95_000)]), Vec::new()),
+            now,
+        );
+        assert!(state.lead_is_live("work"));
+        assert_eq!(
+            state.project("work", "api").unwrap().lead,
+            Some(Timestamp::from_millis(95_000))
+        );
+
+        // An answer out of step is dropped and the follower starts over.
+        assert_eq!(
+            state.apply_live_runs(
+                "work",
+                update(
+                    8,
+                    9,
+                    None,
+                    vec![LiveRunEvent::RunEnded {
+                        run_id: RunId(2),
+                        ended_at: now,
+                    }],
+                ),
+                now,
+            ),
+            LiveNext::Follow
+        );
+        assert_eq!(state.live_cursor("work"), None);
+        assert!(state.project("work", "api").unwrap().lead.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_older_than_a_pushed_start_keeps_the_pushed_status() {
+        let (_work, _dir, core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs("work", update(7, 0, Some(Vec::new()), Vec::new()), now);
+        // A refresh starts while the lead is idle ...
+        let mut older = refresh(&core).await;
+        older.started_after_lead_polls(state.lead_polls());
+        // ... a run start is pushed ...
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                1,
+                None,
+                vec![LiveRunEvent::RunStarted {
+                    run: lead_run(1, "api", 99_000),
+                }],
+            ),
+            now,
+        );
+        // ... and the refresh's idle answer, arriving last, does not undo it.
+        state.apply(older);
+        assert_eq!(
+            state.project("work", "api").unwrap().lead,
+            Some(Timestamp::from_millis(99_000))
+        );
+    }
+}
