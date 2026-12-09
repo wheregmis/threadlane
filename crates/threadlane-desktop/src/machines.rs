@@ -12,7 +12,7 @@ use std::time::Duration;
 use threadlane_core::backend::{
     Probe, UsageWindow, account_label, reported_usage, usable_backends,
 };
-use threadlane_core::model::{Account, Agent, BackendKind, Machine, MachineStatus};
+use threadlane_core::model::{Agent, BackendKind, Machine, MachineStatus};
 use threadlane_core::time::Timestamp;
 
 use crate::{AppState, Part, Reach, Space, When, count_form};
@@ -71,26 +71,6 @@ impl Space {
         self.machines
             .iter()
             .filter(|machine| !self.is_local_machine(machine))
-    }
-
-    /// The machines whose logged-in CLI uses `account`, by name, with this
-    /// computer's hub called `this computer`.
-    #[must_use]
-    pub fn account_machines(&self, account: &Account) -> Vec<String> {
-        account_machines(self, account.backend, &account.label)
-            .into_iter()
-            .map(|(id, name)| {
-                let local = self
-                    .machines
-                    .iter()
-                    .any(|machine| machine.id == id && self.is_local_machine(machine));
-                if local {
-                    "this computer".to_owned()
-                } else {
-                    name
-                }
-            })
-            .collect()
     }
 }
 
@@ -190,11 +170,6 @@ impl ProviderUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineUsage {
     pub backend: BackendKind,
-    /// `Claude`.
-    pub provider: &'static str,
-    /// What the number rests on: `3 min ago`, or `on me@example.com,
-    /// shared with mini · 3 min ago`.
-    pub note: String,
     /// `Claude 62% left · 3 min ago`, or for a shared account `Claude
     /// 62% left on me@example.com, shared with mini · 3 min ago`.
     pub label: String,
@@ -321,6 +296,121 @@ fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<(Machine
         })
         .map(|machine| (machine.id, machine.name.clone()))
         .collect()
+}
+
+/// One model login as the machines screen lists it: once, however many
+/// spaces use it, with its usage and where it is at its limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub backend: BackendKind,
+    /// `Claude`.
+    pub provider: &'static str,
+    /// `me@example.com`, or `claude@machine-1` when the CLI names none.
+    pub label: String,
+    /// The machines logged in to it, this computer's hub as `this computer`.
+    pub machines: Vec<String>,
+    /// What is left of its tightest window, when a machine has read it.
+    pub left: Option<u8>,
+    /// How old that reading is: `3 min ago`, `stale, 30 min ago`.
+    pub read: Option<String>,
+    /// Whether the reading is too old to trust.
+    pub stale: bool,
+    /// The spaces that use it.
+    pub spaces: Vec<String>,
+    /// The spaces where it is at its limit now, and until when.
+    pub limited: Vec<(String, Timestamp)>,
+}
+
+impl AppState {
+    /// Every model login the paired spaces use, each once: spaces on hubs
+    /// of one computer share its logins, so they would otherwise repeat.
+    #[must_use]
+    pub fn logins(&self, when: &When) -> Vec<Login> {
+        let mut logins: Vec<Login> = Vec::new();
+        let mut at_of: Vec<Option<Timestamp>> = Vec::new();
+        for space in &self.spaces {
+            let usage = space_usage(space);
+            let labels = usage
+                .iter()
+                .map(|usage| (usage.backend, usage.key.clone()))
+                .chain(
+                    space
+                        .accounts
+                        .iter()
+                        .map(|account| (account.backend, account.label.clone())),
+                );
+            for (backend, label) in labels {
+                let machines: Vec<String> = account_machines(space, backend, &label)
+                    .into_iter()
+                    .map(|(id, name)| {
+                        let local = space
+                            .machines
+                            .iter()
+                            .any(|machine| machine.id == id && space.is_local_machine(machine));
+                        if local {
+                            "this computer".to_owned()
+                        } else {
+                            name
+                        }
+                    })
+                    .collect();
+                let index = match logins.iter().position(|login| {
+                    login.backend == backend && login.label == label && login.machines == machines
+                }) {
+                    Some(index) => index,
+                    None => {
+                        logins.push(Login {
+                            backend,
+                            provider: provider_name(backend),
+                            label: label.clone(),
+                            machines,
+                            left: None,
+                            read: None,
+                            stale: false,
+                            spaces: Vec::new(),
+                            limited: Vec::new(),
+                        });
+                        at_of.push(None);
+                        logins.len() - 1
+                    }
+                };
+                let login = &mut logins[index];
+                if !login.spaces.contains(&space.name) {
+                    login.spaces.push(space.name.clone());
+                }
+                if let Some(reading) = usage
+                    .iter()
+                    .find(|usage| usage.backend == backend && usage.key == label)
+                    && (login.left.is_none() || reading.reported_at > at_of[index])
+                {
+                    login.left = Some(reading.left_percent());
+                    at_of[index] = reading.reported_at;
+                }
+                if let Some(until) = space
+                    .accounts
+                    .iter()
+                    .find(|account| account.backend == backend && account.label == label)
+                    .and_then(|account| account.cooldown_until)
+                    .filter(|until| *until > when.now)
+                    && !login.limited.iter().any(|(name, _)| *name == space.name)
+                {
+                    login.limited.push((space.name.clone(), until));
+                }
+            }
+        }
+        for (login, at) in logins.iter_mut().zip(at_of) {
+            if login.left.is_some() {
+                login.stale = usage_is_stale(at, when);
+                let age = usage_age(at, when);
+                login.read = Some(if login.stale {
+                    format!("stale, {age}")
+                } else {
+                    age
+                });
+            }
+        }
+        logins
+    }
 }
 
 /// One machine of one space.
@@ -542,7 +632,7 @@ impl AppState {
                 } else {
                     age
                 };
-                let note = if account.is_shared() {
+                let label = if account.is_shared() {
                     let others: Vec<_> = account
                         .machines
                         .iter()
@@ -553,19 +643,15 @@ impl AppState {
                         .account
                         .as_deref()
                         .map_or_else(|| "one account".to_owned(), str::to_owned);
-                    format!("on {on}, shared with {} · {age}", others.join(", "))
+                    format!(
+                        "{name} {left}% left on {on}, shared with {} · {age}",
+                        others.join(", ")
+                    )
                 } else {
-                    age
-                };
-                let label = if account.is_shared() {
-                    format!("{name} {left}% left {note}")
-                } else {
-                    format!("{name} {left}% left · {note}")
+                    format!("{name} {left}% left · {age}")
                 };
                 MachineUsage {
                     backend: account.backend,
-                    provider: name,
-                    note,
                     label,
                     left,
                     stale,
@@ -777,7 +863,7 @@ impl AppState {
             .into_iter()
             .filter_map(|field| machine.capabilities[field].as_str())
             .collect();
-        let account_matches = |account: &&Account| {
+        let account_matches = |account: &&threadlane_core::model::Account| {
             let reported = &machine.backends[account.backend.as_str()];
             reported["installed"].as_bool() == Some(true)
                 && account.label

@@ -12056,15 +12056,6 @@ async fn this_computer_shows_once_and_each_space_lists_only_its_other_machines()
     assert_eq!(others, ["mini"], "the hub shows once, as this computer");
     assert_eq!(state.space("home").unwrap().other_machines().count(), 0);
 
-    let accounts = space.accounts.clone();
-    assert_eq!(
-        space.account_machines(&accounts[0]),
-        ["this computer", "mini"]
-    );
-    assert!(
-        space.account_machines(&accounts[1]).is_empty(),
-        "nobody is logged in to it"
-    );
     assert!(space.limit_writable(&worker));
     let mut revoked = worker.clone();
     revoked.status = MachineStatus::Revoked;
@@ -12072,25 +12063,65 @@ async fn this_computer_shows_once_and_each_space_lists_only_its_other_machines()
 }
 
 #[tokio::test]
-async fn usage_meters_name_the_provider_and_what_the_number_rests_on() {
+async fn each_login_shows_once_with_its_usage_and_where_it_is_at_its_limit() {
     let work = FakeHub::new("Work", Vec::new());
-    work.machines.lock().unwrap().push(claude_machine(
+    let home = FakeHub::new("Home", Vec::new());
+    // Both spaces run on this computer's hub, logged in to one account.
+    let hub = claude_machine(1, MachineStatus::Online, "me@example.com", 40, 10);
+    let mut worker = claude_machine(2, MachineStatus::Online, "me@example.com", 70, 12);
+    worker.name = "mini".to_owned();
+    *work.machines.lock().unwrap() = vec![hub.clone(), worker];
+    *home.machines.lock().unwrap() = vec![hub];
+    let account = |id, label: &str, backend, cooldown_until| Account {
+        id: threadlane_core::ids::AccountId(id),
+        label: label.to_owned(),
+        backend,
+        max_parallel: None,
+        cooldown_until,
+    };
+    *work.accounts.lock().unwrap() = vec![
+        account(1, "me@example.com", BackendKind::Claude, None),
+        account(2, "codex@machine-1", BackendKind::Codex, None),
+    ];
+    *home.accounts.lock().unwrap() = vec![account(
         1,
-        MachineStatus::Online,
         "me@example.com",
-        40,
-        10,
-    ));
-    let (_dir, core) = core(&[("work", &work)]);
+        BackendKind::Claude,
+        Some(Timestamp::from_millis(60 * 60_000)),
+    )];
+    let (_dir, core) = core(&[("work", &work), ("home", &home)]);
     let mut state = AppState::default();
     state.apply(refresh(&core).await);
     let when = When {
-        now: Timestamp::from_millis(13 * 60_000),
+        now: Timestamp::from_millis(15 * 60_000),
         offset_minutes: 0,
     };
-    let usage = state.machine_usage("work", MachineId(1), &when);
-    assert_eq!(usage[0].provider, "Claude");
-    assert_eq!(usage[0].left, 60);
-    assert_eq!(usage[0].note, "3 min ago");
-    assert_eq!(usage[0].label, "Claude 60% left · 3 min ago");
+
+    let logins = state.logins(&when);
+    let shown: Vec<_> = logins
+        .iter()
+        .map(|login| (login.label.as_str(), login.machines.clone()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "me@example.com",
+                vec!["this computer".to_owned(), "mini".to_owned()]
+            ),
+            ("codex@machine-1", Vec::new()),
+            ("me@example.com", vec!["this computer".to_owned()]),
+        ],
+        "one login per account and machines; home has no mini"
+    );
+    let shared = &logins[0];
+    assert_eq!(shared.left, Some(30), "the newest reading, from mini");
+    assert_eq!(shared.read.as_deref(), Some("3 min ago"));
+    assert_eq!(shared.spaces, ["work"]);
+    assert!(shared.limited.is_empty());
+    assert_eq!(logins[1].left, None, "nobody reads an account nobody uses");
+    assert_eq!(
+        logins[2].limited,
+        [("home".to_owned(), Timestamp::from_millis(60 * 60_000))]
+    );
 }
