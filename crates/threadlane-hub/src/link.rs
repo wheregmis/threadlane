@@ -71,18 +71,28 @@ impl LocalLink {
 }
 
 impl LocalLink {
-    /// Tells live followers that `run_id` began. Best effort: a follower
-    /// that misses it sees the run in its next snapshot.
-    async fn announce_start(&self, run_id: RunId) {
+    /// Tells live followers that `run_id` began under `lease`. Best effort:
+    /// a follower that misses it sees the run in its next snapshot.
+    async fn announce_start(&self, lease: &Lease, run_id: RunId) {
         let inner = &self.core.inner;
         match inner.db.live_runs(Some(run_id)).await {
             Ok(runs) => {
                 for run in runs {
-                    inner.live.started(run, inner.clock.now());
+                    inner
+                        .live
+                        .started(run, Some(lease.epoch), inner.clock.now());
                 }
             }
             Err(error) => tracing::warn!(%error, %run_id, "could not announce a run start"),
         }
+    }
+
+    /// Whether a draft of `run_id` may show now (#860). An error closes it.
+    async fn streams_now(&self, run_id: RunId) -> bool {
+        self.core.reply_streams_now().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, %run_id, "could not check reply pacing");
+            false
+        })
     }
 
     /// Tells live followers what a tool call of `run_id` did that shows as
@@ -223,7 +233,7 @@ impl HubLink for LocalLink {
     async fn begin_run(&self, lease: &Lease) -> Result<Begin, LinkError> {
         let begin = self.begin(lease).await?;
         if let Begin::Run(assignment) = &begin {
-            self.announce_start(assignment.run_id).await;
+            self.announce_start(lease, assignment.run_id).await;
         }
         Ok(begin)
     }
@@ -291,7 +301,16 @@ impl HubLink for LocalLink {
         // In memory only: a draft is never written to the database (#860).
         // Only the lane's current lease holder may publish one.
         self.check_lease(lease).await?;
-        self.core.inner.live.draft(lease.lane_id, run_id, text);
+        let live = &self.core.inner.live;
+        // Pacing may close after the run began (quiet hours start, the
+        // hourly rate fills): a reply it would hold must not show early, so
+        // what was shown is withdrawn until it opens again.
+        let text = if text.is_empty() || self.streams_now(run_id).await {
+            text
+        } else {
+            ""
+        };
+        live.draft(lease.lane_id, run_id, text);
         Ok(())
     }
 
@@ -315,7 +334,10 @@ impl HubLink for LocalLink {
         final_text: Option<&str>,
     ) -> Result<RunOutcome, LinkError> {
         let (outcome, replied) = self.commit(lease, run_id, final_text).await?;
-        // Only the final text delivered as the reply replaces the draft.
+        // Only the final text delivered as the reply replaces the draft,
+        // and only if pacing sends it now rather than holding it.
+        let replied =
+            replied && self.core.inner.live.has_draft(run_id) && self.streams_now(run_id).await;
         self.announce_end(run_id, replied);
         Ok(outcome)
     }
@@ -379,7 +401,10 @@ impl HubLink for LocalLink {
         self.check_machine(lease)?;
         let inner = &self.core.inner;
         inner.db.release_lease(lease).await.map_err(link_error)?;
-        inner.live.lane_ended(lease.lane_id, inner.clock.now());
+        // A stale release leaves the lane's replacement run running.
+        inner
+            .live
+            .lane_ended(lease.lane_id, lease.epoch, inner.clock.now());
         // Events that arrived after the last begin_run would otherwise wait
         // for the runners' next poll.
         if inner

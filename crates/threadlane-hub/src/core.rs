@@ -661,8 +661,8 @@ impl HubCore {
         if let Err(error) = self.inner.db.mark_remote_workers_offline(cutoff).await {
             tracing::warn!(%error, "could not update remote worker status");
         }
-        for lane in &expired {
-            self.inner.live.lane_ended(*lane, now);
+        for lease in &expired {
+            self.inner.live.lane_ended(lease.lane_id, lease.epoch, now);
         }
         // Release already committed above. Wake runners before optional maintenance.
         if !expired.is_empty() {
@@ -688,7 +688,7 @@ impl HubCore {
         self.remove_idle_worktrees(now, disk_low).await?;
         self.archive_finished_tasks_if_due(now).await?;
         self.prune_tasks_if_due(now).await?;
-        Ok(expired)
+        Ok(expired.into_iter().map(|lease| lease.lane_id).collect())
     }
 
     /// Runs the sweep loop, the dispatcher loop, the scheduler, and, with a

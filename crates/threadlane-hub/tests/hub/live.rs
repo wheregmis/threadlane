@@ -311,6 +311,51 @@ async fn a_draft_is_withdrawn_when_the_run_ends_without_that_reply() {
 }
 
 #[tokio::test]
+async fn a_draft_is_withdrawn_when_pacing_closes_while_the_run_writes() {
+    use threadlane_core::client::OrgRequest;
+    use threadlane_core::model::{Pacing, QuietHours};
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    stream_replies(&hub, true).await;
+    hub.send("m-1", "What is 2 + 2?").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert!(run.stream_reply);
+    let cursor = live(&hub.api, None).await.cursor;
+    hub.link
+        .reply_draft(&lease, run.run_id, "The ans")
+        .await
+        .unwrap();
+    // Quiet hours start mid-run (the fake clock is at midnight UTC).
+    hub.api
+        .org(OrgRequest::SetPacing {
+            pacing: Pacing {
+                quiet: Some(QuietHours {
+                    start_minute: 0,
+                    end_minute: 60,
+                    time_zone: "UTC".to_owned(),
+                }),
+                ..Pacing::default()
+            },
+        })
+        .await
+        .unwrap();
+    hub.link
+        .reply_draft(&lease, run.run_id, "The answer is 4.")
+        .await
+        .unwrap();
+    hub.link
+        .complete(&lease, run.run_id, Some("The answer is 4."))
+        .await
+        .unwrap();
+    let update = live(&hub.api, Some(cursor)).await;
+    assert_eq!(
+        drafts(&update),
+        ["draft \"The ans\"", "draft \"\"", "ended"],
+        "a held reply is not shown, while written or after the run"
+    );
+}
+
+#[tokio::test]
 async fn replies_stream_only_when_turned_on_and_not_while_pacing_holds_them() {
     use threadlane_core::client::OrgRequest;
     use threadlane_core::model::{Pacing, QuietHours};

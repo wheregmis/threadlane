@@ -35,8 +35,10 @@ struct State {
     seq: u64,
     log: VecDeque<(u64, LiveRunEvent)>,
     /// The run each lane is known to be running, to end it when the lane's
-    /// lease ends without a run ending (a crash, an expired lease).
-    lanes: HashMap<LaneId, RunId>,
+    /// lease ends without a run ending (a crash, an expired lease), with
+    /// the lease epoch it began under when known, so the end of an older
+    /// lease cannot end a replacement run.
+    lanes: HashMap<LaneId, (RunId, Option<i64>)>,
     /// The reply each streaming lead run is writing, as it stands (#860),
     /// for a follower that starts from a snapshot. Gone when the run ends.
     drafts: HashMap<RunId, String>,
@@ -91,10 +93,10 @@ impl LiveLog {
         self.state.lock().expect("live log lock poisoned")
     }
 
-    /// A run began.
-    pub(crate) fn started(&self, run: LiveRun, at: Timestamp) {
+    /// A run began, under the lane's lease `epoch` when known.
+    pub(crate) fn started(&self, run: LiveRun, epoch: Option<i64>, at: Timestamp) {
         let mut state = self.lock();
-        if let Some(previous) = state.lanes.insert(run.lane_id, run.run_id)
+        if let Some((previous, _)) = state.lanes.insert(run.lane_id, (run.run_id, epoch))
             && previous != run.run_id
         {
             self.end_draft(&mut state, previous, false);
@@ -152,7 +154,7 @@ impl LiveLog {
     /// arrives.
     pub(crate) fn ended(&self, run_id: RunId, replied: bool, at: Timestamp) {
         let mut state = self.lock();
-        state.lanes.retain(|_, run| *run != run_id);
+        state.lanes.retain(|_, (run, _)| *run != run_id);
         self.end_draft(&mut state, run_id, replied);
         state.acts.remove(&run_id);
         self.record(
@@ -164,10 +166,16 @@ impl LiveLog {
         );
     }
 
-    /// A lane's lease ended; any run it was known to run has ended too.
-    pub(crate) fn lane_ended(&self, lane: LaneId, at: Timestamp) {
+    /// A lane's lease of `epoch` ended; any run it was known to run under
+    /// that lease has ended too. A run of a later lease, which began after
+    /// this one ended, is left running.
+    pub(crate) fn lane_ended(&self, lane: LaneId, epoch: i64, at: Timestamp) {
         let mut state = self.lock();
-        if let Some(run_id) = state.lanes.remove(&lane) {
+        let under = |held: Option<i64>| held.is_none_or(|held| held == epoch);
+        if let Some(&(_, held)) = state.lanes.get(&lane)
+            && under(held)
+            && let Some((run_id, _)) = state.lanes.remove(&lane)
+        {
             self.end_draft(&mut state, run_id, false);
             state.acts.remove(&run_id);
             self.record(
@@ -187,7 +195,7 @@ impl LiveLog {
     /// was taken.
     pub(crate) fn draft(&self, lane: LaneId, run_id: RunId, text: &str) -> bool {
         let mut state = self.lock();
-        if state.lanes.get(&lane) != Some(&run_id) {
+        if state.lanes.get(&lane).map(|(run, _)| *run) != Some(run_id) {
             return false;
         }
         let held = state.drafts.get(&run_id).map_or("", String::as_str);
@@ -209,13 +217,18 @@ impl LiveLog {
         true
     }
 
+    /// Whether `run_id` holds a draft its followers see.
+    pub(crate) fn has_draft(&self, run_id: RunId) -> bool {
+        self.lock().drafts.contains_key(&run_id)
+    }
+
     /// Remembers the runs a snapshot found, so a lane whose lease ends
     /// later ends its run for followers too, across a hub restart, and
     /// fills in the replies they are writing.
     pub(crate) fn known(&self, runs: &mut [LiveRun]) {
         let mut state = self.lock();
         for run in runs.iter_mut() {
-            state.lanes.entry(run.lane_id).or_insert(run.run_id);
+            state.lanes.entry(run.lane_id).or_insert((run.run_id, None));
             run.reply_draft = state.drafts.get(&run.run_id).cloned();
             // Its acts stay out of the sent set: one follower's snapshot must
             // not keep an act from the others, who follow the log.
@@ -280,7 +293,7 @@ mod tests {
     #[test]
     fn a_new_follower_gets_a_snapshot_then_the_events_after_it() {
         let log = LiveLog::default();
-        log.started(run(1, 10), at(1));
+        log.started(run(1, 10), None, at(1));
         let Since::Snapshot(cursor) = log.since(None) else {
             panic!("a snapshot first")
         };
@@ -337,9 +350,9 @@ mod tests {
     fn a_lane_whose_lease_ends_ends_its_run_once() {
         let log = LiveLog::default();
         log.known(&mut [run(1, 10)]);
-        log.started(run(2, 10), at(3));
-        log.lane_ended(LaneId(10), at(4));
-        log.lane_ended(LaneId(10), at(5));
+        log.started(run(2, 10), None, at(3));
+        log.lane_ended(LaneId(10), 1, at(4));
+        log.lane_ended(LaneId(10), 1, at(5));
         let Since::Events(_, events) = log.since(Some(LiveCursor {
             epoch: log.epoch,
             seq: 0,
@@ -363,10 +376,29 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_an_older_lease_leaves_the_replacement_run_and_its_draft() {
+        let log = LiveLog::default();
+        log.started(run(1, 10), Some(1), at(1));
+        log.started(run(2, 10), Some(2), at(2));
+        assert!(log.draft(LaneId(10), RunId(2), "Half"));
+        // A stale release or expiry of lease 1 arrives late.
+        log.lane_ended(LaneId(10), 1, at(3));
+        assert!(log.has_draft(RunId(2)));
+        assert!(
+            log.draft(LaneId(10), RunId(2), "Half done"),
+            "still running"
+        );
+        // Its own lease's end does end it, and withdraws the draft.
+        log.lane_ended(LaneId(10), 2, at(4));
+        assert!(!log.has_draft(RunId(2)));
+        assert!(!log.draft(LaneId(10), RunId(2), "late"));
+    }
+
+    #[test]
     fn a_draft_streams_only_for_the_lanes_run_and_ends_with_it() {
         let log = LiveLog::default();
         assert!(!log.draft(LaneId(10), RunId(1), "early"), "no run yet");
-        log.started(run(1, 10), at(1));
+        log.started(run(1, 10), None, at(1));
         assert!(!log.draft(LaneId(10), RunId(2), "another run"));
         assert!(log.draft(LaneId(10), RunId(1), "Hel"));
         assert!(log.draft(LaneId(10), RunId(1), "Hello"));
@@ -419,15 +451,15 @@ mod tests {
             text: text.to_owned(),
         };
         // Failed or stopped, a lost lease, and a run replaced on its lane.
-        log.started(run(1, 10), at(1));
+        log.started(run(1, 10), None, at(1));
         log.draft(LaneId(10), RunId(1), "Half a");
         log.ended(RunId(1), false, at(2));
-        log.started(run(2, 10), at(3));
+        log.started(run(2, 10), None, at(3));
         log.draft(LaneId(10), RunId(2), "Half b");
-        log.lane_ended(LaneId(10), at(4));
-        log.started(run(3, 10), at(5));
+        log.lane_ended(LaneId(10), 1, at(4));
+        log.started(run(3, 10), None, at(5));
         log.draft(LaneId(10), RunId(3), "Half c");
-        log.started(run(4, 10), at(6));
+        log.started(run(4, 10), None, at(6));
         let Since::Events(_, events) = log.since(Some(LiveCursor {
             epoch: log.epoch,
             seq: 0,
@@ -461,7 +493,7 @@ mod tests {
     #[test]
     fn an_act_is_announced_once_as_a_named_step() {
         let log = LiveLog::default();
-        log.started(run(1, 10), at(1));
+        log.started(run(1, 10), None, at(1));
         let act = LiveAct::DecisionOpened {
             decision_id: threadlane_core::ids::DecisionId(4),
             question: "Merge?".to_owned(),
