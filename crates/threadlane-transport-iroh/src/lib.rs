@@ -873,10 +873,12 @@ impl HubApi for IrohClient {
         &self,
         after: Option<LiveCursor>,
         wait: Duration,
+        drafts: bool,
     ) -> Result<LiveRunUpdate, ApiError> {
         let request = ClientRequest::LiveRuns {
             after,
             wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            drafts,
         };
         let limit = wait.min(MAX_FEED_WAIT) + FEED_MARGIN;
         match self.call(&request, limit).await? {

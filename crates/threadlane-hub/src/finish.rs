@@ -139,7 +139,8 @@ impl LocalLink {
         )
         .await
         .map_err(link_error)?;
-        let replied = reply.is_some();
+        // It replied with send_message or its final text (#860).
+        let replied = outcome == RunOutcome::Sent;
         if let Some(reply) = reply {
             inner.wake.wake(WakeTarget::Dispatcher);
             if let Some(route) = reply.route {

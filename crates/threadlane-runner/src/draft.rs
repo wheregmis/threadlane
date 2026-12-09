@@ -10,6 +10,11 @@ use tokio::time::Instant;
 /// does not reparse its markdown per token.
 pub(crate) const DRAFT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
 
+/// The longest a draft may take to reach the hub before it counts as lost
+/// and newer text may go instead. Drafts never hold up the run: this only
+/// bounds how long one stalled send keeps the next from starting.
+pub(crate) const DRAFT_SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The draft as written so far and as last sent.
 #[derive(Debug, Default)]
 pub(crate) struct ReplyDraft {
@@ -20,12 +25,18 @@ pub(crate) struct ReplyDraft {
     delivered: String,
     /// The text is a finished block; the next delta starts a new one.
     closed: bool,
+    /// The reply was sent with `send_message`: its text stays as the
+    /// draft until the run ends, whatever the run writes after it.
+    sealed: bool,
     last_sent: Option<Instant>,
 }
 
 impl ReplyDraft {
     /// A piece of text being written.
     pub(crate) fn delta(&mut self, piece: &str) {
+        if self.sealed {
+            return;
+        }
         if self.closed {
             self.text.clear();
             self.closed = false;
@@ -35,6 +46,9 @@ impl ReplyDraft {
 
     /// A finished text block: it replaces what the deltas built.
     pub(crate) fn block(&mut self, text: &str) {
+        if self.sealed {
+            return;
+        }
         text.clone_into(&mut self.text);
         self.closed = true;
     }
@@ -42,8 +56,32 @@ impl ReplyDraft {
     /// The text written so far was narration before a tool call, not the
     /// reply: withdraw it.
     pub(crate) fn withdraw(&mut self) {
+        if self.sealed {
+            return;
+        }
         self.text.clear();
         self.closed = false;
+    }
+
+    /// The text of the `send_message` call being written, in full so far:
+    /// it replaces any narration before it.
+    pub(crate) fn reply(&mut self, text: &str) {
+        if self.sealed {
+            return;
+        }
+        text.clone_into(&mut self.text);
+        // A text block after the call is not part of it.
+        self.closed = true;
+    }
+
+    /// The `send_message` call was made with `text`: that is the reply, and
+    /// it stays shown until the message arrives.
+    pub(crate) fn sent(&mut self, text: &str) {
+        if self.sealed {
+            return;
+        }
+        text.clone_into(&mut self.text);
+        self.sealed = true;
     }
 
     /// Whether the followers have not seen the text as it stands.
@@ -130,6 +168,23 @@ mod tests {
         assert!(draft.pending(), "sent again");
         assert_eq!(draft.take(now).as_deref(), Some(""));
         draft.delivered();
+        assert!(!draft.pending());
+    }
+
+    #[test]
+    fn a_sent_reply_replaces_narration_and_stays() {
+        let now = Instant::now();
+        let mut draft = ReplyDraft::default();
+        draft.delta("Let me check.");
+        draft.reply("The ans");
+        assert_eq!(draft.take(now).as_deref(), Some("The ans"));
+        draft.reply("The answer is 4.");
+        draft.sent("The answer is 4.");
+        assert_eq!(draft.take(now).as_deref(), Some("The answer is 4."));
+        // Whatever the run writes after the call is not the reply.
+        draft.delta("Done.");
+        draft.block("Done.");
+        draft.withdraw();
         assert!(!draft.pending());
     }
 }

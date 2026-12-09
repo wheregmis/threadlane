@@ -97,10 +97,10 @@ async fn a_served_hub_answers_a_local_client() {
     assert_eq!(items[0].message.body, json!({ "text": "Hello back" }));
 
     // The live run-status channel crosses the socket too (#857).
-    let live = client.live_runs(None, Duration::ZERO).await.unwrap();
+    let live = client.live_runs(None, Duration::ZERO, true).await.unwrap();
     assert_eq!(live.snapshot, Some(Vec::new()), "the run has ended");
     let quiet = client
-        .live_runs(Some(live.cursor), Duration::ZERO)
+        .live_runs(Some(live.cursor), Duration::ZERO, true)
         .await
         .unwrap();
     assert_eq!((quiet.cursor, quiet.snapshot), (live.cursor, None));

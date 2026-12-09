@@ -35,7 +35,7 @@ use crate::error::api_error;
 use crate::gate;
 use crate::live::Since;
 use crate::tools::CLIENT_CHANNEL;
-use threadlane_core::live::{LiveCursor, LiveRun, LiveRunUpdate};
+use threadlane_core::live::{LiveCursor, LiveRun, LiveRunEvent, LiveRunUpdate};
 
 mod memory;
 mod overview;
@@ -521,6 +521,7 @@ impl HubApi for ClientApi {
         &self,
         after: Option<LiveCursor>,
         wait: Duration,
+        drafts: bool,
     ) -> Result<LiveRunUpdate, ApiError> {
         let inner = &self.core.inner;
         let clock = &inner.clock;
@@ -530,15 +531,35 @@ impl HubApi for ClientApi {
             // Mark the current position seen before reading, so an event
             // between the read and the wait is not missed.
             changes.borrow_and_update();
+            // A draft held while pacing closed since it was written must
+            // not reach a follower now, from a snapshot or the log (#860).
+            if inner.live.holds_drafts()
+                && !self.core.reply_streams_now().await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not check reply pacing");
+                    false
+                })
+            {
+                inner.live.withdraw_drafts();
+            }
             match inner.live.since(after) {
                 Since::Snapshot(cursor) => {
+                    let mut snapshot = self.live_snapshot().await?;
+                    if !drafts {
+                        for run in &mut snapshot {
+                            run.reply_draft = None;
+                        }
+                    }
                     return Ok(LiveRunUpdate {
                         cursor,
-                        snapshot: Some(self.live_snapshot().await?),
+                        snapshot: Some(snapshot),
                         events: Vec::new(),
                     });
                 }
-                Since::Events(cursor, events) => {
+                Since::Events(cursor, mut events) => {
+                    // A follower from before drafts could not parse one.
+                    if !drafts {
+                        events.retain(|event| !matches!(event, LiveRunEvent::ReplyDraft { .. }));
+                    }
                     if !events.is_empty() || clock.now() >= deadline {
                         return Ok(LiveRunUpdate {
                             cursor,

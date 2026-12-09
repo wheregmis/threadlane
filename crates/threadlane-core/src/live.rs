@@ -467,4 +467,79 @@ mod tests {
             (RunId(1), "Created T-0765: Fix login")
         );
     }
+
+    /// The events as a client from before drafts (#860) defined them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    #[allow(
+        dead_code,
+        clippy::enum_variant_names,
+        reason = "only parsed, under the previous names"
+    )]
+    enum PreviousEvent {
+        RunStarted {
+            run: LiveRun,
+        },
+        RunStep {
+            run_id: RunId,
+            step: RunStep,
+            #[serde(default)]
+            act: Option<LiveAct>,
+        },
+        RunEnded {
+            run_id: RunId,
+            ended_at: Timestamp,
+        },
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "only parsed")]
+    struct PreviousUpdate {
+        cursor: LiveCursor,
+        #[serde(default)]
+        snapshot: Option<Vec<LiveRun>>,
+        #[serde(default)]
+        events: Vec<PreviousEvent>,
+    }
+
+    #[test]
+    fn a_client_from_before_drafts_asks_without_them_and_reads_what_it_gets() {
+        use crate::client::ClientRequest;
+        // Its request, which never named drafts, asks for none.
+        let old: ClientRequest = serde_json::from_str(r#"{"op":"live_runs","wait_ms":5}"#).unwrap();
+        assert_eq!(
+            old,
+            ClientRequest::LiveRuns {
+                after: None,
+                wait_ms: 5,
+                drafts: false
+            }
+        );
+        // A new client asking without drafts sends what an old hub expects.
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"op":"live_runs","wait_ms":5}"#
+        );
+        // What a hub sends a follower without drafts parses as before.
+        let update = LiveRunUpdate {
+            cursor: cursor(7, 2),
+            snapshot: Some(vec![run(1, 10, "api")]),
+            events: vec![LiveRunEvent::RunEnded {
+                run_id: RunId(1),
+                ended_at: Timestamp::from_millis(9),
+            }],
+        };
+        let wire = serde_json::to_string(&update).unwrap();
+        serde_json::from_str::<PreviousUpdate>(&wire).unwrap();
+        // A draft would not: hence the hub leaves it out for that client.
+        let draft = LiveRunUpdate {
+            events: vec![LiveRunEvent::ReplyDraft {
+                run_id: RunId(1),
+                text: "Hi".to_owned(),
+            }],
+            ..update
+        };
+        let wire = serde_json::to_string(&draft).unwrap();
+        assert!(serde_json::from_str::<PreviousUpdate>(&wire).is_err());
+    }
 }

@@ -78,6 +78,8 @@ struct State {
     append: VecDeque<Result<(), LinkError>>,
     /// Unscripted drafts are delivered; with `drafts_fail`, every one fails.
     drafts_fail: bool,
+    /// With `drafts_stall`, every draft waits forever for its answer.
+    drafts_stall: bool,
     call_tool: VecDeque<Result<Json, ToolError>>,
     complete: VecDeque<Result<RunOutcome, LinkError>>,
     fail: VecDeque<Result<(), LinkError>>,
@@ -166,6 +168,11 @@ impl FakeLink {
     /// Every later `reply_draft` fails as if the hub were unreachable.
     pub fn fail_drafts(&self) {
         self.state().drafts_fail = true;
+    }
+
+    /// Every later `reply_draft` never answers, as over a stalled link.
+    pub fn stall_drafts(&self) {
+        self.state().drafts_stall = true;
     }
 
     pub fn push_append(&self, answer: Result<(), LinkError>) {
@@ -264,11 +271,18 @@ impl HubLink for FakeLink {
         run_id: RunId,
         text: &str,
     ) -> Result<(), LinkError> {
-        let mut state = self.state();
-        state.calls.push(Call::Draft {
-            run: run_id,
-            text: text.to_owned(),
-        });
+        let stall = {
+            let mut state = self.state();
+            state.calls.push(Call::Draft {
+                run: run_id,
+                text: text.to_owned(),
+            });
+            state.drafts_stall
+        };
+        if stall {
+            std::future::pending::<()>().await;
+        }
+        let state = self.state();
         if state.drafts_fail {
             Err(LinkError::Unreachable)
         } else {

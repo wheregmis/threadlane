@@ -29,6 +29,19 @@ pub(crate) struct StreamParser {
     ended_by_result: bool,
     /// Set by a `rate_limit_event` whose status says requests are refused.
     rate_limited: Option<Option<Timestamp>>,
+    /// The `send_message` call whose input is streaming (#860).
+    reply: Option<StreamedReply>,
+}
+
+/// A `send_message` call's input as it streams in.
+#[derive(Debug)]
+struct StreamedReply {
+    /// The content block it is.
+    index: Option<u64>,
+    /// Its input JSON so far.
+    input: String,
+    /// The length of the text last reported.
+    shown: usize,
 }
 
 impl StreamParser {
@@ -42,6 +55,7 @@ impl StreamParser {
             ended: false,
             ended_by_result: false,
             rate_limited: None,
+            reply: None,
         }
     }
 
@@ -91,7 +105,7 @@ impl StreamParser {
             Some("system") => self.system(message),
             Some("assistant") => self.assistant(message),
             Some("user") => user(message),
-            Some("stream_event") => stream_event(message),
+            Some("stream_event") => self.stream_event(message),
             Some("rate_limit_event") => {
                 self.rate_limit(message);
                 Vec::new()
@@ -257,24 +271,165 @@ impl StreamParser {
     }
 }
 
-/// A partial-message line, printed with `--include-partial-messages`: only
-/// a text block's delta is kept, as [`BackendEvent::TextDelta`]. Tool input
-/// and thinking deltas are dropped; their blocks arrive whole later.
-fn stream_event(message: &Map<String, Json>) -> Vec<BackendEvent> {
-    let Some(event) = message.get("event") else {
-        return Vec::new();
-    };
-    let delta = &event["delta"];
-    if event["type"] == "content_block_delta"
-        && delta["type"] == "text_delta"
-        && let Some(text) = delta["text"].as_str()
-        && !text.is_empty()
-    {
-        return vec![BackendEvent::TextDelta {
-            text: text.to_owned(),
-        }];
+impl StreamParser {
+    /// A partial-message line, printed with `--include-partial-messages`:
+    /// a text block's delta is kept, as [`BackendEvent::TextDelta`], and
+    /// the text of a `send_message` call as it is written, as
+    /// [`BackendEvent::ReplyDraft`]. Other tool input and thinking deltas
+    /// are dropped; their blocks arrive whole later.
+    fn stream_event(&mut self, message: &Map<String, Json>) -> Vec<BackendEvent> {
+        let Some(event) = message.get("event") else {
+            return Vec::new();
+        };
+        let index = event["index"].as_u64();
+        let delta = &event["delta"];
+        match event["type"].as_str() {
+            Some("content_block_start") => {
+                let block = &event["content_block"];
+                self.reply = (block["type"] == "tool_use"
+                    && block["name"]
+                        .as_str()
+                        .and_then(|name| name.strip_prefix(&self.tool_prefix))
+                        == Some(SEND_MESSAGE))
+                .then(|| StreamedReply {
+                    index,
+                    input: String::new(),
+                    shown: 0,
+                });
+                Vec::new()
+            }
+            Some("content_block_delta") if delta["type"] == "text_delta" => delta["text"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(|text| BackendEvent::TextDelta {
+                    text: text.to_owned(),
+                })
+                .into_iter()
+                .collect(),
+            Some("content_block_delta") if delta["type"] == "input_json_delta" => {
+                let Some(reply) = self.reply.as_mut().filter(|reply| reply.index == index) else {
+                    return Vec::new();
+                };
+                reply
+                    .input
+                    .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                match partial_text(&reply.input) {
+                    Some(text) if text.len() > reply.shown => {
+                        reply.shown = text.len();
+                        vec![BackendEvent::ReplyDraft { text }]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Some("content_block_stop" | "message_start") => {
+                if self
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| reply.index == index)
+                    || event["type"] == "message_start"
+                {
+                    self.reply = None;
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
-    Vec::new()
+}
+
+/// The system tool whose text is the lead's reply.
+const SEND_MESSAGE: &str = "send_message";
+
+/// The `text` member of a JSON object still being written, decoded as far
+/// as it goes, or `None` before its value starts.
+fn partial_text(json: &str) -> Option<String> {
+    let mut chars = json.chars().peekable();
+    let mut depth = 0_u32;
+    let mut expect_key = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                depth += 1;
+                expect_key = depth == 1;
+            }
+            '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 1 => expect_key = true,
+            '"' => {
+                let (string, complete) = partial_string(&mut chars);
+                if !(depth == 1 && expect_key) {
+                    continue;
+                }
+                expect_key = false;
+                if !complete || string != "text" {
+                    continue;
+                }
+                while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                chars.next_if_eq(&':')?;
+                while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                chars.next_if_eq(&'"')?;
+                return Some(partial_string(&mut chars).0);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A JSON string after its opening quote, decoded up to its closing quote
+/// or as far as it is written, and whether it closed. A escape cut off at
+/// the end is left out.
+fn partial_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (String, bool) {
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return (out, true),
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    return (out, false);
+                };
+                match escaped {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'u' => {
+                        let Some(unit) = hex4(chars) else {
+                            return (out, false);
+                        };
+                        if (0xD800..0xDC00).contains(&unit) {
+                            // A surrogate pair: the low half must follow.
+                            if chars.next() != Some('\\') || chars.next() != Some('u') {
+                                return (out, false);
+                            }
+                            let Some(low) = hex4(chars) else {
+                                return (out, false);
+                            };
+                            let code = 0x10000
+                                + ((unit - 0xD800) << 10)
+                                + (low.wrapping_sub(0xDC00) & 0x3FF);
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        } else {
+                            out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    (out, false)
+}
+
+/// Four hex digits, or `None` when they are cut off.
+fn hex4(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
+    let mut unit = 0;
+    for _ in 0..4 {
+        unit = unit * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(unit)
 }
 
 fn user(message: &Map<String, Json>) -> Vec<BackendEvent> {
@@ -633,5 +788,69 @@ mod tests {
         ];
         assert!(feed(&mut parser, &lines).is_empty());
         assert!(!parser.ended());
+    }
+
+    #[test]
+    fn the_text_of_a_send_message_call_streams_as_it_is_written() {
+        let mut parser = StreamParser::new(true);
+        let line = |event: Json| {
+            json!({"type": "stream_event", "event": event, "session_id": SESSION}).to_string()
+        };
+        let input = |index: u64, partial: &str| {
+            line(json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": partial}}))
+        };
+        let lines = [
+            line(json!({"type": "message_start", "message": {"id": "msg_01"}})),
+            // Another tool's input is not a reply.
+            line(
+                json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "toolu_0", "name": "mcp__threadlane__create_task", "input": {}}}),
+            ),
+            input(0, r#"{"text": "not this"}"#),
+            line(json!({"type": "content_block_stop", "index": 0})),
+            line(
+                json!({"type": "content_block_start", "index": 1, "content_block":
+                {"type": "tool_use", "id": "toolu_1", "name": "mcp__threadlane__send_message", "input": {}}}),
+            ),
+            input(1, r#"{"urgency":"normal","te"#),
+            input(1, r#"xt": "Line one\n"#),
+            input(1, r#"\"two\" \ud83d"#),
+            input(1, r#"\ude00 caf\u00"#),
+            input(1, r#"e9"}"#),
+            line(json!({"type": "content_block_stop", "index": 1})),
+            input(1, r#"late"#),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let drafts: Vec<String> = feed(&mut parser, &lines)
+            .into_iter()
+            .map(|event| match event {
+                BackendEvent::ReplyDraft { text } => text,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            drafts,
+            [
+                "Line one\n",
+                "Line one\n\"two\" ",
+                "Line one\n\"two\" \u{1f600} caf",
+                "Line one\n\"two\" \u{1f600} café",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_partial_text_member_decodes_as_far_as_it_is_written() {
+        assert_eq!(partial_text(r#"{"te"#), None);
+        assert_eq!(partial_text(r#"{"text""#), None);
+        assert_eq!(partial_text(r#"{"text": "#), None);
+        assert_eq!(partial_text(r#"{"text": ""#).as_deref(), Some(""));
+        assert_eq!(partial_text(r#"{"text": "a\"#).as_deref(), Some("a"));
+        // A nested or later member named text is not the one.
+        assert_eq!(
+            partial_text(r#"{"meta": {"text": "no"}, "note": "text", "text": "yes"#).as_deref(),
+            Some("yes")
+        );
     }
 }

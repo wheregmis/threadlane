@@ -1228,12 +1228,15 @@ pub trait HubApi: Send + Sync + fmt::Debug {
     /// The live run-status channel (#857): what changed in the active runs
     /// after `after`, or a snapshot of them when `after` is `None` or no
     /// longer usable. Waits up to `wait` for a change when there is none.
-    /// Nothing it returns is durable. The default refuses, as a hub from
-    /// before the channel does; clients then poll instead.
+    /// Nothing it returns is durable. Reply drafts (#860) are left out
+    /// unless `drafts` says the follower understands them. The default
+    /// refuses, as a hub from before the channel does; clients then poll
+    /// instead.
     async fn live_runs(
         &self,
         _after: Option<LiveCursor>,
         _wait: Duration,
+        _drafts: bool,
     ) -> Result<LiveRunUpdate, ApiError> {
         Err(ApiError::Invalid(
             "live run status is not offered here".into(),
@@ -1297,6 +1300,11 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<LiveCursor>,
         wait_ms: u64,
+        /// Whether the follower understands reply drafts (#860). A client
+        /// from before them omits it and is never sent one, which it could
+        /// not parse; a hub from before them ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drafts: bool,
     },
     Org {
         request: OrgRequest,
@@ -1371,8 +1379,12 @@ pub async fn dispatch(api: &dyn HubApi, request: ClientRequest) -> ClientRespons
             .feed(after, Duration::from_millis(wait_ms))
             .await
             .map(|items| ClientResponse::Feed { items }),
-        ClientRequest::LiveRuns { after, wait_ms } => api
-            .live_runs(after, Duration::from_millis(wait_ms))
+        ClientRequest::LiveRuns {
+            after,
+            wait_ms,
+            drafts,
+        } => api
+            .live_runs(after, Duration::from_millis(wait_ms), drafts)
             .await
             .map(|update| ClientResponse::LiveRuns { update }),
         ClientRequest::Org { request } => api

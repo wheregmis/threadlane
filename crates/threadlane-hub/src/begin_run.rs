@@ -584,6 +584,9 @@ impl LocalLink {
         // Only a lead's own reply to you streams (#860); best effort.
         let stream_reply = lane.kind == LaneKind::Lead
             && !dreaming
+            // Only Claude's partial text is streamed as ephemeral deltas;
+            // the others print journaled fragments (#860).
+            && backend == BackendKind::Claude
             // Only a reply to you is delivered from the run's final text.
             && events.iter().any(|event| {
                 event.kind == threadlane_core::model::EventKind::UserMessage

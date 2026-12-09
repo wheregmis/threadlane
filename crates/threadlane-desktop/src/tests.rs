@@ -11018,7 +11018,7 @@ mod live_status {
         let answer = core
             .space_api("work")
             .unwrap()
-            .live_runs(None, Duration::ZERO)
+            .live_runs(None, Duration::ZERO, true)
             .await;
         assert!(matches!(answer, Err(ApiError::Invalid(_))));
         assert_eq!(

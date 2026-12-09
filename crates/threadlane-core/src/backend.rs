@@ -352,6 +352,11 @@ pub enum BackendEvent {
     /// follows as [`Self::Text`]. Never journaled: the runner sends the
     /// text so far to live followers and keeps no row of it.
     TextDelta { text: String },
+    /// The text of the `send_message` call being written, in full so far,
+    /// from its streamed input (#860). Produced only when
+    /// [`RunRequest::stream_text`] asks for it; the finished call follows
+    /// as [`Self::ToolUse`]. Never journaled, like [`Self::TextDelta`].
+    ReplyDraft { text: String },
     /// The model reasoned before its next step: a Claude `thinking` block
     /// or a Codex `reasoning` item. Only a signal: the reasoning itself is
     /// never kept, since it would be stored in the journal.

@@ -1112,7 +1112,8 @@ impl Desktop {
                         let api = core.read().await.space_api(&named).map_err(|error| {
                             threadlane_core::client::ApiError::Unreachable(error.to_string())
                         })?;
-                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT).await
+                        api.live_runs(cursor, threadlane_desktop::LIVE_WAIT, true)
+                            .await
                     })
                     .await
                     .unwrap_or_else(|error| {

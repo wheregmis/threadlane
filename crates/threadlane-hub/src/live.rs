@@ -217,6 +217,21 @@ impl LiveLog {
         true
     }
 
+    /// Whether any run holds a draft its followers see.
+    pub(crate) fn holds_drafts(&self) -> bool {
+        !self.lock().drafts.is_empty()
+    }
+
+    /// Withdraws every draft held, as when pacing closes and a held reply
+    /// must not show (#860). A later draft shows again once it opens.
+    pub(crate) fn withdraw_drafts(&self) {
+        let mut state = self.lock();
+        let runs: Vec<RunId> = state.drafts.keys().copied().collect();
+        for run_id in runs {
+            self.end_draft(&mut state, run_id, false);
+        }
+    }
+
     /// Whether `run_id` holds a draft its followers see.
     pub(crate) fn has_draft(&self, run_id: RunId) -> bool {
         self.lock().drafts.contains_key(&run_id)

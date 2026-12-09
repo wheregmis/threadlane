@@ -869,7 +869,7 @@ async fn a_streamed_reply_is_sent_as_drafts_and_never_journaled() {
             .then(delta("Let me "))
             .then(delta("check."))
             .then(ScriptStep::Text("Let me check.".into()))
-            .call("toolu_1", "send_message", json!({"text": "hi"}))
+            .call("toolu_1", "create_task", json!({"title": "Look"}))
             .then(delta("The answer"))
             .then(delta(" is 4."))
             .then(ScriptStep::Text("The answer is 4.".into()))
@@ -908,6 +908,49 @@ async fn a_streamed_reply_is_sent_as_drafts_and_never_journaled() {
 }
 
 #[tokio::test]
+async fn a_reply_sent_with_send_message_streams_and_stays_shown() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    let reply = |text: &str| ScriptStep::Emit(BackendEvent::ReplyDraft { text: text.into() });
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Let me answer."))
+            .then(reply("The ans"))
+            .then(reply("The answer is 4."))
+            .call(
+                "toolu_1",
+                "send_message",
+                json!({"text": "The answer is 4."}),
+            )
+            // What follows the call is not the reply.
+            .then(delta("Sent."))
+            .then(ScriptStep::Text("Sent.".into()))
+            .finish("Sent."),
+    );
+
+    assert!(h.runner.work_once().await.expect("work_once"));
+
+    let sent = drafts(&h);
+    assert_eq!(sent.first().map(String::as_str), Some("Let me answer."));
+    assert_eq!(sent.last().map(String::as_str), Some("The answer is 4."));
+    assert!(
+        !sent
+            .iter()
+            .any(|text| text.is_empty() || text.contains("Sent")),
+        "never withdrawn nor replaced after the call: {sent:?}"
+    );
+    assert!(
+        !journal_events(&h.link)
+            .iter()
+            .any(|event| matches!(event, BackendEvent::ReplyDraft { .. })),
+        "no row per draft"
+    );
+}
+
+#[tokio::test]
 async fn deltas_are_dropped_when_the_reply_does_not_stream() {
     let h = Harness::new();
     h.link.grant(lease(LANE));
@@ -925,6 +968,37 @@ async fn deltas_are_dropped_when_the_reply_does_not_stream() {
             .iter()
             .any(|event| matches!(event, BackendEvent::TextDelta { .. }))
     );
+}
+
+#[tokio::test]
+async fn a_stalled_draft_does_not_hold_up_the_end_of_the_run() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    h.link.stall_drafts();
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    h.backend.scripted.push(
+        Script::new()
+            .then(delta("Hel"))
+            .then(delta("lo"))
+            .then(ScriptStep::Text("Hello".into()))
+            .finish("Hello"),
+    );
+
+    // Well within the draft's own send limit: the end does not wait for it.
+    let worked = tokio::time::timeout(Duration::from_secs(1), h.runner.work_once())
+        .await
+        .expect("the run ends while its draft is stalled");
+    assert!(worked.expect("work_once"));
+    assert!(
+        h.calls()
+            .iter()
+            .any(|call| matches!(call, Call::Complete { .. })),
+        "the reply is committed"
+    );
+    // One draft at a time: the stalled one keeps newer text waiting.
+    assert_eq!(drafts(&h), ["Hel"]);
 }
 
 #[tokio::test]

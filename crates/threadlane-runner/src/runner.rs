@@ -40,7 +40,7 @@ use tokio::task::{JoinError, JoinSet};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::config::RunnerConfig;
-use crate::draft::ReplyDraft;
+use crate::draft::{DRAFT_SEND_LIMIT, ReplyDraft};
 use crate::error::RunnerError;
 use crate::lane::{LaneExit, LaneState, Stop};
 use crate::mirror::{Flush, Mirror};
@@ -674,6 +674,9 @@ impl Inner {
         let mut draft = ReplyDraft::default();
         let draft_timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(draft_timer);
+        // At most one draft is on its way, raced with the events, so a slow
+        // hub delays only the next draft, never a stop or the run's end.
+        let mut draft_send: Option<DraftSend> = None;
         loop {
             // The timer may flush while the backend is producing its next event.
             // Keep that read alive across a flush: it can include a tool call.
@@ -689,8 +692,12 @@ impl Inner {
                             mirror.flush(self.link.as_ref(), &lane.lease(), Flush::WhenReachable).await?;
                             buffered = 0;
                         }
-                        () = &mut draft_timer, if draft.pending() => {
-                            self.send_draft(lane, assignment, &mut draft, draft_timer.as_mut()).await;
+                        delivered = draft_sent(&mut draft_send) => {
+                            draft_send = None;
+                            draft_answered(&mut draft, delivered, draft_timer.as_mut());
+                        }
+                        () = &mut draft_timer, if draft.pending() && draft_send.is_none() => {
+                            draft_send = self.start_draft(lane, assignment, &mut draft);
                         }
                         event = &mut event => break Next::Event(event),
                     }
@@ -714,17 +721,25 @@ impl Inner {
             };
             // A piece of the reply being written is shown, never journaled,
             // and too frequent for the per-event checks below.
-            if let Some(BackendEvent::TextDelta { text }) = &event {
+            if let Some(BackendEvent::TextDelta { text } | BackendEvent::ReplyDraft { text }) =
+                &event
+            {
                 if assignment.stream_reply {
-                    draft.delta(text);
-                    let now = tokio::time::Instant::now();
-                    let due = draft.due(now);
-                    if due <= now {
-                        self.send_draft(lane, assignment, &mut draft, draft_timer.as_mut())
-                            .await;
+                    if matches!(event, Some(BackendEvent::ReplyDraft { .. })) {
+                        draft.reply(text);
                     } else {
-                        // Coalesced: sent when due, or with the next block.
-                        draft_timer.as_mut().reset(due);
+                        draft.delta(text);
+                    }
+                    // With a draft on its way, its answer re-arms the timer.
+                    if draft_send.is_none() {
+                        let now = tokio::time::Instant::now();
+                        let due = draft.due(now);
+                        if due <= now {
+                            draft_send = self.start_draft(lane, assignment, &mut draft);
+                        } else {
+                            // Coalesced: sent when due, or with the next block.
+                            draft_timer.as_mut().reset(due);
+                        }
                     }
                 }
                 continue;
@@ -773,13 +788,18 @@ impl Inner {
             if assignment.stream_reply {
                 match &event {
                     BackendEvent::Text { text } => draft.block(text),
-                    // Text before a tool call was narration, not the reply.
+                    // The reply itself, which shows until it is delivered.
+                    BackendEvent::ToolUse { name, input, .. } if name == SEND_MESSAGE => {
+                        if let Some(text) = input["text"].as_str() {
+                            draft.sent(text);
+                        }
+                    }
+                    // Text before another tool call was narration, not the reply.
                     BackendEvent::ToolUse { .. } => draft.withdraw(),
                     _ => {}
                 }
-                if !event.is_terminal() {
-                    self.send_draft(lane, assignment, &mut draft, draft_timer.as_mut())
-                        .await;
+                if !event.is_terminal() && draft_send.is_none() {
+                    draft_send = self.start_draft(lane, assignment, &mut draft);
                 }
             }
             if event.is_terminal() {
@@ -804,36 +824,35 @@ impl Inner {
         }
     }
 
-    /// Shows live followers the reply as it stands now. Best effort: a
-    /// lost draft only delays what the next one shows. A failed send is
-    /// retried by `timer`, re-armed here so retries keep [`DRAFT_INTERVAL`]
-    /// apart instead of spinning while the hub is unreachable.
-    ///
-    /// [`DRAFT_INTERVAL`]: crate::draft::DRAFT_INTERVAL
-    async fn send_draft(
+    /// Starts showing live followers the reply as it stands now, if they
+    /// have not seen it. Best effort: a lost draft only delays what the
+    /// next one shows. The send is bounded by [`DRAFT_SEND_LIMIT`] and its
+    /// answer goes to [`draft_answered`].
+    fn start_draft(
         &self,
         lane: &LaneState,
         assignment: &RunAssignment,
         draft: &mut ReplyDraft,
-        timer: std::pin::Pin<&mut tokio::time::Sleep>,
-    ) {
-        let Some(text) = draft.take(tokio::time::Instant::now()) else {
-            return;
-        };
-        match self
-            .link
-            .reply_draft(&lane.lease(), assignment.run_id, &text)
-            .await
-        {
-            Ok(()) => draft.delivered(),
-            Err(error) => {
-                // Kept pending: the timer, the next event or a later delta
-                // sends it again, no sooner than the interval allows.
-                draft.failed();
-                timer.reset(draft.due(tokio::time::Instant::now()));
-                debug!(run = %assignment.run_id, %error, "could not stream the reply draft");
+    ) -> Option<DraftSend> {
+        let text = draft.take(tokio::time::Instant::now())?;
+        let link = Arc::clone(&self.link);
+        let lease = lane.lease();
+        let run_id = assignment.run_id;
+        Some(Box::pin(async move {
+            match tokio::time::timeout(DRAFT_SEND_LIMIT, link.reply_draft(&lease, run_id, &text))
+                .await
+            {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) => {
+                    debug!(run = %run_id, %error, "could not stream the reply draft");
+                    false
+                }
+                Err(_elapsed) => {
+                    debug!(run = %run_id, "the reply draft was not answered in time");
+                    false
+                }
             }
-        }
+        }))
     }
 
     async fn fold_in(
@@ -1782,6 +1801,39 @@ fn describe(decision: DecisionId, outcome: &Json) -> String {
     }
     told.push('\n');
     told
+}
+
+/// The system tool a lead replies with; its text is the reply's draft.
+const SEND_MESSAGE: &str = "send_message";
+
+/// A reply draft on its way to the hub; resolves to whether it arrived.
+type DraftSend = std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// The answer to the draft on its way; never resolves while there is none.
+async fn draft_sent(send: &mut Option<DraftSend>) -> bool {
+    match send {
+        Some(send) => send.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Takes the answer to a draft sent. A failed one stays pending, and the
+/// timer is re-armed so the next send, a retry or newer text, keeps
+/// [`DRAFT_INTERVAL`] after the last instead of spinning while the hub is
+/// unreachable.
+///
+/// [`DRAFT_INTERVAL`]: crate::draft::DRAFT_INTERVAL
+fn draft_answered(
+    draft: &mut ReplyDraft,
+    delivered: bool,
+    timer: std::pin::Pin<&mut tokio::time::Sleep>,
+) {
+    if delivered {
+        draft.delivered();
+    } else {
+        draft.failed();
+    }
+    timer.reset(draft.due(tokio::time::Instant::now()));
 }
 
 async fn stop_backend(run: &mut dyn BackendRun) {

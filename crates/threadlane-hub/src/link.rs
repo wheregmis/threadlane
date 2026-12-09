@@ -334,8 +334,9 @@ impl HubLink for LocalLink {
         final_text: Option<&str>,
     ) -> Result<RunOutcome, LinkError> {
         let (outcome, replied) = self.commit(lease, run_id, final_text).await?;
-        // Only the final text delivered as the reply replaces the draft,
-        // and only if pacing sends it now rather than holding it.
+        // Only a reply the run sent, with send_message or as its final
+        // text, replaces the draft, and only if pacing sends it now rather
+        // than holding it.
         let replied =
             replied && self.core.inner.live.has_draft(run_id) && self.streams_now(run_id).await;
         self.announce_end(run_id, replied);
