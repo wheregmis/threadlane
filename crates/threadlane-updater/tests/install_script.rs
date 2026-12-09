@@ -320,3 +320,27 @@ fn lists_no_folder_on_linux() {
     assert!(release.install().status.success());
     assert!(!release.home().join("Library").exists());
 }
+
+#[test]
+fn waits_for_an_app_updating_the_same_cli() {
+    let release = Release::new();
+    let lock = fs::File::create(release.bin().join(".threadlane.lock")).unwrap();
+    lock.lock().unwrap();
+    let installing = std::thread::spawn(move || {
+        let out = release.install();
+        (release, out)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !installing.is_finished(),
+        "install.sh did not wait for the lock"
+    );
+    lock.unlock().unwrap();
+    let (release, out) = installing.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(release.bin().join(".threadlane.sha256").exists());
+}

@@ -60,6 +60,17 @@ mkdir -p "$tmp/x"
 if [ "$ext" = zip ]; then unzip -q "$tmp/$asset" -d "$tmp/x"; else tar -xzf "$tmp/$asset" -C "$tmp/x"; fi
 
 mkdir -p "$BIN_DIR"
+# Takes the lock the app holds while it updates this folder's CLI, so the
+# app never acts on a CLI and record this script is between writing. The
+# lock (flock) is on fd 9's open file and lasts until this script exits.
+if [ -f "$tmp/x/threadlane" ]; then
+  exec 9>>"$BIN_DIR/.threadlane.lock" || die "cannot open $BIN_DIR/.threadlane.lock"
+  if command -v flock >/dev/null 2>&1; then flock 9 || die "cannot lock $BIN_DIR"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or die $!; flock($f, LOCK_EX) or die $!' \
+      || die "cannot lock $BIN_DIR"
+  else die "flock or perl is required to lock $BIN_DIR"; fi
+fi
 # Move into place with a rename so a running hub keeps its old inode until restarted.
 for f in threadlane threadlane-hub threadlane-desktop; do
   [ -f "$tmp/x/$f" ] || continue

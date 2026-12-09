@@ -288,7 +288,7 @@ pub(crate) fn cli_notice(
             | cli::Sync::Unverified(_),
         ) => None,
         Err(error) => Some(Err(format!(
-            "The threadlane CLI at {shown} was not updated: {error}."
+            "The threadlane CLI at {shown} could not be synced to this app's build: {error}."
         ))),
     }
 }
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(
             cli_notice(target, Err("Permission denied".to_owned())),
             Some(Err(
-                "The threadlane CLI at /home/a/.local/bin/threadlane was not updated: Permission denied."
+                "The threadlane CLI at /home/a/.local/bin/threadlane could not be synced to this app's build: Permission denied."
                     .to_owned()
             ))
         );
