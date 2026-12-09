@@ -113,20 +113,33 @@ Then open Threadlane from `~/Applications` (macOS) or run `threadlane-desktop`. 
 
 ## Build and test
 
+Builds, checks, tests and releases use [Forge](https://forge.prismsdk.dev),
+which wraps Cargo with its own code generator and a shared build store.
+Install it once with `scripts/install-forge.sh` (it also installs Rust
+1.100.1, the toolchain Forge's backend links against) and type `forge`
+wherever you would type `cargo`:
+
 ```sh
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+forge build --workspace
+forge test --fast --workspace      # each test in its own process, in parallel
+forge test --doc --workspace       # doctests, which --fast skips
+forge clippy --workspace --all-targets -- -D warnings
+forge fmt --all -- --check
 ```
 
-`cargo test` runs nothing that calls a model. The milestone 1 exit tests are
+Without Forge, `scripts/forge.sh` runs the same command with Cargo (it drops
+Forge-only flags such as `--llvm` and `--fast`), and plain `cargo` works as
+before. CI and the release workflow run through `scripts/forge.sh`, so a
+failed Forge install falls back to Cargo with a warning instead of failing.
+
+`forge test` runs nothing that calls a model. The milestone 1 exit tests are
 in `crates/threadlane-hub/tests/exit/` and run the real hub and runner on an
 in-memory database, a fake clock, and a scripted backend.
 
 ### Hotpath benchmarks
 
-Run either fixed workload locally with allocation and timing measurements:
+Run either fixed workload locally with allocation and timing measurements.
+These stay on Cargo so their numbers compare with the baselines on main:
 
 ```sh
 HOTPATH_METRICS_SERVER_OFF=1 cargo run --locked --release -p threadlane-benchmarks --bin run_protocol --features hotpath,hotpath-alloc
@@ -142,6 +155,9 @@ to main establish baselines, and pull requests produce reports for the Hotpath r
 Use Conventional Commit titles for squash merges. Release Please maintains a
 release PR on main. Merging it tags the workspace and attaches the desktop app,
 CLI and hub for Apple Silicon and Linux (x86_64 and aarch64), with SHA-256 checksums.
+Forge's own backend compiles the shipped binaries. If a release build breaks
+under it, set `FORGE_CODEGEN: --llvm` in `.github/workflows/release.yml` to
+generate code with LLVM, as Cargo does.
 
 Use **App settings → Check for updates** to update the desktop app. In a
 paired space, use **Space settings → Check for updates** to update its hub,
@@ -479,11 +495,11 @@ Without `--env`, the app uses the same default client directory as
 
 ## Long and live tests
 
-The database gate of `Plan.md` §18.1 runs briefly in `cargo test`. The full
+The database gate of `Plan.md` §18.1 runs briefly in `forge test`. The full
 gate kills a writer thousands of times:
 
 ```sh
-THREADLANE_CRASH_GATE_ITERATIONS=3000 cargo test --release -p threadlane-store \
+THREADLANE_CRASH_GATE_ITERATIONS=3000 forge test --release -p threadlane-store \
     --test crash_gate -- --nocapture
 ```
 
@@ -491,24 +507,24 @@ The live tests run the real `claude` and `codex` on your logged-in accounts
 and are ignored by default:
 
 ```sh
-cargo test -p threadlane-backend-claude -- --ignored   # the driver against claude
-cargo test -p threadlane-backend-codex -- --ignored    # the driver against codex
-cargo test -p threadlane-hub -- --ignored              # the hub binary end to end
+forge test -p threadlane-backend-claude -- --ignored   # the driver against claude
+forge test -p threadlane-backend-codex -- --ignored    # the driver against codex
+forge test -p threadlane-hub -- --ignored              # the hub binary end to end
 ```
 
 The backend conformance suite (`Plan.md` §16, in
 `threadlane_testkit::conformance`) checks what the system relies on from each
 backend: an unattended run with full access, the event stream, the system's
 tools, resume by id, each deny rule refusing its command, and the usage limit.
-`cargo test` runs it against fake `claude` and `codex` scripts (they need
+`forge test` runs it against fake `claude` and `codex` scripts (they need
 `curl`). Run it against the real tools whenever one of them is updated:
 
 ```sh
-cargo test -p threadlane-backend-claude --test live -- --ignored real_claude_passes_the_conformance_suite
-cargo test -p threadlane-backend-antigravity --test live -- --ignored
-THREADLANE_OPENCODE=opencode2 THREADLANE_OPENCODE_MODEL=<provider/model> cargo test -p threadlane-backend-opencode --test live -- --ignored
-THREADLANE_CODEX_MODEL=<model> cargo test -p threadlane-backend-codex --test live -- --ignored real_codex_conforms
-cargo test -p threadlane-backend-codex --test live -- --ignored the_deny_rules   # codex execpolicy check only; no model
+forge test -p threadlane-backend-claude --test live -- --ignored real_claude_passes_the_conformance_suite
+forge test -p threadlane-backend-antigravity --test live -- --ignored
+THREADLANE_OPENCODE=opencode2 THREADLANE_OPENCODE_MODEL=<provider/model> forge test -p threadlane-backend-opencode --test live -- --ignored
+THREADLANE_CODEX_MODEL=<model> forge test -p threadlane-backend-codex --test live -- --ignored real_codex_conforms
+forge test -p threadlane-backend-codex --test live -- --ignored the_deny_rules   # codex execpolicy check only; no model
 ```
 
 A real usage limit cannot be provoked, so that row is checked only against

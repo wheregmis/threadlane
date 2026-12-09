@@ -30,6 +30,9 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ inputs.release_tag || inputs.tag || github.ref_name }}
+  # Shipped binaries are compiled by Forge's own backend. Set this to --llvm
+  # to have forge generate code with LLVM instead (same binaries as cargo).
+  FORGE_CODEGEN: ""
 
 jobs:
   build:
@@ -51,10 +54,16 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.95.0
+      # Forge's prebuilt backends link against Rust 1.100.1 (and 1.99.1).
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.platform }}
+      - name: Install Forge
+        shell: bash
+        run: scripts/install-forge.sh
 
       - name: Verify release tag
         shell: bash
@@ -92,11 +101,11 @@ jobs:
             exit 1
           fi
           if [[ "$RUNNER_OS" == macOS ]]; then
-            scripts/bundle-desktop.sh
+            CARGO=scripts/forge.sh BUILD_FLAGS="$FORGE_CODEGEN" scripts/bundle-desktop.sh
           else
-            cargo build --locked --release --bin threadlane-desktop
+            scripts/forge.sh build --locked --release $FORGE_CODEGEN --bin threadlane-desktop
           fi
-          cargo build --locked --release --bin threadlane --bin threadlane-hub
+          scripts/forge.sh build --locked --release $FORGE_CODEGEN --bin threadlane --bin threadlane-hub
           mkdir package
           cp target/release/{threadlane,threadlane-hub} package/
           if [[ "$RUNNER_OS" == macOS ]]; then
@@ -121,7 +130,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.100.1
+      # The signer is a tool, not shipped code: plain cargo installs it.
       - name: Install release signer
         run: cargo install --locked cargo-packager --version 0.11.8
 

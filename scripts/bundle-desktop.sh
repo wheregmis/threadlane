@@ -4,18 +4,21 @@
 #
 #   scripts/bundle-desktop.sh            # release build
 #   PROFILE=debug scripts/bundle-desktop.sh
+#   CARGO=scripts/forge.sh BUILD_FLAGS=--llvm scripts/bundle-desktop.sh
 set -eu
 
 cd "$(dirname "$0")/.."
 profile="${PROFILE:-release}"
 cargo="${CARGO:-cargo}"
+# Extra build flags, unquoted on purpose so several can be given.
+flags="${BUILD_FLAGS:-}"
 package_id=$("$cargo" pkgid --locked -p threadlane-desktop)
 version=${package_id##*#}
 version=${version##*@}
 if [ "$profile" = release ]; then
-    "$cargo" build --locked --release -p threadlane-desktop -p threadlane-hub
+    "$cargo" build --locked --release $flags -p threadlane-desktop -p threadlane-hub
 else
-    "$cargo" build --locked -p threadlane-desktop -p threadlane-hub
+    "$cargo" build --locked $flags -p threadlane-desktop -p threadlane-hub
 fi
 
 target_dir="${CARGO_TARGET_DIR:-target}"
