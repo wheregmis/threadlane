@@ -342,6 +342,10 @@ pub enum BackendEvent {
     SessionMissing,
     /// Assistant text.
     Text { text: String },
+    /// The model reasoned before its next step: a Claude `thinking` block
+    /// or a Codex `reasoning` item. Only a signal: the reasoning itself is
+    /// never kept, since it would be stored in the journal.
+    Thinking,
     /// The agent used a tool (its own or the system's). For the system's
     /// tools `name` is the bare tool name (`send_message`), without any
     /// prefix the backend adds.
@@ -635,6 +639,18 @@ mod tests {
         deny_rules_for_run,
     };
     use crate::model::Mode;
+
+    #[test]
+    fn thinking_is_journaled_as_a_bare_signal() {
+        // The hub reads `{"type": "thinking"}` as the step "Thinking".
+        let entry = serde_json::to_value(super::BackendEvent::Thinking).unwrap();
+        assert_eq!(entry, serde_json::json!({ "type": "thinking" }));
+        assert_eq!(
+            serde_json::from_value::<super::BackendEvent>(entry).unwrap(),
+            super::BackendEvent::Thinking
+        );
+        assert!(!super::BackendEvent::Thinking.is_terminal());
+    }
 
     #[test]
     fn deny_rules_are_mode_and_taint_aware_and_keep_hard_gates() {
