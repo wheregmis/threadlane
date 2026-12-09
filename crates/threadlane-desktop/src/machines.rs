@@ -298,12 +298,14 @@ fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<(Machine
         .collect()
 }
 
-/// Whether `label` is the stand-in [`account_label`] makes for a CLI that
-/// named no account: `claude@machine-1`.
-fn is_fallback_label(kind: BackendKind, label: &str) -> bool {
+/// The machine a stand-in [`account_label`] names, `1` for
+/// `claude@machine-1`; `None` for a label the CLI reported.
+fn fallback_machine(kind: BackendKind, label: &str) -> Option<MachineId> {
     label
-        .strip_prefix(&format!("{kind}@machine-"))
-        .is_some_and(|id| id.parse::<i64>().is_ok())
+        .strip_prefix(&format!("{kind}@machine-"))?
+        .parse()
+        .ok()
+        .map(MachineId)
 }
 
 /// One model login as the machines screen lists it: once, however many
@@ -330,6 +332,10 @@ pub struct Login {
     /// The machines by identity: this computer, or a machine of one space.
     /// Names are not identities across hubs.
     holders: Vec<String>,
+    /// For a stand-in label, the machine it names, by the same identity:
+    /// `codex@machine-1` of two hubs is two logins unless both are this
+    /// computer.
+    owner: Option<String>,
 }
 
 impl AppState {
@@ -388,13 +394,21 @@ impl AppState {
                     }
                 }
                 // A label the CLI reported names one account wherever it is
-                // used; a fallback label names a machine of one hub, so it is
-                // the same login only on the same machines.
-                let named = !is_fallback_label(backend, &label);
+                // used; a stand-in label names a machine of one hub, so it
+                // is the same login only for the same machine.
+                let owner = fallback_machine(backend, &label).map(|id| {
+                    let local = space
+                        .machines
+                        .iter()
+                        .any(|machine| machine.id == id && space.is_local_machine(machine));
+                    if local {
+                        "this computer".to_owned()
+                    } else {
+                        format!("{}/{id}", space.name)
+                    }
+                });
                 let index = match logins.iter().position(|login| {
-                    login.backend == backend
-                        && login.label == label
-                        && (named || login.holders == holders)
+                    login.backend == backend && login.label == label && login.owner == owner
                 }) {
                     Some(index) => {
                         let login = &mut logins[index];
@@ -418,6 +432,7 @@ impl AppState {
                             spaces: Vec::new(),
                             limited: Vec::new(),
                             holders,
+                            owner,
                         });
                         at_of.push(None);
                         logins.len() - 1

@@ -12299,3 +12299,49 @@ async fn a_logged_in_cli_is_a_login_before_it_has_a_reading_and_fallbacks_stay_p
         ]
     );
 }
+
+#[tokio::test]
+async fn stand_in_account_records_without_a_login_stay_per_machine() {
+    let work = FakeHub::new("Work", Vec::new());
+    let home = FakeHub::new("Home", Vec::new());
+    let mut worker = machine(2, MachineStatus::Offline);
+    worker.is_hub = false;
+    for hub in [&work, &home] {
+        *hub.machines.lock().unwrap() = vec![machine(1, MachineStatus::Online), worker.clone()];
+        *hub.accounts.lock().unwrap() = ["codex@machine-1", "codex@machine-2"]
+            .into_iter()
+            .zip(1..)
+            .map(|(label, id)| Account {
+                id: threadlane_core::ids::AccountId(id),
+                label: label.to_owned(),
+                backend: BackendKind::Codex,
+                max_parallel: None,
+                cooldown_until: None,
+            })
+            .collect();
+    }
+    let (_dir, core) = core(&[("work", &work), ("home", &home)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    let when = When {
+        now: Timestamp::from_millis(0),
+        offset_minutes: 0,
+    };
+    let shown: Vec<_> = state
+        .logins(&when)
+        .into_iter()
+        .map(|login| (login.label, login.spaces))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "codex@machine-1".to_owned(),
+                vec!["work".to_owned(), "home".to_owned()]
+            ),
+            ("codex@machine-2".to_owned(), vec!["work".to_owned()]),
+            ("codex@machine-2".to_owned(), vec!["home".to_owned()]),
+        ],
+        "machine 1 is this computer in both; each hub's machine 2 is its own"
+    );
+}
