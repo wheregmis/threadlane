@@ -5997,6 +5997,130 @@ async fn stage_three_hold_undo_flush_and_confirmation_use_the_original_recipient
 }
 
 #[tokio::test]
+async fn reply_chip_send_hold_undo_failure_retarget_and_dispatch_lifecycle() {
+    let (work, _dir, core, mut state, to) = mention_space().await;
+    let other = Destination::Lead("work".into(), "General".into());
+    let at = Timestamp::from_millis(5_000);
+    let lead_quote = ReplyQuote::new("Lead", "14:20", "Should we ship PR #800?");
+    let owner_quote = ReplyQuote::new("You", "14:21", "Let's check tests first.");
+
+    // Attaching a reply alone does not enable Send and leaves textarea text untouched.
+    state.reply_to_message(&to, lead_quote.clone());
+    assert_eq!(state.draft(&to), "");
+    assert_eq!(state.draft_reply(&to), Some(&lead_quote));
+    assert!(!state.is_send_enabled(&to));
+
+    // Typing enables Send; replacing the reply swaps the chip without losing draft text.
+    state.edit_draft(&to, "Yes, go ahead.");
+    assert!(state.is_send_enabled(&to));
+    state.reply_to_message(&to, owner_quote.clone());
+    assert_eq!(state.draft(&to), "Yes, go ahead.");
+    assert_eq!(state.draft_reply(&to), Some(&owner_quote));
+
+    // Dismissing clears only the reply chip, keeping typed draft text.
+    assert!(state.clear_reply(&to));
+    assert!(!state.clear_reply(&to));
+    assert_eq!(state.draft_reply(&to), None);
+    assert_eq!(state.draft(&to), "Yes, go ahead.");
+
+    // Hold + Undo restores clean draft text (not raw markdown quote) and the reply chip.
+    state.set_hold_messages(true).unwrap();
+    state.reply_to_message(&to, lead_quote.clone());
+    let expected_wire = "> **Lead** · 14:20\n> Should we ship PR #800?\n\nYes, go ahead.";
+    let hold = state.request_send(to.clone(), at).held.unwrap();
+    assert!(
+        matches!(
+            state.conversation("work", "api", &when()).as_slice(),
+            [Line::Day(_), Line::Sending { text, .. }] if text == expected_wire
+        ),
+        "optimistic Sending row must display the formatted quote block"
+    );
+    // Even if the user dismissed the chip during hold, Undo restores it cleanly.
+    assert!(state.clear_reply(&to));
+    assert!(state.undo_send(&to));
+    assert_eq!(state.draft(&to), "Yes, go ahead.");
+    assert_eq!(state.draft_reply(&to), Some(&lead_quote));
+    assert!(state.tick_send(hold).is_none());
+
+    // Repeating Send with the same text and reply expedites; changing reply starts a new hold.
+    let first_hold = state.request_send(to.clone(), at).held.unwrap();
+    let expedited = state.request_send(to.clone(), at);
+    assert!(expedited.held.is_none());
+    let outgoing = expedited.flushed.unwrap();
+    assert_eq!(outgoing.id, first_hold);
+    assert_eq!(outgoing.text, expected_wire);
+
+    // Delivery failure preserves both the clean typed text and the reply chip.
+    work.down.store(true, Ordering::SeqCst);
+    state.finish_send(outgoing.clone(), outgoing.deliver(&core).await);
+    assert_eq!(state.draft(&to), "Yes, go ahead.");
+    assert_eq!(state.draft_reply(&to), Some(&lead_quote));
+    assert!(state.send_error(&to).is_some());
+
+    // Changing reply during hold flushes the old send and holds the new one.
+    work.down.store(false, Ordering::SeqCst);
+    let _held = state.request_send(to.clone(), at).held.unwrap();
+    state.reply_to_message(&to, owner_quote.clone());
+    let second = state.request_send(to.clone(), at);
+    let flushed = second.flushed.unwrap();
+    assert_eq!(flushed.text, expected_wire);
+    assert!(second.held.is_some());
+
+    // Deliver the flushed send to FakeHub: hub receives the quoted text,
+    // optimistic reconciliation avoids duplicates, and the newer held reply stays intact.
+    let result = flushed.deliver(&core).await;
+    let event_id = result.as_ref().unwrap().accepted.event_id;
+    work.history.lock().unwrap().push(ConversationEntry::You {
+        event_id,
+        text: flushed.text.clone(),
+        images: Vec::new(),
+        at,
+    });
+    assert!(state.has_optimistic_copy(&to, expected_wire, &[], at));
+    state.finish_send(flushed, result);
+    assert_eq!(
+        state.draft_reply(&to),
+        Some(&owner_quote),
+        "finishing an older send must not clear a newer reply chip"
+    );
+
+    // Undo the second held send, then send immediately and confirm both text and reply clear.
+    assert!(state.undo_send(&to));
+    state.set_hold_messages(false).unwrap();
+    let immediate = state.request_send(to.clone(), at).immediate.unwrap();
+    assert_eq!(
+        immediate.text,
+        "> **You** · 14:21\n> Let's check tests first.\n\nYes, go ahead."
+    );
+    let result = immediate.deliver(&core).await;
+    state.finish_send(immediate, result);
+    assert_eq!(state.draft(&to), "");
+    assert_eq!(state.draft_reply(&to), None);
+
+    // Moving a draft carries its reply chip to the new destination.
+    state.edit_draft(&to, "Carry over");
+    state.reply_to_message(&to, lead_quote.clone());
+    state.move_draft(&to, &other);
+    assert_eq!(state.draft_reply(&to), None);
+    assert_eq!(state.draft_reply(&other), Some(&lead_quote));
+    assert_eq!(state.draft(&other), "Carry over");
+
+    // Dispatching an @agent while replying carries the quoted context in goal
+    // while keeping title derived from the typed text.
+    state.edit_draft(&to, "@Reviewer verify the fix");
+    state.pick_agent(&to, "Reviewer", 0);
+    state.reply_to_message(&to, lead_quote.clone());
+    let specs = state.dispatch_specs(&to, state.draft(&to), &when());
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].title, "verify the fix");
+    assert!(
+        specs[0].goal.starts_with(
+            "> **Lead** · 14:20\n> Should we ship PR #800?\n\n@Reviewer verify the fix"
+        )
+    );
+}
+
+#[tokio::test]
 async fn stage_three_countdown_flushes_an_edited_second_send_and_keeps_failed_task_text() {
     let work = FakeHub::new("Work", Vec::new());
     let (dir, core) = core(&[("work", &work)]);
@@ -6161,8 +6285,14 @@ async fn stage_three_new_divider_tracks_each_visit_and_the_newest_body_stays_ope
     );
     let to = Destination::Lead("work".into(), "api".into());
     state.edit_draft(&to, "I agree.");
-    state.reply_to_message(&to, "First line\nSecond line");
-    assert_eq!(state.draft(&to), "> First line\n> Second line\n\nI agree.");
+    let reply = ReplyQuote::new("Lead", "14:20", "First line\nSecond line");
+    state.reply_to_message(&to, reply.clone());
+    assert_eq!(state.draft(&to), "I agree.");
+    assert_eq!(state.draft_reply(&to), Some(&reply));
+    assert_eq!(
+        reply.format_message(state.draft(&to)),
+        "> **Lead** · 14:20\n> First line\n> Second line\n\nI agree."
+    );
 }
 
 #[tokio::test]

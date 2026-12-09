@@ -21,8 +21,8 @@ use threadlane_core::ids::TaskId;
 use threadlane_core::model::Mode;
 use threadlane_desktop::{
     Consequence, EarlierStatus, EmptyRegion, LeadPresence, Line, ModeChoice, Part,
-    ProjectTasksViewMode, SpaceTasksViewMode, TaskGroup, When, build_task_dag, message_limit,
-    newest_message, status_label, work_elapsed,
+    ProjectTasksViewMode, ReplyQuote, SpaceTasksViewMode, TaskGroup, When, build_task_dag,
+    message_limit, newest_message, status_label, work_elapsed,
 };
 
 use super::{delete_project::delete_project_item, empty, gap_line, link, menu_item};
@@ -1562,6 +1562,7 @@ impl Desktop {
         let newest = newest_message(&conversation);
         let (run_ink, run_tint) = Status::Running.colors(cx.theme());
         let (fail_ink, fail_tint) = Status::Failed.colors(cx.theme());
+        let archived = self.state.is_archived(space, project);
         for (index, line) in conversation.iter().enumerate() {
             let limit = message_limit(newest, index);
             let said = |id: String,
@@ -1570,12 +1571,17 @@ impl Desktop {
                         time: &str,
                         text: &str,
                         reply: bool| {
-                let reply = reply && main_chat;
+                let reply = reply && !archived && !text.trim().is_empty();
                 let id = format!("conversation-{space}-{project}-{id}");
                 let menu_text = text.to_owned();
+                let reply_quote = reply.then(|| ReplyQuote::new(who, time, text));
+                let button_quote = reply_quote.clone();
+                let reply_button_id = SharedString::from(format!("reply-{id}"));
+                let reply_aria = format!("Reply to {who} at {time}");
                 let menu_view = cx.entity().downgrade();
                 v_flex()
                     .id(SharedString::from(format!("menu-{id}")))
+                    .test_support()
                     .w_full()
                     .gap(XS)
                     .child(
@@ -1600,6 +1606,19 @@ impl Desktop {
                                     .child(who.to_owned()),
                             )
                             .child(div().flex_1())
+                            .children(button_quote.map(|quote| {
+                                button(reply_button_id)
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_none()
+                                    .tab_stop(true)
+                                    .icon(Icon::new(AppIcon::CornerUpLeft).text_color(muted))
+                                    .accessibility_label(reply_aria)
+                                    .tooltip("Reply")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.reply_to(quote.clone(), window, cx);
+                                    }))
+                            }))
                             .child(
                                 meta(time.to_owned(), cx)
                                     .font_features(TABULAR.clone())
@@ -1616,12 +1635,11 @@ impl Desktop {
                             menu.item(menu_item(&menu_view, "Copy text", move |this, _, cx| {
                                 this.copy(text.clone(), cx)
                             }));
-                        if reply {
-                            let quote = menu_text.clone();
+                        if let Some(quote) = reply_quote.clone() {
                             menu = menu.item(menu_item(
                                 &menu_view,
                                 "Reply",
-                                move |this, window, cx| this.reply_to(&quote, window, cx),
+                                move |this, window, cx| this.reply_to(quote.clone(), window, cx),
                             ));
                         }
                         menu
@@ -4789,6 +4807,378 @@ mod lead_presence_ui_tests {
                 window.try_find("stop-run").is_none(),
                 "Main Space Chat header must not render a duplicate Stop button"
             );
+        })
+        .unwrap();
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    fn lead_feed_item(
+        space: &str,
+        project: &str,
+        seq: i64,
+        text: &str,
+        at: Timestamp,
+    ) -> threadlane_client::SpaceFeedItem {
+        use threadlane_core::client::FeedItem;
+        use threadlane_core::ids::{OutboxId, ProjectId};
+        use threadlane_core::model::{OutboxKind, OutboxMessage, OutboxStatus, Urgency};
+
+        threadlane_client::SpaceFeedItem {
+            space: space.to_owned(),
+            item: FeedItem {
+                seq,
+                delivered_at: at,
+                project_name: Some(project.to_owned()),
+                digest: Vec::new(),
+                message: OutboxMessage {
+                    trace_id: None,
+                    id: OutboxId(seq),
+                    project_id: Some(ProjectId(2)),
+                    lane_id: None,
+                    session_id: None,
+                    run_id: None,
+                    tool_call_id: None,
+                    kind: OutboxKind::Message,
+                    decision_id: None,
+                    channel: "client".to_owned(),
+                    body: serde_json::json!({ "text": text }),
+                    urgency: Urgency::Normal,
+                    status: OutboxStatus::Sent,
+                    not_before: None,
+                    attempts: 1,
+                    channel_message_id: None,
+                    created_at: at,
+                    sent_at: Some(at),
+                    delivery_seq: Some(seq),
+                },
+            },
+        }
+    }
+
+    #[gpui_kit::test]
+    fn project_conversation_reply_chip_context_menu_keyboard_and_escape_flow(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{
+            Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+        };
+        use threadlane_core::client::ProjectSummary;
+        use threadlane_core::ids::ProjectId;
+        use threadlane_core::model::Mode;
+        use threadlane_desktop::Destination;
+
+        let mut state = AppState::paired(["work"]);
+        let now = SystemClock.now();
+        let general = ProjectSummary {
+            id: ProjectId(1),
+            name: "General".to_owned(),
+            is_general: true,
+            paused: false,
+            mode_ceiling: Some(Mode::Autonomous),
+            archived: false,
+        };
+        let api = ProjectSummary {
+            id: ProjectId(2),
+            name: "api".to_owned(),
+            is_general: false,
+            paused: false,
+            mode_ceiling: Some(Mode::Autonomous),
+            archived: false,
+        };
+        state.project_created("work", general);
+        state.project_created("work", api);
+        state.receive(lead_feed_item(
+            "work",
+            "api",
+            1,
+            "Ready to merge PR #800?",
+            Timestamp::from_millis(now.as_millis() - 120_000),
+        ));
+        state.sent(
+            "work",
+            "api",
+            "Checking the build first.",
+            EventId(10),
+            Timestamp::from_millis(now.as_millis() - 60_000),
+        );
+        state.apply_lead_status("work", "api", Ok(lead_status("api", None, None)));
+
+        let screen = crate::Screen::Project {
+            space: "work".into(),
+            project: "api".into(),
+            tab: crate::Tab::Conversation,
+        };
+        let (_dir, _rt, window, view) = test_desktop(cx, state, screen);
+        let draw = |cx: &mut TestAppContext| {
+            for _ in 0..4 {
+                let _ = cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+        };
+        draw(cx);
+
+        let dest = Destination::Lead("work".into(), "api".into());
+
+        // Non-General project conversation exposes Reply on both Lead and owner messages.
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                !view.read(cx).is_main_chat("work", "api"),
+                "test targets a regular project conversation, not General"
+            );
+            assert!(window.try_find("composer-reply-chip").is_none());
+            assert!(window.find("reply-conversation-work-api-lead-1").visible());
+            assert!(window.find("reply-conversation-work-api-you-10").visible());
+        })
+        .unwrap();
+
+        // Right-clicking the Lead message opens the context menu with "Copy text" and "Reply".
+        cx.update_window(window.into(), |_, window, cx| {
+            let center = window
+                .find("menu-conversation-work-api-lead-1")
+                .bounds()
+                .center();
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: center,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position: center,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        draw(cx);
+
+        // Navigate via keyboard in the open context menu to "Reply" (second item) and activate it.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        draw(cx);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                window.find("composer-reply-chip").visible(),
+                "choosing Reply from context menu must show the composer reply chip"
+            );
+            assert!(window.find("composer-reply-cancel").visible());
+            let desktop = view.read(cx);
+            let reply = desktop
+                .state
+                .draft_reply(&dest)
+                .expect("reply quote attached");
+            assert_eq!(reply.author, "Lead");
+            assert_eq!(reply.text, "Ready to merge PR #800?");
+            assert!(!reply.time.is_empty());
+            assert!(
+                desktop.composer.focus_handle(cx).is_focused(window),
+                "composer textarea must hold keyboard focus after choosing Reply"
+            );
+        })
+        .unwrap();
+
+        // Type draft text, then click the Reply button on the owner's own message:
+        // the chip switches to "You" without losing typed draft text.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.input("Looks good", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("reply-conversation-work-api-you-10", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.find("composer-reply-chip").visible());
+            let desktop = view.read(cx);
+            let reply = desktop
+                .state
+                .draft_reply(&dest)
+                .expect("owner reply quote attached");
+            assert_eq!(reply.author, "You");
+            assert_eq!(reply.text, "Checking the build first.");
+            assert_eq!(desktop.state.draft(&dest), "Looks good");
+        })
+        .unwrap();
+
+        // Clicking the chip's close button dismisses it and keeps draft text + composer focus.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("composer-reply-cancel", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.try_find("composer-reply-chip").is_none());
+            let desktop = view.read(cx);
+            assert_eq!(desktop.state.draft_reply(&dest), None);
+            assert_eq!(desktop.state.draft(&dest), "Looks good");
+            assert!(desktop.composer.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+
+        // Re-reply to Lead, open the @ mention popover, and verify Escape layering:
+        // first Escape closes the mention popover; second Escape cancels the reply chip
+        // while keeping focus in the composer.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("reply-conversation-work-api-lead-1", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.input(" @", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(window.find("mention-popover").visible());
+            assert!(window.find("composer-reply-chip").visible());
+        })
+        .unwrap();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                window.try_find("mention-popover").is_none(),
+                "first Escape must close the mention popover"
+            );
+            assert!(
+                window.find("composer-reply-chip").visible(),
+                "closing mention popover must keep the reply chip"
+            );
+            assert!(view.read(cx).composer.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                window.try_find("composer-reply-chip").is_none(),
+                "second Escape must cancel the reply chip"
+            );
+            assert_eq!(view.read(cx).state.draft_reply(&dest), None);
+            assert!(
+                view.read(cx).composer.focus_handle(cx).is_focused(window),
+                "cancelling reply via Escape keeps focus in the composer"
+            );
+        })
+        .unwrap();
+
+        // Re-reply to Lead and submit: the outgoing message carries the prefixed quote block.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("reply-conversation-work-api-lead-1", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.submit_draft(window, cx);
+            });
+        })
+        .unwrap();
+        draw(cx);
+        cx.update(|cx| {
+            let desktop = view.read(cx);
+            let sent = desktop
+                .state
+                .outgoing()
+                .find(|outgoing| outgoing.destination == dest)
+                .expect("outgoing reply queued");
+            assert!(
+                sent.text.starts_with("> **Lead** · ")
+                    && sent
+                        .text
+                        .contains("\n> Ready to merge PR #800?\n\nLooks good @"),
+                "sent message must carry the quoted block and typed body: {:?}",
+                sent.text
+            );
+        });
+
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
+    fn archived_project_conversation_hides_reply_controls(cx: &mut TestAppContext) {
+        use threadlane_core::client::ProjectSummary;
+        use threadlane_core::ids::ProjectId;
+        use threadlane_core::model::Mode;
+
+        let mut state = AppState::paired(["work"]);
+        let now = SystemClock.now();
+        state.project_created(
+            "work",
+            ProjectSummary {
+                id: ProjectId(3),
+                name: "old".to_owned(),
+                is_general: false,
+                paused: false,
+                mode_ceiling: Some(Mode::Autonomous),
+                archived: true,
+            },
+        );
+        state.receive(lead_feed_item(
+            "work",
+            "old",
+            1,
+            "Archived lead message.",
+            Timestamp::from_millis(now.as_millis() - 120_000),
+        ));
+        state.sent(
+            "work",
+            "old",
+            "Archived owner message.",
+            EventId(20),
+            Timestamp::from_millis(now.as_millis() - 60_000),
+        );
+        let screen = crate::Screen::Project {
+            space: "work".into(),
+            project: "old".into(),
+            tab: crate::Tab::Conversation,
+        };
+        let (_dir, _rt, window, _view) = test_desktop(cx, state, screen);
+        for _ in 0..3 {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(
+                window
+                    .try_find("reply-conversation-work-old-lead-1")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("reply-conversation-work-old-you-20")
+                    .is_none()
+            );
+            assert!(window.try_find("composer-reply-chip").is_none());
         })
         .unwrap();
         let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());

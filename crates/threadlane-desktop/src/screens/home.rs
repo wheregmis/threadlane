@@ -11,8 +11,8 @@ use gpui_kit::*;
 use threadlane_core::client::TaskSummary;
 use threadlane_core::model::OutboxKind;
 use threadlane_desktop::{
-    AppState, Author, DecisionKey, Draft, Part, Spoken, TimelineEntry, When, count_form,
-    is_quiet_update, question_parts,
+    AppState, Author, DecisionKey, Draft, Part, ReplyQuote, Spoken, TimelineEntry, When,
+    count_form, is_quiet_update, question_parts,
 };
 
 use super::{gap_line, menu_item};
@@ -697,8 +697,13 @@ impl Desktop {
                 .children(crate::components::chat_images::previews(entry.images, cx))
                 .children((screen.is_some() || source.is_some()).then_some(actions))
         });
-        let reply = screen
-            .filter(|screen| !notice && self.main_chat_screen(space).as_ref() == Some(screen));
+        let reply_time = when.moment(entry.at);
+        let reply = entry
+            .project
+            .filter(|project| {
+                !notice && !text.trim().is_empty() && !self.state.is_archived(space, project)
+            })
+            .map(conversation);
         let view = cx.entity().downgrade();
         v_flex()
             .id(SharedString::from(format!("timeline-menu-{id}")))
@@ -711,10 +716,11 @@ impl Desktop {
                     this.copy(copy.clone(), cx)
                 }));
                 if let Some(screen) = &reply {
-                    let (screen, quote) = (screen.clone(), text.clone());
+                    let screen = screen.clone();
+                    let quote = ReplyQuote::new(who.clone(), reply_time.clone(), text.clone());
                     menu = menu.item(menu_item(&view, "Reply", move |this, window, cx| {
                         this.go(screen.clone(), cx);
-                        this.reply_to(&quote, window, cx);
+                        this.reply_to(quote.clone(), window, cx);
                     }));
                 }
                 menu

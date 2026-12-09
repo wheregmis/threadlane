@@ -455,6 +455,9 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return;
         }
+        if self.dismiss_visible_reply(cx) {
+            return;
+        }
         if self.screen == Screen::Home && self.inbox.composing() {
             self.close_inbox_composer(window, cx);
             return;

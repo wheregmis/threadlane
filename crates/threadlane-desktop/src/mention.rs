@@ -314,9 +314,12 @@ impl AppState {
         if picks.is_empty() {
             return Vec::new();
         }
+        let prompt = self.draft_reply(destination).map_or_else(
+            || text.trim().to_owned(),
+            |reply| reply.format_message(text.trim()),
+        );
         let goal = format!(
-            "{}\n\n{}{}",
-            text.trim(),
+            "{prompt}\n\n{}{}",
             self.thread_context(destination, &project, when),
             self.referenced_context(&space, text)
         );
