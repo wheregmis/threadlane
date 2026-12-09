@@ -347,8 +347,7 @@ mod tests {
             fs::write(dir.join("threadlane-desktop"), format!("desktop {version}")).unwrap();
             let target = dir.join(cli::CLI);
             cli(&target, version);
-            let hash = cli::digest(&target).unwrap();
-            fs::write(dir.join(cli::RECORD), format!("{hash} {version}\n")).unwrap();
+            fs::write(dir.join(cli::RECORD), cli::record_line(&target, version)).unwrap();
         }
 
         /// An unpacked release package on `version`.

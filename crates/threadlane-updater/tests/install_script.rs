@@ -97,6 +97,13 @@ impl Release {
     }
 }
 
+/// `<device>:<inode>` of the file at `path`.
+fn id(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::symlink_metadata(path).unwrap();
+    format!("{}:{}", metadata.dev(), metadata.ino())
+}
+
 fn sha256(path: &Path) -> String {
     let out = Command::new("sh")
         .arg("-c")
@@ -125,7 +132,7 @@ fn records_the_cli_it_installed() {
     );
     let cli = release.bin().join("threadlane");
     let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
-    assert_eq!(record, format!("{} {VERSION}\n", sha256(&cli)));
+    assert_eq!(record, format!("{} {VERSION} {}\n", sha256(&cli), id(&cli)));
     assert_eq!(sha256(&cli), sha256(&release.packaged_cli()));
 }
 
@@ -155,10 +162,12 @@ fn never_records_a_cli_put_in_place_during_a_later_step() {
     assert_eq!(fs::read(&cli).unwrap(), fs::read(&mine).unwrap());
     let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
     assert!(!record.contains(&sha256(&mine)), "{record}");
-    assert_eq!(
-        record,
-        format!("{} {VERSION}\n", sha256(&release.packaged_cli()))
-    );
+    let mut words = record.split_whitespace();
+    assert_eq!(words.next(), Some(sha256(&release.packaged_cli()).as_str()));
+    assert_eq!(words.next(), Some(VERSION));
+    // `cp` wrote over the staged file in place, so it is still the file the
+    // record names: the release's hash is what rules it out.
+    assert_eq!(words.next(), Some(id(&cli).as_str()));
 }
 
 #[test]
@@ -179,4 +188,34 @@ fn a_failed_copy_stops_before_recording_a_cli_it_did_not_write() {
     assert_eq!(fs::read(&cli).unwrap(), before);
     assert!(!release.bin().join(".threadlane.sha256").exists());
     assert!(!release.bin().join(".threadlane.new").exists());
+}
+
+#[test]
+fn the_app_updates_only_the_very_cli_it_installed() {
+    use threadlane_updater::cli::{Sync, sync};
+
+    let release = Release::new();
+    let out = release.install();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli = release.bin().join("threadlane");
+    let newer = release.dir.path().join("newer");
+    write_executable(&newer, "#!/bin/sh\necho 'threadlane 0.1.100'\n");
+
+    // A byte-identical copy of the release's CLI, put there by another tool.
+    let before = fs::read(&cli).unwrap();
+    let copy = release.dir.path().join("copy");
+    fs::copy(&cli, &copy).unwrap();
+    fs::rename(&copy, &cli).unwrap();
+    assert!(matches!(sync(&newer, &cli).unwrap(), Sync::NotOurs(_)));
+    assert_eq!(fs::read(&cli).unwrap(), before);
+
+    // The CLI install.sh wrote is updated.
+    let out = release.install();
+    assert!(out.status.success());
+    assert!(matches!(sync(&newer, &cli).unwrap(), Sync::Updated { .. }));
+    assert_eq!(fs::read(&cli).unwrap(), fs::read(&newer).unwrap());
 }

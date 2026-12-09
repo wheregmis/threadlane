@@ -64,20 +64,32 @@ for f in threadlane threadlane-hub threadlane-desktop; do
   [ -f "$tmp/x/$f" ] || continue
   # Any failed step stops the install, so the record below never names a
   # file this script did not write.
-  { cp "$tmp/x/$f" "$BIN_DIR/.$f.new" && chmod 755 "$BIN_DIR/.$f.new" && mv -f "$BIN_DIR/.$f.new" "$BIN_DIR/$f"; } \
+  { cp "$tmp/x/$f" "$BIN_DIR/.$f.new" && chmod 755 "$BIN_DIR/.$f.new"; } \
     || { rm -f "$BIN_DIR/.$f.new"; die "cannot install $BIN_DIR/$f"; }
+  if [ "$f" = threadlane ]; then
+    # Which file this script wrote (device:inode, kept by the rename), so a
+    # byte-identical copy another tool puts there later is not taken as ours.
+    cli_id=$(stat -c '%d:%i' "$BIN_DIR/.$f.new" 2>/dev/null || stat -f '%d:%i' "$BIN_DIR/.$f.new" 2>/dev/null) || cli_id=
+    case "$cli_id" in
+      *[0-9]:[0-9]*) ;;
+      *) rm -f "$BIN_DIR/.$f.new"; die "cannot identify $BIN_DIR/.$f.new" ;;
+    esac
+  fi
+  mv -f "$BIN_DIR/.$f.new" "$BIN_DIR/$f" || { rm -f "$BIN_DIR/.$f.new"; die "cannot install $BIN_DIR/$f"; }
   echo "Installed $BIN_DIR/$f"
 done
 
 # Records the CLI written here, so the app's updates may bring it to the app's
-# build. The hash is of the verified release's file, never of what sits in
-# $BIN_DIR now: a CLI changed since (built, linked or installed another way)
-# does not match it, and the app leaves that CLI alone.
+# build: `<sha256> <version> <device>:<inode>`. The hash is of the verified
+# release's file, never of what sits in $BIN_DIR now, and the identity is of
+# the file this script staged: a CLI changed or replaced since (built, linked
+# or installed another way, even as a byte-identical copy) does not match, and
+# the app leaves that CLI alone.
 if [ -f "$tmp/x/threadlane" ]; then
   if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$tmp/x/threadlane" | awk '{ print $1 }')
   else sum=$(shasum -a 256 "$tmp/x/threadlane" | awk '{ print $1 }'); fi
   [ -n "$sum" ] || die "cannot hash the release's threadlane"
-  { echo "$sum $version" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
+  { echo "$sum $version $cli_id" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
     || { rm -f "$BIN_DIR/.threadlane.sha256.new"; die "cannot record $BIN_DIR/threadlane"; }
 fi
 
