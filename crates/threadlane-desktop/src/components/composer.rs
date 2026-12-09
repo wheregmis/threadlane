@@ -229,7 +229,7 @@ impl Desktop {
                     let (space, project) = (space.clone(), project.clone());
                     let (view, choose) = (view.clone(), Rc::clone(&choose));
                     menu = menu.item(PopupMenuItem::new(name.clone()).checked(*checked).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             let _gone = view.update(cx, |this, cx| {
                                 let from = this.composer_destination();
                                 if from
@@ -240,8 +240,11 @@ impl Desktop {
                                 }
                                 choose(&mut this.state, &space, &project);
                                 if let (Some(from), Some(to)) = (from, this.composer_destination())
+                                    && from != to
                                 {
+                                    this.mention = MentionPopover::default();
                                     this.state.move_draft(&from, &to);
+                                    this.sync_drafts(window, cx);
                                 }
                                 cx.notify();
                             });
@@ -1156,13 +1159,29 @@ impl Desktop {
 
     pub(crate) fn reply_to(
         &mut self,
+        destination: Destination,
         reply: ReplyQuote,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(destination) = self.composer_destination() else {
+        // Bind Reply to the conversation that owns the quoted message even if
+        // To: on this Conversation tab was pointed at another lead.
+        if let Screen::Project {
+            space,
+            project,
+            tab: Tab::Conversation,
+        } = &self.screen
+            && let Destination::Lead(dest_space, dest_project) = &destination
+            && space == dest_space
+            && project == dest_project
+            && self.state.chat_target(space, project) != (space.as_str(), project.as_str())
+        {
+            self.state.reset_chat_target();
+            self.mention = MentionPopover::default();
+        }
+        if self.composer_destination().as_ref() != Some(&destination) {
             return;
-        };
+        }
         self.state.reply_to_message(&destination, reply);
         self.sync_drafts(window, cx);
         let focus = self.draft_input(destination.draft()).focus_handle(cx);

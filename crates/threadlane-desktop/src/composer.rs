@@ -65,11 +65,14 @@ impl ReplyQuote {
         let mut lines: Vec<String> = Vec::new();
         let author = self.author.trim();
         let time = self.time.trim();
-        match (author.is_empty(), time.is_empty()) {
-            (false, false) => lines.push(format!("> **{author}** · {time}")),
-            (false, true) => lines.push(format!("> **{author}**")),
-            (true, false) => lines.push(format!("> {time}")),
-            (true, true) => {}
+        let header = match (author.is_empty(), time.is_empty()) {
+            (false, false) => Some(format!("**{author}** · {time}")),
+            (false, true) => Some(format!("**{author}**")),
+            (true, false) => Some(time.to_owned()),
+            (true, true) => None,
+        };
+        if let Some(header) = header {
+            lines.push(format!("> {}", neutralize_skill_mentions(&header)));
         }
 
         let source = strip_leading_quote(&self.text);
@@ -83,19 +86,14 @@ impl ReplyQuote {
                 truncated = true;
                 break;
             }
-            let fence_trimmed = line.trim_start_matches([' ', '\t', '>']);
-            let fence_char = fence_trimmed
-                .chars()
-                .next()
-                .filter(|ch| matches!(ch, '`' | '~'));
-            let fence_len = fence_char.map_or(0, |ch| {
-                fence_trimmed
-                    .bytes()
-                    .take_while(|byte| *byte == ch as u8)
-                    .count()
-            });
             let line_chars = line.chars().count();
             let taken = if line_chars > remaining {
+                if (open_fence.is_none() && is_fence_opener(line))
+                    || is_fence_closer(open_fence, line)
+                {
+                    truncated = true;
+                    break;
+                }
                 truncated = true;
                 let cut = line
                     .char_indices()
@@ -105,24 +103,10 @@ impl ReplyQuote {
                 format!("{}…", line[..cut].trim_end())
             } else {
                 remaining = remaining.saturating_sub(line_chars + 1);
-                if fence_len >= 3 {
-                    let ch = fence_char.expect("fence_len >= 3 implies a fence character");
-                    match open_fence {
-                        None if ch == '~' || !fence_trimmed[fence_len..].contains('`') => {
-                            open_fence = Some((ch, fence_len));
-                        }
-                        Some((open_ch, open_len))
-                            if open_ch == ch
-                                && fence_len >= open_len
-                                && fence_trimmed[fence_len..].trim().is_empty() =>
-                        {
-                            open_fence = None;
-                        }
-                        _ => {}
-                    }
-                }
                 line.to_owned()
             };
+            let taken = neutralize_skill_mentions(&taken);
+            update_fence(&mut open_fence, &taken);
             if taken.is_empty() {
                 quoted_lines.push(">".to_owned());
             } else {
@@ -153,28 +137,180 @@ impl ReplyQuote {
     }
 }
 
-/// Drops a leading Markdown blockquote (for example, a prior reply quote) when
-/// non-empty prose follows it, so replying to a reply quotes what the author
-/// actually wrote rather than nesting quotes.
+/// Neutralizes `/skill:` mentions at [`threadlane_core::memory::parse_skill_mentions`]
+/// boundaries by backslash-escaping `/` to `\/`, which CommonMark renders as `/`
+/// while preventing quoted text from activating skill playbooks on the hub.
+fn neutralize_skill_mentions(text: &str) -> String {
+    const PREFIX: &str = "/skill:";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut plain = 0;
+    let mut i = 0;
+    while i + PREFIX.len() <= bytes.len() {
+        if bytes[i] == b'/'
+            && text
+                .get(i..i + PREFIX.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+            && text[..i].chars().next_back().is_none_or(|prev| {
+                prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | '"' | '\'' | ',' | ';')
+            })
+        {
+            out.push_str(&text[plain..i]);
+            out.push('\\');
+            out.push_str(&text[i..i + PREFIX.len()]);
+            i += PREFIX.len();
+            plain = i;
+            continue;
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    if plain < text.len() {
+        out.push_str(&text[plain..]);
+    }
+    out
+}
+
+fn fence_run(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start_matches([' ', '\t', '>']);
+    let ch = trimmed
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '`' | '~'))?;
+    let len = trimmed.bytes().take_while(|byte| *byte == ch as u8).count();
+    (len >= 3).then_some((ch, len, &trimmed[len..]))
+}
+
+fn is_fence_opener(line: &str) -> bool {
+    fence_run(line).is_some_and(|(ch, _, rest)| ch == '~' || !rest.contains('`'))
+}
+
+fn is_fence_closer(open_fence: Option<(char, usize)>, line: &str) -> bool {
+    let Some((open_ch, open_len)) = open_fence else {
+        return false;
+    };
+    fence_run(line)
+        .is_some_and(|(ch, len, rest)| ch == open_ch && len >= open_len && rest.trim().is_empty())
+}
+
+fn update_fence(open_fence: &mut Option<(char, usize)>, line: &str) {
+    let Some((ch, len, rest)) = fence_run(line) else {
+        return;
+    };
+    match *open_fence {
+        None if ch == '~' || !rest.contains('`') => {
+            *open_fence = Some((ch, len));
+        }
+        Some((open_ch, open_len)) if open_ch == ch && len >= open_len && rest.trim().is_empty() => {
+            *open_fence = None;
+        }
+        _ => {}
+    }
+}
+
+/// Drops a leading prior reply quote block (generated by [`ReplyQuote::format_message`])
+/// when non-empty prose follows it, so replying to a reply quotes what the author
+/// actually wrote rather than nesting quotes, while preserving ordinary opening
+/// Markdown blockquotes.
 fn strip_leading_quote(text: &str) -> &str {
     let trimmed = text.trim();
-    if !trimmed.starts_with('>') {
+    let mut lines = trimmed.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return trimmed;
+    };
+    if !is_reply_quote_header(first.trim_end_matches(['\r', '\n'])) {
         return trimmed;
     }
-    let mut offset = 0;
-    for line in trimmed.split_inclusive('\n') {
+    let mut offset = first.len();
+    let mut saw_quoted_body = false;
+    let mut saw_blank = false;
+    for line in lines {
         let line_trimmed = line.trim();
         if line_trimmed.starts_with('>') {
+            saw_quoted_body = true;
             offset += line.len();
         } else if line_trimmed.is_empty() {
+            saw_blank = true;
             offset += line.len();
             break;
         } else {
             break;
         }
     }
+    if !saw_quoted_body || !saw_blank {
+        return trimmed;
+    }
     let rest = trimmed[offset..].trim();
     if rest.is_empty() { trimmed } else { rest }
+}
+
+/// Whether `line` matches the header emitted by [`ReplyQuote::format_message`]:
+/// `> **Author** · <timestamp>` or `> **<known speaker>**`.
+fn is_reply_quote_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("> **") else {
+        return false;
+    };
+    let Some((author, after)) = rest.split_once("**") else {
+        return false;
+    };
+    if author.is_empty() || author.trim() != author || author.ends_with(':') {
+        return false;
+    }
+    if after.is_empty() {
+        return is_known_reply_author(author);
+    }
+    after.strip_prefix(" · ").is_some_and(is_reply_quote_time)
+}
+
+fn is_known_reply_author(author: &str) -> bool {
+    matches!(author, "You" | "Lead" | "Space Lead" | "Space lead")
+        || author.ends_with(" lead")
+        || author.ends_with(" Lead")
+}
+
+/// Matches timestamps produced by [`crate::When::time`] and [`crate::When::moment`]:
+/// `HH:MM`, `Today HH:MM`, `Yesterday HH:MM`, `Tomorrow HH:MM`, or `YYYY-MM-DD HH:MM`.
+fn is_reply_quote_time(time: &str) -> bool {
+    if is_clock_hh_mm(time) {
+        return true;
+    }
+    let Some((day, clock)) = time.rsplit_once(' ') else {
+        return false;
+    };
+    if !is_clock_hh_mm(clock) {
+        return false;
+    }
+    matches!(day, "Today" | "Yesterday" | "Tomorrow") || is_iso_date(day)
+}
+
+fn is_clock_hh_mm(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 5
+        || bytes[2] != b':'
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return false;
+    }
+    let Ok(hour) = text[0..2].parse::<u8>() else {
+        return false;
+    };
+    let Ok(minute) = text[3..5].parse::<u8>() else {
+        return false;
+    };
+    hour <= 23 && minute <= 59
+}
+
+fn is_iso_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
 }
 
 /// The two existing draft fields used by the four composer placements.
@@ -241,6 +377,8 @@ pub struct Outgoing {
     pub(crate) draft_text: String,
     /// The reply quote attached to this submission, if any.
     pub(crate) reply: Option<ReplyQuote>,
+    /// Monotonic identity of the reply slot when this submission was created.
+    pub(crate) reply_generation: u64,
 }
 
 impl Outgoing {
@@ -304,6 +442,8 @@ struct DraftState {
     picks: Vec<Pick>,
     /// The conversation message this draft is replying to, if any.
     reply: Option<ReplyQuote>,
+    /// Monotonic identity incremented whenever `reply` is attached or cleared.
+    reply_generation: u64,
 }
 
 impl DraftState {
@@ -319,6 +459,18 @@ impl DraftState {
             self.picks.push(pick);
         }
     }
+
+    fn rotate_pick_keys(&mut self) {
+        for pick in &mut self.picks {
+            pick.key = ClientCore::request_id();
+        }
+    }
+
+    fn matches_submission(&self, send: &Outgoing) -> bool {
+        self.text == send.draft_text
+            && self.reply == send.reply
+            && self.reply_generation == send.reply_generation
+    }
 }
 
 #[derive(Debug, Default)]
@@ -327,12 +479,25 @@ pub(crate) struct Composer {
     held: Option<(Outgoing, u8)>,
     sending: Vec<Outgoing>,
     next_id: u64,
+    next_reply_generation: u64,
 }
 
 impl Composer {
     fn start(&mut self, send: Outgoing) -> Outgoing {
         self.sending.push(send.clone());
         send
+    }
+
+    fn next_reply_generation(&mut self) -> u64 {
+        self.next_reply_generation += 1;
+        self.next_reply_generation
+    }
+
+    fn has_newer_send(&self, destination: &Destination, id: u64) -> bool {
+        self.sending
+            .iter()
+            .chain(self.held.iter().map(|(send, _)| send))
+            .any(|other| other.destination == *destination && other.id > id)
     }
 }
 
@@ -446,8 +611,9 @@ impl AppState {
             .map_or(&[], |draft| &draft.picks)
     }
 
-    /// Carries the text, images, and reply target typed for `from` over to `to`, so
-    /// choosing another recipient keeps what you were writing.
+    /// Carries the text and images typed for `from` over to `to`, so choosing
+    /// another recipient keeps what you were writing. A reply quote belongs to
+    /// its source conversation and is cleared rather than forwarded.
     pub fn move_draft(&mut self, from: &Destination, to: &Destination) {
         if from == to {
             return;
@@ -458,15 +624,16 @@ impl AppState {
         let text = std::mem::take(&mut draft.text);
         let images = std::mem::take(&mut draft.images);
         let picks = std::mem::take(&mut draft.picks);
-        let reply = draft.reply.take();
+        let cleared_reply = draft.reply.take().is_some();
+        if cleared_reply {
+            self.composer.next_reply_generation += 1;
+            draft.reply_generation = self.composer.next_reply_generation;
+        }
         if !text.trim().is_empty() {
             self.preserve_draft(to, &text, picks);
         }
         if !images.is_empty() {
             self.restore_images(to, images);
-        }
-        if let Some(reply) = reply {
-            self.composer.drafts.entry(to.clone()).or_default().reply = Some(reply);
         }
     }
 
@@ -479,23 +646,33 @@ impl AppState {
     /// Attaches a quoted message as the reply chip for `destination` without
     /// altering any text already typed in the composer.
     pub fn reply_to_message(&mut self, destination: &Destination, reply: ReplyQuote) {
+        let generation = self.composer.next_reply_generation();
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
         draft.reply = Some(reply);
+        draft.reply_generation = generation;
+        draft.rotate_pick_keys();
         draft.error = None;
     }
 
     /// Clears any attached reply quote on `destination`. Returns `true` when
     /// a reply quote was present and removed.
     pub fn clear_reply(&mut self, destination: &Destination) -> bool {
-        let Some(draft) = self.composer.drafts.get_mut(destination) else {
+        let had_reply = self
+            .composer
+            .drafts
+            .get(destination)
+            .is_some_and(|draft| draft.reply.is_some());
+        if !had_reply {
             return false;
-        };
-        if draft.reply.take().is_some() {
-            draft.error = None;
-            true
-        } else {
-            false
         }
+        let generation = self.composer.next_reply_generation();
+        if let Some(draft) = self.composer.drafts.get_mut(destination) {
+            draft.reply = None;
+            draft.reply_generation = generation;
+            draft.rotate_pick_keys();
+            draft.error = None;
+        }
+        true
     }
 
     /// Adds a reference to the end of the draft, on its own paragraph.
@@ -566,6 +743,7 @@ impl AppState {
         let images = draft.images.clone();
         let picks = draft.picks.clone();
         let reply = draft.reply.clone();
+        let reply_generation = draft.reply_generation;
         let text = reply.as_ref().map_or_else(
             || draft_text.clone(),
             |quote| quote.format_message(&draft_text),
@@ -597,6 +775,7 @@ impl AppState {
             send.destination == destination
                 && send.draft_text == draft_text
                 && send.reply == reply
+                && send.reply_generation == reply_generation
                 && send.images == images
                 && send
                     .dispatch
@@ -617,6 +796,7 @@ impl AppState {
             picks,
             draft_text,
             reply,
+            reply_generation,
         };
         if self.hold_messages() {
             request.held = Some(send.id);
@@ -653,19 +833,18 @@ impl AppState {
             self.preserve_draft(destination, &send.draft_text, send.picks);
             self.restore_images(destination, send.images);
             if let Some(reply) = send.reply {
-                self.restore_reply(destination, reply);
+                self.restore_reply(destination, reply, send.reply_generation);
             }
         }
         true
     }
 
-    fn restore_reply(&mut self, destination: &Destination, reply: ReplyQuote) {
-        self.composer
-            .drafts
-            .entry(destination.clone())
-            .or_default()
-            .reply
-            .get_or_insert(reply);
+    fn restore_reply(&mut self, destination: &Destination, reply: ReplyQuote, generation: u64) {
+        let draft = self.composer.drafts.entry(destination.clone()).or_default();
+        if draft.reply.is_none() {
+            draft.reply = Some(reply);
+            draft.reply_generation = generation;
+        }
     }
 
     fn restore_images(&mut self, destination: &Destination, images: Vec<ImageAttachment>) {
@@ -772,6 +951,7 @@ impl AppState {
             .collect::<Vec<_>>()
             .join(", ");
         let started_pick = |pick: &Pick| done.contains(&pick.agent.as_str());
+        let same_draft_has_newer_send = self.composer.has_newer_send(destination, send.id);
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
         // Only this submission's picks: the same agent picked since stays picked.
         draft.picks.retain(|pick| {
@@ -779,24 +959,22 @@ impl AppState {
         });
         match result {
             Ok(()) => {
-                if draft.text == send.draft_text {
+                if !same_draft_has_newer_send && draft.matches_submission(&send) {
                     draft.replace("");
-                }
-                if draft.reply == send.reply {
                     draft.reply = None;
                 }
                 self.report(Activity::Done(format!("Started {started}.")));
             }
             Err(error) => {
                 let (rest, picks) = drop_picks(&send.draft_text, &send.picks, started_pick);
-                if draft.text == send.draft_text {
+                if draft.matches_submission(&send) {
                     draft.text = rest;
                     draft.picks = picks;
                 } else {
                     self.preserve_draft(destination, &rest, picks);
                 }
                 if let Some(reply) = send.reply {
-                    self.restore_reply(destination, reply);
+                    self.restore_reply(destination, reply, send.reply_generation);
                 }
                 let why = if done.is_empty() {
                     describe(&error)
@@ -836,16 +1014,12 @@ impl AppState {
         let label = send.destination.label();
         match result {
             Ok(sent) => {
-                let same_draft_has_newer_send = self
-                    .outgoing()
-                    .any(|other| other.destination == *destination && other.id > send.id);
+                let same_draft_has_newer_send = self.composer.has_newer_send(destination, send.id);
                 if !same_draft_has_newer_send
                     && let Some(draft) = self.composer.drafts.get_mut(destination)
                 {
-                    if draft.text == send.draft_text {
+                    if draft.matches_submission(&send) {
                         draft.replace("");
-                    }
-                    if draft.reply == send.reply {
                         draft.reply = None;
                     }
                     for image in &send.images {
@@ -886,7 +1060,7 @@ impl AppState {
                 self.preserve_draft(destination, &send.draft_text, send.picks);
                 self.restore_images(destination, send.images);
                 if let Some(reply) = send.reply {
-                    self.restore_reply(destination, reply);
+                    self.restore_reply(destination, reply, send.reply_generation);
                 }
                 self.fail_send(destination, why);
             }
@@ -987,5 +1161,195 @@ mod tests {
         let long_line = ReplyQuote::new("Lead", "14:30", "🚀".repeat(REPLY_QUOTE_CHARS + 20));
         let formatted = long_line.format_message("Got it");
         assert!(formatted.contains("…\n\nGot it"));
+    }
+
+    #[test]
+    fn reply_quote_preserves_ordinary_opening_blockquotes_and_strips_only_prior_reply_headers() {
+        // Ordinary leading Markdown blockquote must NOT be stripped in excerpt or sent quote.
+        let requirement = ReplyQuote::new(
+            "Lead",
+            "14:20",
+            "> Must support dark mode and keyboard navigation.\n\nCan you confirm?",
+        );
+        assert_eq!(
+            requirement.excerpt(),
+            "> Must support dark mode and keyboard navigation. Can you confirm?"
+        );
+        assert_eq!(
+            requirement.format_message("Confirmed."),
+            "> **Lead** · 14:20\n> > Must support dark mode and keyboard navigation.\n>\n> Can you confirm?\n\nConfirmed."
+        );
+
+        // Bold labels and non-speaker bold headings in opening quotes stay intact.
+        let bold_label = ReplyQuote::new(
+            "Lead",
+            "14:21",
+            "> **Requirement:** Keep the existing hub protocol.\n\nCan you confirm?",
+        );
+        assert_eq!(
+            bold_label.excerpt(),
+            "> **Requirement:** Keep the existing hub protocol. Can you confirm?"
+        );
+        assert!(
+            bold_label
+                .format_message("Yes.")
+                .contains("> > **Requirement:** Keep the existing hub protocol.")
+        );
+
+        let bold_heading = ReplyQuote::new(
+            "Lead",
+            "14:22",
+            "> **Note**\n> Keep backwards compatibility.\n\nCan you confirm?",
+        );
+        assert_eq!(
+            bold_heading.excerpt(),
+            "> **Note** > Keep backwards compatibility. Can you confirm?"
+        );
+        assert!(
+            bold_heading
+                .format_message("Yes.")
+                .contains("> > **Note**\n> > Keep backwards compatibility.")
+        );
+
+        // Recognized prior reply headers (today, Yesterday, ISO date, and no-time speaker) strip cleanly.
+        for prior in [
+            "> **Lead** · 14:20\n> Old line\n\nNew answer.",
+            "> **Space Lead** · Yesterday 09:15\n> Line 1\n>\n> Line 2\n\nNew answer.",
+            "> **api lead** · 2026-11-15 14:20\n> Old line\n\nNew answer.",
+            "> **You**\n> Old line\n\nNew answer.",
+        ] {
+            let quote = ReplyQuote::new("Lead", "14:30", prior);
+            assert_eq!(quote.excerpt(), "New answer.", "excerpt for {prior:?}");
+            assert_eq!(
+                quote.format_message("Follow up"),
+                "> **Lead** · 14:30\n> New answer.\n\nFollow up",
+                "format_message for {prior:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_quote_neutralizes_quoted_skill_mentions_while_body_mentions_stay_active() {
+        let quoted_skills = ReplyQuote::new(
+            "Lead",
+            "14:20",
+            "Run /skill:rust-review or (/SKILL:Accessibility-Audit), \"/skill:deploy\", /skill:a;/skill:b.\n```text\n/skill:in-code\n```",
+        );
+
+        // Replying with plain prose must activate zero skills while keeping mentions readable.
+        let plain_reply = quoted_skills.format_message("Sounds good, I will check.");
+        assert!(
+            threadlane_core::memory::parse_skill_mentions(&plain_reply).is_empty(),
+            "quoted skill mentions must be inert: {plain_reply}"
+        );
+        assert!(
+            plain_reply.contains(r"\/skill:rust-review"),
+            "quoted skill mention should stay readable as escaped Markdown: {plain_reply}"
+        );
+        assert!(plain_reply.contains(r"(\/SKILL:Accessibility-Audit)"));
+        assert!(plain_reply.contains(r"\/skill:in-code"));
+
+        // Replying with a /skill: mention in the typed body activates ONLY the body's skill.
+        let active_reply =
+            quoted_skills.format_message("Running /skill:release-notes on this now.");
+        assert_eq!(
+            threadlane_core::memory::parse_skill_mentions(&active_reply),
+            vec!["release-notes".to_owned()],
+            "only body skill mentions may activate: {active_reply}"
+        );
+
+        // Even a skill token inside the author field stays inert.
+        let tricky_author = ReplyQuote::new("Lead /skill:bad-author", "14:20", "Hello");
+        assert!(
+            threadlane_core::memory::parse_skill_mentions(&tricky_author.format_message("Ok"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reply_quote_char_cap_never_leaves_unclosed_code_fence_for_prose_links() {
+        // 395-char first line leaves 4 chars for the next line's ```python opener:
+        // must not emit a truncated `> ```p…` opener that swallows reply links.
+        let prefix_395 = "a".repeat(REPLY_QUOTE_CHARS - 5);
+        let partial_opener = ReplyQuote::new(
+            "Lead",
+            "14:20",
+            format!("{prefix_395}\n```python\nprint('hi')\n```"),
+        );
+        let formatted = partial_opener.format_message("See T-0780 for details.");
+        assert!(
+            !formatted.contains("```p"),
+            "partial opening fence must not be emitted: {formatted}"
+        );
+        assert!(
+            formatted.contains("> …\n\nSee T-0780 for details."),
+            "truncation ellipsis must precede reply body: {formatted}"
+        );
+        assert!(
+            crate::prose::markdown_source(&formatted).contains("[T-0780](threadlane:T-0780)"),
+            "task link in reply body must remain active after char-cap truncation: {formatted}"
+        );
+
+        // Same boundary with tilde fence opener.
+        let tilde_opener = ReplyQuote::new(
+            "Lead",
+            "14:20",
+            format!("{prefix_395}\n~~~yaml\nkey: val\n~~~"),
+        );
+        let tilde_formatted = tilde_opener.format_message("See T-0780.");
+        assert!(
+            !tilde_formatted.contains("~~~y"),
+            "partial tilde opener must not be emitted: {tilde_formatted}"
+        );
+        assert!(
+            crate::prose::markdown_source(&tilde_formatted).contains("[T-0780](threadlane:T-0780)"),
+            "task link must stay active after tilde opener cap: {tilde_formatted}"
+        );
+
+        // Opener fits exactly within the char cap, leaving 0 chars for code body:
+        // must still close the opened fence cleanly before the ellipsis and reply body.
+        let prefix_390 = "b".repeat(REPLY_QUOTE_CHARS - 10);
+        let exact_opener = ReplyQuote::new(
+            "Lead",
+            "14:21",
+            format!("{prefix_390}\n```python\nprint('hi')\n```"),
+        );
+        let exact_formatted = exact_opener.format_message("Track T-0780.");
+        assert!(
+            exact_formatted.contains("> ```python\n> ```\n> …\n\nTrack T-0780."),
+            "exact-fit fence opener must be closed before reply body: {exact_formatted}"
+        );
+        assert!(
+            crate::prose::markdown_source(&exact_formatted).contains("[T-0780](threadlane:T-0780)")
+        );
+
+        // Inline triple-backtick span truncated before its closing backtick becomes
+        // a fence opener in prose.rs; output-based fence tracking closes it cleanly.
+        let prefix_394 = "c".repeat(REPLY_QUOTE_CHARS - 6);
+        let truncated_inline = ReplyQuote::new(
+            "Lead",
+            "14:22",
+            format!("{prefix_394}\n```ab` trailing text"),
+        );
+        let inline_formatted = truncated_inline.format_message("Verify T-0780.");
+        assert!(
+            crate::prose::markdown_source(&inline_formatted)
+                .contains("[T-0780](threadlane:T-0780)"),
+            "truncated inline backtick span must not swallow reply links: {inline_formatted}"
+        );
+
+        // Closing 4-backtick fence cut off by the char cap must still emit a full 4-backtick closer.
+        let code_body = "d".repeat(REPLY_QUOTE_CHARS - 9);
+        let truncated_closer =
+            ReplyQuote::new("Lead", "14:23", format!("````\n{code_body}\n````\nafter"));
+        let closer_formatted = truncated_closer.format_message("Check T-0780.");
+        assert!(
+            closer_formatted.contains("> ````\n> …\n\nCheck T-0780."),
+            "4-backtick fence must close cleanly: {closer_formatted}"
+        );
+        assert!(
+            crate::prose::markdown_source(&closer_formatted)
+                .contains("[T-0780](threadlane:T-0780)")
+        );
     }
 }

@@ -11,8 +11,8 @@ use gpui_kit::*;
 use threadlane_core::client::TaskSummary;
 use threadlane_core::model::OutboxKind;
 use threadlane_desktop::{
-    AppState, Author, DecisionKey, Draft, Part, ReplyQuote, Spoken, TimelineEntry, When,
-    count_form, is_quiet_update, question_parts,
+    AppState, Author, DecisionKey, Destination, Draft, Part, ReplyQuote, Spoken, TimelineEntry,
+    When, count_form, is_quiet_update, question_parts,
 };
 
 use super::{gap_line, menu_item};
@@ -703,7 +703,12 @@ impl Desktop {
             .filter(|project| {
                 !notice && !text.trim().is_empty() && !self.state.is_archived(space, project)
             })
-            .map(conversation);
+            .map(|project| {
+                (
+                    conversation(project),
+                    Destination::Lead(space.to_owned(), project.to_owned()),
+                )
+            });
         let view = cx.entity().downgrade();
         v_flex()
             .id(SharedString::from(format!("timeline-menu-{id}")))
@@ -715,12 +720,13 @@ impl Desktop {
                 let mut menu = menu.item(menu_item(&view, "Copy text", move |this, _, cx| {
                     this.copy(copy.clone(), cx)
                 }));
-                if let Some(screen) = &reply {
+                if let Some((screen, destination)) = &reply {
                     let screen = screen.clone();
+                    let destination = destination.clone();
                     let quote = ReplyQuote::new(who.clone(), reply_time.clone(), text.clone());
                     menu = menu.item(menu_item(&view, "Reply", move |this, window, cx| {
                         this.go(screen.clone(), cx);
-                        this.reply_to(quote.clone(), window, cx);
+                        this.reply_to(destination.clone(), quote.clone(), window, cx);
                     }));
                 }
                 menu

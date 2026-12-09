@@ -66,6 +66,7 @@ struct FakeHub {
     task_runs: Mutex<Vec<RunSummary>>,
     now: AtomicI64,
     sent_count: AtomicI64,
+    sent_messages: Mutex<Vec<UserMessage>>,
     decisions: Mutex<Vec<Decision>>,
     traced_decisions: Mutex<Vec<Decision>>,
     tasks: Mutex<Vec<TaskSummary>>,
@@ -200,6 +201,7 @@ impl HubApi for FakeHub {
             .lock()
             .unwrap()
             .retain(|stopped| *stopped != target);
+        self.sent_messages.lock().unwrap().push(message.clone());
         Ok(Accepted {
             event_id: EventId(99 + self.sent_count.fetch_add(1, Ordering::SeqCst)),
             project_id: project_id(message.project.as_deref()),
@@ -6175,13 +6177,22 @@ async fn reply_chip_send_hold_undo_failure_retarget_and_dispatch_lifecycle() {
     assert_eq!(state.draft(&to), "");
     assert_eq!(state.draft_reply(&to), None);
 
-    // Moving a draft carries its reply chip to the new destination.
+    // Moving a draft carries its typed text over without forwarding the source
+    // conversation's reply quote to another recipient.
     state.edit_draft(&to, "Carry over");
     state.reply_to_message(&to, lead_quote.clone());
     state.move_draft(&to, &other);
     assert_eq!(state.draft_reply(&to), None);
-    assert_eq!(state.draft_reply(&other), Some(&lead_quote));
+    assert_eq!(state.draft_reply(&other), None);
     assert_eq!(state.draft(&other), "Carry over");
+    let retargeted = state.request_send(other.clone(), at).immediate.unwrap();
+    assert_eq!(retargeted.destination, other);
+    assert_eq!(retargeted.text, "Carry over");
+    let result = retargeted.deliver(&core).await;
+    state.finish_send(retargeted, result);
+    let delivered = work.sent_messages.lock().unwrap().last().unwrap().clone();
+    assert_eq!(delivered.project.as_deref(), Some("General"));
+    assert_eq!(delivered.text, "Carry over");
 
     // Dispatching an @agent while replying carries the quoted context in goal
     // while keeping title derived from the typed text.
@@ -6195,6 +6206,170 @@ async fn reply_chip_send_hold_undo_failure_retarget_and_dispatch_lifecycle() {
         specs[0].goal.starts_with(
             "> **Lead** · 14:20\n> Should we ship PR #800?\n\n@Reviewer verify the fix"
         )
+    );
+}
+
+#[tokio::test]
+async fn completing_older_send_or_dispatch_preserves_body_when_only_reply_target_changed() {
+    let (work, _dir, core, mut state, to) = mention_space().await;
+    state.set_hold_messages(false).unwrap();
+    let at = Timestamp::from_millis(5_000);
+    let quote_a = ReplyQuote::new("Lead", "14:20", "Message A");
+    let quote_b = ReplyQuote::new("Lead", "14:21", "Message B");
+
+    // 1. In-flight normal send: switching only the reply target (identical body)
+    // must keep BOTH the body and the new reply chip when the older send settles.
+    state.reply_to_message(&to, quote_a.clone());
+    state.edit_draft(&to, "Looks good.");
+    let send_a = state.request_send(to.clone(), at).immediate.unwrap();
+    state.reply_to_message(&to, quote_b.clone());
+    let result_a = send_a.deliver(&core).await;
+    state.finish_send(send_a, result_a);
+    assert_eq!(
+        state.draft(&to),
+        "Looks good.",
+        "completing an older reply must not erase an identical body attached to a newer reply"
+    );
+    assert_eq!(state.draft_reply(&to), Some(&quote_b));
+
+    // 2. Dismissing the reply while an older reply is in flight also preserves the body.
+    let send_b = state.request_send(to.clone(), at).immediate.unwrap();
+    assert!(state.clear_reply(&to));
+    let result_b = send_b.deliver(&core).await;
+    state.finish_send(send_b, result_b);
+    assert_eq!(state.draft(&to), "Looks good.");
+    assert_eq!(state.draft_reply(&to), None);
+
+    // 3. Re-attaching an identical-content quote (e.g. a second message in the same
+    // minute) produces a new reply generation, so the older send still leaves it intact.
+    state.reply_to_message(&to, quote_a.clone());
+    let send_a1 = state.request_send(to.clone(), at).immediate.unwrap();
+    state.reply_to_message(&to, quote_a.clone());
+    let result_a1 = send_a1.deliver(&core).await;
+    state.finish_send(send_a1, result_a1);
+    assert_eq!(state.draft(&to), "Looks good.");
+    assert_eq!(state.draft_reply(&to), Some(&quote_a));
+
+    // 4. Editing the body while keeping the same reply preserves BOTH body and reply.
+    let send_a2 = state.request_send(to.clone(), at).immediate.unwrap();
+    state.edit_draft(&to, "Looks good — wait.");
+    let result_a2 = send_a2.deliver(&core).await;
+    state.finish_send(send_a2, result_a2);
+    assert_eq!(state.draft(&to), "Looks good — wait.");
+    assert_eq!(state.draft_reply(&to), Some(&quote_a));
+
+    // 5. In-flight @agent dispatch: switching only the reply target while keeping
+    // the exact same text must preserve body, reply chip, and picked agent (with a
+    // fresh request key so dispatching for B starts a distinct task).
+    state.edit_draft(&to, "@Reviewer verify this");
+    state.pick_agent(&to, "Reviewer", 0);
+    state.reply_to_message(&to, quote_a.clone());
+    let dispatch_a = state.request_send(to.clone(), at).immediate.unwrap();
+    let key_a = dispatch_a.dispatch[0].request_id.clone();
+    state.reply_to_message(&to, quote_b.clone());
+    let (started_a, res_a) = dispatch_a.dispatch(&core).await;
+    state.finish_dispatch(dispatch_a, &started_a, res_a);
+    assert_eq!(
+        state.draft(&to),
+        "@Reviewer verify this",
+        "older dispatch completion must not erase body of a newer reply"
+    );
+    assert_eq!(state.draft_reply(&to), Some(&quote_b));
+    assert_eq!(state.picked_agents(&to), ["Reviewer"]);
+
+    let dispatch_b = state.request_send(to.clone(), at).immediate.unwrap();
+    assert_ne!(
+        dispatch_b.dispatch[0].request_id, key_a,
+        "changing reply target must produce a distinct dispatch request id"
+    );
+    assert!(
+        dispatch_b.dispatch[0]
+            .goal
+            .starts_with("> **Lead** · 14:21\n> Message B\n\n@Reviewer verify this")
+    );
+    let (started_b, res_b) = dispatch_b.dispatch(&core).await;
+    state.finish_dispatch(dispatch_b, &started_b, res_b);
+    assert_eq!(state.draft(&to), "");
+    assert_eq!(state.draft_reply(&to), None);
+    assert_eq!(work.tasks.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reply_send_preserves_ordinary_blockquotes_and_keeps_quoted_skills_inert_across_hubs() {
+    let work = FakeHub::new("Work", Vec::new());
+    let home = FakeHub::new("Home", Vec::new());
+    let (dir, core) = core(&[("work", &work), ("home", &home)]);
+    let mut state = AppState::default();
+    state.set_client_dir(dir.path().to_owned());
+    state.set_hold_messages(false).unwrap();
+    state.apply(refresh(&core).await);
+
+    let work_api = Destination::Lead("work".into(), "api".into());
+    let home_general = Destination::Lead("home".into(), "General".into());
+    let at = Timestamp::from_millis(5_000);
+
+    // 1. Replying to a Lead message that opens with an ordinary Markdown blockquote
+    // and mentions a skill keeps the opening quote intact while making the quoted
+    // skill inert unless the typed body itself mentions a skill.
+    let quoted = ReplyQuote::new(
+        "Lead",
+        "14:20",
+        "> Must preserve /skill:rust-review compatibility.\n\nCan you confirm?",
+    );
+    state.reply_to_message(&work_api, quoted.clone());
+    state.edit_draft(&work_api, "Confirmed, looks good.");
+    let send = state.request_send(work_api.clone(), at).immediate.unwrap();
+    let res = send.deliver(&core).await;
+    state.finish_send(send, res);
+
+    let sent_plain = work.sent_messages.lock().unwrap().pop().unwrap();
+    assert_eq!(sent_plain.project.as_deref(), Some("api"));
+    assert!(
+        sent_plain
+            .text
+            .contains("> > Must preserve \\/skill:rust-review compatibility."),
+        "ordinary opening blockquote must be preserved in sent message: {}",
+        sent_plain.text
+    );
+    assert!(sent_plain.text.contains("> Can you confirm?"));
+    assert!(
+        threadlane_core::memory::parse_skill_mentions(&sent_plain.text).is_empty(),
+        "quoted skill mention must not activate a skill: {}",
+        sent_plain.text
+    );
+
+    // Mentioning a skill in the typed reply body activates ONLY the typed body skill.
+    state.reply_to_message(&work_api, quoted.clone());
+    state.edit_draft(&work_api, "Confirmed — run /skill:release-notes.");
+    let send = state.request_send(work_api.clone(), at).immediate.unwrap();
+    let res = send.deliver(&core).await;
+    state.finish_send(send, res);
+    let sent_with_skill = work.sent_messages.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        threadlane_core::memory::parse_skill_mentions(&sent_with_skill.text),
+        vec!["release-notes".to_owned()]
+    );
+
+    // 2. Retargeting across paired spaces does not forward work/api's quote to home/General.
+    state.reply_to_message(&work_api, quoted);
+    state.edit_draft(&work_api, "Separate note for home.");
+    state.move_draft(&work_api, &home_general);
+    assert_eq!(state.draft_reply(&work_api), None);
+    assert_eq!(state.draft_reply(&home_general), None);
+    let send_home = state
+        .request_send(home_general.clone(), at)
+        .immediate
+        .unwrap();
+    let res = send_home.deliver(&core).await;
+    state.finish_send(send_home, res);
+
+    let home_received = home.sent_messages.lock().unwrap().clone();
+    assert_eq!(home_received.len(), 1);
+    assert_eq!(home_received[0].project.as_deref(), Some("General"));
+    assert_eq!(home_received[0].text, "Separate note for home.");
+    assert!(
+        work.sent_messages.lock().unwrap().is_empty(),
+        "work hub must not receive the retargeted home message"
     );
 }
 
