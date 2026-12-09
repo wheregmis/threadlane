@@ -386,3 +386,36 @@ fn concurrent_macos_installs_into_other_folders_list_both() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[test]
+fn a_reinstall_that_fails_after_moving_the_cli_still_records_it() {
+    use threadlane_updater::cli::{Sync, sync};
+
+    let release = Release::new();
+    let out = release.install();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli = release.bin().join("threadlane");
+    let first = id(&cli);
+    // Installing again, the hub's chmod fails once the new CLI is in place.
+    write_executable(
+        &release.fakes().join("chmod"),
+        "#!/bin/sh\ncase \"$2\" in */.threadlane-hub.new) exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+    );
+    let out = release.install();
+    assert!(!out.status.success());
+    assert_ne!(id(&cli), first, "the new CLI was not moved into place");
+    let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
+    assert!(
+        record.contains(&format!("{} {VERSION} {}", sha256(&cli), id(&cli))),
+        "{record}"
+    );
+    // So the app still keeps the live CLI on its build.
+    let newer = release.dir.path().join("newer");
+    write_executable(&newer, "#!/bin/sh\necho 'threadlane 0.1.100'\n");
+    assert!(matches!(sync(&newer, &cli).unwrap(), Sync::Updated { .. }));
+    assert_eq!(fs::read(&cli).unwrap(), fs::read(&newer).unwrap());
+}

@@ -9056,6 +9056,7 @@ dependencies = [
  "tempfile",
  "threadlane-client",
  "threadlane-core",
+ "threadlane-testkit",
  "threadlane-updater",
  "tokio",
 ]

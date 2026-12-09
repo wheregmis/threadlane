@@ -6572,6 +6572,10 @@ async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() 
             Consequence::SetCeiling(named(), None, Mode::OnRequest),
             "Lower ceiling",
         ),
+        (
+            Consequence::UpdateCli("/home/a/.local/bin/threadlane".into()),
+            "Update CLI",
+        ),
     ] {
         let confirm = state.confirmation(&action).unwrap();
         assert_eq!(confirm.button, button);

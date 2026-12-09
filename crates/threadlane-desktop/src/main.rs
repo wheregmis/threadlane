@@ -454,6 +454,8 @@ struct Desktop {
     state: threadlane_desktop::ConversationState,
     desktop_updatable: bool,
     updates: HashMap<Option<String>, updates::UpdateState>,
+    /// CLIs an older installer left, which App Settings offers to update.
+    earlier_clis: Vec<std::path::PathBuf>,
     core: Arc<RwLock<ClientCore>>,
     tokio: tokio::runtime::Handle,
     screen: Screen,
@@ -976,6 +978,7 @@ impl Desktop {
             render_count: Cell::new(0),
             desktop_updatable: threadlane_updater::Component::Desktop.available(),
             updates: HashMap::new(),
+            earlier_clis: Vec::new(),
             _tasks: vec![follow, refresh_loop, clock, lead_poll],
             _subscriptions: subscriptions,
         }
@@ -1242,7 +1245,8 @@ impl Desktop {
                 // The CLIs the installer put in `~/.local/bin` or a listed
                 // folder follow too.
                 let clis = tokio::task::spawn_blocking(local_hub::match_cli);
-                for notice in clis.await.unwrap_or_default() {
+                let (notices, earlier) = clis.await.unwrap_or_default();
+                for notice in notices {
                     said.push(match notice {
                         Ok(text) => (true, text),
                         Err(text) => (false, text),
@@ -1297,9 +1301,11 @@ impl Desktop {
                         }
                     }
                 }
-                (said, retry)
+                (said, retry, earlier)
             },
-            |this, (said, retry), cx| {
+            |this, (said, retry, earlier), cx| {
+                this.earlier_clis = earlier;
+                cx.notify();
                 if said.is_empty() {
                     // Asked for from the toast: answer it, as launch stays quiet.
                     if this.hub_restart_failed.take().is_some() {

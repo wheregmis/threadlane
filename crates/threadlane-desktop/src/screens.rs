@@ -127,6 +127,7 @@ impl Desktop {
             Consequence::ArchiveProject(space, project) => {
                 self.set_archived(space, project, true, cx)
             }
+            Consequence::UpdateCli(path) => self.update_cli(path, cx),
         }
     }
 }

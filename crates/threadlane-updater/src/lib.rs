@@ -265,6 +265,39 @@ fn reconcile_cli(target: &Path, current: &Version, fetch: Fetch) -> Result<Optio
     cli::sync(&source, target).map(Some)
 }
 
+/// Brings the CLI beside this Linux desktop that an installer from before
+/// the record wrote ([cli::Sync::EarlierInstall]) to this build, from this
+/// build's own signed release package, once the user asked for it: see
+/// [cli::repair] for the version guard. Gives the CLI's path and what was
+/// done.
+pub fn repair_cli_beside_desktop() -> Result<(PathBuf, cli::Sync)> {
+    ensure!(
+        !cfg!(target_os = "macos") && !PUBLIC_KEY.trim().is_empty(),
+        "Install the official Threadlane package to enable updates."
+    );
+    platform()?;
+    let target = Component::Desktop.target()?.with_file_name(cli::CLI);
+    let current = Version::parse(CURRENT)?;
+    let repaired = repair_cli(&target, &current, &release_package)?;
+    Ok((target, repaired))
+}
+
+/// [repair_cli_beside_desktop] for the CLI at `target` and build
+/// `current`, with packages from `fetch`. Nothing is fetched for a CLI
+/// that is not an older installer's.
+fn repair_cli(target: &Path, current: &Version, fetch: Fetch) -> Result<cli::Sync> {
+    if !cli::earlier_install(target) {
+        return Ok(cli::Sync::NotOurs(
+            "it is no longer as an older installer left it",
+        ));
+    }
+    let staging = tempfile::tempdir().context("Cannot stage the release package")?;
+    let unpacked = fetch(current, staging.path())?;
+    let source = unpacked.join(cli::CLI);
+    cli::packaged(&source)?;
+    cli::repair(&source, target)
+}
+
 /// [Fetch] from Threadlane releases: the package is checked against
 /// release `version`'s signed manifest.
 fn release_package(version: &Version, staging: &Path) -> Result<PathBuf> {
@@ -625,6 +658,60 @@ mod tests {
             // Then it is current, and later starts fetch nothing.
             assert_eq!(reconcile_cli(&target, &current, &fetch).unwrap(), None);
             assert_eq!(calls.get(), 2);
+        }
+
+        #[test]
+        fn an_older_installers_cli_is_updated_once_the_user_asks() {
+            // The layout install.sh on main left: desktop, hub and CLI on
+            // 0.1.57, no record. The app updated itself to 0.1.58.
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed_earlier(&bin, "0.1.57");
+            fs::write(bin.join("threadlane-desktop"), "desktop 0.1.58").unwrap();
+            let target = bin.join(cli::CLI);
+            let (calls, fail) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+            let fetch = fetch_from(&calls, &fail);
+            let current = Version::new(0, 1, 58);
+
+            // At start it is only reported, never run or fetched for.
+            assert_eq!(
+                reconcile_cli(&target, &current, &fetch).unwrap(),
+                Some(cli::Sync::EarlierInstall)
+            );
+            assert_eq!(calls.get(), 0);
+            // Asked to, the app brings it to its build and records it.
+            assert_eq!(
+                repair_cli(&target, &current, &fetch).unwrap(),
+                cli::Sync::Updated {
+                    from: Version::new(0, 1, 57),
+                    to: current.clone()
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(bin.join(cli::RECORD)).unwrap(),
+                cli::record_line(&target, "0.1.58")
+            );
+            assert_eq!(reconcile_cli(&target, &current, &fetch).unwrap(), None);
+
+            // A newer one is never downgraded, and one that is not an older
+            // installer's is not fetched for.
+            let newer = dir.path().join("newer");
+            installed_earlier(&newer, "0.1.59");
+            let before = fs::read(newer.join(cli::CLI)).unwrap();
+            assert_eq!(
+                repair_cli(&newer.join(cli::CLI), &current, &fetch).unwrap(),
+                cli::Sync::Current
+            );
+            assert_eq!(fs::read(newer.join(cli::CLI)).unwrap(), before);
+            let calls_before = calls.get();
+            let own = dir.path().join("own");
+            installed_earlier(&own, "0.1.57");
+            fs::remove_file(own.join("threadlane-hub")).unwrap();
+            assert!(matches!(
+                repair_cli(&own.join(cli::CLI), &current, &fetch).unwrap(),
+                cli::Sync::NotOurs(_)
+            ));
+            assert_eq!(calls.get(), calls_before);
         }
 
         #[test]

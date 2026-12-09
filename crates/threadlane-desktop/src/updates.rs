@@ -5,6 +5,10 @@ use gpui_kit::*;
 use threadlane_core::client::HubUpdate;
 use threadlane_updater::Component;
 
+use std::path::PathBuf;
+
+use threadlane_desktop::{Activity, Consequence};
+
 use crate::Desktop;
 use crate::components::{button, meta};
 use crate::tokens::XS;
@@ -149,6 +153,62 @@ impl Desktop {
                     Err(error) => UpdateState::Failed(error),
                 };
                 this.updates.insert(space, state);
+            },
+            cx,
+        );
+    }
+
+    /// For each CLI an older installer left, what it is and a button that
+    /// asks to update it.
+    pub(crate) fn cli_update_controls(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        self.earlier_clis
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let action = Consequence::UpdateCli(path.clone());
+                v_flex()
+                    .gap(XS)
+                    .child(meta(
+                        format!(
+                            "The threadlane CLI at {} came from an older installer, so updates leave it on its build.",
+                            path.display()
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        div().child(
+                            button(SharedString::from(format!("update-cli-{index}")))
+                                .outline()
+                                .label("Update CLI…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_action(action.clone(), window, cx);
+                                })),
+                        ),
+                    )
+            })
+            .collect()
+    }
+
+    /// Updates the CLI an older installer left at `path`, once you
+    /// confirmed, and says what was done.
+    pub(crate) fn update_cli(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let target = path.clone();
+        self.run(
+            async move {
+                tokio::task::spawn_blocking(move || crate::local_hub::repair_cli(&target))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .flatten()
+            },
+            move |this, result, cx| {
+                if result.is_ok() {
+                    this.earlier_clis.retain(|other| *other != path);
+                }
+                this.state.report(match result {
+                    Ok(text) => Activity::Done(text),
+                    Err(text) => Activity::Failed(text),
+                });
+                cx.notify();
             },
             cx,
         );

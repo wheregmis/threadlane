@@ -73,11 +73,28 @@ hold() {
 # Takes the lock the app holds while it updates this folder's CLI, so the
 # app never acts on a CLI and record this script is between writing.
 if [ -f "$tmp/x/threadlane" ]; then hold 9 "$BIN_DIR/.threadlane.lock"; fi
+# Records the CLI written here, so the app's updates may bring it to the app's
+# build: `<sha256> <version> <device>:<inode>`. The hash is of the verified
+# release's file, never of what sits in $BIN_DIR now, and the identity is of
+# the file this script staged: a CLI changed or replaced since (built, linked
+# or installed another way, even as a byte-identical copy) does not match, and
+# the app leaves that CLI alone.
+record="$BIN_DIR/.threadlane.sha256"
+# write_record LINES...: replaces the record in one rename.
+write_record() {
+  { printf '%s\n' "$@" > "$record.new" && mv -f "$record.new" "$record"; } \
+    || { rm -f "$record.new"; die "cannot record $BIN_DIR/threadlane"; }
+}
+if [ -f "$tmp/x/threadlane" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$tmp/x/threadlane" | awk '{ print $1 }')
+  else sum=$(shasum -a 256 "$tmp/x/threadlane" | awk '{ print $1 }'); fi
+  [ -n "$sum" ] || die "cannot hash the release's threadlane"
+fi
 # Move into place with a rename so a running hub keeps its old inode until restarted.
 for f in threadlane threadlane-hub threadlane-desktop; do
   [ -f "$tmp/x/$f" ] || continue
-  # Any failed step stops the install, so the record below never names a
-  # file this script did not write.
+  # Any failed step stops the install, so the record never names a file this
+  # script did not write.
   { cp "$tmp/x/$f" "$BIN_DIR/.$f.new" && chmod 755 "$BIN_DIR/.$f.new"; } \
     || { rm -f "$BIN_DIR/.$f.new"; die "cannot install $BIN_DIR/$f"; }
   if [ "$f" = threadlane ]; then
@@ -88,24 +105,21 @@ for f in threadlane threadlane-hub threadlane-desktop; do
       *[0-9]:[0-9]*) ;;
       *) rm -f "$BIN_DIR/.$f.new"; die "cannot identify $BIN_DIR/.$f.new" ;;
     esac
+    # Before the rename, the record names both the CLI in place (its earlier
+    # lines) and the staged one, so whichever is in place if a later step
+    # fails, the app still knows it as ours.
+    earlier=
+    if [ -e "$record" ]; then
+      earlier=$(cat "$record") || { rm -f "$BIN_DIR/.$f.new"; die "cannot read $record"; }
+    fi
+    if [ -n "$earlier" ]; then write_record "$earlier" "$sum $version $cli_id"
+    else write_record "$sum $version $cli_id"; fi
   fi
   mv -f "$BIN_DIR/.$f.new" "$BIN_DIR/$f" || { rm -f "$BIN_DIR/.$f.new"; die "cannot install $BIN_DIR/$f"; }
   echo "Installed $BIN_DIR/$f"
 done
-
-# Records the CLI written here, so the app's updates may bring it to the app's
-# build: `<sha256> <version> <device>:<inode>`. The hash is of the verified
-# release's file, never of what sits in $BIN_DIR now, and the identity is of
-# the file this script staged: a CLI changed or replaced since (built, linked
-# or installed another way, even as a byte-identical copy) does not match, and
-# the app leaves that CLI alone.
-if [ -f "$tmp/x/threadlane" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$tmp/x/threadlane" | awk '{ print $1 }')
-  else sum=$(shasum -a 256 "$tmp/x/threadlane" | awk '{ print $1 }'); fi
-  [ -n "$sum" ] || die "cannot hash the release's threadlane"
-  { echo "$sum $version $cli_id" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
-    || { rm -f "$BIN_DIR/.threadlane.sha256.new"; die "cannot record $BIN_DIR/threadlane"; }
-fi
+# Only the CLI in place now.
+if [ -f "$tmp/x/threadlane" ]; then write_record "$sum $version $cli_id"; fi
 
 # The macOS app, started from Finder or the Dock, cannot see
 # THREADLANE_BIN_DIR, so list this folder where it looks for CLIs to keep on

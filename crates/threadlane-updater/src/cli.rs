@@ -11,11 +11,12 @@
 //! It never downgrades: a CLI whose version the record does not give is
 //! left as it is. It swaps the file with a rename, so a
 //! `threadlane` still running keeps its old file and is never stopped.
-//! The installed CLI is never run: whether it is ours and which version it
-//! is come only from the record and the file's bytes and identity.
-//! A CLI an installer from before the record wrote has nothing that shows
-//! who put it there, so it is left as it is ([Sync::EarlierInstall]) until
-//! the user runs `install.sh` again, which records it.
+//! [sync] never runs the installed CLI: whether it is ours and which
+//! version it is come only from the record and the file's bytes and
+//! identity. A CLI an installer from before the record wrote has nothing
+//! that shows who put it there, so it is left as it is
+//! ([Sync::EarlierInstall]) until the user asks the app to update it
+//! ([repair]), the one time the app asks that CLI its version.
 //! App processes syncing the same folder take turns on an OS lock on its
 //! [LOCK] file, held from the first read of the record to the last write.
 
@@ -57,7 +58,7 @@ pub enum Sync {
     /// No record, but `threadlane-hub` beside it, the way an installer
     /// from before the record left it. Nothing shows a Threadlane installer
     /// wrote this CLI, so it is left as it is, never run, until the user
-    /// runs `install.sh` again.
+    /// asks for [repair].
     EarlierInstall,
     /// A CLI a Threadlane installer did not write, or one changed since:
     /// left as it is, for the reason given.
@@ -211,11 +212,25 @@ fn recorded_sync(
     let Ok(from) = Version::parse(entry) else {
         return Ok(Sync::UnknownVersion);
     };
+    replace(source, target, dir, record, &installed, from)
+}
+
+/// Replaces the CLI at `target`, the file `installed` on version `from`,
+/// with the build of `source`, unless that build is not newer.
+fn replace(
+    source: &Path,
+    target: &Path,
+    dir: &Path,
+    record: &Path,
+    installed: &Print,
+    from: Version,
+) -> Result<Sync> {
     // A first look at the bundled CLI, so an app already on the installed
     // build copies nothing. It decides only to leave the CLI alone: what is
-    // installed is decided by the staged copy below.
-    let bundled = version(source).context("The bundled threadlane CLI reports no version")?;
-    if from >= bundled {
+    // installed is decided by the staged copy below. A source that cannot
+    // run where it is (a package unpacked in a temporary folder mounted
+    // without execution) is asked only once staged beside the CLI.
+    if version(source).is_some_and(|bundled| from >= bundled) {
         return Ok(Sync::Current);
     }
 
@@ -237,14 +252,14 @@ fn recorded_sync(
     }
     let mode = fs::symlink_metadata(target)?.permissions().mode() & 0o777;
     fs::set_permissions(&staged.0, Permissions::from_mode(mode))?;
-    if !still_ours(target, &installed)? {
+    if !still_ours(target, installed)? {
         return Ok(Sync::NotOurs("it changed while it was being updated"));
     }
     // The record names both files before the swap, so whichever one is in
     // place if the app stops here, the next start still knows it as ours.
     // A rename keeps the staged file's identity, so its entry names the
     // file that will be in place.
-    write_record(dir, record, &[(&installed, &from), (&written, &to)])?;
+    write_record(dir, record, &[(installed, &from), (&written, &to)])?;
     // Checked once more right before the rename: only something other than
     // a Threadlane app (which would wait for the lock) can have changed it.
     // The record is left as written, since it names only the old file and
@@ -252,7 +267,7 @@ fn recorded_sync(
     // else as ours. A CLI replaced in the moment between this check and the
     // rename can still be overwritten; no rename can compare and swap a
     // file.
-    if !still_ours(target, &installed)? {
+    if !still_ours(target, installed)? {
         return Ok(Sync::NotOurs("it changed while it was being updated"));
     }
     // Renamed into place: a `threadlane` still running keeps its old file.
@@ -260,6 +275,37 @@ fn recorded_sync(
     sync_dir(dir)?;
     write_record(dir, record, &[(&written, &to)])?;
     Ok(Sync::Updated { from, to })
+}
+
+/// Brings the CLI at `target` that an installer from before the record
+/// wrote ([Sync::EarlierInstall]) to the build of `source`, once the user
+/// asked for exactly that: it is the one place the app runs an installed
+/// CLI, as `threadlane --version` (stopped after a few seconds), since
+/// nothing else says which version it is. It is replaced, and recorded as
+/// a Threadlane installer would, only when it reports an older version
+/// than `source`'s staged copy; a newer or unreadable one is left as it
+/// is. A CLI that is recorded since is synced as [sync] does; any other
+/// is left alone.
+pub fn repair(source: &Path, target: &Path) -> Result<Sync> {
+    if !earlier_install(target) {
+        return sync(source, target);
+    }
+    let record = record_path(target)?;
+    let dir = target.parent().context("The CLI has no folder")?;
+    let _lock = lock(dir)?;
+    // Read afresh under the lock: an installer may have recorded it since.
+    if !earlier_install(target) {
+        return locked_sync(source, target, dir, &record);
+    }
+    let Some(installed) = print(target)? else {
+        return Ok(Sync::NotOurs("it changed while it was being read"));
+    };
+    let from = version(target)
+        .context("It reports no version, so it was left as it is rather than risk a downgrade")?;
+    if !still_ours(target, &installed)? {
+        return Ok(Sync::NotOurs("it changed while it was being read"));
+    }
+    replace(source, target, dir, &record, &installed, from)
 }
 
 /// Which file a path names: its device and inode. A rename keeps it; a
@@ -899,6 +945,112 @@ mod tests {
             sync(&source, &target).unwrap(),
             Sync::NotOurs("it is a symbolic link")
         );
+    }
+
+    /// The default layout an installer from before the record left: the
+    /// release's CLI on `installed` and the hub beside it, no record.
+    fn setup_earlier(installed: &str, bundled: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, source, target) = setup(installed, bundled);
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        cli(&target.with_file_name("threadlane-hub"), installed);
+        (dir, source, target)
+    }
+
+    #[test]
+    fn repairs_an_earlier_install_the_user_asked_to_update() {
+        let (_dir, source, target) = setup_earlier("0.1.57", "0.1.58");
+        assert_eq!(sync(&source, &target).unwrap(), Sync::EarlierInstall);
+        assert_eq!(
+            repair(&source, &target).unwrap(),
+            Sync::Updated {
+                from: Version::new(0, 1, 57),
+                to: Version::new(0, 1, 58)
+            }
+        );
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+        // Recorded now, so later updates bring it along without asking.
+        assert_eq!(
+            fs::read_to_string(target.with_file_name(RECORD)).unwrap(),
+            record_line(&target, "0.1.58")
+        );
+        let newer = target.with_file_name("newer");
+        cli(&newer, "0.1.59");
+        assert!(matches!(
+            sync(&newer, &target).unwrap(),
+            Sync::Updated { .. }
+        ));
+    }
+
+    #[test]
+    fn a_repair_never_downgrades_nor_takes_a_cli_with_no_version() {
+        for installed in ["0.1.58", "0.1.59"] {
+            let (_dir, source, target) = setup_earlier(installed, "0.1.58");
+            let before = fs::read(&target).unwrap();
+            assert_eq!(repair(&source, &target).unwrap(), Sync::Current);
+            assert_eq!(fs::read(&target).unwrap(), before);
+            assert!(!target.with_file_name(RECORD).exists());
+        }
+        let (_dir, source, target) = setup_earlier("0.1.57", "0.1.58");
+        write_executable(
+            &target,
+            "#!/bin/sh
+exit 1
+",
+        );
+        let before = fs::read(&target).unwrap();
+        assert!(repair(&source, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert!(!target.with_file_name(RECORD).exists());
+    }
+
+    #[test]
+    fn a_repair_leaves_a_cli_that_is_not_an_earlier_install() {
+        // No hub beside it: not an older installer's layout.
+        let (dir, source, target) = setup_earlier("0.1.57", "0.1.58");
+        fs::remove_file(target.with_file_name("threadlane-hub")).unwrap();
+        let ran = dir.path().join("ran");
+        watched_cli(&target, "0.1.57", &ran);
+        let before = fs::read(&target).unwrap();
+        assert_eq!(repair(&source, &target).unwrap(), Sync::NotOurs(UNRECORDED));
+        assert_eq!(fs::read(&target).unwrap(), before);
+        // A link, even beside a hub.
+        cli(&target.with_file_name("threadlane-hub"), "0.1.57");
+        let real = dir.path().join("real");
+        fs::rename(&target, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        assert_eq!(
+            repair(&source, &target).unwrap(),
+            Sync::NotOurs("it is a symbolic link")
+        );
+        assert!(
+            !ran.exists(),
+            "a CLI that is not an earlier install was run"
+        );
+        // Recorded and changed since: left as [sync] leaves it.
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        cli(&target, "0.1.40");
+        assert!(matches!(
+            repair(&source, &target).unwrap(),
+            Sync::NotOurs(_)
+        ));
+    }
+
+    #[test]
+    fn updates_from_a_source_that_cannot_run_where_it_is() {
+        // As a package unpacked in a temporary folder mounted without
+        // execution: only the copy staged beside the CLI is run.
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        fs::set_permissions(&source, Permissions::from_mode(0o644)).unwrap();
+        assert!(version(&source).is_none());
+        assert_eq!(
+            sync(&source, &target).unwrap(),
+            Sync::Updated {
+                from: Version::new(0, 1, 57),
+                to: Version::new(0, 1, 58)
+            }
+        );
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(sync(&source, &target).unwrap(), Sync::Current);
     }
 
     #[test]
