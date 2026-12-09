@@ -11,13 +11,19 @@
 //!
 //! A hub without the channel answers the request with
 //! [`crate::client::ApiError::Invalid`]; clients then keep polling.
+//!
+//! What a run does that the owner sees as a card (#859), such as creating a
+//! task or opening a decision, rides on a [`LiveRunEvent::RunStep`] as a
+//! [`LiveAct`], so a client from before acts reads it as an ordinary step.
+//! The durable records (the task, the decision) stay the source of truth;
+//! an act only tells a client to show and fetch them now.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::client::RunStep;
-use crate::ids::{LaneId, ProjectId, RunId, TaskId};
+use crate::ids::{DecisionId, LaneId, ProjectId, RunId, TaskId};
 use crate::model::LaneKind;
 use crate::time::Timestamp;
 
@@ -47,6 +53,43 @@ pub struct LiveRun {
     /// Its latest step, if any was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_step: Option<RunStep>,
+    /// What it did so far that shows as a card, oldest first (#859).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acts: Vec<LiveAct>,
+}
+
+/// Something a run did that the owner sees as a native card (#859).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "act", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LiveAct {
+    /// It created a task.
+    TaskCreated {
+        task_id: TaskId,
+        title: String,
+        /// The agent the task is for.
+        agent: String,
+    },
+    /// It opened a decision that waits on the owner.
+    DecisionOpened {
+        decision_id: DecisionId,
+        question: String,
+    },
+    /// It opened or changed a pull request of `task_id`, whose pull requests
+    /// a client should read again.
+    PullRequest { task_id: TaskId },
+}
+
+impl LiveAct {
+    /// The words of the step that carries it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::TaskCreated { task_id, title, .. } => format!("Created {task_id}: {title}"),
+            Self::DecisionOpened { decision_id, .. } => format!("Asked you ({decision_id})"),
+            Self::PullRequest { task_id } => format!("Updated a pull request of {task_id}"),
+        }
+    }
 }
 
 /// One change to the set of active runs.
@@ -56,8 +99,14 @@ pub struct LiveRun {
 pub enum LiveRunEvent {
     /// A run began. Replaces any run the follower holds for the same lane.
     RunStarted { run: LiveRun },
-    /// An active run recorded a step.
-    RunStep { run_id: RunId, step: RunStep },
+    /// An active run recorded a step, and with it maybe an act.
+    RunStep {
+        run_id: RunId,
+        step: RunStep,
+        /// What the step did that shows as a card (#859).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        act: Option<LiveAct>,
+    },
     /// A run ended, however it ended.
     RunEnded { run_id: RunId, ended_at: Timestamp },
 }
@@ -125,9 +174,14 @@ impl LiveRuns {
                 self.runs.retain(|_, held| held.lane_id != run.lane_id);
                 self.runs.insert(run.run_id, run);
             }
-            LiveRunEvent::RunStep { run_id, step } => {
+            LiveRunEvent::RunStep { run_id, step, act } => {
                 if let Some(run) = self.runs.get_mut(&run_id) {
                     run.latest_step = Some(step);
+                    if let Some(act) = act
+                        && !run.acts.contains(&act)
+                    {
+                        run.acts.push(act);
+                    }
                 }
             }
             LiveRunEvent::RunEnded { run_id, .. } => {
@@ -164,6 +218,7 @@ mod tests {
             task_id: None,
             started_at: Timestamp::from_millis(id),
             latest_step: None,
+            acts: Vec::new(),
         }
     }
 
@@ -202,6 +257,7 @@ mod tests {
                 LiveRunEvent::RunStep {
                     run_id: RunId(2),
                     step: step("Read the notes"),
+                    act: None,
                 },
             ],
         }));
@@ -279,6 +335,7 @@ mod tests {
                 LiveRunEvent::RunStep {
                     run_id: RunId(1),
                     step: step("Ran tests"),
+                    act: None,
                 },
             ],
         };
@@ -288,6 +345,50 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<LiveRunUpdate>(json).unwrap(),
             update
+        );
+    }
+
+    #[test]
+    fn acts_gather_on_their_run_once_and_old_clients_read_a_step() {
+        let mut live = LiveRuns::default();
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 0),
+            snapshot: Some(vec![run(1, 10, "api")]),
+            events: Vec::new(),
+        });
+        let act = LiveAct::TaskCreated {
+            task_id: TaskId(765),
+            title: "Fix login".to_owned(),
+            agent: "Backend Developer".to_owned(),
+        };
+        let event = LiveRunEvent::RunStep {
+            run_id: RunId(1),
+            step: step(&act.describe()),
+            act: Some(act.clone()),
+        };
+        assert!(live.apply(LiveRunUpdate {
+            cursor: cursor(1, 2),
+            snapshot: None,
+            events: vec![event.clone(), event.clone()],
+        }));
+        let lead = live.lead("api").unwrap();
+        assert_eq!(lead.acts, vec![act]);
+        assert_eq!(
+            lead.latest_step.as_ref().unwrap().description,
+            "Created T-0765: Fix login"
+        );
+        // A client from before acts reads the same event as a plain step.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Before {
+            RunStep { run_id: RunId, step: RunStep },
+        }
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["act"]["act"], "task_created");
+        let Before::RunStep { run_id, step } = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            (run_id, step.description.as_str()),
+            (RunId(1), "Created T-0765: Fix login")
         );
     }
 }

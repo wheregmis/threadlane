@@ -800,10 +800,77 @@ impl HubDb {
                     task_id: row.opt_id(5)?,
                     started_at: row.ts(6)?,
                     latest_step: None,
+                    acts: Vec::new(),
                 })
             },
         )
         .await
+    }
+
+    /// What run `run` did that shows as a card (#859), oldest first: the
+    /// tasks it created and the decisions it opened. A task is the run's
+    /// when its creating call is keyed on the run's session (`s<id>:`) or
+    /// on the run (`r<id>:`) and it was made after the run started; a
+    /// session runs one run at a time. Read for live snapshots only.
+    pub async fn run_acts(&self, run: RunId) -> StoreResult<Vec<threadlane_core::live::LiveAct>> {
+        use threadlane_core::live::LiveAct;
+        let conn = self.db.reader()?;
+        let Some((session, started_at)) = query_opt(
+            &conn,
+            "SELECT session_id, started_at FROM runs WHERE id = ?1",
+            params![run.get()],
+            |row| {
+                let row = Cols(row);
+                Ok((row.i64(0)?, row.i64(1)?))
+            },
+        )
+        .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let tasks = query_all(
+            &conn,
+            "SELECT t.created_at, t.id, t.title, a.name FROM tasks t
+             JOIN agents a ON a.id = t.agent_id
+             WHERE t.created_at >= ?1 AND (t.created_by_call LIKE ?2 OR t.created_by_call LIKE ?3)
+             ORDER BY t.id",
+            params![
+                started_at,
+                format!("s{session}:%"),
+                format!("r{}:%", run.get())
+            ],
+            |row| {
+                let row = Cols(row);
+                Ok((
+                    row.i64(0)?,
+                    LiveAct::TaskCreated {
+                        task_id: row.id(1)?,
+                        title: row.text(2)?,
+                        agent: row.text(3)?,
+                    },
+                ))
+            },
+        )
+        .await?;
+        let decisions = query_all(
+            &conn,
+            "SELECT created_at, id, question FROM decisions WHERE run_id = ?1 ORDER BY id",
+            params![run.get()],
+            |row| {
+                let row = Cols(row);
+                Ok((
+                    row.i64(0)?,
+                    LiveAct::DecisionOpened {
+                        decision_id: row.id(1)?,
+                        question: row.text(2)?,
+                    },
+                ))
+            },
+        )
+        .await?;
+        let mut acts: Vec<_> = tasks.into_iter().chain(decisions).collect();
+        acts.sort_by_key(|(at, _)| *at);
+        Ok(acts.into_iter().map(|(_, act)| act).collect())
     }
 
     /// The active run on this lane, if any.

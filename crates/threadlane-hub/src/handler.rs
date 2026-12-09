@@ -293,7 +293,8 @@ impl ClientApi {
         })
     }
 
-    /// The active runs with their latest steps, as the database holds them.
+    /// The active runs with their latest steps and acts, as the database
+    /// holds them.
     async fn live_snapshot(&self) -> Result<Vec<LiveRun>, ApiError> {
         let inner = &self.core.inner;
         let mut runs = inner.db.live_runs(None).await.map_err(api_error)?;
@@ -305,6 +306,7 @@ impl ClientApi {
                 .map_err(api_error)?
                 .as_ref()
                 .and_then(journal_step);
+            run.acts = inner.db.run_acts(run.run_id).await.map_err(api_error)?;
         }
         inner.live.known(&runs);
         Ok(runs)

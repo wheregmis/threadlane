@@ -205,3 +205,109 @@ async fn a_failed_or_stopped_run_ends_for_followers() {
     assert!(follower.apply(live(&hub.api, follower.cursor()).await));
     assert!(follower.lead("General").is_none());
 }
+
+#[tokio::test]
+async fn a_lead_run_announces_the_tasks_it_creates_and_what_it_asks_mid_run() {
+    use threadlane_core::live::LiveAct;
+    use threadlane_core::model::{Mode, NewAgent, NewBinding};
+    use threadlane_core::store::OrgStore;
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let agent = hub
+        .db
+        .create_agent(&NewAgent::named("Backend Developer", "backend"))
+        .await
+        .unwrap();
+    hub.db
+        .bind(&NewBinding {
+            project_id: hub.general().await.id,
+            agent_id: agent.id,
+            mode: Some(Mode::OnRequest),
+            is_lead: false,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    let mut follower = LiveRuns::default();
+    follower.apply(live(&hub.api, None).await);
+    hub.send("m-1", "Fix the login page").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert!(follower.apply(live(&hub.api, follower.cursor()).await));
+
+    let created = hub
+        .link
+        .call_tool(
+            &lease,
+            run.run_id,
+            Some("toolu_1"),
+            "create_task",
+            &json!({"title": "Fix login", "goal": "Login works", "agent": "Backend Developer"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["task_id"], "T-0001");
+    // Before the run ends, the follower already holds a card for the task.
+    let update = live(&hub.api, follower.cursor()).await;
+    let task_act = LiveAct::TaskCreated {
+        task_id: threadlane_core::ids::TaskId(1),
+        title: "Fix login".to_owned(),
+        agent: "Backend Developer".to_owned(),
+    };
+    assert!(
+        matches!(
+            update.events.as_slice(),
+            [LiveRunEvent::RunStep { step, act: Some(act), .. }]
+                if *act == task_act && step.description == "Created T-0001: Fix login"
+        ),
+        "{update:?}"
+    );
+    assert!(follower.apply(update));
+    // Repeating the call announces nothing new.
+    hub.link
+        .call_tool(
+            &lease,
+            run.run_id,
+            Some("toolu_1"),
+            "create_task",
+            &json!({"title": "Fix login", "goal": "Login works", "agent": "Backend Developer"}),
+        )
+        .await
+        .unwrap();
+    let asked = hub
+        .link
+        .call_tool(
+            &lease,
+            run.run_id,
+            Some("toolu_2"),
+            "ask_user",
+            &json!({"question": "Ship it today?", "options": ["Yes", "No"]}),
+        )
+        .await;
+    assert!(
+        matches!(asked, Err(threadlane_core::tools::ToolError::WaitingOnYou)),
+        "{asked:?}"
+    );
+    let update = live(&hub.api, follower.cursor()).await;
+    let [
+        LiveRunEvent::RunStep {
+            act: Some(LiveAct::DecisionOpened { question, .. }),
+            ..
+        },
+    ] = update.events.as_slice()
+    else {
+        panic!("one decision act: {update:?}")
+    };
+    assert_eq!(question, "Ship it today?");
+    assert!(follower.apply(update));
+    let held = follower.lead("General").unwrap().acts.clone();
+    assert_eq!(held.len(), 2);
+
+    // A follower that reconnects mid-run reads the same cards from the
+    // database, in the order they happened.
+    let fresh = hub.restart(Arc::new(NoHooks)).await;
+    let snapshot = live(&fresh.api, None).await.snapshot.expect("a snapshot");
+    let [active] = snapshot.as_slice() else {
+        panic!("{snapshot:?}")
+    };
+    assert_eq!(active.acts, held);
+}

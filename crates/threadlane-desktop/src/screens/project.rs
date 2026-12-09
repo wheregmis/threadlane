@@ -1629,6 +1629,9 @@ impl Desktop {
             };
             lines = match line {
                 Line::Day(day) => lines.child(Separator::horizontal().label(day.clone())),
+                Line::Acted { tasks, time } => {
+                    lines.child(self.acted_tasks(space, project, tasks, time, cx))
+                }
                 Line::New => lines.child(Separator::horizontal().label("New")),
                 Line::You {
                     id,
@@ -1806,7 +1809,12 @@ impl Desktop {
                             }),
                     )
                 }
-                Line::Lead { seq, text, time } => {
+                Line::Lead {
+                    seq,
+                    text,
+                    time,
+                    carded,
+                } => {
                     let speaker = if main_chat { "Space Lead" } else { "Lead" };
                     lines.child(
                         v_flex()
@@ -1821,7 +1829,7 @@ impl Desktop {
                                 text,
                                 true,
                             ))
-                            .children(self.mentioned_tasks(space, project, *seq, text, cx)),
+                            .children(self.mentioned_tasks(space, project, *seq, text, carded, cx)),
                     )
                 }
                 Line::Notice { seq, text, time } => lines.child(
@@ -4057,23 +4065,100 @@ impl Desktop {
     }
 
     /// The tasks a lead message names, as live rows under it: each shows
-    /// where it stands now and opens the task.
+    /// where it stands now and opens the task. Tasks already shown as
+    /// cards earlier in the same turn are left out (#859).
     fn mentioned_tasks(
         &self,
         space: &str,
         project: &str,
         seq: i64,
         text: &str,
+        carded: &[TaskId],
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let tasks = &self.state.project(space, project)?.tasks;
         let named: Vec<_> = task_ids_in(text)
             .into_iter()
+            .filter(|id| !carded.contains(id))
             .filter_map(|id| tasks.iter().find(|summary| summary.task.id == id))
+            .map(|summary| CardRow {
+                id: summary.task.id,
+                title: summary.task.title.clone(),
+                agent: None,
+            })
             .collect();
         if named.is_empty() {
             return None;
         }
+        let list = self.task_cards(space, project, &format!("lead-{seq}"), named, cx);
+        // Indented under the lead's words, past its avatar.
+        Some(div().w_full().pl(rems(1.875)).child(list))
+    }
+
+    /// Tasks a lead run created, as native cards where it created them
+    /// (#859): live status, the agent, its run's current step and its pull
+    /// requests, each opening the task.
+    fn acted_tasks(
+        &self,
+        space: &str,
+        project: &str,
+        tasks: &[threadlane_desktop::ActedTask],
+        time: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let count = tasks.len();
+        let key = tasks
+            .first()
+            .map_or_else(String::new, |task| task.id.to_string());
+        let rows = tasks
+            .iter()
+            .map(|task| CardRow {
+                id: task.id,
+                title: task.title.clone(),
+                agent: Some(task.agent.clone()),
+            })
+            .collect();
+        v_flex()
+            .w_full()
+            .gap(XS)
+            .pl(rems(1.875))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(SM)
+                    .items_center()
+                    .child(Icon::new(AppIcon::Plus).xsmall().text_color(muted))
+                    .child(meta(
+                        if count == 1 {
+                            "Created a task".to_owned()
+                        } else {
+                            format!("Created {count} tasks")
+                        },
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .child(meta(time.to_owned(), cx).font_features(TABULAR.clone())),
+            )
+            .child(self.task_cards(space, project, &format!("acted-{key}"), rows, cx))
+    }
+
+    /// Task rows in one framed list: status, id, title, agent and status
+    /// badge, then the task's live step while it runs and its pull
+    /// requests (state, checks, head commit) as the hub last read them.
+    fn task_cards(
+        &self,
+        space: &str,
+        project: &str,
+        key: &str,
+        rows: Vec<CardRow>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tasks = self
+            .state
+            .project(space, project)
+            .map(|view| view.tasks.as_slice())
+            .unwrap_or_default();
         let mut list = v_flex()
             .w_full()
             .rounded(FIELD_RADIUS)
@@ -4081,20 +4166,60 @@ impl Desktop {
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
             .overflow_hidden();
-        for (index, summary) in named.into_iter().enumerate() {
-            let task = &summary.task;
-            let label = status_label(task.status, task.waiting_reason.as_deref());
+        for (index, row) in rows.into_iter().enumerate() {
+            let summary = tasks.iter().find(|summary| summary.task.id == row.id);
+            // Pushed live before the task list caught up: it was just queued.
+            let label = summary.map_or("Queued", |summary| {
+                status_label(summary.task.status, summary.task.waiting_reason.as_deref())
+            });
             let status = Status::task(label);
+            let step = self
+                .state
+                .live_task_step(space, row.id)
+                .or_else(|| {
+                    summary
+                        .filter(|summary| summary.running_since.is_some())
+                        .and_then(|summary| summary.latest_step.as_ref())
+                })
+                .map(|step| threadlane_desktop::step_words(&step.description));
             let screen = Screen::Task {
                 space: space.to_owned(),
-                task: task.id,
+                task: row.id,
             };
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!("lead-{seq}-task-{}", task.id)))
+            let pulls = self.pull_strip(space, row.id, cx);
+            let heads: Vec<String> = self
+                .state
+                .task_pulls(space, row.id)
+                .iter()
+                .map(|pull| {
+                    format!(
+                        "#{} at {}",
+                        pull.number,
+                        pull.head_sha.get(..7).unwrap_or(&pull.head_sha)
+                    )
+                })
+                .collect();
+            let details = (step.is_some() || pulls.is_some()).then(|| {
+                v_flex()
                     .w_full()
                     .min_w_0()
-                    .gap(SM)
+                    .gap(XS)
+                    .pl(rems(1.25))
+                    .children(step.map(|step| meta(step, cx).truncate()))
+                    .children(pulls.map(|strip| {
+                        strip.child(
+                            meta(heads.join(", "), cx)
+                                .font_features(TABULAR.clone())
+                                .truncate(),
+                        )
+                    }))
+            });
+            list = list.child(
+                v_flex()
+                    .id(SharedString::from(format!("{key}-task-{}", row.id)))
+                    .w_full()
+                    .min_w_0()
+                    .gap(XS)
                     .px(MD)
                     .py(SM)
                     .cursor_pointer()
@@ -4102,26 +4227,36 @@ impl Desktop {
                         row.border_t_1().border_color(cx.theme().border)
                     })
                     .hover(|row| row.bg(cx.theme().muted))
-                    .child(status_dot(status, cx))
                     .child(
-                        meta(task.id.to_string(), cx)
-                            .flex_none()
-                            .font_features(TABULAR.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
+                        h_flex()
+                            .w_full()
                             .min_w_0()
-                            .truncate()
-                            .child(task.title.clone()),
+                            .gap(SM)
+                            .items_center()
+                            .child(status_dot(status, cx))
+                            .child(
+                                meta(row.id.to_string(), cx)
+                                    .flex_none()
+                                    .font_features(TABULAR.clone()),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(row.title))
+                            .children(row.agent.map(|agent| meta(agent, cx).flex_none()))
+                            .child(status_badge(label, status, cx).flex_none()),
                     )
-                    .child(status_badge(label, status, cx).flex_none())
+                    .children(details)
                     .on_click(cx.listener(move |this, _, _, cx| this.go(screen.clone(), cx))),
             );
         }
-        // Indented under the lead's words, past its avatar.
-        Some(div().w_full().pl(rems(1.875)).child(list))
+        list
     }
+}
+
+/// One row of [`Desktop::task_cards`].
+struct CardRow {
+    id: TaskId,
+    title: String,
+    /// Shown for cards of created tasks.
+    agent: Option<String>,
 }
 
 #[cfg(test)]

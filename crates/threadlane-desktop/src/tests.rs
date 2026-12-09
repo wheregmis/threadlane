@@ -1559,6 +1559,14 @@ fn said(lines: &[Line]) -> Vec<String> {
             Line::Stopped { .. } => "lead stopped".to_owned(),
             Line::DeliveryFailure { text, .. } => format!("failed: {text}"),
             Line::Digest { digest, .. } => digest.toggle.clone(),
+            Line::Acted { tasks, .. } => format!(
+                "created {}",
+                tasks
+                    .iter()
+                    .map(|task| task.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         })
         .collect()
 }
@@ -10874,6 +10882,7 @@ mod live_status {
             task_id: None,
             started_at: Timestamp::from_millis(started),
             latest_step: None,
+            acts: Vec::new(),
         }
     }
 
@@ -10929,6 +10938,7 @@ mod live_status {
                     LiveRunEvent::RunStep {
                         run_id: RunId(1),
                         step: step.clone(),
+                        act: None,
                     },
                 ],
             ),
@@ -11099,5 +11109,223 @@ mod live_status {
             state.project("work", "api").unwrap().lead,
             Some(Timestamp::from_millis(99_000))
         );
+    }
+}
+
+mod live_cards {
+    use crate::made_by_a_run;
+    use threadlane_core::ids::ProjectId;
+    use threadlane_core::live::{LiveAct, LiveCursor, LiveRun, LiveRunEvent, LiveRunUpdate};
+    use threadlane_core::model::LaneKind;
+
+    use super::*;
+
+    fn made(id: i64, key: Option<&str>, parent: Option<i64>, at: i64) -> TaskSummary {
+        let mut summary = task(id, TaskStatus::Queued, None);
+        summary.task.created_by_call = key.map(str::to_owned);
+        summary.task.parent_task_id = parent.map(TaskId);
+        summary.task.created_at = Timestamp::from_millis(at);
+        summary
+    }
+
+    fn run(id: i64, lane_kind: LaneKind, task_id: Option<i64>, acts: Vec<LiveAct>) -> LiveRun {
+        LiveRun {
+            run_id: RunId(id),
+            lane_id: LaneId(id * 10),
+            lane_kind,
+            project_id: ProjectId(1),
+            project: "api".to_owned(),
+            task_id: task_id.map(TaskId),
+            started_at: Timestamp::from_millis(3_000),
+            latest_step: None,
+            acts,
+        }
+    }
+
+    fn update(
+        seq: u64,
+        snapshot: Option<Vec<LiveRun>>,
+        events: Vec<LiveRunEvent>,
+    ) -> Result<LiveRunUpdate, ApiError> {
+        Ok(LiveRunUpdate {
+            cursor: LiveCursor { epoch: 7, seq },
+            snapshot,
+            events,
+        })
+    }
+
+    #[test]
+    fn only_tasks_a_run_made_itself_count_as_the_leads() {
+        assert!(made_by_a_run(&made(1, Some("s3:toolu_1"), None, 0).task));
+        assert!(made_by_a_run(
+            &made(1, Some("r12:create_task:ab"), None, 0).task
+        ));
+        assert!(made_by_a_run(
+            &made(1, Some("s3:perform:D-0001"), None, 0).task
+        ));
+        assert!(!made_by_a_run(&made(1, Some("client:x"), None, 0).task));
+        assert!(!made_by_a_run(&made(1, None, None, 0).task));
+        assert!(
+            !made_by_a_run(&made(1, Some("s3:toolu_1"), Some(9), 0).task),
+            "a subtask belongs to its parent"
+        );
+    }
+
+    #[tokio::test]
+    async fn created_tasks_show_as_cards_mid_run_and_after_a_reload() {
+        let work = FakeHub::new("Work", Vec::new());
+        *work.tasks.lock().unwrap() = vec![
+            made(1, Some("s3:toolu_1"), None, 2_000),
+            made(2, Some("client:abc"), None, 2_100),
+            made(3, Some("s4:toolu_9"), Some(1), 2_200),
+        ];
+        let (_dir, core) = core(&[("work", &work)]);
+        let mut state = AppState::default();
+        state.apply(refresh(&core).await);
+        state.apply_project(load_project(&core, "work", "api").await);
+        state.sent(
+            "work",
+            "api",
+            "Fix the login page",
+            EventId(1),
+            Timestamp::from_millis(1_000),
+        );
+        let lines = said(&state.conversation("work", "api", &when()));
+        assert!(lines.contains(&"created T-0001".to_owned()), "{lines:?}");
+        let you = lines
+            .iter()
+            .position(|line| line.starts_with("you:"))
+            .unwrap();
+        let card = lines
+            .iter()
+            .position(|line| line == "created T-0001")
+            .unwrap();
+        assert!(you < card, "the card follows the message it answers");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("T-0002") || line.contains("T-0003")),
+            "yours and subtasks are not the lead's cards: {lines:?}"
+        );
+
+        // A live snapshot (a reload mid-run) holds a task the list has not
+        // caught up with yet: it joins the same group of cards.
+        let now = Timestamp::from_millis(3_500);
+        let pushed = LiveAct::TaskCreated {
+            task_id: TaskId(4),
+            title: "Add tests".to_owned(),
+            agent: "Reviewer".to_owned(),
+        };
+        state.apply_live_runs(
+            "work",
+            update(
+                1,
+                Some(vec![run(1, LaneKind::Lead, None, vec![pushed])]),
+                Vec::new(),
+            ),
+            now,
+        );
+        assert!(
+            state.take_live_acts("work").is_empty(),
+            "a snapshot's acts are not news"
+        );
+        let lines = said(&state.conversation("work", "api", &when()));
+        assert!(
+            lines.contains(&"created T-0001, T-0004".to_owned()),
+            "{lines:?}"
+        );
+
+        // Pushed acts are handed over once, to read what they name; a task
+        // run's step shows on its card.
+        let asked = LiveAct::DecisionOpened {
+            decision_id: DecisionId(5),
+            question: "Ship it?".to_owned(),
+        };
+        let step = lead_step("Called Bash · cargo test", 3_400);
+        state.apply_live_runs(
+            "work",
+            update(
+                4,
+                None,
+                vec![
+                    LiveRunEvent::RunStep {
+                        run_id: RunId(1),
+                        step: lead_step(&asked.describe(), 3_300),
+                        act: Some(asked.clone()),
+                    },
+                    LiveRunEvent::RunStarted {
+                        run: run(2, LaneKind::Task, Some(1), Vec::new()),
+                    },
+                    LiveRunEvent::RunStep {
+                        run_id: RunId(2),
+                        step: step.clone(),
+                        act: Some(LiveAct::PullRequest { task_id: TaskId(1) }),
+                    },
+                ],
+            ),
+            now,
+        );
+        assert_eq!(
+            state.take_live_acts("work"),
+            vec![asked, LiveAct::PullRequest { task_id: TaskId(1) }]
+        );
+        assert!(state.take_live_acts("work").is_empty());
+        assert_eq!(state.live_task_step("work", TaskId(1)), Some(&step));
+        assert_eq!(state.live_task_step("work", TaskId(2)), None);
+
+        // The run ends and the task list knows the task: the card stays,
+        // read from the task itself.
+        let mut fourth = made(4, Some("s3:toolu_2"), None, 3_000);
+        fourth.task.title = "Add tests".to_owned();
+        work.tasks.lock().unwrap().push(fourth);
+        state.apply_live_runs(
+            "work",
+            update(
+                5,
+                None,
+                vec![LiveRunEvent::RunEnded {
+                    run_id: RunId(1),
+                    ended_at: now,
+                }],
+            ),
+            now,
+        );
+        state.apply_project(load_project(&core, "work", "api").await);
+        let lines = said(&state.conversation("work", "api", &when()));
+        assert!(
+            lines.contains(&"created T-0001, T-0004".to_owned()),
+            "{lines:?}"
+        );
+
+        // The lead's reply names them: its rows leave out what is carded in
+        // this turn, so nothing shows twice. After your next message, a reply
+        // naming them lists them again.
+        let reply = |seq: i64, at: i64| SpaceFeedItem {
+            space: "work".to_owned(),
+            item: feed_item(
+                seq,
+                OutboxKind::Message,
+                json!({"text": "Queued T-0001 and T-0004; T-0002 is yours."}),
+                at,
+            ),
+        };
+        state.receive(reply(9, 4_000));
+        state.sent(
+            "work",
+            "api",
+            "Status?",
+            EventId(2),
+            Timestamp::from_millis(5_000),
+        );
+        state.receive(reply(10, 6_000));
+        let carded: Vec<Vec<TaskId>> = state
+            .conversation("work", "api", &when())
+            .iter()
+            .filter_map(|line| match line {
+                Line::Lead { carded, .. } => Some(carded.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carded, vec![vec![TaskId(1), TaskId(4)], Vec::new()]);
     }
 }
