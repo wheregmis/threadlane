@@ -167,10 +167,18 @@ impl Runner {
         usage.spawn(async move {
             loop {
                 inner.refresh_usage().await;
-                inner.refresh_skills().await;
                 // Real time, not the runner's clock: it paces calls to the
                 // providers, and simulations must not count it as a loop.
                 tokio::time::sleep(USAGE_REFRESH).await;
+            }
+        });
+        // Separate from usage, so a slow usage read never holds back a
+        // fresh skill report (#882).
+        let inner = Arc::clone(&self.inner);
+        usage.spawn(async move {
+            loop {
+                tokio::time::sleep(USAGE_REFRESH).await;
+                inner.refresh_skills().await;
             }
         });
         self.claim(&mut lanes).await?;

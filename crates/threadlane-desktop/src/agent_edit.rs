@@ -168,6 +168,35 @@ impl AgentEdit {
             .collect()
     }
 
+    /// Whether this is the edit view `token` was taken from with
+    /// [`Self::instance`]: a reopened editor is a different one.
+    #[must_use]
+    pub fn is_instance(&self, token: &Arc<AgentFields>) -> bool {
+        Arc::ptr_eq(&self.opened_fields, token)
+    }
+
+    /// A token naming this edit view, for [`Self::is_instance`].
+    #[must_use]
+    pub fn instance(&self) -> Arc<AgentFields> {
+        Arc::clone(&self.opened_fields)
+    }
+
+    /// Shows the workers of `projects`, keeping what is known for those
+    /// already shown until a fresher answer replaces it.
+    pub fn set_worker_projects(&mut self, projects: Vec<Option<String>>) {
+        let mut old = std::mem::take(&mut self.worker_skills);
+        self.worker_skills = projects
+            .into_iter()
+            .map(|project| {
+                let workers = old
+                    .iter_mut()
+                    .find(|entry| entry.project == project)
+                    .and_then(|entry| entry.workers.take());
+                ProjectWorkers { project, workers }
+            })
+            .collect();
+    }
+
     /// Records the hub's answer for `project`; one for a project no longer
     /// shown is dropped.
     pub fn set_worker_skills(
@@ -236,20 +265,15 @@ impl AppState {
                 .map(|backend| (*backend, model(&known.models, *backend)))
                 .collect(),
         };
-        let mut worker_skills: Vec<ProjectWorkers> = self
-            .agent_bindings(space, agent)
+        let worker_skills = self
+            .worker_projects(space, agent)
+            .unwrap_or_default()
             .into_iter()
-            .map(|bound| ProjectWorkers {
-                project: Some(bound.project),
+            .map(|project| ProjectWorkers {
+                project,
                 workers: None,
             })
             .collect();
-        if worker_skills.is_empty() {
-            worker_skills.push(ProjectWorkers {
-                project: None,
-                workers: None,
-            });
-        }
         self.agent_edit = Some(AgentEdit {
             space: space.to_owned(),
             agent: agent.to_owned(),
@@ -267,6 +291,27 @@ impl AppState {
             save_error: None,
         });
         Some(fields)
+    }
+
+    /// The projects whose workers "Skill availability" shows for `agent`:
+    /// where it is bound, or General (`None`) when it is bound nowhere.
+    /// `None` until every project's bindings are known, so an agent whose
+    /// assignments have not loaded is not taken for an unbound one.
+    #[must_use]
+    pub fn worker_projects(&self, space: &str, agent: &str) -> Option<Vec<Option<String>>> {
+        let known = self.space(space)?;
+        if known.active_projects().any(|project| {
+            self.project_gap(space, &project.name, crate::Part::Bindings)
+                .is_some()
+        }) {
+            return None;
+        }
+        let bound: Vec<Option<String>> = self
+            .agent_bindings(space, agent)
+            .into_iter()
+            .map(|bound| Some(bound.project))
+            .collect();
+        Some(if bound.is_empty() { vec![None] } else { bound })
     }
 
     /// Closes the edit view without saving.

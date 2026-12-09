@@ -102,8 +102,59 @@ impl ClaudeBackend {
 
 /// Whether the SKILL.md frontmatter sets `disable-model-invocation: true`, which keeps
 /// Claude's Skill tool from starting it. Reads only that one key.
+/// How much of a SKILL.md is read for its frontmatter.
+const FRONTMATTER_BYTES: u64 = 64 * 1024;
+
 fn model_invocation_disabled(file: &Path) -> bool {
-    std::fs::read_to_string(file).is_ok_and(|text| frontmatter_disables_model_invocation(&text))
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| f.take(FRONTMATTER_BYTES).read_to_end(&mut head))
+        .is_ok_and(|_| frontmatter_disables_model_invocation(&String::from_utf8_lossy(&head)))
+}
+
+/// The personal skill directories under `root` with a usable SKILL.md, sorted.
+fn personal_skills(root: &Path) -> Result<Vec<String>, BackendError> {
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(BackendError::Failed(format!(
+                "cannot list personal skills: {e}"
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| BackendError::Failed(e.to_string()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !threadlane_core::model::SkillBinding::valid_name(&name) {
+            continue;
+        }
+        let file = entry.path().join("SKILL.md");
+        match std::fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => {
+                if !model_invocation_disabled(&file) {
+                    names.push(name);
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => {
+                return Err(BackendError::Failed(format!(
+                    "cannot read personal skill {name}: {e}"
+                )));
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 // shortcut: a top-level `key: value` line, not full YAML; switch to a YAML parser if skills use block forms.
@@ -143,47 +194,13 @@ impl AgentBackend for ClaudeBackend {
     }
 
     async fn installed_skills(&self, _cwd: Option<&Path>) -> Result<Vec<String>, BackendError> {
-        let mut names = Vec::new();
-        if let Some(root) = self.skills_dir() {
-            let entries = match std::fs::read_dir(root) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => {
-                    return Err(BackendError::Failed(format!(
-                        "cannot list personal skills: {e}"
-                    )));
-                }
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| BackendError::Failed(e.to_string()))?;
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if !threadlane_core::model::SkillBinding::valid_name(&name) {
-                    continue;
-                }
-                match std::fs::metadata(entry.path().join("SKILL.md")) {
-                    Ok(meta) if meta.is_file() => {
-                        if !model_invocation_disabled(&entry.path().join("SKILL.md")) {
-                            names.push(name);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(e) => {
-                        return Err(BackendError::Failed(format!(
-                            "cannot read personal skill {name}: {e}"
-                        )));
-                    }
-                }
-            }
-        }
-        names.sort();
-        Ok(names)
+        let Some(root) = self.skills_dir() else {
+            return Ok(Vec::new());
+        };
+        // Directory and file reads block: keep them off the async threads.
+        tokio::task::spawn_blocking(move || personal_skills(&root))
+            .await
+            .map_err(|e| BackendError::Failed(format!("cannot list personal skills: {e}")))?
     }
 
     async fn unusable_skill(&self, name: &str) -> Option<String> {

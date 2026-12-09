@@ -487,6 +487,9 @@ impl Desktop {
         if edit.skills.is_empty() {
             return body.child(meta("Pick a task skill to see which workers have it.", cx));
         }
+        if edit.worker_skills.is_empty() {
+            return body.child(meta("Waiting for the agent's project assignments…", cx));
+        }
         let several = edit.worker_skills.len() > 1;
         for entry in &edit.worker_skills {
             let project = entry.project.as_deref().unwrap_or("General");
@@ -575,7 +578,7 @@ impl Desktop {
             return;
         };
         self.load_agent_skills(space.into(), Some(agent.into()), cx);
-        self.load_worker_skills(space.into(), agent.into(), cx);
+        self.load_worker_skills(cx);
         self.load_space_skills(space.into(), cx);
         if self.state.models(space).is_none() {
             self.sync_models(space.into(), cx);

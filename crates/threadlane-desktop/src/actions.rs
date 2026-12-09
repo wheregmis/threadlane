@@ -170,28 +170,23 @@ impl Desktop {
     }
 
     /// Asks the hub which workers of each project the open edit view shows
-    /// can resolve skills (#882). Read-only: it starts no run.
-    pub(crate) fn load_worker_skills(
-        &mut self,
-        space: String,
-        agent: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(edit) = self
-            .state
-            .agent_edit()
-            .filter(|e| e.space == space && e.agent == agent)
-        else {
+    /// can resolve skills (#882), again on every refresh so reconnects and
+    /// stale reports show. Read-only: it starts no run. Waits while the
+    /// agent's project assignments are still loading.
+    pub(crate) fn load_worker_skills(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.state.agent_edit() else {
             return;
         };
-        let projects: Vec<Option<String>> = edit
-            .worker_skills
-            .iter()
-            .map(|p| p.project.clone())
-            .collect();
+        let (space, agent, instance) = (edit.space.clone(), edit.agent.clone(), edit.instance());
+        let Some(projects) = self.state.worker_projects(&space, &agent) else {
+            return;
+        };
+        if let Some(edit) = self.state.agent_edit_mut() {
+            edit.set_worker_projects(projects.clone());
+        }
         for project in projects {
             let core = Arc::clone(&self.core);
-            let (space, agent) = (space.clone(), agent.clone());
+            let (space, instance) = (space.clone(), Arc::clone(&instance));
             self.run(
                 async move {
                     let result = core
@@ -200,13 +195,13 @@ impl Desktop {
                         .worker_skills(Some(&space), project.as_deref())
                         .await
                         .map_err(|e| describe(&e));
-                    (space, agent, project, result)
+                    (project, result)
                 },
-                |this, (space, agent, project, result), _| {
+                move |this, (project, result), _| {
                     if let Some(edit) = this
                         .state
                         .agent_edit_mut()
-                        .filter(|e| e.space == space && e.agent == agent)
+                        .filter(|e| e.is_instance(&instance))
                     {
                         edit.set_worker_skills(project.as_deref(), result);
                     }
