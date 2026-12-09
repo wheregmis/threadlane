@@ -11280,7 +11280,7 @@ mod live_status {
         state.apply_reply_streaming("work".to_owned(), core.reply_streaming(Some("work")).await);
         assert_eq!(state.reply_streaming("work"), Ok(false), "off by default");
         let on = core.set_reply_streaming(Some("work"), true).await;
-        assert_eq!(*work.stream_replies.lock().unwrap(), true);
+        assert!(*work.stream_replies.lock().unwrap());
         state.apply_reply_streaming("work".to_owned(), on);
         assert_eq!(state.reply_streaming("work"), Ok(true));
     }
