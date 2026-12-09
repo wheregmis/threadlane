@@ -9516,6 +9516,12 @@ async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() 
     let live = task_header(detail, &work.when()).latest.unwrap();
     assert_eq!(live.text, "Working on the next step · 1 min ago");
     assert!(!live.quiet);
+
+    // A thinking step reads as Thinking in the header's live line.
+    let mut thinking = detail.clone();
+    thinking.summary.latest_step = Some(step("thinking", "Thinking", 11));
+    let live = task_header(&thinking, &work.when()).latest.unwrap();
+    assert_eq!(live.text, "Thinking · 1 min ago");
     work.now.store(11_000 + 600_000, Ordering::SeqCst);
     assert!(task_header(detail, &work.when()).latest.unwrap().quiet);
 }
@@ -10676,6 +10682,26 @@ async fn lead_presence_covers_waiting_running_quiet_stopping_and_idle() {
         Some(LeadPresence::Running {
             step: "Working".to_owned(),
             elapsed: "18 s".to_owned(),
+            stopping: false,
+        })
+    );
+
+    // A backend's thinking signal reads as Thinking, as the hub describes it.
+    *work.lead_step.lock().unwrap() = Some(RunStep {
+        kind: "thinking".to_owned(),
+        description: "Thinking".to_owned(),
+        at: Timestamp::from_millis(319_000),
+    });
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+    assert_eq!(
+        state.lead_presence("work", "api", &at(320_000)),
+        Some(LeadPresence::Running {
+            step: "Thinking".to_owned(),
+            elapsed: "20 s".to_owned(),
             stopping: false,
         })
     );

@@ -190,6 +190,16 @@ impl StreamParser {
                 self.last_text = Some(text.clone());
                 return vec![BackendEvent::Text { text }];
             }
+            // Once per item, whether first seen started or completed; its
+            // summary text is never kept.
+            Some("reasoning") => {
+                let first_sight = id.is_none_or(|id| self.started.insert(id));
+                return if first_sight {
+                    vec![BackendEvent::Thinking]
+                } else {
+                    Vec::new()
+                };
+            }
             Some("mcp_tool_call") => {
                 let server = item
                     .get("server")
@@ -294,6 +304,7 @@ mod tests {
                 BackendEvent::SessionStarted {
                     native_session_id: THREAD.to_owned()
                 },
+                BackendEvent::Thinking,
                 BackendEvent::ToolUse {
                     call_id: Some("item_1".to_owned()),
                     name: "send_message".to_owned(),
@@ -319,6 +330,41 @@ mod tests {
                 .line(&json!({"type": "turn.completed"}).to_string())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn reasoning_items_are_one_signal_without_their_text() {
+        // Recorded from codex-cli with `model_reasoning_effort=high`.
+        let mut parser = StreamParser::new(None);
+        let events = feed(
+            &mut parser,
+            &[
+                json!({"type": "thread.started", "thread_id": "01a2590e-6995-78e1-9017-b711cb5caf49"}),
+                json!({"type": "turn.started"}),
+                json!({"type": "item.started", "item": {"id": "item_0", "type": "reasoning", "text": ""}}),
+                json!({"type": "item.updated", "item": {"id": "item_0", "type": "reasoning", "text": "**Counting"}}),
+                json!({"type": "item.completed", "item": {"id": "item_0", "type": "reasoning", "text": "**Counting berry letters**"}}),
+                json!({"type": "item.completed", "item": {"id": "item_1", "type": "reasoning", "text": "**Checking the count**"}}),
+                json!({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "There are six r’s in “strawberry raspberry.”"}}),
+                json!({"type": "turn.completed", "usage": {"input_tokens": 22025, "cached_input_tokens": 0, "output_tokens": 52, "reasoning_output_tokens": 34}}),
+            ],
+        );
+        assert_eq!(
+            events[..4],
+            [
+                BackendEvent::SessionStarted {
+                    native_session_id: "01a2590e-6995-78e1-9017-b711cb5caf49".to_owned()
+                },
+                BackendEvent::Thinking,
+                BackendEvent::Thinking,
+                BackendEvent::Text {
+                    text: "There are six r’s in “strawberry raspberry.”".to_owned()
+                },
+            ]
+        );
+        assert!(matches!(events[4], BackendEvent::Finished { .. }));
+        let journaled = serde_json::to_string(&events).unwrap();
+        assert!(!journaled.contains("Counting"), "{journaled}");
     }
 
     #[test]
