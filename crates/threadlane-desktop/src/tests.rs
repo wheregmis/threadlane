@@ -2109,15 +2109,77 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
     assert_eq!(
         moments,
         [
-            "00:00 Created: Task 7. Requested by you.",
+            "00:31 Done:\n\nRefunds are idempotent.",
+            "00:06 Engineer on linux-box with claude: worked for 1 min, reported back",
+            "00:05 You wrote:\n\nUse the ledger.",
+            "00:05 You answered D-0003: approve with the note \"draft\"",
+            "00:03 Asked D-0003: Question 3?",
+            "00:02 Engineer on linux-box with claude: worked for 29 min, stopped to ask you",
             // A usage limit pauses the task; only the run stopped (#847).
             "00:01 Engineer on linux-box with claude: worked for 1 min, paused at the model account's usage limit; its work is kept",
-            "00:02 Engineer on linux-box with claude: worked for 29 min, stopped to ask you",
-            "00:03 Asked D-0003: Question 3?",
-            "00:05 You answered D-0003: approve with the note \"draft\"",
-            "00:05 You wrote:\n\nUse the ledger.",
-            "00:06 Engineer on linux-box with claude: worked for 1 min, reported back",
-            "00:31 Done:\n\nRefunds are idempotent.",
+            "00:00 Created: Task 7. Requested by you.",
+        ]
+    );
+}
+
+#[test]
+fn a_task_s_timeline_orders_equal_timestamp_events_newest_first_with_created_last() {
+    use threadlane_core::client::TaskReviewActivity;
+    use threadlane_core::model::TaskReviewVerdict;
+    use threadlane_core::workspace::ReviewRevision;
+
+    let mut summary = task(8, TaskStatus::Cancelled, None);
+    summary.task.created_at = Timestamp::from_millis(0);
+
+    let mut expired = decision(1, 60_000);
+    expired.task_id = Some(TaskId(8));
+    expired.status = DecisionStatus::Expired;
+    expired.expires_at = None;
+
+    let review = TaskReviewActivity {
+        submission: RunId(1),
+        reviewer: AgentId(3),
+        reviewer_name: "Reviewer".to_owned(),
+        revisions: vec![ReviewRevision {
+            repository: RepositoryId(1),
+            commit: "abcdef1234567890".to_owned(),
+        }],
+        submitted_at: Timestamp::from_millis(120_000),
+        verdict: Some(TaskReviewVerdict::Approved),
+        feedback: Some("Looks good.".to_owned()),
+        decided_at: Some(Timestamp::from_millis(120_000)),
+    };
+
+    let detail = TaskDetail {
+        summary,
+        branch: "threadlane/T-0008".to_owned(),
+        repositories: Vec::new(),
+        reviews: vec![review],
+        runs: Vec::new(),
+        decisions: vec![expired],
+        proposed_by: None,
+        stopped: false,
+        related: Vec::new(),
+        messages: Vec::new(),
+    };
+    let when = When {
+        now: Timestamp::from_millis(3_600_000),
+        offset_minutes: 0,
+    };
+
+    let ids: Vec<_> = timeline(&detail, &when)
+        .into_iter()
+        .map(|moment| moment.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "review-result-1",
+            "review-request-1",
+            "ended-D-0001",
+            "asked-D-0001",
+            "result",
+            "created",
         ]
     );
 }
@@ -2745,8 +2807,15 @@ async fn your_message_to_a_task_shows_in_its_timeline_once() {
         .into_iter()
         .map(|moment| moment.text)
         .collect();
+    assert_eq!(
+        moments.first().map(String::as_str),
+        Some("You wrote:\n\nAdd tests first."),
+        "{moments:?}"
+    );
     assert!(
-        moments.contains(&"You wrote:\n\nAdd tests first.".to_owned()),
+        moments
+            .last()
+            .is_some_and(|text| text.starts_with("Created:")),
         "{moments:?}"
     );
 }
@@ -6022,11 +6091,15 @@ async fn stage_three_countdown_flushes_an_edited_second_send_and_keeps_failed_ta
     assert!(state.tick_send(second).is_none());
     assert!(state.tick_send(second).is_none());
     assert_eq!(state.held_seconds(&to), Some(1));
-    assert!(
-        state
-            .task_timeline("work", state.task("work", TaskId(7)).unwrap(), &when())
-            .iter()
-            .any(|moment| moment.text == "You · Sending…\n\nSecond")
+    let pending_moments =
+        state.task_timeline("work", state.task("work", TaskId(7)).unwrap(), &when());
+    assert_eq!(
+        pending_moments.first().map(|moment| moment.text.as_str()),
+        Some("You · Sending…\n\nSecond")
+    );
+    assert_eq!(
+        pending_moments.last().map(|moment| moment.id.as_str()),
+        Some("created")
     );
     let outgoing = state.tick_send(second).unwrap();
     assert!(state.tick_send(second).is_none());
@@ -6051,6 +6124,14 @@ async fn stage_three_countdown_flushes_an_edited_second_send_and_keeps_failed_ta
     assert_eq!(state.draft(&to), "");
     assert!(state.send_error(&to).is_none());
     let moments = state.task_timeline("work", state.task("work", TaskId(7)).unwrap(), &when());
+    assert_eq!(
+        moments.first().map(|moment| moment.text.as_str()),
+        Some("You wrote:\n\nSecond")
+    );
+    assert_eq!(
+        moments.last().map(|moment| moment.id.as_str()),
+        Some("created")
+    );
     assert_eq!(
         moments
             .iter()
