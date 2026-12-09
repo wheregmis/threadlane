@@ -53,7 +53,7 @@ jobs:
       # Compiled crates, shared by every build that needs the same unit.
       # Pull requests read main's store; only pushes to main write it.
       - name: Restore Forge store
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: ~/.forge/store
           key: forge-store-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
@@ -70,7 +70,7 @@ jobs:
         run: |
           if command -v forge >/dev/null; then forge store gc --max-size 6G; fi
       - if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: ~/.forge/store
           key: forge-store-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
