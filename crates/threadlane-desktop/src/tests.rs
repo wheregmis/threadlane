@@ -6292,6 +6292,29 @@ async fn completing_older_send_or_dispatch_preserves_body_when_only_reply_target
     assert_eq!(state.draft(&to), "");
     assert_eq!(state.draft_reply(&to), None);
     assert_eq!(work.tasks.lock().unwrap().len(), 2);
+
+    // 6. If dispatch A fails after the user already switched to reply B with
+    // the same body, failure recovery must NOT overwrite B's rotated request key
+    // with A's failed key.
+    state.edit_draft(&to, "@Reviewer verify this");
+    state.pick_agent(&to, "Reviewer", 0);
+    state.reply_to_message(&to, quote_a.clone());
+    let failed_a = state.request_send(to.clone(), at).immediate.unwrap();
+    let failed_key_a = failed_a.dispatch[0].request_id.clone();
+    state.reply_to_message(&to, quote_b.clone());
+    work.down.store(true, Ordering::SeqCst);
+    let (started_fail, res_fail) = failed_a.dispatch(&core).await;
+    state.finish_dispatch(failed_a, &started_fail, res_fail);
+    work.down.store(false, Ordering::SeqCst);
+    let next_b = state.request_send(to.clone(), at).immediate.unwrap();
+    assert_ne!(
+        next_b.dispatch[0].request_id, failed_key_a,
+        "failed dispatch A must not overwrite reply B's rotated request key"
+    );
+    assert_eq!(state.draft_reply(&to), Some(&quote_b));
+    let (started_next, res_next) = next_b.dispatch(&core).await;
+    state.finish_dispatch(next_b, &started_next, res_next);
+    assert_eq!(work.tasks.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

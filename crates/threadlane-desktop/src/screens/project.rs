@@ -5156,6 +5156,71 @@ mod lead_presence_ui_tests {
         })
         .unwrap();
 
+        // Re-reply to Lead, open the New task form (focusing task_goal), and verify
+        // Escape (#1 blurs task_goal, #2 closes New task form) keeps the chat reply
+        // chip intact, while Escape #3 (outside inputs with no form open) clears it.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("reply-conversation-work-api-lead-1", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.show_new_task_form("work", "api", window, cx);
+            });
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let desktop = view.read(cx);
+            assert!(desktop.state.task_form("work", "api").is_some());
+            assert!(
+                desktop.task_goal.focus_handle(cx).is_focused(window),
+                "opening New task form must focus its prompt field"
+            );
+            view.update(cx, |this, cx| this.dismiss_keyboard_focus(window, cx));
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let desktop = view.read(cx);
+            assert!(
+                !desktop.task_goal.focus_handle(cx).is_focused(window),
+                "first Escape must blur the New task prompt field"
+            );
+            assert!(desktop.state.task_form("work", "api").is_some());
+            assert!(
+                desktop.state.draft_reply(&dest).is_some(),
+                "pressing Escape inside the New task form must not clear the chat reply chip"
+            );
+            view.update(cx, |this, cx| this.dismiss_keyboard_focus(window, cx));
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let desktop = view.read(cx);
+            assert!(
+                desktop.state.task_form("work", "api").is_none(),
+                "second Escape must close the New task form"
+            );
+            assert!(
+                window.find("composer-reply-chip").visible(),
+                "closing the New task form via Escape must keep the chat reply chip"
+            );
+            assert!(desktop.state.draft_reply(&dest).is_some());
+            view.update(cx, |this, cx| this.dismiss_keyboard_focus(window, cx));
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                window.try_find("composer-reply-chip").is_none(),
+                "third Escape (no other input or form open) clears the visible reply chip"
+            );
+            assert_eq!(view.read(cx).state.draft_reply(&dest), None);
+        })
+        .unwrap();
+
         // Re-reply to Lead and submit: the outgoing message carries the prefixed quote block.
         cx.update_window(window.into(), |_, window, cx| {
             window.click("reply-conversation-work-api-lead-1", cx);
@@ -5502,6 +5567,39 @@ mod lead_presence_ui_tests {
                 "api's quote must never leak to web"
             );
         });
+
+        // Order 1b: While To: points at home/General with an active Send Hold,
+        // clicking Reply on api must keep home/General's Undo hold accessible
+        // instead of switching recipient or attaching api's quote to home/General.
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                assert!(this.undo_draft(window, cx));
+                this.state
+                    .set_chat_target(("work", "api"), ("home", "General"));
+                this.sync_drafts(window, cx);
+                this.submit_draft(window, cx);
+            });
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.find("undo-send").visible());
+            window.click("reply-conversation-work-api-lead-1", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let desktop = view.read(cx);
+            assert_eq!(
+                desktop.state.chat_target("work", "api"),
+                ("home", "General"),
+                "clicking Reply on api during an active hold to home/General must not hide Undo"
+            );
+            assert!(window.find("undo-send").visible());
+            assert_eq!(desktop.state.draft_reply(&home_general), None);
+            assert!(window.try_find("composer-reply-chip").is_none());
+        })
+        .unwrap();
 
         let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
     }

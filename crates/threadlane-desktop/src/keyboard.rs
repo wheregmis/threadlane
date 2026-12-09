@@ -452,10 +452,10 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return;
         }
-        if self.dismiss_visible_reply(cx) {
-            return;
-        }
         if self.screen == Screen::Home && self.inbox.composing() {
+            if self.dismiss_visible_reply(cx) {
+                return;
+            }
             self.close_inbox_composer(window, cx);
             return;
         }
@@ -470,6 +470,8 @@ impl Desktop {
             && self.state.task_form(&space, &project).is_some()
         {
             self.hide_new_task_form(&space, &project, window, cx);
+            return;
+        } else if self.dismiss_visible_reply(cx) {
             return;
         } else {
             self.scroll_to_decision.set(DecisionScroll::None);

@@ -51,9 +51,18 @@ impl ReplyQuote {
     pub fn excerpt(&self) -> String {
         let source = strip_leading_quote(&self.text);
         let single_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
-        match single_line.char_indices().nth(REPLY_EXCERPT_CHARS) {
-            Some((at, _)) => format!("{}…", single_line[..at].trim_end()),
-            None => single_line,
+        if single_line
+            .char_indices()
+            .nth(REPLY_EXCERPT_CHARS)
+            .is_some()
+        {
+            let cut = single_line
+                .char_indices()
+                .nth(REPLY_EXCERPT_CHARS.saturating_sub(1))
+                .map_or(single_line.len(), |(at, _)| at);
+            format!("{}…", single_line[..cut].trim_end())
+        } else {
+            single_line
         }
     }
 
@@ -861,6 +870,7 @@ impl AppState {
     /// Puts `text` back above the draft, with `picks`, its chips' picks.
     fn preserve_draft(&mut self, destination: &Destination, text: &str, picks: Vec<Pick>) {
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
+        let kept_same_text = !draft.text.trim().is_empty() && draft.text == text;
         if draft.text.trim().is_empty() {
             draft.picks.clear();
             text.clone_into(&mut draft.text);
@@ -871,6 +881,9 @@ impl AppState {
             draft.text = format!("{text}\n\n{}", draft.text);
         }
         for pick in picks {
+            if kept_same_text && draft.picks.iter().any(|existing| existing.at == pick.at) {
+                continue;
+            }
             draft.add_pick(pick);
         }
     }
@@ -1077,9 +1090,13 @@ mod tests {
         let multi = ReplyQuote::new("Lead", "14:20", "  First   line\n\tSecond\n\nThird  ");
         assert_eq!(multi.excerpt(), "First line Second Third");
 
+        let exact = ReplyQuote::new("Lead", "14:20", "é".repeat(REPLY_EXCERPT_CHARS));
+        assert_eq!(exact.excerpt().chars().count(), REPLY_EXCERPT_CHARS);
+        assert!(!exact.excerpt().ends_with('…'));
+
         let long = ReplyQuote::new("Lead", "14:20", "é".repeat(REPLY_EXCERPT_CHARS + 15));
         let excerpt = long.excerpt();
-        assert_eq!(excerpt.chars().count(), REPLY_EXCERPT_CHARS + 1);
+        assert_eq!(excerpt.chars().count(), REPLY_EXCERPT_CHARS);
         assert!(excerpt.ends_with('…'));
 
         let nested = ReplyQuote::new(

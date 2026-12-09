@@ -1165,7 +1165,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         // Bind Reply to the conversation that owns the quoted message even if
-        // To: on this Conversation tab was pointed at another lead.
+        // To: on this Conversation tab was pointed at another lead — unless that
+        // active recipient currently has a held/in-flight send or loading images,
+        // so its Undo countdown stays accessible.
         if let Screen::Project {
             space,
             project,
@@ -1176,6 +1178,12 @@ impl Desktop {
             && project == dest_project
             && self.state.chat_target(space, project) != (space.as_str(), project.as_str())
         {
+            if self
+                .composer_destination()
+                .is_some_and(|current| !self.state.can_retarget(&current))
+            {
+                return;
+            }
             self.state.reset_chat_target();
             self.mention = MentionPopover::default();
         }
