@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.1.70](https://github.com/wheregmis/threadlane/compare/v0.1.69...v0.1.70) (2026-12-09)
+
+
+### Features
+
+* **backends:** emit BackendEvent::Thinking and show a Thinking state ([#858](https://github.com/wheregmis/threadlane/issues/858)) ([4b032c7](https://github.com/wheregmis/threadlane/commit/4b032c7b16932649456ba8c9e79eea17a8acb39c))
+* **backends:** emit BackendEvent::Thinking from Claude and Codex ([#858](https://github.com/wheregmis/threadlane/issues/858)) ([6311368](https://github.com/wheregmis/threadlane/commit/631136827fd7000d7c7ca959efe98fca64e81ebd))
+* **desktop:** add inline Lead presence row in chat ([9d71e4b](https://github.com/wheregmis/threadlane/commit/9d71e4bd13a5911b5ef3b127b56cecf255d90846)), closes [#855](https://github.com/wheregmis/threadlane/issues/855)
+* **desktop:** add reply chip and context menu option in project conversations ([bdb1579](https://github.com/wheregmis/threadlane/commit/bdb1579e843154f682ecca7802df2c1a256b5962))
+* **desktop:** carry the Lead's latest step, word Lead tool steps, fast-poll an awaited Lead ([baea275](https://github.com/wheregmis/threadlane/commit/baea2757b0b19821432a771e94ce8bcf060330b8))
+* **desktop:** carry the Lead's latest step, word Lead tool steps, poll an awaited Lead every 2 s ([209bd5f](https://github.com/wheregmis/threadlane/commit/209bd5f777f650916407b862ffaeca65e6dc8105)), closes [#854](https://github.com/wheregmis/threadlane/issues/854)
+* **desktop:** inline Lead presence row in chat transcript ([a5dd7df](https://github.com/wheregmis/threadlane/commit/a5dd7dffe40e81ec6fc9c4040f02b9f22ee1d43d))
+* **desktop:** native task and PR cards in the Lead chat as the Lead acts ([#859](https://github.com/wheregmis/threadlane/issues/859)) ([a142267](https://github.com/wheregmis/threadlane/commit/a142267d96822b7d727c4c7ae16752ad49816bb3))
+* **hub:** announce Lead acts (tasks, decisions, PR changes) on the live channel ([#859](https://github.com/wheregmis/threadlane/issues/859)) ([a40cff6](https://github.com/wheregmis/threadlane/commit/a40cff69a0eceb0b78ce42940549e4e97e4a4d25))
+* live run-status push channel for Lead status ([#857](https://github.com/wheregmis/threadlane/issues/857)) ([e2c74ad](https://github.com/wheregmis/threadlane/commit/e2c74ad0dce98f5a3082085ae83d19fca102b6c6))
+* optional token streaming of long direct Lead replies ([#860](https://github.com/wheregmis/threadlane/issues/860)) ([3f2240e](https://github.com/wheregmis/threadlane/commit/3f2240eb7afb632433059ff0825b5f85a776e500))
+
+
+### Bug Fixes
+
+* **#860:** stream send_message replies, race drafts, gate holds and old followers ([af5238c](https://github.com/wheregmis/threadlane/commit/af5238cc4aa5ae8102add6cd4b16ae0fc0d97dbe))
+* address review of [#871](https://github.com/wheregmis/threadlane/issues/871) (testkit literal, lease check, draft retry, linger repaint) ([4298e74](https://github.com/wheregmis/threadlane/commit/4298e74f37fa9a2a0c8200ee61c6bb91435e4315))
+* address review of live cards ([#859](https://github.com/wheregmis/threadlane/issues/859)) ([deef17e](https://github.com/wheregmis/threadlane/commit/deef17ef09149f617bc7fc84f7e3532fcf66bdb4))
+* **desktop:** address PR [#874](https://github.com/wheregmis/threadlane/issues/874) reply review findings ([b9e6c06](https://github.com/wheregmis/threadlane/commit/b9e6c061dc917fcc58e2a76d2934c8be2d801d64))
+* **desktop:** an older refresh no longer undoes a lead poll; a poll for a left conversation no longer blocks the open one ([82583ff](https://github.com/wheregmis/threadlane/commit/82583ffe604928f9f6702957b5d46b0b5f6e8923))
+* **desktop:** bring the installed threadlane CLI to the app's build after an update ([1c89c75](https://github.com/wheregmis/threadlane/commit/1c89c75c76561459772576bf452e11100fef88d7))
+* **desktop:** drop a space's live follower when it is unpaired ([#859](https://github.com/wheregmis/threadlane/issues/859)) ([b3366e2](https://github.com/wheregmis/threadlane/commit/b3366e228c7c82bbe10b44f9f7f1762aa833f133))
+* **desktop:** drop unnecessary qualification (clippy) ([b1227ba](https://github.com/wheregmis/threadlane/commit/b1227ba2f3cd3ab597e90a6be3e79f9ee9e3ae67))
+* **desktop:** harden reply Escape focus, hold guard, excerpt cap, and dispatch key recovery ([95154e7](https://github.com/wheregmis/threadlane/commit/95154e7d328474df0077bf8ef0955760f51e1db9))
+* **desktop:** hold-for-machine notice counts the lead slot ([#856](https://github.com/wheregmis/threadlane/issues/856)) ([986d617](https://github.com/wheregmis/threadlane/commit/986d617712a439748b986456a6c94c45539cee42))
+* **desktop:** keep the last lead status on a failed poll; an older project load no longer undoes a poll ([a3ae7f5](https://github.com/wheregmis/threadlane/commit/a3ae7f508dad2caedc06058e1cfc041acb6ea205))
+* **desktop:** show "waiting for a free machine" only when no lead slot is free ([f3695ab](https://github.com/wheregmis/threadlane/commit/f3695abc2f39d8741567ac421d16281f2b20e894))
+* **desktop:** show task page Timeline newest entries on top ([0af9754](https://github.com/wheregmis/threadlane/commit/0af9754278f796dc28d2be92b9ff280db0f24241))
+* **desktop:** show task Timeline newest entries on top ([597e98f](https://github.com/wheregmis/threadlane/commit/597e98f82cec83320aea1ea8be3908ee3d0d358d))
+* **hub:** fence lease ends by epoch and recheck pacing per draft ([#860](https://github.com/wheregmis/threadlane/issues/860)) ([fa41640](https://github.com/wheregmis/threadlane/commit/fa41640fd3511c1b3053876bbba8e3199b01aaa0))
+* **install:** take the app's CLI lock while installing; say a failed CLI sync could not complete ([8ef59da](https://github.com/wheregmis/threadlane/commit/8ef59daacfa81942ba6966b0f4def758c3c5b589))
+* **runner:** re-arm the draft timer after a failed send ([bec3cfc](https://github.com/wheregmis/threadlane/commit/bec3cfc317130995ca6538e591d11a462bbec7a2))
+* **updater:** adopt a CLI an earlier installer wrote once its release's signed package proves it; list macOS bin folders for the app ([3dc9a54](https://github.com/wheregmis/threadlane/commit/3dc9a5425bca8966b3f221abc7107c5653e0a261))
+* **updater:** adopt an older installer's CLI only when its bytes are a signed release's CLI and it is still the file the user confirmed, never running it; list a macOS custom bin folder before replacing its CLI ([fc30ebd](https://github.com/wheregmis/threadlane/commit/fc30ebdf9d34ce03789d99a102f5d676828dd745))
+* **updater:** crash-safe CLI record and a timeout on --version ([1df9ff1](https://github.com/wheregmis/threadlane/commit/1df9ff111c11430d570c70aad49bea728c505414))
+* **updater:** lock the CLI folder across processes for the whole sync, never restore a stale record, fail on an unreadable record ([3e00a85](https://github.com/wheregmis/threadlane/commit/3e00a85aa7b78d6c9b23b87aa4c298102d9f4cee))
+* **updater:** never run or adopt an unrecorded CLI; catch the Linux CLI up from this build's signed package at start; serialize macOS cli-dirs registration ([b39f298](https://github.com/wheregmis/threadlane/commit/b39f29837c61dd7cd775b9c9230dc836ecc28a1f))
+* **updater:** probe the staged CLI copy, not the bundle path; record and check the installed CLI's file identity ([0943fcb](https://github.com/wheregmis/threadlane/commit/0943fcbaa83faf501b908ed33f46ac7cfb0f472f))
+* **updater:** record the release's CLI hash and version, never downgrade an unreadable CLI, sync the CLI before the Linux desktop swap, startup sync only from the macOS bundle ([a81dfde](https://github.com/wheregmis/threadlane/commit/a81dfdea57bcb70c8e786485a7d58f23fe1ef39d))
+* **updater:** stop install.sh on a failed copy, serialize CLI syncs, recheck before the swap ([3d51e69](https://github.com/wheregmis/threadlane/commit/3d51e69cfa7136f564adcb2751c3f50d0251f1de))
+* **updater:** update an older installer's CLI once the user confirms, never to an older build; record the staged CLI before install.sh moves it; probe only the copy staged beside the CLI ([c88882d](https://github.com/wheregmis/threadlane/commit/c88882d09ea508f41ea5df09800dc886a8fc860b))
+
+
+### CI
+
+* install Rust 1.100.1 through the pinned rust-toolchain action ([21be4db](https://github.com/wheregmis/threadlane/commit/21be4dbcde56c641bff47a8f7d20491734331cc7))
+* run checks, tests and releases through forge ([a108901](https://github.com/wheregmis/threadlane/commit/a1089015a2048404da05c93b29f8644f168cdf77))
+* run checks, tests and releases through forge, with cargo as fallback ([8277254](https://github.com/wheregmis/threadlane/commit/82772547420cf9ef56c83c0bc50f163a381f92fa))
+* run tests with forge test --fast, and doctests on their own ([8fef3dc](https://github.com/wheregmis/threadlane/commit/8fef3dc9f4077ff1c6f2d960f112e7e7773605c6))
+* run tests with plain forge test instead of --fast ([880f12d](https://github.com/wheregmis/threadlane/commit/880f12db97bbf3550fd3c5d135b9fd59ed113e42))
+
+
+### Maintenance
+
+* **deps:** bump actions/cache from 5 to 6 ([3c23185](https://github.com/wheregmis/threadlane/commit/3c231851f536c787a33b8aad1cd2223687990ca7))
+* **deps:** bump dtolnay/rust-toolchain ([43effff](https://github.com/wheregmis/threadlane/commit/43effff6be3c4109f55e7db30e7c6c120fc777ed))
+* **deps:** bump dtolnay/rust-toolchain from 6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 to df2a88e9fe4098bad09cb42c3dec7187f15861fc ([be22411](https://github.com/wheregmis/threadlane/commit/be22411def3b663dee2c8a16c68aef520275f3ac))
+* **deps:** bump hotpath from 0.33.1 to 0.33.3 ([43efd69](https://github.com/wheregmis/threadlane/commit/43efd6956906514e364ae91ad341a52313b86d08))
+* **deps:** bump iroh from 1.5.0 to 1.6.0 ([ede0bd8](https://github.com/wheregmis/threadlane/commit/ede0bd8be6a33d2bce28005a69acabd5b601ea4f))
+* **deps:** bump jiff from 1.0.3 to 1.1.0 ([811b6cd](https://github.com/wheregmis/threadlane/commit/811b6cd2e7bf68f469f1cb57a120e965f5f3ac1b))
+* **deps:** bump sha2 from 0.11.1 to 0.11.3 ([5cde03c](https://github.com/wheregmis/threadlane/commit/5cde03c989f40bda7b7801aeb951ffea685afd85))
+* **deps:** bump ureq from 3.5.2 to 3.6.0 ([9247dd0](https://github.com/wheregmis/threadlane/commit/9247dd004496fdf130586ad91ce24da9e37f0c55))
+
 ## [0.1.69](https://github.com/wheregmis/threadlane/compare/v0.1.68...v0.1.69) (2026-12-08)
 
 
