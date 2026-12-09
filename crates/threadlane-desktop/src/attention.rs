@@ -2,7 +2,7 @@
 
 use threadlane_core::client::TaskSummary;
 use threadlane_core::ids::{DecisionId, TaskId};
-use threadlane_core::model::{MachineStatus, TaskStatus};
+use threadlane_core::model::{MachineStatus, TaskStatus, lane_capacity};
 
 use crate::permissions::allows;
 use crate::{AppState, Queued};
@@ -110,9 +110,44 @@ impl AppState {
         })
     }
 
+    /// `hub runs 3 of 3, mac runs 2 of 2` when no online machine of `space`
+    /// can start a lead: each runs as many lanes as its task limit plus the
+    /// slots kept for leads ([`threadlane_core::model::LEAD_SLOTS`]). Tasks
+    /// filling every task slot still leave a lead room, so that alone gives
+    /// `None`.
+    #[must_use]
+    pub fn lead_slots_full(&self, space: &str) -> Option<String> {
+        let online: Vec<_> = self
+            .space(space)
+            .map(|known| known.machines.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|machine| machine.status == MachineStatus::Online)
+            .collect();
+        let full = !online.is_empty()
+            && online.iter().all(|machine| {
+                machine.max_parallel > 0 && machine.load >= lane_capacity(machine.max_parallel)
+            });
+        full.then(|| {
+            let each: Vec<String> = online
+                .iter()
+                .map(|machine| {
+                    format!(
+                        "{} runs {} of {}",
+                        machine.name,
+                        machine.load,
+                        lane_capacity(machine.max_parallel)
+                    )
+                })
+                .collect();
+            each.join(", ")
+        })
+    }
+
     /// Why the lead has not picked up your last message yet, when the app can
-    /// tell: it is idle, your message is the newest line, and every machine is
-    /// full, so the hub holds the lead's run until one frees up.
+    /// tell: it is idle, your message is the newest line, and no machine has
+    /// a free lane for a lead, task slots and lead slots alike, so the hub
+    /// holds the lead's run until one frees up.
     #[must_use]
     pub fn lead_held_for_machine(
         &self,
@@ -135,7 +170,7 @@ impl AppState {
         if !matches!(last_said, crate::Line::You { .. }) {
             return None;
         }
-        let each = self.machines_busy(space)?;
+        let each = self.lead_slots_full(space)?;
         Some(format!(
             "Your message is waiting for a free machine ({each}). The lead reads it when a run finishes."
         ))
