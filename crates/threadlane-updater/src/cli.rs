@@ -3,8 +3,9 @@
 //!
 //! A release package carries the CLI beside the app. `install.sh` puts it in
 //! its bin folder (`~/.local/bin` unless `THREADLANE_BIN_DIR` says
-//! otherwise) and writes [RECORD] there: the SHA-256 of the file it wrote.
-//! [sync] replaces the CLI only while that record still matches it, so a
+//! otherwise) and writes [RECORD] there: the SHA-256 of the file it wrote,
+//! one hash per line. [sync] replaces the CLI only while a hash in that
+//! record still matches it, so a
 //! CLI you built, linked or installed another way is never touched. It
 //! never downgrades, and it swaps the file with a rename, so a `threadlane`
 //! still running keeps its old file and is never stopped.
@@ -13,7 +14,9 @@ use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use semver::Version;
@@ -24,6 +27,9 @@ pub const CLI: &str = "threadlane";
 
 /// Beside the CLI: the SHA-256 of the copy a Threadlane installer wrote.
 pub const RECORD: &str = ".threadlane.sha256";
+
+/// How long a CLI gets to answer `--version`.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What [sync] found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +69,8 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     let Ok(recorded) = fs::read_to_string(&record) else {
         return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
     };
-    if recorded.trim() != digest(target)? {
+    let installed = digest(target)?;
+    if !recorded.lines().any(|line| line.trim() == installed) {
         return Ok(Sync::NotOurs(
             "it changed since a Threadlane installer wrote it",
         ));
@@ -84,12 +91,24 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     )?;
     File::open(&staged)?.sync_all()?;
     let written = digest(&staged)?;
+    // The record names both files before the swap, so whichever one is in
+    // place if the app stops here, the next start still knows it as ours.
+    write_record(dir, &record, &[&installed, &written])?;
     // Renamed into place: a `threadlane` still running keeps its old file.
     fs::rename(&staged, target).context("Cannot replace the threadlane CLI")?;
-    let staged_record = dir.join(format!("{RECORD}.new"));
-    fs::write(&staged_record, format!("{written}\n"))?;
-    fs::rename(&staged_record, &record)?;
+    write_record(dir, &record, &[&written])?;
     Ok(Sync::Updated { from, to })
+}
+
+/// Replaces the record in one rename, so it is never half written.
+fn write_record(dir: &Path, record: &Path, hashes: &[&str]) -> Result<()> {
+    let staged = dir.join(format!("{RECORD}.new"));
+    let mut text = hashes.join("\n");
+    text.push('\n');
+    fs::write(&staged, text)?;
+    File::open(&staged)?.sync_all()?;
+    fs::rename(&staged, record).context("Cannot record the threadlane CLI")?;
+    Ok(())
 }
 
 fn record_path(target: &Path) -> Result<PathBuf> {
@@ -115,9 +134,35 @@ fn digest(path: &Path) -> Result<String> {
 
 /// The version `program --version` reports as `threadlane <version>`.
 fn version(program: &Path) -> Option<Version> {
-    let output = Command::new(program).arg("--version").output().ok()?;
-    output.status.success().then_some(())?;
-    parse_version(&String::from_utf8(output.stdout).ok()?)
+    version_within(program, VERSION_TIMEOUT)
+}
+
+/// [version], giving up on a CLI that has not answered within `timeout`.
+/// Only the `--version` process started here is stopped.
+fn version_within(program: &Path, timeout: Duration) -> Option<Version> {
+    let mut child = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    status.success().then_some(())?;
+    let mut stdout = String::new();
+    child.stdout.take()?.read_to_string(&mut stdout).ok()?;
+    parse_version(&stdout)
 }
 
 fn parse_version(text: &str) -> Option<Version> {
@@ -255,6 +300,55 @@ mod tests {
         fs::remove_file(&target).unwrap();
         assert_eq!(sync(&source, &target).unwrap(), Sync::Missing);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn recovers_when_the_app_stopped_during_a_swap() {
+        // The app wrote the two-hash record, then stopped before the rename.
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
+        let old = digest(&target).unwrap();
+        let record = target.with_file_name(RECORD);
+        fs::write(&record, format!("{old}\n{}\n", digest(&source).unwrap())).unwrap();
+        assert!(matches!(
+            sync(&source, &target).unwrap(),
+            Sync::Updated { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(&record).unwrap().trim(),
+            digest(&target).unwrap()
+        );
+
+        // The app stopped after the rename, before the record was narrowed:
+        // the new CLI is still known as ours and reported current.
+        let (_dir2, source, target) = setup("0.1.57", "0.1.58");
+        let old = digest(&target).unwrap();
+        fs::copy(&source, &target).unwrap();
+        let new = digest(&target).unwrap();
+        fs::write(target.with_file_name(RECORD), format!("{old}\n{new}\n")).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::Current);
+        // And a later build still updates it.
+        let newer = dir.path().join("newer");
+        cli(&newer, "0.1.59");
+        assert!(matches!(
+            sync(&newer, &target).unwrap(),
+            Sync::Updated { .. }
+        ));
+    }
+
+    #[test]
+    fn gives_up_on_a_cli_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let hung = dir.path().join(CLI);
+        write_executable(&hung, "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        assert_eq!(version_within(&hung, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let answers = dir.path().join("answers");
+        cli(&answers, "0.1.58");
+        assert_eq!(
+            version_within(&answers, Duration::from_secs(5)),
+            Some(Version::new(0, 1, 58))
+        );
     }
 
     #[test]
