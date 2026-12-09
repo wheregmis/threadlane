@@ -251,7 +251,9 @@ impl Desktop {
                     )
                     .child(line("Client directory", dir))
                     .child(line("Build", crate::local_hub::app_build().to_string()))
-                    .child(self.update_controls(None, None, cx)),
+                    .child(self.update_controls(None, None, cx))
+                    .children(self.cli_update_controls(cx))
+                    .children(self.cli_folder_control(cx)),
             );
         v_flex()
             .flex_1()

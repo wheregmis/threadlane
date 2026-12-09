@@ -189,6 +189,8 @@ pub enum Consequence {
     DeleteSkill(String, String),
     SetCeiling(String, Option<String>, Mode),
     ArchiveProject(String, String),
+    /// Update the `threadlane` CLI an older installer left: that very file.
+    UpdateCli(threadlane_updater::cli::Earlier),
 }
 
 /// Copy shown by the kit's confirmation dialog.
@@ -243,6 +245,11 @@ impl AppState {
                     "Delete skill",
                 )
             }
+            Consequence::UpdateCli(earlier) => (
+                format!("Update the threadlane CLI at {}?", earlier.path().display()),
+                "It has no record of which installer put it there. Threadlane does not run it: it downloads the signed release packages its contents name and replaces it with this app's build only if it is byte for byte the CLI an older release published, and only if it is still the file found here. Any other file is left as it is. A threadlane command already running keeps its old file.".to_owned(),
+                "Update CLI",
+            ),
             Consequence::ArchiveProject(_, project) => (
                 format!("Archive {project}?"),
                 "Work and timers stop, and the project's history stays readable under Archived. Its repository remotes stay registered to this project and unavailable to other spaces.".to_owned(),

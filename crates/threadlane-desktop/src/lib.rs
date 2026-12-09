@@ -2308,6 +2308,30 @@ impl AppState {
         self.activity = Some(activity);
     }
 
+    /// Records `activity`, a finished result, beside the result reported
+    /// at revision `beside`, when that is still what the status area shows:
+    /// both texts stay shown, and it reads as failed if either did. Two jobs
+    /// that report on their own, such as CLI and hub reconciliation at
+    /// start, so never hide each other's result. Gives the new revision.
+    pub fn report_beside(&mut self, beside: Option<u64>, activity: Activity) -> u64 {
+        let shown = self
+            .activity
+            .as_ref()
+            .filter(|_| beside == Some(self.activity_revision));
+        let joined = match (shown, activity) {
+            (Some(Activity::Done(before)), Activity::Done(text)) => {
+                Activity::Done(format!("{before} {text}"))
+            }
+            (
+                Some(Activity::Done(before) | Activity::Failed(before)),
+                Activity::Done(text) | Activity::Failed(text),
+            ) => Activity::Failed(format!("{before} {text}")),
+            (_, activity) => activity,
+        };
+        self.report(joined);
+        self.activity_revision
+    }
+
     /// Records that `text` (an id, a branch, a link) was put on the
     /// clipboard: the status area says so.
     pub fn copied(&mut self, text: &str) {

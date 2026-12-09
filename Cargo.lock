@@ -9085,6 +9085,7 @@ dependencies = [
  "tempfile",
  "threadlane-client",
  "threadlane-core",
+ "threadlane-testkit",
  "threadlane-updater",
  "tokio",
 ]
@@ -9217,6 +9218,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "threadlane-testkit",
  "ureq",
 ]
 

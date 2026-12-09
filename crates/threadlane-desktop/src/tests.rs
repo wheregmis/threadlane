@@ -6528,6 +6528,13 @@ async fn screen_states_pair_plain_sentences_with_hub_errors_and_retry() {
     );
 }
 
+/// The CLI an older installer left in `dir`.
+fn earlier_cli(dir: &std::path::Path) -> threadlane_updater::cli::Earlier {
+    threadlane_updater::cli::earlier_install(&dir.join("threadlane"))
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() {
     let work = FakeHub::new("Work", Vec::new());
@@ -6545,6 +6552,11 @@ async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() 
     state.apply(refresh(&core).await);
     state.apply_project(load_project(&core, "dev", "api").await);
     let named = || "dev".to_owned();
+    // A CLI in an older installer's layout: the CLI and hub, no record.
+    let earlier = tempfile::tempdir().unwrap();
+    for name in ["threadlane", "threadlane-hub"] {
+        std::fs::write(earlier.path().join(name), "#!/bin/sh\n").unwrap();
+    }
     for (action, button) in [
         (Consequence::CancelTask(named(), TaskId(1)), "Cancel task"),
         (
@@ -6571,6 +6583,10 @@ async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() 
         (
             Consequence::SetCeiling(named(), None, Mode::OnRequest),
             "Lower ceiling",
+        ),
+        (
+            Consequence::UpdateCli(earlier_cli(earlier.path())),
+            "Update CLI",
         ),
     ] {
         let confirm = state.confirmation(&action).unwrap();
@@ -11328,4 +11344,34 @@ mod live_cards {
             .collect();
         assert_eq!(carded, vec![vec![TaskId(1), TaskId(4)], Vec::new()]);
     }
+}
+
+#[test]
+fn results_reported_on_their_own_stay_shown_together() {
+    let mut state = AppState::default();
+    let hubs = state.report_beside(
+        None,
+        Activity::Failed("The hub of Work was not restarted.".to_owned()),
+    );
+    // The CLI sync finishes later and joins the hub's result.
+    let clis = state.report_beside(
+        Some(hubs),
+        Activity::Done("Updated the threadlane CLI.".to_owned()),
+    );
+    assert_eq!(
+        state.activity(),
+        Some(&Activity::Failed(
+            "The hub of Work was not restarted. Updated the threadlane CLI.".to_owned()
+        ))
+    );
+    assert_ne!(clis, hubs);
+    // Two successes stay a success.
+    let first = state.report_beside(None, Activity::Done("A.".to_owned()));
+    state.report_beside(Some(first), Activity::Done("B.".to_owned()));
+    assert_eq!(state.activity(), Some(&Activity::Done("A. B.".to_owned())));
+    // Once something else was reported, a result stands on its own.
+    let stale = state.activity_revision();
+    state.report(Activity::Working("Restarting the hub…".to_owned()));
+    state.report_beside(Some(stale), Activity::Done("C.".to_owned()));
+    assert_eq!(state.activity(), Some(&Activity::Done("C.".to_owned())));
 }
