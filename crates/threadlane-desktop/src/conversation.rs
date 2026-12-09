@@ -4,8 +4,8 @@
 use threadlane_client::SpaceFeedItem;
 use threadlane_core::attachment::ImageAttachment;
 use threadlane_core::client::{DigestResult, LeadRun};
-use threadlane_core::ids::RunId;
-use threadlane_core::model::{Mode, OutboxKind, Run, RunOutcome, RunStatus};
+use threadlane_core::ids::{RunId, TaskId};
+use threadlane_core::model::{Mode, OutboxKind, Run, RunOutcome, RunStatus, Task};
 use threadlane_core::time::Timestamp;
 
 use crate::{
@@ -70,6 +70,9 @@ pub enum Line {
         text: String,
         /// When it was delivered.
         time: String,
+        /// Tasks already shown as cards since your last message, which the
+        /// rows under it leave out so the reply does not repeat them (#859).
+        carded: Vec<TaskId>,
     },
     /// A run interrupted by the owner.
     Stopped {
@@ -110,6 +113,14 @@ pub enum Line {
         /// Whether it still waits on you.
         pending: bool,
     },
+    /// Tasks a run of the lead created, as cards where it created them
+    /// (#859): they show mid-run, before the lead's reply, and stay.
+    Acted {
+        /// Each task, oldest first.
+        tasks: Vec<ActedTask>,
+        /// When the first was created.
+        time: String,
+    },
     /// Consecutive lead runs that finished without an ordinary message.
     Quiet {
         /// The first run's ID, for the disclosure button.
@@ -121,6 +132,29 @@ pub enum Line {
         /// Each run's reason while expanded.
         reasons: Vec<Moment>,
     },
+}
+
+/// A task card in a [`Line::Acted`]. Its live status is read when shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActedTask {
+    pub id: TaskId,
+    pub title: String,
+    /// The agent it is for.
+    pub agent: String,
+}
+
+/// Whether a run of an agent made `task` itself, rather than you, a routine
+/// or an event: its creating call is keyed on a session (`s<id>:`) or a run
+/// (`r<id>:`), as the hub's task tools key them. Subtasks belong to their
+/// parent's page, not the lead's conversation.
+#[must_use]
+pub fn made_by_a_run(task: &Task) -> bool {
+    task.parent_task_id.is_none()
+        && task.created_by_call.as_deref().is_some_and(|key| {
+            let mut chars = key.chars();
+            matches!(chars.next(), Some('s' | 'r'))
+                && chars.next().is_some_and(|c| c.is_ascii_digit())
+        })
 }
 
 /// A digest as shown in Home and the conversation.
@@ -138,6 +172,7 @@ enum Entry<'a> {
     Visible(Line),
     Delivered(Line),
     Run(&'a LeadRun),
+    Acted(ActedTask),
 }
 
 fn reason(run: &Run) -> &str {
@@ -276,6 +311,7 @@ impl AppState {
                         seq: item.item.seq,
                         text: item.text(),
                         time,
+                        carded: Vec::new(),
                     },
                 },
                 OutboxKind::SystemNotice => Line::Notice {
@@ -346,6 +382,33 @@ impl AppState {
                 }
                 Some((at, i64::MAX, Entry::Run(run)))
             }));
+            let mut carded = std::collections::HashSet::new();
+            for summary in &view.tasks {
+                let task = &summary.task;
+                if !made_by_a_run(task) || before.is_some_and(|before| task.created_at < before) {
+                    continue;
+                }
+                carded.insert(task.id);
+                lines.push((
+                    task.created_at,
+                    i64::MIN + 1,
+                    Entry::Acted(ActedTask {
+                        id: task.id,
+                        title: task.title.clone(),
+                        agent: summary.agent.clone(),
+                    }),
+                ));
+            }
+            // Pushed live before the task list caught up with them.
+            for (at, id, title, agent) in self.live_created_tasks(space, project) {
+                if carded.insert(id) {
+                    lines.push((
+                        at,
+                        i64::MIN + 1,
+                        Entry::Acted(ActedTask { id, title, agent }),
+                    ));
+                }
+            }
         }
         lines.sort_by_key(|(at, order, _)| (*at, *order));
 
@@ -408,6 +471,18 @@ impl AppState {
                     }
                 }
                 Entry::Run(_) => continue,
+                Entry::Acted(first) => {
+                    let mut tasks = vec![first];
+                    while let Some((_, _, Entry::Acted(next))) = lines.next_if(|(at, _, entry)| {
+                        matches!(entry, Entry::Acted(_)) && when.day(*at) == day
+                    }) {
+                        tasks.push(next);
+                    }
+                    Line::Acted {
+                        tasks,
+                        time: when.time(at),
+                    }
+                }
             };
             if today.as_ref() != Some(&day) {
                 shown.push(Line::Day(day.clone()));
@@ -418,6 +493,18 @@ impl AppState {
                 marked = true;
             }
             shown.push(line);
+        }
+        // Each reply leaves out the tasks carded since your last message.
+        let mut carded = Vec::new();
+        for line in &mut shown {
+            match line {
+                Line::You { .. } | Line::Sending { .. } => carded.clear(),
+                Line::Acted { tasks, .. } => carded.extend(tasks.iter().map(|task| task.id)),
+                Line::Lead {
+                    carded: left_out, ..
+                } => left_out.clone_from(&carded),
+                _ => {}
+            }
         }
         shown
     }
