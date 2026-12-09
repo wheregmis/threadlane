@@ -63,7 +63,8 @@ pub use control::{
     add_repository, can_confirm_deletion, copy_agent, same_remote,
 };
 pub use conversation::{
-    Digest, Line, belongs_in_conversation, follow_latest, message_limit, newest_message,
+    ActedTask, Digest, Line, belongs_in_conversation, follow_latest, made_by_a_run, message_limit,
+    newest_message,
 };
 pub use conversation_cache::ConversationState;
 pub use decision_keys::{
@@ -2382,6 +2383,7 @@ impl AppState {
     pub fn space_removed(&mut self, name: &str) {
         self.unpairing = None;
         self.forgotten.insert(name.to_owned());
+        self.live.remove(name);
         self.new_home_replies.remove(name);
         self.spaces.retain(|space| space.name != name);
         self.queue.retain(|queued| queued.space != name);

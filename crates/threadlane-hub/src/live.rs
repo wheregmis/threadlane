@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use threadlane_core::client::RunStep;
 use threadlane_core::ids::{LaneId, RunId};
-use threadlane_core::live::{LiveCursor, LiveRun, LiveRunEvent};
+use threadlane_core::live::{LiveAct, LiveCursor, LiveRun, LiveRunEvent};
 use threadlane_core::time::Timestamp;
 use tokio::sync::watch;
 
@@ -40,6 +40,8 @@ struct State {
     /// The reply each streaming lead run is writing, as it stands (#860),
     /// for a follower that starts from a snapshot. Gone when the run ends.
     drafts: HashMap<RunId, String>,
+    /// The acts each active run was announced with, so one is sent once.
+    acts: HashMap<RunId, Vec<LiveAct>>,
 }
 
 #[derive(Debug)]
@@ -96,6 +98,7 @@ impl LiveLog {
             && previous != run.run_id
         {
             self.end_draft(&mut state, previous, false);
+            state.acts.remove(&previous);
             self.record(
                 &mut state,
                 LiveRunEvent::RunEnded {
@@ -110,7 +113,38 @@ impl LiveLog {
     /// An active run recorded a step.
     pub(crate) fn step(&self, run_id: RunId, step: RunStep) {
         let mut state = self.lock();
-        self.record(&mut state, LiveRunEvent::RunStep { run_id, step });
+        self.record(
+            &mut state,
+            LiveRunEvent::RunStep {
+                run_id,
+                step,
+                act: None,
+            },
+        );
+    }
+
+    /// An active run did something that shows as a card (#859). Each act is
+    /// announced once per run, as a step that names it.
+    pub(crate) fn acted(&self, run_id: RunId, act: LiveAct, at: Timestamp) {
+        let mut state = self.lock();
+        let seen = state.acts.entry(run_id).or_default();
+        if seen.contains(&act) {
+            return;
+        }
+        seen.push(act.clone());
+        let step = RunStep {
+            kind: "act".to_owned(),
+            description: act.describe(),
+            at,
+        };
+        self.record(
+            &mut state,
+            LiveRunEvent::RunStep {
+                run_id,
+                step,
+                act: Some(act),
+            },
+        );
     }
 
     /// A run ended. Unless it `replied`, the reply it was writing is
@@ -120,6 +154,7 @@ impl LiveLog {
         let mut state = self.lock();
         state.lanes.retain(|_, run| *run != run_id);
         self.end_draft(&mut state, run_id, replied);
+        state.acts.remove(&run_id);
         self.record(
             &mut state,
             LiveRunEvent::RunEnded {
@@ -134,6 +169,7 @@ impl LiveLog {
         let mut state = self.lock();
         if let Some(run_id) = state.lanes.remove(&lane) {
             self.end_draft(&mut state, run_id, false);
+            state.acts.remove(&run_id);
             self.record(
                 &mut state,
                 LiveRunEvent::RunEnded {
@@ -181,6 +217,8 @@ impl LiveLog {
         for run in runs.iter_mut() {
             state.lanes.entry(run.lane_id).or_insert(run.run_id);
             run.reply_draft = state.drafts.get(&run.run_id).cloned();
+            // Its acts stay out of the sent set: one follower's snapshot must
+            // not keep an act from the others, who follow the log.
         }
     }
 
@@ -231,6 +269,7 @@ mod tests {
             started_at: Timestamp::from_millis(0),
             latest_step: None,
             reply_draft: None,
+            acts: Vec::new(),
         }
     }
 
@@ -417,5 +456,42 @@ mod tests {
                 LiveRunEvent::RunStarted { run: run(4, 10) },
             ]
         );
+    }
+
+    #[test]
+    fn an_act_is_announced_once_as_a_named_step() {
+        let log = LiveLog::default();
+        log.started(run(1, 10), at(1));
+        let act = LiveAct::DecisionOpened {
+            decision_id: threadlane_core::ids::DecisionId(4),
+            question: "Merge?".to_owned(),
+        };
+        log.acted(RunId(1), act.clone(), at(2));
+        log.acted(RunId(1), act.clone(), at(3));
+        let Since::Events(_, events) = log.since(Some(LiveCursor {
+            epoch: log.epoch,
+            seq: 1,
+        })) else {
+            panic!("events")
+        };
+        assert_eq!(
+            events,
+            vec![LiveRunEvent::RunStep {
+                run_id: RunId(1),
+                step: RunStep {
+                    kind: "act".to_owned(),
+                    description: "Asked you (D-0004)".to_owned(),
+                    at: at(2),
+                },
+                act: Some(act.clone()),
+            }]
+        );
+        // A snapshot that already held the act does not keep it from the
+        // followers of the log.
+        let mut known = run(2, 11);
+        known.acts.push(act.clone());
+        log.known(&mut [known]);
+        log.acted(RunId(2), act, at(4));
+        assert_eq!(log.lock().seq, 3);
     }
 }

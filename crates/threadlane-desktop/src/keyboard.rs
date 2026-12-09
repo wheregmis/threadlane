@@ -33,6 +33,8 @@ enum HistoryRow {
     Feed(i64),
     Run(RunId),
     Decision(String),
+    /// A group of task cards, by its first task.
+    Acted(threadlane_core::ids::TaskId),
 }
 
 impl HistoryRow {
@@ -46,6 +48,7 @@ impl HistoryRow {
             Line::Digest { digest, .. } => Some(Self::Feed(digest.seq)),
             Line::Quiet { id, .. } => Some(Self::Run(*id)),
             Line::Decision { card, .. } => Some(Self::Decision(card.id.clone())),
+            Line::Acted { tasks, .. } => tasks.first().map(|task| Self::Acted(task.id)),
             Line::Day(_) | Line::New | Line::Sending { .. } | Line::Stopped { .. } => None,
         }
     }
