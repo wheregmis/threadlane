@@ -234,12 +234,7 @@ impl HubLink for LocalLink {
         Ok(())
     }
 
-    async fn reply_draft(
-        &self,
-        lease: &Lease,
-        run_id: RunId,
-        text: &str,
-    ) -> Result<(), LinkError> {
+    async fn reply_draft(&self, lease: &Lease, run_id: RunId, text: &str) -> Result<(), LinkError> {
         // In memory only: a draft is never written to the database (#860).
         self.check_machine(lease)?;
         self.core.inner.live.draft(lease.lane_id, run_id, text);

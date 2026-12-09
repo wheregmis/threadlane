@@ -248,10 +248,7 @@ async fn a_streamed_reply_is_shown_live_and_only_the_final_reply_is_stored() {
     }
     // A follower that connects now gets the draft in its snapshot.
     let snapshot = live(&hub.api, None).await.snapshot.unwrap();
-    assert_eq!(
-        snapshot[0].reply_draft.as_deref(),
-        Some("The answer is 4.")
-    );
+    assert_eq!(snapshot[0].reply_draft.as_deref(), Some("The answer is 4."));
     // Nothing of it is stored.
     assert_eq!(
         hub.db.latest_journal_entry(run.run_id, None).await.unwrap(),

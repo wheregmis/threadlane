@@ -416,7 +416,9 @@ mod tests {
     fn partial_text_is_read_as_deltas_and_other_deltas_are_dropped() {
         // As printed by `claude -p --include-partial-messages`.
         let mut parser = StreamParser::new(false);
-        let line = |event: Json| json!({"type": "stream_event", "event": event, "session_id": SESSION}).to_string();
+        let line = |event: Json| {
+            json!({"type": "stream_event", "event": event, "session_id": SESSION}).to_string()
+        };
         let lines = [
             line(json!({"type": "message_start", "message": {"id": "msg_01"}})),
             line(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
@@ -432,9 +434,15 @@ mod tests {
         assert_eq!(
             feed(&mut parser, &lines),
             vec![
-                BackendEvent::TextDelta { text: "Hel".to_owned() },
-                BackendEvent::TextDelta { text: "lo.".to_owned() },
-                BackendEvent::Text { text: "Hello.".to_owned() },
+                BackendEvent::TextDelta {
+                    text: "Hel".to_owned()
+                },
+                BackendEvent::TextDelta {
+                    text: "lo.".to_owned()
+                },
+                BackendEvent::Text {
+                    text: "Hello.".to_owned()
+                },
             ]
         );
     }

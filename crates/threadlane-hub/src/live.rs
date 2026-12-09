@@ -331,7 +331,10 @@ mod tests {
         assert!(!log.draft(LaneId(10), RunId(2), "another run"));
         assert!(log.draft(LaneId(10), RunId(1), "Hel"));
         assert!(log.draft(LaneId(10), RunId(1), "Hello"));
-        assert!(log.draft(LaneId(10), RunId(1), "Hello"), "same text: no event");
+        assert!(
+            log.draft(LaneId(10), RunId(1), "Hello"),
+            "same text: no event"
+        );
         // A follower starting now gets the draft in its snapshot.
         let mut snapshot = [run(1, 10)];
         log.known(&mut snapshot);

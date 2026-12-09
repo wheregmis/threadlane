@@ -11208,7 +11208,11 @@ mod live_status {
             now,
         );
         let linger = i64::try_from(DRAFT_LINGER.as_millis()).unwrap();
-        assert!(state.lead_draft("work", "api", &at(100_000 + linger - 1)).is_some());
+        assert!(
+            state
+                .lead_draft("work", "api", &at(100_000 + linger - 1))
+                .is_some()
+        );
         assert_eq!(state.lead_draft("work", "api", &at(100_000 + linger)), None);
     }
 
