@@ -12,7 +12,7 @@ use std::time::Duration;
 use threadlane_core::backend::{
     Probe, UsageWindow, account_label, reported_usage, usable_backends,
 };
-use threadlane_core::model::{Agent, BackendKind, Machine, MachineStatus};
+use threadlane_core::model::{Account, Agent, BackendKind, Machine, MachineStatus};
 use threadlane_core::time::Timestamp;
 
 use crate::{AppState, Part, Reach, Space, When, count_form};
@@ -54,6 +54,43 @@ impl Space {
             }
         }
         Some(count)
+    }
+
+    /// Whether the hub takes a new task limit for `machine` now.
+    #[must_use]
+    pub fn limit_writable(&self, machine: &Machine) -> bool {
+        self.reach == Reach::Reachable
+            && self.gap(Part::Machines).is_none()
+            && machine.status != MachineStatus::Revoked
+            && machine.max_parallel > 0
+    }
+
+    /// The machines this space lists under its own name: all but this
+    /// computer's hub, which the screen shows once for every space it serves.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines
+            .iter()
+            .filter(|machine| !self.is_local_machine(machine))
+    }
+
+    /// The machines whose logged-in CLI uses `account`, by name, with this
+    /// computer's hub called `this computer`.
+    #[must_use]
+    pub fn account_machines(&self, account: &Account) -> Vec<String> {
+        account_machines(self, account.backend, &account.label)
+            .into_iter()
+            .map(|(id, name)| {
+                let local = self
+                    .machines
+                    .iter()
+                    .any(|machine| machine.id == id && self.is_local_machine(machine));
+                if local {
+                    "this computer".to_owned()
+                } else {
+                    name
+                }
+            })
+            .collect()
     }
 }
 
@@ -153,6 +190,11 @@ impl ProviderUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineUsage {
     pub backend: BackendKind,
+    /// `Claude`.
+    pub provider: &'static str,
+    /// What the number rests on: `3 min ago`, or `on me@example.com,
+    /// shared with mini · 3 min ago`.
+    pub note: String,
     /// `Claude 62% left · 3 min ago`, or for a shared account `Claude
     /// 62% left on me@example.com, shared with mini · 3 min ago`.
     pub label: String,
@@ -429,6 +471,22 @@ impl AppState {
         total
     }
 
+    /// This computer's hub in each space that reaches it over a local
+    /// socket, in space order: one computer, however many spaces it serves.
+    #[must_use]
+    pub fn local_hub(&self) -> Vec<(&Space, &Machine)> {
+        self.spaces
+            .iter()
+            .flat_map(|space| {
+                space
+                    .machines
+                    .iter()
+                    .filter(|machine| space.is_local_machine(machine))
+                    .map(move |machine| (space, machine))
+            })
+            .collect()
+    }
+
     /// Applies a limit confirmed by the hub while the rest of the snapshot refreshes.
     pub fn machine_slots_changed(&mut self, space: &str, id: MachineId, slots: u32) {
         if let Some(machine) = self
@@ -484,7 +542,7 @@ impl AppState {
                 } else {
                     age
                 };
-                let label = if account.is_shared() {
+                let note = if account.is_shared() {
                     let others: Vec<_> = account
                         .machines
                         .iter()
@@ -495,15 +553,19 @@ impl AppState {
                         .account
                         .as_deref()
                         .map_or_else(|| "one account".to_owned(), str::to_owned);
-                    format!(
-                        "{name} {left}% left on {on}, shared with {} · {age}",
-                        others.join(", ")
-                    )
+                    format!("on {on}, shared with {} · {age}", others.join(", "))
                 } else {
-                    format!("{name} {left}% left · {age}")
+                    age
+                };
+                let label = if account.is_shared() {
+                    format!("{name} {left}% left {note}")
+                } else {
+                    format!("{name} {left}% left · {note}")
                 };
                 MachineUsage {
                     backend: account.backend,
+                    provider: name,
+                    note,
                     label,
                     left,
                     stale,
@@ -715,7 +777,7 @@ impl AppState {
             .into_iter()
             .filter_map(|field| machine.capabilities[field].as_str())
             .collect();
-        let account_matches = |account: &&threadlane_core::model::Account| {
+        let account_matches = |account: &&Account| {
             let reported = &machine.backends[account.backend.as_str()];
             reported["installed"].as_bool() == Some(true)
                 && account.label
@@ -733,10 +795,7 @@ impl AppState {
                 .unwrap_or(machine.max_parallel),
             running_tasks: space.machine_running_tasks(machine),
             local: space.is_local_machine(machine),
-            limit_writable: space.reach == Reach::Reachable
-                && space.gap(Part::Machines).is_none()
-                && machine.status != MachineStatus::Revoked
-                && machine.max_parallel > 0,
+            limit_writable: space.limit_writable(machine),
             report: machine_row(machine, when),
             status: machine.status,
             platform: (!platform.is_empty()).then(|| platform.join(" · ")),

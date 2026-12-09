@@ -869,7 +869,7 @@ impl Desktop {
     }
 }
 
-fn left_color(left: u8, cx: &App) -> Hsla {
+pub(super) fn left_color(left: u8, cx: &App) -> Hsla {
     match left {
         0..=10 => cx.theme().danger,
         11..=30 => cx.theme().warning,
