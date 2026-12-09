@@ -197,12 +197,24 @@ fn download(url: &str, timeout: Duration) -> Result<impl Read> {
         .timeout_global(Some(timeout))
         .build()
         .into();
-    let response = agent
-        .get(url)
-        .call()
-        .context("Cannot reach Threadlane releases")?;
+    let response = agent.get(url).call().map_err(|error| match error {
+        ureq::Error::StatusCode(404) => anyhow::Error::new(NoRelease("It is not published")),
+        other => anyhow::Error::new(other).context("Cannot reach Threadlane releases"),
+    })?;
     Ok(response.into_body().into_reader())
 }
+
+/// A release, or its package for this platform, that is not published.
+#[derive(Debug)]
+struct NoRelease(&'static str);
+
+impl std::fmt::Display for NoRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NoRelease {}
 
 fn latest() -> Result<Option<Manifest>> {
     let manifest = signed_manifest(&format!("{RELEASES}/latest/download/{MANIFEST}"))?;
@@ -256,7 +268,7 @@ type Fetch<'a> = &'a dyn Fn(&Version, &Path) -> Result<PathBuf>;
 /// the CLI is ours and older than `current`.
 fn reconcile_cli(target: &Path, current: &Version, fetch: Fetch) -> Result<Option<cli::Sync>> {
     if !cli::may_update(target, current)? {
-        return Ok(cli::earlier_install(target).then_some(cli::Sync::EarlierInstall));
+        return Ok(cli::earlier_install(target)?.map(|_| cli::Sync::EarlierInstall));
     }
     let staging = tempfile::tempdir().context("Cannot stage the release package")?;
     let unpacked = fetch(current, staging.path())?;
@@ -266,36 +278,67 @@ fn reconcile_cli(target: &Path, current: &Version, fetch: Fetch) -> Result<Optio
 }
 
 /// Brings the CLI beside this Linux desktop that an installer from before
-/// the record wrote ([cli::Sync::EarlierInstall]) to this build, from this
-/// build's own signed release package, once the user asked for it: see
-/// [cli::repair] for the version guard. Gives the CLI's path and what was
-/// done.
-pub fn repair_cli_beside_desktop() -> Result<(PathBuf, cli::Sync)> {
+/// the record wrote (`earlier`, [cli::Sync::EarlierInstall]) to this build,
+/// from this build's own signed release package, once the user asked for
+/// it. It is never run, and replaced only while it is still that file and
+/// is the CLI an earlier signed release published: see [cli::repair].
+/// Gives what was done.
+pub fn repair_cli_beside_desktop(earlier: &cli::Earlier) -> Result<cli::Sync> {
     ensure!(
         !cfg!(target_os = "macos") && !PUBLIC_KEY.trim().is_empty(),
         "Install the official Threadlane package to enable updates."
     );
     platform()?;
     let target = Component::Desktop.target()?.with_file_name(cli::CLI);
+    ensure!(
+        earlier.path() == target,
+        "{} is not the threadlane CLI beside this app",
+        earlier.path().display()
+    );
     let current = Version::parse(CURRENT)?;
-    let repaired = repair_cli(&target, &current, &release_package)?;
-    Ok((target, repaired))
+    repair_cli(earlier, &current, &release_package)
 }
 
-/// [repair_cli_beside_desktop] for the CLI at `target` and build
-/// `current`, with packages from `fetch`. Nothing is fetched for a CLI
-/// that is not an older installer's.
-fn repair_cli(target: &Path, current: &Version, fetch: Fetch) -> Result<cli::Sync> {
-    if !cli::earlier_install(target) {
-        return Ok(cli::Sync::NotOurs(
-            "it is no longer as an older installer left it",
-        ));
+/// Brings the CLI an older installer left (`earlier`) to the build of the
+/// CLI in this app's macOS bundle, `bundled`, version `current`, once the
+/// user asked for it: see [cli::repair]. Each release it is checked
+/// against comes from Threadlane releases, as an update's does.
+pub fn repair_cli_from(
+    bundled: &Path,
+    earlier: &cli::Earlier,
+    current: &Version,
+) -> Result<cli::Sync> {
+    cli::repair(bundled, earlier, current, &|version| {
+        published_cli(&release_package, version)
+    })
+}
+
+/// [repair_cli_beside_desktop] for build `current`, with packages from
+/// `fetch`. Nothing is fetched for a CLI that is not an older installer's.
+fn repair_cli(earlier: &cli::Earlier, current: &Version, fetch: Fetch) -> Result<cli::Sync> {
+    if cli::earlier_install(earlier.path())?.as_ref() != Some(earlier) {
+        return Ok(cli::Sync::NotOurs(cli::CHANGED_SINCE_ASKED));
     }
     let staging = tempfile::tempdir().context("Cannot stage the release package")?;
     let unpacked = fetch(current, staging.path())?;
     let source = unpacked.join(cli::CLI);
     cli::packaged(&source)?;
-    cli::repair(&source, target)
+    cli::repair(&source, earlier, current, &|version| {
+        published_cli(fetch, version)
+    })
+}
+
+/// The SHA-256 of the CLI in this platform's package of release `version`
+/// from `fetch`, or `None` when that release, its package or its CLI is
+/// not published.
+fn published_cli(fetch: Fetch, version: &Version) -> Result<Option<String>> {
+    let staging = tempfile::tempdir().context("Cannot stage the release package")?;
+    let unpacked = match fetch(version, staging.path()) {
+        Ok(unpacked) => unpacked,
+        Err(error) if error.downcast_ref::<NoRelease>().is_some() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    cli::published_digest(&unpacked.join(cli::CLI))
 }
 
 /// [Fetch] from Threadlane releases: the package is checked against
@@ -311,7 +354,7 @@ fn release_package(version: &Version, staging: &Path) -> Result<PathBuf> {
     let checksum = manifest
         .packages
         .get(&name)
-        .context("No package for this platform")?;
+        .ok_or(NoRelease("No package for this platform"))?;
     let archive = staging.join(&name);
     fetch_package(
         &format!("{RELEASES}/download/v{version}/{name}"),
@@ -608,6 +651,19 @@ mod tests {
             assert!(!ran.exists(), "the unrecorded CLI was run");
             assert!(!bin.join(cli::RECORD).exists());
             assert!(!bin.join(cli::LOCK).exists());
+
+            // Nor when the user asks for it to be updated: release 0.1.57
+            // published other bytes, so it is neither run nor replaced.
+            let (calls, fail) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+            let fetch = fetch_from(&calls, &fail);
+            let earlier = cli::earlier_install(&bin.join(cli::CLI)).unwrap().unwrap();
+            assert_eq!(
+                repair_cli(&earlier, &Version::new(0, 1, 58), &fetch).unwrap(),
+                cli::Sync::NotOurs("it is not the CLI a Threadlane release published")
+            );
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+            assert!(!ran.exists(), "the unrecorded CLI was run");
+            assert!(!bin.join(cli::RECORD).exists());
         }
 
         /// A [Fetch] that unpacks a package on `version` and counts calls.
@@ -662,8 +718,9 @@ mod tests {
 
         #[test]
         fn an_older_installers_cli_is_updated_once_the_user_asks() {
-            // The layout install.sh on main left: desktop, hub and CLI on
-            // 0.1.57, no record. The app updated itself to 0.1.58.
+            // The layout install.sh on main left: desktop, hub and the
+            // 0.1.57 release's CLI, no record. The app updated itself to
+            // 0.1.58.
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             installed_earlier(&bin, "0.1.57");
@@ -679,9 +736,11 @@ mod tests {
                 Some(cli::Sync::EarlierInstall)
             );
             assert_eq!(calls.get(), 0);
-            // Asked to, the app brings it to its build and records it.
+            // Asked to, the app finds it is release 0.1.57's CLI, brings
+            // it to its build and records it.
+            let earlier = cli::earlier_install(&target).unwrap().unwrap();
             assert_eq!(
-                repair_cli(&target, &current, &fetch).unwrap(),
+                repair_cli(&earlier, &current, &fetch).unwrap(),
                 cli::Sync::Updated {
                     from: Version::new(0, 1, 57),
                     to: current.clone()
@@ -693,25 +752,33 @@ mod tests {
             );
             assert_eq!(reconcile_cli(&target, &current, &fetch).unwrap(), None);
 
-            // A newer one is never downgraded, and one that is not an older
-            // installer's is not fetched for.
-            let newer = dir.path().join("newer");
-            installed_earlier(&newer, "0.1.59");
-            let before = fs::read(newer.join(cli::CLI)).unwrap();
-            assert_eq!(
-                repair_cli(&newer.join(cli::CLI), &current, &fetch).unwrap(),
-                cli::Sync::Current
-            );
-            assert_eq!(fs::read(newer.join(cli::CLI)).unwrap(), before);
+            // One that changed since the user was asked is not fetched for.
             let calls_before = calls.get();
-            let own = dir.path().join("own");
-            installed_earlier(&own, "0.1.57");
-            fs::remove_file(own.join("threadlane-hub")).unwrap();
-            assert!(matches!(
-                repair_cli(&own.join(cli::CLI), &current, &fetch).unwrap(),
-                cli::Sync::NotOurs(_)
-            ));
+            let changed = dir.path().join("changed");
+            installed_earlier(&changed, "0.1.57");
+            let earlier = cli::earlier_install(&changed.join(cli::CLI))
+                .unwrap()
+                .unwrap();
+            cli(&changed.join(cli::CLI), "0.1.40");
+            assert_eq!(
+                repair_cli(&earlier, &current, &fetch).unwrap(),
+                cli::Sync::NotOurs(cli::CHANGED_SINCE_ASKED)
+            );
             assert_eq!(calls.get(), calls_before);
+        }
+
+        #[test]
+        fn a_release_that_is_not_published_is_no_match_but_a_failed_check_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let staging = dir.path().join("staging");
+            fs::create_dir(&staging).unwrap();
+            let missing: Fetch = &|_, _| Err(NoRelease("It is not published").into());
+            assert_eq!(
+                published_cli(missing, &Version::new(0, 1, 3)).unwrap(),
+                None
+            );
+            let offline: Fetch = &|_, _| bail!("Cannot reach Threadlane releases");
+            assert!(published_cli(offline, &Version::new(0, 1, 3)).is_err());
         }
 
         #[test]

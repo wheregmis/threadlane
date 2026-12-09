@@ -73,6 +73,33 @@ hold() {
 # Takes the lock the app holds while it updates this folder's CLI, so the
 # app never acts on a CLI and record this script is between writing.
 if [ -f "$tmp/x/threadlane" ]; then hold 9 "$BIN_DIR/.threadlane.lock"; fi
+# The macOS app, started from Finder or the Dock, cannot see
+# THREADLANE_BIN_DIR, so list this folder where it looks for CLIs to keep on
+# its build. Listed before any file here is replaced, so a CLI this script
+# replaces stays where the app looks even if a later step fails. A listed CLI
+# is still updated only while the record below names it.
+if [ "$platform" = macos-arm64 ] && [ -f "$tmp/x/threadlane" ]; then
+  dirs="$HOME/Library/Application Support/Threadlane/cli-dirs"
+  bin_abs=$(cd "$BIN_DIR" && pwd -P) || die "cannot resolve $BIN_DIR"
+  nl='
+'
+  case "$bin_abs" in
+    *"$nl"*) die "cannot list $BIN_DIR for the app: its path has a line break" ;;
+    /*) ;;
+    *) die "cannot resolve $BIN_DIR" ;;
+  esac
+  mkdir -p "${dirs%/*}" || die "cannot list $BIN_DIR for the app"
+  # Installs into other bin folders share this list: one at a time reads,
+  # extends and replaces it, each from its own staging file.
+  hold 8 "$dirs.lock"
+  if [ ! -e "$dirs" ] || ! grep -Fxq -- "$bin_abs" "$dirs"; then
+    new=$(mktemp "$dirs.XXXXXX") || die "cannot list $BIN_DIR for the app"
+    { { [ ! -e "$dirs" ] || cat "$dirs"; } > "$new" && printf '%s\n' "$bin_abs" >> "$new" \
+        && chmod 644 "$new" && mv -f "$new" "$dirs"; } \
+      || { rm -f "$new"; die "cannot list $BIN_DIR for the app"; }
+  fi
+fi
+
 # Records the CLI written here, so the app's updates may bring it to the app's
 # build: `<sha256> <version> <device>:<inode>`. The hash is of the verified
 # release's file, never of what sits in $BIN_DIR now, and the identity is of
@@ -120,32 +147,6 @@ for f in threadlane threadlane-hub threadlane-desktop; do
 done
 # Only the CLI in place now.
 if [ -f "$tmp/x/threadlane" ]; then write_record "$sum $version $cli_id"; fi
-
-# The macOS app, started from Finder or the Dock, cannot see
-# THREADLANE_BIN_DIR, so list this folder where it looks for CLIs to keep on
-# its build. A listed CLI is still updated only while the record above
-# names it.
-if [ "$platform" = macos-arm64 ] && [ -f "$tmp/x/threadlane" ]; then
-  dirs="$HOME/Library/Application Support/Threadlane/cli-dirs"
-  bin_abs=$(cd "$BIN_DIR" && pwd -P) || die "cannot resolve $BIN_DIR"
-  nl='
-'
-  case "$bin_abs" in
-    *"$nl"*) die "cannot list $BIN_DIR for the app: its path has a line break" ;;
-    /*) ;;
-    *) die "cannot resolve $BIN_DIR" ;;
-  esac
-  mkdir -p "${dirs%/*}" || die "cannot list $BIN_DIR for the app"
-  # Installs into other bin folders share this list: one at a time reads,
-  # extends and replaces it, each from its own staging file.
-  hold 8 "$dirs.lock"
-  if [ ! -e "$dirs" ] || ! grep -Fxq -- "$bin_abs" "$dirs"; then
-    new=$(mktemp "$dirs.XXXXXX") || die "cannot list $BIN_DIR for the app"
-    { { [ ! -e "$dirs" ] || cat "$dirs"; } > "$new" && printf '%s\n' "$bin_abs" >> "$new" \
-        && chmod 644 "$new" && mv -f "$new" "$dirs"; } \
-      || { rm -f "$new"; die "cannot list $BIN_DIR for the app"; }
-  fi
-fi
 
 if [ -d "$tmp/x/Threadlane.app" ]; then
   mkdir -p "$APP_DIR"

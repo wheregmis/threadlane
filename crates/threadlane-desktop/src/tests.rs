@@ -6528,6 +6528,13 @@ async fn screen_states_pair_plain_sentences_with_hub_errors_and_retry() {
     );
 }
 
+/// The CLI an older installer left in `dir`.
+fn earlier_cli(dir: &std::path::Path) -> threadlane_updater::cli::Earlier {
+    threadlane_updater::cli::earlier_install(&dir.join("threadlane"))
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() {
     let work = FakeHub::new("Work", Vec::new());
@@ -6545,6 +6552,11 @@ async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() 
     state.apply(refresh(&core).await);
     state.apply_project(load_project(&core, "dev", "api").await);
     let named = || "dev".to_owned();
+    // A CLI in an older installer's layout: the CLI and hub, no record.
+    let earlier = tempfile::tempdir().unwrap();
+    for name in ["threadlane", "threadlane-hub"] {
+        std::fs::write(earlier.path().join(name), "#!/bin/sh\n").unwrap();
+    }
     for (action, button) in [
         (Consequence::CancelTask(named(), TaskId(1)), "Cancel task"),
         (
@@ -6573,7 +6585,7 @@ async fn irreversible_commands_confirm_and_only_a_ceiling_that_caps_work_asks() 
             "Lower ceiling",
         ),
         (
-            Consequence::UpdateCli("/home/a/.local/bin/threadlane".into()),
+            Consequence::UpdateCli(earlier_cli(earlier.path())),
             "Update CLI",
         ),
     ] {

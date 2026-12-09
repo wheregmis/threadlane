@@ -419,3 +419,50 @@ fn a_reinstall_that_fails_after_moving_the_cli_still_records_it() {
     assert!(matches!(sync(&newer, &cli).unwrap(), Sync::Updated { .. }));
     assert_eq!(fs::read(&cli).unwrap(), fs::read(&newer).unwrap());
 }
+
+#[test]
+fn a_failed_macos_reinstall_into_a_custom_folder_still_lists_it() {
+    use threadlane_updater::cli::{DIRS, Sync, sync, targets};
+
+    let release = Release::macos();
+    let out = release.install();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // As an installer from before the list left it: nothing lists the
+    // custom folder.
+    fs::remove_file(release.home().join(DIRS)).unwrap();
+    let cli = release.bin().join("threadlane");
+    let first = id(&cli);
+    // Reinstalling, the hub's chmod fails once the new CLI is in place.
+    write_executable(
+        &release.fakes().join("chmod"),
+        "#!/bin/sh\ncase \"$2\" in */.threadlane-hub.new) exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+    );
+    let out = release.install();
+    assert!(!out.status.success());
+    assert_ne!(id(&cli), first, "the new CLI was not moved into place");
+    let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
+    assert!(
+        record.contains(&format!("{} {VERSION} {}", sha256(&cli), id(&cli))),
+        "{record}"
+    );
+    // The app, which knows the custom folder only from the list, finds the
+    // live CLI and keeps it on its build.
+    let listed = fs::read_to_string(release.home().join(DIRS)).unwrap();
+    let canonical = fs::canonicalize(&cli).unwrap();
+    let found: Vec<_> = targets(&release.home(), &listed)
+        .into_iter()
+        .filter(|target| target.canonicalize().ok().as_ref() == Some(&canonical))
+        .collect();
+    assert_eq!(found.len(), 1, "{listed}");
+    let newer = release.dir.path().join("newer");
+    write_executable(&newer, "#!/bin/sh\necho 'threadlane 0.1.100'\n");
+    assert!(matches!(
+        sync(&newer, &found[0]).unwrap(),
+        Sync::Updated { .. }
+    ));
+    assert_eq!(fs::read(&cli).unwrap(), fs::read(&newer).unwrap());
+}

@@ -455,7 +455,7 @@ struct Desktop {
     desktop_updatable: bool,
     updates: HashMap<Option<String>, updates::UpdateState>,
     /// CLIs an older installer left, which App Settings offers to update.
-    earlier_clis: Vec<std::path::PathBuf>,
+    earlier_clis: Vec<threadlane_updater::cli::Earlier>,
     core: Arc<RwLock<ClientCore>>,
     tokio: tokio::runtime::Handle,
     screen: Screen,

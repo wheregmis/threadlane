@@ -172,7 +172,7 @@ fn parse_version(text: &str) -> Option<HubBuild> {
 
 /// What [match_cli] says, one notice per CLI, and the CLIs an older
 /// installer left, which App Settings offers to update ([repair_cli]).
-pub(crate) type CliMatch = (Vec<Result<String, String>>, Vec<PathBuf>);
+pub(crate) type CliMatch = (Vec<Result<String, String>>, Vec<cli::Earlier>);
 
 /// Brings each `threadlane` CLI a Threadlane installer recorded to this
 /// app's build, and says, for each, what changed, why it could not, or that
@@ -191,7 +191,7 @@ pub(crate) fn match_cli() -> CliMatch {
     if !cfg!(target_os = "macos") {
         return match threadlane_updater::match_cli_beside_desktop() {
             Ok(Some((target, synced))) => {
-                let earlier = (synced == cli::Sync::EarlierInstall).then(|| target.clone());
+                let earlier = earlier_found(&target, &synced);
                 (
                     cli_notice(&target, Ok(synced)).into_iter().collect(),
                     earlier.into_iter().collect(),
@@ -225,20 +225,31 @@ fn sync_clis(bundled: &Path, targets: &[PathBuf]) -> CliMatch {
     let mut earlier = Vec::new();
     for target in targets {
         let synced = cli::sync(bundled, target).map_err(|error| format!("{error:#}"));
-        if synced == Ok(cli::Sync::EarlierInstall) {
-            earlier.push(target.clone());
+        if let Ok(found) = &synced {
+            earlier.extend(earlier_found(target, found));
         }
         notices.extend(cli_notice(target, synced));
     }
     (notices, earlier)
 }
 
-/// Updates the CLI an older installer left at `target`, as you asked in
+/// The CLI at `target`, as found now, when a sync found it an older
+/// installer's.
+fn earlier_found(target: &Path, synced: &cli::Sync) -> Option<cli::Earlier> {
+    (*synced == cli::Sync::EarlierInstall)
+        .then(|| cli::earlier_install(target).ok().flatten())
+        .flatten()
+}
+
+/// Updates the CLI an older installer left (`earlier`), as you asked in
 /// App Settings: on macOS from this app's bundle, on Linux from this
-/// build's signed release package. Never to an older build
+/// build's signed release package. It is never run, and replaced only
+/// while it is the very file you were asked about and is byte for byte the
+/// CLI an earlier signed release published, never with an older build
 /// ([cli::repair]).
-pub(crate) fn repair_cli(target: &Path) -> Result<String, String> {
-    let (target, repaired) = if cfg!(target_os = "macos") {
+pub(crate) fn repair_cli(earlier: &cli::Earlier) -> Result<String, String> {
+    let target = earlier.path();
+    let repaired = if cfg!(target_os = "macos") {
         let bundled = std::env::current_exe()
             .ok()
             .and_then(|exe| bundled_cli(&exe))
@@ -252,14 +263,14 @@ pub(crate) fn repair_cli(target: &Path) -> Result<String, String> {
                 target.display()
             ));
         }
-        (
-            target.to_path_buf(),
-            cli::repair(&bundled, target).map_err(|error| format!("{error:#}"))?,
-        )
+        let current =
+            semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?;
+        threadlane_updater::repair_cli_from(&bundled, earlier, &current)
     } else {
-        threadlane_updater::repair_cli_beside_desktop().map_err(|error| format!("{error:#}"))?
-    };
-    repair_notice(&target, repaired)
+        threadlane_updater::repair_cli_beside_desktop(earlier)
+    }
+    .map_err(|error| format!("{error:#}"))?;
+    repair_notice(target, repaired)
 }
 
 /// What [repair_cli] did to the CLI at `target`.
@@ -626,13 +637,32 @@ mod tests {
         let targets = [earlier.join(cli::CLI), own.join(cli::CLI)];
         let before = fs::read(&targets[0]).unwrap();
         let (notices, listed) = sync_clis(&bundled, &targets);
-        assert_eq!(listed, vec![targets[0].clone()]);
+        assert_eq!(
+            listed.iter().map(cli::Earlier::path).collect::<Vec<_>>(),
+            vec![targets[0].as_path()]
+        );
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(fs::read(&targets[0]).unwrap(), before);
 
-        // Asked to, it is updated and recorded, so the next start brings it
-        // along like any other and lists it no more.
-        let repaired = cli::repair(&bundled, &targets[0]).unwrap();
+        // Asked to, it is updated once it proves to be release 0.1.57's
+        // CLI, and recorded, so the next start brings it along like any
+        // other and lists it no more.
+        let release = dir.path().join("release");
+        fs::write(&release, &before).unwrap();
+        let published = |version: &semver::Version| {
+            if *version == semver::Version::new(0, 1, 57) {
+                cli::published_digest(&release)
+            } else {
+                Ok(None)
+            }
+        };
+        let repaired = cli::repair(
+            &bundled,
+            &listed[0],
+            &semver::Version::new(0, 1, 58),
+            &published,
+        )
+        .unwrap();
         let done = repair_notice(&targets[0], repaired).unwrap();
         assert!(done.contains("from 0.1.57 to 0.1.58"), "{done}");
         assert_eq!(fs::read(&targets[0]).unwrap(), fs::read(&bundled).unwrap());

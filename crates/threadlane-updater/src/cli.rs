@@ -11,12 +11,12 @@
 //! It never downgrades: a CLI whose version the record does not give is
 //! left as it is. It swaps the file with a rename, so a
 //! `threadlane` still running keeps its old file and is never stopped.
-//! [sync] never runs the installed CLI: whether it is ours and which
-//! version it is come only from the record and the file's bytes and
-//! identity. A CLI an installer from before the record wrote has nothing
-//! that shows who put it there, so it is left as it is
-//! ([Sync::EarlierInstall]) until the user asks the app to update it
-//! ([repair]), the one time the app asks that CLI its version.
+//! The installed CLI is never run: whether it is ours and which version it
+//! is come only from the record and the file's bytes and identity. A CLI
+//! an installer from before the record wrote has no record, so it is left
+//! as it is ([Sync::EarlierInstall]) until the user asks the app to update
+//! it ([repair]), which adopts it only when its bytes are the CLI a signed
+//! Threadlane release published.
 //! App processes syncing the same folder take turns on an OS lock on its
 //! [LOCK] file, held from the first read of the record to the last write.
 
@@ -56,9 +56,9 @@ pub enum Sync {
     /// No CLI there.
     Missing,
     /// No record, but `threadlane-hub` beside it, the way an installer
-    /// from before the record left it. Nothing shows a Threadlane installer
-    /// wrote this CLI, so it is left as it is, never run, until the user
-    /// asks for [repair].
+    /// from before the record left it. Nothing yet shows a Threadlane
+    /// installer wrote this CLI, so it is left as it is, never run, until
+    /// the user asks for [repair].
     EarlierInstall,
     /// A CLI a Threadlane installer did not write, or one changed since:
     /// left as it is, for the reason given.
@@ -148,9 +148,39 @@ pub fn may_update(target: &Path, to: &Version) -> Result<bool> {
 
 const UNRECORDED: &str = "no Threadlane installer recorded it";
 
-/// Whether `target` is a regular file with no [RECORD] beside it, left the
-/// way an installer from before the record left a CLI ([Sync::EarlierInstall]).
-pub fn earlier_install(target: &Path) -> bool {
+/// A CLI an installer from before the record left ([Sync::EarlierInstall]):
+/// its path and which file, with which bytes, it was when it was found.
+/// [repair] acts only on that very file, so a confirmation shown for it
+/// never applies to a file put there since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    path: PathBuf,
+    print: Print,
+}
+
+impl Earlier {
+    /// Where the CLI is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The CLI at `target`, when it is a regular file with no [RECORD] beside
+/// it and `threadlane-hub` beside it, the way an installer from before the
+/// record left it. Reads only the file, never runs it.
+pub fn earlier_install(target: &Path) -> Result<Option<Earlier>> {
+    if !unrecorded_layout(target) {
+        return Ok(None);
+    }
+    Ok(print(target)?.map(|print| Earlier {
+        path: target.to_path_buf(),
+        print,
+    }))
+}
+
+/// Whether `target` is a regular file with no [RECORD] beside it and
+/// `threadlane-hub` beside it.
+fn unrecorded_layout(target: &Path) -> bool {
     let regular = fs::symlink_metadata(target).is_ok_and(|metadata| metadata.file_type().is_file());
     let unrecorded = record_path(target).is_ok_and(|record| {
         fs::symlink_metadata(record).is_err_and(|error| error.kind() == ErrorKind::NotFound)
@@ -277,35 +307,119 @@ fn replace(
     Ok(Sync::Updated { from, to })
 }
 
-/// Brings the CLI at `target` that an installer from before the record
-/// wrote ([Sync::EarlierInstall]) to the build of `source`, once the user
-/// asked for exactly that: it is the one place the app runs an installed
-/// CLI, as `threadlane --version` (stopped after a few seconds), since
-/// nothing else says which version it is. It is replaced, and recorded as
-/// a Threadlane installer would, only when it reports an older version
-/// than `source`'s staged copy; a newer or unreadable one is left as it
-/// is. A CLI that is recorded since is synced as [sync] does; any other
-/// is left alone.
-pub fn repair(source: &Path, target: &Path) -> Result<Sync> {
-    if !earlier_install(target) {
+/// The most releases [repair] checks a CLI against.
+const MOST_RELEASES_CHECKED: usize = 16;
+
+/// The SHA-256 of the CLI that release `version` published for this
+/// platform, as its signed manifest proves it, or `None` when there is no
+/// such release or it published no CLI for this platform.
+pub type Published<'a> = &'a dyn Fn(&Version) -> Result<Option<String>>;
+
+/// Brings the CLI an installer from before the record left (`earlier`,
+/// from [earlier_install]) to the build of `source`, version `bundled`,
+/// once the user asked for exactly that. It is never run: it is adopted
+/// only while it is the very file the user was asked about and its bytes
+/// are, byte for byte, the CLI a Threadlane release published
+/// (`published`), which gives its version. The releases checked are those
+/// whose version appears in its bytes, no newer than `bundled`, newest
+/// first. It is then recorded as a Threadlane installer would and replaced
+/// only when `source` is newer, so never with an older build. Any other
+/// file there is left alone. A CLI recorded since is synced as [sync] does.
+pub fn repair(
+    source: &Path,
+    earlier: &Earlier,
+    bundled: &Version,
+    published: Published,
+) -> Result<Sync> {
+    let target = earlier.path.as_path();
+    if recorded(target) {
         return sync(source, target);
     }
+    if !unrecorded_layout(target) || !still_ours(target, &earlier.print)? {
+        return Ok(Sync::NotOurs(CHANGED_SINCE_ASKED));
+    }
+    let Some(from) = published_version(target, &earlier.print.hash, bundled, published)? else {
+        return Ok(Sync::NotOurs(
+            "it is not the CLI a Threadlane release published",
+        ));
+    };
     let record = record_path(target)?;
     let dir = target.parent().context("The CLI has no folder")?;
     let _lock = lock(dir)?;
-    // Read afresh under the lock: an installer may have recorded it since.
-    if !earlier_install(target) {
+    // Read afresh under the lock: an installer may have recorded it, or
+    // something else replaced it, while the releases were checked.
+    if recorded(target) {
         return locked_sync(source, target, dir, &record);
     }
-    let Some(installed) = print(target)? else {
-        return Ok(Sync::NotOurs("it changed while it was being read"));
-    };
-    let from = version(target)
-        .context("It reports no version, so it was left as it is rather than risk a downgrade")?;
-    if !still_ours(target, &installed)? {
-        return Ok(Sync::NotOurs("it changed while it was being read"));
+    if !unrecorded_layout(target) || !still_ours(target, &earlier.print)? {
+        return Ok(Sync::NotOurs(CHANGED_SINCE_ASKED));
     }
-    replace(source, target, dir, &record, &installed, from)
+    // Adopted: from here on it is as recorded as one install.sh wrote.
+    write_record(dir, &record, &[(&earlier.print, &from)])?;
+    replace(source, target, dir, &record, &earlier.print, from)
+}
+
+/// Why [repair] left a CLI that is no longer the file the user asked about.
+pub const CHANGED_SINCE_ASKED: &str = "it changed since you chose to update it";
+
+/// Whether a [RECORD] is beside `target`.
+fn recorded(target: &Path) -> bool {
+    record_path(target).is_ok_and(|record| fs::symlink_metadata(record).is_ok())
+}
+
+/// The version of the release that published, byte for byte, the CLI at
+/// `target` whose SHA-256 is `hash`, among the releases no newer than
+/// `bundled` whose version appears in its bytes. An error only when no
+/// release matched and one could not be checked.
+fn published_version(
+    target: &Path,
+    hash: &str,
+    bundled: &Version,
+    published: Published,
+) -> Result<Option<Version>> {
+    let mut candidates: Vec<Version> = versions_in(&fs::read(target)?)
+        .into_iter()
+        .filter(|version| version <= bundled)
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
+    let mut unchecked = None;
+    for version in candidates.into_iter().take(MOST_RELEASES_CHECKED) {
+        match published(&version) {
+            Ok(Some(digest)) if digest == hash => return Ok(Some(version)),
+            Ok(_) => {}
+            Err(error) => {
+                unchecked.get_or_insert(error.context(format!("Cannot check release {version}")));
+            }
+        }
+    }
+    unchecked.map_or(Ok(None), Err)
+}
+
+/// Each stable `<major>.<minor>.<patch>` written out in `bytes`, not part
+/// of a longer run of digits and dots: the versions a release's CLI may be.
+fn versions_in(bytes: &[u8]) -> Vec<Version> {
+    let part = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
+    let mut versions = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !part(&bytes[start]) {
+            start += 1;
+            continue;
+        }
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| !part(byte))
+            .map_or(bytes.len(), |length| start + length);
+        if let Ok(text) = std::str::from_utf8(&bytes[start..end])
+            && let Ok(version) = Version::parse(text)
+            && !versions.contains(&version)
+        {
+            versions.push(version);
+        }
+        start = end;
+    }
+    versions
 }
 
 /// Which file a path names: its device and inode. A rename keeps it; a
@@ -529,6 +643,19 @@ fn parse_version(text: &str) -> Option<Version> {
 pub(crate) fn record_line(target: &Path, version: &str) -> String {
     let print = print(target).unwrap().unwrap();
     format!("{} {version} {}\n", print.hash, print.id)
+}
+
+/// The SHA-256 of a published package's CLI at `path`, or `None` when the
+/// package has none there.
+pub fn published_digest(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            digest_file(&mut File::open(path)?).map(Some)
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Checks that `source` is a non-empty regular file, for a package's CLI.
@@ -956,16 +1083,77 @@ mod tests {
         (dir, source, target)
     }
 
+    /// Releases that each published the CLI whose bytes are those of the
+    /// file given, as a signed manifest would prove; counts the lookups.
+    struct Releases {
+        published: Vec<(Version, String)>,
+        offline: bool,
+        lookups: std::cell::Cell<u32>,
+    }
+
+    impl Releases {
+        fn of(published: &[(&str, &Path)]) -> Self {
+            Self {
+                published: published
+                    .iter()
+                    .map(|(version, cli)| (Version::parse(version).unwrap(), digest(cli).unwrap()))
+                    .collect(),
+                offline: false,
+                lookups: std::cell::Cell::new(0),
+            }
+        }
+
+        fn lookup(&self, version: &Version) -> Result<Option<String>> {
+            self.lookups.set(self.lookups.get() + 1);
+            ensure!(!self.offline, "Cannot reach Threadlane releases");
+            Ok(self
+                .published
+                .iter()
+                .find(|(published, _)| published == version)
+                .map(|(_, hash)| hash.clone()))
+        }
+
+        fn repair(&self, source: &Path, earlier: &Earlier) -> Result<Sync> {
+            repair(source, earlier, &Version::new(0, 1, 58), &|version| {
+                self.lookup(version)
+            })
+        }
+    }
+
+    /// The CLI a release on `version` published, kept beside `dir`'s CLI
+    /// folder, and a watched copy of it, which leaves `ran` behind when run.
+    fn published_cli(dir: &Path, version: &str) -> (PathBuf, PathBuf) {
+        let ran = dir.join("ran");
+        let release = dir.join(format!("release-{version}"));
+        watched_cli(&release, version, &ran);
+        (release, ran)
+    }
+
+    /// [setup_earlier], with the installed CLI the release's watched CLI.
+    fn earlier_release(installed: &str) -> (tempfile::TempDir, PathBuf, PathBuf, Releases) {
+        let (dir, source, target) = setup_earlier(installed, "0.1.58");
+        let (release, _) = published_cli(dir.path(), installed);
+        fs::copy(&release, &target).unwrap();
+        let releases = Releases::of(&[(installed, &release)]);
+        (dir, source, target, releases)
+    }
+
     #[test]
-    fn repairs_an_earlier_install_the_user_asked_to_update() {
-        let (_dir, source, target) = setup_earlier("0.1.57", "0.1.58");
+    fn repairs_a_published_cli_without_running_it() {
+        let (dir, source, target, releases) = earlier_release("0.1.57");
         assert_eq!(sync(&source, &target).unwrap(), Sync::EarlierInstall);
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        assert_eq!(earlier.path(), target);
         assert_eq!(
-            repair(&source, &target).unwrap(),
+            releases.repair(&source, &earlier).unwrap(),
             Sync::Updated {
                 from: Version::new(0, 1, 57),
                 to: Version::new(0, 1, 58)
             }
+        );
+        assert!(
+            !dir.path().join("ran").exists(),
+            "the installed CLI was run"
         );
         assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
         // Recorded now, so later updates bring it along without asking.
@@ -982,57 +1170,131 @@ mod tests {
     }
 
     #[test]
-    fn a_repair_never_downgrades_nor_takes_a_cli_with_no_version() {
-        for installed in ["0.1.58", "0.1.59"] {
-            let (_dir, source, target) = setup_earlier(installed, "0.1.58");
-            let before = fs::read(&target).unwrap();
-            assert_eq!(repair(&source, &target).unwrap(), Sync::Current);
-            assert_eq!(fs::read(&target).unwrap(), before);
-            assert!(!target.with_file_name(RECORD).exists());
-        }
-        let (_dir, source, target) = setup_earlier("0.1.57", "0.1.58");
-        write_executable(
-            &target,
-            "#!/bin/sh
-exit 1
-",
-        );
+    fn a_repair_leaves_a_cli_no_release_published_without_running_it() {
+        // Someone's own CLI, saying 0.1.57, beside a genuine older hub: a
+        // release on 0.1.57 published other bytes.
+        let (dir, source, target) = setup_earlier("0.1.57", "0.1.58");
+        let release = dir.path().join("release");
+        cli(&release, "0.1.57");
+        let releases = Releases::of(&[("0.1.57", &release)]);
+        let ran = dir.path().join("ran");
+        watched_cli(&target, "0.1.57", &ran);
         let before = fs::read(&target).unwrap();
-        assert!(repair(&source, &target).is_err());
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        assert_eq!(
+            releases.repair(&source, &earlier).unwrap(),
+            Sync::NotOurs("it is not the CLI a Threadlane release published")
+        );
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert!(!ran.exists(), "a CLI no release published was run");
+        assert!(!target.with_file_name(RECORD).exists());
+        assert!(!target.with_file_name(LOCK).exists());
+    }
+
+    #[test]
+    fn a_repair_never_downgrades() {
+        // On this build: adopted, and left on it.
+        let (_dir, source, target, releases) = earlier_release("0.1.58");
+        let before = fs::read(&target).unwrap();
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        assert_eq!(releases.repair(&source, &earlier).unwrap(), Sync::Current);
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(target.with_file_name(RECORD)).unwrap(),
+            record_line(&target, "0.1.58")
+        );
+        // Newer than this build: no release up to it is checked, so it is
+        // left as it is.
+        let (_dir, source, target, releases) = earlier_release("0.1.59");
+        let before = fs::read(&target).unwrap();
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        assert!(matches!(
+            releases.repair(&source, &earlier).unwrap(),
+            Sync::NotOurs(_)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert_eq!(releases.lookups.get(), 0);
+        assert!(!target.with_file_name(RECORD).exists());
+    }
+
+    #[test]
+    fn a_repair_acts_only_on_the_file_the_user_was_asked_about() {
+        let (dir, source, target, releases) = earlier_release("0.1.57");
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        // Swapped for another file with the very same bytes, then for
+        // other bytes, while the dialog was open.
+        let copy = dir.path().join("copy");
+        fs::copy(&target, &copy).unwrap();
+        fs::rename(&copy, &target).unwrap();
+        let swapped = fs::read(&target).unwrap();
+        assert_eq!(
+            releases.repair(&source, &earlier).unwrap(),
+            Sync::NotOurs(CHANGED_SINCE_ASKED)
+        );
+        cli(&target, "0.1.40");
+        assert_eq!(
+            releases.repair(&source, &earlier).unwrap(),
+            Sync::NotOurs(CHANGED_SINCE_ASKED)
+        );
+        assert_ne!(fs::read(&target).unwrap(), swapped);
+        assert_eq!(releases.lookups.get(), 0);
+        assert!(!dir.path().join("ran").exists());
+        assert!(!target.with_file_name(RECORD).exists());
+        // Linked, or the hub gone: left as well.
+        let (dir, source, target, releases) = earlier_release("0.1.57");
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        let real = dir.path().join("real");
+        fs::rename(&target, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        assert_eq!(
+            releases.repair(&source, &earlier).unwrap(),
+            Sync::NotOurs(CHANGED_SINCE_ASKED)
+        );
+        assert!(earlier_install(&target).unwrap().is_none());
+        fs::remove_file(&target).unwrap();
+        fs::rename(&real, &target).unwrap();
+        fs::remove_file(target.with_file_name("threadlane-hub")).unwrap();
+        assert!(earlier_install(&target).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_repair_that_cannot_check_the_release_changes_nothing() {
+        let (_dir, source, target, mut releases) = earlier_release("0.1.57");
+        releases.offline = true;
+        let before = fs::read(&target).unwrap();
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        assert!(releases.repair(&source, &earlier).is_err());
         assert_eq!(fs::read(&target).unwrap(), before);
         assert!(!target.with_file_name(RECORD).exists());
     }
 
     #[test]
-    fn a_repair_leaves_a_cli_that_is_not_an_earlier_install() {
-        // No hub beside it: not an older installer's layout.
-        let (dir, source, target) = setup_earlier("0.1.57", "0.1.58");
-        fs::remove_file(target.with_file_name("threadlane-hub")).unwrap();
-        let ran = dir.path().join("ran");
-        watched_cli(&target, "0.1.57", &ran);
-        let before = fs::read(&target).unwrap();
-        assert_eq!(repair(&source, &target).unwrap(), Sync::NotOurs(UNRECORDED));
-        assert_eq!(fs::read(&target).unwrap(), before);
-        // A link, even beside a hub.
-        cli(&target.with_file_name("threadlane-hub"), "0.1.57");
-        let real = dir.path().join("real");
-        fs::rename(&target, &real).unwrap();
-        std::os::unix::fs::symlink(&real, &target).unwrap();
-        assert_eq!(
-            repair(&source, &target).unwrap(),
-            Sync::NotOurs("it is a symbolic link")
-        );
-        assert!(
-            !ran.exists(),
-            "a CLI that is not an earlier install was run"
-        );
-        // Recorded and changed since: left as [sync] leaves it.
-        let (_dir, source, target) = setup("0.1.57", "0.1.58");
-        cli(&target, "0.1.40");
+    fn a_repair_of_a_cli_recorded_since_syncs_it() {
+        let (_dir, source, target, releases) = earlier_release("0.1.57");
+        let earlier = earlier_install(&target).unwrap().unwrap();
+        fs::write(
+            target.with_file_name(RECORD),
+            record_line(&target, "0.1.57"),
+        )
+        .unwrap();
         assert!(matches!(
-            repair(&source, &target).unwrap(),
-            Sync::NotOurs(_)
+            releases.repair(&source, &earlier).unwrap(),
+            Sync::Updated { .. }
         ));
+        assert_eq!(releases.lookups.get(), 0);
+    }
+
+    #[test]
+    fn finds_the_versions_written_in_a_cli() {
+        let found = versions_in(b"\0threadlane0.1.58s1.4.1\x01 1.2.3.4 9.9 v0.1.2 0.1.58\n0.1.");
+        assert_eq!(
+            found,
+            vec![
+                Version::new(0, 1, 58),
+                Version::new(1, 4, 1),
+                Version::new(0, 1, 2),
+            ]
+        );
     }
 
     #[test]

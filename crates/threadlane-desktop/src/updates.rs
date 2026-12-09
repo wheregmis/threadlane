@@ -5,7 +5,7 @@ use gpui_kit::*;
 use threadlane_core::client::HubUpdate;
 use threadlane_updater::Component;
 
-use std::path::PathBuf;
+use threadlane_updater::cli::Earlier;
 
 use threadlane_desktop::{Activity, Consequence};
 
@@ -164,14 +164,14 @@ impl Desktop {
         self.earlier_clis
             .iter()
             .enumerate()
-            .map(|(index, path)| {
-                let action = Consequence::UpdateCli(path.clone());
+            .map(|(index, earlier)| {
+                let action = Consequence::UpdateCli(earlier.clone());
                 v_flex()
                     .gap(XS)
                     .child(meta(
                         format!(
                             "The threadlane CLI at {} came from an older installer, so updates leave it on its build.",
-                            path.display()
+                            earlier.path().display()
                         ),
                         cx,
                     ))
@@ -189,10 +189,10 @@ impl Desktop {
             .collect()
     }
 
-    /// Updates the CLI an older installer left at `path`, once you
+    /// Updates the CLI an older installer left (`earlier`), once you
     /// confirmed, and says what was done.
-    pub(crate) fn update_cli(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let target = path.clone();
+    pub(crate) fn update_cli(&mut self, earlier: Earlier, cx: &mut Context<Self>) {
+        let target = earlier.clone();
         self.run(
             async move {
                 tokio::task::spawn_blocking(move || crate::local_hub::repair_cli(&target))
@@ -202,7 +202,8 @@ impl Desktop {
             },
             move |this, result, cx| {
                 if result.is_ok() {
-                    this.earlier_clis.retain(|other| *other != path);
+                    this.earlier_clis
+                        .retain(|other| other.path() != earlier.path());
                 }
                 this.state.report(match result {
                     Ok(text) => Activity::Done(text),
