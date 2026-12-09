@@ -3,6 +3,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- 0.1.55      # a specific version
 # Env: THREADLANE_BIN_DIR (default ~/.local/bin), THREADLANE_APP_DIR (macOS, default ~/Applications).
+# On macOS the bin folder is listed in ~/Library/Application Support/Threadlane/cli-dirs for the app.
 # Only program files are replaced; hub data and client config are never touched.
 set -eu
 
@@ -91,6 +92,27 @@ if [ -f "$tmp/x/threadlane" ]; then
   [ -n "$sum" ] || die "cannot hash the release's threadlane"
   { echo "$sum $version $cli_id" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
     || { rm -f "$BIN_DIR/.threadlane.sha256.new"; die "cannot record $BIN_DIR/threadlane"; }
+fi
+
+# The macOS app, started from Finder or the Dock, cannot see
+# THREADLANE_BIN_DIR, so list this folder where it looks for CLIs to keep on
+# its build. A listed CLI is still updated only while the record above
+# names it.
+if [ "$platform" = macos-arm64 ] && [ -f "$tmp/x/threadlane" ]; then
+  dirs="$HOME/Library/Application Support/Threadlane/cli-dirs"
+  bin_abs=$(cd "$BIN_DIR" && pwd -P) || die "cannot resolve $BIN_DIR"
+  nl='
+'
+  case "$bin_abs" in
+    *"$nl"*) die "cannot list $BIN_DIR for the app: its path has a line break" ;;
+    /*) ;;
+    *) die "cannot resolve $BIN_DIR" ;;
+  esac
+  mkdir -p "${dirs%/*}" || die "cannot list $BIN_DIR for the app"
+  if [ ! -e "$dirs" ] || ! grep -Fxq -- "$bin_abs" "$dirs"; then
+    { { [ ! -e "$dirs" ] || cat "$dirs"; } > "$dirs.new" && printf '%s\n' "$bin_abs" >> "$dirs.new" && mv -f "$dirs.new" "$dirs"; } \
+      || { rm -f "$dirs.new"; die "cannot list $BIN_DIR for the app"; }
+  fi
 fi
 
 if [ -d "$tmp/x/Threadlane.app" ]; then

@@ -17,6 +17,16 @@ impl Release {
     /// A Linux x86_64 release package holding `threadlane` and
     /// `threadlane-hub`, and its sums.
     fn new() -> Self {
+        Self::for_os(false)
+    }
+
+    /// The same release for macOS arm64: its `.zip` is unpacked by a fake
+    /// `unzip`, so no zip tool is needed.
+    fn macos() -> Self {
+        Self::for_os(true)
+    }
+
+    fn for_os(macos: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let package = root.join("package");
@@ -31,7 +41,11 @@ impl Release {
         );
         let release = root.join("release");
         fs::create_dir(&release).unwrap();
-        let asset = format!("Threadlane-{VERSION}-linux-x86_64.tar.gz");
+        let asset = if macos {
+            format!("Threadlane-{VERSION}-macos-arm64.zip")
+        } else {
+            format!("Threadlane-{VERSION}-linux-x86_64.tar.gz")
+        };
         let tar = Command::new("tar")
             .arg("-czf")
             .arg(release.join(&asset))
@@ -50,10 +64,22 @@ impl Release {
 
         let fakes = root.join("fakes");
         fs::create_dir(&fakes).unwrap();
-        write_executable(
-            &fakes.join("uname"),
-            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
-        );
+        if macos {
+            write_executable(
+                &fakes.join("uname"),
+                "#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n",
+            );
+            // `unzip -q <archive> -d <dir>`
+            write_executable(
+                &fakes.join("unzip"),
+                "#!/bin/sh\nexec tar -xzf \"$2\" -C \"$4\"\n",
+            );
+        } else {
+            write_executable(
+                &fakes.join("uname"),
+                "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+            );
+        }
         write_executable(
             &fakes.join("curl"),
             &format!(
@@ -63,6 +89,7 @@ impl Release {
             ),
         );
         fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir(root.join("home")).unwrap();
         Self { dir }
     }
 
@@ -79,21 +106,34 @@ impl Release {
         self.dir.path().join("fakes")
     }
 
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
     fn install(&self) -> Output {
+        self.install_into(Some(&self.bin()))
+    }
+
+    /// Runs `install.sh` with `THREADLANE_BIN_DIR` set to `bin`, or unset.
+    fn install_into(&self, bin: Option<&Path>) -> Output {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
         let path = format!(
             "{}:{}",
             self.fakes().display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Command::new("sh")
+        let mut command = Command::new("sh");
+        command
             .arg(script)
             .arg(VERSION)
             .env("PATH", path)
-            .env("THREADLANE_BIN_DIR", self.bin())
-            .env("THREADLANE_APP_DIR", self.dir.path().join("apps"))
-            .output()
-            .unwrap()
+            .env("HOME", self.home())
+            .env_remove("THREADLANE_BIN_DIR")
+            .env("THREADLANE_APP_DIR", self.dir.path().join("apps"));
+        if let Some(bin) = bin {
+            command.env("THREADLANE_BIN_DIR", bin);
+        }
+        command.output().unwrap()
     }
 }
 
@@ -218,4 +258,65 @@ fn the_app_updates_only_the_very_cli_it_installed() {
     assert!(out.status.success());
     assert!(matches!(sync(&newer, &cli).unwrap(), Sync::Updated { .. }));
     assert_eq!(fs::read(&cli).unwrap(), fs::read(&newer).unwrap());
+}
+
+#[test]
+fn lists_each_macos_bin_folder_for_the_app() {
+    use threadlane_updater::cli::{DIRS, Sync, sync, targets};
+
+    let release = Release::macos();
+    // A custom THREADLANE_BIN_DIR install, then a default one, then the
+    // custom one again.
+    for bin in [Some(release.bin()), None, Some(release.bin())] {
+        let out = release.install_into(bin.as_deref());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let custom = release.bin().join("threadlane");
+    let default = release.home().join(".local/bin/threadlane");
+    let listed = fs::read_to_string(release.home().join(DIRS)).unwrap();
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap().display().to_string();
+    assert_eq!(
+        listed,
+        format!(
+            "{}\n{}\n",
+            canonical(&release.bin()),
+            canonical(&release.home().join(".local/bin"))
+        )
+    );
+
+    // The app finds both and brings each, recorded on its own, to its build.
+    let newer = release.dir.path().join("newer");
+    write_executable(&newer, "#!/bin/sh\necho 'threadlane 0.1.100'\n");
+    let found = targets(&release.home(), &listed);
+    for cli in [&custom, &default] {
+        let cli = fs::canonicalize(cli).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|target| target.canonicalize().ok().as_ref() == Some(&cli)),
+            "{found:?}"
+        );
+    }
+    let mut updated = 0;
+    for target in &found {
+        match sync(&newer, target).unwrap() {
+            Sync::Updated { .. } => updated += 1,
+            Sync::Current => {}
+            other => panic!("{}: {other:?}", target.display()),
+        }
+    }
+    assert_eq!(updated, 2);
+    assert_eq!(fs::read(&custom).unwrap(), fs::read(&newer).unwrap());
+    assert_eq!(fs::read(&default).unwrap(), fs::read(&newer).unwrap());
+}
+
+#[test]
+fn lists_no_folder_on_linux() {
+    let release = Release::new();
+    assert!(release.install().status.success());
+    assert!(!release.home().join("Library").exists());
 }

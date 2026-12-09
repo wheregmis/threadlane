@@ -170,28 +170,94 @@ fn parse_version(text: &str) -> Option<HubBuild> {
     })
 }
 
-/// Brings the `threadlane` CLI a Threadlane installer put in `~/.local/bin`
-/// to the CLI inside this app's macOS bundle. Says what changed, or why it
-/// could not; `None` when nothing needs saying.
+/// Brings each `threadlane` CLI a Threadlane installer put in `~/.local/bin`
+/// or in a folder `install.sh` listed in [cli::DIRS] to the CLI inside this
+/// app's macOS bundle. Says, for each, what changed or why it could not.
+/// `client_dir` keeps the release hashes looked up to adopt a CLI an
+/// earlier installer wrote, so each release is downloaded at most once.
 ///
 /// Only the macOS app does this. On Linux the app's own update brings the
 /// verified package's CLI into the app's install folder, and a CLI found
 /// beside the app is never taken as a source for another folder: it may sit
 /// in a separate install and be someone's own build.
-pub(crate) fn match_cli() -> Option<Result<String, String>> {
+pub(crate) fn match_cli(client_dir: Option<PathBuf>) -> Vec<Result<String, String>> {
     if !cfg!(target_os = "macos") {
-        return None;
+        return Vec::new();
     }
-    let bundled = bundled_cli(&std::env::current_exe().ok()?)?;
-    let target = cli::default_target()?;
-    let regular = fs::symlink_metadata(&bundled).is_ok_and(|metadata| metadata.is_file());
+    let Some(bundled) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| bundled_cli(&exe))
+    else {
+        return Vec::new();
+    };
+    let cache = client_dir.map(|dir| dir.join(RELEASE_CLIS));
+    let official = |version: &semver::Version| {
+        cached_release_cli(
+            cache.as_deref(),
+            version,
+            &threadlane_updater::release_cli_hash,
+        )
+    };
+    sync_clis(&bundled, &cli::installed_targets(), &official)
+}
+
+/// [match_cli] from `bundled` into each of `targets`.
+fn sync_clis(
+    bundled: &Path,
+    targets: &[PathBuf],
+    official: cli::Official,
+) -> Vec<Result<String, String>> {
+    let regular = fs::symlink_metadata(bundled).is_ok_and(|metadata| metadata.is_file());
     if !regular {
-        return None;
+        return Vec::new();
     }
-    cli_notice(
-        &target,
-        cli::sync(&bundled, &target).map_err(|error| format!("{error:#}")),
-    )
+    targets
+        .iter()
+        .filter_map(|target| {
+            cli_notice(
+                target,
+                cli::sync_with(bundled, target, official).map_err(|error| format!("{error:#}")),
+            )
+        })
+        .collect()
+}
+
+/// In the client folder: `<version> <sha256>` of the CLI each release
+/// looked up published, or `<version> -` for one that published none.
+const RELEASE_CLIS: &str = "release-cli-hashes";
+
+/// [threadlane_updater::release_cli_hash] through the `cache` file: a
+/// release's answer is kept once known, and a failed lookup is not.
+fn cached_release_cli(
+    cache: Option<&Path>,
+    version: &semver::Version,
+    lookup: cli::Official,
+) -> anyhow::Result<Option<String>> {
+    let wanted = version.to_string();
+    let known = cache
+        .and_then(|cache| fs::read_to_string(cache).ok())
+        .unwrap_or_default();
+    for line in known.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() == Some(wanted.as_str()) {
+            match words.next() {
+                Some("-") => return Ok(None),
+                Some(hash) if hash.len() == 64 => return Ok(Some(hash.to_owned())),
+                _ => {}
+            }
+        }
+    }
+    let found = lookup(version)?;
+    if let Some(cache) = cache {
+        let line = format!("{wanted} {}\n", found.as_deref().unwrap_or("-"));
+        let _ = fs::create_dir_all(cache.parent().unwrap_or(cache));
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(cache)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+    }
+    Ok(found)
 }
 
 /// The CLI in the macOS bundle that `exe` runs from, when `exe` is a
@@ -218,7 +284,8 @@ pub(crate) fn cli_notice(
             cli::Sync::Current
             | cli::Sync::UnknownVersion
             | cli::Sync::Missing
-            | cli::Sync::NotOurs(_),
+            | cli::Sync::NotOurs(_)
+            | cli::Sync::Unverified(_),
         ) => None,
         Err(error) => Some(Err(format!(
             "The threadlane CLI at {shown} was not updated: {error}."
@@ -543,5 +610,39 @@ mod tests {
                     .to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn looks_up_each_release_cli_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("client").join(RELEASE_CLIS);
+        let calls = std::cell::Cell::new(0);
+        let hash = "a".repeat(64);
+        let lookup = |version: &semver::Version| {
+            calls.set(calls.get() + 1);
+            Ok((version.patch == 57).then(|| hash.clone()))
+        };
+        let v57 = semver::Version::new(0, 1, 57);
+        let v56 = semver::Version::new(0, 1, 56);
+        for _ in 0..2 {
+            assert_eq!(
+                cached_release_cli(Some(&cache), &v57, &lookup).unwrap(),
+                Some(hash.clone())
+            );
+            assert_eq!(
+                cached_release_cli(Some(&cache), &v56, &lookup).unwrap(),
+                None
+            );
+        }
+        assert_eq!(calls.get(), 2);
+        // A failed lookup is not kept: the next start asks again.
+        let offline = |_: &semver::Version| anyhow::bail!("offline");
+        let v55 = semver::Version::new(0, 1, 55);
+        assert!(cached_release_cli(Some(&cache), &v55, &offline).is_err());
+        assert_eq!(
+            cached_release_cli(Some(&cache), &v55, &lookup).unwrap(),
+            None
+        );
+        assert_eq!(calls.get(), 3);
     }
 }

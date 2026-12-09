@@ -9046,6 +9046,7 @@ dependencies = [
 name = "threadlane-desktop"
 version = "0.1.69"
 dependencies = [
+ "anyhow",
  "async-trait",
  "futures-util",
  "gpui-kit",

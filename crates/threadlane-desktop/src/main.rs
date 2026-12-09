@@ -1227,8 +1227,8 @@ impl Desktop {
         self.start_refresh(true, cx);
     }
 
-    /// Brings each hub this app started, and the CLI an installer put in
-    /// `~/.local/bin`, onto the app's build, and says which hubs run another
+    /// Brings each hub this app started, and each CLI an installer put in
+    /// `~/.local/bin` or a folder it listed, onto the app's build, and says which hubs run another
     /// build it leaves alone.
     fn match_hub_builds(&mut self, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
@@ -1239,11 +1239,15 @@ impl Desktop {
                 let statuses = core.read().await.status().await;
                 let mut said = Vec::new();
                 let mut retry = false;
-                // The CLI the installer put in `~/.local/bin` follows too.
-                match tokio::task::spawn_blocking(local_hub::match_cli).await {
-                    Ok(Some(Ok(text))) => said.push((true, text)),
-                    Ok(Some(Err(text))) => said.push((false, text)),
-                    _ => {}
+                // The CLIs the installer put in `~/.local/bin` or a listed
+                // folder follow too.
+                let client_dir = root.clone();
+                let clis = tokio::task::spawn_blocking(move || local_hub::match_cli(client_dir));
+                for notice in clis.await.unwrap_or_default() {
+                    said.push(match notice {
+                        Ok(text) => (true, text),
+                        Err(text) => (false, text),
+                    });
                 }
                 for status in statuses {
                     let Ok(info) = status.info else { continue };

@@ -11,6 +11,9 @@
 //! downgrades: a CLI whose version neither the record nor the CLI itself
 //! can tell is left as it is. It swaps the file with a rename, so a
 //! `threadlane` still running keeps its old file and is never stopped.
+//! A CLI an installer from before the record wrote is adopted only when it
+//! is byte for byte the CLI its release published, as checked against that
+//! release's signed manifest ([sync_with]).
 //! App processes syncing the same folder take turns on an OS lock on its
 //! [LOCK] file, held from the first read of the record to the last write.
 
@@ -49,20 +52,70 @@ pub enum Sync {
     UnknownVersion,
     /// No CLI there.
     Missing,
+    /// Looks like an earlier installer's, but whether its release published
+    /// it could not be checked, for the reason given: left as it is, and
+    /// checked again next time.
+    Unverified(String),
     /// A CLI a Threadlane installer did not write, or one changed since:
     /// left as it is, for the reason given.
     NotOurs(&'static str),
 }
 
-/// Where `install.sh` puts the CLI by default: `~/.local/bin/threadlane`.
-pub fn default_target() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(Path::new(&home).join(".local/bin").join(CLI))
+/// Under `$HOME`, where `install.sh` on macOS lists each bin folder it put
+/// a CLI in, one absolute path per line. The app, started from Finder or
+/// the Dock, cannot see the `THREADLANE_BIN_DIR` an install used, so this
+/// is how it finds a CLI installed outside `~/.local/bin`.
+pub const DIRS: &str = "Library/Application Support/Threadlane/cli-dirs";
+
+/// The CLIs a macOS app keeps on its build, for the user whose home is
+/// `home`: `~/.local/bin/threadlane`, where `install.sh` puts it by
+/// default, then one in each absolute folder `listed` (the [DIRS] file)
+/// names, each once. Each is still synced only if an installer recorded it.
+pub fn targets(home: &Path, listed: &str) -> Vec<PathBuf> {
+    let mut targets = vec![home.join(".local/bin").join(CLI)];
+    for line in listed.lines() {
+        let dir = Path::new(line);
+        let target = dir.join(CLI);
+        if dir.is_absolute() && !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
 }
 
+/// [targets] for this user: `$HOME` and its [DIRS] file. An unreadable
+/// list leaves the default.
+pub fn installed_targets() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return Vec::new();
+    };
+    let home = Path::new(&home);
+    targets(
+        home,
+        &fs::read_to_string(home.join(DIRS)).unwrap_or_default(),
+    )
+}
+
+/// Says the SHA-256 of the CLI that Threadlane release `version` published
+/// for this platform, `None` when it published none, or why it could not
+/// tell. [sync_with] asks it only about a CLI an installer from before
+/// [RECORD] wrote.
+pub type Official<'a> = &'a dyn Fn(&Version) -> Result<Option<String>>;
+
 /// Brings the CLI at `target` to the build of `source`, when a Threadlane
-/// installer wrote `target` and it is older.
+/// installer recorded `target` and it is older. A CLI no installer
+/// recorded is left alone; see [sync_with] for one an installer from before
+/// [RECORD] wrote.
 pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
+    sync_with(source, target, &|_| Ok(None))
+}
+
+/// [sync], and for a CLI in the layout an installer from before [RECORD]
+/// leaves (no record, `threadlane-hub` beside it): adopts it first when it
+/// is byte for byte the CLI that `official` says the release it reports
+/// published, by recording it as that release's. Otherwise it stays
+/// unrecorded and is left alone.
+pub fn sync_with(source: &Path, target: &Path, official: Official) -> Result<Sync> {
     // Checked before the lock, so no lock file is ever made in a folder no
     // Threadlane installer recorded a CLI in.
     if let Some(skip) = not_ours(target)? {
@@ -71,8 +124,9 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     let record = record_path(target)?;
     match fs::symlink_metadata(&record) {
         Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound && earlier_install(target) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
+            return Ok(Sync::NotOurs(UNRECORDED));
         }
         Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     }
@@ -81,11 +135,26 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     // every app process syncing this folder, so no sync acts on a record
     // another one is changing.
     let _lock = lock(dir)?;
-    locked_sync(source, target, dir, &record)
+    locked_sync(source, target, dir, &record, official)
 }
 
-/// [sync], with the install folder's [LOCK] held.
-fn locked_sync(source: &Path, target: &Path, dir: &Path, record: &Path) -> Result<Sync> {
+const UNRECORDED: &str = "no Threadlane installer recorded it";
+
+/// Whether the folder of `target`, which has no [RECORD], looks the way an
+/// installer from before the record left it: `threadlane-hub` beside the CLI.
+fn earlier_install(target: &Path) -> bool {
+    fs::symlink_metadata(target.with_file_name("threadlane-hub"))
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+/// [sync_with], with the install folder's [LOCK] held.
+fn locked_sync(
+    source: &Path,
+    target: &Path,
+    dir: &Path,
+    record: &Path,
+    official: Official,
+) -> Result<Sync> {
     // Read afresh: another process may have changed it while this one
     // waited for the lock.
     if let Some(skip) = not_ours(target)? {
@@ -93,11 +162,63 @@ fn locked_sync(source: &Path, target: &Path, dir: &Path, record: &Path) -> Resul
     }
     let recorded = match fs::read_to_string(record) {
         Ok(recorded) => recorded,
+        Err(error) if error.kind() == ErrorKind::NotFound && earlier_install(target) => {
+            return adopt(source, target, dir, record, official);
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
+            return Ok(Sync::NotOurs(UNRECORDED));
         }
         Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     };
+    recorded_sync(source, target, dir, record, &recorded)
+}
+
+/// For an unrecorded CLI in an earlier installer's layout: records it as
+/// the release it reports, if it is byte for byte the CLI `official` says
+/// that release published, then syncs it. The CLI is run only to ask its
+/// version, and only once it is known to be older than the bundled one is
+/// its release checked, so a current install costs no download.
+fn adopt(
+    source: &Path,
+    target: &Path,
+    dir: &Path,
+    record: &Path,
+    official: Official,
+) -> Result<Sync> {
+    let Some(installed) = print(target)? else {
+        return Ok(Sync::NotOurs("it changed while it was being read"));
+    };
+    let Some(from) = version(target) else {
+        return Ok(Sync::NotOurs(UNRECORDED));
+    };
+    let bundled = version(source).context("The bundled threadlane CLI reports no version")?;
+    if from >= bundled {
+        return Ok(Sync::Current);
+    }
+    let published = match official(&from) {
+        Ok(Some(hash)) => hash,
+        Ok(None) => return Ok(Sync::NotOurs("its release published no CLI")),
+        Err(error) => return Ok(Sync::Unverified(format!("{error:#}"))),
+    };
+    if published != installed.hash {
+        return Ok(Sync::NotOurs("it is not the CLI its release published"));
+    }
+    if !still_ours(target, &installed)? {
+        return Ok(Sync::NotOurs("it changed while it was being read"));
+    }
+    write_record(dir, record, &[(&installed, &from)])?;
+    let line = format!("{} {from} {}\n", installed.hash, installed.id);
+    recorded_sync(source, target, dir, record, &line)
+}
+
+/// [locked_sync] for a CLI whose folder's record reads `recorded`.
+fn recorded_sync(
+    source: &Path,
+    target: &Path,
+    dir: &Path,
+    record: &Path,
+    recorded: &str,
+) -> Result<Sync> {
     let Some(installed) = print(target)? else {
         return Ok(Sync::NotOurs("it changed while it was being read"));
     };
@@ -322,8 +443,8 @@ fn record_path(target: &Path) -> Result<PathBuf> {
         .join(RECORD))
 }
 
-#[cfg(test)]
-fn digest(path: &Path) -> Result<String> {
+/// The SHA-256 of the file at `path`.
+pub(crate) fn digest(path: &Path) -> Result<String> {
     digest_file(&mut File::open(path)?)
 }
 
@@ -739,6 +860,50 @@ mod tests {
     }
 
     #[test]
+    fn checks_an_earlier_install_only_when_it_is_older() {
+        let (_dir, source, target) = setup("0.1.58", "0.1.58");
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        cli(&target.with_file_name("threadlane-hub"), "0.1.58");
+        let asked = |_: &Version| -> Result<Option<String>> { panic!("asked") };
+        assert_eq!(sync_with(&source, &target, &asked).unwrap(), Sync::Current);
+        assert!(!target.with_file_name(RECORD).exists());
+    }
+
+    #[test]
+    fn leaves_a_linked_earlier_install() {
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        cli(&target.with_file_name("threadlane-hub"), "0.1.57");
+        let real = dir.path().join("real");
+        fs::rename(&target, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        let published = digest(&real).unwrap();
+        assert_eq!(
+            sync_with(&source, &target, &|_| Ok(Some(published.clone()))).unwrap(),
+            Sync::NotOurs("it is a symbolic link")
+        );
+    }
+
+    #[test]
+    fn lists_the_default_cli_then_each_listed_folder_once() {
+        let home = Path::new("/Users/a");
+        assert_eq!(
+            targets(
+                home,
+                "/opt/tl/bin\nrelative/bin\n\n/opt/tl/bin\n/Users/a/.local/bin\n"
+            ),
+            [
+                PathBuf::from("/Users/a/.local/bin/threadlane"),
+                PathBuf::from("/opt/tl/bin/threadlane"),
+            ]
+        );
+        assert_eq!(
+            targets(home, ""),
+            [PathBuf::from("/Users/a/.local/bin/threadlane")]
+        );
+    }
+
+    #[test]
     fn makes_no_lock_where_no_installer_recorded_a_cli() {
         let (_dir, source, target) = setup("0.1.57", "0.1.58");
         fs::remove_file(target.with_file_name(RECORD)).unwrap();
@@ -792,7 +957,7 @@ mod tests {
             let _lock = lock(dir).unwrap();
             fs::write(ready, "").unwrap();
             wait_for(go);
-            locked_sync(source, target, dir, &dir.join(RECORD)).unwrap();
+            locked_sync(source, target, dir, &dir.join(RECORD), &|_| Ok(None)).unwrap();
         } else {
             sync(source, target).unwrap();
         }

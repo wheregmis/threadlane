@@ -109,16 +109,7 @@ impl Component {
             &archive,
         )?;
 
-        let unpacked = staging.path().join("unpacked");
-        fs::create_dir(&unpacked)?;
-        let status = Command::new("/usr/bin/tar")
-            .arg("-xf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&unpacked)
-            .status()
-            .context("Cannot unpack the release package")?;
-        ensure!(status.success(), "Cannot unpack the release package");
+        let unpacked = unpack(&archive, staging.path())?;
 
         #[cfg(target_os = "macos")]
         if self == Self::Desktop {
@@ -137,7 +128,7 @@ impl Component {
                 .context("Cannot replace the installed app")?;
             return Ok(target);
         }
-        replace_executable(&unpacked, &target, self == Self::Desktop)?;
+        replace_executable(&unpacked, &target, self == Self::Desktop, &release_cli_hash)?;
         Ok(target)
     }
 }
@@ -146,8 +137,14 @@ impl Component {
 /// package. With `with_cli`, the package's CLI beside `target`, where
 /// `install.sh` put it, is brought to the package's build first: should
 /// that fail, `target` stays on its old build, so the same release is
-/// offered again and the CLI is never stranded on the old one.
-fn replace_executable(unpacked: &Path, target: &Path, with_cli: bool) -> Result<()> {
+/// offered again and the CLI is never stranded on the old one. `official`
+/// checks a CLI an installer from before the CLI record wrote.
+fn replace_executable(
+    unpacked: &Path,
+    target: &Path,
+    with_cli: bool,
+    official: cli::Official,
+) -> Result<()> {
     let binary = unpacked.join(target.file_name().context("Missing executable name")?);
     let metadata = fs::symlink_metadata(&binary)?;
     ensure!(
@@ -157,7 +154,7 @@ fn replace_executable(unpacked: &Path, target: &Path, with_cli: bool) -> Result<
     if with_cli {
         let cli = unpacked.join(cli::CLI);
         cli::packaged(&cli)?;
-        cli::sync(&cli, &target.with_file_name(cli::CLI))
+        cli::sync_with(&cli, &target.with_file_name(cli::CLI), official)
             .context("Cannot update the threadlane CLI beside the app")?;
     }
     fs::set_permissions(
@@ -214,28 +211,79 @@ fn download(url: &str, timeout: Duration) -> Result<impl Read> {
 }
 
 fn latest() -> Result<Option<Manifest>> {
+    let manifest = signed_manifest(&format!("{RELEASES}/latest/download/{MANIFEST}"))?;
+    newer(manifest, CURRENT)
+}
+
+/// The signed manifest at `url`, checked against this build's key.
+fn signed_manifest(url: &str) -> Result<Manifest> {
     ensure!(
         !PUBLIC_KEY.trim().is_empty(),
         "Updates require a signed release build"
     );
-    let url = format!("{RELEASES}/latest/download/{MANIFEST}");
     let mut manifest = Vec::new();
-    download(&url, Duration::from_secs(12))?
+    download(url, Duration::from_secs(12))?
         .take(64 * 1024)
         .read_to_end(&mut manifest)?;
     let mut signature = String::new();
     download(&format!("{url}.sig"), Duration::from_secs(12))?
         .take(4096)
         .read_to_string(&mut signature)?;
-    verified_update(&manifest, &signature, PUBLIC_KEY, CURRENT)
+    verified_manifest(&manifest, &signature, PUBLIC_KEY)
 }
 
-fn verified_update(
-    bytes: &[u8],
-    signature: &str,
-    key: &str,
-    current: &str,
-) -> Result<Option<Manifest>> {
+/// The SHA-256 of the `threadlane` CLI in this platform's package of
+/// release `version`, as published: the package is checked against that
+/// release's signed manifest, as an update's is. `None` when the release
+/// has no package for this platform or its package holds no CLI.
+pub fn release_cli_hash(version: &Version) -> Result<Option<String>> {
+    let (platform, extension) = platform()?;
+    let manifest = signed_manifest(&format!("{RELEASES}/download/v{version}/{MANIFEST}"))?;
+    ensure!(
+        Version::parse(&manifest.version)? == *version,
+        "The release manifest is for another version"
+    );
+    let name = package_name(&manifest.version, platform, extension);
+    let Some(checksum) = manifest.packages.get(&name) else {
+        return Ok(None);
+    };
+    let staging = tempfile::tempdir().context("Cannot stage the release package")?;
+    let archive = staging.path().join(&name);
+    fetch_package(
+        &format!("{RELEASES}/download/v{version}/{name}"),
+        checksum,
+        &archive,
+    )?;
+    packaged_cli_hash(&unpack(&archive, staging.path())?)
+}
+
+/// The hash of the CLI in an unpacked package, if it holds one.
+fn packaged_cli_hash(unpacked: &Path) -> Result<Option<String>> {
+    let cli = unpacked.join(cli::CLI);
+    match fs::symlink_metadata(&cli) {
+        Ok(metadata) if metadata.file_type().is_file() => cli::digest(&cli).map(Some),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Unpacks `archive` into a new `unpacked` folder in `staging`.
+fn unpack(archive: &Path, staging: &Path) -> Result<PathBuf> {
+    let unpacked = staging.join("unpacked");
+    fs::create_dir(&unpacked)?;
+    let status = Command::new("/usr/bin/tar")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(&unpacked)
+        .status()
+        .context("Cannot unpack the release package")?;
+    ensure!(status.success(), "Cannot unpack the release package");
+    Ok(unpacked)
+}
+
+fn verified_manifest(bytes: &[u8], signature: &str, key: &str) -> Result<Manifest> {
     let key = PublicKey::decode(&String::from_utf8(STANDARD.decode(key.trim())?)?)?;
     let signature = Signature::decode(&String::from_utf8(STANDARD.decode(signature.trim())?)?)?;
     key.verify(bytes, &signature, false)
@@ -246,7 +294,21 @@ fn verified_update(
         version.pre.is_empty() && version.build.is_empty(),
         "Expected a stable release version"
     );
-    Ok((version > Version::parse(current)?).then_some(manifest))
+    Ok(manifest)
+}
+
+fn newer(manifest: Manifest, current: &str) -> Result<Option<Manifest>> {
+    Ok((Version::parse(&manifest.version)? > Version::parse(current)?).then_some(manifest))
+}
+
+#[cfg(test)]
+fn verified_update(
+    bytes: &[u8],
+    signature: &str,
+    key: &str,
+    current: &str,
+) -> Result<Option<Manifest>> {
+    newer(verified_manifest(bytes, signature, key)?, current)
 }
 
 fn fetch_package(url: &str, checksum: &str, archive: &Path) -> Result<()> {
@@ -340,6 +402,11 @@ mod tests {
             );
         }
 
+        /// No release publishes a CLI: an unrecorded one is never adopted.
+        fn no_release(_: &Version) -> Result<Option<String>> {
+            Ok(None)
+        }
+
         /// An install folder as `install.sh` leaves it: the desktop and a
         /// recorded CLI on `version`.
         fn installed(dir: &Path, version: &str) {
@@ -365,7 +432,13 @@ mod tests {
             let unpacked = dir.path().join("unpacked");
             package(&unpacked, "0.1.58");
             let packaged = fs::read(unpacked.join(cli::CLI)).unwrap();
-            replace_executable(&unpacked, &bin.join("threadlane-desktop"), true).unwrap();
+            replace_executable(
+                &unpacked,
+                &bin.join("threadlane-desktop"),
+                true,
+                &no_release,
+            )
+            .unwrap();
             assert_eq!(
                 fs::read_to_string(bin.join("threadlane-desktop")).unwrap(),
                 "desktop 0.1.58"
@@ -384,18 +457,18 @@ mod tests {
             // The package's CLI cannot say its version, so the sync fails.
             write_executable(&unpacked.join(cli::CLI), "#!/bin/sh\nexit 1\n");
             let target = bin.join("threadlane-desktop");
-            assert!(replace_executable(&unpacked, &target, true).is_err());
+            assert!(replace_executable(&unpacked, &target, true, &no_release).is_err());
             assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
             assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
 
             // A package without a CLI is refused the same way.
             fs::remove_file(unpacked.join(cli::CLI)).unwrap();
-            assert!(replace_executable(&unpacked, &target, true).is_err());
+            assert!(replace_executable(&unpacked, &target, true, &no_release).is_err());
             assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
 
             // Once the CLI can be updated, the same release applies.
             package(&unpacked, "0.1.58");
-            replace_executable(&unpacked, &target, true).unwrap();
+            replace_executable(&unpacked, &target, true, &no_release).unwrap();
             assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
         }
 
@@ -411,14 +484,14 @@ mod tests {
             let unpacked = dir.path().join("unpacked");
             package(&unpacked, "0.1.58");
             let target = bin.join("threadlane-desktop");
-            assert!(replace_executable(&unpacked, &target, true).is_err());
+            assert!(replace_executable(&unpacked, &target, true, &no_release).is_err());
             assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
             assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
 
             // A folder with no record at all is not ours: the desktop updates
             // and the CLI is left alone.
             fs::remove_dir(bin.join(cli::RECORD)).unwrap();
-            replace_executable(&unpacked, &target, true).unwrap();
+            replace_executable(&unpacked, &target, true, &no_release).unwrap();
             assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
             assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
         }
@@ -436,7 +509,13 @@ mod tests {
             let unpacked = dir.path().join("unpacked");
             package(&unpacked, "0.1.58");
             let packaged = fs::read(unpacked.join(cli::CLI)).unwrap();
-            replace_executable(&unpacked, &custom.join("threadlane-desktop"), true).unwrap();
+            replace_executable(
+                &unpacked,
+                &custom.join("threadlane-desktop"),
+                true,
+                &no_release,
+            )
+            .unwrap();
             assert_eq!(fs::read(custom.join(cli::CLI)).unwrap(), packaged);
             assert_eq!(fs::read(default.join(cli::CLI)).unwrap(), other);
             assert_eq!(fs::read(default.join(cli::RECORD)).unwrap(), other_record);
@@ -452,8 +531,115 @@ mod tests {
             let unpacked = dir.path().join("unpacked");
             package(&unpacked, "0.1.58");
             fs::write(unpacked.join("threadlane-hub"), "hub 0.1.58").unwrap();
-            replace_executable(&unpacked, &bin.join("threadlane-hub"), false).unwrap();
+            replace_executable(&unpacked, &bin.join("threadlane-hub"), false, &no_release).unwrap();
             assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+        }
+
+        /// An install folder as an installer from before the CLI record
+        /// left it: the desktop, the hub and the release's CLI on `version`.
+        fn installed_earlier(dir: &Path, version: &str) {
+            installed(dir, version);
+            fs::remove_file(dir.join(cli::RECORD)).unwrap();
+            fs::write(dir.join("threadlane-hub"), format!("hub {version}")).unwrap();
+        }
+
+        #[test]
+        fn the_first_update_adopts_a_cli_an_earlier_installer_wrote() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed_earlier(&bin, "0.1.57");
+            let published = cli::digest(&bin.join(cli::CLI)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let packaged = fs::read(unpacked.join(cli::CLI)).unwrap();
+            let asked = std::cell::RefCell::new(Vec::new());
+            let official = |version: &Version| {
+                asked.borrow_mut().push(version.clone());
+                Ok(Some(published.clone()))
+            };
+            let target = bin.join("threadlane-desktop");
+            replace_executable(&unpacked, &target, true, &official).unwrap();
+            assert_eq!(*asked.borrow(), [Version::new(0, 1, 57)]);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), packaged);
+            // Recorded now, so later updates need no release check.
+            assert_eq!(
+                fs::read_to_string(bin.join(cli::RECORD)).unwrap(),
+                cli::record_line(&bin.join(cli::CLI), "0.1.58")
+            );
+            package(&unpacked, "0.1.59");
+            replace_executable(&unpacked, &target, true, &no_release).unwrap();
+            assert_eq!(
+                fs::read(bin.join(cli::CLI)).unwrap(),
+                fs::read(unpacked.join(cli::CLI)).unwrap()
+            );
+        }
+
+        #[test]
+        fn an_earlier_cli_its_release_did_not_publish_is_left_alone() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed_earlier(&bin, "0.1.57");
+            let before = fs::read(bin.join(cli::CLI)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let target = bin.join("threadlane-desktop");
+            // Someone's own build claiming 0.1.57: not what 0.1.57 published.
+            let other = |_: &Version| Ok(Some("0".repeat(64)));
+            replace_executable(&unpacked, &target, true, &other).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+            assert!(!bin.join(cli::RECORD).exists());
+        }
+
+        #[test]
+        fn an_earlier_cli_whose_release_cannot_be_checked_waits_for_the_next_update() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed_earlier(&bin, "0.1.57");
+            let before = fs::read(bin.join(cli::CLI)).unwrap();
+            let published = cli::digest(&bin.join(cli::CLI)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let target = bin.join("threadlane-desktop");
+            let offline = |_: &Version| anyhow::bail!("Cannot reach Threadlane releases");
+            replace_executable(&unpacked, &target, true, &offline).unwrap();
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+            assert!(!bin.join(cli::RECORD).exists());
+            // The next update checks again and brings it along.
+            package(&unpacked, "0.1.59");
+            let online = |_: &Version| Ok(Some(published.clone()));
+            replace_executable(&unpacked, &target, true, &online).unwrap();
+            assert_eq!(
+                fs::read(bin.join(cli::CLI)).unwrap(),
+                fs::read(unpacked.join(cli::CLI)).unwrap()
+            );
+        }
+
+        #[test]
+        fn an_unrecorded_cli_without_the_hub_beside_it_is_never_checked() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed_earlier(&bin, "0.1.57");
+            fs::remove_file(bin.join("threadlane-hub")).unwrap();
+            let before = fs::read(bin.join(cli::CLI)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let asked = |_: &Version| -> Result<Option<String>> { panic!("asked") };
+            replace_executable(&unpacked, &bin.join("threadlane-desktop"), true, &asked).unwrap();
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+            assert!(!bin.join(cli::LOCK).exists());
+        }
+
+        #[test]
+        fn finds_the_cli_in_an_unpacked_package() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(packaged_cli_hash(dir.path()).unwrap(), None);
+            cli(&dir.path().join(cli::CLI), "0.1.57");
+            assert_eq!(
+                packaged_cli_hash(dir.path()).unwrap(),
+                Some(cli::digest(&dir.path().join(cli::CLI)).unwrap())
+            );
         }
     }
 }
