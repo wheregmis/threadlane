@@ -401,6 +401,30 @@ mod tests {
         }
 
         #[test]
+        fn an_unreadable_cli_record_keeps_the_desktop_on_its_old_build() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed(&bin, "0.1.57");
+            let before = fs::read(bin.join(cli::CLI)).unwrap();
+            // The record is there but cannot be read.
+            fs::remove_file(bin.join(cli::RECORD)).unwrap();
+            fs::create_dir(bin.join(cli::RECORD)).unwrap();
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let target = bin.join("threadlane-desktop");
+            assert!(replace_executable(&unpacked, &target, true).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+
+            // A folder with no record at all is not ours: the desktop updates
+            // and the CLI is left alone.
+            fs::remove_dir(bin.join(cli::RECORD)).unwrap();
+            replace_executable(&unpacked, &target, true).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
+            assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+        }
+
+        #[test]
         fn updates_only_the_cli_of_its_own_install_folder() {
             let dir = tempfile::tempdir().unwrap();
             // One install in a custom THREADLANE_BIN_DIR, one in the default.

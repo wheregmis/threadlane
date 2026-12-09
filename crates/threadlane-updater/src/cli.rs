@@ -10,13 +10,14 @@
 //! downgrades: a CLI whose version neither the record nor the CLI itself
 //! can tell is left as it is. It swaps the file with a rename, so a
 //! `threadlane` still running keeps its old file and is never stopped.
+//! App processes syncing the same folder take turns on an OS lock on its
+//! [LOCK] file, held from the first read of the record to the last write.
 
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -61,25 +62,40 @@ pub fn default_target() -> Option<PathBuf> {
 /// Brings the CLI at `target` to the build of `source`, when a Threadlane
 /// installer wrote `target` and it is older.
 pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
-    // One sync at a time in this process, each with a staging file of its
-    // own, so a sync publishes only the bytes it staged and recorded.
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let metadata = match fs::symlink_metadata(target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Sync::Missing),
-        Err(error) => return Err(error).context("Cannot read the installed threadlane CLI"),
-    };
-    if metadata.file_type().is_symlink() {
-        return Ok(Sync::NotOurs("it is a symbolic link"));
-    }
-    if !metadata.is_file() {
-        return Ok(Sync::NotOurs("it is not a regular file"));
+    // Checked before the lock, so no lock file is ever made in a folder no
+    // Threadlane installer recorded a CLI in.
+    if let Some(skip) = not_ours(target)? {
+        return Ok(skip);
     }
     let record = record_path(target)?;
-    let Ok(recorded) = fs::read_to_string(&record) else {
-        return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
+    match fs::symlink_metadata(&record) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
+        }
+        Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
+    }
+    let dir = target.parent().context("The CLI has no folder")?;
+    // Held from the first read of the record through the last write, by
+    // every app process syncing this folder, so no sync acts on a record
+    // another one is changing.
+    let _lock = lock(dir)?;
+    locked_sync(source, target, dir, &record)
+}
+
+/// [sync], with the install folder's [LOCK] held.
+fn locked_sync(source: &Path, target: &Path, dir: &Path, record: &Path) -> Result<Sync> {
+    // Read afresh: another process may have changed it while this one
+    // waited for the lock.
+    if let Some(skip) = not_ours(target)? {
+        return Ok(skip);
+    }
+    let recorded = match fs::read_to_string(record) {
+        Ok(recorded) => recorded,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(Sync::NotOurs("no Threadlane installer recorded it"));
+        }
+        Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     };
     let installed = digest(target)?;
     let Some(entry) = recorded.lines().find_map(|line| entry(line, &installed)) else {
@@ -98,13 +114,10 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
         return Ok(Sync::Current);
     }
 
-    let dir = target.parent().context("The CLI has no folder")?;
+    let mode = fs::symlink_metadata(target)?.permissions().mode() & 0o777;
     let staged = Staged(staging_path(dir, CLI));
     fs::copy(source, &staged.0).context("Cannot stage the threadlane CLI")?;
-    fs::set_permissions(
-        &staged.0,
-        Permissions::from_mode(metadata.permissions().mode() & 0o777),
-    )?;
+    fs::set_permissions(&staged.0, Permissions::from_mode(mode))?;
     File::open(&staged.0)?.sync_all()?;
     let written = digest(&staged.0)?;
     if !still_ours(target, &installed)? {
@@ -112,23 +125,58 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     }
     // The record names both files before the swap, so whichever one is in
     // place if the app stops here, the next start still knows it as ours.
-    write_record(dir, &record, &[(&installed, &from), (&written, &to)])?;
-    // Checked once more right before the rename. A user replacing the CLI
-    // in the moment between this check and the rename can still have it
-    // overwritten; no rename can compare and swap a file's content.
+    write_record(dir, record, &[(&installed, &from), (&written, &to)])?;
+    // Checked once more right before the rename: only something other than
+    // a Threadlane app (which would wait for the lock) can have changed it.
+    // The record is left as written, since it names only the old bytes and
+    // the staged ones, neither of which is in place, so it marks nothing
+    // else as ours. A CLI replaced in the moment between this check and the
+    // rename can still be overwritten; no rename can compare and swap a
+    // file's content.
     if !still_ours(target, &installed)? {
-        write_record(dir, &record, &[(&installed, &from)])?;
         return Ok(Sync::NotOurs("it changed while it was being updated"));
     }
     // Renamed into place: a `threadlane` still running keeps its old file.
     fs::rename(&staged.0, target).context("Cannot replace the threadlane CLI")?;
     sync_dir(dir)?;
-    write_record(dir, &record, &[(&written, &to)])?;
+    write_record(dir, record, &[(&written, &to)])?;
     Ok(Sync::Updated { from, to })
 }
 
-/// Serializes [sync] within this process.
-static SERIAL: Mutex<()> = Mutex::new(());
+/// Why `target` is not a CLI [sync] may consider, if it is not one.
+fn not_ours(target: &Path) -> Result<Option<Sync>> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Some(Sync::Missing)),
+        Err(error) => return Err(error).context("Cannot read the installed threadlane CLI"),
+    };
+    Ok(if metadata.file_type().is_symlink() {
+        Some(Sync::NotOurs("it is a symbolic link"))
+    } else if !metadata.is_file() {
+        Some(Sync::NotOurs("it is not a regular file"))
+    } else {
+        None
+    })
+}
+
+/// Beside the CLI: the file every app process locks while it syncs that
+/// folder's CLI. It is never removed, so every process locks the same file.
+pub const LOCK: &str = ".threadlane.lock";
+
+/// Takes the OS lock on `dir`'s [LOCK], waiting for any other process (or
+/// thread) holding it. Released when the returned file is dropped, or when
+/// its process exits.
+fn lock(dir: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))
+        .context("Cannot open the threadlane CLI's lock")?;
+    file.lock()
+        .context("Cannot lock the threadlane CLI's folder")?;
+    Ok(file)
+}
 
 /// A staging file, removed unless it was renamed into place.
 struct Staged(PathBuf);
@@ -526,6 +574,134 @@ mod tests {
         cli(&own, "0.1.57");
         std::os::unix::fs::symlink(&own, &target).unwrap();
         assert!(!still_ours(&target, &digest(&own).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_an_error() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        let record = target.with_file_name(RECORD);
+        fs::remove_file(&record).unwrap();
+        // There, but not readable as a file.
+        fs::create_dir(&record).unwrap();
+        let before = fs::read(&target).unwrap();
+        assert!(sync(&source, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn makes_no_lock_where_no_installer_recorded_a_cli() {
+        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        assert!(matches!(sync(&source, &target).unwrap(), Sync::NotOurs(_)));
+        assert!(!target.with_file_name(LOCK).exists());
+    }
+
+    /// Set for a copy of this test binary run as another app process.
+    const CHILD: &str = "THREADLANE_CLI_TEST_CHILD";
+
+    /// Starts this test binary again as another process running
+    /// [child_process] with `args`.
+    fn child(args: &[&Path]) -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::child_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, std::env::join_paths(args).unwrap())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_for(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{} never appeared",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// As another process: `sync <source> <target>`, or, given a third and
+    /// fourth path, take the lock, say so by creating the third, wait for the
+    /// fourth, then sync while still holding it.
+    #[test]
+    fn child_process() {
+        let Some(args) = std::env::var_os(CHILD) else {
+            return;
+        };
+        let args: Vec<PathBuf> = std::env::split_paths(&args).collect();
+        let (source, target) = (&args[0], &args[1]);
+        if let [_, _, ready, go] = &args[..] {
+            let dir = target.parent().unwrap();
+            let _lock = lock(dir).unwrap();
+            fs::write(ready, "").unwrap();
+            wait_for(go);
+            locked_sync(source, target, dir, &dir.join(RECORD)).unwrap();
+        } else {
+            sync(source, target).unwrap();
+        }
+    }
+
+    #[test]
+    fn waits_for_another_process_updating_the_same_cli() {
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
+        let newer = dir.path().join("newer");
+        cli(&newer, "0.1.59");
+        let (ready, go) = (dir.path().join("ready"), dir.path().join("go"));
+        let mut other = child(&[&newer, &target, &ready, &go]);
+        wait_for(&ready);
+        // The other process holds the lock: this sync waits for it rather
+        // than act on a record it may be changing.
+        let waiting = thread::spawn({
+            let target = target.clone();
+            move || sync(&source, &target).unwrap()
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        fs::write(&go, "").unwrap();
+        assert!(other.wait().unwrap().success());
+        // It then finds the other process's newer CLI and leaves both it
+        // and the record that names it as they are.
+        assert_eq!(waiting.join().unwrap(), Sync::Current);
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&newer).unwrap());
+        assert_eq!(
+            fs::read_to_string(target.with_file_name(RECORD)).unwrap(),
+            format!("{} 0.1.59\n", digest(&target).unwrap())
+        );
+    }
+
+    #[test]
+    fn processes_syncing_together_leave_a_record_of_the_installed_cli() {
+        for _ in 0..3 {
+            let (dir, _source, target) = setup("0.1.57", "0.1.58");
+            let sources: Vec<PathBuf> = (58..62)
+                .map(|patch| {
+                    let source = dir.path().join(format!("bundled-{patch}"));
+                    cli(&source, &format!("0.1.{patch}"));
+                    source
+                })
+                .collect();
+            let children: Vec<_> = sources
+                .iter()
+                .map(|source| child(&[source, &target]))
+                .collect();
+            for mut process in children {
+                assert!(process.wait().unwrap().success());
+            }
+            // Whichever order they ran in, the newest build won and the
+            // record names exactly the file in place.
+            assert_eq!(fs::read(&target).unwrap(), fs::read(&sources[3]).unwrap());
+            assert_eq!(
+                fs::read_to_string(target.with_file_name(RECORD)).unwrap(),
+                format!("{} 0.1.61\n", digest(&target).unwrap())
+            );
+        }
     }
 
     #[test]
