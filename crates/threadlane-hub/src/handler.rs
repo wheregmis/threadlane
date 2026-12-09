@@ -17,8 +17,8 @@ use threadlane_core::ids::{DecisionId, LaneId, ProjectId};
 use threadlane_core::memory::INSTRUCTIONS_BUDGET;
 use threadlane_core::model::{
     Agent, Answered, BackendKind, Binding, Decision, DecisionAnswer, DecisionOption,
-    DecisionStatus, EventKind, Inserted, Mode, NewAgent, NewBinding, NewEvent, NewProject,
-    NewRepository, NewStandingRule, Project, StandingRule, Trust,
+    DecisionStatus, EventKind, Inserted, MachineStatus, Mode, NewAgent, NewBinding, NewEvent,
+    NewProject, NewRepository, NewStandingRule, Project, StandingRule, Trust,
 };
 use threadlane_core::runtime::{WakeTarget, Waker};
 use threadlane_core::store::{
@@ -714,6 +714,28 @@ impl HubApi for ClientApi {
                     skills,
                     unavailable,
                 })
+            }
+            OrgRequest::WorkerSkills { project } => {
+                let project = self.project_named(project.as_deref()).await?;
+                let now = self.core.inner.clock.now();
+                let workers = db
+                    .eligible_machines(project.id)
+                    .await
+                    .map_err(api_error)?
+                    .into_iter()
+                    .map(|machine| {
+                        threadlane_core::worker_skills::WorkerSkills::from_report(
+                            machine.id,
+                            machine.name,
+                            machine.is_hub,
+                            machine.status == MachineStatus::Online,
+                            machine.last_seen,
+                            &machine.capabilities,
+                            now,
+                        )
+                    })
+                    .collect();
+                Ok(OrgReply::WorkerSkills { workers })
             }
             OrgRequest::Models => {
                 let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());

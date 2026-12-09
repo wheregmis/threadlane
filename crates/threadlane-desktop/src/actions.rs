@@ -169,6 +169,53 @@ impl Desktop {
         );
     }
 
+    /// Asks the hub which workers of each project the open edit view shows
+    /// can resolve skills (#882). Read-only: it starts no run.
+    pub(crate) fn load_worker_skills(
+        &mut self,
+        space: String,
+        agent: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self
+            .state
+            .agent_edit()
+            .filter(|e| e.space == space && e.agent == agent)
+        else {
+            return;
+        };
+        let projects: Vec<Option<String>> = edit
+            .worker_skills
+            .iter()
+            .map(|p| p.project.clone())
+            .collect();
+        for project in projects {
+            let core = Arc::clone(&self.core);
+            let (space, agent) = (space.clone(), agent.clone());
+            self.run(
+                async move {
+                    let result = core
+                        .read()
+                        .await
+                        .worker_skills(Some(&space), project.as_deref())
+                        .await
+                        .map_err(|e| describe(&e));
+                    (space, agent, project, result)
+                },
+                |this, (space, agent, project, result), _| {
+                    if let Some(edit) = this
+                        .state
+                        .agent_edit_mut()
+                        .filter(|e| e.space == space && e.agent == agent)
+                    {
+                        edit.set_worker_skills(project.as_deref(), result);
+                    }
+                },
+                cx,
+            );
+        }
+    }
+
     /// Creates the agent the "+ New agent" form describes in `space`.
     pub(crate) fn create_agent(&mut self, space: String, cx: &mut Context<Self>) {
         let name = self.agent_name.read(cx).value().trim().to_owned();

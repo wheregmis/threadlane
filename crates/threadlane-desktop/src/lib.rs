@@ -55,7 +55,9 @@ mod skills;
 mod tasks;
 mod timeline;
 
-pub use agent_edit::{AgentBinding, AgentEdit, AgentFields, backend_summary};
+pub use agent_edit::{
+    AgentBinding, AgentEdit, AgentFields, ProjectWorkers, WorkerLine, backend_summary,
+};
 pub use clock::{When, duration, elapsed_seconds, format_count, format_usd, parse_iso_utc};
 pub use composer::{
     Destination, Draft, Outgoing, ReplyQuote, SEND_HOLD_SECONDS, SendRequest, sends_on_enter,
