@@ -344,3 +344,45 @@ fn waits_for_an_app_updating_the_same_cli() {
     );
     assert!(release.bin().join(".threadlane.sha256").exists());
 }
+
+#[test]
+fn concurrent_macos_installs_into_other_folders_list_both() {
+    use threadlane_updater::cli::DIRS;
+
+    let release = Release::macos();
+    // Each move of a new list into place stalls, so without the shared
+    // lock both installs read the empty list and the later move drops the
+    // earlier one's folder.
+    write_executable(
+        &release.fakes().join("mv"),
+        "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in */cli-dirs) sleep 1 ;; esac\n\
+         exec /bin/mv \"$@\"\n",
+    );
+    let other = release.dir.path().join("other-bin");
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| release.install_into(Some(&release.bin())));
+        let second = scope.spawn(|| release.install_into(Some(&other)));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    for out in [&first, &second] {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let listed = fs::read_to_string(release.home().join(DIRS)).unwrap();
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap().display().to_string();
+    let mut lines: Vec<&str> = listed.lines().collect();
+    lines.sort_unstable();
+    let mut want = vec![canonical(&release.bin()), canonical(&other)];
+    want.sort_unstable();
+    assert_eq!(lines, want);
+    // No staging file is left behind.
+    let leftovers: Vec<_> = fs::read_dir(release.home().join(DIRS).parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "cli-dirs" && name != "cli-dirs.lock")
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

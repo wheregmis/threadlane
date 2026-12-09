@@ -60,17 +60,19 @@ mkdir -p "$tmp/x"
 if [ "$ext" = zip ]; then unzip -q "$tmp/$asset" -d "$tmp/x"; else tar -xzf "$tmp/$asset" -C "$tmp/x"; fi
 
 mkdir -p "$BIN_DIR"
-# Takes the lock the app holds while it updates this folder's CLI, so the
-# app never acts on a CLI and record this script is between writing. The
-# lock (flock) is on fd 9's open file and lasts until this script exits.
-if [ -f "$tmp/x/threadlane" ]; then
-  exec 9>>"$BIN_DIR/.threadlane.lock" || die "cannot open $BIN_DIR/.threadlane.lock"
-  if command -v flock >/dev/null 2>&1; then flock 9 || die "cannot lock $BIN_DIR"
+# hold FD FILE: takes an exclusive flock on FILE through fd FD, held until
+# this script exits, waiting for whoever holds it.
+hold() {
+  eval "exec $1>>\"\$2\"" || die "cannot open $2"
+  if command -v flock >/dev/null 2>&1; then flock "$1" || die "cannot lock $2"
   elif command -v perl >/dev/null 2>&1; then
-    perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or die $!; flock($f, LOCK_EX) or die $!' \
-      || die "cannot lock $BIN_DIR"
-  else die "flock or perl is required to lock $BIN_DIR"; fi
-fi
+    perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!' "$1" \
+      || die "cannot lock $2"
+  else die "flock or perl is required to lock $2"; fi
+}
+# Takes the lock the app holds while it updates this folder's CLI, so the
+# app never acts on a CLI and record this script is between writing.
+if [ -f "$tmp/x/threadlane" ]; then hold 9 "$BIN_DIR/.threadlane.lock"; fi
 # Move into place with a rename so a running hub keeps its old inode until restarted.
 for f in threadlane threadlane-hub threadlane-desktop; do
   [ -f "$tmp/x/$f" ] || continue
@@ -120,9 +122,14 @@ if [ "$platform" = macos-arm64 ] && [ -f "$tmp/x/threadlane" ]; then
     *) die "cannot resolve $BIN_DIR" ;;
   esac
   mkdir -p "${dirs%/*}" || die "cannot list $BIN_DIR for the app"
+  # Installs into other bin folders share this list: one at a time reads,
+  # extends and replaces it, each from its own staging file.
+  hold 8 "$dirs.lock"
   if [ ! -e "$dirs" ] || ! grep -Fxq -- "$bin_abs" "$dirs"; then
-    { { [ ! -e "$dirs" ] || cat "$dirs"; } > "$dirs.new" && printf '%s\n' "$bin_abs" >> "$dirs.new" && mv -f "$dirs.new" "$dirs"; } \
-      || { rm -f "$dirs.new"; die "cannot list $BIN_DIR for the app"; }
+    new=$(mktemp "$dirs.XXXXXX") || die "cannot list $BIN_DIR for the app"
+    { { [ ! -e "$dirs" ] || cat "$dirs"; } > "$new" && printf '%s\n' "$bin_abs" >> "$new" \
+        && chmod 644 "$new" && mv -f "$new" "$dirs"; } \
+      || { rm -f "$new"; die "cannot list $BIN_DIR for the app"; }
   fi
 fi
 

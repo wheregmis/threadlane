@@ -7,13 +7,15 @@
 //! SHA-256 of the release's CLI, that release's version and which file it
 //! wrote (device and inode). [sync] replaces the CLI only while it is still
 //! that very file with those bytes, so a CLI you built, linked or installed
-//! another way, even a byte-identical copy of a release, is never touched. It never
-//! downgrades: a CLI whose version neither the record nor the CLI itself
-//! can tell is left as it is. It swaps the file with a rename, so a
+//! another way, even a byte-identical copy of a release, is never touched.
+//! It never downgrades: a CLI whose version the record does not give is
+//! left as it is. It swaps the file with a rename, so a
 //! `threadlane` still running keeps its old file and is never stopped.
-//! A CLI an installer from before the record wrote is adopted only when it
-//! is byte for byte the CLI its release published, as checked against that
-//! release's signed manifest ([sync_with]).
+//! The installed CLI is never run: whether it is ours and which version it
+//! is come only from the record and the file's bytes and identity.
+//! A CLI an installer from before the record wrote has nothing that shows
+//! who put it there, so it is left as it is ([Sync::EarlierInstall]) until
+//! the user runs `install.sh` again, which records it.
 //! App processes syncing the same folder take turns on an OS lock on its
 //! [LOCK] file, held from the first read of the record to the last write.
 
@@ -47,15 +49,16 @@ pub enum Sync {
     Updated { from: Version, to: Version },
     /// Already on this build or a newer one.
     Current,
-    /// Ours, but neither the record nor the CLI says which version it is,
-    /// so it is left as it is rather than risk a downgrade.
+    /// Ours, but the record does not say which version it is, so it is
+    /// left as it is rather than risk a downgrade.
     UnknownVersion,
     /// No CLI there.
     Missing,
-    /// Looks like an earlier installer's, but whether its release published
-    /// it could not be checked, for the reason given: left as it is, and
-    /// checked again next time.
-    Unverified(String),
+    /// No record, but `threadlane-hub` beside it, the way an installer
+    /// from before the record left it. Nothing shows a Threadlane installer
+    /// wrote this CLI, so it is left as it is, never run, until the user
+    /// runs `install.sh` again.
+    EarlierInstall,
     /// A CLI a Threadlane installer did not write, or one changed since:
     /// left as it is, for the reason given.
     NotOurs(&'static str),
@@ -96,26 +99,10 @@ pub fn installed_targets() -> Vec<PathBuf> {
     )
 }
 
-/// Says the SHA-256 of the CLI that Threadlane release `version` published
-/// for this platform, `None` when it published none, or why it could not
-/// tell. [sync_with] asks it only about a CLI an installer from before
-/// [RECORD] wrote.
-pub type Official<'a> = &'a dyn Fn(&Version) -> Result<Option<String>>;
-
 /// Brings the CLI at `target` to the build of `source`, when a Threadlane
 /// installer recorded `target` and it is older. A CLI no installer
-/// recorded is left alone; see [sync_with] for one an installer from before
-/// [RECORD] wrote.
+/// recorded is left alone, and the installed CLI is never run.
 pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
-    sync_with(source, target, &|_| Ok(None))
-}
-
-/// [sync], and for a CLI in the layout an installer from before [RECORD]
-/// leaves (no record, `threadlane-hub` beside it): adopts it first when it
-/// is byte for byte the CLI that `official` says the release it reports
-/// published, by recording it as that release's. Otherwise it stays
-/// unrecorded and is left alone.
-pub fn sync_with(source: &Path, target: &Path, official: Official) -> Result<Sync> {
     // Checked before the lock, so no lock file is ever made in a folder no
     // Threadlane installer recorded a CLI in.
     if let Some(skip) = not_ours(target)? {
@@ -124,10 +111,7 @@ pub fn sync_with(source: &Path, target: &Path, official: Official) -> Result<Syn
     let record = record_path(target)?;
     match fs::symlink_metadata(&record) {
         Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound && earlier_install(target) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Sync::NotOurs(UNRECORDED));
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(unrecorded(target)),
         Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     }
     let dir = target.parent().context("The CLI has no folder")?;
@@ -135,26 +119,62 @@ pub fn sync_with(source: &Path, target: &Path, official: Official) -> Result<Syn
     // every app process syncing this folder, so no sync acts on a record
     // another one is changing.
     let _lock = lock(dir)?;
-    locked_sync(source, target, dir, &record, official)
+    locked_sync(source, target, dir, &record)
+}
+
+/// Whether [sync] would consider replacing the CLI at `target` with a
+/// build of version `to`: a Threadlane installer recorded this very file,
+/// and its recorded version is older than `to` or not given. Reads only
+/// the record and the file, without the lock, so it is a hint for whether
+/// a source is worth fetching; [sync] decides afresh.
+pub fn may_update(target: &Path, to: &Version) -> Result<bool> {
+    if not_ours(target)?.is_some() {
+        return Ok(false);
+    }
+    let recorded = match fs::read_to_string(record_path(target)?) {
+        Ok(recorded) => recorded,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
+    };
+    let Some(installed) = print(target)? else {
+        return Ok(false);
+    };
+    Ok(recorded
+        .lines()
+        .find_map(|line| entry(line, &installed))
+        .is_some_and(|version| Version::parse(version).map_or(true, |from| from < *to)))
 }
 
 const UNRECORDED: &str = "no Threadlane installer recorded it";
 
+/// Whether `target` is a regular file with no [RECORD] beside it, left the
+/// way an installer from before the record left a CLI ([Sync::EarlierInstall]).
+pub fn earlier_install(target: &Path) -> bool {
+    let regular = fs::symlink_metadata(target).is_ok_and(|metadata| metadata.file_type().is_file());
+    let unrecorded = record_path(target).is_ok_and(|record| {
+        fs::symlink_metadata(record).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    });
+    regular && unrecorded && hub_beside(target)
+}
+
+/// What an unrecorded CLI at `target` is.
+fn unrecorded(target: &Path) -> Sync {
+    if hub_beside(target) {
+        Sync::EarlierInstall
+    } else {
+        Sync::NotOurs(UNRECORDED)
+    }
+}
+
 /// Whether the folder of `target`, which has no [RECORD], looks the way an
 /// installer from before the record left it: `threadlane-hub` beside the CLI.
-fn earlier_install(target: &Path) -> bool {
+fn hub_beside(target: &Path) -> bool {
     fs::symlink_metadata(target.with_file_name("threadlane-hub"))
         .is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
-/// [sync_with], with the install folder's [LOCK] held.
-fn locked_sync(
-    source: &Path,
-    target: &Path,
-    dir: &Path,
-    record: &Path,
-    official: Official,
-) -> Result<Sync> {
+/// [sync], with the install folder's [LOCK] held.
+fn locked_sync(source: &Path, target: &Path, dir: &Path, record: &Path) -> Result<Sync> {
     // Read afresh: another process may have changed it while this one
     // waited for the lock.
     if let Some(skip) = not_ours(target)? {
@@ -162,53 +182,10 @@ fn locked_sync(
     }
     let recorded = match fs::read_to_string(record) {
         Ok(recorded) => recorded,
-        Err(error) if error.kind() == ErrorKind::NotFound && earlier_install(target) => {
-            return adopt(source, target, dir, record, official);
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Sync::NotOurs(UNRECORDED));
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(unrecorded(target)),
         Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     };
     recorded_sync(source, target, dir, record, &recorded)
-}
-
-/// For an unrecorded CLI in an earlier installer's layout: records it as
-/// the release it reports, if it is byte for byte the CLI `official` says
-/// that release published, then syncs it. The CLI is run only to ask its
-/// version, and only once it is known to be older than the bundled one is
-/// its release checked, so a current install costs no download.
-fn adopt(
-    source: &Path,
-    target: &Path,
-    dir: &Path,
-    record: &Path,
-    official: Official,
-) -> Result<Sync> {
-    let Some(installed) = print(target)? else {
-        return Ok(Sync::NotOurs("it changed while it was being read"));
-    };
-    let Some(from) = version(target) else {
-        return Ok(Sync::NotOurs(UNRECORDED));
-    };
-    let bundled = version(source).context("The bundled threadlane CLI reports no version")?;
-    if from >= bundled {
-        return Ok(Sync::Current);
-    }
-    let published = match official(&from) {
-        Ok(Some(hash)) => hash,
-        Ok(None) => return Ok(Sync::NotOurs("its release published no CLI")),
-        Err(error) => return Ok(Sync::Unverified(format!("{error:#}"))),
-    };
-    if published != installed.hash {
-        return Ok(Sync::NotOurs("it is not the CLI its release published"));
-    }
-    if !still_ours(target, &installed)? {
-        return Ok(Sync::NotOurs("it changed while it was being read"));
-    }
-    write_record(dir, record, &[(&installed, &from)])?;
-    let line = format!("{} {from} {}\n", installed.hash, installed.id);
-    recorded_sync(source, target, dir, record, &line)
 }
 
 /// [locked_sync] for a CLI whose folder's record reads `recorded`.
@@ -229,9 +206,9 @@ fn recorded_sync(
             "it changed since a Threadlane installer wrote it",
         ));
     };
-    // The record's version is tied to these exact bytes; a record without
-    // one falls back to asking the CLI.
-    let Some(from) = Version::parse(entry).ok().or_else(|| version(target)) else {
+    // The record's version is tied to these exact bytes. The installed CLI
+    // is never run to ask it, so a record without one leaves it as it is.
+    let Ok(from) = Version::parse(entry) else {
         return Ok(Sync::UnknownVersion);
     };
     // A first look at the bundled CLI, so an app already on the installed
@@ -444,7 +421,8 @@ fn record_path(target: &Path) -> Result<PathBuf> {
 }
 
 /// The SHA-256 of the file at `path`.
-pub(crate) fn digest(path: &Path) -> Result<String> {
+#[cfg(test)]
+fn digest(path: &Path) -> Result<String> {
     digest_file(&mut File::open(path)?)
 }
 
@@ -630,14 +608,27 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
     }
 
+    /// A CLI that leaves `ran` behind whenever it is run, saying `version`.
+    fn watched_cli(path: &Path, version: &str, ran: &Path) {
+        write_executable(
+            path,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho 'threadlane {version}'\n",
+                ran.display()
+            ),
+        );
+    }
+
     #[test]
-    fn falls_back_to_asking_a_cli_recorded_without_a_version() {
-        let (_dir, source, target) = setup("0.1.57", "0.1.58");
+    fn never_runs_a_cli_recorded_without_a_version() {
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
+        let ran = dir.path().join("ran");
+        watched_cli(&target, "0.1.57", &ran);
         fs::write(target.with_file_name(RECORD), record_line(&target, "-")).unwrap();
-        assert!(matches!(
-            sync(&source, &target).unwrap(),
-            Sync::Updated { .. }
-        ));
+        let before = fs::read(&target).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::UnknownVersion);
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert!(!ran.exists(), "the installed CLI was run");
     }
 
     #[test]
@@ -860,13 +851,40 @@ mod tests {
     }
 
     #[test]
-    fn checks_an_earlier_install_only_when_it_is_older() {
-        let (_dir, source, target) = setup("0.1.58", "0.1.58");
+    fn leaves_an_earlier_install_without_running_it() {
+        // An older installer's layout, with no record: the CLI could be the
+        // release's or anyone's, and a genuine hub beside it proves nothing.
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
         fs::remove_file(target.with_file_name(RECORD)).unwrap();
-        cli(&target.with_file_name("threadlane-hub"), "0.1.58");
-        let asked = |_: &Version| -> Result<Option<String>> { panic!("asked") };
-        assert_eq!(sync_with(&source, &target, &asked).unwrap(), Sync::Current);
+        cli(&target.with_file_name("threadlane-hub"), "0.1.57");
+        let ran = dir.path().join("ran");
+        watched_cli(&target, "0.1.57", &ran);
+        let before = fs::read(&target).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::EarlierInstall);
+        assert!(!may_update(&target, &Version::new(0, 1, 58)).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert!(!ran.exists(), "the unrecorded CLI was run");
         assert!(!target.with_file_name(RECORD).exists());
+        assert!(!target.with_file_name(LOCK).exists());
+    }
+
+    #[test]
+    fn leaves_an_unrecorded_byte_identical_copy_of_a_release_cli() {
+        // Byte for byte a published CLI (here, the one the app bundles at
+        // an older version), put there by another tool with no record.
+        let (dir, source, target) = setup("0.1.57", "0.1.58");
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        cli(&target.with_file_name("threadlane-hub"), "0.1.57");
+        let release = dir.path().join("release");
+        cli(&release, "0.1.57");
+        fs::copy(&release, &target).unwrap();
+        let before = fs::read(&target).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::EarlierInstall);
+        assert_eq!(fs::read(&target).unwrap(), before);
+        // Without a hub beside it, it is simply not ours.
+        fs::remove_file(target.with_file_name("threadlane-hub")).unwrap();
+        assert_eq!(sync(&source, &target).unwrap(), Sync::NotOurs(UNRECORDED));
+        assert_eq!(fs::read(&target).unwrap(), before);
     }
 
     #[test]
@@ -877,11 +895,28 @@ mod tests {
         let real = dir.path().join("real");
         fs::rename(&target, &real).unwrap();
         std::os::unix::fs::symlink(&real, &target).unwrap();
-        let published = digest(&real).unwrap();
         assert_eq!(
-            sync_with(&source, &target, &|_| Ok(Some(published.clone()))).unwrap(),
+            sync(&source, &target).unwrap(),
             Sync::NotOurs("it is a symbolic link")
         );
+    }
+
+    #[test]
+    fn says_whether_a_recorded_cli_may_need_a_newer_build() {
+        let (dir, _source, target) = setup("0.1.57", "0.1.58");
+        let ran = dir.path().join("ran");
+        assert!(may_update(&target, &Version::new(0, 1, 58)).unwrap());
+        assert!(!may_update(&target, &Version::new(0, 1, 57)).unwrap());
+        assert!(!may_update(&target, &Version::new(0, 1, 56)).unwrap());
+        // Recorded without a version: worth a look, and [sync] decides.
+        fs::write(target.with_file_name(RECORD), record_line(&target, "-")).unwrap();
+        assert!(may_update(&target, &Version::new(0, 1, 58)).unwrap());
+        // Changed since it was recorded, or never recorded: no.
+        watched_cli(&target, "0.1.40", &ran);
+        assert!(!may_update(&target, &Version::new(0, 1, 58)).unwrap());
+        fs::remove_file(target.with_file_name(RECORD)).unwrap();
+        assert!(!may_update(&target, &Version::new(0, 1, 58)).unwrap());
+        assert!(!ran.exists());
     }
 
     #[test]
@@ -957,7 +992,7 @@ mod tests {
             let _lock = lock(dir).unwrap();
             fs::write(ready, "").unwrap();
             wait_for(go);
-            locked_sync(source, target, dir, &dir.join(RECORD), &|_| Ok(None)).unwrap();
+            locked_sync(source, target, dir, &dir.join(RECORD)).unwrap();
         } else {
             sync(source, target).unwrap();
         }
