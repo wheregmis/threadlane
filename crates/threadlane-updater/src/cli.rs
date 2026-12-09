@@ -100,6 +100,48 @@ pub fn installed_targets() -> Vec<PathBuf> {
     )
 }
 
+/// Lists `dir`, the folder of a CLI the user chose to have the app keep
+/// on its build, in the [DIRS] file under `home`, as `install.sh` on macOS
+/// lists the folders it installs into, so later app updates find it. Each
+/// folder is listed once, by its resolved path. Installers and app
+/// processes extending the list take turns on the OS lock on its `.lock`
+/// file, as `install.sh` does, and it is replaced in one rename.
+pub fn register(home: &Path, dir: &Path) -> Result<()> {
+    let dir = fs::canonicalize(dir).context("Cannot resolve the threadlane CLI's folder")?;
+    let line = dir.to_str().filter(|line| !line.contains('\n')).context(
+        "Cannot list the threadlane CLI's folder: its path cannot be written as one line",
+    )?;
+    let list = home.join(DIRS);
+    let parent = list.parent().context("The folder list has no folder")?;
+    fs::create_dir_all(parent).context("Cannot list the threadlane CLI's folder")?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(list.with_file_name("cli-dirs.lock"))
+        .context("Cannot open the folder list's lock")?;
+    lock.lock().context("Cannot lock the folder list")?;
+    let listed = match fs::read_to_string(&list) {
+        Ok(listed) => listed,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("Cannot read the folder list"),
+    };
+    if listed.lines().any(|listed| listed == line) {
+        return Ok(());
+    }
+    let mut text = listed;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+    text.push('\n');
+    let staged = Staged(staging_path(parent, "cli-dirs"));
+    fs::write(&staged.0, text)?;
+    fs::set_permissions(&staged.0, Permissions::from_mode(0o644))?;
+    File::open(&staged.0)?.sync_all()?;
+    fs::rename(&staged.0, &list).context("Cannot list the threadlane CLI's folder")?;
+    sync_dir(parent)
+}
+
 /// Brings the CLI at `target` to the build of `source`, when a Threadlane
 /// installer recorded `target` and it is older. A CLI no installer
 /// recorded is left alone, and the installed CLI is never run.
@@ -1349,6 +1391,41 @@ mod tests {
         assert_eq!(
             targets(home, ""),
             [PathBuf::from("/Users/a/.local/bin/threadlane")]
+        );
+    }
+
+    #[test]
+    fn registers_a_chosen_folder_once_beside_the_installers_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let custom = dir.path().join("opt/bin");
+        fs::create_dir_all(&custom).unwrap();
+        let list = home.join(DIRS);
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        // An installer listed another folder, without a final line break.
+        fs::write(&list, "/srv/tl/bin").unwrap();
+        // Chosen through a path with `..`: listed by its resolved path.
+        register(&home, &custom.join("../bin")).unwrap();
+        register(&home, &custom).unwrap();
+        let resolved = fs::canonicalize(&custom).unwrap();
+        assert_eq!(
+            fs::read_to_string(&list).unwrap(),
+            format!("/srv/tl/bin\n{}\n", resolved.display())
+        );
+        assert_eq!(
+            targets(&home, &fs::read_to_string(&list).unwrap()),
+            [
+                home.join(".local/bin").join(CLI),
+                PathBuf::from("/srv/tl/bin").join(CLI),
+                resolved.join(CLI),
+            ]
+        );
+        // A first registration makes the list.
+        let fresh = dir.path().join("fresh");
+        register(&fresh, &custom).unwrap();
+        assert_eq!(
+            fs::read_to_string(fresh.join(DIRS)).unwrap(),
+            format!("{}\n", resolved.display())
         );
     }
 

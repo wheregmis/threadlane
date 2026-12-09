@@ -216,7 +216,7 @@ pub(crate) fn match_cli() -> CliMatch {
 }
 
 /// [match_cli] from `bundled` into each of `targets`.
-fn sync_clis(bundled: &Path, targets: &[PathBuf]) -> CliMatch {
+pub(crate) fn sync_clis(bundled: &Path, targets: &[PathBuf]) -> CliMatch {
     let regular = fs::symlink_metadata(bundled).is_ok_and(|metadata| metadata.is_file());
     if !regular {
         return (Vec::new(), Vec::new());
@@ -254,23 +254,70 @@ pub(crate) fn repair_cli(earlier: &cli::Earlier) -> Result<String, String> {
             .ok()
             .and_then(|exe| bundled_cli(&exe))
             .ok_or("This app has no threadlane CLI in its bundle.")?;
-        if !cli::installed_targets()
-            .iter()
-            .any(|listed| listed == target)
-        {
-            return Err(format!(
-                "{} is not where install.sh puts the threadlane CLI.",
-                target.display()
-            ));
-        }
         let current =
             semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?;
-        threadlane_updater::repair_cli_from(&bundled, earlier, &current)
+        let repaired = threadlane_updater::repair_cli_from(&bundled, earlier, &current)
+            .map_err(|error| format!("{error:#}"))?;
+        // One in a folder you chose, which an installer from before the
+        // folder list did not list, is listed now that it proved ours, so
+        // later updates bring it along.
+        if let (Some(home), cli::Sync::Updated { .. } | cli::Sync::Current) = (home(), &repaired) {
+            keep_listed(&home, target)?;
+        }
+        Ok(repaired)
     } else {
-        threadlane_updater::repair_cli_beside_desktop(earlier)
-    }
-    .map_err(|error| format!("{error:#}"))?;
+        threadlane_updater::repair_cli_beside_desktop(earlier).map_err(|error| format!("{error:#}"))
+    }?;
     repair_notice(target, repaired)
+}
+
+/// This user's home folder.
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Lists the folder of the CLI at `target` in [cli::DIRS] under `home`,
+/// unless the app already looks there.
+fn keep_listed(home: &Path, target: &Path) -> Result<(), String> {
+    let listed = fs::read_to_string(home.join(cli::DIRS)).unwrap_or_default();
+    if cli::targets(home, &listed)
+        .iter()
+        .any(|known| known == target)
+    {
+        return Ok(());
+    }
+    let dir = target.parent().ok_or("The threadlane CLI has no folder.")?;
+    cli::register(home, dir).map_err(|error| format!("{error:#}"))
+}
+
+/// The CLI an older installer left in `dir`, a folder you chose in App
+/// Settings because the app did not find it there: one an installer from
+/// before the folder list put in a custom `THREADLANE_BIN_DIR`. It is only
+/// read here, never run; [repair_cli] then checks it against the signed
+/// releases as it does any other.
+pub(crate) fn earlier_cli_in(dir: &Path) -> Result<cli::Earlier, String> {
+    let target = dir.join(cli::CLI);
+    let shown = target.display();
+    if let Some(earlier) = cli::earlier_install(&target).map_err(|error| format!("{error:#}"))? {
+        return Ok(earlier);
+    }
+    Err(
+        match fs::symlink_metadata(&target).map(|metadata| metadata.file_type()) {
+            Err(_) => format!("There is no threadlane CLI in {}.", dir.display()),
+            Ok(kind) if kind.is_symlink() => format!(
+                "{shown} is a symbolic link, so this app leaves it as it is. Update the CLI it links to the way you installed it."
+            ),
+            Ok(_) if dir.join(cli::RECORD).exists() => format!(
+                "The threadlane CLI at {shown} was put there by a newer installer. Run install.sh with THREADLANE_BIN_DIR={} again once to have this app keep it on its build.",
+                dir.display()
+            ),
+            Ok(_) => format!(
+                "The threadlane CLI at {shown} has no threadlane-hub beside it, so it was not put there by install.sh. This app leaves it as it is."
+            ),
+        },
+    )
 }
 
 /// What [repair_cli] did to the CLI at `target`.
@@ -668,6 +715,97 @@ mod tests {
         assert_eq!(fs::read(&targets[0]).unwrap(), fs::read(&bundled).unwrap());
         let (notices, listed) = sync_clis(&bundled, &targets);
         assert!(listed.is_empty() && notices.is_empty(), "{notices:?}");
+    }
+
+    #[test]
+    fn a_cli_in_a_custom_folder_no_installer_listed_is_found_once_chosen() {
+        use threadlane_testkit::script::write_executable;
+        let cli = |path: &Path, version: &str| {
+            write_executable(path, &format!("#!/bin/sh\necho 'threadlane {version}'\n"));
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let bundled = dir.path().join("bundled");
+        cli(&bundled, "0.1.58");
+        // install.sh from before the folder list, with THREADLANE_BIN_DIR:
+        // CLI and hub in a custom folder, no record, nothing listed.
+        let custom = dir.path().join("opt/bin");
+        fs::create_dir_all(&custom).unwrap();
+        let target = custom.join(cli::CLI);
+        cli(&target, "0.1.57");
+        cli(&custom.join(HUB), "0.1.57");
+        let listed = || fs::read_to_string(home.join(cli::DIRS)).unwrap_or_default();
+        assert!(!cli::targets(&home, &listed()).contains(&target));
+
+        // Chosen in App Settings, it is offered for an update.
+        let earlier = earlier_cli_in(&custom).unwrap();
+        assert_eq!(earlier.path(), target);
+        let release = dir.path().join("release");
+        fs::copy(&target, &release).unwrap();
+        let published = |version: &semver::Version| {
+            if *version == semver::Version::new(0, 1, 57) {
+                cli::published_digest(&release)
+            } else {
+                Ok(None)
+            }
+        };
+        let repaired = cli::repair(
+            &bundled,
+            &earlier,
+            &semver::Version::new(0, 1, 58),
+            &published,
+        )
+        .unwrap();
+        assert!(matches!(repaired, cli::Sync::Updated { .. }));
+        keep_listed(&home, &target).unwrap();
+        keep_listed(&home, &target).unwrap();
+        assert_eq!(listed().lines().count(), 1);
+
+        // Now listed and recorded, the next update brings it along.
+        let targets = cli::targets(&home, &listed());
+        let resolved = fs::canonicalize(&custom).unwrap().join(cli::CLI);
+        assert!(targets.contains(&resolved), "{targets:?}");
+        let newer = dir.path().join("newer");
+        cli(&newer, "0.1.59");
+        let (notices, _) = sync_clis(&newer, &targets);
+        assert!(
+            notices.iter().any(|notice| notice
+                .as_ref()
+                .is_ok_and(|text| text.contains("from 0.1.58 to 0.1.59"))),
+            "{notices:?}"
+        );
+
+        // Other folders are explained, not offered.
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(
+            earlier_cli_in(&empty)
+                .unwrap_err()
+                .contains("no threadlane CLI")
+        );
+        assert!(
+            earlier_cli_in(&custom)
+                .unwrap_err()
+                .contains("newer installer")
+        );
+        let own = dir.path().join("own");
+        fs::create_dir(&own).unwrap();
+        cli(&own.join(cli::CLI), "0.1.57");
+        assert!(
+            earlier_cli_in(&own)
+                .unwrap_err()
+                .contains("no threadlane-hub")
+        );
+        let linked = dir.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&target, linked.join(cli::CLI)).unwrap();
+        cli(&linked.join(HUB), "0.1.57");
+        assert!(
+            earlier_cli_in(&linked)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
     }
 
     #[test]

@@ -316,7 +316,11 @@ pub fn repair_cli_from(
 /// [repair_cli_beside_desktop] for build `current`, with packages from
 /// `fetch`. Nothing is fetched for a CLI that is not an older installer's.
 fn repair_cli(earlier: &cli::Earlier, current: &Version, fetch: Fetch) -> Result<cli::Sync> {
-    if cli::earlier_install(earlier.path())?.as_ref() != Some(earlier) {
+    // A repair that adopted the CLI and then failed to replace it left it
+    // recorded: asked again, it is synced as at a start. Any other file
+    // there is not fetched for.
+    let path = earlier.path();
+    if cli::earlier_install(path)?.as_ref() != Some(earlier) && !cli::may_update(path, current)? {
         return Ok(cli::Sync::NotOurs(cli::CHANGED_SINCE_ASKED));
     }
     let staging = tempfile::tempdir().context("Cannot stage the release package")?;
@@ -765,6 +769,39 @@ mod tests {
                 cli::Sync::NotOurs(cli::CHANGED_SINCE_ASKED)
             );
             assert_eq!(calls.get(), calls_before);
+        }
+
+        #[test]
+        fn a_repair_asked_again_after_adopting_the_cli_finishes_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed_earlier(&bin, "0.1.57");
+            let target = bin.join(cli::CLI);
+            let earlier = cli::earlier_install(&target).unwrap().unwrap();
+            // A first repair adopted it, as a record line for that very
+            // file, and then stopped before replacing it.
+            fs::write(bin.join(cli::RECORD), cli::record_line(&target, "0.1.57")).unwrap();
+            let (calls, fail) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+            let fetch = fetch_from(&calls, &fail);
+            let current = Version::new(0, 1, 58);
+            assert_eq!(
+                repair_cli(&earlier, &current, &fetch).unwrap(),
+                cli::Sync::Updated {
+                    from: Version::new(0, 1, 57),
+                    to: current.clone()
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(bin.join(cli::RECORD)).unwrap(),
+                cli::record_line(&target, "0.1.58")
+            );
+            // Asked again once it is current: nothing to fetch.
+            let before = calls.get();
+            assert_eq!(
+                repair_cli(&earlier, &current, &fetch).unwrap(),
+                cli::Sync::NotOurs(cli::CHANGED_SINCE_ASKED)
+            );
+            assert_eq!(calls.get(), before);
         }
 
         #[test]

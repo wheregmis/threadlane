@@ -11345,3 +11345,33 @@ mod live_cards {
         assert_eq!(carded, vec![vec![TaskId(1), TaskId(4)], Vec::new()]);
     }
 }
+
+#[test]
+fn results_reported_on_their_own_stay_shown_together() {
+    let mut state = AppState::default();
+    let hubs = state.report_beside(
+        None,
+        Activity::Failed("The hub of Work was not restarted.".to_owned()),
+    );
+    // The CLI sync finishes later and joins the hub's result.
+    let clis = state.report_beside(
+        Some(hubs),
+        Activity::Done("Updated the threadlane CLI.".to_owned()),
+    );
+    assert_eq!(
+        state.activity(),
+        Some(&Activity::Failed(
+            "The hub of Work was not restarted. Updated the threadlane CLI.".to_owned()
+        ))
+    );
+    assert_ne!(clis, hubs);
+    // Two successes stay a success.
+    let first = state.report_beside(None, Activity::Done("A.".to_owned()));
+    state.report_beside(Some(first), Activity::Done("B.".to_owned()));
+    assert_eq!(state.activity(), Some(&Activity::Done("A. B.".to_owned())));
+    // Once something else was reported, a result stands on its own.
+    let stale = state.activity_revision();
+    state.report(Activity::Working("Restarting the hub…".to_owned()));
+    state.report_beside(Some(stale), Activity::Done("C.".to_owned()));
+    assert_eq!(state.activity(), Some(&Activity::Done("C.".to_owned())));
+}

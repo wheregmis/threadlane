@@ -189,6 +189,72 @@ impl Desktop {
             .collect()
     }
 
+    /// On macOS, a button to point the app at a CLI an older installer put
+    /// in a custom `THREADLANE_BIN_DIR`, which the app cannot find itself.
+    pub(crate) fn cli_folder_control(&self, cx: &mut Context<Self>) -> Option<Div> {
+        cfg!(target_os = "macos").then(|| {
+            v_flex()
+                .gap(XS)
+                .child(meta(
+                    "Installed the threadlane CLI in another folder with an older install.sh? Choose that folder so updates keep it on this app's build.",
+                    cx,
+                ))
+                .child(
+                    div().child(
+                        button("choose-cli-folder")
+                            .outline()
+                            .label("Choose CLI folder…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_cli_folder(window, cx);
+                            })),
+                    ),
+                )
+        })
+    }
+
+    /// Asks for the folder of a CLI an older installer left and, when it
+    /// is one, asks to update it as [Self::cli_update_controls] does.
+    fn choose_cli_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let dir = match result {
+                    Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                        Some(dir) => dir,
+                        None => return,
+                    },
+                    Ok(Err(error)) => {
+                        this.state.report(Activity::Failed(error.to_string()));
+                        cx.notify();
+                        return;
+                    }
+                    _ => return,
+                };
+                match crate::local_hub::earlier_cli_in(&dir) {
+                    Ok(earlier) => {
+                        if !this
+                            .earlier_clis
+                            .iter()
+                            .any(|other| other.path() == earlier.path())
+                        {
+                            this.earlier_clis.push(earlier.clone());
+                        }
+                        this.confirm_action(Consequence::UpdateCli(earlier), window, cx);
+                    }
+                    Err(why) => this.state.report(Activity::Failed(why)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Updates the CLI an older installer left (`earlier`), once you
     /// confirmed, and says what was done.
     pub(crate) fn update_cli(&mut self, earlier: Earlier, cx: &mut Context<Self>) {
