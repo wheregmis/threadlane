@@ -1013,6 +1013,12 @@ impl Desktop {
                 self.state
                     .lead_polls_fast(space, project, now)
                     .hash(&mut hasher);
+                // A sent draft lingering for its message goes after DRAFT_LINGER.
+                let when = threadlane_desktop::When { now, ..self.when() };
+                self.state
+                    .lead_draft(space, project, &when)
+                    .is_some()
+                    .hash(&mut hasher);
             }
         }
         hasher.finish()

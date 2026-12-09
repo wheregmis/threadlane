@@ -813,12 +813,17 @@ impl Inner {
         let Some(text) = draft.take(tokio::time::Instant::now()) else {
             return;
         };
-        if let Err(error) = self
+        match self
             .link
             .reply_draft(&lane.lease(), assignment.run_id, &text)
             .await
         {
-            debug!(run = %assignment.run_id, %error, "could not stream the reply draft");
+            Ok(()) => draft.delivered(),
+            Err(error) => {
+                // Kept pending: the next event or a later delta sends it again.
+                draft.failed();
+                debug!(run = %assignment.run_id, %error, "could not stream the reply draft");
+            }
         }
     }
 

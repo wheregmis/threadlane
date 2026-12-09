@@ -244,6 +244,10 @@ fn take_draft(
                 return;
             };
             if held.ended_at.is_some() {
+                // Lingering for its message; a reconnect cannot tell, so drop it.
+                if drafted.snapshot {
+                    view.lead_draft = None;
+                }
                 return;
             }
             match drafted.last.get(&held.run_id) {

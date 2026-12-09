@@ -11125,8 +11125,8 @@ mod live_status {
         }
     }
 
-    fn reply_from(run: i64, text: &str) -> SpaceFeedItem {
-        let mut item = feed_item(40, OutboxKind::Message, json!({ "text": text }), 101_000);
+    fn reply_from(seq: i64, run: i64, text: &str) -> SpaceFeedItem {
+        let mut item = feed_item(seq, OutboxKind::Message, json!({ "text": text }), 101_000);
         item.message.run_id = Some(RunId(run));
         SpaceFeedItem {
             space: "work".to_owned(),
@@ -11178,9 +11178,9 @@ mod live_status {
             Some("The answer is 4.")
         );
         // A message from another run leaves it; its own replaces it.
-        state.receive(reply_from(9, "other"));
+        state.receive(reply_from(40, 9, "other"));
         assert!(state.lead_draft("work", "api", &at(101_000)).is_some());
-        state.receive(reply_from(1, "The answer is 4."));
+        state.receive(reply_from(41, 1, "The answer is 4."));
         assert_eq!(state.lead_draft("work", "api", &at(101_000)), None);
     }
 

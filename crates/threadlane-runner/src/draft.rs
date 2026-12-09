@@ -15,6 +15,9 @@ pub(crate) const DRAFT_INTERVAL: std::time::Duration = std::time::Duration::from
 pub(crate) struct ReplyDraft {
     text: String,
     sent: String,
+    /// What followers are known to have: `sent` before the last attempt,
+    /// restored when that attempt fails so it is sent again.
+    delivered: String,
     /// The text is a finished block; the next delta starts a new one.
     closed: bool,
     last_sent: Option<Instant>,
@@ -53,6 +56,16 @@ impl ReplyDraft {
     pub(crate) fn due(&self, now: Instant) -> Instant {
         self.last_sent
             .map_or(now, |sent| (sent + DRAFT_INTERVAL).max(now))
+    }
+
+    /// The last send failed: keep its text pending, to send again when due.
+    pub(crate) fn failed(&mut self) {
+        self.sent.clone_from(&self.delivered);
+    }
+
+    /// The last send reached the hub.
+    pub(crate) fn delivered(&mut self) {
+        self.delivered.clone_from(&self.sent);
     }
 
     /// The text to send now, if there is anything new; marks it sent.
@@ -102,5 +115,21 @@ mod tests {
         assert_eq!(draft.take(now), None);
         draft.delta("The answer");
         assert_eq!(draft.take(now).as_deref(), Some("The answer"));
+    }
+
+    #[test]
+    fn a_failed_withdrawal_stays_pending() {
+        let now = Instant::now();
+        let mut draft = ReplyDraft::default();
+        draft.delta("Let me check.");
+        draft.take(now);
+        draft.delivered();
+        draft.withdraw();
+        assert_eq!(draft.take(now).as_deref(), Some(""));
+        draft.failed();
+        assert!(draft.pending(), "sent again");
+        assert_eq!(draft.take(now).as_deref(), Some(""));
+        draft.delivered();
+        assert!(!draft.pending());
     }
 }

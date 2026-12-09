@@ -906,6 +906,7 @@ mod tests {
                 remove_builtin_tools: true,
                 wall_time_limit: Duration::from_secs(600),
                 max_turns: Some(40),
+                stream_text: false,
                 tools: Vec::new(),
             }
         );
