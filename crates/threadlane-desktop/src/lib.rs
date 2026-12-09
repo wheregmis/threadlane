@@ -804,9 +804,18 @@ pub struct Refresh {
     recorded: Vec<SpaceListing<u64>>,
     held: Vec<SpaceListing<Option<HeldResults>>>,
     tasks: Vec<(String, Result<Vec<TaskSummary>, ClientError>)>,
+    /// [`AppState::lead_polls`] when the refresh started, if known.
+    lead_polls: Option<u64>,
 }
 
 impl Refresh {
+    /// Marks the refresh as started when the app had taken `polls` lead
+    /// status reads ([`AppState::lead_polls`]), so a project's lead read
+    /// since then is not overwritten by this older answer.
+    pub fn started_after_lead_polls(&mut self, polls: u64) {
+        self.lead_polls = Some(polls);
+    }
+
     /// A refresh containing only pending decisions for `space`.
     #[must_use]
     pub fn with_decisions(space: impl Into<String>, decisions: Vec<Decision>) -> Self {
@@ -841,6 +850,7 @@ impl Refresh {
         self.recorded.extend(other.recorded);
         self.held.extend(other.held);
         self.tasks.extend(other.tasks);
+        self.lead_polls = self.lead_polls.or(other.lead_polls);
     }
 
     /// Whether this refresh supplied tasks and lead status for the named project.
@@ -1293,7 +1303,8 @@ pub struct ProjectView {
     /// Its standing rules, revoked ones included.
     pub rules: Vec<StandingRuleSummary>,
     lead_runs: Vec<LeadRun>,
-    /// How many lead status reads between refreshes it has taken.
+    /// [`AppState::lead_polls`] after its last lead status read between
+    /// refreshes; changes only when it takes one.
     lead_reads: u64,
 }
 
@@ -1367,6 +1378,9 @@ struct Loaded {
 pub struct AppState {
     spaces: Vec<Space>,
     checking_connections: bool,
+    /// How many lead status reads between refreshes answered, across all
+    /// projects; each project keeps the count after its own last read.
+    lead_polls: u64,
     machine_history: HashMap<String, Result<Vec<MachineRun>, String>>,
     queue: Vec<Queued>,
     decision_keys: decision_keys::DecisionKeys,
@@ -2437,6 +2451,7 @@ impl AppState {
             recorded,
             held,
             tasks,
+            lead_polls,
         } = refresh;
         let mut spaces = if partial {
             std::mem::take(&mut self.spaces)
@@ -2503,7 +2518,14 @@ impl AppState {
             }
         }
         for (name, lead) in leads {
-            if let Some(at) = find(&mut spaces, &name)
+            // A lead read that answered after this refresh started is newer.
+            let superseded = lead_polls.is_some_and(|started| {
+                self.projects
+                    .get(&(name.clone(), lead.project.clone()))
+                    .is_some_and(|view| view.lead_reads > started)
+            });
+            if !superseded
+                && let Some(at) = find(&mut spaces, &name)
                 && spaces[at]
                     .projects
                     .iter()
@@ -3361,12 +3383,19 @@ impl AppState {
         })
     }
 
-    /// How many lead status reads between refreshes `project` has taken;
-    /// pass it to [`ProjectLoad::started_after_lead_reads`].
+    /// Marks `project`'s last lead status read between refreshes; pass it
+    /// to [`ProjectLoad::started_after_lead_reads`].
     #[must_use]
     pub fn lead_reads(&self, space: &str, project: &str) -> u64 {
         self.project(space, project)
             .map_or(0, |view| view.lead_reads)
+    }
+
+    /// How many lead status reads between refreshes have answered; pass it
+    /// to [`Refresh::started_after_lead_polls`] when a refresh starts.
+    #[must_use]
+    pub fn lead_polls(&self) -> u64 {
+        self.lead_polls
     }
 
     /// Takes a lead status read on its own, between full refreshes. A read
@@ -3394,7 +3423,8 @@ impl AppState {
             }
         };
         view.answers.insert(Part::Lead, Answer::Answered);
-        view.lead_reads += 1;
+        self.lead_polls += 1;
+        view.lead_reads = self.lead_polls;
         let running_since = status.running_since;
         view.take_lead(status);
         if let Some(known) = self.spaces.iter_mut().find(|known| known.name == space) {

@@ -10321,6 +10321,50 @@ async fn a_project_load_older_than_a_lead_poll_keeps_the_polled_status() {
     assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
 }
 
+#[tokio::test]
+async fn a_refresh_older_than_a_lead_poll_keeps_the_polled_status() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply(refresh(&core).await);
+    state.apply_project(load_project(&core, "work", "api").await);
+
+    // A refresh starts while the lead is idle ...
+    let polls = state.lead_polls();
+    let mut older = refresh(&core).await;
+    older.started_after_lead_polls(polls);
+
+    // ... a poll sees the run that started meanwhile ...
+    let since = Timestamp::from_millis(60_000);
+    let step = lead_step("Called mcp__threadlane__list_tasks", 61_000);
+    *work.lead.lock().unwrap() = Some(since);
+    *work.lead_step.lock().unwrap() = Some(step.clone());
+    state.apply_lead_status(
+        "work",
+        "api",
+        core.lead_status(Some("work"), Some("api")).await,
+    );
+
+    // ... and the refresh's idle answer, arriving last, does not undo it.
+    state.apply_partial(older);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!(
+        (view.lead, view.lead_step.as_ref()),
+        (Some(since), Some(&step))
+    );
+    assert_eq!(state.running_leads().len(), 1);
+
+    // A refresh that started after the poll is applied as usual.
+    *work.lead.lock().unwrap() = None;
+    *work.lead_step.lock().unwrap() = None;
+    let mut newer = refresh(&core).await;
+    newer.started_after_lead_polls(state.lead_polls());
+    state.apply_partial(newer);
+    let view = state.project("work", "api").unwrap();
+    assert_eq!((view.lead, view.lead_step.as_ref()), (None, None));
+    assert!(state.running_leads().is_empty());
+}
+
 #[test]
 fn run_steps_read_as_what_the_agent_is_doing() {
     assert_eq!(step_words("Called Bash · cargo test"), "Running cargo test");
