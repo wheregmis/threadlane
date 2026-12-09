@@ -232,17 +232,31 @@ impl HubCore {
             inner.hook.reach(step::AFTER_MARK_SENT)?;
             sent += 1;
         }
+        if sent > 0 {
+            // What was sent may fill the hourly rate: a reply it would now
+            // hold must stop showing as it is written (#860).
+            self.fence_drafts().await;
+        }
         Ok((sent, full_batch))
     }
 
-    /// Whether a lead's direct reply may stream to the client now (#860):
-    /// the space turned streaming on, and pacing would deliver a reply now
-    /// rather than hold it for quiet hours or the hourly rate. A held reply
-    /// must not show early as it is written.
-    pub(crate) async fn reply_streams_now(&self) -> Result<bool, HubError> {
+    /// Whether a lead's direct reply of `urgency` may stream to the client
+    /// now (#860): the space turned streaming on, and pacing would deliver
+    /// the reply now rather than hold it for quiet hours, the hourly rate
+    /// or a digest. A held reply must not show early as it is written.
+    /// `None` is a reply whose urgency is not written yet: it may turn out
+    /// low, so it shows only when a low reply would too.
+    pub(crate) async fn reply_streams_now(
+        &self,
+        urgency: Option<Urgency>,
+    ) -> Result<bool, HubError> {
         let inner = &self.inner;
         if !inner.db.stream_replies().await? {
             return Ok(false);
+        }
+        // A high-urgency message is not paced.
+        if urgency == Some(Urgency::High) {
+            return Ok(true);
         }
         let pacing = inner.db.pacing().await?;
         let now = inner.clock.now();
@@ -252,7 +266,48 @@ impl HubCore {
                 return Ok(false);
             }
         }
+        if pacing.digest_minutes.is_some() && urgency != Some(Urgency::Normal) {
+            return Ok(false);
+        }
         Ok(self.rate_hold(&pacing, now).await?.is_none())
+    }
+
+    /// Withdraws every draft shown that pacing would now hold (#860), as
+    /// when quiet hours start or the settings change, which also wakes the
+    /// followers waiting for news. An error withdraws them all.
+    pub(crate) async fn fence_drafts(&self) {
+        let live = &self.inner.live;
+        let mut allowed: Vec<(Option<Urgency>, bool)> = Vec::new();
+        for (run_id, urgency) in live.drafts() {
+            let shows = if let Some((_, shows)) = allowed.iter().find(|(seen, _)| *seen == urgency)
+            {
+                *shows
+            } else {
+                let shows = self
+                    .reply_streams_now(urgency)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "could not check reply pacing");
+                        false
+                    });
+                allowed.push((urgency, shows));
+                shows
+            };
+            if !shows {
+                live.hold(None, run_id);
+            }
+        }
+    }
+
+    /// When pacing next closes on its own while a draft shows: the start
+    /// of quiet hours. Settings changes and sends fence drafts themselves.
+    pub(crate) async fn draft_fence_at(&self) -> Option<Timestamp> {
+        if self.inner.live.drafts().is_empty() {
+            return None;
+        }
+        let pacing = self.inner.db.pacing().await.ok()?;
+        let quiet = Quiet::new(pacing.quiet.as_ref()?).ok()?;
+        quiet.next_start(self.inner.clock.now()).ok()
     }
 
     async fn rate_hold(

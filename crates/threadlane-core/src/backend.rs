@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::ids::MachineId;
-use crate::model::{BackendKind, ReportedUsage};
+use crate::model::{BackendKind, ReportedUsage, Urgency};
 use crate::time::Timestamp;
 use crate::tools::ToolEndpoint;
 
@@ -356,7 +356,13 @@ pub enum BackendEvent {
     /// from its streamed input (#860). Produced only when
     /// [`RunRequest::stream_text`] asks for it; the finished call follows
     /// as [`Self::ToolUse`]. Never journaled, like [`Self::TextDelta`].
-    ReplyDraft { text: String },
+    /// `urgency` is the call's urgency once written, `None` while it is
+    /// not: a reply that may turn out low could be held for a digest.
+    ReplyDraft {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        urgency: Option<Urgency>,
+    },
     /// The model reasoned before its next step: a Claude `thinking` block
     /// or a Codex `reasoning` item. Only a signal: the reasoning itself is
     /// never kept, since it would be stored in the journal.

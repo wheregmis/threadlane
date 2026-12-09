@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value as Json};
 use threadlane_core::backend::BackendEvent;
+use threadlane_core::model::Urgency;
 use threadlane_core::time::Timestamp;
 use threadlane_mcp::SERVER_NAME;
 
@@ -42,6 +43,8 @@ struct StreamedReply {
     input: String,
     /// The length of the text last reported.
     shown: usize,
+    /// The urgency last reported, once its value is written.
+    urgency: Option<Urgency>,
 }
 
 impl StreamParser {
@@ -295,6 +298,7 @@ impl StreamParser {
                     index,
                     input: String::new(),
                     shown: 0,
+                    urgency: None,
                 });
                 Vec::new()
             }
@@ -313,10 +317,14 @@ impl StreamParser {
                 reply
                     .input
                     .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                let urgency = partial_member(&reply.input, "urgency")
+                    .filter(|(_, complete)| *complete)
+                    .and_then(|(value, _)| value.parse::<Urgency>().ok());
                 match partial_text(&reply.input) {
-                    Some(text) if text.len() > reply.shown => {
+                    Some(text) if text.len() > reply.shown || urgency != reply.urgency => {
                         reply.shown = text.len();
-                        vec![BackendEvent::ReplyDraft { text }]
+                        reply.urgency = urgency;
+                        vec![BackendEvent::ReplyDraft { text, urgency }]
                     }
                     _ => Vec::new(),
                 }
@@ -343,6 +351,13 @@ const SEND_MESSAGE: &str = "send_message";
 /// The `text` member of a JSON object still being written, decoded as far
 /// as it goes, or `None` before its value starts.
 fn partial_text(json: &str) -> Option<String> {
+    partial_member(json, "text").map(|(text, _)| text)
+}
+
+/// The string member `key` of a JSON object still being written, decoded
+/// as far as it goes, and whether it closed; `None` before its value
+/// starts or when the value is not a string.
+fn partial_member(json: &str, key: &str) -> Option<(String, bool)> {
     let mut chars = json.chars().peekable();
     let mut depth = 0_u32;
     let mut expect_key = false;
@@ -361,14 +376,14 @@ fn partial_text(json: &str) -> Option<String> {
                     continue;
                 }
                 expect_key = false;
-                if !complete || string != "text" {
+                if !complete || string != key {
                     continue;
                 }
                 while chars.next_if(|c| c.is_whitespace()).is_some() {}
                 chars.next_if_eq(&':')?;
                 while chars.next_if(|c| c.is_whitespace()).is_some() {}
                 chars.next_if_eq(&'"')?;
-                return Some(partial_string(&mut chars).0);
+                return Some(partial_string(&mut chars));
             }
             _ => {}
         }
@@ -825,7 +840,10 @@ mod tests {
         let drafts: Vec<String> = feed(&mut parser, &lines)
             .into_iter()
             .map(|event| match event {
-                BackendEvent::ReplyDraft { text } => text,
+                BackendEvent::ReplyDraft {
+                    text,
+                    urgency: Some(Urgency::Normal),
+                } => text,
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -836,6 +854,41 @@ mod tests {
                 "Line one\n\"two\" ",
                 "Line one\n\"two\" \u{1f600} caf",
                 "Line one\n\"two\" \u{1f600} café",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_urgency_is_unknown_until_its_value_is_written() {
+        let mut parser = StreamParser::new(true);
+        let line = |event: Json| {
+            json!({"type": "stream_event", "event": event, "session_id": SESSION}).to_string()
+        };
+        let input = |partial: &str| {
+            line(json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": partial}}))
+        };
+        let lines = [
+            line(
+                json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "toolu_1", "name": "mcp__threadlane__send_message", "input": {}}}),
+            ),
+            input(r#"{"text": "Later"#),
+            input(r#"", "urgency": "lo"#),
+            input(r#"w"}"#),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            feed(&mut parser, &lines),
+            [
+                BackendEvent::ReplyDraft {
+                    text: "Later".to_owned(),
+                    urgency: None,
+                },
+                BackendEvent::ReplyDraft {
+                    text: "Later".to_owned(),
+                    urgency: Some(Urgency::Low),
+                },
             ]
         );
     }

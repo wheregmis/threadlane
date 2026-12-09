@@ -57,4 +57,18 @@ impl Quiet {
         }
         Ok(None)
     }
+
+    /// The first start of quiet hours after `at`.
+    pub(crate) fn next_start(&self, at: Timestamp) -> Result<Timestamp, String> {
+        let fail = |error: jiff::Error| error.to_string();
+        let instant = jiff::Timestamp::from_millisecond(at.as_millis()).map_err(fail)?;
+        let mut day = instant.to_zoned_datetime(self.zone.clone()).date();
+        loop {
+            let starts = boundary(&self.zone, day.to_datetime(self.start), false)?;
+            if starts > instant {
+                return Ok(Timestamp::from_millis(starts.as_millisecond()));
+            }
+            day = day.tomorrow().map_err(fail)?;
+        }
+    }
 }

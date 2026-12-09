@@ -17,6 +17,7 @@ use crate::backend::NativeSession;
 use crate::ids::{DecisionId, EventId, LaneId, ProjectId, RunId, SessionId, TaskId};
 use crate::model::{
     BackendKind, Event, JournalEntry, LaneKind, Lease, MachineReport, Repository, RunOutcome,
+    Urgency,
 };
 use crate::runtime::Killed;
 use crate::time::Timestamp;
@@ -307,13 +308,16 @@ pub trait HubLink: Send + Sync + fmt::Debug {
 
     /// Shows live followers the reply a lead run is writing, as it stands
     /// (#860). Best effort and never stored: the finished reply still
-    /// arrives through the outbox. An empty `text` withdraws the draft. The
-    /// default drops it, as a hub from before streaming does.
+    /// arrives through the outbox. An empty `text` withdraws the draft.
+    /// `urgency` is the reply's, or `None` while it is not yet known: the
+    /// hub keeps hidden a reply pacing may hold. The default drops it, as a
+    /// hub from before streaming does.
     async fn reply_draft(
         &self,
         _lease: &Lease,
         _run_id: RunId,
         _text: &str,
+        _urgency: Option<Urgency>,
     ) -> Result<(), LinkError> {
         Ok(())
     }

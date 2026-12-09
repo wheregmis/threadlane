@@ -23,7 +23,7 @@ use threadlane_core::link::{
     Begin, HubLink, HubMessage, LinkError, PUBLISH_REVISION, Perform, RunAssignment, RunFailure,
 };
 use threadlane_core::model::{
-    BackendKind, EventKind, LaneKind, Lease, MachineReport, lane_capacity,
+    BackendKind, EventKind, LaneKind, Lease, MachineReport, Urgency, lane_capacity,
 };
 use threadlane_core::runtime::steps::perform;
 use threadlane_core::runtime::steps::runner::{
@@ -721,14 +721,14 @@ impl Inner {
             };
             // A piece of the reply being written is shown, never journaled,
             // and too frequent for the per-event checks below.
-            if let Some(BackendEvent::TextDelta { text } | BackendEvent::ReplyDraft { text }) =
-                &event
-            {
+            if let Some(BackendEvent::TextDelta { .. } | BackendEvent::ReplyDraft { .. }) = &event {
                 if assignment.stream_reply {
-                    if matches!(event, Some(BackendEvent::ReplyDraft { .. })) {
-                        draft.reply(text);
-                    } else {
-                        draft.delta(text);
+                    match &event {
+                        Some(BackendEvent::ReplyDraft { text, urgency }) => {
+                            draft.reply(text, *urgency);
+                        }
+                        Some(BackendEvent::TextDelta { text }) => draft.delta(text),
+                        _ => {}
                     }
                     // With a draft on its way, its answer re-arms the timer.
                     if draft_send.is_none() {
@@ -791,7 +791,7 @@ impl Inner {
                     // The reply itself, which shows until it is delivered.
                     BackendEvent::ToolUse { name, input, .. } if name == SEND_MESSAGE => {
                         if let Some(text) = input["text"].as_str() {
-                            draft.sent(text);
+                            draft.sent(text, sent_urgency(input));
                         }
                     }
                     // Text before another tool call was narration, not the reply.
@@ -810,8 +810,10 @@ impl Inner {
                 && assignment.space_lead_ask.is_none()
                 && lane.deferred().is_none()
                 && event == BackendEvent::TurnBoundary
+                && self.fold_in(lane, assignment, run).await?
             {
-                self.fold_in(lane, assignment, run).await?;
+                // The follow-up's answer is a reply of its own.
+                draft.new_turn();
             }
             // Further hub calls of the turn, as in a parallel batch, are the
             // hub's to answer; any other tool means the agent went on working.
@@ -834,14 +836,13 @@ impl Inner {
         assignment: &RunAssignment,
         draft: &mut ReplyDraft,
     ) -> Option<DraftSend> {
-        let text = draft.take(tokio::time::Instant::now())?;
+        let shown = draft.take(tokio::time::Instant::now())?;
         let link = Arc::clone(&self.link);
         let lease = lane.lease();
         let run_id = assignment.run_id;
         Some(Box::pin(async move {
-            match tokio::time::timeout(DRAFT_SEND_LIMIT, link.reply_draft(&lease, run_id, &text))
-                .await
-            {
+            let send = link.reply_draft(&lease, run_id, &shown.text, shown.urgency);
+            match tokio::time::timeout(DRAFT_SEND_LIMIT, send).await {
                 Ok(Ok(())) => true,
                 Ok(Err(error)) => {
                     debug!(run = %run_id, %error, "could not stream the reply draft");
@@ -860,11 +861,11 @@ impl Inner {
         lane: &LaneState,
         assignment: &RunAssignment,
         run: &mut dyn BackendRun,
-    ) -> Result<(), LaneExit> {
+    ) -> Result<bool, LaneExit> {
         let lease = lane.lease();
         let pending = match self.link.pending(&lease).await {
             Ok(pending) => pending,
-            Err(LinkError::Unreachable) => return Ok(()),
+            Err(LinkError::Unreachable) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
         let mut events = Vec::new();
@@ -890,7 +891,7 @@ impl Inner {
             }
         }
         if messages.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let input = messages.join("\n\n");
         let accepted = tokio::select! {
@@ -904,11 +905,14 @@ impl Inner {
                     .folded_in(&lease, assignment.run_id, &events)
                     .await?;
                 self.reach(threadlane_core::runtime::steps::runner::AFTER_FOLD_IN)?;
+                Ok(true)
             }
-            Ok(false) => {}
-            Err(error) => warn!(%error, "backend could not accept user input"),
+            Ok(false) => Ok(false),
+            Err(error) => {
+                warn!(%error, "backend could not accept user input");
+                Ok(false)
+            }
         }
-        Ok(())
     }
 
     /// Whether the hub says the task would be left with nothing to wake it.
@@ -1814,6 +1818,16 @@ async fn draft_sent(send: &mut Option<DraftSend>) -> bool {
     match send {
         Some(send) => send.await,
         None => std::future::pending().await,
+    }
+}
+
+/// The urgency of a finished `send_message` call, as the hub reads it:
+/// normal when left out, `None` when it is not one the hub takes.
+fn sent_urgency(input: &Json) -> Option<Urgency> {
+    match &input["urgency"] {
+        Json::Null => Some(Urgency::Normal),
+        Json::String(value) => value.parse().ok(),
+        _ => None,
     }
 }
 

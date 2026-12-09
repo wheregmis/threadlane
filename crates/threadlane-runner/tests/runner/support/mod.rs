@@ -205,6 +205,10 @@ impl BackendRun for CountingRun {
         self.inner.next_event().await
     }
 
+    async fn fold_in(&mut self, message: &str) -> Result<bool, BackendError> {
+        self.inner.fold_in(message).await
+    }
+
     async fn stop(&mut self) -> Result<(), BackendError> {
         self.stops.fetch_add(1, Ordering::SeqCst);
         self.inner.stop().await

@@ -595,7 +595,13 @@ impl LocalLink {
             })
             && review.is_none()
             && space_lead_ask.is_none()
-            && self.core.reply_streams_now().await.unwrap_or_else(|error| {
+            // Under a digest a normal reply still streams; a low one is held
+            // when its urgency is written.
+            && self
+                .core
+                .reply_streams_now(Some(threadlane_core::model::Urgency::Normal))
+                .await
+                .unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not read whether replies stream");
                 false
             });

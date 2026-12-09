@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use threadlane_core::client::RunStep;
 use threadlane_core::ids::{LaneId, RunId};
 use threadlane_core::live::{LiveAct, LiveCursor, LiveRun, LiveRunEvent};
+use threadlane_core::model::Urgency;
 use threadlane_core::time::Timestamp;
 use tokio::sync::watch;
 
@@ -40,8 +41,9 @@ struct State {
     /// lease cannot end a replacement run.
     lanes: HashMap<LaneId, (RunId, Option<i64>)>,
     /// The reply each streaming lead run is writing, as it stands (#860),
-    /// for a follower that starts from a snapshot. Gone when the run ends.
-    drafts: HashMap<RunId, String>,
+    /// for a follower that starts from a snapshot, with its urgency once
+    /// known. Gone when the run ends.
+    drafts: HashMap<RunId, (String, Option<Urgency>)>,
     /// The acts each active run was announced with, so one is sent once.
     acts: HashMap<RunId, Vec<LiveAct>>,
 }
@@ -189,24 +191,34 @@ impl LiveLog {
     }
 
     /// The reply `run_id`, running on `lane`, is writing, in full as it
-    /// stands; empty withdraws it (#860). Kept in memory only. Ignored
-    /// unless the run is the one the lane is known to run, so a draft that
-    /// arrives after its run ended cannot bring it back. Returns whether it
-    /// was taken.
-    pub(crate) fn draft(&self, lane: LaneId, run_id: RunId, text: &str) -> bool {
+    /// stands, with its urgency once known; empty withdraws it (#860). Kept
+    /// in memory only. Ignored unless the run is the one the lane is known
+    /// to run, so a draft that arrives after its run ended cannot bring it
+    /// back. Returns whether it was taken.
+    pub(crate) fn draft(
+        &self,
+        lane: LaneId,
+        run_id: RunId,
+        text: &str,
+        urgency: Option<Urgency>,
+    ) -> bool {
         let mut state = self.lock();
         if state.lanes.get(&lane).map(|(run, _)| *run) != Some(run_id) {
             return false;
         }
-        let held = state.drafts.get(&run_id).map_or("", String::as_str);
-        if held == text {
+        if text.is_empty() {
+            self.end_draft(&mut state, run_id, false);
             return true;
         }
-        if text.is_empty() {
-            state.drafts.remove(&run_id);
-        } else {
-            state.drafts.insert(run_id, text.to_owned());
+        let shown = state.drafts.get(&run_id).map(|(held, _)| held.as_str());
+        let urgency_changed = state.drafts.get(&run_id).map(|(_, held)| *held) != Some(urgency);
+        if shown == Some(text) {
+            if urgency_changed {
+                state.drafts.insert(run_id, (text.to_owned(), urgency));
+            }
+            return true;
         }
+        state.drafts.insert(run_id, (text.to_owned(), urgency));
         self.record(
             &mut state,
             LiveRunEvent::ReplyDraft {
@@ -217,24 +229,40 @@ impl LiveLog {
         true
     }
 
-    /// Whether any run holds a draft its followers see.
-    pub(crate) fn holds_drafts(&self) -> bool {
-        !self.lock().drafts.is_empty()
-    }
-
-    /// Withdraws every draft held, as when pacing closes and a held reply
-    /// must not show (#860). A later draft shows again once it opens.
-    pub(crate) fn withdraw_drafts(&self) {
+    /// Hides the draft of `run_id`, on `lane` when given, because pacing
+    /// would hold its reply (#860): followers are told to drop it, and the
+    /// text it showed is struck from the log, so a follower catching up
+    /// from an older cursor never receives it. Its withdrawals stay.
+    pub(crate) fn hold(&self, lane: Option<LaneId>, run_id: RunId) {
         let mut state = self.lock();
-        let runs: Vec<RunId> = state.drafts.keys().copied().collect();
-        for run_id in runs {
-            self.end_draft(&mut state, run_id, false);
+        if let Some(lane) = lane
+            && state.lanes.get(&lane).map(|(run, _)| *run) != Some(run_id)
+        {
+            return;
         }
+        for (_, event) in &mut state.log {
+            if let LiveRunEvent::ReplyDraft { run_id: of, text } = event
+                && *of == run_id
+            {
+                text.clear();
+            }
+        }
+        self.end_draft(&mut state, run_id, false);
     }
 
-    /// Whether `run_id` holds a draft its followers see.
-    pub(crate) fn has_draft(&self, run_id: RunId) -> bool {
-        self.lock().drafts.contains_key(&run_id)
+    /// The runs holding a draft their followers see, with its urgency.
+    pub(crate) fn drafts(&self) -> Vec<(RunId, Option<Urgency>)> {
+        self.lock()
+            .drafts
+            .iter()
+            .map(|(run_id, (_, urgency))| (*run_id, *urgency))
+            .collect()
+    }
+
+    /// The urgency of the draft `run_id` shows, if it shows one: `Some(None)`
+    /// for one whose urgency is not known.
+    pub(crate) fn draft_urgency(&self, run_id: RunId) -> Option<Option<Urgency>> {
+        self.lock().drafts.get(&run_id).map(|(_, urgency)| *urgency)
     }
 
     /// Remembers the runs a snapshot found, so a lane whose lease ends
@@ -244,7 +272,7 @@ impl LiveLog {
         let mut state = self.lock();
         for run in runs.iter_mut() {
             state.lanes.entry(run.lane_id).or_insert((run.run_id, None));
-            run.reply_draft = state.drafts.get(&run.run_id).cloned();
+            run.reply_draft = state.drafts.get(&run.run_id).map(|(text, _)| text.clone());
             // Its acts stay out of the sent set: one follower's snapshot must
             // not keep an act from the others, who follow the log.
         }
@@ -395,42 +423,48 @@ mod tests {
         let log = LiveLog::default();
         log.started(run(1, 10), Some(1), at(1));
         log.started(run(2, 10), Some(2), at(2));
-        assert!(log.draft(LaneId(10), RunId(2), "Half"));
+        assert!(log.draft(LaneId(10), RunId(2), "Half", None));
         // A stale release or expiry of lease 1 arrives late.
         log.lane_ended(LaneId(10), 1, at(3));
-        assert!(log.has_draft(RunId(2)));
+        assert!(log.draft_urgency(RunId(2)).is_some());
         assert!(
-            log.draft(LaneId(10), RunId(2), "Half done"),
+            log.draft(LaneId(10), RunId(2), "Half done", None),
             "still running"
         );
         // Its own lease's end does end it, and withdraws the draft.
         log.lane_ended(LaneId(10), 2, at(4));
-        assert!(!log.has_draft(RunId(2)));
-        assert!(!log.draft(LaneId(10), RunId(2), "late"));
+        assert!(log.draft_urgency(RunId(2)).is_none());
+        assert!(!log.draft(LaneId(10), RunId(2), "late", None));
     }
 
     #[test]
     fn a_draft_streams_only_for_the_lanes_run_and_ends_with_it() {
         let log = LiveLog::default();
-        assert!(!log.draft(LaneId(10), RunId(1), "early"), "no run yet");
-        log.started(run(1, 10), None, at(1));
-        assert!(!log.draft(LaneId(10), RunId(2), "another run"));
-        assert!(log.draft(LaneId(10), RunId(1), "Hel"));
-        assert!(log.draft(LaneId(10), RunId(1), "Hello"));
         assert!(
-            log.draft(LaneId(10), RunId(1), "Hello"),
+            !log.draft(LaneId(10), RunId(1), "early", None),
+            "no run yet"
+        );
+        log.started(run(1, 10), None, at(1));
+        assert!(!log.draft(LaneId(10), RunId(2), "another run", None));
+        assert!(log.draft(LaneId(10), RunId(1), "Hel", None));
+        assert!(log.draft(LaneId(10), RunId(1), "Hello", None));
+        assert!(
+            log.draft(LaneId(10), RunId(1), "Hello", None),
             "same text: no event"
         );
         // A follower starting now gets the draft in its snapshot.
         let mut snapshot = [run(1, 10)];
         log.known(&mut snapshot);
         assert_eq!(snapshot[0].reply_draft.as_deref(), Some("Hello"));
-        assert!(log.draft(LaneId(10), RunId(1), ""), "withdrawn");
+        assert!(log.draft(LaneId(10), RunId(1), "", None), "withdrawn");
         log.known(&mut snapshot);
         assert_eq!(snapshot[0].reply_draft, None);
-        log.draft(LaneId(10), RunId(1), "Done.");
+        log.draft(LaneId(10), RunId(1), "Done.", None);
         log.ended(RunId(1), true, at(2));
-        assert!(!log.draft(LaneId(10), RunId(1), "late"), "after the end");
+        assert!(
+            !log.draft(LaneId(10), RunId(1), "late", None),
+            "after the end"
+        );
         log.known(&mut snapshot);
         assert_eq!(snapshot[0].reply_draft, None);
         let Since::Events(_, events) = log.since(Some(LiveCursor {
@@ -467,13 +501,13 @@ mod tests {
         };
         // Failed or stopped, a lost lease, and a run replaced on its lane.
         log.started(run(1, 10), None, at(1));
-        log.draft(LaneId(10), RunId(1), "Half a");
+        log.draft(LaneId(10), RunId(1), "Half a", None);
         log.ended(RunId(1), false, at(2));
         log.started(run(2, 10), None, at(3));
-        log.draft(LaneId(10), RunId(2), "Half b");
+        log.draft(LaneId(10), RunId(2), "Half b", None);
         log.lane_ended(LaneId(10), 1, at(4));
         log.started(run(3, 10), None, at(5));
-        log.draft(LaneId(10), RunId(3), "Half c");
+        log.draft(LaneId(10), RunId(3), "Half c", None);
         log.started(run(4, 10), None, at(6));
         let Since::Events(_, events) = log.since(Some(LiveCursor {
             epoch: log.epoch,

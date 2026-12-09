@@ -11195,6 +11195,51 @@ mod live_status {
     }
 
     #[tokio::test]
+    async fn a_second_reply_of_the_same_run_streams_after_the_first_arrives() {
+        let (_work, _dir, _core, mut state) = loaded().await;
+        let now = Timestamp::from_millis(100_000);
+        state.apply_live_runs("work", update(7, 0, Some(Vec::new()), Vec::new()), now);
+        state.apply_live_runs(
+            "work",
+            update(
+                7,
+                2,
+                None,
+                vec![
+                    LiveRunEvent::RunStarted {
+                        run: lead_run(1, "api", 100_000),
+                    },
+                    draft(1, "First."),
+                ],
+            ),
+            now,
+        );
+        // The first reply arrives while the run, given a follow-up, writes
+        // the second.
+        state.apply_live_runs("work", update(7, 3, None, vec![draft(1, "Sec")]), now);
+        state.receive(reply_from(41, 1, "First."));
+        assert_eq!(
+            state.lead_draft("work", "api", &at(101_000)),
+            Some("Sec"),
+            "not the reply that arrived"
+        );
+        state.apply_live_runs(
+            "work",
+            update(7, 4, None, vec![draft(1, "Second answer.")]),
+            now,
+        );
+        assert_eq!(
+            state.lead_draft("work", "api", &at(101_000)),
+            Some("Second answer.")
+        );
+        // The first reply's draft, replayed, does not come back.
+        state.apply_live_runs("work", update(7, 5, None, vec![draft(1, "First.")]), now);
+        assert_eq!(state.lead_draft("work", "api", &at(101_000)), None);
+        state.receive(reply_from(42, 1, "Second answer."));
+        assert_eq!(state.lead_draft("work", "api", &at(101_000)), None);
+    }
+
+    #[tokio::test]
     async fn a_sent_draft_whose_message_never_comes_goes_after_the_linger() {
         let (_work, _dir, _core, mut state) = loaded().await;
         let now = Timestamp::from_millis(100_000);

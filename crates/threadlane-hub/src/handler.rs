@@ -533,14 +533,10 @@ impl HubApi for ClientApi {
             changes.borrow_and_update();
             // A draft held while pacing closed since it was written must
             // not reach a follower now, from a snapshot or the log (#860).
-            if inner.live.holds_drafts()
-                && !self.core.reply_streams_now().await.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "could not check reply pacing");
-                    false
-                })
-            {
-                inner.live.withdraw_drafts();
-            }
+            self.core.fence_drafts().await;
+            // Quiet hours starting while a draft shows must hide it from a
+            // follower already waiting, with no new event to wake it.
+            let fence_at = self.core.draft_fence_at().await;
             match inner.live.since(after) {
                 Since::Snapshot(cursor) => {
                     let mut snapshot = self.live_snapshot().await?;
@@ -569,13 +565,14 @@ impl HubApi for ClientApi {
                     }
                 }
             }
+            let wake = fence_at.map_or(deadline, |at| at.min(deadline));
             tokio::select! {
                 changed = changes.changed() => {
                     if changed.is_err() {
-                        clock.sleep_until(deadline).await;
+                        clock.sleep_until(wake).await;
                     }
                 }
-                () = clock.sleep_until(deadline) => {}
+                () = clock.sleep_until(wake) => {}
             }
         }
     }
@@ -1115,6 +1112,8 @@ impl HubApi for ClientApi {
                 let _dispatch = inner.dispatch.lock().await;
                 db.set_pacing(&pacing).await.map_err(api_error)?;
                 inner.wake.wake(WakeTarget::Dispatcher);
+                // A reply the new pacing holds stops showing now (#860).
+                self.core.fence_drafts().await;
                 Ok(OrgReply::Pacing { pacing })
             }
             OrgRequest::TaskArchiving => Ok(OrgReply::TaskArchiving {
@@ -1142,6 +1141,8 @@ impl HubApi for ClientApi {
             }),
             OrgRequest::SetReplyStreaming { on } => {
                 db.set_stream_replies(on).await.map_err(api_error)?;
+                // Turned off, what shows is withdrawn now (#860).
+                self.core.fence_drafts().await;
                 Ok(OrgReply::ReplyStreaming { on })
             }
             OrgRequest::Stop {

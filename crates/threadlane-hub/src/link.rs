@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 use threadlane_core::ids::{DecisionId, EventId, MachineId, RunId, SessionId};
 use threadlane_core::link::{Begin, HubLink, HubMessage, LinkError, Perform, RunFailure};
 use threadlane_core::model::{
-    BackendKind, Event, JournalEntry, Lane, Lease, MachineReport, RunOutcome,
+    BackendKind, Event, JournalEntry, Lane, Lease, MachineReport, RunOutcome, Urgency,
 };
 use threadlane_core::runtime::{WakeTarget, Waker};
 use threadlane_core::store::{
@@ -87,12 +87,16 @@ impl LocalLink {
         }
     }
 
-    /// Whether a draft of `run_id` may show now (#860). An error closes it.
-    async fn streams_now(&self, run_id: RunId) -> bool {
-        self.core.reply_streams_now().await.unwrap_or_else(|error| {
-            tracing::warn!(%error, %run_id, "could not check reply pacing");
-            false
-        })
+    /// Whether a draft of `run_id` with `urgency` may show now (#860). An
+    /// error closes it.
+    async fn streams_now(&self, run_id: RunId, urgency: Option<Urgency>) -> bool {
+        self.core
+            .reply_streams_now(urgency)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, %run_id, "could not check reply pacing");
+                false
+            })
     }
 
     /// Tells live followers what a tool call of `run_id` did that shows as
@@ -297,20 +301,26 @@ impl HubLink for LocalLink {
         Ok(())
     }
 
-    async fn reply_draft(&self, lease: &Lease, run_id: RunId, text: &str) -> Result<(), LinkError> {
+    async fn reply_draft(
+        &self,
+        lease: &Lease,
+        run_id: RunId,
+        text: &str,
+        urgency: Option<Urgency>,
+    ) -> Result<(), LinkError> {
         // In memory only: a draft is never written to the database (#860).
         // Only the lane's current lease holder may publish one.
         self.check_lease(lease).await?;
         let live = &self.core.inner.live;
         // Pacing may close after the run began (quiet hours start, the
-        // hourly rate fills): a reply it would hold must not show early, so
-        // what was shown is withdrawn until it opens again.
-        let text = if text.is_empty() || self.streams_now(run_id).await {
-            text
+        // hourly rate fills), or hold this reply for a digest: a reply it
+        // would hold must not show early, so what was shown is withdrawn,
+        // and struck from the log, until it opens again.
+        if text.is_empty() || self.streams_now(run_id, urgency).await {
+            live.draft(lease.lane_id, run_id, text, urgency);
         } else {
-            ""
-        };
-        live.draft(lease.lane_id, run_id, text);
+            live.hold(Some(lease.lane_id), run_id);
+        }
         Ok(())
     }
 
@@ -337,8 +347,11 @@ impl HubLink for LocalLink {
         // Only a reply the run sent, with send_message or as its final
         // text, replaces the draft, and only if pacing sends it now rather
         // than holding it.
-        let replied =
-            replied && self.core.inner.live.has_draft(run_id) && self.streams_now(run_id).await;
+        let replied = replied
+            && match self.core.inner.live.draft_urgency(run_id) {
+                Some(urgency) => self.streams_now(run_id, urgency).await,
+                None => false,
+            };
         self.announce_end(run_id, replied);
         Ok(outcome)
     }

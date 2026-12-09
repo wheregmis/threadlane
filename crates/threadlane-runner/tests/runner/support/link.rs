@@ -265,11 +265,21 @@ impl HubLink for FakeLink {
         Ok(())
     }
 
+    async fn folded_in(
+        &self,
+        _lease: &Lease,
+        _run: RunId,
+        _events: &[threadlane_core::ids::EventId],
+    ) -> Result<(), LinkError> {
+        Ok(())
+    }
+
     async fn reply_draft(
         &self,
         _lease: &Lease,
         run_id: RunId,
         text: &str,
+        _urgency: Option<threadlane_core::model::Urgency>,
     ) -> Result<(), LinkError> {
         let stall = {
             let mut state = self.state();

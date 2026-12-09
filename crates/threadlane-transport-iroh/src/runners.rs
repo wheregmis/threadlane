@@ -7,7 +7,7 @@ use serde_json::Value;
 use threadlane_core::{
     ids::{DecisionId, EventId, RunId, SessionId},
     link::{Begin, HubLink, HubMessage, LinkError, Perform, RunFailure},
-    model::{BackendKind, Event, JournalEntry, Lease, MachineReport, RunOutcome},
+    model::{BackendKind, Event, JournalEntry, Lease, MachineReport, RunOutcome, Urgency},
     time::Timestamp,
     tools::ToolError,
 };
@@ -79,7 +79,7 @@ wire! {
     Fold => folded_in(lease: Lease => ref, run: RunId, events: Vec<EventId> => ref) -> ();
     Native => native_session(lease: Lease => ref, session: SessionId, native: String => ref) -> ();
     Append => append(lease: Lease => ref, entries: Vec<JournalEntry> => ref) -> ();
-    Draft => reply_draft(lease: Lease => ref, run: RunId, text: String => ref) -> ();
+    Draft => reply_draft(lease: Lease => ref, run: RunId, text: String => ref, urgency: Option<Urgency>) -> ();
     Complete => complete(lease: Lease => ref, run: RunId, text: Option<String> => opt) -> RunOutcome;
     Account => account(lease: Lease => ref, backend: BackendKind, label: Option<String> => opt, resets: Option<Timestamp>) -> ();
     BeginPerform => begin_perform(lease: Lease => ref, run: RunId, decision: DecisionId) -> Perform;
@@ -334,11 +334,18 @@ impl HubLink for RemoteRunnerLink {
         })
         .await?
     }
-    async fn reply_draft(&self, lease: &Lease, run: RunId, text: &str) -> Result<(), LinkError> {
+    async fn reply_draft(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        text: &str,
+        urgency: Option<Urgency>,
+    ) -> Result<(), LinkError> {
         self.call(Request::Draft {
             lease: *lease,
             run,
             text: text.into(),
+            urgency,
         })
         .await?
     }

@@ -914,7 +914,12 @@ async fn a_reply_sent_with_send_message_streams_and_stays_shown() {
     let mut streamed = assignment(11);
     streamed.stream_reply = true;
     h.link.push_begin(Ok(run(streamed)));
-    let reply = |text: &str| ScriptStep::Emit(BackendEvent::ReplyDraft { text: text.into() });
+    let reply = |text: &str| {
+        ScriptStep::Emit(BackendEvent::ReplyDraft {
+            text: text.into(),
+            urgency: None,
+        })
+    };
     h.backend.scripted.push(
         Script::new()
             .then(delta("Let me answer."))
@@ -947,6 +952,51 @@ async fn a_reply_sent_with_send_message_streams_and_stays_shown() {
             .iter()
             .any(|event| matches!(event, BackendEvent::ReplyDraft { .. })),
         "no row per draft"
+    );
+}
+
+#[tokio::test]
+async fn a_follow_up_folded_into_the_run_streams_its_own_reply() {
+    let h = Harness::new();
+    h.link.grant(lease(LANE));
+    // Nothing waits before the run; a follow-up arrives during the first answer.
+    h.link.push_pending(Ok(Vec::new()));
+    h.link.push_pending(Ok(vec![event(EventKind::UserMessage)]));
+    let mut streamed = assignment(11);
+    streamed.stream_reply = true;
+    h.link.push_begin(Ok(run(streamed)));
+    let reply = |text: &str| {
+        ScriptStep::Emit(BackendEvent::ReplyDraft {
+            text: text.into(),
+            urgency: None,
+        })
+    };
+    h.backend.scripted.push(
+        Script::new()
+            .then(reply("First."))
+            .call("toolu_1", "send_message", json!({"text": "First."}))
+            .then(ScriptStep::TurnBoundary)
+            .then(reply("Sec"))
+            .then(reply("Second answer."))
+            .call("toolu_2", "send_message", json!({"text": "Second answer."}))
+            .finish(""),
+    );
+
+    assert!(h.runner.work_once().await.expect("work_once"));
+
+    let sent = drafts(&h);
+    let first = sent
+        .iter()
+        .position(|text| text == "First.")
+        .expect("first");
+    let second = sent
+        .iter()
+        .position(|text| text == "Second answer.")
+        .unwrap_or_else(|| panic!("the second reply streams too: {sent:?}"));
+    assert!(first < second);
+    assert!(
+        sent[first..second].iter().all(|text| !text.is_empty()),
+        "the first reply is replaced, never blanked: {sent:?}"
     );
 }
 

@@ -318,7 +318,11 @@ fn take_draft(
     drafted: &Drafted,
 ) {
     match draft {
-        Some((run_id, Some(text))) if view.replied_run != Some(*run_id) => {
+        Some((run_id, Some(text)))
+            if !view.replied.as_ref().is_some_and(|(replied, reply)| {
+                crate::draft_of(*run_id, text, *replied, reply)
+            }) =>
+        {
             view.lead_draft = Some(LeadDraft {
                 run_id: *run_id,
                 text: text.clone(),

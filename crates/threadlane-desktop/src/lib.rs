@@ -1312,9 +1312,10 @@ pub struct ProjectView {
     lead_reads: u64,
     /// The reply its lead is writing, streamed live (#860).
     lead_draft: Option<LeadDraft>,
-    /// The last run whose reply arrived in the feed: its draft is not
-    /// shown again while the live channel catches up.
-    replied_run: Option<RunId>,
+    /// The last reply that arrived in the feed, with its run: a draft of
+    /// it is not shown again while the live channel catches up. A run that
+    /// took a follow-up writes another reply, whose draft still shows.
+    replied: Option<(RunId, String)>,
 }
 
 /// A lead reply as it is being written, shown until the finished message
@@ -3690,18 +3691,29 @@ impl AppState {
                 .projects
                 .get_mut(&(item.space.clone(), project.to_owned()))
         {
+            let text = item.item.message.body["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             if view
                 .lead_draft
                 .as_ref()
-                .is_some_and(|draft| draft.run_id == run_id)
+                .is_some_and(|draft| draft_of(draft.run_id, &draft.text, run_id, &text))
             {
                 view.lead_draft = None;
             }
-            view.replied_run = Some(run_id);
+            view.replied = Some((run_id, text));
         }
         self.delivered
             .insert((item.space.clone(), item.item.seq), item);
     }
+}
+
+/// Whether a draft of `draft_run` showing `draft` is the reply `text` run
+/// `run_id` delivered, as written so far: the next reply of the same run
+/// is a draft of its own (#860).
+pub(crate) fn draft_of(draft_run: RunId, draft: &str, run_id: RunId, text: &str) -> bool {
+    draft_run == run_id && text.trim_end().starts_with(draft.trim_end())
 }
 
 /// Moves feed items from `stream` to `shown` until either side closes, and
