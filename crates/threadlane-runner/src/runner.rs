@@ -79,6 +79,7 @@ impl Runner {
                 config,
                 lanes: Mutex::default(),
                 probes: Mutex::default(),
+                skills: Mutex::new(Json::Null),
                 gh_login: AtomicBool::new(false),
             }),
         }
@@ -112,6 +113,7 @@ impl Runner {
         let (probes, gh_login) = tokio::join!(collect_probes, self.inner.forge.logged_in());
         *self.inner.probes.lock().expect("probes lock poisoned") = probes;
         self.inner.gh_login.store(gh_login, Ordering::Relaxed);
+        self.inner.refresh_skills().await;
         let report = self.inner.report(self.inner.load());
         self.inner.link.hello(&report).await?;
         Ok(())
@@ -168,6 +170,15 @@ impl Runner {
                 // Real time, not the runner's clock: it paces calls to the
                 // providers, and simulations must not count it as a loop.
                 tokio::time::sleep(USAGE_REFRESH).await;
+            }
+        });
+        // Separate from usage, so a slow usage read never holds back a
+        // fresh skill report (#882).
+        let inner = Arc::clone(&self.inner);
+        usage.spawn(async move {
+            loop {
+                tokio::time::sleep(USAGE_REFRESH).await;
+                inner.refresh_skills().await;
             }
         });
         self.claim(&mut lanes).await?;
@@ -307,6 +318,10 @@ struct Inner {
     lanes: Mutex<RunningLanes>,
     /// What `hello` found, reused by heartbeats.
     probes: Mutex<Vec<(BackendKind, Probe)>>,
+    /// The personal skill names each usable backend last listed, encoded
+    /// with [`threadlane_core::worker_skills::encode`] (#882). `Null` until
+    /// first listed.
+    skills: Mutex<Json>,
     /// Whether `hello` found the forge logged in.
     gh_login: AtomicBool,
 }
@@ -1625,10 +1640,44 @@ impl Inner {
         }
     }
 
+    /// Lists each usable backend's personal skill names, for the machine
+    /// report: names only, no paths or contents (#882). A backend whose
+    /// listing fails or takes too long is left out, so it shows as unknown.
+    async fn refresh_skills(&self) {
+        let usable: Vec<BackendKind> = {
+            let probes = self.probes.lock().expect("probes lock poisoned");
+            probes
+                .iter()
+                .filter(|(_, probe)| probe.usable())
+                .map(|(kind, _)| *kind)
+                .collect()
+        };
+        let mut listed = Vec::new();
+        for kind in usable {
+            let Some(backend) = self.backends.iter().find(|b| b.kind() == kind) else {
+                continue;
+            };
+            match tokio::time::timeout(SKILL_LISTING, backend.installed_skills(None)).await {
+                Ok(Ok(names)) => listed.push((kind, names)),
+                Ok(Err(error)) => {
+                    debug!(backend = %kind, %error, "could not list skills for the machine report");
+                }
+                Err(_) => debug!(backend = %kind, "listing skills timed out"),
+            }
+        }
+        *self.skills.lock().expect("skills lock poisoned") =
+            threadlane_core::worker_skills::encode(&listed);
+    }
+
     fn report(&self, load: u32) -> MachineReport {
+        let mut capabilities = capabilities(self.config.max_parallel);
+        let skills = self.skills.lock().expect("skills lock poisoned").clone();
+        if skills.is_object() {
+            capabilities[threadlane_core::worker_skills::CAPABILITY] = skills;
+        }
         let probes = self.probes.lock().expect("probes lock poisoned");
         MachineReport {
-            capabilities: capabilities(self.config.max_parallel),
+            capabilities,
             backends: encode_backends(&probes),
             gh_login: self.gh_login.load(Ordering::Relaxed),
             load,
@@ -1748,6 +1797,9 @@ async fn probe(backend: &dyn AgentBackend) -> Probe {
 /// How often plan usage is read again: often enough for a 5-hour window,
 /// rarely enough not to bother the providers.
 const USAGE_REFRESH: Duration = Duration::from_secs(5 * 60);
+
+/// How long one backend may take to list its skills for the machine report.
+const SKILL_LISTING: Duration = Duration::from_secs(10);
 
 /// What the final progress turn asks of a task's agent when its run is
 /// about to end without its progress file written (docs/milestone-5.md §1

@@ -22,4 +22,5 @@ pub mod store;
 pub mod time;
 pub mod tools;
 pub mod work;
+pub mod worker_skills;
 pub mod workspace;

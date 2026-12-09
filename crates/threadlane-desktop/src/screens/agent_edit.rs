@@ -9,6 +9,7 @@ use gpui_kit::component::button::{ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex,
     v_flex,
@@ -16,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use threadlane_core::backend::{ModelChoice, split_effort};
 use threadlane_core::model::BackendKind;
+use threadlane_core::worker_skills::Availability;
 use threadlane_desktop::{Activity, AgentEdit, AgentFields, BACKENDS, Tab, describe};
 
 use super::project::mode_name;
@@ -478,6 +480,92 @@ impl Desktop {
             .children(note.map(|note| meta(note, cx)))
     }
 
+    /// "Skill availability" (#882): for each eligible worker, whether it can
+    /// resolve each picked skill, as its last report says. Read-only.
+    fn skill_availability(&self, edit: &AgentEdit, cx: &mut Context<Self>) -> Div {
+        let mut body = v_flex().gap(XS).child(meta("Skill availability", cx));
+        if edit.skills.is_empty() {
+            return body.child(meta("Pick a task skill to see which workers have it.", cx));
+        }
+        if edit.worker_skills.is_empty() {
+            return body.child(meta("Waiting for the agent's project assignments…", cx));
+        }
+        let several = edit.worker_skills.len() > 1;
+        for entry in &edit.worker_skills {
+            let project = entry.project.as_deref().unwrap_or("General");
+            if several {
+                body = body.child(
+                    div()
+                        .text_size(TYPE_BODY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(project.to_owned()),
+                );
+            }
+            let workers = match &entry.workers {
+                None => {
+                    body = body.child(meta("Asking the workers…", cx));
+                    continue;
+                }
+                Some(Err(error)) => {
+                    body = body.child(meta(format!("Could not read worker skills: {error}"), cx));
+                    continue;
+                }
+                Some(Ok(workers)) => workers,
+            };
+            if workers.is_empty() {
+                body = body.child(meta(
+                    format!("No worker can take new tasks of {project}."),
+                    cx,
+                ));
+                continue;
+            }
+            for line in edit.worker_lines(workers) {
+                let name = if line.is_hub {
+                    format!("{} (hub)", line.worker)
+                } else {
+                    line.worker.clone()
+                };
+                let mut row = h_flex()
+                    .gap(SM)
+                    .flex_wrap()
+                    .items_center()
+                    .child(div().text_size(TYPE_BODY).min_w_32().child(name));
+                for (skill, availability) in line.skills {
+                    let status = match availability {
+                        Availability::Available => Status::Done,
+                        Availability::Missing => Status::Failed,
+                        Availability::Unknown(_) => Status::Idle,
+                    };
+                    let id = SharedString::from(format!(
+                        "skill-availability-{project}-{}-{}-{}",
+                        line.worker, skill.backend, skill.name
+                    ));
+                    row = row.child(
+                        div()
+                            .id(id)
+                            .text_size(TYPE_BODY)
+                            .text_color(status.text(cx.theme()))
+                            .child(format!(
+                                "{}/{}: {}",
+                                skill.backend,
+                                skill.name,
+                                availability.label()
+                            ))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(availability.detail()).build(window, cx)
+                            }),
+                    );
+                }
+                body = body.child(row);
+            }
+        }
+        body.child(meta(
+            "From each worker's last report. The check at launch still decides, and skips a \
+             name the run's repository also defines.",
+            cx,
+        ))
+    }
+
     /// Opens `agent`'s edit view and fills its fields.
     pub(crate) fn open_agent_edit(
         &mut self,
@@ -490,6 +578,7 @@ impl Desktop {
             return;
         };
         self.load_agent_skills(space.into(), Some(agent.into()), cx);
+        self.load_worker_skills(cx);
         self.load_space_skills(space.into(), cx);
         if self.state.models(space).is_none() {
             self.sync_models(space.into(), cx);
@@ -806,6 +895,7 @@ impl Desktop {
             .child(backends)
             .child(self.playbook_picker(&edit.space, true, cx))
             .child(self.skill_picker(true, cx))
+            .child(self.skill_availability(edit, cx))
             .child(
                 h_flex()
                     .justify_between()

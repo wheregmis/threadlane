@@ -180,6 +180,13 @@ impl AgentBackend for CountingBackend {
         self.scripted.probe().await
     }
 
+    async fn installed_skills(
+        &self,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Vec<String>, BackendError> {
+        self.scripted.installed_skills(cwd).await
+    }
+
     async fn run(&self, request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
         let inner = self.scripted.run(request).await?;
         Ok(Box::new(CountingRun {

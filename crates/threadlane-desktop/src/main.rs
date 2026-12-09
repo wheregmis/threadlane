@@ -1605,7 +1605,11 @@ impl Desktop {
                     .collect();
                 self.run(
                     async move { load_modes(&*core.read().await, projects).await },
-                    |this, loaded, _| this.state.apply_modes(loaded),
+                    |this, loaded, cx| {
+                        this.state.apply_modes(loaded);
+                        // The open editor's projects are known now; refresh its workers.
+                        this.load_worker_skills(cx);
+                    },
                     cx,
                 );
             }

@@ -961,6 +961,25 @@ impl ClientCore {
         }
     }
 
+    /// The workers eligible for new tasks of `project` (`None` for General)
+    /// with the skill names each last reported (#882). Older hubs refuse it.
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn worker_skills(
+        &self,
+        space: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<threadlane_core::worker_skills::WorkerSkills>, ClientError> {
+        let request = OrgRequest::WorkerSkills {
+            project: project.map(str::to_owned),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::WorkerSkills { workers }) => Ok(workers),
+            (space, _) => Err(wrong_reply(&space, "worker skills")),
+        }
+    }
+
     /// Lists the models each backend on the selected hub offers, with the
     /// backends that could not list theirs.
     ///

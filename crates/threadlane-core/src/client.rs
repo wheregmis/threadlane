@@ -230,6 +230,10 @@ pub enum OrgRequest {
     InstalledSkills,
     /// The models the hub's configured backends list, with their efforts.
     Models,
+    /// The workers eligible for new tasks of a project, each with the skill
+    /// names its backends last reported (#882). `None` means the General
+    /// project. Older hubs reject it.
+    WorkerSkills { project: Option<String> },
     CreateAgentWithSkills {
         name: String,
         role: String,
@@ -490,6 +494,9 @@ pub enum OrgReply {
         /// Backends that failed to list theirs; their bindings can't be checked.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unavailable: Vec<BackendKind>,
+    },
+    WorkerSkills {
+        workers: Vec<crate::worker_skills::WorkerSkills>,
     },
     Models {
         models: BTreeMap<BackendKind, Vec<crate::backend::ModelChoice>>,

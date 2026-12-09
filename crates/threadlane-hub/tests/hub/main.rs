@@ -30,6 +30,7 @@ mod task_archive;
 mod tasks;
 mod timers;
 mod tools;
+mod worker_skills;
 
 mod agents;
 mod archive;
