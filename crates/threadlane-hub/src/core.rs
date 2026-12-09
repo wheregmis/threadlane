@@ -5,6 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde_json::json;
 use threadlane_core::adapters::ChannelAdapter;
@@ -59,6 +60,8 @@ pub(crate) struct Inner {
     /// Ended tasks whose worktrees were kept, and when.
     pub(crate) kept_worktrees: Arc<tokio::sync::Mutex<HashMap<TaskId, Timestamp>>>,
     pub(crate) last_pruned: Arc<tokio::sync::Mutex<Option<Timestamp>>>,
+    /// When finished tasks were last archived; separate from pruning.
+    pub(crate) last_archived: Arc<tokio::sync::Mutex<Option<Timestamp>>>,
     /// Reads the free bytes on the disk holding the workspaces (#803).
     pub(crate) disk_space: DiskSpace,
     /// Whether the last disk check found the workspaces' disk low on space.
@@ -167,6 +170,7 @@ impl HubCore {
                 project_removal,
                 kept_worktrees: Arc::default(),
                 last_pruned: Arc::default(),
+                last_archived: Arc::default(),
                 disk_space: DiskSpace::default(),
                 disk_low: Arc::default(),
                 pull_status: Arc::default(),
@@ -589,6 +593,50 @@ impl HubCore {
         Ok(())
     }
 
+    /// Archives the finished tasks that finished more than the space's
+    /// setting ago, in bounded batches. Archiving only marks tasks: nothing
+    /// is deleted and worktrees are untouched. Returns how many it archived.
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub async fn archive_finished_tasks_once(&self) -> Result<usize, HubError> {
+        let days = self.inner.db.archive_finished_days().await?;
+        if days == 0 {
+            return Ok(0);
+        }
+        let now = self.inner.clock.now();
+        let before = now - Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+        let batch = self.inner.settings.pruning_batch_size.max(1);
+        let mut archived = 0;
+        loop {
+            let count = self
+                .inner
+                .db
+                .archive_finished_tasks(before, now, batch)
+                .await?;
+            archived += count;
+            if count < batch {
+                break;
+            }
+        }
+        *self.inner.last_archived.lock().await = Some(now);
+        if archived > 0 {
+            tracing::info!(archived, days, "archived finished tasks");
+        }
+        Ok(archived)
+    }
+
+    async fn archive_finished_tasks_if_due(&self, now: Timestamp) -> Result<(), HubError> {
+        if let Some(previous) = *self.inner.last_archived.lock().await
+            && now.saturating_since(previous) < self.inner.settings.pruning_interval
+        {
+            return Ok(());
+        }
+        self.archive_finished_tasks_once().await?;
+        Ok(())
+    }
+
     /// Releases expired leases (their claimed events return to pending),
     /// sends the account notices that are due (Plan.md §5.3), and nudges
     /// runners if any lane is ready. Returns the released lanes.
@@ -631,6 +679,7 @@ impl HubCore {
         }
         let disk_low = self.check_disk_space(now).await;
         self.remove_idle_worktrees(now, disk_low).await?;
+        self.archive_finished_tasks_if_due(now).await?;
         self.prune_tasks_if_due(now).await?;
         Ok(expired)
     }

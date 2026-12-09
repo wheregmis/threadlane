@@ -1964,6 +1964,19 @@ async fn a_failed_task_can_be_retried_with_its_last_error_and_runs_again() {
     let failed = task(&hub, "T-0001").await;
     assert_eq!(failed.status, TaskStatus::Failed);
     let first_end = hub.db.task_completed_at(failed.id).await.unwrap().unwrap();
+    // An archived failed task returns to the board when it is retried.
+    let archived = hub
+        .api
+        .tasks(TaskRequest::SetArchived {
+            task: failed.id,
+            archived: true,
+        })
+        .await
+        .unwrap();
+    let TaskReply::Task { task: archived } = archived else {
+        panic!("a task");
+    };
+    assert!(archived.is_archived());
 
     let retried = hub
         .api
@@ -1975,6 +1988,7 @@ async fn a_failed_task_can_be_retried_with_its_last_error_and_runs_again() {
     };
     assert_eq!(retried.status, TaskStatus::Queued);
     assert_eq!(retried.waiting_reason, None);
+    assert_eq!(retried.archived_at, None, "retrying unarchives it");
     let again = hub.api.tasks(TaskRequest::Retry { task: failed.id }).await;
     assert!(
         matches!(&again, Err(ApiError::Invalid(why)) if why.contains("only a failed task")),

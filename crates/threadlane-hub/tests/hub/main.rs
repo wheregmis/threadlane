@@ -25,6 +25,7 @@ mod run_loop;
 mod sessions;
 mod socket;
 mod space_lead;
+mod task_archive;
 mod tasks;
 mod timers;
 mod tools;

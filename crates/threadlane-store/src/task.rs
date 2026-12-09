@@ -95,8 +95,8 @@ const TERMINAL: &str = "'done', 'failed', 'cancelled'";
 
 const TASK_FIELDS: &str = "id, project_id, lane_id, agent_id, title, goal, repositories,
     parent_task_id, origin, status, priority, created_by_call, last_machine_id, waiting_reason,
-    result, created_at, publication_blocker, playbooks";
-const TASK_FIELD_COUNT: usize = 18;
+    result, created_at, publication_blocker, playbooks, archived_at";
+const TASK_FIELD_COUNT: usize = 19;
 
 fn decode_task(row: &Row, depends_on: Vec<TaskId>) -> StoreResult<Task> {
     let c = Cols(row);
@@ -120,6 +120,7 @@ fn decode_task(row: &Row, depends_on: Vec<TaskId>) -> StoreResult<Task> {
         created_at: c.ts(15)?,
         publication_blocker: c.opt_text(16)?,
         playbooks: c.de(17)?,
+        archived_at: c.opt_ts(18)?,
     })
 }
 
@@ -828,7 +829,8 @@ async fn retry_in(
     // The one way out of `failed`, which the lifecycle otherwise ends.
     exec(
         conn,
-        "UPDATE tasks SET status = ?1, waiting_reason = NULL, result = NULL WHERE id = ?2",
+        "UPDATE tasks SET status = ?1, waiting_reason = NULL, result = NULL, archived_at = NULL
+         WHERE id = ?2",
         params![TaskStatus::Queued.as_str(), id.get()],
     )
     .await?;
@@ -2304,7 +2306,8 @@ impl TaskStore for HubDb {
         {
             exec(
                 conn,
-                "UPDATE tasks SET status = ?1, waiting_reason = NULL, result = NULL WHERE id = ?2",
+                "UPDATE tasks SET status = ?1, waiting_reason = NULL, result = NULL, archived_at = NULL
+         WHERE id = ?2",
                 params![TaskStatus::Queued.as_str(), id.get()],
             )
             .await?;

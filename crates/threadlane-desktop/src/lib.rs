@@ -109,8 +109,8 @@ pub use routines::{
     Cadence, RoutineForm, RoutineGroup, RoutineRow, RoutineText, RoutinesLoad, load_routines,
 };
 pub use settings::{
-    Appearance, Models, Notifications, PACING_FIELDS, PacingField, SETTINGS_FILE, SpaceRow,
-    load_metrics, parse_pacing,
+    ARCHIVE_DAYS, Appearance, ArchiveChoice, Models, Notifications, PACING_FIELDS, PacingField,
+    SETTINGS_FILE, SpaceRow, load_metrics, parse_pacing,
 };
 pub use skills::{
     SKILL_STARTERS, SkillChange, SkillStarter, SkillsLoad, SpaceSkill, append_skill_mention,
@@ -1496,6 +1496,8 @@ pub struct AppState {
     /// A lead picked on a project Chat tab: the page, then who it sends to.
     chat_target: Option<((String, String), (String, String))>,
     pacing: HashMap<String, Result<Pacing, String>>,
+    /// Each space's days after which finished tasks are archived.
+    task_archiving: HashMap<String, Result<u32, String>>,
     pacing_edit: Option<String>,
     pacing_saving: bool,
     stopping: Vec<InSpace<LaneTarget>>,

@@ -65,6 +65,7 @@ impl Desktop {
         {
             let ceiling = self.space_ceiling(&row.paired_as, cx);
             let pacing = self.space_pacing(&row.paired_as, cx);
+            let archiving = self.task_archiving(&row.paired_as, cx);
             let mut metrics = v_flex().gap(XS).pt(SM).child(section("Metrics"));
             metrics = match self.state.metrics_rows(&row.paired_as, when) {
                 Ok(rows) => {
@@ -107,6 +108,7 @@ impl Desktop {
                         cx,
                     ))
                     .child(ceiling)
+                    .child(archiving)
                     .child(pacing)
                     .child(metrics),
             );
@@ -304,6 +306,67 @@ impl Desktop {
                 )
                 .child(control),
         )
+    }
+}
+
+impl Desktop {
+    /// After how many days finished tasks leave the board and lists. It
+    /// deletes nothing and leaves worktrees alone.
+    fn task_archiving(&self, space: &str, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let control = match self.state.task_archiving_choices(space) {
+            Ok(choices) => {
+                let named = space.to_owned();
+                let days: Vec<u32> = choices.iter().map(|choice| choice.days).collect();
+                ButtonGroup::new(SharedString::from(format!("task-archiving-{space}")))
+                    .outline()
+                    .compact()
+                    .children(choices.iter().map(|choice| {
+                        button(SharedString::from(format!(
+                            "task-archiving-{space}-{}",
+                            choice.days
+                        )))
+                        .label(choice.label.clone())
+                        .accessibility_label(if choice.days == 0 {
+                            format!("Never archive finished tasks in {space}")
+                        } else {
+                            format!(
+                                "Archive finished tasks in {space} after {} days",
+                                choice.days
+                            )
+                        })
+                        .selected(choice.selected)
+                    }))
+                    .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+                        if let Some(days) = clicked.first().and_then(|index| days.get(*index)) {
+                            this.set_task_archiving(named.clone(), *days, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            Err(why) => meta(why.to_owned(), cx).into_any_element(),
+        };
+        v_flex()
+            .gap(XS)
+            .pt(SM)
+            .child(
+                h_flex()
+                    .gap(MD)
+                    .text_size(TYPE_BODY)
+                    .child(
+                        div()
+                            .w(LABEL_WIDTH)
+                            .flex_none()
+                            .text_color(muted)
+                            .child("Archive finished tasks"),
+                    )
+                    .child(control),
+            )
+            .child(meta(
+                "Done, cancelled and failed tasks leave the board and lists after this long. \
+                 They stay searchable and can be unarchived; nothing is deleted.",
+                cx,
+            ))
     }
 }
 

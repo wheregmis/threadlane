@@ -210,7 +210,9 @@ pub(crate) fn build_sections(state: &AppState) -> Vec<PaletteSection> {
     for space in state.spaces() {
         for summary in &space.tasks {
             let id = summary.task.id.to_string();
-            let label = if multi_space {
+            // Archived tasks are off the board but still found here.
+            let archived = summary.task.is_archived();
+            let mut label = if multi_space {
                 format!(
                     "{id} {} ({} / {})",
                     summary.task.title, space.name, summary.project
@@ -218,15 +220,22 @@ pub(crate) fn build_sections(state: &AppState) -> Vec<PaletteSection> {
             } else {
                 format!("{id} {} ({})", summary.task.title, summary.project)
             };
+            if archived {
+                label.push_str(" · archived");
+            }
+            let mut keywords = vec![
+                id,
+                space.name.clone(),
+                summary.project.clone(),
+                summary.agent.clone(),
+                "task".into(),
+            ];
+            if archived {
+                keywords.push("archived".into());
+            }
             tasks.push(PaletteEntry {
                 label,
-                keywords: vec![
-                    id,
-                    space.name.clone(),
-                    summary.project.clone(),
-                    summary.agent.clone(),
-                    "task".into(),
-                ],
+                keywords,
                 icon: AppIcon::FileText,
                 action: PaletteAction::Go(Screen::Task {
                     space: space.name.clone(),

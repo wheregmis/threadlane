@@ -980,6 +980,35 @@ impl Desktop {
                     })),
             ),
         };
+        // A finished task can be archived off the board, and back again.
+        let task_archived = detail.summary.task.is_archived();
+        let archive_space = space.to_owned();
+        let archive = (detail.summary.task.status.is_terminal() && !archived).then(|| {
+            button("task-archive")
+                .small()
+                .ghost()
+                .label(if task_archived {
+                    "Unarchive"
+                } else {
+                    "Archive"
+                })
+                .accessibility_label(format!(
+                    "{} {task}",
+                    if task_archived {
+                        "Unarchive"
+                    } else {
+                        "Archive"
+                    }
+                ))
+                .tooltip(if task_archived {
+                    "Put it back on the board and task lists"
+                } else {
+                    "Take it off the board and task lists; search still finds it"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_task_archived(archive_space.clone(), task, !task_archived, cx);
+                }))
+        });
         let inspector_toggle = (!review_open).then(|| {
             if inspector_in_sheet {
                 let sheet_space = space.to_owned();
@@ -1093,7 +1122,12 @@ impl Desktop {
                     .flex_none()
                     .ml_1()
                     .child(status_badge(status, Status::task(status), cx)),
-            );
+            )
+            .children(task_archived.then(|| {
+                div()
+                    .flex_none()
+                    .child(status_badge("Archived", Status::Idle, cx))
+            }));
 
         let trailing = h_flex()
             .flex_none()
@@ -1101,6 +1135,7 @@ impl Desktop {
             .gap_2()
             .children(stop)
             .children(control)
+            .children(archive)
             .children(inspector_toggle);
 
         h_flex()
@@ -2441,6 +2476,7 @@ mod tests {
                     result: None,
                     created_at: Timestamp::from_millis(0),
                     publication_blocker: None,
+                    archived_at: None,
                     playbooks: Vec::new(),
                 },
                 project: "app".into(),

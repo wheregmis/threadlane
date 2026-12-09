@@ -164,6 +164,24 @@ pub(super) async fn handle(api: &ClientApi, request: TaskRequest) -> Result<Task
             inner.wake.wake(WakeTarget::Lane(retried.lane_id));
             Ok(TaskReply::Task { task: retried })
         }
+        TaskRequest::SetArchived { task: id, archived } => {
+            let task = db
+                .task(id)
+                .await
+                .map_err(api_error)?
+                .ok_or_else(|| ApiError::NotFound(format!("task {id}")))?;
+            if archived && !task.status.is_terminal() {
+                return Err(ApiError::Invalid(format!(
+                    "task {id} is {}; only a done, cancelled or failed task can be archived",
+                    task.status
+                )));
+            }
+            let task = db
+                .set_task_archived(id, archived, inner.clock.now())
+                .await
+                .map_err(api_error)?;
+            Ok(TaskReply::Task { task })
+        }
         TaskRequest::Reassign { task: id, agent } => {
             let task = db
                 .task(id)

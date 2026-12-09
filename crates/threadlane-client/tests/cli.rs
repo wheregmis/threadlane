@@ -524,6 +524,7 @@ impl HubApi for FakeHub {
                     result: None,
                     created_at: Timestamp::from_millis(1_000),
                     publication_blocker: None,
+                    archived_at: None,
                     playbooks: Vec::new(),
                 },
             }),
