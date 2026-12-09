@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use threadlane_core::client::RunStep;
 use threadlane_core::ids::{LaneId, RunId};
-use threadlane_core::live::{LiveCursor, LiveRun, LiveRunEvent};
+use threadlane_core::live::{LiveAct, LiveCursor, LiveRun, LiveRunEvent};
 use threadlane_core::time::Timestamp;
 use tokio::sync::watch;
 
@@ -37,6 +37,8 @@ struct State {
     /// The run each lane is known to be running, to end it when the lane's
     /// lease ends without a run ending (a crash, an expired lease).
     lanes: HashMap<LaneId, RunId>,
+    /// The acts each active run was announced with, so one is sent once.
+    acts: HashMap<RunId, Vec<LiveAct>>,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,7 @@ impl LiveLog {
         if let Some(previous) = state.lanes.insert(run.lane_id, run.run_id)
             && previous != run.run_id
         {
+            state.acts.remove(&previous);
             self.record(
                 &mut state,
                 LiveRunEvent::RunEnded {
@@ -92,13 +95,45 @@ impl LiveLog {
     /// An active run recorded a step.
     pub(crate) fn step(&self, run_id: RunId, step: RunStep) {
         let mut state = self.lock();
-        self.record(&mut state, LiveRunEvent::RunStep { run_id, step });
+        self.record(
+            &mut state,
+            LiveRunEvent::RunStep {
+                run_id,
+                step,
+                act: None,
+            },
+        );
+    }
+
+    /// An active run did something that shows as a card (#859). Each act is
+    /// announced once per run, as a step that names it.
+    pub(crate) fn acted(&self, run_id: RunId, act: LiveAct, at: Timestamp) {
+        let mut state = self.lock();
+        let seen = state.acts.entry(run_id).or_default();
+        if seen.contains(&act) {
+            return;
+        }
+        seen.push(act.clone());
+        let step = RunStep {
+            kind: "act".to_owned(),
+            description: act.describe(),
+            at,
+        };
+        self.record(
+            &mut state,
+            LiveRunEvent::RunStep {
+                run_id,
+                step,
+                act: Some(act),
+            },
+        );
     }
 
     /// A run ended.
     pub(crate) fn ended(&self, run_id: RunId, at: Timestamp) {
         let mut state = self.lock();
         state.lanes.retain(|_, run| *run != run_id);
+        state.acts.remove(&run_id);
         self.record(
             &mut state,
             LiveRunEvent::RunEnded {
@@ -112,6 +147,7 @@ impl LiveLog {
     pub(crate) fn lane_ended(&self, lane: LaneId, at: Timestamp) {
         let mut state = self.lock();
         if let Some(run_id) = state.lanes.remove(&lane) {
+            state.acts.remove(&run_id);
             self.record(
                 &mut state,
                 LiveRunEvent::RunEnded {
@@ -128,6 +164,12 @@ impl LiveLog {
         let mut state = self.lock();
         for run in runs {
             state.lanes.entry(run.lane_id).or_insert(run.run_id);
+            let seen = state.acts.entry(run.run_id).or_default();
+            for act in &run.acts {
+                if !seen.contains(act) {
+                    seen.push(act.clone());
+                }
+            }
         }
     }
 
@@ -177,6 +219,7 @@ mod tests {
             task_id: None,
             started_at: Timestamp::from_millis(0),
             latest_step: None,
+            acts: Vec::new(),
         }
     }
 
@@ -267,5 +310,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn an_act_is_announced_once_as_a_named_step() {
+        let log = LiveLog::default();
+        log.started(run(1, 10), at(1));
+        let act = LiveAct::DecisionOpened {
+            decision_id: threadlane_core::ids::DecisionId(4),
+            question: "Merge?".to_owned(),
+        };
+        log.acted(RunId(1), act.clone(), at(2));
+        log.acted(RunId(1), act.clone(), at(3));
+        let Since::Events(_, events) = log.since(Some(LiveCursor {
+            epoch: log.epoch,
+            seq: 1,
+        })) else {
+            panic!("events")
+        };
+        assert_eq!(
+            events,
+            vec![LiveRunEvent::RunStep {
+                run_id: RunId(1),
+                step: RunStep {
+                    kind: "act".to_owned(),
+                    description: "Asked you (D-0004)".to_owned(),
+                    at: at(2),
+                },
+                act: Some(act.clone()),
+            }]
+        );
+        // A run a snapshot found with the act already is not told it again.
+        let mut known = run(2, 11);
+        known.acts.push(act.clone());
+        log.known(&[known]);
+        log.acted(RunId(2), act, at(4));
+        assert_eq!(log.lock().seq, 2);
     }
 }

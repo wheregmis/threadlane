@@ -83,6 +83,57 @@ impl LocalLink {
         }
     }
 
+    /// Tells live followers what a tool call of `run_id` did that shows as
+    /// a card (#859): the tasks it created and decisions it opened, read
+    /// back from the database after the call committed them, or that a
+    /// pull request of its task changed. Best effort, like the start.
+    async fn announce_act(&self, run_id: RunId, tool: &str, answer: &Result<Json, ToolError>) {
+        use threadlane_core::forge::{
+            CLOSE_PULL_REQUEST, EDIT_PULL_REQUEST, FAST_FORWARD_PULL_REQUEST, MARK_READY, MERGE,
+            OPEN_PULL_REQUEST, PUBLISH_BRANCH, RETARGET_PULL_REQUEST,
+        };
+        use threadlane_core::live::LiveAct;
+        let inner = &self.core.inner;
+        let read_back = match answer {
+            Ok(_) => tool == crate::tools::CREATE_TASK,
+            Err(ToolError::WaitingOnYou) => true,
+            Err(_) => return,
+        };
+        let pull_request = answer.is_ok()
+            && [
+                OPEN_PULL_REQUEST,
+                PUBLISH_BRANCH,
+                MARK_READY,
+                FAST_FORWARD_PULL_REQUEST,
+                EDIT_PULL_REQUEST,
+                RETARGET_PULL_REQUEST,
+                CLOSE_PULL_REQUEST,
+                MERGE,
+            ]
+            .contains(&tool);
+        let mut acts = Vec::new();
+        if read_back {
+            match inner.db.run_acts(run_id).await {
+                Ok(found) => acts = found,
+                Err(error) => tracing::warn!(%error, %run_id, "could not read a run's acts"),
+            }
+        }
+        if pull_request {
+            match inner.db.live_runs(Some(run_id)).await {
+                Ok(runs) => acts.extend(
+                    runs.into_iter()
+                        .filter_map(|run| run.task_id)
+                        .map(|task_id| LiveAct::PullRequest { task_id }),
+                ),
+                Err(error) => tracing::warn!(%error, %run_id, "could not read a run's task"),
+            }
+        }
+        let now = inner.clock.now();
+        for act in acts {
+            inner.live.acted(run_id, act, now);
+        }
+    }
+
     /// Tells live followers that `run_id` ended.
     fn announce_end(&self, run_id: RunId) {
         let inner = &self.core.inner;
@@ -240,7 +291,9 @@ impl HubLink for LocalLink {
         tool: &str,
         arguments: &Json,
     ) -> Result<Json, ToolError> {
-        self.gateway(lease, run_id, call_id, tool, arguments).await
+        let answer = self.gateway(lease, run_id, call_id, tool, arguments).await;
+        self.announce_act(run_id, tool, &answer).await;
+        answer
     }
 
     async fn complete(
