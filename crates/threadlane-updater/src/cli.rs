@@ -15,6 +15,8 @@ use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,6 +56,11 @@ pub fn default_target() -> Option<PathBuf> {
 /// Brings the CLI at `target` to the build of `source`, when a Threadlane
 /// installer wrote `target` and it is older.
 pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
+    // One sync at a time in this process, each with a staging file of its
+    // own, so a sync publishes only the bytes it staged and recorded.
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let metadata = match fs::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Sync::Missing),
@@ -83,32 +90,79 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     }
 
     let dir = target.parent().context("The CLI has no folder")?;
-    let staged = dir.join(format!(".{CLI}.new"));
-    fs::copy(source, &staged).context("Cannot stage the threadlane CLI")?;
+    let staged = Staged(staging_path(dir, CLI));
+    fs::copy(source, &staged.0).context("Cannot stage the threadlane CLI")?;
     fs::set_permissions(
-        &staged,
+        &staged.0,
         Permissions::from_mode(metadata.permissions().mode() & 0o777),
     )?;
-    File::open(&staged)?.sync_all()?;
-    let written = digest(&staged)?;
+    File::open(&staged.0)?.sync_all()?;
+    let written = digest(&staged.0)?;
+    if !still_ours(target, &installed)? {
+        return Ok(Sync::NotOurs("it changed while it was being updated"));
+    }
     // The record names both files before the swap, so whichever one is in
     // place if the app stops here, the next start still knows it as ours.
     write_record(dir, &record, &[&installed, &written])?;
+    // Checked once more right before the rename. A user replacing the CLI
+    // in the moment between this check and the rename can still have it
+    // overwritten; no rename can compare and swap a file's content.
+    if !still_ours(target, &installed)? {
+        write_record(dir, &record, &[&installed])?;
+        return Ok(Sync::NotOurs("it changed while it was being updated"));
+    }
     // Renamed into place: a `threadlane` still running keeps its old file.
-    fs::rename(&staged, target).context("Cannot replace the threadlane CLI")?;
+    fs::rename(&staged.0, target).context("Cannot replace the threadlane CLI")?;
+    sync_dir(dir)?;
     write_record(dir, &record, &[&written])?;
     Ok(Sync::Updated { from, to })
 }
 
+/// Serializes [sync] within this process.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// A staging file, removed unless it was renamed into place.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// A staging name no other sync, in this process or another, is using.
+fn staging_path(dir: &Path, name: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{n}.new", std::process::id()))
+}
+
+/// Whether `target` is still the regular file whose hash is `installed`.
+fn still_ours(target: &Path, installed: &str) -> Result<bool> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(digest(target)? == installed),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Cannot read the installed threadlane CLI"),
+    }
+}
+
+/// Makes the renames in `dir` durable.
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)?
+        .sync_all()
+        .context("Cannot sync the threadlane CLI's folder")
+}
+
 /// Replaces the record in one rename, so it is never half written.
 fn write_record(dir: &Path, record: &Path, hashes: &[&str]) -> Result<()> {
-    let staged = dir.join(format!("{RECORD}.new"));
+    let staged = Staged(staging_path(dir, RECORD.trim_start_matches('.')));
     let mut text = hashes.join("\n");
     text.push('\n');
-    fs::write(&staged, text)?;
-    File::open(&staged)?.sync_all()?;
-    fs::rename(&staged, record).context("Cannot record the threadlane CLI")?;
-    Ok(())
+    fs::write(&staged.0, text)?;
+    File::open(&staged.0)?.sync_all()?;
+    fs::rename(&staged.0, record).context("Cannot record the threadlane CLI")?;
+    sync_dir(dir)
 }
 
 fn record_path(target: &Path) -> Result<PathBuf> {
@@ -225,7 +279,13 @@ mod tests {
         // The record follows the new file, so the next update applies too.
         let record = fs::read_to_string(target.with_file_name(RECORD)).unwrap();
         assert_eq!(record.trim(), digest(&target).unwrap());
-        assert!(!target.with_file_name(".threadlane.new").exists());
+        // Nothing staged is left behind.
+        let left: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".new"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
@@ -349,6 +409,47 @@ mod tests {
             version_within(&answers, Duration::from_secs(5)),
             Some(Version::new(0, 1, 58))
         );
+    }
+
+    #[test]
+    fn overlapping_syncs_each_publish_what_they_recorded() {
+        let (dir, _source, target) = setup("0.1.57", "0.1.58");
+        let sources: Vec<PathBuf> = (58..62)
+            .map(|patch| {
+                let source = dir.path().join(format!("bundled-{patch}"));
+                cli(&source, &format!("0.1.{patch}"));
+                source
+            })
+            .collect();
+        thread::scope(|scope| {
+            for source in &sources {
+                let target = &target;
+                scope.spawn(move || sync(source, target).unwrap());
+            }
+        });
+        let installed = fs::read(&target).unwrap();
+        assert!(sources.iter().any(|s| fs::read(s).unwrap() == installed));
+        assert_eq!(
+            fs::read_to_string(target.with_file_name(RECORD))
+                .unwrap()
+                .trim(),
+            digest(&target).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_cli_changed_mid_update_is_no_longer_ours() {
+        let (dir, _source, target) = setup("0.1.57", "0.1.58");
+        let installed = digest(&target).unwrap();
+        assert!(still_ours(&target, &installed).unwrap());
+        cli(&target, "0.1.40");
+        assert!(!still_ours(&target, &installed).unwrap());
+        fs::remove_file(&target).unwrap();
+        assert!(!still_ours(&target, &installed).unwrap());
+        let own = dir.path().join("own");
+        cli(&own, "0.1.57");
+        std::os::unix::fs::symlink(&own, &target).unwrap();
+        assert!(!still_ours(&target, &digest(&own).unwrap()).unwrap());
     }
 
     #[test]

@@ -62,7 +62,10 @@ mkdir -p "$BIN_DIR"
 # Move into place with a rename so a running hub keeps its old inode until restarted.
 for f in threadlane threadlane-hub threadlane-desktop; do
   [ -f "$tmp/x/$f" ] || continue
-  cp "$tmp/x/$f" "$BIN_DIR/.$f.new" && chmod 755 "$BIN_DIR/.$f.new" && mv -f "$BIN_DIR/.$f.new" "$BIN_DIR/$f"
+  # Any failed step stops the install, so the record below never names a
+  # file this script did not write.
+  { cp "$tmp/x/$f" "$BIN_DIR/.$f.new" && chmod 755 "$BIN_DIR/.$f.new" && mv -f "$BIN_DIR/.$f.new" "$BIN_DIR/$f"; } \
+    || { rm -f "$BIN_DIR/.$f.new"; die "cannot install $BIN_DIR/$f"; }
   echo "Installed $BIN_DIR/$f"
 done
 
@@ -72,7 +75,9 @@ done
 if [ -f "$tmp/x/threadlane" ]; then
   if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$BIN_DIR/threadlane" | awk '{ print $1 }')
   else sum=$(shasum -a 256 "$BIN_DIR/threadlane" | awk '{ print $1 }'); fi
-  echo "$sum" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"
+  [ -n "$sum" ] || die "cannot hash $BIN_DIR/threadlane"
+  { echo "$sum" > "$BIN_DIR/.threadlane.sha256.new" && mv -f "$BIN_DIR/.threadlane.sha256.new" "$BIN_DIR/.threadlane.sha256"; } \
+    || die "cannot record $BIN_DIR/threadlane"
 fi
 
 if [ -d "$tmp/x/Threadlane.app" ]; then

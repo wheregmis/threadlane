@@ -1,0 +1,138 @@
+//! Runs the repository's `install.sh` against a fake release, with `curl`
+//! and `uname` replaced, to check what it records for the app's CLI updates.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use threadlane_testkit::script::write_executable;
+
+const VERSION: &str = "0.1.99";
+
+struct Release {
+    dir: tempfile::TempDir,
+}
+
+impl Release {
+    /// A Linux x86_64 release package holding `threadlane` and its sums.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let package = root.join("package");
+        fs::create_dir(&package).unwrap();
+        write_executable(
+            &package.join("threadlane"),
+            &format!("#!/bin/sh\necho 'threadlane {VERSION}'\n"),
+        );
+        let release = root.join("release");
+        fs::create_dir(&release).unwrap();
+        let asset = format!("Threadlane-{VERSION}-linux-x86_64.tar.gz");
+        let tar = Command::new("tar")
+            .arg("-czf")
+            .arg(release.join(&asset))
+            .arg("-C")
+            .arg(&package)
+            .arg("threadlane")
+            .status()
+            .unwrap();
+        assert!(tar.success());
+        fs::write(
+            release.join("SHA256SUMS"),
+            format!("{}  {asset}\n", sha256(&release.join(&asset))),
+        )
+        .unwrap();
+
+        let fakes = root.join("fakes");
+        fs::create_dir(&fakes).unwrap();
+        write_executable(
+            &fakes.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+        );
+        write_executable(
+            &fakes.join("curl"),
+            &format!(
+                "#!/bin/sh\nout=\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 exec cp \"{}/$(basename \"$1\")\" \"$out\"\n",
+                release.display()
+            ),
+        );
+        fs::create_dir(root.join("bin")).unwrap();
+        Self { dir }
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.dir.path().join("bin")
+    }
+
+    fn fakes(&self) -> PathBuf {
+        self.dir.path().join("fakes")
+    }
+
+    fn install(&self) -> Output {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+        let path = format!(
+            "{}:{}",
+            self.fakes().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new("sh")
+            .arg(script)
+            .arg(VERSION)
+            .env("PATH", path)
+            .env("THREADLANE_BIN_DIR", self.bin())
+            .env("THREADLANE_APP_DIR", self.dir.path().join("apps"))
+            .output()
+            .unwrap()
+    }
+}
+
+fn sha256(path: &Path) -> String {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi")
+        .arg("sh")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn records_the_cli_it_installed() {
+    let release = Release::new();
+    let out = release.install();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli = release.bin().join("threadlane");
+    let record = fs::read_to_string(release.bin().join(".threadlane.sha256")).unwrap();
+    assert_eq!(record.trim(), sha256(&cli));
+}
+
+#[test]
+fn a_failed_copy_stops_before_recording_a_cli_it_did_not_write() {
+    let release = Release::new();
+    // Someone's own CLI, already in the bin folder.
+    let cli = release.bin().join("threadlane");
+    write_executable(&cli, "#!/bin/sh\necho 'threadlane 0.0.1-mine'\n");
+    let before = fs::read(&cli).unwrap();
+    // chmod fails on the staged CLI, so the rename never runs.
+    write_executable(
+        &release.fakes().join("chmod"),
+        "#!/bin/sh\ncase \"$2\" in */.threadlane.new) exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+    );
+    let out = release.install();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot install"));
+    assert_eq!(fs::read(&cli).unwrap(), before);
+    assert!(!release.bin().join(".threadlane.sha256").exists());
+    assert!(!release.bin().join(".threadlane.new").exists());
+}
