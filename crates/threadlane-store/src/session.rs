@@ -775,6 +775,37 @@ impl HubDb {
         .await
     }
 
+    /// Every active run with its lane and project, oldest first, or only
+    /// `run` when given and still active. Read for the live run-status
+    /// channel (#857), which writes nothing.
+    pub async fn live_runs(
+        &self,
+        run: Option<RunId>,
+    ) -> StoreResult<Vec<threadlane_core::live::LiveRun>> {
+        let conn = self.db.reader()?;
+        query_all(
+            &conn,
+            "SELECT r.id, l.id, l.kind, l.project_id, p.name, l.task_id, r.started_at
+             FROM runs r JOIN lanes l ON l.id = r.lane_id JOIN projects p ON p.id = l.project_id
+             WHERE r.status = 'active' AND (?1 IS NULL OR r.id = ?1) ORDER BY r.id",
+            params![run.map(RunId::get)],
+            |row| {
+                let row = Cols(row);
+                Ok(threadlane_core::live::LiveRun {
+                    run_id: row.id(0)?,
+                    lane_id: row.id(1)?,
+                    lane_kind: row.parse(2)?,
+                    project_id: row.id(3)?,
+                    project: row.text(4)?,
+                    task_id: row.opt_id(5)?,
+                    started_at: row.ts(6)?,
+                    latest_step: None,
+                })
+            },
+        )
+        .await
+    }
+
     /// The active run on this lane, if any.
     pub async fn active_lane_run(&self, lane_id: LaneId) -> StoreResult<Option<Run>> {
         let conn = self.db.reader()?;

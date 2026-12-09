@@ -17,6 +17,7 @@ use crate::admission::AdmittedKey;
 use crate::ids::{
     DecisionId, EventId, LaneId, MachineId, ProjectId, RunId, StandingRuleId, TaskId, TimerId,
 };
+use crate::live::{LiveCursor, LiveRunUpdate};
 use crate::model::{
     Account, Agent, BackendKind, Cell, Decision, DecisionStat, EventKind, Machine, MemoryFile,
     Mode, OutboxMessage, Recurrence, Repository, Run, StandingRule, Task, Timer,
@@ -1213,6 +1214,20 @@ pub trait HubApi: Send + Sync + fmt::Debug {
     /// none, waits up to `wait` for the next one, then returns what there is,
     /// possibly nothing.
     async fn feed(&self, after: i64, wait: Duration) -> Result<Vec<FeedItem>, ApiError>;
+    /// The live run-status channel (#857): what changed in the active runs
+    /// after `after`, or a snapshot of them when `after` is `None` or no
+    /// longer usable. Waits up to `wait` for a change when there is none.
+    /// Nothing it returns is durable. The default refuses, as a hub from
+    /// before the channel does; clients then poll instead.
+    async fn live_runs(
+        &self,
+        _after: Option<LiveCursor>,
+        _wait: Duration,
+    ) -> Result<LiveRunUpdate, ApiError> {
+        Err(ApiError::Invalid(
+            "live run status is not offered here".into(),
+        ))
+    }
     /// Reads or changes the space's projects, agents, and bindings.
     async fn org(&self, request: OrgRequest) -> Result<OrgReply, ApiError>;
     /// Lists or answers the decisions waiting on you.
@@ -1265,6 +1280,13 @@ pub enum ClientRequest {
         after: i64,
         wait_ms: u64,
     },
+    /// [`HubApi::live_runs`]. A hub from before it cannot parse it and
+    /// answers [`ApiError::Invalid`].
+    LiveRuns {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<LiveCursor>,
+        wait_ms: u64,
+    },
     Org {
         request: OrgRequest,
     },
@@ -1305,6 +1327,7 @@ pub enum ClientResponse {
     Projects { projects: Vec<ProjectSummary> },
     Accepted { accepted: Accepted },
     Feed { items: Vec<FeedItem> },
+    LiveRuns { update: LiveRunUpdate },
     Org { reply: OrgReply },
     Decisions { reply: DecisionReply },
     Pairing { reply: PairingReply },
@@ -1337,6 +1360,10 @@ pub async fn dispatch(api: &dyn HubApi, request: ClientRequest) -> ClientRespons
             .feed(after, Duration::from_millis(wait_ms))
             .await
             .map(|items| ClientResponse::Feed { items }),
+        ClientRequest::LiveRuns { after, wait_ms } => api
+            .live_runs(after, Duration::from_millis(wait_ms))
+            .await
+            .map(|update| ClientResponse::LiveRuns { update }),
         ClientRequest::Org { request } => api
             .org(request)
             .await

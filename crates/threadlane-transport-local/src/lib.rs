@@ -21,6 +21,7 @@ use threadlane_core::client::{
 use threadlane_core::client::{
     OperationsReply, OperationsRequest, TaskReply, TaskRequest, TimerReply, TimerRequest,
 };
+use threadlane_core::live::{LiveCursor, LiveRunUpdate};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
@@ -188,6 +189,22 @@ impl HubApi for LocalClient {
         match self.call(&request, limit).await? {
             ClientResponse::Feed { items } => Ok(items),
             other => Err(unexpected(other, "feed")),
+        }
+    }
+
+    async fn live_runs(
+        &self,
+        after: Option<LiveCursor>,
+        wait: Duration,
+    ) -> Result<LiveRunUpdate, ApiError> {
+        let request = ClientRequest::LiveRuns {
+            after,
+            wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        };
+        let limit = wait.min(MAX_FEED_WAIT) + FEED_MARGIN;
+        match self.call(&request, limit).await? {
+            ClientResponse::LiveRuns { update } => Ok(update),
+            other => Err(unexpected(other, "live runs")),
         }
     }
 
@@ -445,6 +462,10 @@ pub fn cap_wait(request: ClientRequest) -> ClientRequest {
             after,
             wait_ms: wait_ms.min(max_ms),
         },
+        ClientRequest::LiveRuns { after, wait_ms } => ClientRequest::LiveRuns {
+            after,
+            wait_ms: wait_ms.min(max_ms),
+        },
         other => other,
     }
 }
@@ -473,6 +494,16 @@ mod tests {
             ClientRequest::Feed {
                 after: 3,
                 wait_ms: 500
+            }
+        );
+        assert_eq!(
+            cap_wait(ClientRequest::LiveRuns {
+                after: None,
+                wait_ms: 3_600_000
+            }),
+            ClientRequest::LiveRuns {
+                after: None,
+                wait_ms: 60_000
             }
         );
         assert_eq!(cap_wait(ClientRequest::Info), ClientRequest::Info);

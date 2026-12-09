@@ -33,11 +33,15 @@ use crate::core::HubCore;
 use crate::defaults::{LEAD_ROLE, ensure_defaults};
 use crate::error::api_error;
 use crate::gate;
+use crate::live::Since;
 use crate::tools::CLIENT_CHANNEL;
+use threadlane_core::live::{LiveCursor, LiveRun, LiveRunUpdate};
 
 mod memory;
 mod overview;
 mod tasks;
+
+pub(crate) use overview::step as journal_step;
 
 /// Source name of messages from the client.
 pub const CLIENT_SOURCE: &str = "client";
@@ -289,6 +293,23 @@ impl ClientApi {
         })
     }
 
+    /// The active runs with their latest steps, as the database holds them.
+    async fn live_snapshot(&self) -> Result<Vec<LiveRun>, ApiError> {
+        let inner = &self.core.inner;
+        let mut runs = inner.db.live_runs(None).await.map_err(api_error)?;
+        for run in &mut runs {
+            run.latest_step = inner
+                .db
+                .latest_journal_entry(run.run_id, None)
+                .await
+                .map_err(api_error)?
+                .as_ref()
+                .and_then(journal_step);
+        }
+        inner.live.known(&runs);
+        Ok(runs)
+    }
+
     async fn read_feed(&self, after: i64) -> Result<Vec<FeedItem>, ApiError> {
         let db = &self.core.inner.db;
         let messages = db
@@ -490,6 +511,48 @@ impl HubApi for ClientApi {
                     }
                 }
                 () = clock.sleep_until(deadline) => return Ok(Vec::new()),
+            }
+        }
+    }
+
+    async fn live_runs(
+        &self,
+        after: Option<LiveCursor>,
+        wait: Duration,
+    ) -> Result<LiveRunUpdate, ApiError> {
+        let inner = &self.core.inner;
+        let clock = &inner.clock;
+        let deadline = clock.now() + wait;
+        let mut changes = inner.live.changes();
+        loop {
+            // Mark the current position seen before reading, so an event
+            // between the read and the wait is not missed.
+            changes.borrow_and_update();
+            match inner.live.since(after) {
+                Since::Snapshot(cursor) => {
+                    return Ok(LiveRunUpdate {
+                        cursor,
+                        snapshot: Some(self.live_snapshot().await?),
+                        events: Vec::new(),
+                    });
+                }
+                Since::Events(cursor, events) => {
+                    if !events.is_empty() || clock.now() >= deadline {
+                        return Ok(LiveRunUpdate {
+                            cursor,
+                            snapshot: None,
+                            events,
+                        });
+                    }
+                }
+            }
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        clock.sleep_until(deadline).await;
+                    }
+                }
+                () = clock.sleep_until(deadline) => {}
             }
         }
     }

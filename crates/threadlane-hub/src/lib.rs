@@ -23,6 +23,7 @@ mod gh;
 mod github;
 mod handler;
 mod link;
+mod live;
 mod memory;
 mod memory_check;
 mod node;

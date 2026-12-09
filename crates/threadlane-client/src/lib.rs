@@ -1640,6 +1640,17 @@ impl ClientCore {
         }
     }
 
+    /// The API of the hub paired as `space`, for a long poll that must not
+    /// hold this client while it waits, such as
+    /// [`HubApi::live_runs`](threadlane_core::client::HubApi::live_runs).
+    ///
+    /// # Errors
+    ///
+    /// No such hub, or its client cannot be made.
+    pub fn space_api(&self, space: &str) -> Result<Arc<dyn HubApi>, ClientError> {
+        self.target(Some(space)).map(|(_, api)| api)
+    }
+
     /// Lists a project's lead runs, their message markers, and recorded rationale.
     /// `space: None` means the only paired hub and `project: None` means General.
     ///

@@ -1,0 +1,293 @@
+//! The live run-status channel (#857): which runs are active right now and
+//! what each did last, pushed as it happens.
+//!
+//! Nothing here is durable. The hub keeps a short in-memory log of
+//! [`LiveRunEvent`]s numbered within one hub process (its `epoch`). A client
+//! follows it with [`crate::client::HubApi::live_runs`], a long poll like the
+//! feed. A client that starts, reconnects, falls behind the log, or meets a
+//! restarted hub gets a [`LiveRunUpdate::snapshot`] of the active runs
+//! instead of old transient states, so a reconnect shows the current state
+//! only. It is kept apart from the durable feed cursor on purpose.
+//!
+//! A hub without the channel answers the request with
+//! [`crate::client::ApiError::Invalid`]; clients then keep polling.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::client::RunStep;
+use crate::ids::{LaneId, ProjectId, RunId, TaskId};
+use crate::model::LaneKind;
+use crate::time::Timestamp;
+
+/// Where a follower stands in one hub process's live log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LiveCursor {
+    /// Chosen afresh each time the hub starts; a cursor from another epoch
+    /// gets a snapshot.
+    pub epoch: u64,
+    /// The last event seen; events are numbered from 1 without gaps.
+    pub seq: u64,
+}
+
+/// An active run as the live channel describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRun {
+    pub run_id: RunId,
+    pub lane_id: LaneId,
+    pub lane_kind: LaneKind,
+    pub project_id: ProjectId,
+    /// The project's name when the run started.
+    pub project: String,
+    /// The task a task lane works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    pub started_at: Timestamp,
+    /// Its latest step, if any was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_step: Option<RunStep>,
+}
+
+/// One change to the set of active runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LiveRunEvent {
+    /// A run began. Replaces any run the follower holds for the same lane.
+    RunStarted { run: LiveRun },
+    /// An active run recorded a step.
+    RunStep { run_id: RunId, step: RunStep },
+    /// A run ended, however it ended.
+    RunEnded { run_id: RunId, ended_at: Timestamp },
+}
+
+/// The answer to a live-runs request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRunUpdate {
+    /// Pass it back to get what happens next.
+    pub cursor: LiveCursor,
+    /// The runs active now, replacing everything the follower holds. Sent
+    /// instead of history when the follower has no usable cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Vec<LiveRun>>,
+    /// What happened after the cursor (or the snapshot), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<LiveRunEvent>,
+}
+
+/// A follower's picture of the active runs, built from updates in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveRuns {
+    cursor: Option<LiveCursor>,
+    runs: BTreeMap<RunId, LiveRun>,
+}
+
+impl LiveRuns {
+    /// The cursor to ask with next; `None` asks for a snapshot.
+    #[must_use]
+    pub fn cursor(&self) -> Option<LiveCursor> {
+        self.cursor
+    }
+
+    /// Forgets the cursor, so the next request gets a snapshot. The runs
+    /// held stay until it arrives.
+    pub fn reset(&mut self) {
+        self.cursor = None;
+    }
+
+    /// Takes an update. An update that does not continue from the held
+    /// cursor (an older or repeated answer) is ignored; returns whether it
+    /// was applied.
+    pub fn apply(&mut self, update: LiveRunUpdate) -> bool {
+        if update.snapshot.is_none() {
+            let continues = self.cursor.is_some_and(|held| {
+                held.epoch == update.cursor.epoch
+                    && held.seq + update.events.len() as u64 == update.cursor.seq
+            });
+            if !continues {
+                return false;
+            }
+        }
+        if let Some(snapshot) = update.snapshot {
+            self.runs = snapshot.into_iter().map(|run| (run.run_id, run)).collect();
+        }
+        for event in update.events {
+            self.take(event);
+        }
+        self.cursor = Some(update.cursor);
+        true
+    }
+
+    fn take(&mut self, event: LiveRunEvent) {
+        match event {
+            LiveRunEvent::RunStarted { run } => {
+                self.runs.retain(|_, held| held.lane_id != run.lane_id);
+                self.runs.insert(run.run_id, run);
+            }
+            LiveRunEvent::RunStep { run_id, step } => {
+                if let Some(run) = self.runs.get_mut(&run_id) {
+                    run.latest_step = Some(step);
+                }
+            }
+            LiveRunEvent::RunEnded { run_id, .. } => {
+                self.runs.remove(&run_id);
+            }
+        }
+    }
+
+    /// The active runs, oldest run first.
+    pub fn runs(&self) -> impl Iterator<Item = &LiveRun> {
+        self.runs.values()
+    }
+
+    /// The active lead run of the project named `project`, if any.
+    #[must_use]
+    pub fn lead(&self, project: &str) -> Option<&LiveRun> {
+        self.runs
+            .values()
+            .find(|run| run.lane_kind == LaneKind::Lead && run.project == project)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: i64, lane: i64, project: &str) -> LiveRun {
+        LiveRun {
+            run_id: RunId(id),
+            lane_id: LaneId(lane),
+            lane_kind: LaneKind::Lead,
+            project_id: ProjectId(1),
+            project: project.to_owned(),
+            task_id: None,
+            started_at: Timestamp::from_millis(id),
+            latest_step: None,
+        }
+    }
+
+    fn step(words: &str) -> RunStep {
+        RunStep {
+            kind: "tool_use".to_owned(),
+            description: words.to_owned(),
+            at: Timestamp::from_millis(5),
+        }
+    }
+
+    fn cursor(epoch: u64, seq: u64) -> LiveCursor {
+        LiveCursor { epoch, seq }
+    }
+
+    #[test]
+    fn events_apply_in_order_after_a_snapshot() {
+        let mut live = LiveRuns::default();
+        assert!(live.apply(LiveRunUpdate {
+            cursor: cursor(7, 2),
+            snapshot: Some(vec![run(1, 10, "api")]),
+            events: Vec::new(),
+        }));
+        assert!(live.lead("api").is_some());
+        assert!(live.apply(LiveRunUpdate {
+            cursor: cursor(7, 5),
+            snapshot: None,
+            events: vec![
+                LiveRunEvent::RunEnded {
+                    run_id: RunId(1),
+                    ended_at: Timestamp::from_millis(9),
+                },
+                LiveRunEvent::RunStarted {
+                    run: run(2, 10, "api"),
+                },
+                LiveRunEvent::RunStep {
+                    run_id: RunId(2),
+                    step: step("Read the notes"),
+                },
+            ],
+        }));
+        let lead = live.lead("api").unwrap();
+        assert_eq!(lead.run_id, RunId(2));
+        assert_eq!(lead.latest_step, Some(step("Read the notes")));
+        assert_eq!(live.cursor(), Some(cursor(7, 5)));
+    }
+
+    #[test]
+    fn a_stale_or_gapped_update_is_ignored() {
+        let mut live = LiveRuns::default();
+        // Events without a snapshot need a cursor to continue from.
+        assert!(!live.apply(LiveRunUpdate {
+            cursor: cursor(7, 1),
+            snapshot: None,
+            events: vec![LiveRunEvent::RunStarted {
+                run: run(1, 10, "api")
+            }],
+        }));
+        live.apply(LiveRunUpdate {
+            cursor: cursor(7, 3),
+            snapshot: Some(Vec::new()),
+            events: Vec::new(),
+        });
+        // A repeated answer, and one from another hub process.
+        let late = LiveRunUpdate {
+            cursor: cursor(7, 3),
+            snapshot: None,
+            events: vec![LiveRunEvent::RunStarted {
+                run: run(1, 10, "api"),
+            }],
+        };
+        assert!(!live.apply(late));
+        assert!(!live.apply(LiveRunUpdate {
+            cursor: cursor(8, 4),
+            snapshot: None,
+            events: vec![LiveRunEvent::RunStarted {
+                run: run(1, 10, "api")
+            }],
+        }));
+        assert!(live.lead("api").is_none());
+    }
+
+    #[test]
+    fn a_snapshot_replaces_everything_held() {
+        let mut live = LiveRuns::default();
+        live.apply(LiveRunUpdate {
+            cursor: cursor(1, 4),
+            snapshot: Some(vec![run(1, 10, "api"), run(2, 11, "web")]),
+            events: Vec::new(),
+        });
+        live.reset();
+        assert_eq!(live.cursor(), None);
+        assert_eq!(live.runs().count(), 2, "held until the snapshot arrives");
+        // The hub restarted: only what runs now survives.
+        live.apply(LiveRunUpdate {
+            cursor: cursor(2, 0),
+            snapshot: Some(vec![run(3, 11, "web")]),
+            events: Vec::new(),
+        });
+        assert!(live.lead("api").is_none());
+        assert_eq!(live.lead("web").unwrap().run_id, RunId(3));
+    }
+
+    #[test]
+    fn updates_round_trip_through_json() {
+        let update = LiveRunUpdate {
+            cursor: cursor(1, 2),
+            snapshot: None,
+            events: vec![
+                LiveRunEvent::RunStarted {
+                    run: run(1, 10, "api"),
+                },
+                LiveRunEvent::RunStep {
+                    run_id: RunId(1),
+                    step: step("Ran tests"),
+                },
+            ],
+        };
+        let json = serde_json::to_value(&update).unwrap();
+        assert_eq!(json["events"][0]["event"], "run_started");
+        assert_eq!(json["events"][1]["event"], "run_step");
+        assert_eq!(
+            serde_json::from_value::<LiveRunUpdate>(json).unwrap(),
+            update
+        );
+    }
+}
