@@ -90,6 +90,7 @@ desktop_icons!(
     Clock,
     Columns3,
     Copy,
+    CornerUpLeft,
     ExternalLink,
     FileText,
     Folder,

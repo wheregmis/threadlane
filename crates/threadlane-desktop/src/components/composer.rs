@@ -8,20 +8,21 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadlane_core::memory::parse_skill_mentions;
 use threadlane_core::time::{Clock as _, SystemClock};
 use threadlane_desktop::{
     Activity, AppState, Destination, Draft, MentionItem, MentionKind, MentionQuery, Outgoing,
-    complete_mention, load_modes, mention_at, remove_skill_mention, sends_on_enter, step_selection,
-    toggle_skill_mention,
+    ReplyQuote, complete_mention, load_modes, mention_at, remove_skill_mention, sends_on_enter,
+    step_selection, toggle_skill_mention,
 };
 
 use super::{button, chat_images, icon_button, meta, status_dot};
 use crate::icons::AppIcon;
-use crate::tokens::{COMPOSER_MAX_ROWS, SM, Status, TYPE_BODY, TYPE_META, XS, XXS};
+use crate::tokens::{COMPOSER_MAX_ROWS, SM, Status, TABULAR, TYPE_BODY, TYPE_META, XS, XXS};
 use crate::{Desktop, Screen, Tab};
 
 /// Isolates `Textarea` rendering inside its own view entity so `TextElement::paint`
@@ -228,7 +229,7 @@ impl Desktop {
                     let (space, project) = (space.clone(), project.clone());
                     let (view, choose) = (view.clone(), Rc::clone(&choose));
                     menu = menu.item(PopupMenuItem::new(name.clone()).checked(*checked).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             let _gone = view.update(cx, |this, cx| {
                                 let from = this.composer_destination();
                                 if from
@@ -239,8 +240,11 @@ impl Desktop {
                                 }
                                 choose(&mut this.state, &space, &project);
                                 if let (Some(from), Some(to)) = (from, this.composer_destination())
+                                    && from != to
                                 {
+                                    this.mention = MentionPopover::default();
                                     this.state.move_draft(&from, &to);
+                                    this.sync_drafts(window, cx);
                                 }
                                 cx.notify();
                             });
@@ -377,6 +381,7 @@ impl Desktop {
         let selected = self.mention.selected.min(rows.len().saturating_sub(1));
         let list = v_flex()
             .id("mention-popover")
+            .test_support()
             .absolute()
             .bottom_full()
             .left_0()
@@ -689,6 +694,111 @@ impl Desktop {
                     }))
             })
         });
+        let reply_chip = destination
+            .as_ref()
+            .filter(|target| target.draft() == draft)
+            .and_then(|target| {
+                let reply = self.state.draft_reply(target)?;
+                let excerpt = reply.excerpt();
+                let author = reply.author.clone();
+                let time = reply.time.clone();
+                let tooltip = match (author.is_empty(), time.is_empty()) {
+                    (false, false) => format!("Replying to {author} · {time}: {excerpt}"),
+                    (false, true) => format!("Replying to {author}: {excerpt}"),
+                    (true, false) => format!("Replying to {time}: {excerpt}"),
+                    (true, true) => format!("Replying to: {excerpt}"),
+                };
+                let time_label = if author.is_empty() {
+                    time.clone()
+                } else {
+                    format!("· {time}")
+                };
+                let cancel_label = if author.is_empty() {
+                    "Cancel reply".to_owned()
+                } else {
+                    format!("Cancel reply to {author}")
+                };
+                let cancel_tip = crate::menus::shortcut_hint(cx, &crate::menus::Dismiss)
+                    .map_or_else(
+                        || "Cancel reply".to_owned(),
+                        |key| format!("Cancel reply  {key}"),
+                    );
+                Some(
+                    h_flex()
+                        .id("composer-reply-chip")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .pl_2()
+                        .pr_1()
+                        .py_1()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(rems(0.125))
+                                .h_4()
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        )
+                        .child(
+                            Icon::new(AppIcon::CornerUpLeft)
+                                .xsmall()
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            h_flex()
+                                .id("composer-reply-preview")
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .items_center()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .children((!author.is_empty()).then(|| {
+                                    div()
+                                        .flex_none()
+                                        .text_size(TYPE_META)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(author)
+                                }))
+                                .children((!time.is_empty()).then(|| {
+                                    meta(time_label, cx)
+                                        .flex_none()
+                                        .font_features(TABULAR.clone())
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(TYPE_META)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(excerpt),
+                                ),
+                        )
+                        .child(
+                            button("composer-reply-cancel")
+                                .ghost()
+                                .xsmall()
+                                .flex_none()
+                                .tab_stop(true)
+                                .icon(AppIcon::X)
+                                .accessibility_label(cancel_label)
+                                .tooltip(cancel_tip)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel_reply(draft, window, cx);
+                                })),
+                        ),
+                )
+            });
         let mention_hint = destination
             .as_ref()
             .filter(|target| matches!(target, Destination::Lead(..)))
@@ -747,11 +857,21 @@ impl Desktop {
                 }
             }))
             .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
-                if this.mention_key(draft, MentionKey::Close, window, cx) {
+                if this.mention_key(draft, MentionKey::Close, window, cx)
+                    || this.cancel_reply(draft, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
+            .capture_action(
+                cx.listener(move |this, _: &crate::menus::Dismiss, window, cx| {
+                    if this.cancel_reply(draft, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .children(self.mention_popover(draft, cx))
+            .children(reply_chip)
             .children(images)
             .children(active_skill_chips)
             .child(self.draft_input_view(draft).clone())
@@ -1037,16 +1157,84 @@ impl Desktop {
             .is_send_enabled(&Destination::Task(space.to_owned(), task))
     }
 
-    pub(crate) fn reply_to(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(destination) = self.composer_destination() else {
+    pub(crate) fn reply_to(
+        &mut self,
+        destination: Destination,
+        reply: ReplyQuote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Bind Reply to the conversation that owns the quoted message even if
+        // To: on this Conversation tab was pointed at another lead — unless that
+        // active recipient currently has a held/in-flight send or loading images,
+        // so its Undo countdown stays accessible.
+        if let Screen::Project {
+            space,
+            project,
+            tab: Tab::Conversation,
+        } = &self.screen
+            && let Destination::Lead(dest_space, dest_project) = &destination
+            && space == dest_space
+            && project == dest_project
+            && self.state.chat_target(space, project) != (space.as_str(), project.as_str())
+        {
+            if self
+                .composer_destination()
+                .is_some_and(|current| !self.state.can_retarget(&current))
+            {
+                return;
+            }
+            self.state.reset_chat_target();
+            self.mention = MentionPopover::default();
+        }
+        if self.composer_destination().as_ref() != Some(&destination) {
             return;
-        };
-        self.state.reply_to_message(&destination, text);
+        }
+        self.state.reply_to_message(&destination, reply);
         self.sync_drafts(window, cx);
-        self.draft_input(destination.draft())
-            .focus_handle(cx)
-            .focus(window, cx);
+        let focus = self.draft_input(destination.draft()).focus_handle(cx);
+        focus.focus(window, cx);
+        // Context menus restore prior focus as they close; focus on the next
+        // frame as well so the composer keeps keyboard focus.
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
         cx.notify();
+    }
+
+    pub(crate) fn dismiss_visible_reply(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self.visible_draft() else {
+            return false;
+        };
+        let Some(destination) = self
+            .composer_destination()
+            .filter(|target| target.draft() == draft)
+        else {
+            return false;
+        };
+        if !self.state.clear_reply(&destination) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn cancel_reply(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(destination) = self
+            .composer_destination()
+            .filter(|target| target.draft() == draft)
+        else {
+            return false;
+        };
+        if !self.state.clear_reply(&destination) {
+            return false;
+        }
+        self.draft_input(draft).focus_handle(cx).focus(window, cx);
+        cx.notify();
+        true
     }
 
     pub(crate) fn set_hold_messages(&mut self, on: bool, cx: &mut Context<Self>) {

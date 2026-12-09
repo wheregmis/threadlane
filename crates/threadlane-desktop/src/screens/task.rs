@@ -20,9 +20,9 @@ use threadlane_core::client::TaskDetail;
 use threadlane_core::ids::{DecisionId, RepositoryId, TaskId};
 use threadlane_core::model::{RunStatus, TaskStatus};
 use threadlane_desktop::{
-    Consequence, DecisionKey, EmptyRegion, FoldedMilestone, LatestStep, MilestoneKind, Moment,
-    ProseLimit, Queued, TaskControl, TaskOutcomeBanner, TaskOutcomeTone, When, changes,
-    fold_repeats, milestone_summary, milestones, status_label, task_details, task_goal,
+    Consequence, DecisionKey, Destination, EmptyRegion, FoldedMilestone, LatestStep, MilestoneKind,
+    Moment, ProseLimit, Queued, ReplyQuote, TaskControl, TaskOutcomeBanner, TaskOutcomeTone, When,
+    changes, fold_repeats, milestone_summary, milestones, status_label, task_details, task_goal,
     task_header, task_outcome_banner, task_usage,
 };
 
@@ -1814,17 +1814,20 @@ impl Desktop {
                 if let Some(text) = &moment.message {
                     let view = desktop.clone();
                     let text = text.clone();
+                    let time = moment.time.clone();
                     let archived = snapshot.archived;
+                    let destination = Destination::Task(space.to_owned(), snapshot.task);
                     row.context_menu(move |menu, _, _| {
                         let copy = text.clone();
-                        let quote = text.clone();
+                        let quote = ReplyQuote::new("You", time.clone(), text.clone());
                         let mut menu =
                             menu.item(menu_item(&view, "Copy text", move |this, _, cx| {
                                 this.copy(copy.clone(), cx)
                             }));
-                        if !archived {
+                        if !archived && !text.trim().is_empty() {
+                            let destination = destination.clone();
                             menu = menu.item(menu_item(&view, "Reply", move |this, window, cx| {
-                                this.reply_to(&quote, window, cx)
+                                this.reply_to(destination.clone(), quote.clone(), window, cx)
                             }));
                         }
                         menu
