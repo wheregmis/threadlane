@@ -136,7 +136,8 @@ fn target(input: &serde_json::Value) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
-fn step(entry: &JournalEntry) -> Option<RunStep> {
+/// A one-line description of a journal entry, as followers see it.
+pub(crate) fn step(entry: &JournalEntry) -> Option<RunStep> {
     let kind = entry.entry["type"].as_str()?;
     let description = match kind {
         "tool_use" => entry.entry["name"].as_str().map_or_else(

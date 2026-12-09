@@ -37,6 +37,7 @@ use threadlane_core::client::{
 use threadlane_core::client::{
     OperationsReply, OperationsRequest, TaskReply, TaskRequest, TimerReply, TimerRequest,
 };
+use threadlane_core::live::{LiveCursor, LiveRunUpdate};
 use threadlane_transport_local::{MAX_FEED_WAIT, cap_wait, encode, unexpected};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -865,6 +866,22 @@ impl HubApi for IrohClient {
         match self.call(&request, limit).await? {
             ClientResponse::Feed { items } => Ok(items),
             other => Err(unexpected(other, "feed")),
+        }
+    }
+
+    async fn live_runs(
+        &self,
+        after: Option<LiveCursor>,
+        wait: Duration,
+    ) -> Result<LiveRunUpdate, ApiError> {
+        let request = ClientRequest::LiveRuns {
+            after,
+            wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        };
+        let limit = wait.min(MAX_FEED_WAIT) + FEED_MARGIN;
+        match self.call(&request, limit).await? {
+            ClientResponse::LiveRuns { update } => Ok(update),
+            other => Err(unexpected(other, "live runs")),
         }
     }
 

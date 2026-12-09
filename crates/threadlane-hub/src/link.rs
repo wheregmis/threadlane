@@ -68,6 +68,28 @@ impl LocalLink {
     }
 }
 
+impl LocalLink {
+    /// Tells live followers that `run_id` began. Best effort: a follower
+    /// that misses it sees the run in its next snapshot.
+    async fn announce_start(&self, run_id: RunId) {
+        let inner = &self.core.inner;
+        match inner.db.live_runs(Some(run_id)).await {
+            Ok(runs) => {
+                for run in runs {
+                    inner.live.started(run, inner.clock.now());
+                }
+            }
+            Err(error) => tracing::warn!(%error, %run_id, "could not announce a run start"),
+        }
+    }
+
+    /// Tells live followers that `run_id` ended.
+    fn announce_end(&self, run_id: RunId) {
+        let inner = &self.core.inner;
+        inner.live.ended(run_id, inner.clock.now());
+    }
+}
+
 #[async_trait]
 impl HubLink for LocalLink {
     async fn hello(&self, report: &MachineReport) -> Result<(), LinkError> {
@@ -144,7 +166,11 @@ impl HubLink for LocalLink {
     }
 
     async fn begin_run(&self, lease: &Lease) -> Result<Begin, LinkError> {
-        self.begin(lease).await
+        let begin = self.begin(lease).await?;
+        if let Begin::Run(assignment) = &begin {
+            self.announce_start(assignment.run_id).await;
+        }
+        Ok(begin)
     }
 
     async fn check_running(&self, lease: &Lease) -> Result<(), LinkError> {
@@ -194,7 +220,16 @@ impl HubLink for LocalLink {
             .db
             .append_journal(lease, entries)
             .await
-            .map_err(link_error)
+            .map_err(link_error)?;
+        // Only the newest step matters to a follower.
+        if let Some((run_id, step)) = entries
+            .iter()
+            .rev()
+            .find_map(|entry| Some((entry.run_id, crate::handler::journal_step(entry)?)))
+        {
+            self.core.inner.live.step(run_id, step);
+        }
+        Ok(())
     }
 
     async fn call_tool(
@@ -214,7 +249,9 @@ impl HubLink for LocalLink {
         run_id: RunId,
         final_text: Option<&str>,
     ) -> Result<RunOutcome, LinkError> {
-        self.commit(lease, run_id, final_text).await
+        let outcome = self.commit(lease, run_id, final_text).await?;
+        self.announce_end(run_id);
+        Ok(outcome)
     }
 
     async fn account(
@@ -253,13 +290,16 @@ impl HubLink for LocalLink {
         run_id: RunId,
         failure: &RunFailure,
     ) -> Result<(), LinkError> {
-        self.fail_run(lease, run_id, failure).await
+        self.fail_run(lease, run_id, failure).await?;
+        self.announce_end(run_id);
+        Ok(())
     }
 
     async fn release(&self, lease: &Lease) -> Result<(), LinkError> {
         self.check_machine(lease)?;
         let inner = &self.core.inner;
         inner.db.release_lease(lease).await.map_err(link_error)?;
+        inner.live.lane_ended(lease.lane_id, inner.clock.now());
         // Events that arrived after the last begin_run would otherwise wait
         // for the runners' next poll.
         if inner
