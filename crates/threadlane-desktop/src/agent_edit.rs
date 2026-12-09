@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use serde_json::Value as Json;
 use threadlane_core::client::{BindingSummary, OrgRequest};
-use threadlane_core::model::{Agent, BackendKind};
+use threadlane_core::model::{Agent, BackendKind, SkillBinding};
+use threadlane_core::worker_skills::{Availability, WorkerSkills};
 
 use crate::{AppState, BACKENDS};
 
@@ -20,14 +21,17 @@ pub struct AgentEdit {
     pub agent: String,
     /// The selected preset, or `BACKENDS.len()` for the saved order.
     pub backends: usize,
-    pub skills: Vec<threadlane_core::model::SkillBinding>,
+    pub skills: Vec<SkillBinding>,
     /// Space-wide composable skill playbook slugs attached to this agent.
     pub playbooks: Vec<String>,
     pub installed_skills: Option<Result<crate::control::InstalledSkills, String>>,
+    /// "Skill availability": the eligible workers of each project the agent
+    /// is bound in, or of General when it is bound nowhere (#882).
+    pub worker_skills: Vec<ProjectWorkers>,
     /// The index it opened with: Save sends backends only when it moved.
     opened_with: usize,
     saved_backends: Vec<BackendKind>,
-    original_skills: Vec<threadlane_core::model::SkillBinding>,
+    original_skills: Vec<SkillBinding>,
     original_playbooks: Vec<String>,
     opened_fields: Arc<AgentFields>,
     /// Whether the instructions show rendered as Markdown.
@@ -44,6 +48,24 @@ pub struct AgentFields {
     /// A model per backend, in [`BackendKind::ALL`] order; empty means the
     /// backend's default.
     pub models: Vec<(BackendKind, String)>,
+}
+
+/// The workers eligible for new tasks of one project, as the hub last said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectWorkers {
+    /// `None` for General.
+    pub project: Option<String>,
+    /// `None` while the hub has not answered; an older hub refuses.
+    pub workers: Option<Result<Vec<WorkerSkills>, String>>,
+}
+
+/// One worker's line under "Skill availability": each picked skill with
+/// whether that worker can resolve it, as its last report says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerLine {
+    pub worker: String,
+    pub is_hub: bool,
+    pub skills: Vec<(SkillBinding, Availability)>,
 }
 
 /// One project the agent is bound in, beside the edit view.
@@ -128,6 +150,69 @@ impl AgentEdit {
             .map_or(&self.saved_backends, |(_, kinds)| *kinds)
     }
 
+    /// Each worker's line for the skills picked now, which need not be saved
+    /// yet. A preview only: the runner's check at launch decides.
+    #[must_use]
+    pub fn worker_lines(&self, workers: &[WorkerSkills]) -> Vec<WorkerLine> {
+        workers
+            .iter()
+            .map(|worker| WorkerLine {
+                worker: worker.name.clone(),
+                is_hub: worker.is_hub,
+                skills: self
+                    .skills
+                    .iter()
+                    .map(|skill| (skill.clone(), worker.availability(skill)))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Whether this is the edit view `token` was taken from with
+    /// [`Self::instance`]: a reopened editor is a different one.
+    #[must_use]
+    pub fn is_instance(&self, token: &Arc<AgentFields>) -> bool {
+        Arc::ptr_eq(&self.opened_fields, token)
+    }
+
+    /// A token naming this edit view, for [`Self::is_instance`].
+    #[must_use]
+    pub fn instance(&self) -> Arc<AgentFields> {
+        Arc::clone(&self.opened_fields)
+    }
+
+    /// Shows the workers of `projects`, keeping what is known for those
+    /// already shown until a fresher answer replaces it.
+    pub fn set_worker_projects(&mut self, projects: Vec<Option<String>>) {
+        let mut old = std::mem::take(&mut self.worker_skills);
+        self.worker_skills = projects
+            .into_iter()
+            .map(|project| {
+                let workers = old
+                    .iter_mut()
+                    .find(|entry| entry.project == project)
+                    .and_then(|entry| entry.workers.take());
+                ProjectWorkers { project, workers }
+            })
+            .collect();
+    }
+
+    /// Records the hub's answer for `project`; one for a project no longer
+    /// shown is dropped.
+    pub fn set_worker_skills(
+        &mut self,
+        project: Option<&str>,
+        workers: Result<Vec<WorkerSkills>, String>,
+    ) {
+        if let Some(entry) = self
+            .worker_skills
+            .iter_mut()
+            .find(|entry| entry.project.as_deref() == project)
+        {
+            entry.workers = Some(workers);
+        }
+    }
+
     /// Why the latest save failed, if any.
     #[must_use]
     pub fn save_error(&self) -> Option<&str> {
@@ -180,6 +265,15 @@ impl AppState {
                 .map(|backend| (*backend, model(&known.models, *backend)))
                 .collect(),
         };
+        let worker_skills = self
+            .worker_projects(space, agent)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|project| ProjectWorkers {
+                project,
+                workers: None,
+            })
+            .collect();
         self.agent_edit = Some(AgentEdit {
             space: space.to_owned(),
             agent: agent.to_owned(),
@@ -191,11 +285,33 @@ impl AppState {
             playbooks: known.playbooks.clone(),
             original_playbooks: known.playbooks.clone(),
             installed_skills: None,
+            worker_skills,
             opened_fields: Arc::new(fields.clone()),
             preview: false,
             save_error: None,
         });
         Some(fields)
+    }
+
+    /// The projects whose workers "Skill availability" shows for `agent`:
+    /// where it is bound, or General (`None`) when it is bound nowhere.
+    /// `None` until every project's bindings are known, so an agent whose
+    /// assignments have not loaded is not taken for an unbound one.
+    #[must_use]
+    pub fn worker_projects(&self, space: &str, agent: &str) -> Option<Vec<Option<String>>> {
+        let known = self.space(space)?;
+        if known.active_projects().any(|project| {
+            self.project_gap(space, &project.name, crate::Part::Bindings)
+                .is_some()
+        }) {
+            return None;
+        }
+        let bound: Vec<Option<String>> = self
+            .agent_bindings(space, agent)
+            .into_iter()
+            .map(|bound| Some(bound.project))
+            .collect();
+        Some(if bound.is_empty() { vec![None] } else { bound })
     }
 
     /// Closes the edit view without saving.
@@ -430,10 +546,7 @@ impl AppState {
 }
 
 /// Skill bindings are a set: reordering them is not an edit.
-fn same_skills(
-    a: &[threadlane_core::model::SkillBinding],
-    b: &[threadlane_core::model::SkillBinding],
-) -> bool {
+fn same_skills(a: &[SkillBinding], b: &[SkillBinding]) -> bool {
     a.len() == b.len() && a.iter().all(|s| b.contains(s)) && b.iter().all(|s| a.contains(s))
 }
 

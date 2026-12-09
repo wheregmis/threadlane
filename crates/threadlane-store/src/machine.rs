@@ -297,6 +297,35 @@ impl MachineStore for HubDb {
 }
 
 impl HubDb {
+    /// The machines placement may give a new task of `project`, offline ones
+    /// included (#882): its pinned worker when it has one, else the hub's own
+    /// runners and the space's pooled workers. Revoked and draining machines
+    /// take no new work and are left out. A task's earlier worktree still
+    /// wins at placement; this does not look at it.
+    pub async fn eligible_machines(&self, project: ProjectId) -> StoreResult<Vec<Machine>> {
+        let conn = self.db.reader()?;
+        query_all(
+            &conn,
+            &format!(
+                "SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines
+                 WHERE status NOT IN ('revoked', 'draining')
+                 AND COALESCE(
+                     machines.id = (SELECT COALESCE(
+                         (SELECT machine_id FROM worker_memberships WHERE project_id = p.id),
+                         (SELECT machine_id FROM worker_memberships WHERE config_project = p.name))
+                         FROM projects p WHERE p.id = ?1),
+                     endpoint_id NOT LIKE 'runner:%'
+                     OR EXISTS (SELECT 1 FROM worker_memberships w
+                         WHERE w.machine_id = machines.id AND w.source = 'app'
+                         AND w.project_id IS NULL))
+                 ORDER BY is_hub DESC, id"
+            ),
+            params![project.get()],
+            decode_listed_machine,
+        )
+        .await
+    }
+
     /// Mark only stale remote workers offline; fresh reports win in the same transaction.
     pub async fn mark_remote_workers_offline(&self, cutoff: Timestamp) -> StoreResult<()> {
         let tx = self.db.begin().await?;

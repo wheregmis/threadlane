@@ -66,6 +66,31 @@ async fn hello_reports_backends_capabilities_and_load() {
 }
 
 #[tokio::test]
+async fn hello_reports_skill_names_per_usable_backend_and_none_when_listing_fails() {
+    let h = Harness::new();
+    h.backend
+        .scripted
+        .set_skills(Ok(vec!["review".into(), "../escape".into()]));
+    h.runner.hello().await.expect("hello");
+    let report = h.link.reports().pop().expect("report");
+    // Names only: an invalid one, such as a path, never leaves the machine.
+    assert_eq!(
+        report.capabilities["skills"],
+        serde_json::json!({"claude": ["review"]})
+    );
+
+    h.backend
+        .scripted
+        .set_skills(Err(threadlane_core::backend::BackendError::Failed(
+            "no home".into(),
+        )));
+    h.runner.hello().await.expect("hello");
+    let report = h.link.reports().pop().expect("report");
+    // A failed listing reports nothing for it, so it shows unknown, not missing.
+    assert_eq!(report.capabilities["skills"], serde_json::json!({}));
+}
+
+#[tokio::test]
 async fn a_nudge_triggers_a_claim() {
     let h = Harness::with_config(|config| {
         config.poll = HOUR;

@@ -351,6 +351,8 @@ For Claude, the picker lists personal directories containing `SKILL.md` under th
 
 For Antigravity, install plugins on the hub with `agy plugin install <plugin>`. The picker lists unique skill names from enabled plugins via `agy plugin list --json`. Threadlane asks Antigravity to use the selected skills by name during headless task runs. [Antigravity skills](https://antigravity.google/docs/skills/) · [Antigravity plugins](https://antigravity.google/docs/plugins?tab=cli)
 
+The edit view's **Skill availability** shows, for each worker that can take new tasks in the agent's projects (General when it is bound nowhere), whether it can resolve each picked skill: **Available**, **Missing**, or **Unknown** when the worker is offline, its last report is over 15 minutes old, its provider is not set up there, or it runs an older version that does not report skills. Each runner reports only provider and name for its usable backends' personal skills, at most 256 per provider, refreshed every 5 minutes and on reconnect; no paths or contents leave the machine. It is a preview, read from those reports without a model turn. The runner's check at launch still decides, including skipping a name the run's repository also defines.
+
 Explicit bindings require native tools, so lead runs get no skills and run as if the profile had none. Removing a binding affects future requests. Previously loaded instructions may persist in a resumed provider session.
 
 An agent set to `off` never runs in that project, and `send` to a project

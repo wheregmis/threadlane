@@ -12014,3 +12014,129 @@ fn results_reported_on_their_own_stay_shown_together() {
     state.report_beside(Some(stale), Activity::Done("C.".to_owned()));
     assert_eq!(state.activity(), Some(&Activity::Done("C.".to_owned())));
 }
+
+fn worker_report(
+    name: &str,
+    online: bool,
+    claude: Option<&[&str]>,
+) -> threadlane_core::worker_skills::WorkerSkills {
+    let capabilities = match claude {
+        Some(names) => json!({"skills": {"claude": names}}),
+        None => json!({}),
+    };
+    threadlane_core::worker_skills::WorkerSkills::from_report(
+        MachineId::from(1),
+        name.into(),
+        false,
+        online,
+        Some(Timestamp::from_millis(1_000)),
+        &capabilities,
+        Timestamp::from_millis(2_000),
+    )
+}
+
+#[tokio::test]
+async fn the_agent_editor_names_each_eligible_worker_with_its_skill_availability() {
+    use threadlane_core::model::SkillBinding;
+    use threadlane_core::worker_skills::{Availability, UnknownReason};
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    work.org(OrgRequest::CreateAgent {
+        name: "Reviewer".into(),
+        role: "reviewer".into(),
+        instructions: "Review.".into(),
+        backends: vec![BackendKind::Claude],
+    })
+    .await
+    .unwrap();
+    let mut state = AppState::paired(["work"]);
+    state.apply(refresh(&core).await);
+    state.open_agent_edit("work", "Reviewer").unwrap();
+    // Assignments not loaded yet: not taken for an unbound agent.
+    assert_eq!(state.worker_projects("work", "Reviewer"), None);
+    assert!(state.agent_edit().unwrap().worker_skills.is_empty());
+    let projects = state
+        .targets()
+        .into_iter()
+        .map(|(space, project)| (space.to_owned(), project.to_owned()))
+        .collect();
+    state.apply_modes(load_modes(&core, projects).await);
+    // Bound nowhere: it shows General's workers, still loading.
+    let projects = state.worker_projects("work", "Reviewer").expect("known");
+    assert_eq!(projects, [None]);
+    let edit = state.agent_edit_mut().unwrap();
+    edit.set_worker_projects(projects);
+    assert_eq!(
+        edit.worker_skills,
+        [ProjectWorkers {
+            project: None,
+            workers: None
+        }]
+    );
+    let instance = edit.instance();
+    let review = SkillBinding {
+        backend: BackendKind::Claude,
+        name: "review".into(),
+    };
+    // Picked but not saved: the preview follows the picks.
+    edit.skills = vec![review.clone()];
+    edit.set_worker_skills(
+        None,
+        Ok(vec![
+            worker_report("studio", true, Some(&["review"])),
+            worker_report("laptop", true, Some(&["lint"])),
+            worker_report("old-mini", true, None),
+            worker_report("away", false, Some(&["review"])),
+        ]),
+    );
+    let Some(Ok(workers)) = edit.worker_skills[0].workers.clone() else {
+        panic!("answered")
+    };
+    let lines = edit.worker_lines(&workers);
+    let shown: Vec<(&str, Availability)> = lines
+        .iter()
+        .map(|line| (line.worker.as_str(), line.skills[0].1))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("studio", Availability::Available),
+            ("laptop", Availability::Missing),
+            (
+                "old-mini",
+                Availability::Unknown(UnknownReason::NotReported)
+            ),
+            ("away", Availability::Unknown(UnknownReason::Offline)),
+        ]
+    );
+    assert_eq!(lines[0].skills[0].0, review);
+
+    // A fresh answer, after the worker reconnects, replaces the old one.
+    edit.set_worker_skills(
+        None,
+        Ok(vec![worker_report("away", true, Some(&["review"]))]),
+    );
+    let Some(Ok(workers)) = edit.worker_skills[0].workers.clone() else {
+        panic!("answered")
+    };
+    assert_eq!(
+        edit.worker_lines(&workers)[0].skills[0].1,
+        Availability::Available
+    );
+    // An answer for a project not shown is dropped; an older hub's refusal shows.
+    edit.set_worker_skills(Some("elsewhere"), Ok(Vec::new()));
+    assert_eq!(edit.worker_skills.len(), 1);
+    edit.set_worker_skills(None, Err("unknown request".into()));
+    assert_eq!(
+        edit.worker_skills[0].workers,
+        Some(Err("unknown request".into()))
+    );
+    // A refresh keeps the shown answer until the new one arrives.
+    edit.set_worker_projects(vec![None]);
+    assert!(edit.worker_skills[0].workers.is_some());
+    assert!(edit.is_instance(&instance));
+    // A reopened editor is another instance: a late answer for the old one is not its.
+    state.close_agent_edit();
+    state.open_agent_edit("work", "Reviewer").unwrap();
+    assert!(!state.agent_edit().unwrap().is_instance(&instance));
+}
