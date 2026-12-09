@@ -790,6 +790,10 @@ pub struct TaskHeader {
     pub playbooks: Vec<String>,
 }
 
+/// How long a running task or lead can go without a new step before the UI
+/// warns that it has been quiet (10 minutes).
+pub const QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// A live line with its warning state.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LatestStep {
@@ -856,7 +860,7 @@ pub fn task_header(detail: &TaskDetail, when: &When) -> TaskHeader {
     let latest = running.then(|| {
         let step = summary.latest_step.as_ref();
         let since = step.map(|step| step.at).or(start);
-        let quiet = since.is_some_and(|at| when.now.saturating_since(at).as_secs() >= 600);
+        let quiet = since.is_some_and(|at| when.now.saturating_since(at) >= QUIET_AFTER);
         let text = match (quiet, step, since) {
             (true, _, Some(at)) => format!("Quiet for {}", when.since(at)),
             (_, Some(step), _) => {

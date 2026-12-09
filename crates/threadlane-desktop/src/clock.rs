@@ -52,6 +52,12 @@ impl When {
         duration(self.now.saturating_since(since))
     }
 
+    /// Live elapsed time since `since`, ticking every second.
+    #[must_use]
+    pub fn elapsed_seconds(&self, since: Timestamp) -> String {
+        elapsed_seconds(self.now.saturating_since(since))
+    }
+
     fn local_minutes(&self, at: Timestamp) -> i64 {
         at.as_millis().div_euclid(60_000) + self.offset_minutes
     }
@@ -175,6 +181,24 @@ pub fn duration(duration: Duration) -> String {
     }
 }
 
+/// Live elapsed time for the 1 s clock: `0 s`, `42 s`, `1 min 05 s`,
+/// `1 h 02 min 05 s`. Two-digit seconds and minutes keep tabular numerals from
+/// shifting the row as the clock ticks.
+#[must_use]
+pub fn elapsed_seconds(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let seconds = total % 60;
+    let minutes = (total / 60) % 60;
+    let hours = total / 3_600;
+    if hours > 0 {
+        format!("{hours} h {minutes:02} min {seconds:02} s")
+    } else if minutes > 0 {
+        format!("{minutes} min {seconds:02} s")
+    } else {
+        format!("{seconds} s")
+    }
+}
+
 /// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
 /// `civil_from_days`).
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -230,6 +254,32 @@ mod tests {
         assert_eq!(utc.since(now - Duration::from_secs(12 * 60)), "12 min");
         assert_eq!(utc.since(now - Duration::from_secs(125 * 60)), "2 h 5 min");
         assert_eq!(utc.since(now - hour * 39), "1 d 15 h");
+    }
+
+    #[test]
+    fn elapsed_seconds_ticks_at_second_granularity_with_padded_fields() {
+        assert_eq!(elapsed_seconds(Duration::from_secs(0)), "0 s");
+        assert_eq!(elapsed_seconds(Duration::from_secs(7)), "7 s");
+        assert_eq!(elapsed_seconds(Duration::from_secs(59)), "59 s");
+        assert_eq!(elapsed_seconds(Duration::from_secs(60)), "1 min 00 s");
+        assert_eq!(elapsed_seconds(Duration::from_secs(65)), "1 min 05 s");
+        assert_eq!(elapsed_seconds(Duration::from_secs(3_599)), "59 min 59 s");
+        assert_eq!(
+            elapsed_seconds(Duration::from_secs(3_600)),
+            "1 h 00 min 00 s"
+        );
+        assert_eq!(
+            elapsed_seconds(Duration::from_secs(3_725)),
+            "1 h 02 min 05 s"
+        );
+
+        let now = Timestamp::from_millis(100_000);
+        let utc = When {
+            now,
+            offset_minutes: 0,
+        };
+        assert_eq!(utc.elapsed_seconds(Timestamp::from_millis(120_000)), "0 s");
+        assert_eq!(utc.elapsed_seconds(Timestamp::from_millis(86_000)), "14 s");
     }
 
     #[test]

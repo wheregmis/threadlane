@@ -485,7 +485,11 @@ impl RenderOnce for PulseDot {
                 cx.notify();
             });
         }
-        view.cached(gpui_kit::StyleRefinement::default().size_2().flex_none())
+        view.cached(
+            gpui_kit::StyleRefinement::default()
+                .size(TYPE_META)
+                .flex_none(),
+        )
     }
 }
 

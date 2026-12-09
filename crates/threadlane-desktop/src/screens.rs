@@ -149,12 +149,34 @@ impl Desktop {
         label: String,
         cx: &mut Context<Self>,
     ) -> Button {
+        self.stop_button_with("stop-run", space, target, label, cx)
+            .outline()
+    }
+
+    fn inline_stop_button(
+        &self,
+        id: impl Into<ElementId>,
+        space: &str,
+        target: threadlane_core::client::LaneTarget,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        self.stop_button_with(id, space, target, label, cx).ghost()
+    }
+
+    fn stop_button_with(
+        &self,
+        id: impl Into<ElementId>,
+        space: &str,
+        target: threadlane_core::client::LaneTarget,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Button {
         use gpui_kit::component::Disableable as _;
         let pending = self.state.stopping(space, &target);
         let space = space.to_owned();
-        button("stop-run")
+        button(id)
             .small()
-            .outline()
             .tab_stop(true)
             .disabled(pending)
             .icon(AppIcon::Square)
