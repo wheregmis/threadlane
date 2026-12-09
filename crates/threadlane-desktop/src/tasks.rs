@@ -1678,16 +1678,17 @@ pub struct Moment {
     pub message: Option<String>,
 }
 
-/// A task's timeline, oldest first, from what its hub has: its creation,
+/// A task's timeline, newest first, from what its hub has: its result,
 /// each run with its machine, backend, duration and outcome, each decision
-/// asked and answered, and its result.
+/// asked and answered, messages, and its creation last.
 #[must_use]
 pub fn timeline(detail: &TaskDetail, when: &When) -> Vec<Moment> {
     task_moments(detail, when, |_, _| true, std::iter::empty())
 }
 
 impl AppState {
-    /// The visible task timeline including local sends that are still pending.
+    /// The visible task timeline, newest first, including local sends that
+    /// are still pending.
     #[must_use]
     pub fn task_timeline(&self, space: &str, detail: &TaskDetail, when: &When) -> Vec<Moment> {
         let destination = Destination::Task(space.to_owned(), detail.summary.task.id);
@@ -1896,9 +1897,14 @@ fn task_moments(
             None,
         ));
     }
+    // Sort chronologically first so equal-timestamp events stay in causal
+    // order (created -> runs -> reviews -> asked -> ended -> messages ->
+    // sending -> result), then reverse so the newest event is on top and
+    // "Created" is last.
     moments.sort_by_key(|(at, ..)| *at);
     moments
         .into_iter()
+        .rev()
         .map(|(at, id, text, message)| Moment {
             id,
             time: when.moment(at),
