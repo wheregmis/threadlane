@@ -522,6 +522,7 @@ struct Desktop {
     memory_editor: Entity<TextareaState>,
     /// The Team -> Skills editor's slug and Markdown content.
     skill_slug: Entity<InputState>,
+    skill_source: Entity<InputState>,
     skill_editor: Entity<TextareaState>,
     dream_cadence: Entity<InputState>,
     /// The Add space form's name and join code.
@@ -622,6 +623,10 @@ impl Desktop {
         let memory_editor = cx.new(|cx| TextareaState::new(window, cx).rows(16));
         let skill_slug =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. rust-pr-review"));
+        let skill_source = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://github.com/owner/repo/tree/main/plugins/name")
+        });
         let skill_editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(16)
@@ -933,6 +938,7 @@ impl Desktop {
             task_composer_view,
             memory_editor,
             skill_slug,
+            skill_source,
             skill_editor,
             dream_cadence,
             space_name,

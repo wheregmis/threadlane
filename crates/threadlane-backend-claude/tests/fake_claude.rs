@@ -907,7 +907,7 @@ async fn an_imported_skill_is_listed_and_named_by_path_without_the_users_setting
     let fake = recorder();
     let account = fake.dir.path().join("account");
     let root = fake.dir.path().join("space/skills");
-    let write = |folder: std::path::PathBuf| {
+    let write = |folder: PathBuf| {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("SKILL.md"), "body").unwrap();
     };

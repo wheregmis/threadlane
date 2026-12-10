@@ -353,6 +353,14 @@ For Antigravity, install plugins on the hub with `agy plugin install <plugin>`. 
 
 The edit view's **Skill availability** shows, for each worker that can take new tasks in the agent's projects (General when it is bound nowhere), whether it can resolve each picked skill: **Available**, **Missing**, or **Unknown** when the worker is offline, its last report is over 15 minutes old, its provider is not set up there, or it runs an older version that does not report skills. Each runner reports only provider and name for its usable backends' personal skills, at most 256 per provider, refreshed every 5 minutes and on reconnect; no paths or contents leave the machine. It is a preview, read from those reports without a model turn. The runner's check at launch still decides, including skipping a name the run's repository also defines.
 
+#### Import skills from GitHub
+
+In **Team → Skills**, choose **Import from GitHub** and paste a link to the folder of an [Agent Plugins 1.0](https://agent-plugins.org/specification) bundle, the one that holds `plugin.json`. The hub reads it with its `gh` login and shows the source, the full commit, the license, each skill with its files, and what it leaves out: MCP servers, hooks, provider extensions, and skills it cannot import. Nothing is installed until you pick a worker and choose **Install**. The worker then gets exactly the content you reviewed, even if the branch has moved since.
+
+The worker writes the skills to `imported-skills/` in its own data directory, not to the Codex or Claude home, so other spaces and your own sessions on that machine do not see them. Importing runs nothing from the bundle and replaces nothing: a skill whose name is already taken on the worker is left out and reported. A bundle with an unsafe path is refused, and so is one over 256 files or 2 MiB. The source, commit and license text are kept in `imported-skills/bundles/`.
+
+Codex and Claude can use imported skills. Bind one to an agent as above; the run is told where its `SKILL.md` is. Codex must support `skills/extraRoots/set` in its app server. There is no update or uninstall button yet: delete the skill's folder under `imported-skills/skills/` on the worker, then import again if you want a newer version.
+
 Explicit bindings require native tools, so lead runs get no skills and run as if the profile had none. Removing a binding affects future requests. Previously loaded instructions may persist in a resumed provider session.
 
 An agent set to `off` never runs in that project, and `send` to a project

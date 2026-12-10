@@ -62,7 +62,7 @@ impl Desktop {
         let skills = self.state.space_skills(&space);
         let creating = self.state.skill_creating(&space);
         let selected_slug = self.state.skill_selected_slug(&space).map(str::to_owned);
-        let new_space = space.clone();
+        let (new_space, import_space) = (space.clone(), space.clone());
 
         let mut list = v_flex()
             .w(MEMORY_LIST_WIDTH)
@@ -84,11 +84,25 @@ impl Desktop {
                             .outline()
                             .icon(AppIcon::Plus)
                             .label("New skill")
-                            .disabled(creating)
+                            .disabled(creating && self.state.skill_import(&space).is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_new_space_skill(new_space.clone(), cx);
                             })),
                     ),
+            )
+            .child(
+                button("import-skills")
+                    .small()
+                    .outline()
+                    .icon(AppIcon::ExternalLink)
+                    .label("Import from GitHub")
+                    .selected(self.state.skill_import(&space).is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.skill_import(&import_space).is_none() {
+                            this.state.open_skill_import(&import_space);
+                        }
+                        cx.notify();
+                    })),
             );
 
         if let Some(gap) = self.state.skills_gap(&space) {
@@ -152,7 +166,9 @@ impl Desktop {
         for skill in skills {
             let slug = skill.slug.clone();
             let select_space = space.clone();
-            let selected = !creating && selected_slug.as_deref() == Some(slug.as_str());
+            let selected = !creating
+                && self.state.skill_import(&space).is_none()
+                && selected_slug.as_deref() == Some(slug.as_str());
             let used_count = self.state.skill_used_by(&space, &slug).len();
             let trailing = (used_count > 0).then(|| SharedString::from(used_count.to_string()));
             let row_btn = crate::components::row(
@@ -189,7 +205,10 @@ impl Desktop {
             list = list.child(ctx_row);
         }
 
-        let detail = self.skill_detail_pane(&space, when, cx);
+        let detail = match self.state.skill_import(&space).cloned() {
+            Some(import) => self.skill_import_pane(&space, &import, cx),
+            None => self.skill_detail_pane(&space, when, cx).into_any_element(),
+        };
 
         v_flex()
             .flex_1()
