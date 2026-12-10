@@ -1064,8 +1064,8 @@ impl Recurrence {
         }
     }
 
-    /// Checks the rule's fields; the zone is checked by the hub, which has
-    /// the zone database.
+    /// Checks the rule's fields; [`crate::recurrence::check`] also checks
+    /// the zone.
     ///
     /// # Errors
     ///

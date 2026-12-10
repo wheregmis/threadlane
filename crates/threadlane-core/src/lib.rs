@@ -17,6 +17,7 @@ pub mod link;
 pub mod live;
 pub mod memory;
 pub mod model;
+pub mod recurrence;
 pub mod runtime;
 pub mod store;
 pub mod time;

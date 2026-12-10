@@ -74,7 +74,7 @@ impl Desktop {
                     ),
             );
         if draft_open {
-            list = list.child(self.routine_form(space, project, cx));
+            list = list.child(self.routine_form(space, project, when, cx));
         }
         let rows = self.state.routine_rows(space, project, when);
         match self.state.routines_gap(space, project) {
@@ -459,7 +459,13 @@ impl Desktop {
     }
 
     /// The draft for the current project.
-    fn routine_form(&self, space: &str, project: &str, cx: &mut Context<Self>) -> GroupBox {
+    fn routine_form(
+        &self,
+        space: &str,
+        project: &str,
+        when: &When,
+        cx: &mut Context<Self>,
+    ) -> GroupBox {
         let form = self.state.routine_form();
         let label = |text| meta(text, cx).w_24().flex_none();
         let cadence = ButtonGroup::new("routine-cadence")
@@ -473,6 +479,7 @@ impl Desktop {
             .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
                 if let Some((cadence, _)) = clicked.first().and_then(|at| Cadence::ALL.get(*at)) {
                     this.state.routine_form_mut().cadence = *cadence;
+                    this.routine_error = None;
                     cx.notify();
                 }
             }));
@@ -498,6 +505,7 @@ impl Desktop {
                         .child(button("unit-hours").label("hours").selected(form.hours))
                         .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
                             this.state.routine_form_mut().hours = clicked.first() == Some(&1);
+                            this.routine_error = None;
                             cx.notify();
                         })),
                 ),
@@ -513,6 +521,7 @@ impl Desktop {
                         .selected(form.days.contains(&day))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.routine_form_mut().toggle_day(day);
+                            this.routine_error = None;
                             cx.notify();
                         }))
                 });
@@ -530,6 +539,8 @@ impl Desktop {
                 .child(div().w(SHORT_FIELD_WIDTH).child(field(&self.routine_day)))
                 .child(at),
         };
+        let preview = self.read_schedule(cx, |form, text| form.preview(text, when.now));
+        let preview = preview.unwrap_or_else(|why| vec![format!("No preview: {why}")]);
         let grace = form.missed_grace_minutes;
         let policy_label = |grace: Option<u16>| {
             grace.map_or_else(
@@ -581,6 +592,23 @@ impl Desktop {
                         .max_w(ZONE_WIDTH)
                         .child(field(&self.routine_zone)),
                 ),
+            )
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap(SM)
+                    .child(label("Next runs"))
+                    .child(
+                        v_flex()
+                            .id("routine-preview")
+                            .role(Role::Status)
+                            .aria_label(format!("Next runs: {}", preview.join("; ")))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(XS)
+                            .children(preview.into_iter().map(|line| meta(line, cx))),
+                    ),
             )
             .child(
                 h_flex()
@@ -646,7 +674,119 @@ fn routine_title(instruction: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, WindowOptions, gpui};
+    use threadlane_client::{ClientCore, ClientDirs};
+    use threadlane_core::model::Weekday;
+    use threadlane_desktop::{AppState, Cadence};
+    use tokio::sync::{RwLock, mpsc};
+
     use super::routine_title;
+
+    #[gpui_kit::test]
+    fn the_preview_follows_the_zone_time_and_days_as_they_change(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+        let (shown, received) = mpsc::unbounded_channel();
+        let mut state = AppState::paired(["work"]);
+        let form = state.routine_form_mut();
+        form.open_for = Some(("work".into(), "api".into()));
+        form.cadence = Cadence::Weekdays;
+        let screen = crate::Screen::Project {
+            space: "work".into(),
+            project: "api".into(),
+            tab: crate::Tab::Routines,
+        };
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let feed = crate::Feed { shown, received };
+                    let mut desktop = crate::Desktop::new(
+                        state,
+                        core,
+                        tokio_handle,
+                        feed,
+                        Some(screen),
+                        window,
+                        cx,
+                    );
+                    desktop._tasks.clear();
+                    desktop
+                })
+            })
+            .expect("open window")
+        });
+        let shown = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("routine-preview")
+                    .label()
+                    .expect("a label")
+                    .to_owned()
+            })
+            .expect("window")
+        };
+        // Replaces a field's text by typing, which is what emits a change.
+        let retype = |cx: &mut TestAppContext, zone: bool, text: &str| {
+            cx.update_window(window, |_, window, cx| {
+                let input = if zone {
+                    view.read(cx).routine_zone.clone()
+                } else {
+                    view.read(cx).routine_at.clone()
+                };
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+                input.focus_handle(cx).focus(window, cx);
+                window.render_frame(cx);
+                window.input(text, cx);
+            })
+            .expect("window");
+        };
+
+        retype(cx, true, "Asia/Tokyo");
+        let tokyo = shown(cx);
+        assert_eq!(tokyo.matches("09:00 JST").count(), 3, "{tokyo}");
+        assert_eq!(tokyo.matches("Mon ").count(), 3, "{tokyo}");
+
+        retype(cx, false, "07:15");
+        let earlier = shown(cx);
+        assert_eq!(earlier.matches("07:15 JST").count(), 3, "{earlier}");
+
+        // A typed change alone clears the last refusal and redraws.
+        cx.update(|cx| view.update(cx, |this, _| this.routine_error = Some("stale".into())));
+        retype(cx, true, "Asia/Nowhere");
+        let refused = shown(cx);
+        assert!(
+            refused.contains("No preview: \"Asia/Nowhere\""),
+            "{refused}"
+        );
+        cx.update(|cx| assert_eq!(view.read(cx).routine_error, None));
+
+        retype(cx, true, "UTC");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("day-mon", cx);
+        })
+        .expect("window");
+        let no_days = shown(cx);
+        assert!(no_days.contains("name at least one day"), "{no_days}");
+        cx.update_window(window, |_, window, cx| window.click("day-fri", cx))
+            .expect("window");
+        let friday = shown(cx);
+        assert_eq!(friday.matches("Fri ").count(), 3, "{friday}");
+        cx.update(|cx| {
+            assert_eq!(view.read(cx).state.routine_form().days, [Weekday::Fri]);
+        });
+        let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    }
 
     #[test]
     fn routine_titles_keep_short_headings_and_leave_other_text_for_visual_truncation() {

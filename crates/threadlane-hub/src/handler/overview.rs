@@ -343,7 +343,7 @@ pub(super) async fn handle(
             let now = api.core.inner.clock.now();
             let (start, until) = if let Some(zone) = tomorrow_in {
                 let (start, end) =
-                    crate::recurrence::tomorrow(now, &zone).map_err(ApiError::Invalid)?;
+                    threadlane_core::recurrence::tomorrow(now, &zone).map_err(ApiError::Invalid)?;
                 (Some(start), end)
             } else {
                 (None, now + std::time::Duration::from_secs(7 * 86400))
@@ -363,7 +363,7 @@ pub(super) async fn handle(
                         let Some(rule) = &timer.recurrence else {
                             continue;
                         };
-                        due = crate::recurrence::next_occurrence(
+                        due = threadlane_core::recurrence::next_occurrence(
                             rule,
                             due,
                             start - std::time::Duration::from_millis(1),
@@ -384,7 +384,7 @@ pub(super) async fn handle(
                         let Some(rule) = &timer.recurrence else {
                             break;
                         };
-                        due = crate::recurrence::next_occurrence(rule, due, due.max(now))
+                        due = threadlane_core::recurrence::next_occurrence(rule, due, due.max(now))
                             .map_err(ApiError::Invalid)?;
                     }
                     if upcoming.len() > 200 {

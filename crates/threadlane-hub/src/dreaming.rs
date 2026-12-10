@@ -9,6 +9,7 @@ use threadlane_core::ids::ProjectId;
 use threadlane_core::model::{
     Event, EventKind, MemoryAuthor, Project, Recurrence, Rule, Task, Trust,
 };
+use threadlane_core::recurrence::{check, next_occurrence};
 use threadlane_core::runtime::steps::dreaming;
 use threadlane_core::store::{MemoryStore, OrgStore, StoreResult, TaskStore};
 use threadlane_core::time::Timestamp;
@@ -19,7 +20,6 @@ use crate::core::HubCore;
 use crate::error::api_error;
 use crate::memory::{self, MEMORY_RENAME};
 use crate::page;
-use crate::recurrence::{check, next_occurrence};
 use crate::tools::{derived_call_key, fields, invalid};
 
 pub(crate) const PROJECT_SESSIONS: &str = "project_sessions";

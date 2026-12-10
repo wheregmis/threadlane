@@ -1,24 +1,32 @@
 //! The next occurrence of a routine, evaluated in its own time zone
-//! (Plan.md §7.3, docs/milestone-8.md §2 "Recurrence"). The only code that
-//! reads the zone database; core keeps the zone as a name.
+//! (Plan.md §7.3, docs/milestone-8.md §2 "Recurrence"). The hub schedules with
+//! it and the desktop app previews with it, so the two cannot disagree.
 
+use crate::model::{Recurrence, Rule, Weekday};
+use crate::time::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, TimeZone};
-use threadlane_core::model::{Recurrence, Rule, Weekday};
-use threadlane_core::time::Timestamp;
 
 /// Days looked through for a calendar rule; every rule matches within 31.
 const LOOKAHEAD_DAYS: u32 = 400;
 
 /// The time zone of this name, from the compiled-in database.
-pub(crate) fn zone(name: &str) -> Result<TimeZone, String> {
+///
+/// # Errors
+///
+/// The name is not a time zone.
+pub fn zone(name: &str) -> Result<TimeZone, String> {
     jiff::tz::db()
         .get(name.trim())
         .map_err(|_| format!("{name:?} is not a time zone; use a name like Europe/Berlin"))
 }
 
 /// Checks a recurrence's fields and its zone.
-pub(crate) fn check(recurrence: &Recurrence) -> Result<(), String> {
+///
+/// # Errors
+///
+/// What is wrong, in a sentence.
+pub fn check(recurrence: &Recurrence) -> Result<(), String> {
     recurrence.check()?;
     zone(&recurrence.zone).map(|_| ())
 }
@@ -32,7 +40,11 @@ pub(crate) fn check(recurrence: &Recurrence) -> Result<(), String> {
 /// A local time that does not exist on a spring-forward day falls at the
 /// first valid time after it, the moment the clocks jump; one that occurs
 /// twice on a fall-back day falls at the first of the two only.
-pub(crate) fn next_occurrence(
+///
+/// # Errors
+///
+/// The recurrence is not valid, or has no occurrence within a year.
+pub fn next_occurrence(
     recurrence: &Recurrence,
     from: Timestamp,
     now: Timestamp,
@@ -80,6 +92,26 @@ pub(crate) fn next_occurrence(
     Err(format!("{recurrence} has no occurrence within a year"))
 }
 
+/// The first `count` occurrences of a routine made at `now`.
+///
+/// # Errors
+///
+/// What is wrong with the recurrence, in a sentence.
+pub fn upcoming(
+    recurrence: &Recurrence,
+    now: Timestamp,
+    count: usize,
+) -> Result<Vec<Timestamp>, String> {
+    check(recurrence)?;
+    let mut at = now;
+    (0..count)
+        .map(|_| {
+            at = next_occurrence(recurrence, at, at)?;
+            Ok(at)
+        })
+        .collect()
+}
+
 /// Whether a calendar rule falls on `date`.
 fn matches(rule: &Rule, date: Date) -> bool {
     match rule {
@@ -99,7 +131,11 @@ fn matches(rule: &Rule, date: Date) -> bool {
 }
 
 /// Half-open bounds of the next civil day in the viewer's zone.
-pub(crate) fn tomorrow(now: Timestamp, name: &str) -> Result<(Timestamp, Timestamp), String> {
+///
+/// # Errors
+///
+/// The name is not a time zone, or the day is out of range.
+pub fn tomorrow(now: Timestamp, name: &str) -> Result<(Timestamp, Timestamp), String> {
     let tz = zone(name)?;
     let at = jiff::Timestamp::from_millisecond(now.as_millis()).map_err(|e| e.to_string())?;
     let day = at
@@ -120,11 +156,11 @@ fn instant(tz: &TimeZone, local: DateTime) -> Result<jiff::Timestamp, String> {
 }
 
 /// Resolves a civil boundary, with a choice of occurrence during a fold.
-pub(crate) fn boundary(
-    tz: &TimeZone,
-    local: DateTime,
-    late: bool,
-) -> Result<jiff::Timestamp, String> {
+///
+/// # Errors
+///
+/// The time is out of range.
+pub fn boundary(tz: &TimeZone, local: DateTime, late: bool) -> Result<jiff::Timestamp, String> {
     let fail = |error: jiff::Error| error.to_string();
     match tz.to_ambiguous_timestamp(local).offset() {
         AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(local).map_err(fail),
@@ -182,13 +218,15 @@ mod tests {
 
     /// Every occurrence after `start`, `count` of them, as RFC 3339 in UTC.
     fn occurrences(recurrence: &Recurrence, start: &str, count: usize) -> Vec<String> {
-        let mut now = at(start);
-        let mut out = Vec::new();
-        for _ in 0..count {
-            now = next_occurrence(recurrence, now, now).unwrap();
-            out.push(crate::format_time(now));
-        }
-        out
+        upcoming(recurrence, at(start), count)
+            .unwrap()
+            .into_iter()
+            .map(|at| {
+                jiff::Timestamp::from_millisecond(at.as_millis())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
     }
 
     #[test]

@@ -26,9 +26,10 @@ use threadlane_core::ids::{DecisionId, MachineId, TaskId};
 use threadlane_core::model::Mode;
 use threadlane_core::time::{Clock as _, SystemClock, Timestamp};
 use threadlane_desktop::{
-    Activity, AppState, Appearance, DecisionKey, RoutineText, Tab, When, change_memory,
-    decision_of_tag, describe, load_earlier, load_memory, load_modes, load_project_tab,
-    load_routines, load_task_overview, load_timeline, mode_label, pump, refresh_each,
+    Activity, AppState, Appearance, DecisionKey, RoutineForm, RoutineText, Tab, When,
+    change_memory, decision_of_tag, describe, load_earlier, load_memory, load_modes,
+    load_project_tab, load_routines, load_task_overview, load_timeline, mode_label, pump,
+    refresh_each,
 };
 use threadlane_desktop::{DreamingAction, change_dreaming, load_dreaming, load_metrics};
 use tokio::runtime::Runtime;
@@ -677,7 +678,7 @@ impl Desktop {
         let repository_branch = field("Default branch (main)", cx);
         let task_title = field("Title", cx);
         let task_goal = field("What should the agent do?", cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&space_name, window, |this, input, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.join_error = None;
@@ -731,6 +732,15 @@ impl Desktop {
                 cx,
             ),
         ];
+        // The preview under these fields follows each keystroke.
+        for input in [&routine_every, &routine_at, &routine_day, &routine_zone] {
+            subscriptions.push(cx.subscribe(input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.routine_error = None;
+                    cx.notify();
+                }
+            }));
+        }
         let follow = cx.spawn(async move |this, cx| {
             while let Some(item) = feed.recv().await {
                 if this.update(cx, |this, cx| this.receive(item, cx)).is_err() {
@@ -2451,6 +2461,23 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Reads the "+ New routine" form's picks with its schedule fields.
+    fn read_schedule<T>(
+        &self,
+        cx: &App,
+        read: impl FnOnce(&RoutineForm, RoutineText<'_>) -> T,
+    ) -> T {
+        read(
+            self.state.routine_form(),
+            RoutineText {
+                every: &self.routine_every.read(cx).value(),
+                at: &self.routine_at.read(cx).value(),
+                day: &self.routine_day.read(cx).value(),
+                zone: &self.routine_zone.read(cx).value(),
+            },
+        )
+    }
+
     /// Creates the routine the "+ New routine" form describes in `project`
     /// of `space`, as yours.
     fn add_routine(&mut self, space: String, project: String, cx: &mut Context<Self>) {
@@ -2458,19 +2485,8 @@ impl Desktop {
             return;
         }
         let instruction = self.routine_instruction.read(cx).value().trim().to_owned();
-        let (every, at, day, zone) = (
-            self.routine_every.read(cx).value(),
-            self.routine_at.read(cx).value(),
-            self.routine_day.read(cx).value(),
-            self.routine_zone.read(cx).value(),
-        );
         let grace = self.state.routine_form().missed_grace_minutes;
-        let recurrence = self.state.routine_form().recurrence(RoutineText {
-            every: &every,
-            at: &at,
-            day: &day,
-            zone: &zone,
-        });
+        let recurrence = self.read_schedule(cx, RoutineForm::recurrence);
         let recurrence = match (instruction.is_empty(), recurrence) {
             (true, _) => Err("Say what the routine should do.".to_owned()),
             (false, recurrence) => recurrence,
