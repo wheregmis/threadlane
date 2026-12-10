@@ -980,6 +980,45 @@ impl ClientCore {
         }
     }
 
+    /// Reads an Agent Plugins bundle from GitHub for review (#884), without
+    /// installing anything. Older hubs refuse it.
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn preview_skill_bundle(
+        &self,
+        space: Option<&str>,
+        source: &str,
+    ) -> Result<threadlane_core::skill_import::BundlePreview, ClientError> {
+        let request = OrgRequest::PreviewSkillBundle {
+            source: source.to_owned(),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::SkillBundle { preview }) => Ok(preview),
+            (space, _) => Err(wrong_reply(&space, "a skill bundle")),
+        }
+    }
+
+    /// Installs the bundle reviewed as `review` on the worker `machine`.
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn install_skill_bundle(
+        &self,
+        space: Option<&str>,
+        review: &str,
+        machine: threadlane_core::ids::MachineId,
+    ) -> Result<Vec<threadlane_core::skill_import::SkillOutcome>, ClientError> {
+        let request = OrgRequest::InstallSkillBundle {
+            review: review.to_owned(),
+            machine,
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::SkillsImported { skills }) => Ok(skills),
+            (space, _) => Err(wrong_reply(&space, "imported skills")),
+        }
+    }
+
     /// Lists the models each backend on the selected hub offers, with the
     /// backends that could not list theirs.
     ///

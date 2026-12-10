@@ -496,6 +496,13 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// The directory of skills imported into this runner's space (#884), for
+    /// a backend that lists them in [`Self::installed_skills`]. The provider
+    /// does not load it itself, so a run is told where each one is.
+    fn imported_skills(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Why an installed skill `name` cannot be used by a run, if it cannot. It reads as
     /// "<backend> skill \"name\" <reason>". The skill is then left out of [`Self::installed_skills`].
     async fn unusable_skill(&self, _name: &str) -> Option<String> {
@@ -535,9 +542,17 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
         };
         let mut personal = None;
         let mut mentions = Vec::new();
+        let mut imported = Vec::new();
         let mut warnings = Vec::new();
         for name in &request.skills {
+            let import = self
+                .imported_skills()
+                .and_then(|root| crate::skill_import::imported_file(root, name));
             if crate::model::SkillBinding::valid_name(name) && installed.contains(name) {
+                if let Some(file) = import {
+                    imported.push(format!("- {name}: {}", file.display()));
+                    continue;
+                }
                 mentions.push(format!("{prefix}{name}"));
                 continue;
             }
@@ -557,6 +572,8 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
                 .is_some_and(|skills| skills.contains(name))
             {
                 "the repository has a skill with the same name as the personal one"
+            } else if import.is_some() {
+                "another skill has the same name as the imported one"
             } else {
                 "it is not installed on this runner"
             };
@@ -565,7 +582,7 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
                 self.kind()
             ));
         }
-        if mentions.is_empty() {
+        if mentions.is_empty() && imported.is_empty() {
             return Ok(warnings);
         }
         if request.remove_builtin_tools {
@@ -575,11 +592,21 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
             )));
         }
         // Never a leading slash command: Claude would pass the whole prompt as skill arguments.
-        request.prompt = format!(
-            "Use these installed skills for this run: {}\n\n{}",
-            mentions.join(" "),
-            request.prompt
-        );
+        let mut skills = String::new();
+        if !mentions.is_empty() {
+            skills = format!(
+                "Use these installed skills for this run: {}\n\n",
+                mentions.join(" ")
+            );
+        }
+        if !imported.is_empty() {
+            skills.push_str(&format!(
+                "Use these imported skills for this run. Read each SKILL.md before you start; \
+                 paths in it are relative to its directory:\n{}\n\n",
+                imported.join("\n")
+            ));
+        }
+        request.prompt.insert_str(0, &skills);
         Ok(warnings)
     }
 

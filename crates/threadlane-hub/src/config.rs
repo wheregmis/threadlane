@@ -26,6 +26,8 @@ pub const LANES_DIR: &str = "lanes";
 /// Name of the directory holding the embedded runner's clones and task
 /// worktrees.
 pub const WORKSPACES_DIR: &str = "workspaces";
+/// The directory of skills imported into the space.
+pub const IMPORTED_SKILLS_DIR: &str = "imported-skills";
 /// Name of the file holding the hub's iroh secret key, readable only by its owner.
 pub const KEY_FILE: &str = "hub.key";
 
@@ -244,10 +246,12 @@ impl Default for ClaudeTable {
 }
 
 impl ClaudeTable {
-    /// How the embedded runner starts Claude.
+    /// How the embedded runner starts Claude, with the space's imported
+    /// skills ([`DataDir::imported_skills_root`]).
     #[must_use]
-    pub fn claude_config(&self) -> ClaudeConfig {
+    pub fn claude_config(&self, imported_skills: Option<PathBuf>) -> ClaudeConfig {
         ClaudeConfig {
+            imported_skills,
             program: self.program.clone(),
             config_dir: self.config_dir.clone(),
         }
@@ -278,10 +282,12 @@ impl Default for CodexTable {
 }
 
 impl CodexTable {
-    /// How the embedded runner starts Codex.
+    /// How the embedded runner starts Codex, with the space's imported
+    /// skills ([`DataDir::imported_skills_root`]).
     #[must_use]
-    pub fn codex_config(&self) -> CodexConfig {
+    pub fn codex_config(&self, imported_skills: Option<PathBuf>) -> CodexConfig {
         CodexConfig {
+            imported_skills,
             program: self.program.clone(),
             home: self.home.clone(),
         }
@@ -601,12 +607,12 @@ impl HubConfig {
         }
     }
 
-    /// How the embedded runner works, with its lane directories under
-    /// `lanes_dir`.
+    /// How the embedded runner works in `data_dir`.
     #[must_use]
-    pub fn runner_config(&self, lanes_dir: PathBuf) -> RunnerConfig {
+    pub fn runner_config(&self, data_dir: &DataDir) -> RunnerConfig {
         RunnerConfig {
-            lanes_dir,
+            lanes_dir: data_dir.lanes(),
+            imported_skills: Some(data_dir.imported_skills()),
             max_parallel: self.runner.max_parallel,
             debounce: Duration::from_secs(self.runner.debounce_secs),
             heartbeat: Duration::from_secs(self.timing.heartbeat_secs),
@@ -668,6 +674,20 @@ impl DataDir {
     #[must_use]
     pub fn workspaces(&self) -> PathBuf {
         self.root.join(WORKSPACES_DIR)
+    }
+
+    /// Where this space's runner on this machine keeps the skills imported
+    /// into it (#884). Absolute: providers read it from other directories.
+    #[must_use]
+    pub fn imported_skills(&self) -> PathBuf {
+        let path = self.root.join(IMPORTED_SKILLS_DIR);
+        std::path::absolute(&path).unwrap_or(path)
+    }
+
+    /// The directory under [`Self::imported_skills`] the backends list.
+    #[must_use]
+    pub fn imported_skills_root(&self) -> PathBuf {
+        threadlane_core::skill_import::skills_root(&self.imported_skills())
     }
 }
 
@@ -808,11 +828,12 @@ mod tests {
             "#,
         )
         .unwrap();
-        let runner = config.runner_config(PathBuf::from("/data/lanes"));
+        let runner = config.runner_config(&DataDir::new("/data"));
         assert_eq!(
             runner,
             RunnerConfig {
                 lanes_dir: PathBuf::from("/data/lanes"),
+                imported_skills: Some(PathBuf::from("/data/imported-skills")),
                 max_parallel: 3,
                 debounce: Duration::from_secs(5),
                 heartbeat: Duration::from_secs(15),
@@ -820,17 +841,19 @@ mod tests {
             }
         );
         assert_eq!(
-            config.backends.claude.claude_config(),
+            config.backends.claude.claude_config(None),
             ClaudeConfig {
                 program: PathBuf::from("/opt/claude/bin/claude"),
                 config_dir: Some(PathBuf::from("/Users/me/.claude-work")),
+                imported_skills: None,
             }
         );
         assert_eq!(
-            config.backends.codex.codex_config(),
+            config.backends.codex.codex_config(None),
             CodexConfig {
                 program: PathBuf::from("/opt/codex/bin/codex"),
                 home: Some(PathBuf::from("/Users/me/.codex-work")),
+                imported_skills: None,
             }
         );
         let models = config.settings().default_models;
@@ -844,13 +867,22 @@ mod tests {
     #[test]
     fn runner_and_backend_defaults() {
         let config = HubConfig::default();
-        let runner = config.runner_config(PathBuf::from("lanes"));
-        assert_eq!(runner, RunnerConfig::new("lanes"));
+        let runner = config.runner_config(&DataDir::new("/data"));
         assert_eq!(
-            config.backends.claude.claude_config(),
+            runner,
+            RunnerConfig {
+                imported_skills: Some(PathBuf::from("/data/imported-skills")),
+                ..RunnerConfig::new("/data/lanes")
+            }
+        );
+        assert_eq!(
+            config.backends.claude.claude_config(None),
             ClaudeConfig::default()
         );
-        assert_eq!(config.backends.codex.codex_config(), CodexConfig::default());
+        assert_eq!(
+            config.backends.codex.codex_config(None),
+            CodexConfig::default()
+        );
         assert!(config.settings().default_models.is_empty());
     }
 

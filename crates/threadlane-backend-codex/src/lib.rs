@@ -70,6 +70,9 @@ pub struct CodexConfig {
     /// Sets `CODEX_HOME`, so this membership uses a separate login
     /// (Plan.md §9.3). `None` uses the machine's ordinary login.
     pub home: Option<PathBuf>,
+    /// The skills imported into this runner's space (#884), listed beside
+    /// the ones Codex finds itself.
+    pub imported_skills: Option<PathBuf>,
 }
 
 impl Default for CodexConfig {
@@ -77,6 +80,7 @@ impl Default for CodexConfig {
         Self {
             program: PathBuf::from("codex"),
             home: None,
+            imported_skills: None,
         }
     }
 }
@@ -161,6 +165,10 @@ impl AgentBackend for CodexBackend {
         cwd: Option<&std::path::Path>,
     ) -> Result<Vec<String>, BackendError> {
         skills::list(&self.config, cwd).await
+    }
+
+    fn imported_skills(&self) -> Option<&std::path::Path> {
+        self.config.imported_skills.as_deref()
     }
 
     async fn probe(&self) -> Result<Probe, BackendError> {

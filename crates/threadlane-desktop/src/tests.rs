@@ -22,7 +22,7 @@ use threadlane_core::model::{
     BackendKind, DecisionKind, DecisionOption, DecisionStatus, EventKind, MachineTrust, MemoryFile,
     Mode, OutboxMessage, OutboxStatus, Recurrence, Repository, Rule, Run, RunOutcome, RunStatus,
     Task, TaskOrigin, TaskStatus, Timer, TimerCategory, TimerCreator, TimerStatus, Urgency,
-    Weekday,
+    Weekday, WorkerPause,
 };
 use threadlane_core::time::Timestamp;
 use tokio::sync::oneshot;
@@ -236,6 +236,32 @@ impl HubApi for FakeHub {
             }
             project.archived = archived;
             return Ok(OrgReply::Project { project });
+        }
+        if let OrgRequest::PreviewSkillBundle { .. } = request {
+            return Ok(OrgReply::SkillBundle {
+                preview: bundle_preview(),
+            });
+        }
+        if let OrgRequest::InstallSkillBundle { review, machine } = &request {
+            use threadlane_core::skill_import::{SkillOutcome, SkillResult};
+            assert_eq!(
+                (review.as_str(), *machine),
+                ("reviewed-hash", MachineId::from(1))
+            );
+            let outcome = |name: &str, result, found_by: &[BackendKind]| SkillOutcome {
+                name: name.into(),
+                result,
+                found_by: found_by.to_vec(),
+            };
+            let kept = SkillResult::Kept {
+                reason: "it exists".into(),
+            };
+            return Ok(OrgReply::SkillsImported {
+                skills: vec![
+                    outcome("junit", SkillResult::Installed, &[BackendKind::Codex]),
+                    outcome("mine", kept, &[]),
+                ],
+            });
         }
         let request = match request {
             OrgRequest::CreateAgent {
@@ -529,6 +555,21 @@ impl HubApi for FakeHub {
                     project,
                     deleted: deletion_test_preview(),
                     leftovers: vec!["workspaces/clones/1".into()],
+                })
+            }
+            OrgRequest::SetWorkerPaused { machine, paused } => {
+                let mut machines = self.machines.lock().expect("lock");
+                let worker = machines
+                    .iter_mut()
+                    .find(|known| known.id == machine)
+                    .ok_or_else(|| ApiError::NotFound("no such worker".into()))?;
+                worker.pause = paused.then_some(if worker.load > 0 {
+                    WorkerPause::Draining
+                } else {
+                    WorkerPause::Paused
+                });
+                Ok(OrgReply::WorkerPaused {
+                    pause: worker.pause,
                 })
             }
             OrgRequest::SetSpacePaused { paused } => {
@@ -2264,6 +2305,8 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         load: 0,
         usage: Vec::new(),
         leads: 0,
+        enrolled: false,
+        pause: None,
     }
 }
 
@@ -3099,6 +3142,65 @@ fn the_new_routine_form_makes_each_cadence_and_says_what_is_wrong() {
         ..text("", "06:15", "1")
     };
     assert!(form.recurrence(no_zone).is_err(), "a zone is needed");
+}
+
+#[test]
+fn the_routine_preview_shows_three_runs_in_the_routines_zone_or_why_not() {
+    let at = |text| parse_iso_utc(text).expect("a time");
+    let text = |at, zone| RoutineText {
+        every: "90",
+        at,
+        day: "31",
+        zone,
+    };
+    let mut form = RoutineForm {
+        cadence: Cadence::Daily,
+        ..RoutineForm::default()
+    };
+    // Clocks go forward on 8 March: 02:30 does not exist, so it runs at the jump.
+    assert_eq!(
+        form.preview(
+            text("02:30", "America/New_York"),
+            at("2026-03-07T06:00:00Z")
+        ),
+        Ok(vec![
+            "Sat Mar 07, 2026 02:30 EST".to_owned(),
+            "Sun Mar 08, 2026 03:00 EDT".to_owned(),
+            "Mon Mar 09, 2026 02:30 EDT".to_owned(),
+        ])
+    );
+    // They go back on 1 November: 01:30 happens twice and runs at the first.
+    assert_eq!(
+        form.preview(
+            text("01:30", "America/New_York"),
+            at("2026-10-31T04:00:00Z")
+        ),
+        Ok(vec![
+            "Sat Oct 31, 2026 01:30 EDT".to_owned(),
+            "Sun Nov 01, 2026 01:30 EDT".to_owned(),
+            "Mon Nov 02, 2026 01:30 EST".to_owned(),
+        ])
+    );
+    for (time, zone, why) in [
+        ("", "UTC", "is not a time like 08:30"),
+        ("25:00", "UTC", "is not a time of day"),
+        ("09:00", "", "needs a time zone"),
+        ("09:00", "Mars/Olympus", "is not a time zone"),
+    ] {
+        let refused = form.preview(text(time, zone), when().now).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    // The hub refuses an unknown zone for an interval too.
+    form.cadence = Cadence::Every;
+    assert!(form.preview(text("", "Mars/Olympus"), when().now).is_err());
+    assert_eq!(
+        form.preview(text("", "UTC"), at("2026-01-01T00:00:00Z")),
+        Ok(vec![
+            "Thu Jan 01, 2026 01:30 UTC".to_owned(),
+            "Thu Jan 01, 2026 03:00 UTC".to_owned(),
+            "Thu Jan 01, 2026 04:30 UTC".to_owned(),
+        ])
+    );
 }
 
 #[test]
@@ -10774,6 +10876,71 @@ async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
 }
 
 #[tokio::test]
+async fn pausing_a_worker_drains_then_pauses_it_in_one_space_only() {
+    let worker = Machine {
+        endpoint_id: "runner:key".to_owned(),
+        app_paired: true,
+        enrolled: true,
+        max_parallel: 2,
+        load: 1,
+        ..machine(2, MachineStatus::Online)
+    };
+    let hub = Machine {
+        load: 1,
+        ..machine(1, MachineStatus::Online)
+    };
+    let (work, home) = (
+        FakeHub::new("Work", Vec::new()),
+        FakeHub::new("Home", Vec::new()),
+    );
+    for space in [&work, &home] {
+        *space.machines.lock().expect("lock") = vec![hub.clone(), worker.clone()];
+    }
+    let (_dir, core) = core(&[("work", &work), ("home", &home)]);
+    let mut state = AppState::paired(["work", "home"]);
+    state.apply(refresh(&core).await);
+    let known = state.space("work").expect("work");
+    assert!(known.pause_writable(&known.machines[1]));
+    assert!(!known.pause_writable(&known.machines[0]), "never the hub");
+    assert_eq!(state.machines_busy("work"), None, "the worker has a slot");
+
+    let pause = core
+        .set_worker_paused(Some("work"), worker.id, true)
+        .await
+        .expect("paused");
+    state.worker_pause_changed("work", worker.id, pause);
+    let shown = |state: &AppState, space: &str| {
+        state
+            .machine_detail(space, worker.id, &when())
+            .expect("the worker")
+            .pause
+            .map(pause_label)
+    };
+    assert_eq!(shown(&state, "work"), Some("Draining"));
+    assert_eq!(shown(&state, "home"), None);
+    assert_eq!(
+        state.machines_busy("work").as_deref(),
+        Some("machine-1 runs 1 of 1"),
+        "a paused worker's free slot is no room"
+    );
+
+    // Its run ended, and the hub says so on the next refresh.
+    work.machines.lock().expect("lock")[1].pause = Some(WorkerPause::Paused);
+    state.apply(refresh(&core).await);
+    assert_eq!(shown(&state, "work"), Some("Paused"));
+    assert_eq!(shown(&state, "home"), None);
+
+    let pause = core
+        .set_worker_paused(Some("work"), worker.id, false)
+        .await
+        .expect("resumed");
+    state.worker_pause_changed("work", worker.id, pause);
+    assert_eq!(shown(&state, "work"), None);
+    state.apply(refresh(&core).await);
+    assert_eq!(shown(&state, "work"), None, "a refresh keeps the resume");
+}
+
+#[tokio::test]
 async fn tasks_filling_every_machine_leave_the_lead_slot_free() {
     // Tasks fill the one task slot; the slot kept for leads is free, so the
     // hub starts the lead and the message is not held (#856).
@@ -12202,6 +12369,8 @@ async fn the_agent_editor_names_each_eligible_worker_with_its_skill_availability
         edit.worker_lines(&workers)[0].skills[0].1,
         Availability::Available
     );
+    // A skill only a worker has can still be picked (#884).
+    assert_eq!(edit.worker_listed_skills(), vec![review.clone()]);
     // An answer for a project not shown is dropped; an older hub's refusal shows.
     edit.set_worker_skills(Some("elsewhere"), Ok(Vec::new()));
     assert_eq!(edit.worker_skills.len(), 1);
@@ -12422,5 +12591,140 @@ async fn stand_in_account_records_without_a_login_stay_per_machine() {
             ("codex@machine-2".to_owned(), vec!["home".to_owned()]),
         ],
         "machine 1 is this computer in both; each hub's machine 2 is its own"
+    );
+}
+
+fn bundle_preview() -> threadlane_core::skill_import::BundlePreview {
+    use threadlane_core::skill_import::{
+        BundlePreview, BundleSource, ImportState, ImportWorker, PreviewSkill,
+    };
+    let worker = |id, name: &str, is_hub, state| ImportWorker {
+        machine: MachineId::from(id),
+        name: name.into(),
+        is_hub,
+        state,
+    };
+    BundlePreview {
+        review: "reviewed-hash".into(),
+        source: BundleSource {
+            repository: "acme/plugins".into(),
+            path: "plugins/testing".into(),
+            commit: "a".repeat(40),
+        },
+        name: "testing".into(),
+        version: None,
+        description: None,
+        author: None,
+        license: Some("MIT".into()),
+        repository_license: Some("Apache-2.0".into()),
+        skills: vec![PreviewSkill {
+            name: "junit".into(),
+            description: "About JUnit".into(),
+            files: Vec::new(),
+        }],
+        left_out: Vec::new(),
+        workers: vec![
+            worker(1, "hub", true, ImportState::Ready),
+            worker(2, "laptop", false, ImportState::Offline),
+            worker(3, "old", false, ImportState::Outdated),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_is_reviewed_then_installed_on_the_worker_picked() {
+    use threadlane_core::skill_import::{SkillOutcome, SkillResult};
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work", "home"]);
+    assert_eq!(state.begin_bundle_preview("work"), None, "pane closed");
+    state.open_skill_import("work");
+    assert!(state.skill_import("home").is_none(), "one space only");
+
+    let token = state.begin_bundle_preview("work").unwrap();
+    assert_eq!(state.begin_bundle_preview("work"), None, "already reading");
+    let preview = core
+        .preview_skill_bundle(Some("work"), "acme/plugins")
+        .await
+        .map_err(|error| describe(&error));
+    state.apply_bundle_preview("work", token, preview);
+    let view = state.skill_import("work").unwrap();
+    assert_eq!(view.preview, Some(bundle_preview()));
+    assert_eq!(view.worker, None, "no worker is picked for the owner");
+    assert_eq!(
+        license_line(&bundle_preview()),
+        "MIT in its manifest; the repository is Apache-2.0"
+    );
+    let labels: Vec<String> = bundle_preview()
+        .workers
+        .iter()
+        .map(import_worker_label)
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "hub (this hub)",
+            "laptop · offline",
+            "old · needs an update"
+        ]
+    );
+
+    assert_eq!(state.begin_bundle_install("work"), None);
+    state.pick_import_worker("work", MachineId::from(2));
+    assert_eq!(state.begin_bundle_install("work"), None, "offline");
+    state.pick_import_worker("work", MachineId::from(1));
+    let request = state.begin_bundle_install("work").unwrap();
+    assert_eq!(state.begin_bundle_install("work"), None, "already asked");
+    let result = core
+        .install_skill_bundle(Some("work"), &request.review, request.machine)
+        .await
+        .map_err(|error| describe(&error));
+    let note = state.apply_bundle_install("work", &request, result);
+    assert_eq!(
+        note,
+        Ok("1 skill of testing on hub; 1 not installed.".into())
+    );
+    let (worker, skills) = state.skill_import("work").unwrap().outcome.clone().unwrap();
+    assert_eq!(worker, "hub");
+    assert_eq!(
+        skill_outcome_line(&skills[0]),
+        ("junit: installed; available to codex".into(), false)
+    );
+    assert_eq!(
+        skill_outcome_line(&skills[1]),
+        ("mine: not installed, it exists".into(), true)
+    );
+    assert!(
+        skill_outcome_line(&SkillOutcome {
+            name: "x".into(),
+            result: SkillResult::Unchanged,
+            found_by: Vec::new(),
+        })
+        .1,
+        "a skill no provider lists is flagged"
+    );
+}
+
+#[test]
+fn a_late_answer_does_not_fill_a_reopened_import_pane() {
+    let mut state = AppState::paired(["work"]);
+    state.open_skill_import("work");
+    let token = state.begin_bundle_preview("work").unwrap();
+    state.close_skill_import("work");
+    state.open_skill_import("work");
+    state.apply_bundle_preview("work", token, Ok(bundle_preview()));
+    assert_eq!(state.skill_import("work").unwrap().preview, None);
+
+    let token = state.begin_bundle_preview("work").unwrap();
+    state.apply_bundle_preview("work", token, Ok(bundle_preview()));
+    state.pick_import_worker("work", MachineId::from(1));
+    let request = state.begin_bundle_install("work").unwrap();
+    // Opening a playbook closes the pane; the result still has a status line.
+    state.start_new_skill("work");
+    assert!(state.skill_import("work").is_none());
+    let failed = state.apply_bundle_install("work", &request, Err("offline".into()));
+    assert_eq!(
+        failed,
+        Err("Could not import testing on hub: offline".into())
     );
 }

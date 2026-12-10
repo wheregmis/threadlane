@@ -214,6 +214,14 @@ pub enum HubMessage {
     Drain,
     /// A copy of the hub's latest snapshot, for safekeeping.
     Snapshot { name: String, sha256: String },
+    /// Install these reviewed skills (#884). Sent only to the worker the
+    /// owner selected, and only when it reported
+    /// [`crate::skill_import::CAPABILITY`]. It answers with
+    /// [`HubLink::skills_imported`], naming `id`.
+    ImportSkills {
+        id: String,
+        bundle: Box<crate::skill_import::SkillBundle>,
+    },
 }
 
 /// Why a hub request failed.
@@ -388,6 +396,17 @@ pub trait HubLink: Send + Sync + fmt::Debug {
         run_id: RunId,
         failure: &RunFailure,
     ) -> Result<(), LinkError>;
+
+    /// Reports what became of the [`HubMessage::ImportSkills`] called `id`.
+    async fn skills_imported(
+        &self,
+        _id: &str,
+        _outcome: &crate::skill_import::ImportOutcome,
+    ) -> Result<(), LinkError> {
+        Err(LinkError::Rejected(
+            "skill import is unsupported by this link".to_owned(),
+        ))
+    }
 
     /// Gives the lane back.
     async fn release(&self, lease: &Lease) -> Result<(), LinkError>;

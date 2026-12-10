@@ -695,6 +695,7 @@ A task is eligible to run when its lane has pending events, its dependencies are
 | `is_hub` | This hub's own runner |
 | `trust` | `trusted` or `guest` |
 | `status` | `online`, `offline`, `draining`, `revoked` |
+| `paused` | The owner paused new tasks for this worker: no new lease until resumed, whatever its `status`. Shown as draining while it holds a live lease, then paused |
 | `last_seen` | From heartbeats |
 | `capabilities` | Operating system, architecture, toolchains, labels |
 | `backends` | For each of Claude and Codex: installed version, whether logged in, and the account label |

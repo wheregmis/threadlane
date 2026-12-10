@@ -51,6 +51,7 @@ mod prose;
 mod review;
 mod routines;
 mod settings;
+mod skill_import;
 mod skills;
 mod tasks;
 mod timeline;
@@ -89,8 +90,8 @@ pub use graph::{
 pub use live::{DRAFT_LINGER, LIVE_BACKOFF, LIVE_RETRY_UNSUPPORTED, LIVE_WAIT, LiveNext};
 pub use machines::{
     Login, MachineDetail, MachineHistory, MachineRow, MachineRun, MachineUsage, ProviderUsage,
-    USAGE_STALE_AFTER, UsageSource, load_machine_history, login_hint, machine_row, provider_name,
-    usage_age, usage_is_stale,
+    USAGE_STALE_AFTER, UsageSource, is_worker, load_machine_history, login_hint, machine_row,
+    pause_hint, pause_label, provider_name, usage_age, usage_is_stale,
 };
 pub use memory::{
     LeadKnows, MemoryChange, MemoryGroup, MemoryLoad, MemoryRow, MemoryVersionRow, change_memory,
@@ -118,6 +119,10 @@ pub use routines::{
 pub use settings::{
     ARCHIVE_DAYS, Appearance, ArchiveChoice, Models, Notifications, PACING_FIELDS, PacingField,
     SETTINGS_FILE, SpaceRow, load_metrics, parse_pacing,
+};
+pub use skill_import::{
+    ImportBusy, InstallRequest, SkillImportView, import_worker_label, license_line,
+    skill_outcome_line,
 };
 pub use skills::{
     SKILL_STARTERS, SkillChange, SkillStarter, SkillsLoad, SpaceSkill, append_skill_mention,

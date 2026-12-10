@@ -287,11 +287,16 @@ async fn run_link(
     config: &HubConfig,
     link: RemoteRunnerLink,
 ) -> anyhow::Result<()> {
+    let imported = Some(data_dir.imported_skills_root());
     let runner = Runner::new(
         Arc::new(link),
         vec![
-            Arc::new(ClaudeBackend::new(config.backends.claude.claude_config())),
-            Arc::new(CodexBackend::new(config.backends.codex.codex_config())),
+            Arc::new(ClaudeBackend::new(
+                config.backends.claude.claude_config(imported.clone()),
+            )),
+            Arc::new(CodexBackend::new(
+                config.backends.codex.codex_config(imported),
+            )),
             Arc::new(AntigravityBackend::new(
                 config.backends.antigravity.program.clone(),
             )),
@@ -303,7 +308,7 @@ async fn run_link(
         Arc::new(GitForge::with_gh(&config.github.gh)),
         Arc::new(SystemClock),
         Arc::new(NoHooks),
-        config.runner_config(data_dir.lanes()),
+        config.runner_config(data_dir),
     );
     runner
         .run(async {
@@ -487,6 +492,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(machine.status, MachineStatus::Online);
+
+        // A skill import reaches this worker alone, and its answer comes back (#884).
+        let bundle = threadlane_core::skill_import::SkillBundle {
+            name: "testing".into(),
+            source: threadlane_core::skill_import::BundleSource {
+                repository: "acme/plugins".into(),
+                path: String::new(),
+                commit: "a".repeat(40),
+            },
+            license: None,
+            license_text: None,
+            skills: Vec::new(),
+        };
+        let import = threadlane_core::link::HubMessage::ImportSkills {
+            id: "unasked".into(),
+            bundle: Box::new(bundle),
+        };
+        assert!(core.inner.wake.push_to(machine.id, &import));
+        while worker.next_message().await.unwrap() != import {}
+        assert!(matches!(
+            worker.skills_imported("unasked", &Ok(Vec::new())).await,
+            Err(LinkError::Rejected(why)) if why.contains("no skill import is waiting")
+        ));
+
         let lease = worker
             .request_work()
             .await

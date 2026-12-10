@@ -91,6 +91,74 @@ async fn hello_reports_skill_names_per_usable_backend_and_none_when_listing_fail
 }
 
 #[tokio::test]
+async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
+    use threadlane_core::link::HubMessage;
+    use threadlane_core::model::BackendKind;
+    use threadlane_core::skill_import::{
+        BundleSkill, BundleSource, SkillBundle, SkillFile, SkillResult,
+    };
+    let mut base = None;
+    let h = Harness::with_config(|config| {
+        config.poll = HOUR;
+        config.heartbeat = HOUR;
+        base = config.imported_skills.clone();
+    });
+    let base = base.expect("the harness takes imports");
+    h.backend
+        .scripted
+        .set_skills(Ok(vec!["mine".into(), "junit".into()]));
+    let (shutdown, task) = h.spawn_run();
+    eventually("the first claim", || h.link.count(is_request_work) == 1).await;
+    assert_eq!(
+        h.link.reports()[0].capabilities["skill_import"],
+        serde_json::json!(true)
+    );
+    // An earlier import of the same content: found by the backend, unchanged.
+    std::fs::create_dir_all(base.join("skills/junit")).unwrap();
+    std::fs::write(base.join("skills/junit/SKILL.md"), "reviewed").unwrap();
+    let skill = |name: &str| BundleSkill {
+        name: name.into(),
+        files: vec![SkillFile {
+            path: "SKILL.md".into(),
+            executable: false,
+            data: b"reviewed".as_slice().into(),
+        }],
+    };
+    h.link.push(HubMessage::ImportSkills {
+        id: "one".into(),
+        bundle: Box::new(SkillBundle {
+            name: "testing".into(),
+            source: BundleSource {
+                repository: "acme/plugins".into(),
+                path: String::new(),
+                commit: "a".repeat(40),
+            },
+            license: None,
+            license_text: None,
+            skills: vec![skill("junit"), skill("mine"), skill("fresh")],
+        }),
+    });
+    eventually("the import's report", || !h.link.imported().is_empty()).await;
+    let (id, outcome) = h.link.imported().remove(0);
+    let outcome = outcome.expect("imported");
+    assert_eq!(id, "one");
+    assert_eq!(outcome[0].result, SkillResult::Unchanged);
+    assert_eq!(outcome[0].found_by, [BackendKind::Claude]);
+    assert!(matches!(outcome[1].result, SkillResult::Kept { .. }));
+    assert!(!base.join("skills/mine").exists());
+    assert_eq!(outcome[2].result, SkillResult::Installed);
+    // The scripted backend never lists it, and the report says so.
+    assert!(outcome[2].found_by.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(base.join("skills/fresh/SKILL.md")).unwrap(),
+        "reviewed"
+    );
+
+    shutdown.send(()).expect("runner is running");
+    task.await.expect("task").expect("run");
+}
+
+#[tokio::test]
 async fn a_nudge_triggers_a_claim() {
     let h = Harness::with_config(|config| {
         config.poll = HOUR;

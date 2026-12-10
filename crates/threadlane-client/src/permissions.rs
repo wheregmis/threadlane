@@ -8,7 +8,7 @@ use threadlane_core::client::{
     StandingRuleSummary,
 };
 use threadlane_core::ids::{DecisionId, StandingRuleId};
-use threadlane_core::model::{Cell, DecisionStat, Mode};
+use threadlane_core::model::{Cell, DecisionStat, Mode, WorkerPause};
 use threadlane_core::tools::Tier;
 
 use crate::{ClientCore, ClientError, SpaceAnswer, api_error, wrong_reply};
@@ -27,6 +27,28 @@ impl ClientCore {
         {
             (_, OrgReply::MachineSlotsSet) => Ok(()),
             (space, _) => Err(wrong_reply(&space, "set machine slots")),
+        }
+    }
+
+    /// Pauses new tasks for a paired worker in one space, or resumes it, and
+    /// returns how far the pause has got; `None` once resumed.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error, for
+    /// example a machine that is not a paired worker.
+    pub async fn set_worker_paused(
+        &self,
+        space: Option<&str>,
+        machine: threadlane_core::ids::MachineId,
+        paused: bool,
+    ) -> Result<Option<WorkerPause>, ClientError> {
+        match self
+            .org(space, OrgRequest::SetWorkerPaused { machine, paused })
+            .await?
+        {
+            (_, OrgReply::WorkerPaused { pause }) => Ok(pause),
+            (space, _) => Err(wrong_reply(&space, "pause worker")),
         }
     }
 

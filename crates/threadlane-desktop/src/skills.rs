@@ -322,6 +322,8 @@ pub(crate) struct SkillsView {
     error: Option<String>,
     versions: Vec<MemoryFile>,
     inspected_version: Option<i64>,
+    /// The "Import from GitHub" pane, shown instead of a playbook (#884).
+    pub(crate) import: Option<crate::SkillImportView>,
 }
 
 impl AppState {
@@ -474,6 +476,7 @@ impl AppState {
     pub fn start_new_skill(&mut self, space: &str) {
         let view = self.skills_view_mut(space);
         view.creating = true;
+        view.import = None;
         view.preview = false;
         view.error = None;
         view.versions.clear();
@@ -495,6 +498,7 @@ impl AppState {
         let view = self.skills_view_mut(space);
         let changed = view.creating || view.selected.as_deref() != Some(slug);
         view.creating = false;
+        view.import = None;
         view.selected = Some(slug.to_owned());
         view.error = None;
         if changed {

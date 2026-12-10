@@ -106,9 +106,17 @@ impl Hub {
                 .with_github(Arc::new(GhSource::with_gh(&self.config.github.gh)))
                 .with_backends(vec![
                     Arc::new(ClaudeBackend::new(
-                        self.config.backends.claude.claude_config(),
+                        self.config
+                            .backends
+                            .claude
+                            .claude_config(Some(self.data_dir.imported_skills_root())),
                     )),
-                    Arc::new(CodexBackend::new(self.config.backends.codex.codex_config())),
+                    Arc::new(CodexBackend::new(
+                        self.config
+                            .backends
+                            .codex
+                            .codex_config(Some(self.data_dir.imported_skills_root())),
+                    )),
                     Arc::new(AntigravityBackend::new(
                         self.config.backends.antigravity.program.clone(),
                     )),
@@ -380,12 +388,10 @@ async fn start_embedded_runner(
         .local_machine()
         .await
         .context("finding the hub's own machine")?;
-    let claude = config.backends.claude.claude_config();
-    let codex = config.backends.codex.codex_config();
-    let runner_config = config.runner_config(data_dir.lanes());
+    let runner_config = config.runner_config(data_dir);
     tracing::info!(
-        claude = %claude.program.display(),
-        codex = %codex.program.display(),
+        claude = %config.backends.claude.program.display(),
+        codex = %config.backends.codex.program.display(),
         antigravity = %config.backends.antigravity.program.display(),
         opencode = %config.backends.opencode.program.display(),
         lanes_dir = %runner_config.lanes_dir.display(),
@@ -692,5 +698,102 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Nothing ne
                 .is_dir(),
             "the run worked in <data dir>/lanes/<lane id>"
         );
+    }
+
+    /// The acceptance run of #884, against GitHub and the installed Codex:
+    /// `cargo test -p threadlane-hub --lib -- --ignored real_bundle --nocapture`.
+    #[tokio::test]
+    #[ignore = "reads GitHub and runs the real codex on the logged-in account"]
+    async fn a_real_bundle_is_imported_into_one_space_and_resolved_by_codex() {
+        use threadlane_core::backend::{
+            AgentBackend as _, BackendEvent, NativeSession, RunRequest,
+        };
+        use threadlane_core::model::BackendKind;
+        use threadlane_core::skill_import::{ImportState, SkillResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(DataDir::new(dir.path().join("a")), HubConfig::default())
+            .await
+            .unwrap();
+        let other = Hub::open(DataDir::new(dir.path().join("b")), HubConfig::default())
+            .await
+            .unwrap();
+        let core = hub.core().await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let runner = tokio::spawn({
+            let (core, config) = (core.clone(), hub.config.clone());
+            let (data_dir, clock) = (hub.data_dir.clone(), Arc::clone(&hub.clock));
+            async move {
+                start_embedded_runner(&core, &config, &data_dir, clock, async {
+                    let _ = stopped.await;
+                })
+                .await
+            }
+        });
+        let source = "https://github.com/github/awesome-copilot/blob/marketplace/plugins/testing-automation/plugin.json";
+        let (preview, worker) = loop {
+            let preview = core.preview_skill_bundle(source).await.unwrap();
+            let ready = preview
+                .workers
+                .iter()
+                .find(|worker| worker.state == ImportState::Ready)
+                .map(|worker| worker.machine);
+            if let Some(machine) = ready {
+                break (preview, machine);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        println!("{preview:#?}");
+        let outcome = core
+            .install_skill_bundle(&preview.review, worker)
+            .await
+            .unwrap();
+        println!("{outcome:#?}");
+        let junit = outcome.iter().find(|s| s.name == "java-junit").unwrap();
+        assert_eq!(junit.result, SkillResult::Installed);
+        assert!(junit.found_by.contains(&BackendKind::Codex));
+
+        let codex = |hub: &Hub| {
+            CodexBackend::new(
+                hub.config
+                    .backends
+                    .codex
+                    .codex_config(Some(hub.data_dir.imported_skills_root())),
+            )
+        };
+        let has = |names: Vec<String>| names.iter().any(|name| name == "java-junit");
+        assert!(!has(codex(&other).installed_skills(None).await.unwrap()));
+        assert!(!other.data_dir.imported_skills().exists());
+
+        let work = tempfile::tempdir().unwrap();
+        let mut run = codex(&hub)
+            .run(RunRequest {
+                working_dir: work.path().to_owned(),
+                prompt: "Reply with only the first Markdown heading of the java-junit skill."
+                    .to_owned(),
+                images: Vec::new(),
+                appended_instructions: String::new(),
+                skills: vec!["java-junit".into()],
+                model: None,
+                session: NativeSession::Start { id: String::new() },
+                tools: None,
+                deny_rules: Vec::new(),
+                remove_builtin_tools: false,
+                wall_time_limit: Duration::from_secs(180),
+                max_turns: None,
+                single_use: true,
+                stream_text: false,
+            })
+            .await
+            .unwrap();
+        let mut said = String::new();
+        while let Some(event) = run.next_event().await {
+            assert!(!matches!(event, BackendEvent::Warning { .. }), "{event:?}");
+            said.push_str(&format!("{event:?}\n"));
+        }
+        println!("{said}");
+        assert!(said.contains("Java Testing with JUnit"), "{said}");
+        let _ = stop.send(());
+        runner.await.unwrap().unwrap();
     }
 }

@@ -646,6 +646,21 @@ impl GithubSource for GhSource {
         Ok(files)
     }
 
+    async fn read(&self, path: &str) -> Result<Option<Json>, GithubError> {
+        let (ok, output) = self.get(&[], path).await?;
+        match parse_answer(&output) {
+            Ok(answer) if matches!(answer.status, 404 | 422) => Ok(None),
+            Ok(answer) if ok => answer.json(path).map(Some),
+            Ok(answer) => Err(GithubError(format!(
+                "gh api {path} answered {}",
+                answer.status
+            ))),
+            Err(_) => Err(GithubError(format!(
+                "gh api {path} failed; check that gh is logged in on the hub"
+            ))),
+        }
+    }
+
     async fn gh_cli_read(
         &self,
         repository: &str,

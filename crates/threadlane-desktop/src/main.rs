@@ -26,9 +26,10 @@ use threadlane_core::ids::{DecisionId, MachineId, TaskId};
 use threadlane_core::model::Mode;
 use threadlane_core::time::{Clock as _, SystemClock, Timestamp};
 use threadlane_desktop::{
-    Activity, AppState, Appearance, DecisionKey, RoutineText, Tab, When, change_memory,
-    decision_of_tag, describe, load_earlier, load_memory, load_modes, load_project_tab,
-    load_routines, load_task_overview, load_timeline, mode_label, pump, refresh_each,
+    Activity, AppState, Appearance, DecisionKey, RoutineForm, RoutineText, Tab, When,
+    change_memory, decision_of_tag, describe, load_earlier, load_memory, load_modes,
+    load_project_tab, load_routines, load_task_overview, load_timeline, mode_label, pump,
+    refresh_each,
 };
 use threadlane_desktop::{DreamingAction, change_dreaming, load_dreaming, load_metrics};
 use tokio::runtime::Runtime;
@@ -510,8 +511,8 @@ struct Desktop {
     composer_shown: Option<threadlane_desktop::Destination>,
     draft_sync_revision: u64,
     mention: components::composer::MentionPopover,
-    machine_limit_saving: bool,
-    machine_limit_error: Option<(String, MachineId, String)>,
+    machine_saving: bool,
+    machine_error: Option<(String, MachineId, String)>,
     pacing_inputs: [Entity<InputState>; 4],
     /// The task screen's composer (wireframe 5).
     task_composer: Entity<TextareaState>,
@@ -522,6 +523,7 @@ struct Desktop {
     memory_editor: Entity<TextareaState>,
     /// The Team -> Skills editor's slug and Markdown content.
     skill_slug: Entity<InputState>,
+    skill_source: Entity<InputState>,
     skill_editor: Entity<TextareaState>,
     dream_cadence: Entity<InputState>,
     /// The Add space form's name and join code.
@@ -628,6 +630,10 @@ impl Desktop {
         let memory_editor = cx.new(|cx| TextareaState::new(window, cx).rows(16));
         let skill_slug =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. rust-pr-review"));
+        let skill_source = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://github.com/owner/repo/tree/main/plugins/name")
+        });
         let skill_editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(16)
@@ -685,7 +691,7 @@ impl Desktop {
         let reference_url = field("https://", cx);
         let task_title = field("Title", cx);
         let task_goal = field("What should the agent do?", cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&space_name, window, |this, input, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.join_error = None;
@@ -739,6 +745,15 @@ impl Desktop {
                 cx,
             ),
         ];
+        // The preview under these fields follows each keystroke.
+        for input in [&routine_every, &routine_at, &routine_day, &routine_zone] {
+            subscriptions.push(cx.subscribe(input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.routine_error = None;
+                    cx.notify();
+                }
+            }));
+        }
         let follow = cx.spawn(async move |this, cx| {
             while let Some(item) = feed.recv().await {
                 if this.update(cx, |this, cx| this.receive(item, cx)).is_err() {
@@ -932,8 +947,8 @@ impl Desktop {
             composer_shown: None,
             draft_sync_revision: u64::MAX,
             mention: Default::default(),
-            machine_limit_saving: false,
-            machine_limit_error: None,
+            machine_saving: false,
+            machine_error: None,
             pacing_inputs,
             task_composer,
             task_composer_focus,
@@ -941,6 +956,7 @@ impl Desktop {
             task_composer_view,
             memory_editor,
             skill_slug,
+            skill_source,
             skill_editor,
             dream_cadence,
             space_name,
@@ -2463,6 +2479,23 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Reads the "+ New routine" form's picks with its schedule fields.
+    fn read_schedule<T>(
+        &self,
+        cx: &App,
+        read: impl FnOnce(&RoutineForm, RoutineText<'_>) -> T,
+    ) -> T {
+        read(
+            self.state.routine_form(),
+            RoutineText {
+                every: &self.routine_every.read(cx).value(),
+                at: &self.routine_at.read(cx).value(),
+                day: &self.routine_day.read(cx).value(),
+                zone: &self.routine_zone.read(cx).value(),
+            },
+        )
+    }
+
     /// Creates the routine the "+ New routine" form describes in `project`
     /// of `space`, as yours.
     fn add_routine(&mut self, space: String, project: String, cx: &mut Context<Self>) {
@@ -2470,19 +2503,8 @@ impl Desktop {
             return;
         }
         let instruction = self.routine_instruction.read(cx).value().trim().to_owned();
-        let (every, at, day, zone) = (
-            self.routine_every.read(cx).value(),
-            self.routine_at.read(cx).value(),
-            self.routine_day.read(cx).value(),
-            self.routine_zone.read(cx).value(),
-        );
         let grace = self.state.routine_form().missed_grace_minutes;
-        let recurrence = self.state.routine_form().recurrence(RoutineText {
-            every: &every,
-            at: &at,
-            day: &day,
-            zone: &zone,
-        });
+        let recurrence = self.read_schedule(cx, RoutineForm::recurrence);
         let recurrence = match (instruction.is_empty(), recurrence) {
             (true, _) => Err("Say what the routine should do.".to_owned()),
             (false, recurrence) => recurrence,

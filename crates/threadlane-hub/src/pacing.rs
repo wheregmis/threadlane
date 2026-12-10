@@ -3,9 +3,8 @@
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use threadlane_core::model::{Pacing, QuietHours};
+use threadlane_core::recurrence::{boundary, zone};
 use threadlane_core::time::Timestamp;
-
-use crate::recurrence::{boundary, zone};
 
 pub(crate) fn check(pacing: &Pacing) -> Result<(), String> {
     if pacing.rate == Some(0) || pacing.digest_minutes == Some(0) {

@@ -737,6 +737,12 @@ impl HubApi for ClientApi {
                     .collect();
                 Ok(OrgReply::WorkerSkills { workers })
             }
+            OrgRequest::PreviewSkillBundle { source } => Ok(OrgReply::SkillBundle {
+                preview: self.core.preview_skill_bundle(&source).await?,
+            }),
+            OrgRequest::InstallSkillBundle { review, machine } => Ok(OrgReply::SkillsImported {
+                skills: self.core.install_skill_bundle(&review, machine).await?,
+            }),
             OrgRequest::Models => {
                 let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());
                 for backend in &self.core.inner.backends {
@@ -1125,6 +1131,16 @@ impl HubApi for ClientApi {
                     .map_err(api_error)?;
                 self.core.inner.wake.wake(WakeTarget::Runners);
                 Ok(OrgReply::MachineSlotsSet)
+            }
+            OrgRequest::SetWorkerPaused { machine, paused } => {
+                let pause = db
+                    .set_worker_paused(machine, paused)
+                    .await
+                    .map_err(api_error)?;
+                // Resumed, the worker may claim what waited. Paused, the hub
+                // takes the unpinned work and says why the rest waits.
+                self.core.inner.wake.wake(WakeTarget::Runners);
+                Ok(OrgReply::WorkerPaused { pause })
             }
             OrgRequest::SetMaxParallel { .. } => Err(ApiError::Invalid(
                 "Set runner.max_parallel in the machine configuration and restart its runner"

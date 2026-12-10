@@ -5,6 +5,7 @@ use threadlane_core::backend::merge_usage;
 use threadlane_core::ids::{MachineId, ProjectId};
 use threadlane_core::model::{
     Account, BackendKind, Lease, Machine, MachineReport, MachineStatus, NewMachine, ReportedUsage,
+    WorkerPause,
 };
 use threadlane_core::store::{MachineStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
@@ -26,16 +27,37 @@ const LEADS: &str = "(SELECT COUNT(*) FROM lanes
 const APP_PAIRING: &str = "EXISTS (SELECT 1 FROM worker_memberships w
     WHERE w.machine_id = machines.id AND w.source = 'app')";
 
+/// Every column [`decode_listed_machine`] reads. A paused worker drains while
+/// it holds a lease that is live at `now`: an expired one can no longer be
+/// renewed, so it must not keep the worker draining.
+fn listed_fields(now: Timestamp) -> String {
+    let now = now.as_millis();
+    format!(
+        "{MACHINE_FIELDS}, {LEADS}, {APP_PAIRING},
+         CASE WHEN paused = 0 THEN NULL
+              WHEN EXISTS (SELECT 1 FROM lanes WHERE lanes.lease_owner = machines.id
+                  AND lanes.lease_expires_at > {now}) THEN 'draining'
+              ELSE 'paused' END,
+         EXISTS (SELECT 1 FROM worker_memberships w WHERE w.machine_id = machines.id)"
+    )
+}
+
 fn decode_machine(row: &Row) -> StoreResult<Machine> {
-    decode_machine_with(row, 0, false)
+    decode_machine_with(row, 0, false, None, false)
 }
 
 fn decode_listed_machine(row: &Row) -> StoreResult<Machine> {
     let c = Cols(row);
-    decode_machine_with(row, c.u32(13)?, c.bool(14)?)
+    decode_machine_with(row, c.u32(13)?, c.bool(14)?, c.opt_parse(15)?, c.bool(16)?)
 }
 
-fn decode_machine_with(row: &Row, leads: u32, app_paired: bool) -> StoreResult<Machine> {
+fn decode_machine_with(
+    row: &Row,
+    leads: u32,
+    app_paired: bool,
+    pause: Option<WorkerPause>,
+    enrolled: bool,
+) -> StoreResult<Machine> {
     let c = Cols(row);
     Ok(Machine {
         id: c.id(0)?,
@@ -53,6 +75,8 @@ fn decode_machine_with(row: &Row, leads: u32, app_paired: bool) -> StoreResult<M
         load: c.u32(11)?,
         usage: c.de(12)?,
         leads,
+        enrolled,
+        pause,
     })
 }
 
@@ -133,7 +157,10 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_opt(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines WHERE id = ?1"),
+            &format!(
+                "SELECT {} FROM machines WHERE id = ?1",
+                listed_fields(self.now())
+            ),
             params![id.get()],
             decode_listed_machine,
         )
@@ -144,7 +171,10 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_opt(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines WHERE endpoint_id = ?1"),
+            &format!(
+                "SELECT {} FROM machines WHERE endpoint_id = ?1",
+                listed_fields(self.now())
+            ),
             params![endpoint_id],
             decode_listed_machine,
         )
@@ -155,7 +185,10 @@ impl MachineStore for HubDb {
         let conn = self.db.reader()?;
         query_all(
             &conn,
-            &format!("SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines ORDER BY id"),
+            &format!(
+                "SELECT {} FROM machines ORDER BY id",
+                listed_fields(self.now())
+            ),
             (),
             decode_listed_machine,
         )
@@ -300,14 +333,16 @@ impl HubDb {
     /// The machines placement may give a new task of `project`, offline ones
     /// included (#882): its pinned worker when it has one, else the hub's own
     /// runners and the space's pooled workers. Revoked and draining machines
-    /// take no new work and are left out. A task's earlier worktree still
-    /// wins at placement; this does not look at it.
+    /// take no new work and are left out, and so is a paused pooled worker. A
+    /// paused pinned worker stays: the project's tasks wait for it (#885). A
+    /// task's earlier worktree still wins at placement; this does not look at
+    /// it.
     pub async fn eligible_machines(&self, project: ProjectId) -> StoreResult<Vec<Machine>> {
         let conn = self.db.reader()?;
         query_all(
             &conn,
             &format!(
-                "SELECT {MACHINE_FIELDS}, {LEADS}, {APP_PAIRING} FROM machines
+                "SELECT {} FROM machines
                  WHERE status NOT IN ('revoked', 'draining')
                  AND COALESCE(
                      machines.id = (SELECT COALESCE(
@@ -315,10 +350,11 @@ impl HubDb {
                          (SELECT machine_id FROM worker_memberships WHERE config_project = p.name))
                          FROM projects p WHERE p.id = ?1),
                      endpoint_id NOT LIKE 'runner:%'
-                     OR EXISTS (SELECT 1 FROM worker_memberships w
+                     OR (paused = 0 AND EXISTS (SELECT 1 FROM worker_memberships w
                          WHERE w.machine_id = machines.id AND w.source = 'app'
-                         AND w.project_id IS NULL))
-                 ORDER BY is_hub DESC, id"
+                         AND w.project_id IS NULL)))
+                 ORDER BY is_hub DESC, id",
+                listed_fields(self.now())
             ),
             params![project.get()],
             decode_listed_machine,
@@ -524,6 +560,52 @@ impl HubDb {
             |r| Cols(r).bool(0),
         )
         .await
+    }
+
+    /// Pauses new leases for an enrolled worker in this space, or resumes it,
+    /// and returns how far the pause has got (#885). It commits in the same
+    /// write order as leases: none is granted to the worker afterwards, and
+    /// the ones it holds stay valid and renewable.
+    pub async fn set_worker_paused(
+        &self,
+        machine: MachineId,
+        paused: bool,
+    ) -> StoreResult<Option<WorkerPause>> {
+        let tx = self.db.begin().await?;
+        let changed = exec(
+            tx.conn(),
+            "UPDATE machines SET paused = ?2 WHERE id = ?1 AND status != 'revoked'
+             AND EXISTS (SELECT 1 FROM worker_memberships w WHERE w.machine_id = machines.id)",
+            params![machine.get(), paused],
+        )
+        .await?;
+        if changed != 1 {
+            return Err(StoreError::not_found("paired worker", machine));
+        }
+        if !paused {
+            // Nothing may rewrite this reason soon, for example when the
+            // worker's CLI logged out meanwhile.
+            exec(
+                tx.conn(),
+                "UPDATE tasks SET waiting_reason = NULL WHERE waiting_reason =
+                     (SELECT 'Waiting for ' || name || ' (paused)' FROM machines WHERE id = ?1)",
+                params![machine.get()],
+            )
+            .await?;
+        }
+        let pause = query_one(
+            tx.conn(),
+            &format!(
+                "SELECT {} FROM machines WHERE id = ?1",
+                listed_fields(self.now())
+            ),
+            params![machine.get()],
+            decode_listed_machine,
+        )
+        .await?
+        .pause;
+        tx.commit().await?;
+        Ok(pause)
     }
 
     /// Revokes a paired worker and lets new tasks use the hub or a new runner.

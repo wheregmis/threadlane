@@ -17,6 +17,7 @@ use threadlane_core::model::{
     NewBinding, NewTimer, Recurrence, Rule, RunOutcome, SessionChoice, StartRun, Timer,
     TimerCategory, TimerCreator, TimerStatus,
 };
+use threadlane_core::recurrence::upcoming;
 use threadlane_core::runtime::NoHooks;
 use threadlane_core::runtime::steps::scheduler;
 use threadlane_core::store::{DecisionStore, InboxStore, OrgStore, SessionStore, TimerStore};
@@ -959,4 +960,40 @@ async fn paused_routine_records_manual_work_and_resumes_on_its_original_cadence(
     };
     assert_eq!(groups.iter().map(|g| g.runs).sum::<u64>(), 1);
     assert_eq!(groups[0].cost_reports, 0);
+}
+
+/// What the desktop app previews before saving is what the hub then plans,
+/// whatever zone either machine is in: only the routine's own zone counts.
+#[tokio::test]
+async fn a_routines_preview_matches_what_the_hub_plans_after_saving() {
+    let hub = hub().await;
+    // Far from any zone a laptop, hub or CI runner here is in.
+    let recurrence = daily(6, 30, "Pacific/Auckland");
+    let preview = upcoming(&recurrence, hub.clock.now(), 3).unwrap();
+    assert_eq!(
+        preview[0],
+        Timestamp::from_millis(
+            "2026-01-01T17:30:00Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        )
+    );
+    let timer = your_routine(&hub, recurrence).await;
+    assert_eq!(timer.due_at, preview[0]);
+    let OverviewReply::Agenda { upcoming, .. } = hub
+        .api
+        .overview(OverviewRequest::Agenda { tomorrow_in: None })
+        .await
+        .unwrap()
+    else {
+        panic!("agenda")
+    };
+    let planned: Vec<_> = upcoming
+        .iter()
+        .filter(|run| run.timer == timer.id)
+        .map(|run| run.due)
+        .take(3)
+        .collect();
+    assert_eq!(planned, preview);
 }

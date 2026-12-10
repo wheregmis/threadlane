@@ -7,13 +7,15 @@ use std::collections::VecDeque;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, Weak};
 
+use threadlane_core::ids::MachineId;
 use threadlane_core::link::HubMessage;
 use threadlane_core::runtime::{WakeTarget, Waker};
 use tokio::sync::{Notify, watch};
 
 /// One link's queue of pushed messages.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Mailbox {
+    machine: MachineId,
     queue: Mutex<VecDeque<HubMessage>>,
     notify: Notify,
 }
@@ -73,9 +75,14 @@ impl Default for WakeHub {
 }
 
 impl WakeHub {
-    /// A new mailbox that receives every runner nudge from now on.
-    pub(crate) fn subscribe(&self) -> Arc<Mailbox> {
-        let mailbox = Arc::new(Mailbox::default());
+    /// A new mailbox for a link of `machine` that receives every runner
+    /// nudge from now on.
+    pub(crate) fn subscribe(&self, machine: MachineId) -> Arc<Mailbox> {
+        let mailbox = Arc::new(Mailbox {
+            machine,
+            queue: Mutex::default(),
+            notify: Notify::new(),
+        });
         self.links
             .lock()
             .expect("wake lock poisoned")
@@ -93,6 +100,20 @@ impl WakeHub {
             }
             None => false,
         });
+    }
+
+    /// Pushes `message` to the links of `machine` alone. Returns whether it
+    /// has any.
+    pub(crate) fn push_to(&self, machine: MachineId, message: &HubMessage) -> bool {
+        let links = self.links.lock().expect("wake lock poisoned");
+        let mut sent = false;
+        for link in links.iter().filter_map(Weak::upgrade) {
+            if link.machine == machine {
+                link.push(message.clone());
+                sent = true;
+            }
+        }
+        sent
     }
 
     /// Completes after the next dispatcher hint. A hint sent while nobody
@@ -151,8 +172,8 @@ mod tests {
     #[tokio::test]
     async fn nudges_reach_every_live_link_and_coalesce() {
         let hub = WakeHub::default();
-        let first = hub.subscribe();
-        let second = hub.subscribe();
+        let first = hub.subscribe(MachineId(1));
+        let second = hub.subscribe(MachineId(1));
         hub.wake(WakeTarget::Lane(LaneId(1)));
         hub.wake(WakeTarget::Runners);
         assert_eq!(first.next().await, HubMessage::Nudge);

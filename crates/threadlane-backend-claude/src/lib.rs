@@ -36,6 +36,9 @@ pub struct ClaudeConfig {
     /// Sets `CLAUDE_CONFIG_DIR`, so this membership uses a separate login
     /// (Plan.md §9.3). `None` uses the machine's ordinary login.
     pub config_dir: Option<PathBuf>,
+    /// The skills imported into this runner's space (#884), listed beside
+    /// the personal ones.
+    pub imported_skills: Option<PathBuf>,
 }
 
 impl Default for ClaudeConfig {
@@ -43,6 +46,7 @@ impl Default for ClaudeConfig {
         Self {
             program: PathBuf::from("claude"),
             config_dir: None,
+            imported_skills: None,
         }
     }
 }
@@ -194,13 +198,25 @@ impl AgentBackend for ClaudeBackend {
     }
 
     async fn installed_skills(&self, _cwd: Option<&Path>) -> Result<Vec<String>, BackendError> {
-        let Some(root) = self.skills_dir() else {
-            return Ok(Vec::new());
-        };
+        let (personal, imported) = (self.skills_dir(), self.config.imported_skills.clone());
         // Directory and file reads block: keep them off the async threads.
-        tokio::task::spawn_blocking(move || personal_skills(&root))
-            .await
-            .map_err(|e| BackendError::Failed(format!("cannot list personal skills: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            let list = |root: Option<PathBuf>| root.map_or(Ok(Vec::new()), |r| personal_skills(&r));
+            let (mut names, imported) = (list(personal)?, list(imported)?);
+            // A name both have is ambiguous, so neither is offered.
+            let (shared, imported): (Vec<_>, Vec<_>) =
+                imported.into_iter().partition(|name| names.contains(name));
+            names.retain(|name| !shared.contains(name));
+            names.extend(imported);
+            names.sort();
+            Ok(names)
+        })
+        .await
+        .map_err(|e| BackendError::Failed(format!("cannot list personal skills: {e}")))?
+    }
+
+    fn imported_skills(&self) -> Option<&Path> {
+        self.config.imported_skills.as_deref()
     }
 
     async fn unusable_skill(&self, name: &str) -> Option<String> {
@@ -318,7 +334,12 @@ impl AgentBackend for ClaudeBackend {
     }
 
     async fn run(&self, mut request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
-        let user_settings = !request.skills.is_empty();
+        // Imported skills are read by path, so only personal ones need the user's settings.
+        let user_settings = request.skills.iter().any(|name| {
+            self.imported_skills()
+                .and_then(|root| threadlane_core::skill_import::imported_file(root, name))
+                .is_none()
+        });
         let warnings = self.apply_skills(&mut request).await?;
         if !request.working_dir.is_dir() {
             return Err(BackendError::Failed(format!(

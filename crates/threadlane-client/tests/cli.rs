@@ -312,6 +312,9 @@ impl HubApi for FakeHub {
             },
             OrgRequest::SetSpaceCeiling { mode } => OrgReply::SpaceCeiling { ceiling: mode },
             OrgRequest::SetMachineSlots { .. } => OrgReply::MachineSlotsSet,
+            OrgRequest::SetWorkerPaused { paused, .. } => OrgReply::WorkerPaused {
+                pause: paused.then_some(threadlane_core::model::WorkerPause::Draining),
+            },
             OrgRequest::SetMaxParallel {
                 agent,
                 max_parallel,
@@ -1261,6 +1264,23 @@ async fn the_cli_sets_the_space_ceiling_and_how_many_tasks_run_at_once() {
             slots: 2
         })
     );
+    for (command, paused, said) in [
+        (
+            "pause-worker",
+            true,
+            "Machine 2 is draining: its current run finishes first\n",
+        ),
+        ("resume-worker", false, "Machine 2 takes new tasks again\n"),
+    ] {
+        expect_success(client_dir, &[command, "2"], said).await;
+        assert_eq!(
+            hub.fake.0.org.lock().expect("lock").last(),
+            Some(&OrgRequest::SetWorkerPaused {
+                machine: 2.into(),
+                paused
+            })
+        );
+    }
     hub.stop().await;
 }
 
