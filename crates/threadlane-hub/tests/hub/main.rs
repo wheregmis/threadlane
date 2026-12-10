@@ -24,6 +24,7 @@ mod permissions;
 mod placement;
 mod run_loop;
 mod sessions;
+mod skill_import;
 mod socket;
 mod space_lead;
 mod task_archive;

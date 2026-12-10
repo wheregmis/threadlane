@@ -99,7 +99,7 @@ pub(crate) fn parse(args: &Json) -> Result<Filing, ToolError> {
 
 /// A GitHub `owner/name`: an owner of up to 39 letters, digits and inner
 /// hyphens, and a name of up to 100 letters, digits, `.`, `_` and `-`.
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     let Some((owner, name)) = slug.split_once('/') else {
         return false;
     };

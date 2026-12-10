@@ -737,6 +737,12 @@ impl HubApi for ClientApi {
                     .collect();
                 Ok(OrgReply::WorkerSkills { workers })
             }
+            OrgRequest::PreviewSkillBundle { source } => Ok(OrgReply::SkillBundle {
+                preview: self.core.preview_skill_bundle(&source).await?,
+            }),
+            OrgRequest::InstallSkillBundle { review, machine } => Ok(OrgReply::SkillsImported {
+                skills: self.core.install_skill_bundle(&review, machine).await?,
+            }),
             OrgRequest::Models => {
                 let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());
                 for backend in &self.core.inner.backends {

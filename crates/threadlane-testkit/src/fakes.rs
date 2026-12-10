@@ -578,6 +578,8 @@ struct GithubState {
     threads: Vec<(String, u64, Vec<serde_json::Value>)>,
     /// What [`GithubSource::gh_cli_read`] answers, by `(repository, args)`.
     gh_cli_reads: Vec<(String, Vec<String>, Result<String, String>)>,
+    /// What [`GithubSource::read`] answers, by path.
+    reads: HashMap<String, serde_json::Value>,
 }
 
 /// A [`GithubSource`] that touches no network. It records every call, keeps
@@ -634,6 +636,12 @@ impl FakeGithub {
             args.iter().map(|s| (*s).to_owned()).collect(),
             output.map(str::to_owned).map_err(str::to_owned),
         ));
+    }
+
+    /// What [`GithubSource::read`] answers for `path`. The latest call wins;
+    /// an unscripted path is not found.
+    pub fn set_read(&self, path: &str, answer: serde_json::Value) {
+        lock(&self.state).reads.insert(path.to_owned(), answer);
     }
 
     /// What [`GithubSource::issue`] answers for `number` of `repository`.
@@ -768,6 +776,10 @@ impl GithubSource for FakeGithub {
             items.push(notification.clone());
         }
         Ok(())
+    }
+
+    async fn read(&self, path: &str) -> Result<Option<serde_json::Value>, GithubError> {
+        Ok(lock(&self.state).reads.get(path).cloned())
     }
 
     async fn issue_claim(&self, repository: &str, number: u64) -> Result<IssueClaim, GithubError> {

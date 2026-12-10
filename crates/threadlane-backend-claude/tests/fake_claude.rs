@@ -94,6 +94,7 @@ impl Fake {
         ClaudeBackend::new(ClaudeConfig {
             program: self.program(),
             config_dir: None,
+            imported_skills: None,
         })
     }
 
@@ -386,6 +387,7 @@ async fn start_passes_every_option() {
     let backend = ClaudeBackend::new(ClaudeConfig {
         program: fake.program(),
         config_dir: Some(config_dir.clone()),
+        imported_skills: None,
     });
     let request = RunRequest {
         prompt: "Reply to the message.\nIt says: hello.".to_owned(),
@@ -766,6 +768,7 @@ async fn a_missing_program_is_not_installed() {
     let backend = ClaudeBackend::new(ClaudeConfig {
         program: dir.path().join("no-such-claude"),
         config_dir: None,
+        imported_skills: None,
     });
     assert_eq!(
         backend.probe().await,
@@ -860,6 +863,7 @@ async fn personal_skills_reach_claude_stdin_and_a_removed_skill_is_skipped_with_
     let backend = ClaudeBackend::new(ClaudeConfig {
         program: fake.program(),
         config_dir: Some(account.clone()),
+        imported_skills: None,
     });
     for name in ["review", "tests"] {
         let folder = account.join("skills").join(name);
@@ -899,12 +903,68 @@ async fn personal_skills_reach_claude_stdin_and_a_removed_skill_is_skipped_with_
 }
 
 #[tokio::test]
+async fn an_imported_skill_is_listed_and_named_by_path_without_the_users_settings() {
+    let fake = recorder();
+    let account = fake.dir.path().join("account");
+    let root = fake.dir.path().join("space/skills");
+    let write = |folder: std::path::PathBuf| {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "body").unwrap();
+    };
+    write(account.join("skills/review"));
+    write(root.join("junit"));
+    let backend = |imported_skills| {
+        ClaudeBackend::new(ClaudeConfig {
+            program: fake.program(),
+            config_dir: Some(account.clone()),
+            imported_skills,
+        })
+    };
+    // Another space on the same machine and login does not have it.
+    assert_eq!(
+        backend(None).installed_skills(None).await.unwrap(),
+        ["review"]
+    );
+    let backend = backend(Some(root.clone()));
+    assert_eq!(
+        backend.installed_skills(None).await.unwrap(),
+        ["junit", "review"]
+    );
+    let mut request = fake.request(NativeSession::Start { id: SESSION.into() });
+    request.skills = vec!["junit".into()];
+    let mut run = backend.run(request.clone()).await.unwrap();
+    collect(run.as_mut()).await;
+    let prompt = recorded_prompts(&fake).remove(0);
+    let line = format!("- junit: {}\n", root.join("junit/SKILL.md").display());
+    assert!(prompt.contains(&line), "{prompt}");
+    assert!(prompt.ends_with("\n\nSay hello."), "{prompt}");
+    assert!(
+        fake.invocations()[0]
+            .iter()
+            .any(|arg| arg == "--setting-sources"),
+        "only personal skills need the user's settings"
+    );
+
+    // A personal skill of the same name makes it ambiguous.
+    write(account.join("skills/junit"));
+    assert_eq!(backend.installed_skills(None).await.unwrap(), ["review"]);
+    let mut run = backend.run(request).await.unwrap();
+    assert_eq!(
+        collect(run.as_mut()).await[0],
+        BackendEvent::Warning {
+            message: "claude skill \"junit\" was skipped for this run: another skill has the same name as the imported one.".into()
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_skill_claude_may_not_invoke_is_not_offered_and_is_skipped_with_a_warning() {
     let fake = recorder();
     let account = fake.dir.path().join("account");
     let backend = ClaudeBackend::new(ClaudeConfig {
         program: fake.program(),
         config_dir: Some(account.clone()),
+        imported_skills: None,
     });
     for (name, body) in [
         ("tests", "---\nname: tests\n---\nbody"),

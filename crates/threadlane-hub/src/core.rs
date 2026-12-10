@@ -80,6 +80,9 @@ pub(crate) struct Inner {
     /// Run starts, steps and ends for the live run-status channel (#857);
     /// in memory only.
     pub(crate) live: Arc<crate::live::LiveLog>,
+    /// Skill bundles read for review, and installs a worker has yet to
+    /// answer (#884); in memory only.
+    pub(crate) skill_imports: Arc<crate::skill_import::Imports>,
 }
 
 /// How the hub reads the free bytes on the disk holding a path: the file
@@ -180,6 +183,7 @@ impl HubCore {
                 pull_files: Arc::default(),
                 sent_preferences: Arc::default(),
                 live: Arc::default(),
+                skill_imports: Arc::default(),
                 backends: Vec::new(),
             }),
         };

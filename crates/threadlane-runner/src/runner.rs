@@ -31,6 +31,7 @@ use threadlane_core::runtime::steps::runner::{
     AFTER_DEBOUNCE, AFTER_PREPARE_WORKSPACE, AFTER_RECHECK, AFTER_RELEASE, AFTER_START_RUN,
 };
 use threadlane_core::runtime::{Killed, Step, StepHook};
+use threadlane_core::skill_import::{ImportOutcome, SkillBundle, SkillResult};
 use threadlane_core::time::{Clock, Timestamp};
 use threadlane_core::workspace::{
     MergeCheck, ReviewCheckout, Workspaces, task_branch, task_ref, valid_commit_id,
@@ -80,6 +81,7 @@ impl Runner {
                 lanes: Mutex::default(),
                 probes: Mutex::default(),
                 skills: Mutex::new(Json::Null),
+                importing: tokio::sync::Mutex::new(()),
                 gh_login: AtomicBool::new(false),
             }),
         }
@@ -192,10 +194,16 @@ impl Runner {
                     self.claim(&mut lanes).await?;
                 }
                 Some(message) = messages.next() => {
-                    if message == HubMessage::Nudge {
-                        self.claim(&mut lanes).await?;
-                    } else {
-                        debug!(?message, "ignoring a hub message this runner does not handle yet");
+                    match message {
+                        HubMessage::Nudge => self.claim(&mut lanes).await?,
+                        HubMessage::ImportSkills { id, bundle } => {
+                            // Beside the loop, so an import never holds up lanes.
+                            let inner = Arc::clone(&self.inner);
+                            usage.spawn(async move { inner.import_skills(&id, *bundle).await });
+                        }
+                        message => {
+                            debug!(?message, "ignoring a hub message this runner does not handle yet");
+                        }
                     }
                 }
                 () = &mut heartbeat => {
@@ -322,6 +330,8 @@ struct Inner {
     /// with [`threadlane_core::worker_skills::encode`] (#882). `Null` until
     /// first listed.
     skills: Mutex<Json>,
+    /// Held while an import is written, so two never mix.
+    importing: tokio::sync::Mutex<()>,
     /// Whether `hello` found the forge logged in.
     gh_login: AtomicBool,
 }
@@ -1669,8 +1679,62 @@ impl Inner {
             threadlane_core::worker_skills::encode(&listed);
     }
 
+    /// The backends that last listed the skill `name`.
+    fn listed_by(&self, name: &str) -> Vec<BackendKind> {
+        let skills = self.skills.lock().expect("skills lock poisoned").clone();
+        let report = json!({ threadlane_core::worker_skills::CAPABILITY: skills });
+        BackendKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| {
+                threadlane_core::worker_skills::reported(&report, *kind)
+                    .is_some_and(|names| names.iter().any(|listed| listed == name))
+            })
+            .collect()
+    }
+
+    /// Installs reviewed skills for this space and reports each one (#884).
+    async fn import_skills(&self, id: &str, bundle: SkillBundle) {
+        let outcome = self.write_skills(bundle).await;
+        if let Err(error) = &outcome {
+            warn!(%error, "could not import skills");
+        }
+        if let Err(error) = self.link.skills_imported(id, &outcome).await {
+            warn!(%error, "could not report a skill import");
+        }
+    }
+
+    async fn write_skills(&self, bundle: SkillBundle) -> ImportOutcome {
+        let Some(base) = self.config.imported_skills.clone() else {
+            return Err("this worker takes no imported skills".to_owned());
+        };
+        let _importing = self.importing.lock().await;
+        // Listed now, so a skill the user just added is seen.
+        self.refresh_skills().await;
+        let taken = bundle
+            .skills
+            .iter()
+            .map(|skill| (skill.name.clone(), self.listed_by(&skill.name)))
+            .filter(|(_, listed)| !listed.is_empty())
+            .collect();
+        let mut outcome = tokio::task::spawn_blocking(move || {
+            crate::skill_import::install(&base, &bundle, &taken)
+        })
+        .await
+        .map_err(|error| format!("the import stopped: {error}"))??;
+        self.refresh_skills().await;
+        for skill in &mut outcome {
+            if !matches!(skill.result, SkillResult::Kept { .. }) {
+                skill.found_by = self.listed_by(&skill.name);
+            }
+        }
+        Ok(outcome)
+    }
+
     fn report(&self, load: u32) -> MachineReport {
         let mut capabilities = capabilities(self.config.max_parallel);
+        capabilities[threadlane_core::skill_import::CAPABILITY] =
+            self.config.imported_skills.is_some().into();
         let skills = self.skills.lock().expect("skills lock poisoned").clone();
         if skills.is_object() {
             capabilities[threadlane_core::worker_skills::CAPABILITY] = skills;

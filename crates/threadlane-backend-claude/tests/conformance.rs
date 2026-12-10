@@ -99,6 +99,7 @@ fn suite() -> (Conformance, TempDir, TempDir) {
     let backend = ClaudeBackend::new(ClaudeConfig {
         program,
         config_dir: None,
+        imported_skills: None,
     });
     let suite = Conformance {
         backend: Arc::new(backend),

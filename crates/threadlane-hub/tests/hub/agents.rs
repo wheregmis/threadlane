@@ -525,6 +525,7 @@ async fn binding_a_claude_skill_claude_may_not_invoke_is_rejected() {
     let hub = TestHub::start().await;
     let claude = ClaudeBackend::new(ClaudeConfig {
         config_dir: Some(account.path().into()),
+        imported_skills: None,
         ..ClaudeConfig::default()
     });
     let hub = TestHub::around(hub.core.with_backends(vec![Arc::new(claude)]), hub.clock).await;

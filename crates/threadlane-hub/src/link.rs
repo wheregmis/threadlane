@@ -30,7 +30,7 @@ pub(crate) struct LocalLink {
 
 impl LocalLink {
     pub(crate) fn new(core: HubCore, machine: MachineId) -> Self {
-        let mailbox = core.inner.wake.subscribe();
+        let mailbox = core.inner.wake.subscribe(machine);
         Self {
             core,
             machine,
@@ -430,6 +430,18 @@ impl HubLink for LocalLink {
             inner.wake.wake(WakeTarget::Lane(lease.lane_id));
         }
         Ok(())
+    }
+
+    async fn skills_imported(
+        &self,
+        id: &str,
+        outcome: &threadlane_core::skill_import::ImportOutcome,
+    ) -> Result<(), LinkError> {
+        self.core
+            .inner
+            .skill_imports
+            .answer(self.machine, id, outcome)
+            .map_err(LinkError::Rejected)
     }
 
     async fn next_message(&self) -> Option<HubMessage> {

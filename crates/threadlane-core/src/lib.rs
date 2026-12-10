@@ -18,6 +18,7 @@ pub mod live;
 pub mod memory;
 pub mod model;
 pub mod runtime;
+pub mod skill_import;
 pub mod store;
 pub mod time;
 pub mod tools;

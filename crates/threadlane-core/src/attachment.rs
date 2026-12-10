@@ -147,17 +147,23 @@ pub fn images_in(payload: &serde_json::Value) -> Vec<ImageAttachment> {
         .unwrap_or_default()
 }
 
-mod base64_bytes {
+/// The bytes of standard base64 `text`, or `None` if it is not that.
+#[must_use]
+pub fn decode_base64(text: &str) -> Option<Arc<[u8]>> {
+    STANDARD.decode(text).ok().map(Arc::from)
+}
+
+pub(crate) mod base64_bytes {
     use super::*;
 
-    pub(super) fn serialize<S: serde::Serializer>(
+    pub(crate) fn serialize<S: serde::Serializer>(
         bytes: &[u8],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Arc<[u8]>, D::Error> {
         let data = String::deserialize(deserializer)?;

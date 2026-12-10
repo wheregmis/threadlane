@@ -150,6 +150,7 @@ impl Fake {
         CodexBackend::new(CodexConfig {
             program: self.program(),
             home: None,
+            imported_skills: None,
         })
     }
 
@@ -270,6 +271,7 @@ async fn start_passes_every_option_and_keeps_the_token_off_the_command_line() {
     let backend = CodexBackend::new(CodexConfig {
         program: fake.program(),
         home: Some(home.clone()),
+        imported_skills: None,
     });
     let request = RunRequest {
         prompt: "Reply to the message.\nIt says: hello.".to_owned(),
@@ -696,6 +698,7 @@ async fn a_missing_program_is_not_installed() {
     let backend = CodexBackend::new(CodexConfig {
         program: dir.path().join("no-such-codex"),
         home: None,
+        imported_skills: None,
     });
     assert_eq!(
         backend.probe().await,
@@ -851,4 +854,54 @@ fi
     );
     assert!(matches!(events.last(), Some(BackendEvent::Finished { .. })));
     assert_eq!(fake.record("stdin"), "Say hello.");
+}
+
+/// Codex lists an imported skill through its own catalog, for that listing
+/// only, and the run is told where the skill is (#884).
+#[tokio::test]
+async fn an_imported_skill_is_listed_by_codex_and_named_by_path() {
+    let fake = Fake::new(&format!(
+        r#"if [ "$1" = app-server ]; then
+    read -r init
+    echo '{{"id":1,"result":{{}}}}'
+    read -r initialized
+    read -r roots
+    printf '%s' "$roots" > @DIR@/roots
+    echo '{{"id":3,"result":{{}}}}'
+    read -r list
+    echo '{{"id":2,"result":{{"data":[{{"skills":[{{"name":"junit","enabled":true,"scope":"user"}},{{"name":"review","enabled":true,"scope":"user"}}]}}]}}}}'
+    exit
+fi
+{FAKE}"#
+    ));
+    let space = tempfile::tempdir().unwrap();
+    let root = space.path().join("skills");
+    std::fs::create_dir_all(root.join("junit")).unwrap();
+    std::fs::write(root.join("junit/SKILL.md"), "body").unwrap();
+    let backend = CodexBackend::new(CodexConfig {
+        imported_skills: Some(root.clone()),
+        program: fake.program(),
+        home: None,
+    });
+    assert_eq!(
+        backend.installed_skills(None).await,
+        Ok(vec!["junit".into(), "review".into()])
+    );
+    let roots: serde_json::Value = serde_json::from_str(&fake.record("roots")).unwrap();
+    assert_eq!(roots["method"], "skills/extraRoots/set");
+    assert_eq!(roots["params"]["extraRoots"][0], root.to_str().unwrap());
+    let mut request = fake.request(NativeSession::Start {
+        id: "chosen".into(),
+    });
+    request.skills = vec!["review".into(), "junit".into()];
+    let mut run = backend.run(request).await.unwrap();
+    collect(run.as_mut()).await;
+    let prompt = fake.record("stdin");
+    assert!(
+        prompt.starts_with("Use these installed skills for this run: $review\n\n"),
+        "{prompt}"
+    );
+    let line = format!("- junit: {}\n", root.join("junit/SKILL.md").display());
+    assert!(prompt.contains(&line), "{prompt}");
+    assert!(prompt.ends_with("Say hello."), "{prompt}");
 }
