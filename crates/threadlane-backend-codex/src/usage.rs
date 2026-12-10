@@ -14,29 +14,32 @@ use threadlane_core::time::Timestamp;
 const URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 pub(crate) async fn read(home: Option<&Path>) -> Vec<UsageWindow> {
-    let Some(path) = home
+    match body(home).await {
+        Some(body) => parse(&body, now_secs()),
+        None => Vec::new(),
+    }
+}
+
+/// What the usage endpoint answers for the login in `home`, if that is a
+/// ChatGPT login and the endpoint answers.
+pub(crate) async fn body(home: Option<&Path>) -> Option<String> {
+    let path = home
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-    else {
-        return Vec::new();
-    };
-    let Ok(saved) = tokio::fs::read_to_string(path.join("auth.json")).await else {
-        return Vec::new();
-    };
-    let Some(login) = serde_json::from_str::<Json>(&saved)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
+    let saved = tokio::fs::read_to_string(path.join("auth.json"))
+        .await
+        .ok()?;
+    let login = serde_json::from_str::<Json>(&saved)
         .ok()
-        .and_then(|saved| login(&saved))
-    else {
-        return Vec::new();
-    };
+        .and_then(|saved| login(&saved))?;
     match tokio::task::spawn_blocking(move || fetch(&login)).await {
-        Ok(Ok(body)) => parse(&body, now_secs()),
+        Ok(Ok(body)) => Some(body),
         Ok(Err(error)) => {
             tracing::debug!(%error, "could not read Codex usage");
-            Vec::new()
+            None
         }
-        Err(_) => Vec::new(),
+        Err(_) => None,
     }
 }
 
@@ -51,7 +54,7 @@ fn login(saved: &Json) -> Option<(String, Option<String>)> {
     Some((token, account))
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -80,6 +83,39 @@ fn fetch((token, account): &(String, Option<String>)) -> Result<String, ureq::Er
 }
 
 fn parse(body: &str, now_secs: i64) -> Vec<UsageWindow> {
+    windows(body, now_secs)
+        .into_iter()
+        .map(|window| UsageWindow::new(window.label, window.used, window.resets_at))
+        .collect()
+}
+
+/// When the account can run again, if `body` says which plan limit was
+/// reached: the reset of the window that is used up, or the later one when
+/// both are. `None` when no window is used up (the limit reached is another
+/// one, such as a single model's), or when a used-up window names no reset
+/// or one that has passed, so the read does not settle it.
+pub(crate) fn exhausted_until(body: &str, now_secs: i64) -> Option<Timestamp> {
+    let now = Timestamp::from_millis(now_secs.saturating_mul(1000));
+    let mut until = None;
+    // The unrounded percentage: 99.6 is not a limit reached.
+    for window in windows(body, now_secs)
+        .into_iter()
+        .filter(|window| window.used >= 100.0)
+    {
+        let resets_at = window.resets_at.filter(|at| *at > now)?;
+        until = until.max(Some(resets_at));
+    }
+    until
+}
+
+/// One window of the plan's limits, as the endpoint gives it.
+struct Window {
+    label: String,
+    used: f64,
+    resets_at: Option<Timestamp>,
+}
+
+fn windows(body: &str, now_secs: i64) -> Vec<Window> {
     let Ok(usage) = serde_json::from_str::<Json>(body) else {
         return Vec::new();
     };
@@ -103,7 +139,11 @@ fn parse(body: &str, now_secs: i64) -> Vec<UsageWindow> {
                 .get("limit_window_seconds")
                 .and_then(Json::as_i64)
                 .map_or_else(|| (*key).to_owned(), label);
-            Some(UsageWindow::new(label, used, resets_at))
+            Some(Window {
+                label,
+                used,
+                resets_at,
+            })
         })
         .collect()
 }
@@ -146,6 +186,55 @@ mod tests {
             ]
         );
         assert!(parse(&json!({"rate_limit": null}).to_string(), 0).is_empty());
+    }
+
+    #[test]
+    fn a_used_up_window_says_when_the_account_can_run_again() {
+        let usage = |primary: Json, secondary: Json| {
+            json!({"rate_limit": {"primary_window": primary, "secondary_window": secondary}})
+                .to_string()
+        };
+        let at = |secs: i64| Some(Timestamp::from_millis(secs * 1000));
+        // The weekly limit is the one reached; the 5-hour window is not.
+        let weekly = usage(
+            json!({"used_percent": 31, "limit_window_seconds": 18_000, "reset_at": 2_000}),
+            json!({"used_percent": 100, "limit_window_seconds": 604_800, "reset_at": 500_000}),
+        );
+        assert_eq!(exhausted_until(&weekly, 1_000), at(500_000));
+        // Both used up: the account runs again once the later one resets.
+        let both = usage(
+            json!({"used_percent": 100, "reset_after_seconds": 60}),
+            json!({"used_percent": 104.5, "reset_at": 500_000}),
+        );
+        assert_eq!(exhausted_until(&both, 1_000), at(500_000));
+        let five_hour = usage(
+            json!({"used_percent": 100, "reset_after_seconds": 60}),
+            json!({"used_percent": 40, "reset_at": 500_000}),
+        );
+        assert_eq!(exhausted_until(&five_hour, 1_000), at(1_060));
+
+        // No window is used up, so the limit reached is not one of these.
+        let neither = usage(
+            json!({"used_percent": 99.6, "reset_at": 2_000}),
+            json!({"used_percent": 40, "reset_at": 500_000}),
+        );
+        assert_eq!(exhausted_until(&neither, 1_000), None);
+        // A used-up window without a reset, or with one already past.
+        let unknown = usage(
+            json!({"used_percent": 100}),
+            json!({"used_percent": 100, "reset_at": 500_000}),
+        );
+        assert_eq!(exhausted_until(&unknown, 1_000), None);
+        let stale = usage(
+            json!({"used_percent": 20, "reset_at": 2_000}),
+            json!({"used_percent": 100, "reset_at": 900}),
+        );
+        assert_eq!(exhausted_until(&stale, 1_000), None);
+        assert_eq!(exhausted_until("not json", 1_000), None);
+        assert_eq!(
+            exhausted_until(&json!({"rate_limit": null}).to_string(), 1_000),
+            None
+        );
     }
 
     #[test]

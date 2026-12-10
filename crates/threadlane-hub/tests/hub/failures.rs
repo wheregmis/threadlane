@@ -251,6 +251,27 @@ async fn a_usage_limit_cools_the_account_down_and_waits_for_the_reset() {
 }
 
 #[tokio::test]
+async fn a_reset_time_that_has_passed_gets_the_fallback_cooldown() {
+    // #893: a backend may read a reset that is stale by the time it is
+    // reported; it is not a reason to retry at once.
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    hub.send("m-1", "do the thing").await;
+    let fallback = Duration::from_secs(30 * 60);
+    for stale in [Duration::from_secs(3_600), Duration::ZERO] {
+        let at = limited(&hub, Some(hub.clock.now() - stale)).await;
+        assert_eq!(
+            hub.db.accounts().await.unwrap()[0].cooldown_until,
+            Some(at + fallback),
+            "a reset {stale:?} ago"
+        );
+        assert_eq!(hub.link.request_work().await.unwrap(), None, "cooling down");
+        hub.clock.advance(fallback);
+    }
+    assert!(hub.link.request_work().await.unwrap().is_some(), "reset");
+}
+
+#[tokio::test]
 async fn an_account_report_under_a_stale_lease_changes_nothing() {
     let hub = TestHub::start().await;
     hub.hello().await;

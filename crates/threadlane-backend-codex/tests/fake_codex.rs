@@ -154,6 +154,15 @@ impl Fake {
         })
     }
 
+    /// A backend whose Codex home holds no login, so a run that ends at a
+    /// usage limit reads no plan usage over the network.
+    fn logged_out(&self) -> CodexBackend {
+        CodexBackend::new(CodexConfig {
+            program: self.program(),
+            home: Some(self.dir.path().join("no-login")),
+        })
+    }
+
     fn request(&self, session: NativeSession) -> RunRequest {
         RunRequest {
             working_dir: self.work.path().to_owned(),
@@ -256,7 +265,97 @@ async fn conformance_each_deny_rule_refuses_its_command() {
 #[tokio::test]
 async fn conformance_a_usage_limit_is_reported_as_the_runner_expects() {
     let fake = Fake::conforming();
-    fake.suite().usage_limit_is_reported(fake.work.path()).await;
+    let suite = Conformance {
+        backend: Arc::new(fake.logged_out()),
+        ..fake.suite()
+    };
+    suite.usage_limit_is_reported(fake.work.path()).await;
+}
+
+/// A local time some days from now that this machine's clocks show once,
+/// as Codex writes it in a usage-limit message, and the instant it names.
+fn a_reset_days_away() -> (String, jiff::Timestamp) {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let zone = jiff::tz::TimeZone::system();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    for days in 5..8 {
+        let later = now + Duration::from_secs(days * 86_400);
+        let local = jiff::Timestamp::from_millisecond(i64::try_from(later.as_millis()).unwrap())
+            .unwrap()
+            .to_zoned_datetime(zone.clone());
+        let minute = local.date().at(local.hour(), local.minute(), 0, 0);
+        let jiff::tz::AmbiguousOffset::Unambiguous { offset } =
+            zone.to_ambiguous_timestamp(minute).offset()
+        else {
+            continue;
+        };
+        let day = local.day();
+        let suffix = match (day, day % 10) {
+            (11..=13, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
+        let said = format!(
+            "{} {day}{suffix}, {} {}:{:02} {}",
+            MONTHS[usize::try_from(local.month()).unwrap() - 1],
+            local.year(),
+            (local.hour() + 11) % 12 + 1,
+            local.minute(),
+            if local.hour() < 12 { "AM" } else { "PM" },
+        );
+        return (said, offset.to_timestamp(minute).unwrap());
+    }
+    panic!("no unambiguous local time in three days");
+}
+
+#[tokio::test]
+async fn a_usage_limit_carries_the_reset_codex_states_on_this_machine_s_clock() {
+    // #893: a weekly limit names a day and a year, on the worker's clock.
+    let (said, reset) = a_reset_days_away();
+    let limit = format!(
+        "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit \
+         https://chatgpt.com/settings/usage to purchase more credits or try again at {said}."
+    );
+    let fake = Fake::new(&format!(
+        "cat > /dev/null\ncat <<'LINES'\n{}\n{}\nLINES\nexit 1",
+        json!({"type": "thread.started", "thread_id": "t"}),
+        json!({"type": "turn.failed", "error": {"message": limit}}),
+    ));
+    let mut run = fake
+        .logged_out()
+        .run(fake.request(NativeSession::Start { id: String::new() }))
+        .await
+        .expect("run starts");
+    let events = collect(run.as_mut()).await;
+    let stated = threadlane_core::time::Timestamp::from_millis(reset.as_millisecond());
+    assert_eq!(
+        events.last(),
+        Some(&BackendEvent::UsageLimit {
+            resets_at: Some(stated + Duration::from_secs(60))
+        }),
+        "the end of the minute in {said:?}"
+    );
+
+    // Without a time the hub's own cooldown applies, as before.
+    let unstated = Fake::new(&format!(
+        "cat > /dev/null\ncat <<'LINES'\n{}\nLINES\nexit 1",
+        json!({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again later."}}),
+    ));
+    let mut run = unstated
+        .logged_out()
+        .run(unstated.request(NativeSession::Start { id: String::new() }))
+        .await
+        .expect("run starts");
+    assert_eq!(
+        collect(run.as_mut()).await,
+        vec![BackendEvent::UsageLimit { resets_at: None }]
+    );
 }
 
 #[tokio::test]
@@ -652,7 +751,7 @@ async fn ask_reports_a_usage_limit_and_a_timeout() {
         timeout,
     };
     assert_eq!(
-        limited.backend().ask(ask(Duration::from_secs(20))).await,
+        limited.logged_out().ask(ask(Duration::from_secs(20))).await,
         Err(BackendError::UsageLimit { resets_at: None })
     );
     let slow = hanging();

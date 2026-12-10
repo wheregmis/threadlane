@@ -466,6 +466,8 @@ pub(crate) struct CodexRun {
     /// The line being read. Kept here so a cancelled `next_event` loses nothing.
     line: Vec<u8>,
     done: bool,
+    /// Whether a usage limit's reset has been looked for.
+    reset_read: bool,
     server: Option<McpServer>,
     rules: Option<RulesFile>,
     /// Holds a one-shot question's answer schema; removed with the run.
@@ -506,6 +508,7 @@ impl CodexRun {
             pending: VecDeque::new(),
             line: Vec::new(),
             done: false,
+            reset_read: false,
             server,
             rules,
             _scratch: scratch,
@@ -536,6 +539,26 @@ impl CodexRun {
         self.end();
     }
 
+    /// Gives a usage limit that is next to be returned its confirmed reset,
+    /// if there is one. The event stays queued meanwhile and the mark is set
+    /// last, so a cancelled `next_event` loses nothing and looks again.
+    async fn read_reset(&mut self) {
+        if self.reset_read
+            || !matches!(
+                self.pending.front(),
+                Some(BackendEvent::UsageLimit { resets_at: None })
+            )
+        {
+            return;
+        }
+        let said = self.parser.limit_said().unwrap_or_default();
+        let confirmed = crate::reset::confirmed(self.launch.home.as_deref(), said).await;
+        if let Some(BackendEvent::UsageLimit { resets_at }) = self.pending.front_mut() {
+            *resets_at = confirmed;
+        }
+        self.reset_read = true;
+    }
+
     async fn on_eof(&mut self) {
         let secret = self.server.as_ref().map(|server| server.token().to_owned());
         if let Some(process) = self.process.as_mut() {
@@ -554,6 +577,7 @@ impl CodexRun {
 impl BackendRun for CodexRun {
     async fn next_event(&mut self) -> Option<BackendEvent> {
         loop {
+            self.read_reset().await;
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }
