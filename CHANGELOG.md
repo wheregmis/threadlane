@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.71](https://github.com/wheregmis/threadlane/compare/v0.1.70...v0.1.71) (2026-12-10)
+
+
+### Features
+
+* **desktop:** Import from GitHub in Team &gt; Skills ([7897e68](https://github.com/wheregmis/threadlane/commit/7897e68de32c0c0593a5fc9f672b29b9aa4f546c))
+* **desktop:** Machines page lists each computer and each login once ([da4ab9b](https://github.com/wheregmis/threadlane/commit/da4ab9b9593ffe789c406171306b1ab7afb362c9))
+* **desktop:** Machines page shows this computer once, with usage meters and inline task limits ([206c2e4](https://github.com/wheregmis/threadlane/commit/206c2e48663bfa0dd6d61663cb7395ee1c7534a2))
+* **desktop:** preview a routine's next three runs before saving ([cd4d622](https://github.com/wheregmis/threadlane/commit/cd4d622ff535cfee9b32c1de9a7e6efa9a06e339))
+* **hub:** import a reviewed Agent Plugins bundle from GitHub ([6a715b6](https://github.com/wheregmis/threadlane/commit/6a715b6f146d3d89678234688f70118dbad590e7))
+* import a reviewed Agent Plugins bundle from GitHub ([6a33a8d](https://github.com/wheregmis/threadlane/commit/6a33a8d223e9ee44c00ed600b2ef8409adfb58a7))
+* pause new tasks on a paired worker without unpairing it ([c25712d](https://github.com/wheregmis/threadlane/commit/c25712dd7e7578578cff450c7b6b29fe6e5ff6e9))
+* pause new tasks on a paired worker without unpairing it ([#885](https://github.com/wheregmis/threadlane/issues/885)) ([e7d0ada](https://github.com/wheregmis/threadlane/commit/e7d0adad81d277f69e2e5ab2ecbc6a7125644c1f))
+* project reference links that follow delegated tasks ([086ed13](https://github.com/wheregmis/threadlane/commit/086ed13eb8218063021132afc506c1e6ef9e6793))
+* project reference links that follow delegated tasks ([#886](https://github.com/wheregmis/threadlane/issues/886)) ([5a65ea9](https://github.com/wheregmis/threadlane/commit/5a65ea97f388443447169edf0b4462d140af046c))
+* show worker skill availability in the agent editor ([13e3f21](https://github.com/wheregmis/threadlane/commit/13e3f215bbfe837dd86bab5b1452401047532255))
+* show worker skill availability in the agent editor ([#882](https://github.com/wheregmis/threadlane/issues/882)) ([d3e0b82](https://github.com/wheregmis/threadlane/commit/d3e0b8215a7c83304be850792983be03868523ec))
+
+
+### Bug Fixes
+
+* address review of worker skill availability ([#882](https://github.com/wheregmis/threadlane/issues/882)) ([4d154a0](https://github.com/wheregmis/threadlane/commit/4d154a09d6888d4033416ff05d36e77129683525))
+* check reference link hosts and ports, show links on Chat, refresh after a save ([38b680b](https://github.com/wheregmis/threadlane/commit/38b680b19ed8c71571294f629fde731034f80b9f))
+* **desktop:** a stand-in login is keyed on the machine its label names ([950cbd4](https://github.com/wheregmis/threadlane/commit/950cbd4051ced6ac2f542aade896f4177ef6527b))
+* **desktop:** Machines page logins and counts hold up across spaces ([333271d](https://github.com/wheregmis/threadlane/commit/333271da51a8dd8f1dba180d69d66a2d500015cc))
+* **desktop:** unnamed logins on different hubs stay apart ([3b53e87](https://github.com/wheregmis/threadlane/commit/3b53e870d5a14be9d5ba1c14accd1c94ef0e88f9))
+* offer pause only for enrolled workers and clear its reason on resume ([9d762cd](https://github.com/wheregmis/threadlane/commit/9d762cdf211dc4edb995fbd6065d0c957875d0ae))
+
+
+### Maintenance
+
+* drop PR screenshots ([cd0f8e6](https://github.com/wheregmis/threadlane/commit/cd0f8e6ba34019a71ce8f8ba5045f2796482b226))
+* drop PR screenshots ([6622223](https://github.com/wheregmis/threadlane/commit/662222323edcf7ed7f4e7cdf2f64eddee3e97293))
+* PR screenshots (removed in the next commit) ([4c310e2](https://github.com/wheregmis/threadlane/commit/4c310e2d989c69ec0eb2627ef4e23f2fdc3107f9))
+* PR screenshots (removed in the next commit) ([1422850](https://github.com/wheregmis/threadlane/commit/142285053eba6763eee2fa34ad7e9a7fa8c6fc05))
+
 ## [0.1.70](https://github.com/wheregmis/threadlane/compare/v0.1.69...v0.1.70) (2026-12-09)
 
 
