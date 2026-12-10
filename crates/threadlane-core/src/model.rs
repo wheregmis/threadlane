@@ -914,6 +914,11 @@ pub struct Machine {
     /// ([`LEAD_SLOTS`]), not its task limit. 0 from hubs that do not say.
     #[serde(default)]
     pub leads: u32,
+    /// Whether it is a worker enrolled now, from Add Machine or the hub's
+    /// config, so new tasks can be paused for it. `false` from hubs that
+    /// cannot pause one.
+    #[serde(default)]
+    pub enrolled: bool,
     /// Set while the owner has paused new tasks for this worker in this
     /// space. `None` from hubs that cannot pause one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

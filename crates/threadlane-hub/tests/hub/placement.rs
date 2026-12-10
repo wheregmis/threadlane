@@ -317,6 +317,11 @@ async fn a_pause_outlives_reconnects_and_keeps_pinned_work_queued() {
     );
 
     assert_eq!(set_paused(&hub, worker, false).await, None);
+    assert_eq!(
+        reason(&hub, &task).await,
+        None,
+        "resuming clears the reason before any poll"
+    );
     let lease = link_again.request_work().await.unwrap().expect("resumed");
     assert_eq!(lease.lane_id, task.lane_id);
     assert_eq!(reason(&hub, &task).await, None);
@@ -367,7 +372,12 @@ async fn a_pause_covers_one_space_and_only_paired_workers() {
     assert!(!eligible(work.clone(), in_work).await);
     assert!(eligible(home.clone(), in_home).await);
 
+    let db = &work.db;
+    let enrolled = |id| async move { db.machine(id).await.unwrap().unwrap().enrolled };
+    assert!(enrolled(in_work).await);
+    assert!(!enrolled(work.machine).await);
     work.db.revoke_paired_worker(in_work).await.unwrap();
+    assert!(!enrolled(in_work).await);
     for machine in [work.machine, in_work] {
         assert!(
             work.api

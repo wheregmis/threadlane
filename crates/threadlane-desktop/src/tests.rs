@@ -2248,6 +2248,7 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         load: 0,
         usage: Vec::new(),
         leads: 0,
+        enrolled: false,
         pause: None,
     }
 }
@@ -10715,6 +10716,7 @@ async fn pausing_a_worker_drains_then_pauses_it_in_one_space_only() {
     let worker = Machine {
         endpoint_id: "runner:key".to_owned(),
         app_paired: true,
+        enrolled: true,
         max_parallel: 2,
         load: 1,
         ..machine(2, MachineStatus::Online)

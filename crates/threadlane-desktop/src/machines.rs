@@ -519,9 +519,7 @@ fn load_label(machine: &Machine) -> String {
 /// can be paused for.
 #[must_use]
 pub fn is_worker(machine: &Machine) -> bool {
-    !machine.is_hub
-        && machine.status != MachineStatus::Revoked
-        && (machine.app_paired || machine.endpoint_id.starts_with("runner:"))
+    machine.enrolled && machine.status != MachineStatus::Revoked
 }
 
 /// `Draining` while a paused worker finishes the run it has, then `Paused`.

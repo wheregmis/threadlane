@@ -37,17 +37,18 @@ fn listed_fields(now: Timestamp) -> String {
          CASE WHEN paused = 0 THEN NULL
               WHEN EXISTS (SELECT 1 FROM lanes WHERE lanes.lease_owner = machines.id
                   AND lanes.lease_expires_at > {now}) THEN 'draining'
-              ELSE 'paused' END"
+              ELSE 'paused' END,
+         EXISTS (SELECT 1 FROM worker_memberships w WHERE w.machine_id = machines.id)"
     )
 }
 
 fn decode_machine(row: &Row) -> StoreResult<Machine> {
-    decode_machine_with(row, 0, false, None)
+    decode_machine_with(row, 0, false, None, false)
 }
 
 fn decode_listed_machine(row: &Row) -> StoreResult<Machine> {
     let c = Cols(row);
-    decode_machine_with(row, c.u32(13)?, c.bool(14)?, c.opt_parse(15)?)
+    decode_machine_with(row, c.u32(13)?, c.bool(14)?, c.opt_parse(15)?, c.bool(16)?)
 }
 
 fn decode_machine_with(
@@ -55,6 +56,7 @@ fn decode_machine_with(
     leads: u32,
     app_paired: bool,
     pause: Option<WorkerPause>,
+    enrolled: bool,
 ) -> StoreResult<Machine> {
     let c = Cols(row);
     Ok(Machine {
@@ -73,6 +75,7 @@ fn decode_machine_with(
         load: c.u32(11)?,
         usage: c.de(12)?,
         leads,
+        enrolled,
         pause,
     })
 }
@@ -578,6 +581,17 @@ impl HubDb {
         .await?;
         if changed != 1 {
             return Err(StoreError::not_found("paired worker", machine));
+        }
+        if !paused {
+            // Nothing may rewrite this reason soon, for example when the
+            // worker's CLI logged out meanwhile.
+            exec(
+                tx.conn(),
+                "UPDATE tasks SET waiting_reason = NULL WHERE waiting_reason =
+                     (SELECT 'Waiting for ' || name || ' (paused)' FROM machines WHERE id = ?1)",
+                params![machine.get()],
+            )
+            .await?;
         }
         let pause = query_one(
             tx.conn(),
