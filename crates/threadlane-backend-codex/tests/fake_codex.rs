@@ -160,6 +160,7 @@ impl Fake {
         CodexBackend::new(CodexConfig {
             program: self.program(),
             home: Some(self.dir.path().join("no-login")),
+            imported_skills: None,
         })
     }
 
