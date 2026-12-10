@@ -63,6 +63,8 @@ async fn a_message_produces_one_sent_reply_in_the_feed() {
             CREATE_SCHEDULE,
             LIST_TIMERS,
             CANCEL_TIMER,
+            threadlane_hub::LIST_RUNS,
+            threadlane_hub::CHANGE_ROUTINE,
             ASK_USER,
             ASK_PROJECT_LEAD,
             REPORT_LIMITATION,

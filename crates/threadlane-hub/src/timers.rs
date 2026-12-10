@@ -26,6 +26,7 @@ use threadlane_core::runtime::{WakeTarget, Waker};
 use threadlane_core::store::{OrgStore, SessionStore, StoreError, TaskStore, TimerStore};
 use threadlane_core::time::Timestamp;
 use threadlane_core::tools::{Tier, ToolContext, ToolDefinition, ToolError};
+use threadlane_core::work::{RoutineRun, RunCursor};
 use threadlane_store::HubDb;
 
 use crate::context::format_time;
@@ -42,12 +43,17 @@ pub const CREATE_SCHEDULE: &str = "create_schedule";
 pub const LIST_TIMERS: &str = "list_timers";
 /// Cancels a timer an agent set.
 pub const CANCEL_TIMER: &str = "cancel_timer";
+/// Lists the recent runs of the project's routines and the lead's failed runs (#897).
+pub const LIST_RUNS: &str = "list_runs";
+/// Pauses, resumes, cancels or edits one of the project's routines (#897). A
+/// routine the user made is changed only once they approve.
+pub const CHANGE_ROUTINE: &str = "change_routine";
 
 /// Whether `tool` is a timer tool.
 pub(crate) fn is_timer(tool: &str) -> bool {
     matches!(
         tool,
-        SET_FOLLOW_UP | CREATE_SCHEDULE | LIST_TIMERS | CANCEL_TIMER
+        SET_FOLLOW_UP | CREATE_SCHEDULE | LIST_TIMERS | CANCEL_TIMER | LIST_RUNS | CHANGE_ROUTINE
     )
 }
 
@@ -243,7 +249,8 @@ pub(crate) async fn execute(
                 .ok_or_else(|| ToolError::InvalidArguments(format!("no timer {id} here")))?;
             if timer.created_by == TimerCreator::User {
                 return Err(ToolError::InvalidArguments(format!(
-                    "timer {id} is a routine the user made; only they can cancel it"
+                    "timer {id} is a routine the user made; call {CHANGE_ROUTINE} with action \
+                     cancel to ask them to cancel it"
                 )));
             }
             db.cancel_timer(id).await.map_err(tool_error)?;
@@ -253,6 +260,58 @@ pub(crate) async fn execute(
                 .map_err(tool_error)?
                 .ok_or_else(|| ToolError::Failed(format!("timer {id} not found")))?;
             Ok(timer_json(&timer))
+        }
+        LIST_RUNS => {
+            let object = fields(arguments, &["timer_id", "limit", "before"])?;
+            let timer = match object.get("timer_id") {
+                None | Some(Json::Null) => None,
+                Some(id) => Some(timer_id(id)?),
+            };
+            let limit = match object.get("limit") {
+                None | Some(Json::Null) => 20,
+                Some(limit) => limit
+                    .as_u64()
+                    .filter(|limit| (1..=50).contains(limit))
+                    .ok_or_else(|| invalid("limit must be a whole number from 1 to 50"))?
+                    as u32,
+            };
+            let before = match object.get("before") {
+                None | Some(Json::Null) => None,
+                Some(Json::String(cursor)) => Some(parse_cursor(cursor)?),
+                Some(_) => return Err(invalid("before must be a row's cursor")),
+            };
+            if let Some(id) = timer {
+                // Only this project's timers: another project's is not found.
+                db.timer(id)
+                    .await
+                    .map_err(tool_error)?
+                    .filter(|timer| timer.project_id == context.project_id)
+                    .ok_or_else(|| ToolError::InvalidArguments(format!("no timer {id} here")))?;
+            }
+            let rows = db
+                .project_runs(context.project_id, timer, before, limit)
+                .await
+                .map_err(tool_error)?;
+            let next = (rows.len() == limit as usize)
+                .then(|| rows.last().map(|row| cursor_text(row.position)))
+                .flatten();
+            Ok(json!({
+                "runs": rows.iter().map(run_json).collect::<Vec<_>>(),
+                "next_before": next,
+            }))
+        }
+        // Reached only for an agent's own timer: one the user made is asked
+        // about, and performed by [`perform_change`] once approved.
+        CHANGE_ROUTINE => {
+            let change = change(arguments)?;
+            let timer = changeable(db, context.project_id, change.timer).await?;
+            if timer.created_by == TimerCreator::User {
+                return Err(ToolError::Blocked(format!(
+                    "timer {} is a routine the user made; they are asked before it changes",
+                    timer.id
+                )));
+            }
+            apply(db, now, &timer, &change).await
         }
         // The gate let it through without asking: Autonomous.
         CREATE_SCHEDULE => {
@@ -270,6 +329,291 @@ pub(crate) async fn execute(
         }
         other => Err(ToolError::UnknownTool(other.to_owned())),
     }
+}
+
+/// A timer id given as a number or as text.
+fn timer_id(id: &Json) -> Result<TimerId, ToolError> {
+    match id {
+        Json::Number(number) => number.as_i64(),
+        Json::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+    .map(TimerId)
+    .ok_or_else(|| invalid("timer_id must be a timer's id, for example 3"))
+}
+
+/// A run-history position as an agent passes it back: `<millis>:<key>`.
+fn cursor_text(cursor: RunCursor) -> String {
+    format!("{}:{}", cursor.at.as_millis(), cursor.key)
+}
+
+fn parse_cursor(text: &str) -> Result<RunCursor, ToolError> {
+    text.trim()
+        .split_once(':')
+        .and_then(|(at, key)| {
+            Some(RunCursor {
+                at: Timestamp::from_millis(at.parse().ok()?),
+                key: key.parse().ok()?,
+            })
+        })
+        .ok_or_else(|| invalid("before must be the next_before of an earlier list_runs"))
+}
+
+/// One run-history row as an agent sees it.
+fn run_json(row: &RoutineRun) -> Json {
+    json!({
+        "cursor": cursor_text(row.position),
+        "run_id": row.run.map(|id| id.to_string()),
+        "lane": match row.task {
+            Some(task) => format!("task {task}"),
+            None => "lead".to_owned(),
+        },
+        "timer_id": row.timer.map(|id| id.to_string()),
+        "instruction": row.instruction,
+        "manual": row.manual,
+        "due_at": row.due.map(format_time),
+        "started_at": row.started.map(format_time),
+        "ended_at": row.ended.map(format_time),
+        "status": row.status,
+        "outcome": row.outcome,
+        "error": row.error,
+        "note": row.note,
+    })
+}
+
+/// What a `change_routine` call does.
+#[derive(Debug, Clone, PartialEq)]
+enum Action {
+    Pause,
+    Resume,
+    Cancel,
+    Edit {
+        instruction: Option<String>,
+        recurrence: Option<Recurrence>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Change {
+    timer: TimerId,
+    action: Action,
+}
+
+/// A `change_routine` call's target and action, checked against the agent
+/// guardrails before anyone is asked.
+fn change(arguments: &Json) -> Result<Change, ToolError> {
+    const RECURRENCE: [&str; 7] = ["rule", "minutes", "days", "day", "hour", "minute", "zone"];
+    let mut allowed = vec!["timer_id", "action", "instruction"];
+    allowed.extend(RECURRENCE);
+    let object = fields(arguments, &allowed)?;
+    let timer = timer_id(
+        object
+            .get("timer_id")
+            .ok_or_else(|| invalid("timer_id is required"))?,
+    )?;
+    let action = object.get("action").and_then(Json::as_str).unwrap_or("");
+    let rest: Map<String, Json> = object
+        .iter()
+        .filter(|(key, _)| RECURRENCE.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let action = match action {
+        "pause" | "resume" | "cancel" => {
+            if object.contains_key("instruction") || !rest.is_empty() {
+                return Err(invalid(
+                    "only action edit takes an instruction or a recurrence",
+                ));
+            }
+            match action {
+                "pause" => Action::Pause,
+                "resume" => Action::Resume,
+                _ => Action::Cancel,
+            }
+        }
+        "edit" => {
+            let instruction = match object.get("instruction") {
+                None => None,
+                Some(_) => Some(instruction(object)?),
+            };
+            let recurrence = if rest.is_empty() {
+                None
+            } else {
+                let recurrence: Recurrence =
+                    serde_json::from_value(Json::Object(rest)).map_err(|error| {
+                        ToolError::InvalidArguments(format!("not a recurrence: {error}"))
+                    })?;
+                check(&recurrence).map_err(ToolError::InvalidArguments)?;
+                if recurrence.min_interval() < MIN_SCHEDULE_INTERVAL {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "a routine may repeat at most every {} minutes, the minimum interval",
+                        MIN_SCHEDULE_INTERVAL.as_secs() / 60
+                    )));
+                }
+                Some(recurrence)
+            };
+            if instruction.is_none() && recurrence.is_none() {
+                return Err(invalid(
+                    "an edit needs a new instruction, a new recurrence, or both",
+                ));
+            }
+            Action::Edit {
+                instruction,
+                recurrence,
+            }
+        }
+        _ => return Err(invalid("action must be pause, resume, cancel or edit")),
+    };
+    Ok(Change { timer, action })
+}
+
+/// The timer `id` if `project` may change it: one of its own follow-ups or
+/// routines that has not ended. Another project's timer is not found.
+async fn changeable(db: &HubDb, project: ProjectId, id: TimerId) -> Result<Timer, ToolError> {
+    let timer = db
+        .timer(id)
+        .await
+        .map_err(tool_error)?
+        .filter(|timer| {
+            timer.project_id == project
+                && timer.created_by != TimerCreator::System
+                && timer.category != TimerCategory::Dreaming
+        })
+        .ok_or_else(|| ToolError::InvalidArguments(format!("no timer {id} here")))?;
+    if !matches!(timer.status, TimerStatus::Active | TimerStatus::Paused) {
+        return Err(ToolError::InvalidArguments(format!(
+            "timer {id} is {}; only an active or paused timer can change",
+            timer.status
+        )));
+    }
+    Ok(timer)
+}
+
+/// Whether a `change_routine` call targets a routine the user made in
+/// `project`: the user is then asked first, in every mode.
+pub(crate) async fn changes_owner_routine(
+    db: &HubDb,
+    project: ProjectId,
+    tool: &str,
+    arguments: &Json,
+) -> Result<bool, ToolError> {
+    if tool != CHANGE_ROUTINE {
+        return Ok(false);
+    }
+    let Ok(change) = change(arguments) else {
+        return Ok(false);
+    };
+    Ok(db
+        .timer(change.timer)
+        .await
+        .map_err(tool_error)?
+        .is_some_and(|timer| timer.project_id == project && timer.created_by == TimerCreator::User))
+}
+
+/// Performs a checked change on `timer`.
+async fn apply(
+    db: &HubDb,
+    now: Timestamp,
+    timer: &Timer,
+    change: &Change,
+) -> Result<Json, ToolError> {
+    let id = timer.id;
+    let conflict = |error: StoreError| match error {
+        StoreError::Conflict(why) | StoreError::Invalid(why) => ToolError::InvalidArguments(why),
+        other => tool_error(other),
+    };
+    let changed = match &change.action {
+        Action::Pause => db.pause_timer(id).await.map_err(conflict)?,
+        Action::Resume => {
+            let due_at = match (&timer.recurrence, timer.status) {
+                (Some(recurrence), TimerStatus::Paused) if timer.due_at <= now => Some(
+                    next_occurrence(recurrence, timer.due_at, now)
+                        .map_err(ToolError::InvalidArguments)?,
+                ),
+                _ => None,
+            };
+            db.resume_timer(id, due_at).await.map_err(conflict)?
+        }
+        Action::Cancel => {
+            db.cancel_timer(id).await.map_err(conflict)?;
+            db.timer(id)
+                .await
+                .map_err(tool_error)?
+                .ok_or_else(|| ToolError::Failed(format!("timer {id} not found")))?
+        }
+        Action::Edit {
+            instruction,
+            recurrence,
+        } => {
+            let recurrence = match recurrence {
+                Some(recurrence) => Some((
+                    recurrence,
+                    next_occurrence(recurrence, now, now).map_err(ToolError::InvalidArguments)?,
+                )),
+                None => None,
+            };
+            db.edit_timer(id, instruction.as_deref(), recurrence)
+                .await
+                .map_err(conflict)?
+        }
+    };
+    Ok(timer_json(&changed))
+}
+
+/// What a decision on `change_routine` asks you, for a routine you made.
+pub(crate) async fn change_proposal(
+    db: &HubDb,
+    lane: &Lane,
+    arguments: &Json,
+) -> Result<Proposal, ToolError> {
+    let change = change(arguments)?;
+    let timer = changeable(db, lane.project_id, change.timer).await?;
+    let schedule = timer
+        .recurrence
+        .as_ref()
+        .map_or_else(|| "once".to_owned(), ToString::to_string);
+    let (question, wanted) = match &change.action {
+        Action::Pause => (format!("Pause routine {}?", timer.id), String::new()),
+        Action::Resume => (format!("Resume routine {}?", timer.id), String::new()),
+        Action::Cancel => (
+            format!("Cancel routine {} for good?", timer.id),
+            String::new(),
+        ),
+        Action::Edit {
+            instruction,
+            recurrence,
+        } => {
+            let mut wanted = String::new();
+            if let Some(recurrence) = recurrence {
+                wanted.push_str(&format!("\n\nNew schedule: {recurrence}."));
+            }
+            if let Some(instruction) = instruction {
+                wanted.push_str(&format!("\n\nNew instruction:\n\n{instruction}"));
+            }
+            (format!("Change routine {}?", timer.id), wanted)
+        }
+    };
+    Ok(Proposal {
+        question,
+        context: format!(
+            "The project lead asks to change a routine you made. It runs {schedule}, \
+             each time with this instruction:\n\n{}{wanted}",
+            timer.instruction
+        ),
+    })
+}
+
+/// Performs an approved `change_routine` on a routine you made. The target is
+/// checked again, so one cancelled or moved since is refused; repeating it sets
+/// the same state again.
+pub(crate) async fn perform_change(
+    db: &HubDb,
+    now: Timestamp,
+    lane: &Lane,
+    decision: &Decision,
+) -> Result<Json, ToolError> {
+    let change = change(&decision.arguments)?;
+    let timer = changeable(db, lane.project_id, change.timer).await?;
+    apply(db, now, &timer, &change).await
 }
 
 /// What a decision on `create_schedule` asks you. The call is checked
@@ -430,12 +774,63 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ),
         define(
             CANCEL_TIMER,
-            "Cancel a follow-up or a routine an agent set. Routines the user made are theirs.",
+            "Cancel a follow-up or a routine an agent set. To cancel a routine the user \
+             made, call change_routine, which asks them.",
             Tier::Local,
             json!({
                 "type": "object",
                 "properties": { "timer_id": { "type": "string" } },
                 "required": ["timer_id"],
+                "additionalProperties": false
+            }),
+        ),
+        define(
+            LIST_RUNS,
+            "List this project's recent runs, newest first: each run of a routine or \
+             follow-up, each failed or abandoned run of the lead, and each occurrence \
+             that started no run (pending, dead or skipped). A row has its start time, \
+             status, outcome and error text, as the session feed shows them. Give \
+             timer_id for one timer's runs, and before (a next_before) for older ones.",
+            Tier::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "timer_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "before": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        define(
+            CHANGE_ROUTINE,
+            "Pause, resume, cancel or edit one of this project's follow-ups or routines. \
+             An edit gives a new instruction, a new recurrence (the fields of \
+             create_schedule, all of them), or both. A routine the user made changes only \
+             once they approve: if the call returns \"waiting on you\", you must then end \
+             your turn. Another project's routines are not yours to change.",
+            Tier::Local,
+            json!({
+                "type": "object",
+                "properties": {
+                    "timer_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["pause", "resume", "cancel", "edit"] },
+                    "instruction": {
+                        "type": "string",
+                        "description": "For edit: the new instruction."
+                    },
+                    "rule": { "type": "string", "enum": ["interval", "daily", "weekdays", "monthly"] },
+                    "minutes": { "type": "integer", "minimum": 15 },
+                    "days": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }
+                    },
+                    "day": { "type": "integer", "minimum": 1, "maximum": 31 },
+                    "hour": { "type": "integer", "minimum": 0, "maximum": 23 },
+                    "minute": { "type": "integer", "minimum": 0, "maximum": 59 },
+                    "zone": { "type": "string" }
+                },
+                "required": ["timer_id", "action"],
                 "additionalProperties": false
             }),
         ),
@@ -595,6 +990,41 @@ pub(crate) async fn handle(core: &HubCore, request: TimerRequest) -> Result<Time
             };
             Ok(TimerReply::Timer {
                 timer: db.resume_timer(id, due_at).await.map_err(ended)?,
+            })
+        }
+        TimerRequest::Edit {
+            timer: id,
+            instruction,
+            recurrence,
+        } => {
+            timer(db, id).await?;
+            let instruction = match instruction.as_deref().map(str::trim) {
+                Some("") => return Err(ApiError::Invalid("the instruction is empty".into())),
+                other => other,
+            };
+            if instruction.is_none() && recurrence.is_none() {
+                return Err(ApiError::Invalid(
+                    "give a new instruction, a new recurrence, or both".into(),
+                ));
+            }
+            let now = inner.clock.now();
+            let recurrence = match &recurrence {
+                Some(recurrence) => {
+                    checked(recurrence)?;
+                    Some((
+                        recurrence,
+                        next_occurrence(recurrence, now, now).map_err(ApiError::Invalid)?,
+                    ))
+                }
+                None => None,
+            };
+            Ok(TimerReply::Timer {
+                timer: db.edit_timer(id, instruction, recurrence).await.map_err(
+                    |error| match error {
+                        StoreError::Invalid(why) => ApiError::Invalid(why),
+                        other => ended(other),
+                    },
+                )?,
             })
         }
         TimerRequest::Cancel { timer: id } => {

@@ -87,7 +87,9 @@ pub fn offered_in(tool: &str, kind: LaneKind) -> bool {
         | RETRY_TASK
         | VIEW_ISSUE
         | PR_READINESS
-        | crate::space_lead::ASK_PROJECT_LEAD => kind == LaneKind::Lead,
+        | crate::space_lead::ASK_PROJECT_LEAD
+        | crate::timers::LIST_RUNS
+        | crate::timers::CHANGE_ROUTINE => kind == LaneKind::Lead,
         // The lead merges only a reviewed, green head, and the owner approves (#763).
         // The lead also uses github_cli for repo queries and mutations without a
         // dedicated lead tool.
@@ -2270,8 +2272,17 @@ mod tests {
             crate::timers::CREATE_SCHEDULE,
             crate::timers::LIST_TIMERS,
             crate::timers::CANCEL_TIMER,
-            ASK_USER,
         ];
+        let memory_lead = [
+            &memory[..],
+            &[
+                crate::timers::LIST_RUNS,
+                crate::timers::CHANGE_ROUTINE,
+                ASK_USER,
+            ],
+        ]
+        .concat();
+        let memory = [&memory[..], &[ASK_USER]].concat();
         assert_eq!(
             offered(LaneKind::Lead),
             [
@@ -2288,7 +2299,7 @@ mod tests {
                     MERGE,
                     GITHUB_CLI
                 ][..],
-                &memory,
+                &memory_lead,
                 &[crate::space_lead::ASK_PROJECT_LEAD, REPORT_LIMITATION]
             ]
             .concat()

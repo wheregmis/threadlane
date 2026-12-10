@@ -328,6 +328,8 @@ fn confirms_number(decision: &Decision) -> bool {
             | "create_schedule"
             | "list_timers"
             | "cancel_timer"
+            | "list_runs"
+            | "change_routine"
             | "send_message"
             | "project_sessions"
             | "ask_user"

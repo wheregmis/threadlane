@@ -24,8 +24,8 @@ use threadlane_core::store::{DecisionStore, InboxStore, OrgStore, SessionStore, 
 use threadlane_core::time::{Clock, Timestamp};
 use threadlane_core::tools::ToolError;
 use threadlane_hub::{
-    CANCEL_TIMER, CREATE_SCHEDULE, CREATE_TASK, HubSettings, LIST_TIMERS, SET_FOLLOW_UP,
-    SKIP_REASON,
+    CANCEL_TIMER, CHANGE_ROUTINE, CREATE_SCHEDULE, CREATE_TASK, HubSettings, LIST_RUNS,
+    LIST_TIMERS, SET_FOLLOW_UP, SKIP_REASON,
 };
 use threadlane_testkit::CrashPlan;
 
@@ -539,7 +539,7 @@ async fn agents_list_timers_and_cancel_their_own_but_not_yours() {
             json!({ "timer_id": yours.id.to_string() }),
         )
         .await,
-        "only they can cancel it",
+        "change_routine",
     );
     refused(
         lead.call("c2", CANCEL_TIMER, json!({ "timer_id": "99" }))
@@ -996,4 +996,448 @@ async fn a_routines_preview_matches_what_the_hub_plans_after_saving() {
         .take(3)
         .collect();
     assert_eq!(planned, preview);
+}
+
+/// A project Alpha with General's lead bound as its lead too.
+async fn alpha(hub: &TestHub) -> threadlane_core::model::Project {
+    use threadlane_core::model::NewProject;
+    let alpha = hub
+        .db
+        .create_project(&NewProject {
+            name: "Alpha".into(),
+            ..NewProject::default()
+        })
+        .await
+        .unwrap();
+    let lead = hub
+        .db
+        .lead_binding(hub.general().await.id)
+        .await
+        .unwrap()
+        .unwrap();
+    hub.db
+        .bind(&NewBinding {
+            project_id: alpha.id,
+            agent_id: lead.agent_id,
+            mode: Some(Mode::OnRequest),
+            is_lead: true,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    alpha
+}
+
+/// Your routine in a project named `project`, made from the space-level view.
+async fn your_routine_in(hub: &TestHub, project: &str) -> Timer {
+    match hub
+        .api
+        .timers(TimerRequest::CreateRoutine {
+            project: Some(project.into()),
+            instruction: format!("Check {project}."),
+            recurrence: daily(9, 0, "UTC"),
+            client_request_id: format!("r-{project}"),
+        })
+        .await
+        .unwrap()
+    {
+        TimerReply::Timer { timer } => timer,
+        other => panic!("expected a timer, got {other:?}"),
+    }
+}
+
+async fn project_runs(
+    hub: &TestHub,
+    project: Option<&str>,
+    timer: Option<threadlane_core::ids::TimerId>,
+) -> Vec<threadlane_core::work::RoutineRun> {
+    match hub
+        .api
+        .overview(OverviewRequest::ProjectRuns {
+            project: project.map(str::to_owned),
+            timer,
+            before: None,
+        })
+        .await
+        .unwrap()
+    {
+        OverviewReply::ProjectRuns { rows } => rows,
+        other => panic!("expected project runs, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_lead_lists_its_projects_runs_with_their_error_text_and_no_other_projects() {
+    use threadlane_core::link::RunFailure;
+    let hub = hub().await;
+    let alpha = alpha(&hub).await;
+    let general_routine = your_routine(&hub, daily(9, 0, "UTC")).await;
+    let alpha_routine = your_routine_in(&hub, "Alpha").await;
+
+    // A wake of the lead that fails: no routine, and not a task either.
+    hub.send("m-1", "Keep an eye on the build").await;
+    let (lease, failed) = begin(&*hub.link).await;
+    hub.link
+        .fail(
+            &lease,
+            failed.run_id,
+            &RunFailure::Error {
+                message: "claude exited with code 1: invalid model".into(),
+            },
+        )
+        .await
+        .unwrap();
+    hub.link.release(&lease).await.unwrap();
+    hub.clock.advance(Duration::from_secs(60));
+
+    // General's routine run once from the app, picked up with the retry.
+    hub.api
+        .timers(TimerRequest::RunOnce {
+            timer: general_routine.id,
+            client_request_id: "now".into(),
+        })
+        .await
+        .unwrap();
+    let (lease, run) = begin(&*hub.link).await;
+    let lead = Running {
+        link: &*hub.link,
+        lease,
+        run,
+    };
+    // Alpha's routine fires too; it starts no run while this one is going.
+    hub.api
+        .timers(TimerRequest::RunOnce {
+            timer: alpha_routine.id,
+            client_request_id: "now".into(),
+        })
+        .await
+        .unwrap();
+
+    let listed = lead.call("r1", LIST_RUNS, json!({})).await.unwrap();
+    let runs = listed["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{listed}");
+    assert_eq!(runs[0]["run_id"], json!(lead.run.run_id.to_string()));
+    assert_eq!(runs[0]["status"], json!("active"));
+    assert_eq!(runs[0]["timer_id"], json!(general_routine.id.to_string()));
+    assert_eq!(runs[0]["manual"], json!(true));
+    assert_eq!(runs[0]["lane"], json!("lead"));
+    assert_eq!(runs[1]["run_id"], json!(failed.run_id.to_string()));
+    assert_eq!(runs[1]["status"], json!("failed"));
+    assert_eq!(runs[1]["timer_id"], Json::Null);
+    assert_eq!(runs[1]["started_at"], json!("2026-01-01T00:00:00Z"));
+    assert!(
+        runs[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("claude exited with code 1: invalid model"),
+        "{listed}"
+    );
+    assert_eq!(listed["next_before"], Json::Null);
+
+    // One timer's runs leave out the lead's other failures.
+    let one = lead
+        .call(
+            "r2",
+            LIST_RUNS,
+            json!({ "timer_id": general_routine.id.to_string() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(one["runs"].as_array().unwrap().len(), 1);
+    // Paging: the first row's cursor gives the one after it.
+    let page = lead
+        .call("r3", LIST_RUNS, json!({ "limit": 1 }))
+        .await
+        .unwrap();
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1);
+    let rest = lead
+        .call(
+            "r4",
+            LIST_RUNS,
+            json!({ "before": page["next_before"].clone() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest["runs"], json!([runs[1].clone()]));
+
+    // Another project's routine is not this lead's to read or change.
+    for (id, tool, arguments) in [
+        (
+            "x1",
+            LIST_RUNS,
+            json!({ "timer_id": alpha_routine.id.to_string() }),
+        ),
+        (
+            "x2",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": alpha_routine.id.to_string(), "action": "pause" }),
+        ),
+        (
+            "x3",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": alpha_routine.id.to_string(), "action": "edit",
+                    "instruction": "Do something else." }),
+        ),
+    ] {
+        refused(
+            lead.call(id, tool, arguments).await,
+            &format!("no timer {} here", alpha_routine.id),
+        );
+    }
+    assert_eq!(
+        hub.db
+            .timer(alpha_routine.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TimerStatus::Active
+    );
+    assert!(
+        hub.db
+            .lane_decisions(alpha.lead_lane_id)
+            .await
+            .unwrap()
+            .is_empty()
+            && hub
+                .db
+                .lane_decisions(hub.general().await.lead_lane_id)
+                .await
+                .unwrap()
+                .is_empty(),
+        "nobody is asked about another project's routine"
+    );
+
+    // The app's project view reads the same history, scoped the same way.
+    let general = project_runs(&hub, None, None).await;
+    assert_eq!(general.len(), 2);
+    assert_eq!(general[1].run, Some(failed.run_id));
+    assert_eq!(
+        general[1].error.as_deref(),
+        Some("claude exited with code 1: invalid model")
+    );
+    let alpha_runs = project_runs(&hub, Some("Alpha"), None).await;
+    assert_eq!(alpha_runs.len(), 1, "{alpha_runs:?}");
+    assert_eq!(alpha_runs[0].run, None);
+    assert_eq!(alpha_runs[0].timer, Some(alpha_routine.id));
+    assert_eq!(alpha_runs[0].status, "pending");
+    assert!(
+        project_runs(&hub, Some("Alpha"), Some(general_routine.id))
+            .await
+            .is_empty()
+    );
+    lead.end().await;
+}
+
+#[tokio::test]
+async fn the_lead_changes_its_own_routines_at_once_and_yours_only_when_you_approve() {
+    let hub = hub().await;
+    let yours = your_routine(&hub, daily(9, 0, "UTC")).await;
+    let lead = lead_run(&hub, "m-1").await;
+    let set = lead
+        .call(
+            "f1",
+            SET_FOLLOW_UP,
+            json!({ "instruction": "again", "in_minutes": 30 }),
+        )
+        .await
+        .unwrap();
+    let paused = lead
+        .call(
+            "p1",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": set["timer_id"], "action": "pause" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused["status"], json!("paused"));
+    let edited = lead
+        .call(
+            "e1",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": set["timer_id"], "action": "edit", "instruction": "later" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (&edited["instruction"], &edited["status"]),
+        (&json!("later"), &json!("paused"))
+    );
+    refused(
+        lead.call(
+            "e2",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": set["timer_id"], "action": "edit", "rule": "daily",
+                    "hour": 9, "minute": 0, "zone": "UTC" }),
+        )
+        .await,
+        "not a routine",
+    );
+    // Your routine: the guardrails refuse before anyone is asked.
+    refused(
+        lead.call(
+            "e3",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": yours.id.to_string(), "action": "edit", "rule": "interval",
+                    "minutes": 5, "zone": "UTC" }),
+        )
+        .await,
+        "minimum interval",
+    );
+    refused(
+        lead.call(
+            "c1",
+            CANCEL_TIMER,
+            json!({ "timer_id": yours.id.to_string() }),
+        )
+        .await,
+        CHANGE_ROUTINE,
+    );
+    assert_eq!(
+        lead.call(
+            "e4",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": yours.id.to_string(), "action": "edit",
+                    "instruction": "Summarize the open issues.", "rule": "daily",
+                    "hour": 10, "minute": 30, "zone": "UTC" }),
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(lead.end().await, RunOutcome::Deferred);
+    let unchanged = hub.db.timer(yours.id).await.unwrap().unwrap();
+    assert_eq!(unchanged, yours, "nothing changes before you answer");
+    let decision = hub
+        .db
+        .lane_decisions(hub.general().await.lead_lane_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|decision| decision.tool == CHANGE_ROUTINE)
+        .unwrap();
+    assert_eq!(decision.question, format!("Change routine {}?", yours.id));
+    assert!(!decision.offers_standing_rule);
+    assert!(
+        decision
+            .context
+            .contains("Summarize the open pull requests.")
+            && decision.context.contains("Summarize the open issues.")
+            && decision.context.contains("daily at 10:30 UTC"),
+        "{}",
+        decision.context
+    );
+
+    hub.api
+        .decisions(DecisionRequest::Answer {
+            decision: decision.id,
+            option: "approve".into(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let (lease, after) = begin(&*hub.link).await;
+    assert_eq!(after.perform, [decision.id]);
+    let performed = hub
+        .link
+        .begin_perform(&lease, after.run_id, decision.id)
+        .await
+        .unwrap();
+    let Perform::Recorded { outcome } = &performed else {
+        panic!("the hub changes a routine itself: {performed:?}");
+    };
+    assert_eq!(outcome["performed"], json!(true), "{outcome}");
+    assert_eq!(
+        outcome["summary"],
+        json!(format!(
+            "Routine {} is now active; it is next due at 2026-01-01T10:30:00Z.",
+            yours.id
+        ))
+    );
+    let changed = hub.db.timer(yours.id).await.unwrap().unwrap();
+    assert_eq!(changed.instruction, "Summarize the open issues.");
+    assert_eq!(changed.recurrence, Some(daily(10, 30, "UTC")));
+    assert_eq!(changed.created_by, TimerCreator::User, "still yours");
+    assert!(changed.requested);
+    Running {
+        link: &*hub.link,
+        lease,
+        run: after,
+    }
+    .end()
+    .await;
+}
+
+#[tokio::test]
+async fn a_change_to_your_routine_asks_you_even_in_autonomous() {
+    let hub = hub().await;
+    let mut space = hub.db.space().await.unwrap();
+    space.mode_ceiling = Mode::Autonomous;
+    hub.db.update_space(&space).await.unwrap();
+    let general = hub.general().await;
+    let binding = hub.db.lead_binding(general.id).await.unwrap().unwrap();
+    hub.db
+        .set_binding_mode(binding.id, Some(Mode::Autonomous))
+        .await
+        .unwrap();
+    let yours = your_routine(&hub, daily(9, 0, "UTC")).await;
+    let lead = lead_run(&hub, "m-1").await;
+    assert_eq!(
+        lead.call(
+            "c1",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": yours.id.to_string(), "action": "cancel" }),
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    lead.end().await;
+    assert_eq!(
+        hub.db.timer(yours.id).await.unwrap().unwrap().status,
+        TimerStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn you_edit_a_routine_from_the_app() {
+    let hub = hub().await;
+    let yours = your_routine(&hub, daily(9, 0, "UTC")).await;
+    let TimerReply::Timer { timer } = hub
+        .api
+        .timers(TimerRequest::Edit {
+            timer: yours.id,
+            instruction: Some(" Triage new issues. ".into()),
+            recurrence: Some(daily(7, 15, "UTC")),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("timer")
+    };
+    assert_eq!(timer.instruction, "Triage new issues.");
+    assert_eq!(timer.recurrence, Some(daily(7, 15, "UTC")));
+    assert_eq!(timer.due_at, Timestamp::from_millis(1_767_251_700_000));
+    assert!(matches!(
+        hub.api
+            .timers(TimerRequest::Edit {
+                timer: yours.id,
+                instruction: None,
+                recurrence: None,
+            })
+            .await,
+        Err(ApiError::Invalid(_))
+    ));
+    hub.api
+        .timers(TimerRequest::Cancel { timer: yours.id })
+        .await
+        .unwrap();
+    assert!(matches!(
+        hub.api
+            .timers(TimerRequest::Edit {
+                timer: yours.id,
+                instruction: Some("x".into()),
+                recurrence: None,
+            })
+            .await,
+        Err(ApiError::Invalid(_))
+    ));
 }
