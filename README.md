@@ -457,6 +457,8 @@ threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-run
 
 Both computers need to reach each other on the private network. New tasks in unpinned projects go to the first eligible machine to claim them: the hub or a worker pooled for the space. A pooled worker needs a compatible, logged-in coding CLI, a free run slot, and a GitHub CLI login for repository-backed tasks. It uses its own Git and SSH credentials; repository-specific access is verified by checkout, not by enrollment. Lead conversations stay on the hub. Explicit project pins stay in effect, and previously assigned work and reviews stay on their original hosts. Disconnecting or removing a worker does not move its unshipped worktrees. To remove an app-paired worker, use Machines.
 
+Before rebooting or servicing a worker, choose **Pause new tasks** in Machines, or run `threadlane pause-worker <machine-id>`. The worker shows **Draining** while its current run finishes, then **Paused**. Unpinned tasks go to another eligible machine. Tasks pinned to the worker, or with a worktree on it, stay queued and say they wait for it. The pause applies to that space only and lasts through reconnects and restarts. **Resume**, or `threadlane resume-worker <machine-id>`, undoes it without pairing again.
+
 The hub applies the same claim rules to every run. Lead conversations stay on the
 hub. For task runs, worktree ownership wins over a project pin; without either,
 the hub or an eligible space worker can claim the task. Existing enrollments and

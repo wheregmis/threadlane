@@ -51,6 +51,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0043_machine_usage.sql"),
     include_str!("../migrations/0044_task_archive.sql"),
     include_str!("../migrations/0045_reply_streaming.sql"),
+    include_str!("../migrations/0046_worker_paused.sql"),
 ];
 
 /// The schema version this build expects.

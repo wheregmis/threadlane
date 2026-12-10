@@ -236,6 +236,21 @@ enum Command {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
         slots: u32,
     },
+    /// Pause new tasks on a paired worker in one space. Its current run
+    /// finishes, and it stays paired.
+    PauseWorker {
+        #[arg(short, long)]
+        space: Option<String>,
+        /// Machine ID in this space.
+        machine: i64,
+    },
+    /// Let a paused worker take new tasks again.
+    ResumeWorker {
+        #[arg(short, long)]
+        space: Option<String>,
+        /// Machine ID in this space.
+        machine: i64,
+    },
     /// Read or change space delivery pacing.
     Pacing {
         /// The space (paired hub name).
@@ -1211,6 +1226,24 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
             core.set_machine_slots(space.as_deref(), machine.into(), slots)
                 .await?;
             println!("Machine {machine} has {slots} run slots");
+        }
+        Command::PauseWorker { space, machine } => {
+            use threadlane_core::model::WorkerPause;
+            let pause = core
+                .set_worker_paused(space.as_deref(), machine.into(), true)
+                .await?;
+            println!(
+                "Machine {machine} is {}",
+                match pause {
+                    Some(WorkerPause::Draining) => "draining: its current run finishes first",
+                    _ => "paused",
+                }
+            );
+        }
+        Command::ResumeWorker { space, machine } => {
+            core.set_worker_paused(space.as_deref(), machine.into(), false)
+                .await?;
+            println!("Machine {machine} takes new tasks again");
         }
         Command::Pacing {
             space,

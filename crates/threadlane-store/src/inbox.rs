@@ -949,12 +949,13 @@ async fn placement(
     machine: MachineId,
     require_backend: bool,
 ) -> StoreResult<(bool, Option<String>)> {
-    let (remote, hub, status, backends, admitted, pooled) = query_one(
+    let (remote, hub, status, backends, admitted, pooled, paused) = query_one(
         conn,
         "SELECT endpoint_id LIKE 'runner:%', is_hub, status, backends,
              EXISTS (SELECT 1 FROM worker_memberships w WHERE w.machine_id = m.id),
              EXISTS (SELECT 1 FROM worker_memberships w
-                     WHERE w.machine_id = m.id AND w.source = 'app' AND w.project_id IS NULL)
+                     WHERE w.machine_id = m.id AND w.source = 'app' AND w.project_id IS NULL),
+             paused
          FROM machines m WHERE m.id = ?1",
         params![machine.get()],
         |row| {
@@ -966,6 +967,7 @@ async fn placement(
                 c.json(3)?,
                 c.bool(4)?,
                 c.bool(5)?,
+                c.bool(6)?,
             ))
         },
     )
@@ -1008,11 +1010,17 @@ async fn placement(
         None => None,
     };
     let target = previous.or(pin);
-    if let Some(target) = target.filter(|id| *id != machine) {
-        let wait = if hub {
+    if paused || target.is_some_and(|id| id != machine) {
+        // The hub says why work bound to another machine waits. A paused
+        // worker says it of its own, in the same words, so the reason shows
+        // even while the hub's slots are full (#885).
+        let wait = if let Some(target) = target.filter(|id| hub || *id == machine) {
             query_opt(
                 conn,
-                "SELECT name, status FROM machines WHERE id = ?1 AND status IN ('offline', 'revoked')",
+                "SELECT name, CASE WHEN status != 'revoked' AND paused != 0 THEN 'paused'
+                     ELSE status END
+                 FROM machines
+                 WHERE id = ?1 AND (status IN ('offline', 'revoked') OR paused != 0)",
                 params![target.get()],
                 |row| {
                     let c = Cols(row);

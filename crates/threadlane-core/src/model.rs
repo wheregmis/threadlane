@@ -300,6 +300,17 @@ str_enum! {
 }
 
 str_enum! {
+    /// How far a worker's pause has got (#885). Either way it gets no new
+    /// lease until it is resumed.
+    pub enum WorkerPause {
+        /// It still holds a lease from before the pause.
+        Draining => "draining",
+        /// It holds none.
+        Paused => "paused",
+    }
+}
+
+str_enum! {
     /// Follow-up or routine (Plan.md §7.1).
     pub enum TimerCategory {
         FollowUp => "follow_up",
@@ -903,6 +914,10 @@ pub struct Machine {
     /// ([`LEAD_SLOTS`]), not its task limit. 0 from hubs that do not say.
     #[serde(default)]
     pub leads: u32,
+    /// Set while the owner has paused new tasks for this worker in this
+    /// space. `None` from hubs that cannot pause one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<WorkerPause>,
 }
 
 /// One backend's plan usage as a machine last reported it (Plan.md §5.3).

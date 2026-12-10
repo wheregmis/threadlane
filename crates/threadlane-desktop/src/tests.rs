@@ -22,7 +22,7 @@ use threadlane_core::model::{
     BackendKind, DecisionKind, DecisionOption, DecisionStatus, EventKind, MachineTrust, MemoryFile,
     Mode, OutboxMessage, OutboxStatus, Recurrence, Repository, Rule, Run, RunOutcome, RunStatus,
     Task, TaskOrigin, TaskStatus, Timer, TimerCategory, TimerCreator, TimerStatus, Urgency,
-    Weekday,
+    Weekday, WorkerPause,
 };
 use threadlane_core::time::Timestamp;
 use tokio::sync::oneshot;
@@ -498,6 +498,21 @@ impl HubApi for FakeHub {
                     project,
                     deleted: deletion_test_preview(),
                     leftovers: vec!["workspaces/clones/1".into()],
+                })
+            }
+            OrgRequest::SetWorkerPaused { machine, paused } => {
+                let mut machines = self.machines.lock().expect("lock");
+                let worker = machines
+                    .iter_mut()
+                    .find(|known| known.id == machine)
+                    .ok_or_else(|| ApiError::NotFound("no such worker".into()))?;
+                worker.pause = paused.then_some(if worker.load > 0 {
+                    WorkerPause::Draining
+                } else {
+                    WorkerPause::Paused
+                });
+                Ok(OrgReply::WorkerPaused {
+                    pause: worker.pause,
                 })
             }
             OrgRequest::SetSpacePaused { paused } => {
@@ -2233,6 +2248,7 @@ fn machine(id: i64, status: MachineStatus) -> Machine {
         load: 0,
         usage: Vec::new(),
         leads: 0,
+        pause: None,
     }
 }
 
@@ -10692,6 +10708,70 @@ async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
     *work.machines.lock().expect("lock") = vec![machine(1, MachineStatus::Online)];
     state.apply(refresh(&core).await);
     assert_eq!(state.lead_held_for_machine("work", "api", &[you(1)]), None);
+}
+
+#[tokio::test]
+async fn pausing_a_worker_drains_then_pauses_it_in_one_space_only() {
+    let worker = Machine {
+        endpoint_id: "runner:key".to_owned(),
+        app_paired: true,
+        max_parallel: 2,
+        load: 1,
+        ..machine(2, MachineStatus::Online)
+    };
+    let hub = Machine {
+        load: 1,
+        ..machine(1, MachineStatus::Online)
+    };
+    let (work, home) = (
+        FakeHub::new("Work", Vec::new()),
+        FakeHub::new("Home", Vec::new()),
+    );
+    for space in [&work, &home] {
+        *space.machines.lock().expect("lock") = vec![hub.clone(), worker.clone()];
+    }
+    let (_dir, core) = core(&[("work", &work), ("home", &home)]);
+    let mut state = AppState::paired(["work", "home"]);
+    state.apply(refresh(&core).await);
+    let known = state.space("work").expect("work");
+    assert!(known.pause_writable(&known.machines[1]));
+    assert!(!known.pause_writable(&known.machines[0]), "never the hub");
+    assert_eq!(state.machines_busy("work"), None, "the worker has a slot");
+
+    let pause = core
+        .set_worker_paused(Some("work"), worker.id, true)
+        .await
+        .expect("paused");
+    state.worker_pause_changed("work", worker.id, pause);
+    let shown = |state: &AppState, space: &str| {
+        state
+            .machine_detail(space, worker.id, &when())
+            .expect("the worker")
+            .pause
+            .map(pause_label)
+    };
+    assert_eq!(shown(&state, "work"), Some("Draining"));
+    assert_eq!(shown(&state, "home"), None);
+    assert_eq!(
+        state.machines_busy("work").as_deref(),
+        Some("machine-1 runs 1 of 1"),
+        "a paused worker's free slot is no room"
+    );
+
+    // Its run ended, and the hub says so on the next refresh.
+    work.machines.lock().expect("lock")[1].pause = Some(WorkerPause::Paused);
+    state.apply(refresh(&core).await);
+    assert_eq!(shown(&state, "work"), Some("Paused"));
+    assert_eq!(shown(&state, "home"), None);
+
+    let pause = core
+        .set_worker_paused(Some("work"), worker.id, false)
+        .await
+        .expect("resumed");
+    state.worker_pause_changed("work", worker.id, pause);
+    assert_eq!(shown(&state, "work"), None);
+    state.apply(refresh(&core).await);
+    assert_eq!(shown(&state, "work"), None, "a refresh keeps the resume");
 }
 
 #[tokio::test]
