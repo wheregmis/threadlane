@@ -234,6 +234,13 @@ pub enum OrgRequest {
     /// names its backends last reported (#882). `None` means the General
     /// project. Older hubs reject it.
     WorkerSkills { project: Option<String> },
+    /// Reads an Agent Plugins bundle from GitHub for review (#884). `source`
+    /// is a GitHub URL or `owner/name`. It installs nothing. Older hubs
+    /// reject it.
+    PreviewSkillBundle { source: String },
+    /// Installs the reviewed bundle on one worker of the space. `review` is
+    /// [`BundlePreview::review`](crate::skill_import::BundlePreview::review).
+    InstallSkillBundle { review: String, machine: MachineId },
     CreateAgentWithSkills {
         name: String,
         role: String,
@@ -497,6 +504,12 @@ pub enum OrgReply {
     },
     WorkerSkills {
         workers: Vec<crate::worker_skills::WorkerSkills>,
+    },
+    SkillBundle {
+        preview: crate::skill_import::BundlePreview,
+    },
+    SkillsImported {
+        skills: Vec<crate::skill_import::SkillOutcome>,
     },
     Models {
         models: BTreeMap<BackendKind, Vec<crate::backend::ModelChoice>>,

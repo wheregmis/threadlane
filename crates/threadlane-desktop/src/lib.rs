@@ -51,6 +51,7 @@ mod prose;
 mod review;
 mod routines;
 mod settings;
+mod skill_import;
 mod skills;
 mod tasks;
 mod timeline;
@@ -118,6 +119,10 @@ pub use routines::{
 pub use settings::{
     ARCHIVE_DAYS, Appearance, ArchiveChoice, Models, Notifications, PACING_FIELDS, PacingField,
     SETTINGS_FILE, SpaceRow, load_metrics, parse_pacing,
+};
+pub use skill_import::{
+    ImportBusy, InstallRequest, SkillImportView, import_worker_label, license_line,
+    skill_outcome_line,
 };
 pub use skills::{
     SKILL_STARTERS, SkillChange, SkillStarter, SkillsLoad, SpaceSkill, append_skill_mention,

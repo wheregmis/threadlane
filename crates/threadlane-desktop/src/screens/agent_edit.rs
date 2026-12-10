@@ -395,7 +395,11 @@ impl Desktop {
             _ => (None, &[][..]),
         };
         let mut choices = installed.cloned().unwrap_or_default();
-        for skill in picked {
+        let on_workers = match self.state.agent_edit() {
+            Some(edit) if editing => edit.worker_listed_skills(),
+            _ => Vec::new(),
+        };
+        for skill in on_workers.iter().chain(picked) {
             if !choices.contains(skill) {
                 choices.push(skill.clone());
             }

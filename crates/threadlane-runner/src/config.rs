@@ -17,6 +17,10 @@ const DEFAULT_POLL: Duration = Duration::from_secs(30);
 pub struct RunnerConfig {
     /// Parent of the per-lane working directories, `<lanes_dir>/<lane id>`.
     pub lanes_dir: PathBuf,
+    /// Where skills imported into the space are kept (#884). `None` takes no
+    /// imports. The backends must list
+    /// [`skills_root`](threadlane_core::skill_import::skills_root) of it.
+    pub imported_skills: Option<PathBuf>,
     /// How many lanes run at once.
     pub max_parallel: u32,
     /// How long to wait after a user message before starting a run.
@@ -43,6 +47,7 @@ impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
             lanes_dir: PathBuf::from("lanes"),
+            imported_skills: None,
             max_parallel: DEFAULT_MAX_PARALLEL,
             debounce: DEFAULT_DEBOUNCE,
             heartbeat: DEFAULT_HEARTBEAT,

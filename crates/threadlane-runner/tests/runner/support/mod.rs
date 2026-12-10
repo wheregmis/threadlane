@@ -307,6 +307,7 @@ impl Harness {
         };
         let mut config = RunnerConfig {
             lanes_dir: dir.path().join("lanes"),
+            imported_skills: Some(dir.path().join("imported-skills")),
             max_parallel: 2,
             debounce: DEBOUNCE,
             heartbeat: HEARTBEAT,

@@ -47,6 +47,14 @@ pub(super) async fn list(
         let init = json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"threadlane","version":env!("CARGO_PKG_VERSION")}}});
         call(&mut stdin,&mut lines,init).await?;
         stdin.write_all(b"{\"method\":\"initialized\"}\n").await.map_err(failed)?;
+        // For this listing only: Codex keeps no record of the extra root.
+        if let Some(root) = config.imported_skills.as_ref().filter(|root| root.is_dir()) {
+            let extra = json!({"id":3,"method":"skills/extraRoots/set","params":{"extraRoots":[root]}});
+            // An older Codex refuses this, and then lists only its own skills.
+            if let Err(error) = call(&mut stdin, &mut lines, extra).await {
+                tracing::debug!(%error, "Codex did not take the imported skills");
+            }
+        }
         let list = call(&mut stdin,&mut lines,json!({"id":2,"method":"skills/list","params":{}})).await?;
         let skills = list["data"][0]["skills"].as_array().ok_or_else(||failed("invalid skill catalog"))?;
         // A repository skill can shadow a personal name in the actual run directory.

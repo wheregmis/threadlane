@@ -38,6 +38,7 @@ pub mod remote_runner;
 mod review;
 mod review_notes;
 mod settings;
+mod skill_import;
 mod space_lead;
 mod templates;
 mod timers;

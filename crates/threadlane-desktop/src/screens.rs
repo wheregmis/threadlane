@@ -25,6 +25,7 @@ mod project;
 mod routines;
 mod settings;
 pub(crate) mod shell;
+mod skill_import;
 mod skills;
 mod task;
 pub(crate) use task::TaskMainView;

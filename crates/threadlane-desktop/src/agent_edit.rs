@@ -168,6 +168,32 @@ impl AgentEdit {
             .collect()
     }
 
+    /// The skills a worker of the agent's projects lists: one imported on
+    /// another machine than the hub can be picked too (#884).
+    #[must_use]
+    pub fn worker_listed_skills(&self) -> Vec<SkillBinding> {
+        let mut listed = Vec::new();
+        for worker in self
+            .worker_skills
+            .iter()
+            .filter_map(|entry| entry.workers.as_ref()?.as_ref().ok())
+            .flatten()
+        {
+            for provider in &worker.providers {
+                for name in &provider.names {
+                    let skill = SkillBinding {
+                        backend: provider.backend,
+                        name: name.clone(),
+                    };
+                    if !listed.contains(&skill) {
+                        listed.push(skill);
+                    }
+                }
+            }
+        }
+        listed
+    }
+
     /// Whether this is the edit view `token` was taken from with
     /// [`Self::instance`]: a reopened editor is a different one.
     #[must_use]

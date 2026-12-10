@@ -14,6 +14,7 @@ mod forge;
 mod lane;
 mod mirror;
 mod runner;
+mod skill_import;
 mod tools;
 mod workspace;
 

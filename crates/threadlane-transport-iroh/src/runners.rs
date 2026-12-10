@@ -8,6 +8,7 @@ use threadlane_core::{
     ids::{DecisionId, EventId, RunId, SessionId},
     link::{Begin, HubLink, HubMessage, LinkError, Perform, RunFailure},
     model::{BackendKind, Event, JournalEntry, Lease, MachineReport, RunOutcome, Urgency},
+    skill_import::ImportOutcome,
     time::Timestamp,
     tools::ToolError,
 };
@@ -86,6 +87,7 @@ wire! {
     FinishPerform => finish_perform(lease: Lease => ref, run: RunId, decision: DecisionId, outcome: Value => ref) -> ();
     Fail => fail(lease: Lease => ref, run: RunId, failure: RunFailure => ref) -> ();
     Release => release(lease: Lease => ref) -> ();
+    Imported => skills_imported(id: String => ref, outcome: ImportOutcome => ref) -> ();
 }
 
 impl Request {
@@ -436,6 +438,13 @@ impl HubLink for RemoteRunnerLink {
     }
     async fn release(&self, lease: &Lease) -> Result<(), LinkError> {
         self.call(Request::Release { lease: *lease }).await?
+    }
+    async fn skills_imported(&self, id: &str, outcome: &ImportOutcome) -> Result<(), LinkError> {
+        self.call(Request::Imported {
+            id: id.into(),
+            outcome: outcome.clone(),
+        })
+        .await?
     }
     async fn next_message(&self) -> Option<HubMessage> {
         loop {

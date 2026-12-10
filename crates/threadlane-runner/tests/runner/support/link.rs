@@ -9,6 +9,7 @@ use serde_json::{Value as Json, json};
 use threadlane_core::ids::{DecisionId, LaneId, RunId, SessionId};
 use threadlane_core::link::{Begin, HubLink, HubMessage, LinkError, Perform, RunFailure};
 use threadlane_core::model::{BackendKind, Event, JournalEntry, Lease, MachineReport, RunOutcome};
+use threadlane_core::skill_import::ImportOutcome;
 use threadlane_core::time::Timestamp;
 use threadlane_core::tools::ToolError;
 use tokio::sync::mpsc;
@@ -84,6 +85,7 @@ struct State {
     complete: VecDeque<Result<RunOutcome, LinkError>>,
     fail: VecDeque<Result<(), LinkError>>,
     heartbeat: VecDeque<Result<Vec<Lease>, LinkError>>,
+    imported: Vec<(String, ImportOutcome)>,
 }
 
 /// See the module docs. Unscripted answers: no work, nothing pending,
@@ -192,8 +194,17 @@ impl FakeLink {
     }
 
     pub fn nudge(&self) {
+        self.push(HubMessage::Nudge);
+    }
+
+    /// What the runner reported for each skill import.
+    pub fn imported(&self) -> Vec<(String, ImportOutcome)> {
+        self.state().imported.clone()
+    }
+
+    pub fn push(&self, message: HubMessage) {
         self.nudges
-            .send(HubMessage::Nudge)
+            .send(message)
             .expect("the fake link holds its own receiver");
     }
 }
@@ -398,6 +409,12 @@ impl HubLink for FakeLink {
 
     async fn release(&self, lease: &Lease) -> Result<(), LinkError> {
         self.record(Call::Release { lease: *lease });
+        Ok(())
+    }
+
+    async fn skills_imported(&self, id: &str, outcome: &ImportOutcome) -> Result<(), LinkError> {
+        let outcome = outcome.clone();
+        self.state().imported.push((id.to_owned(), outcome));
         Ok(())
     }
 

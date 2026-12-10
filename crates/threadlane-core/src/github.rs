@@ -328,6 +328,12 @@ pub trait GithubSource: Send + Sync + fmt::Debug {
         ))
     }
 
+    /// The JSON a GET of the REST path `path` answers, or `None` when GitHub
+    /// says there is no such thing (404 or 422).
+    async fn read(&self, path: &str) -> Result<Option<serde_json::Value>, GithubError> {
+        Err(GithubError(format!("this source cannot read {path}")))
+    }
+
     /// Runs a read-only `gh` subcommand against `repository` (`owner/name`)
     /// and returns its stdout, or `Ok(None)` when this source does not
     /// execute `gh` CLI queries directly.
