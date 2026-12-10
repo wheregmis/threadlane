@@ -1,22 +1,34 @@
 //! Task runners, their capacity, and worker setup. App access lives in Space settings.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use threadlane_core::{ids::MachineId, model::MachineStatus};
+use threadlane_core::{
+    ids::MachineId,
+    model::{Machine, MachineStatus},
+    time::Timestamp,
+};
 use threadlane_desktop::{
-    Consequence, Destination, EmptyRegion, MachineRun, MachineUsage, Part, Reach, When, count_form,
-    login_hint,
+    Consequence, Destination, EmptyRegion, Login, MachineRun, MachineUsage, Part, Reach, Space,
+    When, count_form, login_hint,
 };
 
-use super::{empty, gap_line, link};
+use super::shell::left_color;
+use super::{empty, gap_line, link, menu_item};
 use crate::components::{
-    button, card, heading, icon_button, meta, page_header, section, status_badge,
+    button, card, heading, icon_button, meta, page_header, section, status_badge, status_dot,
 };
-use crate::icons::AppIcon;
-use crate::tokens::{READING_WIDTH, SCROLLBAR_GUTTER, SM, Status, TABULAR, XS};
+use crate::icons::{AppIcon, ProviderIcon};
+use crate::tokens::{READING_WIDTH, SCROLLBAR_GUTTER, SM, Status, TABULAR, XS, XXS};
+
+/// Width of a login's usage bar.
+const USAGE_BAR_WIDTH: Rems = rems(8.);
+/// How far a machine's details sit in from its row, past its status dot.
+const MACHINE_INSET: Rems = rems(1.5);
 use crate::{Desktop, Screen, Tab};
 
 fn running_tasks_label(running: Option<usize>) -> String {
@@ -42,6 +54,287 @@ fn usage_line(usage: MachineUsage, cx: &App) -> Div {
         )
     } else {
         line
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+impl Desktop {
+    /// Minus, the limit, plus: the task limit changed where it shows.
+    fn limit_stepper(&self, space: &Space, machine: &Machine, cx: &mut Context<Self>) -> Div {
+        let writable = space.limit_writable(machine);
+        let slots = machine.max_parallel;
+        let step = |direction: &'static str, icon, to: Option<u32>| {
+            let space = space.name.clone();
+            let id = machine.id;
+            icon_button(
+                format!("limit-{direction}-{space}-{id}"),
+                icon,
+                format!(
+                    "{} task limit for {}",
+                    if direction == "down" {
+                        "Decrease"
+                    } else {
+                        "Increase"
+                    },
+                    machine.name
+                ),
+            )
+            .tab_stop(true)
+            .disabled(!writable || self.machine_limit_saving || to.is_none())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(slots) = to {
+                    this.set_task_limit(space.clone(), id, slots, cx);
+                }
+            }))
+        };
+        h_flex()
+            .flex_none()
+            .gap(XS)
+            .child(meta("Task limit", cx).mr(XS))
+            .child(
+                h_flex()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(step(
+                        "down",
+                        AppIcon::Minus,
+                        slots.checked_sub(1).filter(|slots| *slots > 0),
+                    ))
+                    .child(
+                        div()
+                            .w(rems(1.5))
+                            .text_center()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_features(TABULAR.clone())
+                            .child(if slots == 0 {
+                                "—".to_owned()
+                            } else {
+                                slots.to_string()
+                            }),
+                    )
+                    .child(step("up", AppIcon::Plus, slots.checked_add(1))),
+            )
+    }
+
+    /// The limit error for one machine, under the row it belongs to.
+    fn limit_error(&self, space: &str, id: MachineId, cx: &App) -> Option<Div> {
+        self.machine_limit_error
+            .as_ref()
+            .filter(|(failed_space, failed_id, _)| failed_space == space && *failed_id == id)
+            .map(|(_, _, error)| meta(error.clone(), cx).text_color(cx.theme().danger))
+    }
+
+    fn details_button(space: &str, machine: &Machine, cx: &mut Context<Self>) -> Button {
+        let open = Screen::Machine {
+            space: space.to_owned(),
+            machine: machine.id,
+        };
+        icon_button(
+            format!("machine-{space}-{}", machine.id),
+            AppIcon::ChevronRight,
+            format!("View details for {} in {space}", machine.name),
+        )
+        .tab_stop(true)
+        .on_click(cx.listener(move |this, _, _, cx| this.go(open.clone(), cx)))
+    }
+
+    /// This computer's hub, once, with per space it serves what it runs
+    /// there and its task limit.
+    fn this_computer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let memberships = self.state.local_hub();
+        let (_, first) = *memberships.first()?;
+        let status = memberships
+            .iter()
+            .map(|(_, machine)| machine.status)
+            .find(|status| *status == MachineStatus::Online)
+            .unwrap_or(first.status);
+        let platform = first.capabilities.get("os").and_then(|os| os.as_str());
+        let subtitle = ["Hub".to_owned()]
+            .into_iter()
+            .chain(platform.map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let several = memberships.len() > 1;
+        let mut block = v_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(status_dot(status.into(), cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(XXS)
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("This computer"),
+                            )
+                            .child(meta(subtitle, cx)),
+                    )
+                    .children((!several).then(|| {
+                        let (space, machine) = memberships[0];
+                        self.machine_controls(space, machine, cx)
+                    })),
+            )
+            .children(login_hint(first).map(|hint| {
+                meta(hint, cx)
+                    .whitespace_normal()
+                    .text_color(cx.theme().warning)
+                    .pl(MACHINE_INSET)
+            }));
+        if several {
+            for (space, machine) in &memberships {
+                block = block.child(
+                    v_flex().pl(MACHINE_INSET).gap(XS).child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                meta(format!("In {}", space.name), cx)
+                                    .flex_1()
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(self.machine_controls(space, machine, cx)),
+                    ),
+                );
+            }
+        }
+        for (space, machine) in &memberships {
+            block = block.children(
+                self.limit_error(&space.name, machine.id, cx)
+                    .map(|error| error.pl(MACHINE_INSET)),
+            );
+        }
+        Some(block)
+    }
+
+    /// What a machine runs, its task limit, and the way to its details.
+    fn machine_controls(&self, space: &Space, machine: &Machine, cx: &mut Context<Self>) -> Div {
+        let active = matches!(
+            machine.status,
+            MachineStatus::Online | MachineStatus::Draining
+        );
+        h_flex()
+            .flex_none()
+            .gap_3()
+            .children(active.then(|| {
+                meta(
+                    running_tasks_label(space.machine_running_tasks(machine)),
+                    cx,
+                )
+                .font_features(TABULAR.clone())
+            }))
+            .child(self.limit_stepper(space, machine, cx))
+            .child(Self::details_button(&space.name, machine, cx))
+    }
+
+    /// A machine other than this computer: who it is, which space it
+    /// serves, how it is doing, and its limit.
+    fn machine_row(
+        &self,
+        space: &Space,
+        machine: &Machine,
+        when: &When,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let remove = (machine.app_paired && machine.status != MachineStatus::Revoked).then(|| {
+            let action =
+                Consequence::RevokeWorker(space.name.clone(), machine.id, machine.name.clone());
+            icon_button(
+                format!("remove-worker-{}-{}", space.name, machine.id),
+                AppIcon::Trash,
+                format!("Remove {} from {}…", machine.name, space.name),
+            )
+            .tab_stop(true)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.confirm_action(action.clone(), window, cx)
+            }))
+        });
+        let role = if machine.is_hub { "Hub" } else { "Worker" };
+        let role = if self.state.spaces().len() > 1 {
+            format!("{role} in {}", space.name)
+        } else {
+            role.to_owned()
+        };
+        let platform = machine.capabilities.get("os").and_then(|os| os.as_str());
+        let state = match (machine.status, machine.last_seen) {
+            (MachineStatus::Online, _) => None,
+            (MachineStatus::Offline, Some(seen)) => {
+                Some(format!("Offline, last seen {}", when.moment(seen)))
+            }
+            (status, _) => Some(capitalized(&status.to_string())),
+        };
+        let facts = [Some(role), platform.map(str::to_owned), state]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let active = matches!(
+            machine.status,
+            MachineStatus::Online | MachineStatus::Draining
+        );
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .flex_basis(rems(14.))
+                            .min_w_0()
+                            .gap_3()
+                            .child(status_dot(machine.status.into(), cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(XXS)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(!active, |name| {
+                                                name.text_color(cx.theme().muted_foreground)
+                                            })
+                                            .child(machine.name.clone()),
+                                    )
+                                    .child(meta(facts, cx)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(XXS)
+                            .children(remove)
+                            .child(self.machine_controls(space, machine, cx)),
+                    ),
+            )
+            .children(login_hint(machine).map(|hint| {
+                meta(hint, cx)
+                    .whitespace_normal()
+                    .text_color(cx.theme().warning)
+                    .pl(MACHINE_INSET)
+            }))
+            .children(
+                self.limit_error(&space.name, machine.id, cx)
+                    .map(|error| error.pl(MACHINE_INSET)),
+            )
     }
 }
 
@@ -298,12 +591,41 @@ impl Desktop {
 
     pub(crate) fn machines(&self, when: &When, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
-        let summary = self.state.local_running_tasks().map(|running| {
-            meta(
-                format!("{} on this computer", running_tasks_label(Some(running))),
-                cx,
-            )
-        });
+        let spaces = self.state.spaces();
+        let local = self.state.local_hub();
+        let others: Vec<(&Space, &Machine)> = spaces
+            .iter()
+            .flat_map(|space| space.other_machines().map(move |machine| (space, machine)))
+            .collect();
+        let is_online = |machine: &Machine| machine.status == MachineStatus::Online;
+        let member = |machine: &Machine| machine.status != MachineStatus::Revoked;
+        let total = usize::from(local.iter().any(|(_, machine)| member(machine)))
+            + others.iter().filter(|(_, machine)| member(machine)).count();
+        let online = usize::from(local.iter().any(|(_, machine)| is_online(machine)))
+            + others
+                .iter()
+                .filter(|(_, machine)| is_online(machine))
+                .count();
+        // A space out of reach shows the machines it last reported, which
+        // are no count of what is online now.
+        let current = spaces
+            .iter()
+            .all(|space| space.reach == Reach::Reachable && space.gap(Part::Machines).is_none());
+        let summary = [
+            self.state
+                .local_running_tasks()
+                .map(|running| format!("{} on this computer", running_tasks_label(Some(running)))),
+            (current && total > 0).then(|| {
+                format!(
+                    "{online} of {total} {} online",
+                    count_form(total, "machine", "machines")
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let summary = (!summary.is_empty()).then(|| meta(summary.join(" · "), cx));
         let actions = div().child(
             button("refresh-machines")
                 .small()
@@ -319,377 +641,84 @@ impl Desktop {
             .max_w(READING_WIDTH)
             .gap_6()
             .child(page_header("Machines", summary, Some(actions)));
-        if self.state.spaces().is_empty() {
+        if spaces.is_empty() {
             screen = screen.child(empty(EmptyRegion::Pairing, cx));
-        }
-        for space in self.state.spaces() {
-            let machine_gap = space.gap(Part::Machines);
-            let availability = if machine_gap.is_none() && !space.machines.is_empty() {
-                Some(if space.reach == Reach::Reachable {
-                    format!(
-                        "{} of {} {} online",
-                        space.online(),
-                        space.machine_total(),
-                        count_form(space.machine_total(), "machine", "machines")
-                    )
-                } else {
-                    "Space unavailable. Showing last known machines.".to_owned()
-                })
-            } else {
-                None
-            };
-
-            let mut part = v_flex()
+        } else {
+            let mut computers = v_flex()
                 .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(border)
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .gap_x_4()
-                        .gap_y_1()
-                        .px_4()
-                        .py_3()
-                        .bg(cx.theme().group_box)
-                        .rounded_t(cx.theme().radius)
-                        .child(section(space.name.clone()))
-                        .children(availability.map(|label| meta(label, cx)))
-                        .child({
-                            let name = space.name.clone();
-                            button(format!("add-machine-{name}"))
-                                .outline()
-                                .small()
-                                .disabled(self.worker_code_pending)
-                                .label(if self.enroll_space.as_ref() == Some(&name) {
-                                    "Close setup"
-                                } else {
-                                    "Add worker"
-                                })
-                                .accessibility_label(if self.enroll_space.as_ref() == Some(&name) {
-                                    format!("Close worker setup for {name}")
-                                } else {
-                                    format!("Add worker to {name}")
-                                })
-                                .tab_stop(true)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.enroll_space = (this.enroll_space.as_ref() != Some(&name))
-                                        .then(|| name.clone());
-                                    this.worker_code = None;
-                                    this.worker_code_error = None;
-                                    this.worker_copied = None;
-                                    this.worker_project_options = false;
-                                    if this.enroll_space.is_some() {
-                                        this.issue_worker_code(
-                                            name.clone(),
-                                            None,
-                                            "all projects".into(),
-                                            cx,
-                                        );
-                                    }
-                                    cx.notify();
-                                }))
-                        }),
-                );
-            if self.enroll_space.as_ref() == Some(&space.name) {
-                let mut form = v_flex()
-                    .gap_2()
-                    .p_4()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(section("Set up a worker"))
-                    .child(meta("A worker is another computer that runs tasks for this space. By default it can run tasks for all projects.", cx));
-                let mut projects = h_flex().gap_2().flex_wrap();
-                let mut has_projects = false;
-                for project in space.projects.iter().filter(|p| !p.archived) {
-                    has_projects = true;
-                    let name = space.name.clone();
-                    let project_name = project.name.clone();
-                    let project_id = project.id;
-                    projects = projects.child(
-                        button(format!("worker-project-{name}-{project_id}"))
-                            .small()
-                            .outline()
-                            .label(project_name.clone())
-                            .accessibility_label(format!("Create worker code for {project_name}"))
-                            .disabled(self.worker_code_pending)
-                            .tab_stop(true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.issue_worker_code(
-                                    name.clone(),
-                                    Some(project_id),
-                                    project_name.clone(),
-                                    cx,
-                                );
-                            })),
-                    );
+                .bg(cx.theme().group_box);
+            // Rows after the first draw the rule between them.
+            let mut rows = 0_usize;
+            let mut rule = |row: Div| {
+                rows += 1;
+                if rows > 1 {
+                    row.border_t_1().border_color(border)
+                } else {
+                    row
                 }
-                if has_projects {
-                    form = form
-                        .child(
-                            button(format!("worker-options-{}", space.name))
-                                .ghost()
-                                .small()
-                                .self_start()
-                                .tab_stop(true)
-                                .label(if self.worker_project_options {
-                                    "Hide project options"
-                                } else {
-                                    "Limit to one project…"
-                                })
-                                .disabled(self.worker_code_pending)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.worker_project_options = !this.worker_project_options;
-                                    cx.notify();
-                                })),
-                        )
-                        .children(self.worker_project_options.then(|| {
-                            let name = space.name.clone();
-                            v_flex().gap(XS).child(projects).child(
-                                button(format!("worker-all-{name}"))
-                                    .ghost()
-                                    .small()
-                                    .self_start()
-                                    .tab_stop(true)
-                                    .label("Use all projects")
-                                    .disabled(self.worker_code_pending)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.issue_worker_code(
-                                            name.clone(),
-                                            None,
-                                            "all projects".into(),
-                                            cx,
-                                        );
-                                    })),
+            };
+            if let Some(space) = spaces
+                .iter()
+                .find(|space| self.enroll_space.as_ref() == Some(&space.name))
+            {
+                computers = computers.child(rule(self.worker_setup(space, when, cx)));
+            }
+            if let Some(computer) = self.this_computer(cx) {
+                computers = computers.child(rule(computer));
+            }
+            for (space, machine) in &others {
+                computers = computers.child(rule(self.machine_row(space, machine, when, cx)));
+            }
+            let mut gaps = false;
+            for space in spaces {
+                if let Some(gap) = space.gap(Part::Machines) {
+                    gaps = true;
+                    computers = computers.child(rule(
+                        v_flex()
+                            .px_4()
+                            .pt_3()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(space.name.clone()),
                             )
-                        }));
+                            .child(gap_line(&gap, "machines", &space.name, cx)),
+                    ));
                 }
-                if self.worker_code_pending {
-                    form = form.child(meta("Creating a worker code…", cx));
-                }
-                if let Some(error) = &self.worker_code_error {
-                    form = form.child(meta(error.clone(), cx).text_color(cx.theme().danger));
-                }
-                if let Some((project_id, title, code)) = &self.worker_code
-                    && code.space == space.name
-                {
-                    if code.expires_at <= when.now {
-                        form = form.child(meta(
-                            "Worker code expired. Close setup and open it again for a new code.",
-                            cx,
-                        ));
-                    } else {
-                        let secret = code.code.clone();
-                        let namespace = secret.split('-').nth(1).unwrap_or_default();
-                        let scope =
-                            project_id.map_or_else(|| "pool".to_owned(), |id| id.to_string());
-                        let hub_short = namespace.chars().take(8).collect::<String>();
-                        let invitation = code.expires_at.as_millis();
-                        let command = format!(
-                            "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{scope}-{invitation} worker-join"
-                        );
-                        let copy_action = |id: &'static str, label, value: String| {
-                            button(format!("copy-worker-{id}-{}", space.name))
-                                .small()
-                                .outline()
-                                .label(if self.worker_copied == Some(id) {
-                                    "Copied"
-                                } else {
-                                    label
-                                })
-                                .accessibility_label(label)
-                                .tab_stop(true)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                                    this.worker_copied = Some(id);
-                                    cx.notify();
-                                }))
-                        };
-                        form = form.child(
-                            card(cx)
-                                .gap_2()
-                                .child(section(format!("Worker code for {title}")))
-                                .child(meta("1. On the other computer, run this in a terminal with threadlane-hub installed.", cx))
-                                .child(div().whitespace_normal().font_family(cx.theme().mono_font_family.clone())
-                                    .child(command.clone()))
-                                .child(copy_action("command", "Copy command", command))
-                                .child(meta("2. Paste the worker code at the prompt. Leave the terminal running.", cx))
-                                .child(copy_action("code", "Copy worker code", secret))
-                                .child(meta("3. Look for the worker in this space’s machine list. Select Refresh if it has not appeared yet.", cx))
-                                .child(meta(format!("One-time code · expires at {}", when.time(code.expires_at)), cx)),
-                        );
-                    }
-                }
-                part = part.child(form);
             }
-            if let Some(gap) = machine_gap {
-                part = part.child(gap_line(&gap, "machines", &space.name, cx).px_4().py_3());
-            } else if space.machines.is_empty() {
-                part = part.child(meta(EmptyRegion::Machines.sentence(), cx).px_4().py_3());
-            }
-            for machine in &space.machines {
-                let open = Screen::Machine {
-                    space: space.name.clone(),
-                    machine: machine.id,
-                };
-                let remove = if machine.app_paired && machine.status != MachineStatus::Revoked {
-                    let action = Consequence::RevokeWorker(
-                        space.name.clone(),
-                        machine.id,
-                        machine.name.clone(),
-                    );
-                    Some(
-                        button(format!("remove-worker-{}-{}", space.name, machine.id))
-                            .small()
-                            .ghost()
-                            .label("Remove paired machine…")
-                            .tab_stop(true)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_action(action.clone(), window, cx)
-                            })),
+            if others.is_empty() && !gaps {
+                computers = computers.child(rule(
+                    meta(
+                        if local.is_empty() {
+                            EmptyRegion::Machines.sentence()
+                        } else {
+                            "No other computers yet. Add a worker to run tasks somewhere besides this computer."
+                        },
+                        cx,
                     )
-                } else {
-                    None
-                };
-                let task_limit = if machine.max_parallel > 0 {
-                    format!("Task limit {}", machine.max_parallel)
-                } else {
-                    "Task limit".to_owned()
-                };
-                let last_seen = machine
-                    .last_seen
-                    .filter(|_| machine.status == MachineStatus::Offline)
-                    .map(|seen| format!("Last seen {}", when.moment(seen)));
-                let role = if machine.is_hub {
-                    if space.is_local_machine(machine) {
-                        "Hub on this computer"
-                    } else {
-                        "Hub"
-                    }
-                } else {
-                    "Worker"
-                };
-                let platform = machine.capabilities.get("os").and_then(|os| os.as_str());
-                let usage = self.state.machine_usage(&space.name, machine.id, when);
-                let usage = (!usage.is_empty()).then(|| {
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_x_3()
-                        .gap_y_1()
-                        .pl(rems(2.25))
-                        .children(usage.into_iter().map(|usage| usage_line(usage, cx)))
-                });
-                let hint = login_hint(machine);
-                part = part.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_x_4()
-                        .gap_y_2()
-                        .px_4()
-                        .py_3()
-                        .border_t_1()
-                        .border_color(border)
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .flex_basis(rems(10.))
-                                .min_w_0()
-                                .gap_3()
-                                .child(
-                                    Icon::new(AppIcon::Monitor)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .flex_none(),
-                                )
-                                .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .whitespace_normal()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(machine.name.clone()),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_wrap()
-                                                .gap_x_2()
-                                                .child(meta(role, cx))
-                                                .children(
-                                                    platform.map(|os| meta(os.to_owned(), cx)),
-                                                )
-                                                .children(last_seen.map(|seen| meta(seen, cx))),
-                                        )
-                                        .children(hint.map(|hint| {
-                                            meta(hint, cx)
-                                                .whitespace_normal()
-                                                .text_color(cx.theme().warning)
-                                        })),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(status_badge(
-                                    machine.status.to_string(),
-                                    machine.status.into(),
-                                    cx,
-                                ))
-                                .child(meta(
-                                    running_tasks_label(space.machine_running_tasks(machine)),
-                                    cx,
-                                ))
-                                .children(remove)
-                                .child(
-                                    button(format!("machine-{}-{}", space.name, machine.id))
-                                        .small()
-                                        .outline()
-                                        .label(task_limit.clone())
-                                        .child(Icon::new(AppIcon::ChevronRight).size_4())
-                                        .tooltip("View machine details")
-                                        .accessibility_label(format!(
-                                            "View details for {} in {}. {role}, {}. {task_limit}.",
-                                            machine.name, space.name, machine.status,
-                                        ))
-                                        .tab_stop(true)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.go(open.clone(), cx)
-                                        })),
-                                ),
-                        )
-                        .children(usage),
-                );
+                    .whitespace_normal()
+                    .px_4()
+                    .py_3(),
+                ));
             }
-
-            if !space.accounts.is_empty() {
-                part = part.child(
-                    v_flex()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(border)
-                        .p_4()
-                        .child(section("Model accounts"))
-                        .children(space.accounts.iter().map(|account| {
-                            let limit = account
-                                .cooldown_until
-                                .filter(|until| *until > when.now)
-                                .map_or_else(
-                                    || "Available".to_owned(),
-                                    |until| format!("Limit reached until {}", when.moment(until)),
-                                );
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(account.label.clone())
-                                .child(meta(account.backend.to_string(), cx))
-                                .child(meta(limit, cx))
-                        })),
-                );
+            screen = screen.child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child(section("Computers"))
+                            .child(self.add_worker_button(cx)),
+                    )
+                    .child(computers),
+            );
+            let logins = self.state.logins(when);
+            if !logins.is_empty() {
+                screen = screen.child(Self::logins(&logins, spaces.len() > 1, when, cx));
             }
-
-            screen = screen.child(part);
         }
         v_flex()
             .flex_1()
@@ -705,5 +734,313 @@ impl Desktop {
                     .child(screen.mx_auto()),
             )
             .into_any_element()
+    }
+
+    /// Opens worker setup: straight away with one space, after picking the
+    /// space with several. Closes it while open.
+    fn add_worker_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let names: Vec<String> = self
+            .state
+            .spaces()
+            .iter()
+            .map(|space| space.name.clone())
+            .collect();
+        let base = button("add-worker")
+            .outline()
+            .small()
+            .disabled(self.worker_code_pending)
+            .tab_stop(true);
+        if let Some(open) = self
+            .enroll_space
+            .clone()
+            .filter(|open| names.contains(open))
+        {
+            return base
+                .icon(AppIcon::X)
+                .label("Close setup")
+                .accessibility_label(format!("Close worker setup for {open}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_worker_setup(open.clone(), cx);
+                }))
+                .into_any_element();
+        }
+        let base = base.icon(AppIcon::Plus).label("Add worker");
+        if let [only] = names.as_slice() {
+            let only = only.clone();
+            return base
+                .accessibility_label(format!("Add worker to {only}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_worker_setup(only.clone(), cx);
+                }))
+                .into_any_element();
+        }
+        let view = cx.entity().downgrade();
+        base.accessibility_label("Add worker to a space")
+            .dropdown_menu(move |mut menu, _, _| {
+                for name in &names {
+                    let name = name.clone();
+                    menu = menu.item(menu_item(
+                        &view,
+                        format!("To {name}"),
+                        move |this, _, cx| {
+                            this.toggle_worker_setup(name.clone(), cx);
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// Each model login once: which machine uses it, what is left of its
+    /// plan, and where it is at its limit.
+    fn logins(logins: &[Login], several_spaces: bool, when: &When, cx: &App) -> Div {
+        let border = cx.theme().border;
+        let rows = logins.iter().enumerate().map(|(index, login)| {
+            let on = if login.machines.is_empty() {
+                "Not logged in on any machine".to_owned()
+            } else {
+                format!("On {}", login.machines.join(", "))
+            };
+            // A fresh reading needs no date; an old one says how old.
+            let detail = match &login.read {
+                Some(read) if login.stale => format!("{on} · usage read {read}"),
+                _ => on,
+            };
+            // One badge per deadline; it names its spaces when only some of
+            // the spaces that use the login are at their limit there.
+            let mut deadlines: Vec<(Timestamp, Vec<&str>)> = Vec::new();
+            for (space, until) in &login.limited {
+                match deadlines.iter_mut().find(|(at, _)| at == until) {
+                    Some((_, spaces)) => spaces.push(space),
+                    None => deadlines.push((*until, vec![space])),
+                }
+            }
+            let name_spaces = several_spaces && login.spaces.len() > 1;
+            let limits = deadlines.into_iter().map(|(until, spaces)| {
+                let at = format!("Limit reached until {}", when.moment(until));
+                if name_spaces && spaces.len() < login.spaces.len() {
+                    format!("{at} in {}", spaces.join(", "))
+                } else {
+                    at
+                }
+            });
+            let color = if login.stale {
+                cx.theme().muted_foreground
+            } else {
+                login
+                    .left
+                    .map_or(cx.theme().muted_foreground, |left| left_color(left, cx))
+            };
+            h_flex()
+                .flex_wrap()
+                .gap_x_4()
+                .gap_y_2()
+                .px_4()
+                .py_3()
+                .when(index > 0, |row| row.border_t_1().border_color(border))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .flex_basis(rems(14.))
+                        .min_w_0()
+                        .gap_3()
+                        .child(Icon::new(ProviderIcon(login.backend)).flex_none())
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(XXS)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(login.label.clone()),
+                                )
+                                .child(meta(detail, cx).whitespace_normal()),
+                        ),
+                )
+                .children(limits.map(|limit| status_badge(limit, Status::Waiting, cx)))
+                .children(login.left.map(|left| {
+                    h_flex()
+                        .flex_none()
+                        .gap_3()
+                        .child(
+                            Progress::new(SharedString::from(format!("login-{index}")))
+                                .value(f32::from(left))
+                                .color(color)
+                                .w(USAGE_BAR_WIDTH)
+                                .accessibility_label(format!(
+                                    "{} {}: {left}% left",
+                                    login.provider, login.label
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w(rems(4.5))
+                                .justify_end()
+                                .gap(XS)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_features(TABULAR.clone())
+                                .children(login.stale.then(|| {
+                                    Icon::new(AppIcon::CircleAlert)
+                                        .size_3()
+                                        .text_color(cx.theme().warning)
+                                }))
+                                .child(format!("{left}% left")),
+                        )
+                }))
+        });
+        v_flex().gap_3().child(section("Model accounts")).child(
+            v_flex()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().group_box)
+                .children(rows),
+        )
+    }
+
+    /// The steps and one-time code for joining another computer to `space`.
+    fn worker_setup(&self, space: &Space, when: &When, cx: &mut Context<Self>) -> Div {
+        let mut form = v_flex()
+            .gap_2()
+            .p_4()
+            .child(section(format!("Set up a worker for {}", space.name)))
+            .child(meta("A worker is another computer that runs tasks for this space. By default it can run tasks for all projects.", cx));
+        let mut projects = h_flex().gap_2().flex_wrap();
+        let mut has_projects = false;
+        for project in space.projects.iter().filter(|p| !p.archived) {
+            has_projects = true;
+            let name = space.name.clone();
+            let project_name = project.name.clone();
+            let project_id = project.id;
+            projects = projects.child(
+                button(format!("worker-project-{name}-{project_id}"))
+                    .small()
+                    .outline()
+                    .label(project_name.clone())
+                    .accessibility_label(format!("Create worker code for {project_name}"))
+                    .disabled(self.worker_code_pending)
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.issue_worker_code(
+                            name.clone(),
+                            Some(project_id),
+                            project_name.clone(),
+                            cx,
+                        );
+                    })),
+            );
+        }
+        if has_projects {
+            form = form
+                .child(
+                    button(format!("worker-options-{}", space.name))
+                        .ghost()
+                        .small()
+                        .self_start()
+                        .tab_stop(true)
+                        .label(if self.worker_project_options {
+                            "Hide project options"
+                        } else {
+                            "Limit to one project…"
+                        })
+                        .disabled(self.worker_code_pending)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.worker_project_options = !this.worker_project_options;
+                            cx.notify();
+                        })),
+                )
+                .children(self.worker_project_options.then(|| {
+                    let name = space.name.clone();
+                    v_flex().gap(XS).child(projects).child(
+                        button(format!("worker-all-{name}"))
+                            .ghost()
+                            .small()
+                            .self_start()
+                            .tab_stop(true)
+                            .label("Use all projects")
+                            .disabled(self.worker_code_pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.issue_worker_code(
+                                    name.clone(),
+                                    None,
+                                    "all projects".into(),
+                                    cx,
+                                );
+                            })),
+                    )
+                }));
+        }
+        if self.worker_code_pending {
+            form = form.child(meta("Creating a worker code…", cx));
+        }
+        if let Some(error) = &self.worker_code_error {
+            form = form.child(meta(error.clone(), cx).text_color(cx.theme().danger));
+        }
+        if let Some((project_id, title, code)) = &self.worker_code
+            && code.space == space.name
+        {
+            if code.expires_at <= when.now {
+                form = form.child(meta(
+                    "Worker code expired. Close setup and open it again for a new code.",
+                    cx,
+                ));
+            } else {
+                let secret = code.code.clone();
+                let namespace = secret.split('-').nth(1).unwrap_or_default();
+                let scope = project_id.map_or_else(|| "pool".to_owned(), |id| id.to_string());
+                let hub_short = namespace.chars().take(8).collect::<String>();
+                let invitation = code.expires_at.as_millis();
+                let command = format!(
+                    "threadlane-hub --data-dir ~/.local/share/threadlane/worker-{hub_short}-{scope}-{invitation} worker-join"
+                );
+                let copy_action = |id: &'static str, label, value: String| {
+                    button(format!("copy-worker-{id}-{}", space.name))
+                        .small()
+                        .outline()
+                        .label(if self.worker_copied == Some(id) {
+                            "Copied"
+                        } else {
+                            label
+                        })
+                        .accessibility_label(label)
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                            this.worker_copied = Some(id);
+                            cx.notify();
+                        }))
+                };
+                form = form.child(
+                    card(cx)
+                        .gap_2()
+                        .child(section(format!("Worker code for {title}")))
+                        .child(meta("1. On the other computer, run this in a terminal with threadlane-hub installed.", cx))
+                        .child(div().whitespace_normal().font_family(cx.theme().mono_font_family.clone())
+                            .child(command.clone()))
+                        .child(copy_action("command", "Copy command", command))
+                        .child(meta("2. Paste the worker code at the prompt. Leave the terminal running.", cx))
+                        .child(copy_action("code", "Copy worker code", secret))
+                        .child(meta("3. Look for the worker in this space’s machine list. Select Refresh if it has not appeared yet.", cx))
+                        .child(meta(format!("One-time code · expires at {}", when.time(code.expires_at)), cx)),
+                );
+            }
+        }
+        form
+    }
+
+    fn toggle_worker_setup(&mut self, name: String, cx: &mut Context<Self>) {
+        self.enroll_space = (self.enroll_space.as_ref() != Some(&name)).then(|| name.clone());
+        self.worker_code = None;
+        self.worker_code_error = None;
+        self.worker_copied = None;
+        self.worker_project_options = false;
+        if self.enroll_space.is_some() {
+            self.issue_worker_code(name, None, "all projects".into(), cx);
+        }
+        cx.notify();
     }
 }

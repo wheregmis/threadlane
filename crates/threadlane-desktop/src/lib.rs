@@ -88,7 +88,7 @@ pub use graph::{
 };
 pub use live::{DRAFT_LINGER, LIVE_BACKOFF, LIVE_RETRY_UNSUPPORTED, LIVE_WAIT, LiveNext};
 pub use machines::{
-    MachineDetail, MachineHistory, MachineRow, MachineRun, MachineUsage, ProviderUsage,
+    Login, MachineDetail, MachineHistory, MachineRow, MachineRun, MachineUsage, ProviderUsage,
     USAGE_STALE_AFTER, UsageSource, load_machine_history, login_hint, machine_row, provider_name,
     usage_age, usage_is_stale,
 };

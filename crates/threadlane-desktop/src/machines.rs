@@ -55,6 +55,23 @@ impl Space {
         }
         Some(count)
     }
+
+    /// Whether the hub takes a new task limit for `machine` now.
+    #[must_use]
+    pub fn limit_writable(&self, machine: &Machine) -> bool {
+        self.reach == Reach::Reachable
+            && self.gap(Part::Machines).is_none()
+            && machine.status != MachineStatus::Revoked
+            && machine.max_parallel > 0
+    }
+
+    /// The machines this space lists under its own name: all but this
+    /// computer's hub, which the screen shows once for every space it serves.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines
+            .iter()
+            .filter(|machine| !self.is_local_machine(machine))
+    }
 }
 
 /// A usage reading older than this is marked stale. Runners read their
@@ -281,6 +298,185 @@ fn account_machines(space: &Space, kind: BackendKind, key: &str) -> Vec<(Machine
         .collect()
 }
 
+/// The machine a stand-in [`account_label`] names, `1` for
+/// `claude@machine-1`; `None` for a label the CLI reported.
+fn fallback_machine(kind: BackendKind, label: &str) -> Option<MachineId> {
+    label
+        .strip_prefix(&format!("{kind}@machine-"))?
+        .parse()
+        .ok()
+        .map(MachineId)
+}
+
+/// One model login as the machines screen lists it: once, however many
+/// spaces use it, with its usage and where it is at its limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub backend: BackendKind,
+    /// `Claude`.
+    pub provider: &'static str,
+    /// `me@example.com`, or `claude@machine-1` when the CLI names none.
+    pub label: String,
+    /// The machines logged in to it, this computer's hub as `this computer`.
+    pub machines: Vec<String>,
+    /// What is left of its tightest window, when a machine has read it.
+    pub left: Option<u8>,
+    /// How old that reading is: `3 min ago`, `stale, 30 min ago`.
+    pub read: Option<String>,
+    /// Whether the reading is too old to trust.
+    pub stale: bool,
+    /// The spaces that use it.
+    pub spaces: Vec<String>,
+    /// The spaces where it is at its limit now, and until when.
+    pub limited: Vec<(String, Timestamp)>,
+    /// The machines by identity: this computer, or a machine of one space.
+    /// Names are not identities across hubs.
+    holders: Vec<String>,
+    /// For a stand-in label, the machine it names, by the same identity:
+    /// `codex@machine-1` of two hubs is two logins unless both are this
+    /// computer.
+    owner: Option<String>,
+}
+
+impl AppState {
+    /// Every model login the paired spaces use, each once: spaces on hubs
+    /// of one computer share its logins, so they would otherwise repeat.
+    #[must_use]
+    pub fn logins(&self, when: &When) -> Vec<Login> {
+        let mut logins: Vec<Login> = Vec::new();
+        let mut at_of: Vec<Option<Timestamp>> = Vec::new();
+        for space in &self.spaces {
+            let usage = space_usage(space);
+            // A login shows once a machine is logged in to it, before it has
+            // a reading or an account record.
+            let probed = space
+                .machines
+                .iter()
+                .filter(|machine| machine.status != MachineStatus::Revoked)
+                .flat_map(|machine| {
+                    BackendKind::ALL.iter().filter_map(|kind| {
+                        let probe = serde_json::from_value::<Probe>(
+                            machine.backends[kind.as_str()].clone(),
+                        )
+                        .ok()
+                        .filter(Probe::usable)?;
+                        Some((
+                            *kind,
+                            account_label(*kind, probe.account_label.as_deref(), machine.id),
+                        ))
+                    })
+                })
+                .collect::<Vec<_>>();
+            let labels = usage
+                .iter()
+                .map(|usage| (usage.backend, usage.key.clone()))
+                .chain(
+                    space
+                        .accounts
+                        .iter()
+                        .map(|account| (account.backend, account.label.clone())),
+                )
+                .chain(probed);
+            for (backend, label) in labels {
+                let mut machines = Vec::new();
+                let mut holders = Vec::new();
+                for (id, name) in account_machines(space, backend, &label) {
+                    let local = space
+                        .machines
+                        .iter()
+                        .any(|machine| machine.id == id && space.is_local_machine(machine));
+                    if local {
+                        machines.push("this computer".to_owned());
+                        holders.push("this computer".to_owned());
+                    } else {
+                        machines.push(name);
+                        holders.push(format!("{}/{id}", space.name));
+                    }
+                }
+                // A label the CLI reported names one account wherever it is
+                // used; a stand-in label names a machine of one hub, so it
+                // is the same login only for the same machine.
+                let owner = fallback_machine(backend, &label).map(|id| {
+                    let local = space
+                        .machines
+                        .iter()
+                        .any(|machine| machine.id == id && space.is_local_machine(machine));
+                    if local {
+                        "this computer".to_owned()
+                    } else {
+                        format!("{}/{id}", space.name)
+                    }
+                });
+                let index = match logins.iter().position(|login| {
+                    login.backend == backend && login.label == label && login.owner == owner
+                }) {
+                    Some(index) => {
+                        let login = &mut logins[index];
+                        for (machine, holder) in machines.into_iter().zip(holders) {
+                            if !login.holders.contains(&holder) {
+                                login.holders.push(holder);
+                                login.machines.push(machine);
+                            }
+                        }
+                        index
+                    }
+                    None => {
+                        logins.push(Login {
+                            backend,
+                            provider: provider_name(backend),
+                            label: label.clone(),
+                            machines,
+                            left: None,
+                            read: None,
+                            stale: false,
+                            spaces: Vec::new(),
+                            limited: Vec::new(),
+                            holders,
+                            owner,
+                        });
+                        at_of.push(None);
+                        logins.len() - 1
+                    }
+                };
+                let login = &mut logins[index];
+                if !login.spaces.contains(&space.name) {
+                    login.spaces.push(space.name.clone());
+                }
+                if let Some(reading) = usage
+                    .iter()
+                    .find(|usage| usage.backend == backend && usage.key == label)
+                    && (login.left.is_none() || reading.reported_at > at_of[index])
+                {
+                    login.left = Some(reading.left_percent());
+                    at_of[index] = reading.reported_at;
+                }
+                if let Some(until) = space
+                    .accounts
+                    .iter()
+                    .find(|account| account.backend == backend && account.label == label)
+                    .and_then(|account| account.cooldown_until)
+                    .filter(|until| *until > when.now)
+                    && !login.limited.iter().any(|(name, _)| *name == space.name)
+                {
+                    login.limited.push((space.name.clone(), until));
+                }
+            }
+        }
+        for (login, at) in logins.iter_mut().zip(at_of) {
+            if login.left.is_some() {
+                login.stale = usage_is_stale(at, when);
+                let age = usage_age(at, when);
+                login.read = Some(if login.stale {
+                    format!("stale, {age}")
+                } else {
+                    age
+                });
+            }
+        }
+        logins
+    }
+}
+
 /// One machine of one space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineRow {
@@ -427,6 +623,22 @@ impl AppState {
             }
         }
         total
+    }
+
+    /// This computer's hub in each space that reaches it over a local
+    /// socket, in space order: one computer, however many spaces it serves.
+    #[must_use]
+    pub fn local_hub(&self) -> Vec<(&Space, &Machine)> {
+        self.spaces
+            .iter()
+            .flat_map(|space| {
+                space
+                    .machines
+                    .iter()
+                    .filter(|machine| space.is_local_machine(machine))
+                    .map(move |machine| (space, machine))
+            })
+            .collect()
     }
 
     /// Applies a limit confirmed by the hub while the rest of the snapshot refreshes.
@@ -733,10 +945,7 @@ impl AppState {
                 .unwrap_or(machine.max_parallel),
             running_tasks: space.machine_running_tasks(machine),
             local: space.is_local_machine(machine),
-            limit_writable: space.reach == Reach::Reachable
-                && space.gap(Part::Machines).is_none()
-                && machine.status != MachineStatus::Revoked
-                && machine.max_parallel > 0,
+            limit_writable: space.limit_writable(machine),
             report: machine_row(machine, when),
             status: machine.status,
             platform: (!platform.is_empty()).then(|| platform.join(" · ")),
