@@ -385,7 +385,9 @@ threadlane routine cancel 3                              # for good
 local to `--zone`, this computer's time zone by default. `pause` and `cancel`
 work on follow-ups too.
 
-In the desktop app, open a project's **Routines** to run an active or paused
+In the desktop app, the new routine form shows the next three runs in the
+routine's time zone before you create it.
+Open a project's **Routines** to run an active or paused
 routine once. **Run history** shows when each occurrence started, its outcome,
 and any reply or delegated tasks. A manual run keeps the original cadence.
 In the space sidebar, **Routines → Agenda** shows recent and upcoming runs,

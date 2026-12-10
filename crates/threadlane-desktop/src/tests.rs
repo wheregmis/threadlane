@@ -3096,6 +3096,65 @@ fn the_new_routine_form_makes_each_cadence_and_says_what_is_wrong() {
 }
 
 #[test]
+fn the_routine_preview_shows_three_runs_in_the_routines_zone_or_why_not() {
+    let at = |text| parse_iso_utc(text).expect("a time");
+    let text = |at, zone| RoutineText {
+        every: "90",
+        at,
+        day: "31",
+        zone,
+    };
+    let mut form = RoutineForm {
+        cadence: Cadence::Daily,
+        ..RoutineForm::default()
+    };
+    // Clocks go forward on 8 March: 02:30 does not exist, so it runs at the jump.
+    assert_eq!(
+        form.preview(
+            text("02:30", "America/New_York"),
+            at("2026-03-07T06:00:00Z")
+        ),
+        Ok(vec![
+            "Sat Mar 07, 2026 02:30 EST".to_owned(),
+            "Sun Mar 08, 2026 03:00 EDT".to_owned(),
+            "Mon Mar 09, 2026 02:30 EDT".to_owned(),
+        ])
+    );
+    // They go back on 1 November: 01:30 happens twice and runs at the first.
+    assert_eq!(
+        form.preview(
+            text("01:30", "America/New_York"),
+            at("2026-10-31T04:00:00Z")
+        ),
+        Ok(vec![
+            "Sat Oct 31, 2026 01:30 EDT".to_owned(),
+            "Sun Nov 01, 2026 01:30 EDT".to_owned(),
+            "Mon Nov 02, 2026 01:30 EST".to_owned(),
+        ])
+    );
+    for (time, zone, why) in [
+        ("", "UTC", "is not a time like 08:30"),
+        ("25:00", "UTC", "is not a time of day"),
+        ("09:00", "", "needs a time zone"),
+        ("09:00", "Mars/Olympus", "is not a time zone"),
+    ] {
+        let refused = form.preview(text(time, zone), when().now).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    // The hub refuses an unknown zone for an interval too.
+    form.cadence = Cadence::Every;
+    assert!(form.preview(text("", "Mars/Olympus"), when().now).is_err());
+    assert_eq!(
+        form.preview(text("", "UTC"), at("2026-01-01T00:00:00Z")),
+        Ok(vec![
+            "Thu Jan 01, 2026 01:30 UTC".to_owned(),
+            "Thu Jan 01, 2026 03:00 UTC".to_owned(),
+            "Thu Jan 01, 2026 04:30 UTC".to_owned(),
+        ])
+    );
+}
+
+#[test]
 fn every_tab_is_selected_where_it_is_shown() {
     let labels = Tab::ALL.map(Tab::label);
     for tab in Tab::ALL {

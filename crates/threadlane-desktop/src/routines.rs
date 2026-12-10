@@ -9,6 +9,7 @@ use threadlane_core::ids::{LaneId, TimerId};
 use threadlane_core::model::{
     Recurrence, Rule, Timer, TimerCategory, TimerCreator, TimerStatus, Weekday,
 };
+use threadlane_core::recurrence::{upcoming, zone};
 use threadlane_core::time::Timestamp;
 
 use crate::{Answer, AppState, Gap, Part, When, count_form, gap_in, take};
@@ -180,6 +181,28 @@ impl RoutineForm {
         };
         recurrence.check()?;
         Ok(recurrence)
+    }
+
+    /// The first three occurrences if the routine were created at `now`, in
+    /// the routine's own zone: `Sun Mar 08, 2026 03:00 EDT`.
+    ///
+    /// # Errors
+    ///
+    /// Why there are none to show, in a sentence.
+    pub fn preview(&self, text: RoutineText<'_>, now: Timestamp) -> Result<Vec<String>, String> {
+        let recurrence = self.recurrence(text)?;
+        let zone = zone(&recurrence.zone)?;
+        upcoming(&recurrence, now, 3)?
+            .into_iter()
+            .map(|at| {
+                let at = jiff::Timestamp::from_millisecond(at.as_millis())
+                    .map_err(|_| "that interval is too long".to_owned())?;
+                Ok(at
+                    .to_zoned_datetime(zone.clone())
+                    .strftime("%a %b %d, %Y %H:%M %Z")
+                    .to_string())
+            })
+            .collect()
     }
 
     /// Picks `day`, or drops it if picked.

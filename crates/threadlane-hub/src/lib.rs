@@ -33,7 +33,6 @@ mod pairing;
 mod placement;
 mod proposal;
 mod publish;
-mod recurrence;
 pub mod remote_runner;
 mod review;
 mod review_notes;
