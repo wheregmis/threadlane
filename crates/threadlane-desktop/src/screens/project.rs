@@ -579,6 +579,13 @@ impl Desktop {
                             .mx_auto(),
                     ),
                 )
+                .children(self.reference_row(space, project, cx).map(|row| {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .pr(SCROLLBAR_GUTTER)
+                        .child(row.w_full().max_w(READING_WIDTH).mx_auto())
+                }))
                 .child(self.conversation_tab(space, project, when, false, window, cx))
                 .into_any_element();
         }
@@ -5275,7 +5282,7 @@ mod lead_presence_ui_tests {
         let project = |id, name: &str, archived, reference_links| ProjectSummary {
             id: ProjectId(id),
             name: name.to_owned(),
-            is_general: false,
+            is_general: name == "General",
             paused: false,
             mode_ceiling: None,
             archived,
@@ -5287,6 +5294,7 @@ mod lead_presence_ui_tests {
         };
         let mut state = AppState::paired(["work"]);
         state.project_created("work", project(3, "site", false, vec![runbook.clone()]));
+        state.project_created("work", project(2, "General", false, vec![runbook.clone()]));
         state.project_created("work", project(4, "other", false, Vec::new()));
         state.project_created("work", project(5, "old", true, vec![runbook.clone()]));
         let screen = |project: &str, tab| crate::Screen::Project {
@@ -5326,6 +5334,11 @@ mod lead_presence_ui_tests {
         assert_eq!(
             found(screen("other", crate::Tab::Tasks), ids),
             [false, false, false, false]
+        );
+        // General's conversation is the space's Chat page, with its own header.
+        assert_eq!(
+            found(screen("General", crate::Tab::Conversation), ids),
+            [true, false, false, false]
         );
         // An archived project lists its links and offers no new one.
         assert_eq!(

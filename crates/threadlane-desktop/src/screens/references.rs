@@ -298,6 +298,8 @@ impl Desktop {
                             "{done}. Tasks that start from now on use the new list."
                         )));
                         this.state.project_updated(&form.space, project);
+                        // A refresh under way may have read the old list.
+                        this.refresh(cx);
                     }
                     Err(error) => {
                         this.state.report(Activity::Failed(describe(&error)));

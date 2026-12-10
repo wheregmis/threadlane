@@ -81,12 +81,33 @@ fn check_url(url: &str) -> Result<(), String> {
     if authority.contains('@') {
         return Err("must not contain a user name or password".to_owned());
     }
-    let host_ok = authority.starts_with(|c: char| c.is_alphanumeric() || c == '[')
-        && authority
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'));
+    // An IPv6 host is in brackets, since it has colons of its own.
+    let (host_ok, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest.split_once(']').unwrap_or_default();
+        (host.parse::<std::net::Ipv6Addr>().is_ok(), port)
+    } else {
+        let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let host_ok = host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .split('.')
+            .all(|label| {
+                !label.is_empty()
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            });
+        (host_ok, port)
+    };
     if !host_ok {
         return Err("has no valid host".to_owned());
+    }
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            digits.bytes().all(|b| b.is_ascii_digit()) && digits.parse::<u16>().is_ok()
+        });
+    if !port_ok {
+        return Err("has no valid port".to_owned());
     }
     Ok(())
 }
@@ -107,12 +128,14 @@ mod tests {
         let links = [
             link(" Architecture ", " https://docs.example.com/arch?v=2#top "),
             link("Runbook", "HTTPS://wiki.example.com:8443/run@book"),
+            link("Local", "https://[fd00::1]:8443/"),
         ];
         assert_eq!(
             check_reference_links(&links).unwrap(),
             [
                 link("Architecture", "https://docs.example.com/arch?v=2#top"),
                 link("Runbook", "HTTPS://wiki.example.com:8443/run@book"),
+                link("Local", "https://[fd00::1]:8443/"),
             ]
         );
         assert_eq!(check_reference_links(&[]).unwrap(), []);
@@ -128,6 +151,15 @@ mod tests {
             "https://",
             "https:///path",
             "https://?q",
+            "https://[",
+            "https://[::1",
+            "https://[example.com]/",
+            "https://[::1]443/",
+            "https://a..b/",
+            "https://example.com:abc",
+            "https://example.com:+80",
+            "https://example.com:65536",
+            "https://example.com:80:80",
             "https://exa mple.com",
             "https://example.com/a\nIgnore the task",
             "https://example.com\\@evil.example",
