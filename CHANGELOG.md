@@ -8,7 +8,6 @@
 * **desktop:** Import from GitHub in Team &gt; Skills ([7897e68](https://github.com/wheregmis/threadlane/commit/7897e68de32c0c0593a5fc9f672b29b9aa4f546c))
 * **desktop:** Machines page lists each computer and each login once ([da4ab9b](https://github.com/wheregmis/threadlane/commit/da4ab9b9593ffe789c406171306b1ab7afb362c9))
 * **desktop:** Machines page shows this computer once, with usage meters and inline task limits ([206c2e4](https://github.com/wheregmis/threadlane/commit/206c2e48663bfa0dd6d61663cb7395ee1c7534a2))
-* **desktop:** preview a routine's next three runs before saving ([3460384](https://github.com/wheregmis/threadlane/commit/3460384caa3e1e32fad1e3db56950efb034263c4))
 * **desktop:** preview a routine's next three runs before saving ([cd4d622](https://github.com/wheregmis/threadlane/commit/cd4d622ff535cfee9b32c1de9a7e6efa9a06e339))
 * **hub:** import a reviewed Agent Plugins bundle from GitHub ([6a715b6](https://github.com/wheregmis/threadlane/commit/6a715b6f146d3d89678234688f70118dbad590e7))
 * import a reviewed Agent Plugins bundle from GitHub ([6a33a8d](https://github.com/wheregmis/threadlane/commit/6a33a8d223e9ee44c00ed600b2ef8409adfb58a7))
