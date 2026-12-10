@@ -4509,3 +4509,39 @@ async fn a_former_reviewer_s_notes_as_implementer_are_reviewed() {
     let progress = threadlane_core::memory::progress_path(general.id, created.id);
     assert_eq!(paths, ["projects/1/repos/work.md".to_owned(), progress]);
 }
+
+#[tokio::test]
+async fn reference_links_are_kept_per_project_and_replaced_only_when_current() {
+    use threadlane_core::ids::ProjectId;
+    use threadlane_core::reference::ReferenceLink;
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let site = hub
+        .create_project(&NewProject {
+            name: "Site".into(),
+            ..NewProject::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(site.reference_links, []);
+    let links = ["Architecture", "Runbook"].map(|name| ReferenceLink {
+        name: name.into(),
+        url: format!("https://example.com/{name}"),
+    });
+    let set = hub.set_reference_links(site.id, &[], &links).await.unwrap();
+    assert_eq!(set.reference_links, links);
+    assert_eq!(hub.project(site.id).await.unwrap().unwrap(), set);
+    let general = hub.project(general.id).await.unwrap().unwrap();
+    assert_eq!(general.reference_links, []);
+
+    let stale = hub.set_reference_links(site.id, &[], &[]).await;
+    assert!(matches!(stale, Err(StoreError::Conflict(_))), "{stale:?}");
+    let missing = hub.set_reference_links(ProjectId(999), &[], &[]).await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound { .. })),
+        "{missing:?}"
+    );
+    assert_eq!(hub.project(site.id).await.unwrap().unwrap(), set);
+    let cleared = hub.set_reference_links(site.id, &links, &[]).await.unwrap();
+    assert_eq!(cleared.reference_links, []);
+}

@@ -136,6 +136,7 @@ impl HubApi for FakeHub {
                 paused: false,
                 mode_ceiling: None,
                 archived: false,
+                reference_links: Vec::new(),
             },
             ProjectSummary {
                 id: ProjectId(2),
@@ -144,6 +145,7 @@ impl HubApi for FakeHub {
                 paused: true,
                 mode_ceiling: None,
                 archived: false,
+                reference_links: Vec::new(),
             },
         ])
     }
@@ -211,6 +213,7 @@ impl HubApi for FakeHub {
                     paused: false,
                     mode_ceiling: None,
                     archived: false,
+                    reference_links: Vec::new(),
                 },
             },
             OrgRequest::Agents => OrgReply::Agents {
@@ -295,6 +298,7 @@ impl HubApi for FakeHub {
                     paused,
                     mode_ceiling: None,
                     archived: false,
+                    reference_links: Vec::new(),
                 },
             },
             OrgRequest::SetCeiling { mode, .. } if mode > Mode::Assisted => {

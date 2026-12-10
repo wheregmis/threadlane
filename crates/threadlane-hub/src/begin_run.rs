@@ -290,6 +290,12 @@ impl LocalLink {
                 .map(|file| file.content),
             _ => None,
         };
+        let references =
+            if task.is_some() && !dreaming && review.is_none() && plan.new_native_id.is_some() {
+                project.reference_links.as_slice()
+            } else {
+                &[]
+            };
         let decisions = if dreaming {
             Vec::new()
         } else {
@@ -320,6 +326,7 @@ impl LocalLink {
                 project: &project,
                 task: task.as_ref(),
                 progress: progress.as_deref(),
+                references,
                 recent: &recent,
                 decisions: &decisions,
                 events: &events,

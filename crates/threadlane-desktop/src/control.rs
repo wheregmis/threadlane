@@ -8,6 +8,7 @@ use threadlane_core::client::{AgentTemplate, DeletePreview, ProjectSummary, Reco
 use threadlane_core::github::normalize_remote;
 use threadlane_core::ids::TaskId;
 use threadlane_core::model::{Agent, BackendKind, Mode, Repository, Task, TaskStatus};
+use threadlane_core::reference::{ReferenceLink, check_reference_links};
 
 use crate::{AppState, InSpace, Part, When, describe};
 
@@ -276,6 +277,36 @@ pub async fn add_repository(
     core.add_repository(Some(space), Some(project), name, remote, branch)
         .await
         .map_err(|error| describe(&error))
+}
+
+/// `current` with the link `name` at `url` added, or put in place of
+/// `original`.
+///
+/// # Errors
+///
+/// What to tell you: `original` is gone from the list, or why the hub would
+/// refuse the result.
+pub fn edited_references(
+    current: &[ReferenceLink],
+    original: Option<&ReferenceLink>,
+    name: &str,
+    url: &str,
+) -> Result<Vec<ReferenceLink>, String> {
+    let mut links = current.to_vec();
+    let link = ReferenceLink {
+        name: name.to_owned(),
+        url: url.to_owned(),
+    };
+    match original {
+        Some(original) => {
+            *links
+                .iter_mut()
+                .find(|known| *known == original)
+                .ok_or("This reference link was changed or removed elsewhere.")? = link;
+        }
+        None => links.push(link),
+    }
+    check_reference_links(&links)
 }
 
 /// Creates `agent`'s definition in the space `to`, as it is: name, role,
@@ -697,6 +728,14 @@ impl AppState {
     pub fn is_paused(&self, space: &str, project: &str) -> bool {
         self.project_summary(space, project)
             .is_some_and(|summary| summary.paused)
+    }
+
+    /// The project's reference links; none from a hub older than them.
+    #[must_use]
+    pub fn reference_links(&self, space: &str, project: &str) -> &[ReferenceLink] {
+        self.project_summary(space, project)
+            .map(|summary| summary.reference_links.as_slice())
+            .unwrap_or_default()
     }
 
     fn project_summary(&self, space: &str, project: &str) -> Option<&ProjectSummary> {

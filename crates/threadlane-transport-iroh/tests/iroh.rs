@@ -69,6 +69,7 @@ fn general() -> ProjectSummary {
         paused: false,
         mode_ceiling: None,
         archived: false,
+        reference_links: Vec::new(),
     }
 }
 

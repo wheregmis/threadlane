@@ -7,6 +7,7 @@ use threadlane_core::model::{
     Agent, Binding, LaneKind, Mode, NewAgent, NewBinding, NewProject, NewRepository, Project,
     Repository, SpaceSettings,
 };
+use threadlane_core::reference::ReferenceLink;
 use threadlane_core::store::{OrgStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
 use turso::{Connection, Row};
@@ -16,7 +17,7 @@ use crate::db::{exec, query_all, query_one, query_opt};
 use crate::row::{Cols, json_text, params};
 
 const PROJECT_COLUMNS: &str = "p.id, p.name, p.description, p.is_general, p.mode_ceiling,
-     p.max_parallel_tasks, p.paused, l.id, p.archived_at
+     p.max_parallel_tasks, p.paused, l.id, p.archived_at, p.reference_links
      FROM projects p JOIN lanes l ON l.project_id = p.id AND l.kind = 'lead'";
 
 fn decode_project(row: &Row) -> StoreResult<Project> {
@@ -31,6 +32,7 @@ fn decode_project(row: &Row) -> StoreResult<Project> {
         paused: c.bool(6)?,
         lead_lane_id: c.id(7)?,
         archived_at: c.opt_ts(8)?,
+        reference_links: c.de(9)?,
     })
 }
 
@@ -309,6 +311,42 @@ impl OrgStore for HubDb {
             return Err(StoreError::not_found("project", id));
         }
         tx.commit().await
+    }
+
+    async fn set_reference_links(
+        &self,
+        id: ProjectId,
+        expected: &[ReferenceLink],
+        links: &[ReferenceLink],
+    ) -> StoreResult<Project> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        require_active_project(conn, id).await?;
+        let project = query_opt(
+            conn,
+            &format!("SELECT {PROJECT_COLUMNS} WHERE p.id = ?1"),
+            params![id.get()],
+            decode_project,
+        )
+        .await?
+        .ok_or_else(|| StoreError::not_found("project", id))?;
+        if project.reference_links != expected {
+            return Err(StoreError::Conflict(format!(
+                "the reference links of project {:?} changed",
+                project.name
+            )));
+        }
+        exec(
+            conn,
+            "UPDATE projects SET reference_links = ?2 WHERE id = ?1",
+            params![id.get(), json_text(&links)?],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Project {
+            reference_links: links.to_vec(),
+            ..project
+        })
     }
 
     async fn set_project_archived(&self, id: ProjectId, archived: bool) -> StoreResult<Project> {

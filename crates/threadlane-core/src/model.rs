@@ -449,6 +449,9 @@ pub struct Project {
     /// When the project was archived, if it is currently archived.
     #[serde(default)]
     pub archived_at: Option<Timestamp>,
+    /// Named links its new task sessions are told of (#886).
+    #[serde(default)]
+    pub reference_links: Vec<crate::reference::ReferenceLink>,
 }
 
 /// Input for [`crate::store::OrgStore::create_project`].

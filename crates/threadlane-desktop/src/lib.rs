@@ -64,7 +64,7 @@ pub use composer::{
 };
 pub use control::{
     AgentDraft, AgentForm, BACKENDS, Publication, Recorded, RecordedRow, TaskControl, TaskForm,
-    add_repository, can_confirm_deletion, copy_agent, same_remote,
+    add_repository, can_confirm_deletion, copy_agent, edited_references, same_remote,
 };
 pub use conversation::{
     ActedTask, Digest, Line, belongs_in_conversation, follow_latest, made_by_a_run, message_limit,
@@ -520,7 +520,7 @@ pub enum Tab {
     Team,
     /// Its routines and follow-ups.
     Routines,
-    /// Its repositories and machines.
+    /// Its repositories, reference links and machines.
     Setup,
 }
 
@@ -557,7 +557,7 @@ impl Tab {
             Self::Memory => "Memory: notes and progress files",
             Self::Team => "Team: agents and permissions",
             Self::Routines => "Routines and follow-ups",
-            Self::Setup => "Setup: repositories and machines",
+            Self::Setup => "Setup: repositories, reference links and machines",
         }
     }
 

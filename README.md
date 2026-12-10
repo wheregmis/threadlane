@@ -411,6 +411,13 @@ OpenCode gets them as `deny` rules on its shell permission for the run.
 Tasks that work in repositories run only on a machine where `gh auth status`
 succeeds; elsewhere they wait, and say why.
 
+A project can also keep up to 10 named HTTPS reference links, such as a design
+spec or a runbook. Add them in the app under **Setup → Repositories, links and
+machines**. They show on the project page, and each task session that starts in
+the project, delegated tasks included, gets the list as optional references.
+Threadlane never opens the links itself and refuses addresses with a user name
+or password in them. An edit does not reach a session that is already going.
+
 Publishing goes through you. A task agent asks with `publish_branch` (push its
 branch) or `open_pull_request` (push it and open a draft pull request); each
 call becomes a decision, shown in the feed as a card, and the task waits on

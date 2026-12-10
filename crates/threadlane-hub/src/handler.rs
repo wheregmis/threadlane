@@ -1032,6 +1032,29 @@ impl HubApi for ClientApi {
                     project: summary(Project { paused, ..project }),
                 })
             }
+            OrgRequest::SetReferenceLinks {
+                project,
+                expected,
+                links,
+            } => {
+                let project = self.project_named(project.as_deref()).await?;
+                let links = threadlane_core::reference::check_reference_links(&links)
+                    .map_err(ApiError::Invalid)?;
+                let project = db
+                    .set_reference_links(project.id, &expected, &links)
+                    .await
+                    .map_err(|error| match error {
+                        StoreError::Conflict(_) => ApiError::Invalid(format!(
+                            "The reference links of {:?} changed since you opened them. \
+                             Check the current list and try again.",
+                            project.name
+                        )),
+                        other => project_error(other),
+                    })?;
+                Ok(OrgReply::Project {
+                    project: summary(project),
+                })
+            }
             OrgRequest::SetCeiling { project, mode } => {
                 let project = self.project_named(project.as_deref()).await?;
                 let space = db.space().await.map_err(api_error)?.mode_ceiling;
@@ -1404,6 +1427,7 @@ fn summary(project: Project) -> ProjectSummary {
         paused: project.paused,
         mode_ceiling: project.mode_ceiling,
         archived: project.archived_at.is_some(),
+        reference_links: project.reference_links,
     }
 }
 
