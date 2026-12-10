@@ -27,7 +27,10 @@
 //! - **Appended instructions**: `-c developer_instructions=...`, added after
 //!   Codex's own.
 //! - **Usage**: the `usage` of `turn.completed`. **Usage limit**: recognised
-//!   from the error text, without a reset time (see `stream.rs`).
+//!   from the error text (see `stream.rs`). Its reset is the one the plan's
+//!   usage shows for the window that is used up, otherwise the time the
+//!   text states, read on this machine's clock; without either, none (see
+//!   `reset.rs`).
 //! - **Ask**: `exec --output-schema` in a read-only sandbox, ephemeral, in a
 //!   temporary directory, ignoring user tool configuration and disabling shell, image, app,
 //!   plugin and multi-agent features. Tool activity invalidates the answer.
@@ -37,6 +40,7 @@
 //! - **Turn cap, mid-run messages**: none; the runner's wall-time limit
 //!   applies.
 
+mod reset;
 mod run;
 mod skills;
 mod stream;

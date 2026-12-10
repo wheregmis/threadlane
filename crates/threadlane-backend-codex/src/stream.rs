@@ -20,8 +20,9 @@ use threadlane_mcp::SERVER_NAME;
 ///
 /// shortcut: recognised from the message text Codex 0.167.0 carries (its
 /// `turn.failed`/`error` lines hold no error code) and never seen in a real
-/// run; the reset time it states is in local display form, so it is not
-/// parsed and the hub's fallback cooldown applies. Upgrade when the exec
+/// run. The reset time it states is in local display form, so the parser
+/// reports none and keeps the text ([`StreamParser::limit_said`]) for the
+/// run to read on this machine's clock (`reset.rs`). Upgrade when the exec
 /// stream carries a code or a reset timestamp.
 const USAGE_LIMIT_TEXT: &[&str] = &["usage limit", "out of credits"];
 
@@ -46,6 +47,8 @@ pub(crate) struct StreamParser {
     last_text: Option<String>,
     /// The last non-fatal `error` line, which a later failure may explain.
     last_error: Option<String>,
+    /// What Codex said when the run ended at a usage limit.
+    limit_said: Option<String>,
     ended: bool,
     ended_by_turn: bool,
 }
@@ -59,6 +62,7 @@ impl StreamParser {
             started: HashSet::new(),
             last_text: None,
             last_error: None,
+            limit_said: None,
             ended: false,
             ended_by_turn: false,
         }
@@ -73,6 +77,12 @@ impl StreamParser {
     /// the process exits on its own.
     pub(crate) fn ended_by_turn(&self) -> bool {
         self.ended_by_turn
+    }
+
+    /// What Codex said, if the run ended at a usage limit: the text that may
+    /// state when the limit resets.
+    pub(crate) fn limit_said(&self) -> Option<&str> {
+        self.limit_said.as_deref()
     }
 
     /// The events one stdout line produces, in order.
@@ -155,17 +165,16 @@ impl StreamParser {
     }
 
     /// A failure as the event the runner acts on.
-    fn failure(&self, error: String) -> BackendEvent {
+    fn failure(&mut self, error: String) -> BackendEvent {
         let lower = error.to_lowercase();
-        let earlier = self
-            .last_error
-            .as_deref()
-            .unwrap_or_default()
-            .to_lowercase();
+        let earlier = self.last_error.as_deref().unwrap_or_default();
+        let earlier_lower = earlier.to_lowercase();
         if USAGE_LIMIT_TEXT
             .iter()
-            .any(|text| lower.contains(text) || earlier.contains(text))
+            .any(|text| lower.contains(text) || earlier_lower.contains(text))
         {
+            // Either may be the one that states the reset.
+            self.limit_said = Some(format!("{error}\n{earlier}"));
             return BackendEvent::UsageLimit { resets_at: None };
         }
         if !self.seen_thread && NO_SESSION_TEXT.iter().any(|text| error.contains(text)) {
@@ -413,6 +422,12 @@ mod tests {
             ],
         );
         assert_eq!(events[1], BackendEvent::UsageLimit { resets_at: None });
+        assert!(
+            parser
+                .limit_said()
+                .unwrap()
+                .contains("try again at 3:45 PM.")
+        );
 
         let mut earlier = StreamParser::new(None);
         let events = feed(
@@ -423,6 +438,12 @@ mod tests {
             ],
         );
         assert_eq!(events, vec![BackendEvent::UsageLimit { resets_at: None }]);
+        assert!(
+            earlier
+                .limit_said()
+                .unwrap()
+                .contains("try again at 3:45 PM.")
+        );
 
         let mut closed = StreamParser::new(None);
         assert_eq!(
