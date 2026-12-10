@@ -1109,6 +1109,16 @@ impl HubApi for ClientApi {
                 self.core.inner.wake.wake(WakeTarget::Runners);
                 Ok(OrgReply::MachineSlotsSet)
             }
+            OrgRequest::SetWorkerPaused { machine, paused } => {
+                let pause = db
+                    .set_worker_paused(machine, paused)
+                    .await
+                    .map_err(api_error)?;
+                // Resumed, the worker may claim what waited. Paused, the hub
+                // takes the unpinned work and says why the rest waits.
+                self.core.inner.wake.wake(WakeTarget::Runners);
+                Ok(OrgReply::WorkerPaused { pause })
+            }
             OrgRequest::SetMaxParallel { .. } => Err(ApiError::Invalid(
                 "Set runner.max_parallel in the machine configuration and restart its runner"
                     .into(),

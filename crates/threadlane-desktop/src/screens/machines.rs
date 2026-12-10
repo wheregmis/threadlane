@@ -14,7 +14,7 @@ use threadlane_core::{
 };
 use threadlane_desktop::{
     Consequence, Destination, EmptyRegion, Login, MachineRun, MachineUsage, Part, Reach, Space,
-    When, count_form, login_hint,
+    When, count_form, is_worker, login_hint, pause_hint, pause_label,
 };
 
 use super::shell::left_color;
@@ -86,7 +86,7 @@ impl Desktop {
                 ),
             )
             .tab_stop(true)
-            .disabled(!writable || self.machine_limit_saving || to.is_none())
+            .disabled(!writable || self.machine_saving || to.is_none())
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(slots) = to {
                     this.set_task_limit(space.clone(), id, slots, cx);
@@ -124,12 +124,43 @@ impl Desktop {
             )
     }
 
-    /// The limit error for one machine, under the row it belongs to.
-    fn limit_error(&self, space: &str, id: MachineId, cx: &App) -> Option<Div> {
-        self.machine_limit_error
+    /// Why the last change to one machine failed, under the row it belongs to.
+    fn change_error(&self, space: &str, id: MachineId, cx: &App) -> Option<Div> {
+        self.machine_error
             .as_ref()
             .filter(|(failed_space, failed_id, _)| failed_space == space && *failed_id == id)
             .map(|(_, _, error)| meta(error.clone(), cx).text_color(cx.theme().danger))
+    }
+
+    /// Pauses new tasks for a worker in this space, or resumes it. `None`
+    /// for machines that cannot be paused.
+    fn pause_button(
+        &self,
+        space: &Space,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        is_worker(machine).then(|| {
+            let pausing = machine.pause.is_none();
+            let (label, icon, action) = if pausing {
+                ("Pause new tasks", AppIcon::Pause, "Pause new tasks on")
+            } else {
+                ("Resume", AppIcon::Play, "Resume new tasks on")
+            };
+            let id = machine.id;
+            let name = space.name.clone();
+            button(format!("pause-worker-{name}-{id}"))
+                .small()
+                .ghost()
+                .icon(icon)
+                .label(label)
+                .accessibility_label(format!("{action} {} in {name}", machine.name))
+                .tab_stop(true)
+                .disabled(!space.pause_writable(machine) || self.machine_saving)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_worker_paused(name.clone(), id, pausing, cx);
+                }))
+        })
     }
 
     fn details_button(space: &str, machine: &Machine, cx: &mut Context<Self>) -> Button {
@@ -212,7 +243,7 @@ impl Desktop {
         }
         for (space, machine) in &memberships {
             block = block.children(
-                self.limit_error(&space.name, machine.id, cx)
+                self.change_error(&space.name, machine.id, cx)
                     .map(|error| error.pl(MACHINE_INSET)),
             );
         }
@@ -275,11 +306,19 @@ impl Desktop {
             }
             (status, _) => Some(capitalized(&status.to_string())),
         };
-        let facts = [Some(role), platform.map(str::to_owned), state]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let pause = machine
+            .pause
+            .filter(|_| machine.status != MachineStatus::Revoked);
+        let facts = [
+            Some(role),
+            platform.map(str::to_owned),
+            state,
+            pause.map(|pause| pause_label(pause).to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
         let active = matches!(
             machine.status,
             MachineStatus::Online | MachineStatus::Draining
@@ -299,7 +338,15 @@ impl Desktop {
                             .flex_basis(rems(14.))
                             .min_w_0()
                             .gap_3()
-                            .child(status_dot(machine.status.into(), cx))
+                            .child(status_dot(
+                                match pause {
+                                    Some(pause) if machine.status == MachineStatus::Online => {
+                                        pause.into()
+                                    }
+                                    _ => machine.status.into(),
+                                },
+                                cx,
+                            ))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -321,10 +368,16 @@ impl Desktop {
                     .child(
                         h_flex()
                             .gap(XXS)
+                            .children(self.pause_button(space, machine, cx))
                             .children(remove)
                             .child(self.machine_controls(space, machine, cx)),
                     ),
             )
+            .children(pause.map(|pause| {
+                meta(pause_hint(pause), cx)
+                    .whitespace_normal()
+                    .pl(MACHINE_INSET)
+            }))
             .children(login_hint(machine).map(|hint| {
                 meta(hint, cx)
                     .whitespace_normal()
@@ -332,7 +385,7 @@ impl Desktop {
                     .pl(MACHINE_INSET)
             }))
             .children(
-                self.limit_error(&space.name, machine.id, cx)
+                self.change_error(&space.name, machine.id, cx)
                     .map(|error| error.pl(MACHINE_INSET)),
             )
     }
@@ -395,6 +448,11 @@ impl Desktop {
                     detail.status.into(),
                     cx,
                 ))
+                .children(
+                    detail
+                        .pause
+                        .map(|pause| status_badge(pause_label(pause).to_owned(), pause.into(), cx)),
+                )
                 .children(detail.local.then(|| meta("This computer", cx)))
                 .children(detail.platform.map(|platform| meta(platform, cx)))
                 .children(
@@ -407,7 +465,7 @@ impl Desktop {
             let space = space.to_owned();
             icon_button(name, icon, name.into())
                 .tab_stop(true)
-                .disabled(!detail.limit_writable || self.machine_limit_saving || slots.is_none())
+                .disabled(!detail.limit_writable || self.machine_saving || slots.is_none())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(slots) = slots {
                         this.set_task_limit(space.clone(), id, slots, cx);
@@ -448,7 +506,7 @@ impl Desktop {
                         AppIcon::Plus,
                         detail.slots.checked_add(1),
                     ))
-                    .children(self.machine_limit_saving.then(|| meta("Saving…", cx))),
+                    .children(self.machine_saving.then(|| meta("Saving…", cx))),
             );
         if detail.runner_slots > 0 {
             capacity = capacity.child(meta("Tasks and lead conversations share these slots.", cx));
@@ -463,12 +521,20 @@ impl Desktop {
             capacity = capacity.child(meta(reason, cx));
         }
         if let Some((_, _, error)) = self
-            .machine_limit_error
+            .machine_error
             .as_ref()
             .filter(|(failed_space, failed_id, _)| failed_space == space && *failed_id == id)
         {
             capacity = capacity.child(meta(error.clone(), cx).text_color(cx.theme().danger));
         }
+        if let Some(pause) = detail.pause {
+            capacity = capacity.child(meta(pause_hint(pause), cx).whitespace_normal());
+        }
+        let pause_button = self.state.space(space).and_then(|known| {
+            let machine = known.machines.iter().find(|machine| machine.id == id)?;
+            self.pause_button(known, machine, cx)
+        });
+        capacity = capacity.children(pause_button.map(|button| button.self_start()));
         page = page.child(capacity);
         match self.state.machine_runs(space, id) {
             Ok((active, recent)) => {
@@ -534,11 +600,11 @@ impl Desktop {
         slots: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.machine_limit_saving {
+        if self.machine_saving {
             return;
         }
-        self.machine_limit_saving = true;
-        self.machine_limit_error = None;
+        self.machine_saving = true;
+        self.machine_error = None;
         let core = self.core.clone();
         self.run(
             async move {
@@ -550,18 +616,65 @@ impl Desktop {
                 (space, result)
             },
             move |this, (space, result), cx| {
-                this.machine_limit_saving = false;
+                this.machine_saving = false;
                 match result {
                     Ok(()) => {
                         this.state.machine_slots_changed(&space, machine, slots);
                         this.refresh(cx);
                     }
                     Err(error) => {
-                        this.machine_limit_error = Some((
+                        this.machine_error = Some((
                             space,
                             machine,
                             format!(
                                 "Could not save the task limit. {}",
+                                threadlane_desktop::describe(&error)
+                            ),
+                        ))
+                    }
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_worker_paused(
+        &mut self,
+        space: String,
+        machine: MachineId,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.machine_saving {
+            return;
+        }
+        self.machine_saving = true;
+        self.machine_error = None;
+        let core = self.core.clone();
+        self.run(
+            async move {
+                let result = core
+                    .read()
+                    .await
+                    .set_worker_paused(Some(&space), machine, paused)
+                    .await;
+                (space, result)
+            },
+            move |this, (space, result), cx| {
+                this.machine_saving = false;
+                match result {
+                    Ok(pause) => {
+                        this.state.worker_pause_changed(&space, machine, pause);
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        let action = if paused { "pause" } else { "resume" };
+                        this.machine_error = Some((
+                            space,
+                            machine,
+                            format!(
+                                "Could not {action} this worker. {}",
                                 threadlane_desktop::describe(&error)
                             ),
                         ))

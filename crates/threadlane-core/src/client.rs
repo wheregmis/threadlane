@@ -292,6 +292,11 @@ pub enum OrgRequest {
     },
     /// Sets this machine’s shared slot limit.
     SetMachineSlots { machine: MachineId, slots: u32 },
+    /// Pauses new tasks for a paired worker in this space, or resumes it
+    /// with `paused: false` (#885). The run it has finishes, and its
+    /// enrollment and worktrees stay. Answered with
+    /// [`OrgReply::WorkerPaused`].
+    SetWorkerPaused { machine: MachineId, paused: bool },
     /// Sets the space's own ceiling, which caps every project's (Plan.md
     /// §2.3): lowering it lowers what every binding acts at, and raising it
     /// lets projects without a stricter ceiling of their own go higher.
@@ -518,6 +523,11 @@ pub enum OrgReply {
         unavailable: Vec<BackendKind>,
     },
     MachineSlotsSet,
+    /// How far the worker's pause has got after
+    /// [`OrgRequest::SetWorkerPaused`]; `None` once resumed.
+    WorkerPaused {
+        pause: Option<crate::model::WorkerPause>,
+    },
     Project {
         project: ProjectSummary,
     },

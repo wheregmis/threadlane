@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::{Theme, scroll::Scrollbar};
 use gpui_kit::{DefiniteLength, FontFeatures, Hsla, Pixels, Rems, px, relative, rems, rgb};
-use threadlane_core::model::MachineStatus;
+use threadlane_core::model::{MachineStatus, WorkerPause};
 
 /// Xxs in logical pixels.
 pub(super) const XXS: Pixels = px(2.);
@@ -186,6 +186,15 @@ impl From<MachineStatus> for Status {
             MachineStatus::Draining => Self::Waiting,
             MachineStatus::Offline => Self::Idle,
             MachineStatus::Revoked => Self::Failed,
+        }
+    }
+}
+
+impl From<WorkerPause> for Status {
+    fn from(pause: WorkerPause) -> Self {
+        match pause {
+            WorkerPause::Draining => Self::Waiting,
+            WorkerPause::Paused => Self::Idle,
         }
     }
 }

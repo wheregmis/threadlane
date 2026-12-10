@@ -12,7 +12,7 @@ use std::time::Duration;
 use threadlane_core::backend::{
     Probe, UsageWindow, account_label, reported_usage, usable_backends,
 };
-use threadlane_core::model::{Agent, BackendKind, Machine, MachineStatus};
+use threadlane_core::model::{Agent, BackendKind, Machine, MachineStatus, WorkerPause};
 use threadlane_core::time::Timestamp;
 
 use crate::{AppState, Part, Reach, Space, When, count_form};
@@ -63,6 +63,12 @@ impl Space {
             && self.gap(Part::Machines).is_none()
             && machine.status != MachineStatus::Revoked
             && machine.max_parallel > 0
+    }
+
+    /// Whether the hub can pause `machine` or resume it now.
+    #[must_use]
+    pub fn pause_writable(&self, machine: &Machine) -> bool {
+        self.reach == Reach::Reachable && self.gap(Part::Machines).is_none() && is_worker(machine)
     }
 
     /// The machines this space lists under its own name: all but this
@@ -509,6 +515,35 @@ fn load_label(machine: &Machine) -> String {
     }
 }
 
+/// Whether `machine` is a worker that is still a member: one that new tasks
+/// can be paused for.
+#[must_use]
+pub fn is_worker(machine: &Machine) -> bool {
+    machine.enrolled && machine.status != MachineStatus::Revoked
+}
+
+/// `Draining` while a paused worker finishes the run it has, then `Paused`.
+#[must_use]
+pub fn pause_label(pause: WorkerPause) -> &'static str {
+    match pause {
+        WorkerPause::Draining => "Draining",
+        WorkerPause::Paused => "Paused",
+    }
+}
+
+/// What a paused worker does with the tasks it has and the ones that wait.
+#[must_use]
+pub fn pause_hint(pause: WorkerPause) -> &'static str {
+    match pause {
+        WorkerPause::Draining => {
+            "Finishing its current run. New tasks are paused in this space; tasks tied to this machine wait until you resume it."
+        }
+        WorkerPause::Paused => {
+            "New tasks are paused in this space. Tasks tied to this machine wait until you resume it."
+        }
+    }
+}
+
 /// How the machines screen shows `machine`.
 #[must_use]
 pub fn machine_row(machine: &Machine, when: &When) -> MachineRow {
@@ -639,6 +674,19 @@ impl AppState {
                     .map(move |machine| (space, machine))
             })
             .collect()
+    }
+
+    /// Applies a pause or resume confirmed by the hub while the rest of the
+    /// snapshot refreshes.
+    pub fn worker_pause_changed(&mut self, space: &str, id: MachineId, pause: Option<WorkerPause>) {
+        if let Some(machine) = self
+            .spaces
+            .iter_mut()
+            .find(|known| known.name == space)
+            .and_then(|space| space.machines.iter_mut().find(|machine| machine.id == id))
+        {
+            machine.pause = pause;
+        }
     }
 
     /// Applies a limit confirmed by the hub while the rest of the snapshot refreshes.
@@ -807,6 +855,8 @@ pub struct MachineDetail {
     pub report: MachineRow,
     /// The reported membership state.
     pub status: MachineStatus,
+    /// How far the owner's pause of new tasks has got, if it is paused.
+    pub pause: Option<WorkerPause>,
     /// OS and architecture, where reported.
     pub platform: Option<String>,
     /// When the hub heard from this machine.
@@ -948,6 +998,9 @@ impl AppState {
             limit_writable: space.limit_writable(machine),
             report: machine_row(machine, when),
             status: machine.status,
+            pause: machine
+                .pause
+                .filter(|_| machine.status != MachineStatus::Revoked),
             platform: (!platform.is_empty()).then(|| platform.join(" · ")),
             tools_reported: machine.last_seen.is_some(),
             last_seen: machine.last_seen.map(|seen| when.moment(seen)),

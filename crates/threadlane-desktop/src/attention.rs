@@ -80,7 +80,8 @@ impl AppState {
     }
 
     /// `hub runs 2 of 2, mac runs 1 of 1` when every online machine of
-    /// `space` is running all it may; `None` while any has room.
+    /// `space` that takes new tasks is running all it may; `None` while any
+    /// has room. A paused worker's free slots are no room.
     #[must_use]
     pub fn machines_busy(&self, space: &str) -> Option<String> {
         let online: Vec<_> = self
@@ -88,7 +89,7 @@ impl AppState {
             .map(|known| known.machines.as_slice())
             .unwrap_or_default()
             .iter()
-            .filter(|machine| machine.status == MachineStatus::Online)
+            .filter(|machine| machine.status == MachineStatus::Online && machine.pause.is_none())
             .collect();
         let busy = !online.is_empty()
             && online.iter().all(|machine| {
