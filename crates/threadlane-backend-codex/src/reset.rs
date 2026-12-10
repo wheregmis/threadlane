@@ -30,7 +30,7 @@ const MARKER: &str = "try again at ";
 
 /// Lower-cased text of a limit on one model only: "You've hit your usage
 /// limit for <model>. Switch to another model now, or try again at ...". Its
-/// reset is that model's, not the account's, so it is not used.
+/// reset is that model's, not the account's, so none is confirmed.
 const ONE_MODEL: &str = "usage limit for ";
 
 const MONTHS: [&str; 12] = [
@@ -38,52 +38,59 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// The confirmed reset of the account logged in at `home`, after Codex said
-/// `said` about its usage limit.
-pub(crate) async fn confirmed(home: Option<&Path>, said: &str) -> Option<Timestamp> {
-    // Before the read, which may take seconds: a same-day time is read
-    // against the day Codex wrote it on.
-    let now = SystemClock.now();
+/// `said` about its usage limit at `said_at`.
+pub(crate) async fn confirmed(
+    home: Option<&Path>,
+    said: &str,
+    said_at: Timestamp,
+) -> Option<Timestamp> {
     let usage = usage::body(home).await;
     let zone = TimeZone::try_system();
     if let Err(error) = &zone {
         tracing::debug!(%error, "this machine's time zone is not known");
     }
+    // Now, after the read, which may take seconds: a reset that passed
+    // meanwhile is no reason to wait.
     resolve(
         usage.as_deref(),
-        usage::now_secs(),
         said,
-        now,
+        said_at,
+        SystemClock.now(),
         zone.ok().as_ref(),
     )
 }
 
-/// The reset from the usage read if it settles which limit was reached,
-/// otherwise the one `said` states in `zone`.
+/// The reset from the usage read at `now` if it settles which limit was
+/// reached, otherwise the one `said` states in `zone`.
 fn resolve(
     usage: Option<&str>,
-    usage_read_secs: i64,
     said: &str,
+    said_at: Timestamp,
     now: Timestamp,
     zone: Option<&TimeZone>,
 ) -> Option<Timestamp> {
+    // Neither source: a used-up window may be covered by credits, so beside
+    // a limit on one model it does not show the account is out.
+    if said.to_ascii_lowercase().contains(ONE_MODEL) {
+        return None;
+    }
     usage
-        .and_then(|body| usage::exhausted_until(body, usage_read_secs))
-        .or_else(|| stated(said, now, zone?))
+        .and_then(|body| usage::exhausted_until(body, now.as_millis().div_euclid(1000)))
+        .or_else(|| stated(said, said_at, now, zone?))
 }
 
 /// The reset `said` states, read on the clock of `zone`, if it states
-/// exactly one and that is after `now`.
+/// exactly one and that is after `now`. A time without a date is on the
+/// local day of `said_at`, when Codex wrote it, which near midnight is not
+/// always the day it is read on.
 ///
 /// Codex drops the seconds, so the reset is taken at the end of the stated
 /// minute: a run started at its beginning could reach the limit again and
 /// read the same minute, by then past.
-fn stated(said: &str, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+fn stated(said: &str, said_at: Timestamp, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
     // ASCII only, so offsets into it are offsets into `said` too.
     let lower = said.to_ascii_lowercase();
-    if lower.contains(ONE_MODEL) {
-        return None;
-    }
-    let today = jiff::Timestamp::from_millisecond(now.as_millis())
+    let today = jiff::Timestamp::from_millisecond(said_at.as_millis())
         .ok()?
         .to_zoned_datetime(zone.clone())
         .date();
@@ -166,6 +173,11 @@ mod tests {
         jiff::tz::db().get(name).unwrap()
     }
 
+    /// What `said` states when it is read the moment it was said.
+    fn stated_now(said: &str, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+        stated(said, now, now, zone)
+    }
+
     const WEEKLY: &str = "You\u{2019}ve hit your usage limit. Upgrade to Pro \
         (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase \
         more credits or try again at Dec 14th, 2026 3:38 PM.";
@@ -175,7 +187,7 @@ mod tests {
         let kathmandu = zone("Asia/Kathmandu");
         let now = at("2026-12-09T03:30:00+05:45");
         assert_eq!(
-            stated(
+            stated_now(
                 "You've hit your usage limit. Try again at 3:38 PM.",
                 now,
                 &kathmandu
@@ -189,7 +201,7 @@ mod tests {
             ("or try again at 11:59 PM.", "2026-12-10T00:00:00+05:45"),
         ] {
             let now = at("2026-12-09T00:01:00+05:45");
-            assert_eq!(stated(said, now, &kathmandu), Some(at(reset)), "{said}");
+            assert_eq!(stated_now(said, now, &kathmandu), Some(at(reset)), "{said}");
         }
     }
 
@@ -216,7 +228,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                stated(WEEKLY, at(now), &zone(worker)),
+                stated_now(WEEKLY, at(now), &zone(worker)),
                 Some(at(reset)),
                 "{worker}"
             );
@@ -227,7 +239,7 @@ mod tests {
     fn a_reset_across_new_year_keeps_its_year() {
         let said = "You've hit your usage limit. Try again at Jan 2nd, 2027 9:05 AM.";
         assert_eq!(
-            stated(
+            stated_now(
                 said,
                 at("2026-12-30T22:00:00-08:00"),
                 &zone("America/Los_Angeles")
@@ -237,7 +249,7 @@ mod tests {
         // The worker is in the new year already, and the hub (UTC) is not:
         // "today" is the worker's.
         assert_eq!(
-            stated(
+            stated_now(
                 "try again at 1:15 AM.",
                 at("2026-12-31T18:45:00Z"),
                 &zone("Asia/Kathmandu")
@@ -246,7 +258,7 @@ mod tests {
         );
         // And the other way round: still the old year on the worker.
         assert_eq!(
-            stated(
+            stated_now(
                 "try again at Jan 1st, 2027 12:30 AM.",
                 at("2027-01-01T07:00:00Z"),
                 &zone("America/Los_Angeles")
@@ -274,15 +286,12 @@ mod tests {
             "try again at Feb 30th, 2027 3:38 PM.",
             // Two different times.
             "try again at 5:00 PM. try again at 6:00 PM.",
-            // One model's limit, not the account's.
-            "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, \
-             or try again at Dec 14th, 2026 3:38 PM.",
         ] {
-            assert_eq!(stated(said, now, &utc), None, "{said}");
+            assert_eq!(stated_now(said, now, &utc), None, "{said}");
         }
         // The same message twice is one reset.
         assert_eq!(
-            stated(&format!("{WEEKLY}; Error: {WEEKLY}"), now, &utc),
+            stated_now(&format!("{WEEKLY}; Error: {WEEKLY}"), now, &utc),
             Some(at("2026-12-14T15:39:00Z"))
         );
         // A local time the clocks show twice, and one they skip.
@@ -292,11 +301,29 @@ mod tests {
             "try again at Mar 14th, 2027 2:30 AM.",
         ] {
             assert_eq!(
-                stated(said, at("2026-10-30T12:00:00-04:00"), &new_york),
+                stated_now(said, at("2026-10-30T12:00:00-04:00"), &new_york),
                 None,
                 "{said}"
             );
         }
+    }
+
+    #[test]
+    fn a_time_of_day_is_on_the_day_it_was_said_not_the_day_it_is_read() {
+        // Said seconds before local midnight; Codex may take until after it
+        // to exit. Read then, the reset is not tomorrow night's.
+        let kathmandu = zone("Asia/Kathmandu");
+        let said = "You've hit your usage limit. Try again at 11:59 PM.";
+        let said_at = at("2026-12-09T23:59:55+05:45");
+        assert_eq!(
+            stated(said, said_at, at("2026-12-09T23:59:58+05:45"), &kathmandu),
+            Some(at("2026-12-10T00:00:00+05:45"))
+        );
+        assert_eq!(
+            stated(said, said_at, at("2026-12-10T00:00:05+05:45"), &kathmandu),
+            None,
+            "passed, so the fallback cooldown, not a day's wait"
+        );
     }
 
     #[test]
@@ -314,32 +341,42 @@ mod tests {
         let said = "You've hit your usage limit. Try again at 3:38 PM.";
         let utc = TimeZone::UTC;
         assert_eq!(
-            resolve(Some(&usage(100)), secs, said, now, Some(&utc)),
+            resolve(Some(&usage(100)), said, now, now, Some(&utc)),
             Some(Timestamp::from_millis(weekly_reset * 1000)),
             "the weekly window is used up, whatever the text says"
         );
         // It needs no zone.
         assert_eq!(
-            resolve(Some(&usage(100)), secs, said, now, None),
+            resolve(Some(&usage(100)), said, now, now, None),
             Some(Timestamp::from_millis(weekly_reset * 1000))
         );
         // No window is used up, or nothing was read: what Codex said.
         for usage in [Some(usage(80)), None] {
             assert_eq!(
-                resolve(usage.as_deref(), secs, said, now, Some(&utc)),
+                resolve(usage.as_deref(), said, now, now, Some(&utc)),
                 Some(at("2026-12-09T15:39:00Z"))
             );
         }
-        assert_eq!(resolve(None, secs, said, now, None), None);
+        assert_eq!(resolve(None, said, now, now, None), None);
         assert_eq!(
             resolve(
                 Some(&usage(80)),
-                secs,
                 "Usage limit reached.",
+                now,
                 now,
                 Some(&utc)
             ),
             None
         );
+        // One model's limit confirms nothing for the account, from either
+        // source, even beside a used-up window.
+        let one_model = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another \
+            model now, or try again at Dec 14th, 2026 3:38 PM.";
+        for usage in [Some(usage(100)), Some(usage(80)), None] {
+            assert_eq!(
+                resolve(usage.as_deref(), one_model, now, now, Some(&utc)),
+                None
+            );
+        }
     }
 }

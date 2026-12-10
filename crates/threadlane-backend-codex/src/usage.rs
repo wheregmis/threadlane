@@ -54,7 +54,7 @@ fn login(saved: &Json) -> Option<(String, Option<String>)> {
     Some((token, account))
 }
 
-pub(crate) fn now_secs() -> i64 {
+fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
