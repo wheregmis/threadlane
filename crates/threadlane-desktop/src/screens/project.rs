@@ -579,6 +579,13 @@ impl Desktop {
                             .mx_auto(),
                     ),
                 )
+                .children(self.reference_row(space, project, cx).map(|row| {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .pr(SCROLLBAR_GUTTER)
+                        .child(row.w_full().max_w(READING_WIDTH).mx_auto())
+                }))
                 .child(self.conversation_tab(space, project, when, false, window, cx))
                 .into_any_element();
         }
@@ -816,6 +823,12 @@ impl Desktop {
                 Some(context),
                 Some(actions),
             ))
+            // Setup lists them with their addresses.
+            .children(
+                (tab != Tab::Setup)
+                    .then(|| self.reference_row(space, project, cx))
+                    .flatten(),
+            )
             .child(bar)
             .children(setup_bar)
             .children(lead_error)
@@ -1377,7 +1390,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    /// Repositories and machines the project runs with.
+    /// Repositories, reference links and machines the project runs with.
     fn setup_tab(&self, space: &str, project: &str, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let archived = self.state.is_archived(space, project);
@@ -1452,6 +1465,7 @@ impl Desktop {
             .mx_auto()
             .gap(XL)
             .child(side)
+            .child(self.reference_settings(space, project, cx))
             .child(machines);
         v_flex()
             .flex_1()
@@ -4050,7 +4064,9 @@ impl ProjectPlace {
         match self {
             Self::Conversation => "Conversation with the lead",
             Self::Work => "Work: board, list and graph of its tasks",
-            Self::Setup => "Setup: team, routines, memory, repositories and machines",
+            Self::Setup => {
+                "Setup: team, routines, memory, repositories, reference links and machines"
+            }
         }
     }
 
@@ -4075,7 +4091,7 @@ impl ProjectPlace {
 /// A Setup page's name on the segmented bar.
 fn setup_label(tab: Tab) -> &'static str {
     match tab {
-        Tab::Setup => "Repositories and machines",
+        Tab::Setup => "Repositories, links and machines",
         other => other.label(),
     }
 }
@@ -4836,6 +4852,7 @@ mod lead_presence_ui_tests {
             paused: false,
             mode_ceiling: Some(Mode::Autonomous),
             archived: false,
+            reference_links: Vec::new(),
         };
         state.project_created("work", general);
         state.apply_lead_status(
@@ -4944,6 +4961,7 @@ mod lead_presence_ui_tests {
             paused: false,
             mode_ceiling: Some(Mode::Autonomous),
             archived: false,
+            reference_links: Vec::new(),
         };
         let api = ProjectSummary {
             id: ProjectId(2),
@@ -4952,6 +4970,7 @@ mod lead_presence_ui_tests {
             paused: false,
             mode_ceiling: Some(Mode::Autonomous),
             archived: false,
+            reference_links: Vec::new(),
         };
         state.project_created("work", general);
         state.project_created("work", api);
@@ -5255,6 +5274,103 @@ mod lead_presence_ui_tests {
     }
 
     #[gpui_kit::test]
+    fn reference_links_show_under_the_header_and_are_edited_in_setup(cx: &mut TestAppContext) {
+        use threadlane_core::client::ProjectSummary;
+        use threadlane_core::ids::ProjectId;
+        use threadlane_core::reference::ReferenceLink;
+
+        let project = |id, name: &str, archived, reference_links| ProjectSummary {
+            id: ProjectId(id),
+            name: name.to_owned(),
+            is_general: name == "General",
+            paused: false,
+            mode_ceiling: None,
+            archived,
+            reference_links,
+        };
+        let runbook = ReferenceLink {
+            name: "Runbook".to_owned(),
+            url: "https://wiki.example.com/runbook".to_owned(),
+        };
+        let mut state = AppState::paired(["work"]);
+        state.project_created("work", project(3, "site", false, vec![runbook.clone()]));
+        state.project_created("work", project(2, "General", false, vec![runbook.clone()]));
+        state.project_created("work", project(4, "other", false, Vec::new()));
+        state.project_created("work", project(5, "old", true, vec![runbook.clone()]));
+        let screen = |project: &str, tab| crate::Screen::Project {
+            space: "work".into(),
+            project: project.into(),
+            tab,
+        };
+        let (_dir, _rt, window, view) = test_desktop(cx, state, screen("site", crate::Tab::Tasks));
+        let mut found = |screen, ids: [&'static str; 4]| {
+            view.update(cx, |this, cx| this.go(screen, cx));
+            for _ in 0..3 {
+                let _ = cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+            cx.update_window(window.into(), |_, window, _| {
+                ids.map(|id| window.try_find(id).is_some())
+            })
+            .unwrap()
+        };
+        let ids = [
+            "reference-0",
+            "setup-reference-0",
+            "add-reference",
+            "reference-save",
+        ];
+        assert_eq!(
+            found(screen("site", crate::Tab::Tasks), ids),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            found(screen("site", crate::Tab::Setup), ids),
+            [false, true, true, false]
+        );
+        assert_eq!(
+            found(screen("other", crate::Tab::Tasks), ids),
+            [false, false, false, false]
+        );
+        // General's conversation is the space's Chat page, with its own header.
+        assert_eq!(
+            found(screen("General", crate::Tab::Conversation), ids),
+            [true, false, false, false]
+        );
+        // An archived project lists its links and offers no new one.
+        assert_eq!(
+            found(screen("old", crate::Tab::Setup), ids),
+            [false, true, false, false]
+        );
+
+        // Edit opens the form with the link in it; a bad address stays there.
+        let form = crate::screens::references::ReferenceForm {
+            space: "work".into(),
+            project: "site".into(),
+            original: Some(runbook.clone()),
+        };
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.open_reference_form(form.clone(), window, cx);
+                assert_eq!(this.reference_name.read(cx).value(), "Runbook");
+                assert_eq!(this.reference_url.read(cx).value(), runbook.url.as_str());
+                this.reference_url.update(cx, |input, cx| {
+                    input.set_value("http://wiki.example.com", window, cx);
+                });
+                this.submit_reference(cx);
+                assert_eq!(this.reference_form.as_ref(), Some(&form));
+                assert!(!this.reference_saving, "nothing was sent");
+                assert_eq!(this.state.reference_links("work", "site"), [runbook]);
+            });
+        })
+        .unwrap();
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    #[gpui_kit::test]
     fn archived_project_conversation_hides_reply_controls(cx: &mut TestAppContext) {
         use threadlane_core::client::ProjectSummary;
         use threadlane_core::ids::ProjectId;
@@ -5271,6 +5387,7 @@ mod lead_presence_ui_tests {
                 paused: false,
                 mode_ceiling: Some(Mode::Autonomous),
                 archived: true,
+                reference_links: Vec::new(),
             },
         );
         state.receive(lead_feed_item(
@@ -5343,6 +5460,7 @@ mod lead_presence_ui_tests {
                     paused: false,
                     mode_ceiling: Some(Mode::Autonomous),
                     archived: false,
+                    reference_links: Vec::new(),
                 },
             );
         }

@@ -585,6 +585,12 @@ struct Desktop {
     repository_name: Entity<InputState>,
     repository_remote: Entity<InputState>,
     repository_branch: Entity<InputState>,
+    /// The reference link form, its name and address, and whether a change
+    /// to the links is on its way to the hub.
+    reference_form: Option<screens::references::ReferenceForm>,
+    reference_name: Entity<InputState>,
+    reference_url: Entity<InputState>,
+    reference_saving: bool,
     /// The "+ New task" form's title and goal.
     task_title: Entity<InputState>,
     task_goal: Entity<InputState>,
@@ -681,6 +687,8 @@ impl Desktop {
         let repository_name = field("Name in the project", cx);
         let repository_remote = field("Clone URL or path on the hub", cx);
         let repository_branch = field("Default branch (main)", cx);
+        let reference_name = field("Name, for example Runbook", cx);
+        let reference_url = field("https://", cx);
         let task_title = field("Title", cx);
         let task_goal = field("What should the agent do?", cx);
         let mut subscriptions = vec![
@@ -990,6 +998,10 @@ impl Desktop {
             repository_name,
             repository_remote,
             repository_branch,
+            reference_form: None,
+            reference_name,
+            reference_url,
+            reference_saving: false,
             task_title,
             task_goal,
             task_form_focus: cx.focus_handle(),

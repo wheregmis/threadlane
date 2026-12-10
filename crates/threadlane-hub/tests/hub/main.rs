@@ -22,6 +22,7 @@ mod org;
 mod overview;
 mod permissions;
 mod placement;
+mod references;
 mod run_loop;
 mod sessions;
 mod skill_import;

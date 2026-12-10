@@ -22,6 +22,7 @@ use crate::model::{
     Account, Agent, BackendKind, Cell, Decision, DecisionStat, EventKind, Machine, MemoryFile,
     Mode, OutboxMessage, Recurrence, Repository, Run, StandingRule, Task, Timer,
 };
+use crate::reference::ReferenceLink;
 use crate::time::Timestamp;
 use crate::tools::Tier;
 
@@ -85,6 +86,9 @@ pub struct ProjectSummary {
     /// Whether this project is archived.
     #[serde(default)]
     pub archived: bool,
+    /// Its named reference links (#886); none from a hub older than them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_links: Vec<ReferenceLink>,
 }
 
 use crate::attachment::ImageAttachment;
@@ -267,6 +271,15 @@ pub enum OrgRequest {
     SetPaused {
         project: Option<String>,
         paused: bool,
+    },
+    /// Replaces a project's reference links (#886), refused when they are no
+    /// longer `expected`, so two editors cannot undo each other. Nothing is
+    /// fetched. Task sessions that start later are told of them. Answered
+    /// with the project. `None` means the General project.
+    SetReferenceLinks {
+        project: Option<String>,
+        expected: Vec<ReferenceLink>,
+        links: Vec<ReferenceLink>,
     },
     /// Sets a project's own ceiling, which must be no higher than the
     /// space's. Bindings above it keep their stored mode and act at the

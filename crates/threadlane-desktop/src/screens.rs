@@ -22,6 +22,7 @@ pub(crate) use home::Inbox;
 mod machines;
 mod new_project;
 mod project;
+pub(crate) mod references;
 mod routines;
 mod settings;
 pub(crate) mod shell;

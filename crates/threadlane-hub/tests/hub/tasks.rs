@@ -95,7 +95,16 @@ async fn independent_review_sends_changes_back_and_completes_the_same_task() {
         .await
         .unwrap();
     let id = created.id;
+    let reference = threadlane_core::reference::ReferenceLink {
+        name: "Runbook".into(),
+        url: "https://wiki.example.com/runbook".into(),
+    };
+    hub.db
+        .set_reference_links(project.id, &[], std::slice::from_ref(&reference))
+        .await
+        .unwrap();
     let (lease, implementation) = begin(&*hub.link).await;
+    assert!(implementation.prompt.contains(&reference.url));
     assert!(
         call(
             &hub,
@@ -147,6 +156,8 @@ async fn independent_review_sends_changes_back_and_completes_the_same_task() {
     };
     assert_eq!(review.task_id, Some(id));
     assert_eq!(review.agent_name, "Reviewer");
+    // Reference links are for the task's own runs (#886).
+    assert!(!review.prompt.contains(&reference.url));
     assert_eq!(
         review.review.as_ref().unwrap().submission,
         implementation.run_id

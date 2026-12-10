@@ -24,6 +24,7 @@ use crate::model::{
     Repository, RetryPolicy, Run, RunOutcome, Session, SpaceSettings, StandingRule, StartRun, Task,
     TaskStatus, Timer, ToolCallBegin, ToolCallKey,
 };
+use crate::reference::ReferenceLink;
 use crate::time::Timestamp;
 
 /// A delivered lead message and its optional return to the space Lead.
@@ -94,6 +95,15 @@ pub trait OrgStore: Send + Sync {
     async fn general_project(&self) -> StoreResult<Project>;
     /// Pauses or resumes a project: a paused project's lanes are not granted.
     async fn set_project_paused(&self, id: ProjectId, paused: bool) -> StoreResult<()>;
+
+    /// Replaces an active project's reference links if they are still
+    /// `expected`, else [`StoreError::Conflict`]. Returns its current state.
+    async fn set_reference_links(
+        &self,
+        id: ProjectId,
+        expected: &[ReferenceLink],
+        links: &[ReferenceLink],
+    ) -> StoreResult<Project>;
 
     /// Archives an idle non-General project or restores it and returns its current state.
     async fn set_project_archived(&self, id: ProjectId, archived: bool) -> StoreResult<Project>;

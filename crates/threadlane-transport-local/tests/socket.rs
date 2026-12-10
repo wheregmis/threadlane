@@ -78,6 +78,7 @@ fn projects() -> Vec<ProjectSummary> {
             paused: false,
             mode_ceiling: None,
             archived: false,
+            reference_links: Vec::new(),
         },
         ProjectSummary {
             id: ProjectId(2),
@@ -86,6 +87,7 @@ fn projects() -> Vec<ProjectSummary> {
             paused: true,
             mode_ceiling: None,
             archived: false,
+            reference_links: Vec::new(),
         },
     ]
 }
@@ -151,6 +153,7 @@ impl HubApi for FakeHub {
                     paused: false,
                     mode_ceiling: None,
                     archived: false,
+                    reference_links: Vec::new(),
                 },
             }),
             _ => Err(ApiError::Invalid("unsupported".to_owned())),
@@ -375,6 +378,7 @@ async fn every_request_kind_round_trips() {
         paused: false,
         mode_ceiling: None,
         archived: false,
+        reference_links: Vec::new(),
     };
     assert_eq!(
         client

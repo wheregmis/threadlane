@@ -18,6 +18,7 @@ pub mod live;
 pub mod memory;
 pub mod model;
 pub mod recurrence;
+pub mod reference;
 pub mod runtime;
 pub mod skill_import;
 pub mod store;

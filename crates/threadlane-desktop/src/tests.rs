@@ -90,6 +90,8 @@ struct FakeHub {
     refused_agents: Mutex<Vec<String>>,
     /// The project ceilings set, by project.
     project_ceilings: Mutex<Vec<(Option<String>, Mode)>>,
+    /// The reference links of each project, by id (#886).
+    reference_links: Mutex<BTreeMap<ProjectId, Vec<threadlane_core::reference::ReferenceLink>>>,
     /// The decisions answered with "always".
     always: Mutex<Vec<DecisionId>>,
     /// The hub's default model per backend, as `info` reports it.
@@ -160,6 +162,7 @@ impl HubApi for FakeHub {
         }
         let created = self.created.lock().expect("lock").clone();
         let archived = self.archived.lock().expect("lock");
+        let links = self.reference_links.lock().expect("lock");
         let removed = self.removed_projects.lock().expect("lock");
         Ok([
             ProjectSummary {
@@ -169,6 +172,7 @@ impl HubApi for FakeHub {
                 paused: false,
                 mode_ceiling: None,
                 archived: false,
+                reference_links: Vec::new(),
             },
             ProjectSummary {
                 id: ProjectId(2),
@@ -177,12 +181,14 @@ impl HubApi for FakeHub {
                 paused: false,
                 mode_ceiling: None,
                 archived: false,
+                reference_links: Vec::new(),
             },
         ]
         .into_iter()
         .chain(created)
         .map(|project| ProjectSummary {
             archived: archived.contains(&project.id),
+            reference_links: links.get(&project.id).cloned().unwrap_or_default(),
             ..project
         })
         .filter(|project| !removed.contains(&project.id) && (include_archived || !project.archived))
@@ -487,6 +493,29 @@ impl HubApi for FakeHub {
                 repositories.push(repository.clone());
                 Ok(OrgReply::Repository { repository })
             }
+            OrgRequest::SetReferenceLinks {
+                project,
+                expected,
+                links,
+            } => {
+                let id = project_id(project.as_deref());
+                let mut known = self.reference_links.lock().expect("lock");
+                if known.get(&id).cloned().unwrap_or_default() != expected {
+                    return Err(ApiError::Invalid("the links changed".to_owned()));
+                }
+                known.insert(id, links.clone());
+                Ok(OrgReply::Project {
+                    project: ProjectSummary {
+                        id,
+                        name: project.unwrap_or_else(|| "General".to_owned()),
+                        is_general: false,
+                        paused: false,
+                        mode_ceiling: None,
+                        archived: false,
+                        reference_links: links,
+                    },
+                })
+            }
             OrgRequest::SetPaused { project, paused } => Ok(OrgReply::Project {
                 project: ProjectSummary {
                     id: project_id(project.as_deref()),
@@ -495,6 +524,7 @@ impl HubApi for FakeHub {
                     paused,
                     mode_ceiling: None,
                     archived: false,
+                    reference_links: Vec::new(),
                 },
             }),
             OrgRequest::CreateProject { name, .. } => {
@@ -506,6 +536,7 @@ impl HubApi for FakeHub {
                     paused: false,
                     mode_ceiling: None,
                     archived: false,
+                    reference_links: Vec::new(),
                 };
                 created.push(project.clone());
                 Ok(OrgReply::Project { project })
@@ -2561,6 +2592,7 @@ async fn a_new_project_shows_in_its_space_at_once() {
             paused: false,
             mode_ceiling: None,
             archived: false,
+            reference_links: Vec::new(),
         },
     );
 
@@ -3738,6 +3770,49 @@ async fn a_task_without_a_repository_says_it_cannot_publish_until_one_is_attache
 }
 
 #[tokio::test]
+async fn reference_links_are_added_changed_and_removed_in_one_project() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work"]);
+    state.apply(refresh(&core).await);
+    assert!(state.reference_links("work", "api").is_empty());
+
+    let added = edited_references(&[], None, " Spec ", "https://example.com/spec").unwrap();
+    let added = edited_references(&added, None, "Runbook", "https://example.com/run").unwrap();
+    let project = core
+        .set_reference_links(Some("work"), Some("api"), Vec::new(), added.clone())
+        .await
+        .expect("saved");
+    state.project_updated("work", project);
+    assert_eq!(state.reference_links("work", "api"), added);
+    assert_eq!(added[0].name, "Spec");
+    assert!(state.reference_links("work", "General").is_empty());
+
+    // A change keeps the link's place; a refresh shows what the hub has.
+    let changed =
+        edited_references(&added, Some(&added[0]), "Design", "https://example.com/d").unwrap();
+    assert_eq!(
+        (changed[0].name.as_str(), &changed[1]),
+        ("Design", &added[1])
+    );
+    core.set_reference_links(Some("work"), Some("api"), added.clone(), changed.clone())
+        .await
+        .expect("saved");
+    state.apply(refresh(&core).await);
+    assert_eq!(state.reference_links("work", "api"), changed);
+
+    // A link changed elsewhere is not brought back, nor is a bad one sent.
+    assert!(edited_references(&changed, Some(&added[0]), "Spec", "https://x.com").is_err());
+    assert!(edited_references(&changed, None, "Plain", "http://example.com").is_err());
+    assert!(edited_references(&changed, None, "runbook", "https://example.com").is_err());
+    assert!(
+        core.set_reference_links(Some("work"), Some("api"), added, Vec::new())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn pausing_a_project_shows_it_paused_until_resumed() {
     let work = FakeHub::new("Work", Vec::new());
     let (_dir, core) = core(&[("work", &work)]);
@@ -4499,6 +4574,7 @@ async fn a_queued_card_says_why_it_waits_from_the_hub_or_from_what_the_app_knows
             paused: true,
             mode_ceiling: None,
             archived: false,
+            reference_links: Vec::new(),
         },
     );
     assert_eq!(
@@ -5155,6 +5231,7 @@ async fn stage_b_composer_lists_every_project_and_restores_each_space_after_rest
         paused: false,
         mode_ceiling: None,
         archived: false,
+        reference_links: Vec::new(),
     });
     let (dir, core) = core(&[("work", &work), ("home", &home)]);
     let mut state = AppState::default();
@@ -7019,6 +7096,7 @@ async fn screen_states_pair_plain_sentences_with_hub_errors_and_retry() {
         EmptyRegion::Results,
         EmptyRegion::Board,
         EmptyRegion::Repositories,
+        EmptyRegion::References,
         EmptyRegion::Agents,
         EmptyRegion::ProjectAgents,
         EmptyRegion::Conversation,
@@ -10451,6 +10529,7 @@ fn failed_repository_refresh_preserves_known_repositories_for_prose_links() {
             paused: false,
             mode_ceiling: None,
             archived: false,
+            reference_links: Vec::new(),
         },
     );
     state.apply_repositories(

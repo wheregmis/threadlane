@@ -8,6 +8,7 @@ use threadlane_core::client::{
 };
 use threadlane_core::ids::TaskId;
 use threadlane_core::model::Task;
+use threadlane_core::reference::ReferenceLink;
 
 use crate::{ClientCore, ClientError, SpaceListing, api_error, wrong_reply};
 
@@ -215,6 +216,31 @@ impl ClientCore {
         match self.org(space, request).await? {
             (_, OrgReply::Project { project }) => Ok(project),
             (space, _) => Err(wrong_reply(&space, "pause")),
+        }
+    }
+
+    /// Replaces a project's reference links, if they are still `expected`.
+    /// `None` for the space works while one hub is paired; `None` for the
+    /// project means General.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn set_reference_links(
+        &self,
+        space: Option<&str>,
+        project: Option<&str>,
+        expected: Vec<ReferenceLink>,
+        links: Vec<ReferenceLink>,
+    ) -> Result<ProjectSummary, ClientError> {
+        let request = OrgRequest::SetReferenceLinks {
+            project: project.map(str::to_owned),
+            expected,
+            links,
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::Project { project }) => Ok(project),
+            (space, _) => Err(wrong_reply(&space, "reference links")),
         }
     }
 
