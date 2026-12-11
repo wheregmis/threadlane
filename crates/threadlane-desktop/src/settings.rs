@@ -931,6 +931,33 @@ impl AppState {
                 "Standing rules created",
                 metrics.standing_rules_created.to_string(),
             ),
+            (
+                "Review outcomes",
+                number(
+                    metrics
+                        .review_outcomes
+                        .iter()
+                        .take(5)
+                        .map(|outcome| {
+                            let on = match (&outcome.backend, &outcome.model) {
+                                (Some(backend), Some(model)) => format!(" on {backend} {model}"),
+                                (Some(backend), None) => format!(" on {backend}"),
+                                (None, _) => String::new(),
+                            };
+                            format!(
+                                "{}{on}: {} of {} approved, {} of {} {} first time",
+                                outcome.agent,
+                                outcome.approved,
+                                outcome.reviewed,
+                                outcome.first_pass,
+                                outcome.first_reviews,
+                                count_form(outcome.first_reviews, "task", "tasks"),
+                            )
+                        })
+                        .collect(),
+                    "No reviewed work",
+                ),
+            ),
         ])
     }
 }
