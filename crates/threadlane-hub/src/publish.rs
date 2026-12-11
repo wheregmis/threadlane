@@ -130,10 +130,13 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "repository": repository,
                     "title": { "type": "string", "description": "One line." },
-                    "body": { "type": "string", "description": "What changed and why." },
+                    "body": {
+                        "type": "string",
+                        "description": "What changed and why. When the task fixes a GitHub issue, start with \"Closes #<number>\" so the issue shows the work."
+                    },
                     "base": {
                         "type": "string",
-                        "description": "The branch to merge into, which must exist on the remote. Defaults to the repository's default branch."
+                        "description": "The branch to merge into, which must exist on the remote. Leave it out to target the repository's default branch. To fix the base of an open pull request, call retarget_pull_request instead of opening another."
                     }
                 },
                 "required": ["repository", "title"],

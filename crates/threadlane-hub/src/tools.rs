@@ -376,8 +376,7 @@ impl HubTools {
                 .ok_or_else(|| ToolError::Failed(format!("run {} has no agent", run.id)))?,
         };
         self.check_setup(context.project_id, agent_id).await?;
-        let agent = self
-            .db
+        self.db
             .agent(agent_id)
             .await
             .map_err(tool_error)?
@@ -485,7 +484,8 @@ impl HubTools {
             priority,
             created_by_call: Some(created_by_call),
             created_at: self.clock.now(),
-            playbooks: crate::context::merge_playbooks(&agent.playbooks, &[], goal),
+            // The agent's own playbooks are listed to each run instead.
+            playbooks: crate::context::merge_playbooks(&[], &[], goal),
         };
         let start = start_patches(object, context.task_id.is_some(), &spec.repositories)?;
         if !start.is_empty() && object.contains_key("pr_review") {
@@ -1637,8 +1637,13 @@ fn ask_user_definition() -> ToolDefinition {
     ToolDefinition {
         name: ASK_USER.to_owned(),
         description: "Ask the user a question with a few options, when you cannot go on \
-                      without their choice. The call returns at once with \"waiting on you\", \
-                      and you must then end your turn; you are resumed with their answer."
+                      without their choice. Use it only for a choice that is the user's to \
+                      make, never to ask permission for a call the system asks about itself, \
+                      such as publishing, opening, marking ready or merging a pull request, or \
+                      creating a task or a routine: make that call, and the system asks the \
+                      user when their answer is needed. The call returns at once with \
+                      \"waiting on you\", and you must then end your turn; you are resumed \
+                      with their answer."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -1695,7 +1700,13 @@ fn task_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "What to do, in a few words." },
-                    "goal": { "type": "string", "description": "What done looks like." },
+                    "goal": {
+                        "type": "string",
+                        "description": "What done looks like, so someone else can check it. \
+                                        Do not write that a step needs the user's approval: \
+                                        the system asks them itself, and such a line makes its \
+                                        checks refuse the step."
+                    },
                     "agent": {
                         "type": "string",
                         "description": "The name of the agent to do it. Defaults to you."
@@ -1737,9 +1748,14 @@ fn task_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "task_id": task_id.clone(),
-                    "title": { "type": "string" },
-                    "goal": { "type": "string" },
-                    "priority": { "type": "integer" },
+                    "title": { "type": "string", "description": "What to do, in a few words." },
+                    "goal": {
+                        "type": "string",
+                        "description": "What done looks like. Do not write that a step needs \
+                                        the user's approval: the system asks them itself, and \
+                                        such a line makes its checks refuse the step."
+                    },
+                    "priority": { "type": "integer", "description": "Higher runs first." },
                     "repositories": {
                         "type": "array",
                         "items": {"type": "string"},
