@@ -38,8 +38,14 @@ pub struct RoutineRun {
     pub lane: LaneId,
     /// The task whose lane ran it; `None` for the lead.
     pub task: Option<TaskId>,
-    /// The timer whose event it consumed, if any.
+    /// The timer whose event it consumed, if any: the one asked for when the
+    /// history is one routine's, else the earliest.
     pub timer: Option<TimerId>,
+    /// Every routine of the project whose event this run consumed, by id, when
+    /// one run took events of several routines (#905). Empty when it consumed
+    /// at most one routine's events, and from hubs before #905.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<TimerId>,
     /// The timer event it consumed, if any.
     pub event: Option<EventId>,
     pub instruction: Option<String>,
