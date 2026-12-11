@@ -261,7 +261,11 @@ pub fn gate(input: &GateInput<'_>) -> Verdict {
     if input.tool == ASK_USER {
         return Verdict::Ask { offers_rule: false };
     }
-    let row = if input.tool == crate::timers::CREATE_SCHEDULE || input.new_work.is_some() {
+    // Editing a routine sets what it does and how often, as creating one does.
+    let row = if input.tool == crate::timers::CREATE_SCHEDULE
+        || crate::timers::is_routine_edit(input.tool, input.arguments)
+        || input.new_work.is_some()
+    {
         Row::Initiative
     } else if !input.requested && crate::memory::protected(input.tool, input.arguments) {
         Row::Instructions
@@ -1448,6 +1452,38 @@ mod tests {
             V::AskOffer,
             "a tainted push onto another task still asks"
         );
+    }
+
+    #[test]
+    fn a_routine_edit_is_gated_as_a_new_routine() {
+        let edit = json!({"timer_id": "3", "action": "edit", "instruction": "x"});
+        let pause = json!({"timer_id": "3", "action": "pause"});
+        let none = Overrides::new();
+        let input = |arguments, mode, tainted| GateInput {
+            tool: crate::timers::CHANGE_ROUTINE,
+            tier: T1,
+            arguments,
+            mode,
+            space_ceiling: AU,
+            project_ceiling: None,
+            overrides: &none,
+            rules: &[],
+            tainted,
+            requested: true,
+            new_work: None,
+            own_work: None,
+        };
+        assert_eq!(short(&gate(&input(&edit, ON, false))), V::Ask);
+        assert_eq!(short(&gate(&input(&edit, AS, false))), V::Ask);
+        assert_eq!(short(&gate(&input(&edit, AU, false))), V::Allow);
+        assert_eq!(short(&gate(&input(&edit, AU, true))), V::Review);
+        for mode in [ON, AS, AU] {
+            assert_eq!(
+                short(&gate(&input(&pause, mode, true))),
+                V::Allow,
+                "a pause lowers activity, so it runs at once"
+            );
+        }
     }
 
     #[test]

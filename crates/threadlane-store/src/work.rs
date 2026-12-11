@@ -232,7 +232,8 @@ impl HubDb {
                 let note = c
                     .opt_text(8)?
                     .filter(|text| !text.trim().is_empty())
-                    .or(c.opt_text(15)?);
+                    .or(c.opt_text(15)?)
+                    .map(|text| text.chars().take(4000).collect());
                 Ok(RoutineRun {
                     position: RunCursor {
                         at: started,

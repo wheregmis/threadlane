@@ -300,8 +300,10 @@ pub(crate) async fn execute(
                 "next_before": next,
             }))
         }
-        // Reached only for an agent's own timer: one the user made is asked
-        // about, and performed by [`perform_change`] once approved.
+        // Reached only for an agent's own timer, and for an edit only where
+        // the gate allowed it (Autonomous): a change to one the user made, or
+        // an edit that was asked about, is performed by [`perform_change`]
+        // once approved.
         CHANGE_ROUTINE => {
             let change = change(arguments)?;
             let timer = changeable(db, context.project_id, change.timer).await?;
@@ -488,6 +490,13 @@ async fn changeable(db: &HubDb, project: ProjectId, id: TimerId) -> Result<Timer
     Ok(timer)
 }
 
+/// Whether `tool` is a `change_routine` edit, which sets what a timer does and
+/// how often: it is gated as creating a routine is, while a pause, resume or
+/// cancel runs at once.
+pub(crate) fn is_routine_edit(tool: &str, arguments: &Json) -> bool {
+    tool == CHANGE_ROUTINE && arguments["action"] == "edit"
+}
+
 /// Whether a `change_routine` call targets a routine the user made in
 /// `project`: the user is then asked first, in every mode.
 pub(crate) async fn changes_owner_routine(
@@ -559,7 +568,8 @@ async fn apply(
     Ok(timer_json(&changed))
 }
 
-/// What a decision on `change_routine` asks you, for a routine you made.
+/// What a decision on `change_routine` asks you: a change to a routine you
+/// made, or an edit of an agent's timer below Autonomous.
 pub(crate) async fn change_proposal(
     db: &HubDb,
     lane: &Lane,
@@ -567,6 +577,18 @@ pub(crate) async fn change_proposal(
 ) -> Result<Proposal, ToolError> {
     let change = change(arguments)?;
     let timer = changeable(db, lane.project_id, change.timer).await?;
+    // Refused before anyone is asked, as the store would refuse it after.
+    if let Action::Edit {
+        recurrence: Some(_),
+        ..
+    } = &change.action
+        && timer.category != TimerCategory::Schedule
+    {
+        return Err(ToolError::InvalidArguments(format!(
+            "timer {} is not a routine, so it has no recurrence to change",
+            timer.id
+        )));
+    }
     let schedule = timer
         .recurrence
         .as_ref()
@@ -592,19 +614,24 @@ pub(crate) async fn change_proposal(
             (format!("Change routine {}?", timer.id), wanted)
         }
     };
+    let whose = match timer.created_by {
+        TimerCreator::User => "a routine you made",
+        _ => "a routine an agent set",
+    };
     Ok(Proposal {
         question,
         context: format!(
-            "The project lead asks to change a routine you made. It runs {schedule}, \
+            "The project lead asks to change {whose}. It runs {schedule}, \
              each time with this instruction:\n\n{}{wanted}",
             timer.instruction
         ),
     })
 }
 
-/// Performs an approved `change_routine` on a routine you made. The target is
-/// checked again, so one cancelled or moved since is refused; repeating it sets
-/// the same state again.
+/// Performs an approved `change_routine`. The target is checked again, so one
+/// cancelled or moved since is refused. A repeat after the change landed, as a
+/// recovery replays it, finds the timer already as asked and reports it so,
+/// changing nothing more (invariant 5).
 pub(crate) async fn perform_change(
     db: &HubDb,
     now: Timestamp,
@@ -612,8 +639,37 @@ pub(crate) async fn perform_change(
     decision: &Decision,
 ) -> Result<Json, ToolError> {
     let change = change(&decision.arguments)?;
+    if let Some(timer) = db
+        .timer(change.timer)
+        .await
+        .map_err(tool_error)?
+        .filter(|timer| timer.project_id == lane.project_id && already(timer, &change.action))
+    {
+        return Ok(timer_json(&timer));
+    }
     let timer = changeable(db, lane.project_id, change.timer).await?;
     apply(db, now, &timer, &change).await
+}
+
+/// Whether `timer` is already as `action` leaves it.
+fn already(timer: &Timer, action: &Action) -> bool {
+    match action {
+        Action::Pause => timer.status == TimerStatus::Paused,
+        Action::Resume => timer.status == TimerStatus::Active,
+        Action::Cancel => timer.status == TimerStatus::Cancelled,
+        Action::Edit {
+            instruction,
+            recurrence,
+        } => {
+            matches!(timer.status, TimerStatus::Active | TimerStatus::Paused)
+                && instruction
+                    .as_ref()
+                    .is_none_or(|text| *text == timer.instruction)
+                && recurrence
+                    .as_ref()
+                    .is_none_or(|rule| timer.recurrence.as_ref() == Some(rule))
+        }
+    }
 }
 
 /// What a decision on `create_schedule` asks you. The call is checked
@@ -807,8 +863,8 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "Pause, resume, cancel or edit one of this project's follow-ups or routines. \
              An edit gives a new instruction, a new recurrence (the fields of \
              create_schedule, all of them), or both. A routine the user made changes only \
-             once they approve: if the call returns \"waiting on you\", you must then end \
-             your turn. Another project's routines are not yours to change.",
+             once they approve, and an edit may ask the user as creating a routine does: \
+             if the call returns \"waiting on you\", you must then end your turn. Another project's routines are not yours to change.",
             Tier::Local,
             json!({
                 "type": "object",

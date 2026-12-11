@@ -453,3 +453,160 @@ async fn a_sessions_context_is_its_last_message_iteration() {
         20_005
     );
 }
+
+#[tokio::test]
+async fn project_runs_pages_mixed_rows_and_keeps_to_the_project_and_its_lead() {
+    let db = hub().await;
+    let tx = db.db.begin().await.unwrap();
+    tx.conn().execute_batch(r#"
+        INSERT INTO projects (id,name,max_parallel_tasks,created_at) VALUES (2,'Other',1,0);
+        INSERT INTO lanes(id,project_id,kind,task_id) VALUES(20,1,'task',5),(30,2,'lead',NULL);
+        INSERT INTO sessions(id,lane_id,status,created_at,last_active_at)
+          VALUES(1,1,'open',0,0),(2,20,'open',0,0),(3,30,'open',0,0);
+        INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,status,started_at,ended_at,error,rationale)
+          VALUES(1,1,1,1,1,'failed',100,101,'Runner unavailable',NULL),
+                (2,1,1,1,2,'committed',200,201,NULL,replace(hex(zeroblob(2500)),'0','x')),
+                (3,1,1,1,3,'abandoned',150,151,'Lease lost',NULL),
+                (4,20,2,1,1,'failed',160,161,'Task failed',NULL),
+                (5,30,3,1,1,'failed',170,171,'Other project',NULL);
+        INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status,status_reason)
+          VALUES(1,1,1,'timer','7:90','timer_fired','{"timer_id":7,"instruction":"Check","occurrence":90}','system',1,90,'done',NULL),
+                (2,1,1,'timer','7:150','timer_fired','{"timer_id":7,"instruction":"Check","occurrence":150}','system',1,150,'dead','Retries ran out');
+        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,1);
+    "#).await.unwrap();
+    tx.commit().await.unwrap();
+    let all = db.project_runs(ProjectId(1), None, None, 50).await.unwrap();
+    let keys: Vec<_> = all
+        .iter()
+        .map(|row| (row.position.at.as_millis(), row.position.key))
+        .collect();
+    // A retried event shows both runs; the abandoned lead run and the dead
+    // occurrence share a time; the task lane's failure and Other's are left out.
+    assert_eq!(keys, [(200, 2), (150, 3), (150, -2), (100, 1)]);
+    assert_eq!(all[3].error.as_deref(), Some("Runner unavailable"));
+    assert_eq!(all[3].timer, Some(TimerId(7)));
+    assert_eq!(all[2].run, None);
+    assert_eq!(
+        (all[2].status.as_str(), all[2].error.as_deref()),
+        ("dead", Some("Retries ran out"))
+    );
+    assert_eq!((all[1].status.as_str(), all[1].timer), ("abandoned", None));
+    assert_eq!(
+        all[0].note.as_ref().map(|note| note.chars().count()),
+        Some(4000)
+    );
+
+    let first = db.project_runs(ProjectId(1), None, None, 2).await.unwrap();
+    assert_eq!(first, all[..2]);
+    let rest = db
+        .project_runs(ProjectId(1), None, Some(first[1].position), 2)
+        .await
+        .unwrap();
+    assert_eq!(rest, all[2..]);
+    let rest = db
+        .project_runs(ProjectId(1), None, Some(rest[0].position), 2)
+        .await
+        .unwrap();
+    assert_eq!(rest, all[3..]);
+
+    let timer = db
+        .project_runs(ProjectId(1), Some(TimerId(7)), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        timer.len(),
+        3,
+        "a timer's runs leave the lead's own failures out"
+    );
+    assert!(
+        db.project_runs(ProjectId(2), Some(TimerId(7)), None, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn edit_timer_changes_only_what_it_is_given_and_refuses_ended_timers() {
+    use threadlane_core::model::{
+        NewTimer, Recurrence, Rule, TimerCategory, TimerCreator, TimerStatus,
+    };
+    use threadlane_core::store::TimerStore;
+    let db = hub().await;
+    let daily = |hour| Recurrence {
+        rule: Rule::Daily { hour, minute: 0 },
+        zone: "UTC".into(),
+    };
+    let new = |category, recurrence, call: &str| NewTimer {
+        project_id: ProjectId(1),
+        lane_id: LaneId(1),
+        agent_id: None,
+        task_ref: None,
+        category,
+        due_at: Timestamp::from_millis(1000),
+        recurrence,
+        instruction: "Check".into(),
+        created_by: TimerCreator::Agent,
+        created_by_call: Some(call.into()),
+        requested: false,
+    };
+    let routine = db
+        .create_timer(&new(TimerCategory::Schedule, Some(daily(9)), "a"))
+        .await
+        .unwrap();
+    let follow_up = db
+        .create_timer(&new(TimerCategory::FollowUp, None, "b"))
+        .await
+        .unwrap();
+    let named = db
+        .edit_timer(routine.id, Some("Check twice"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            named.instruction.as_str(),
+            named.recurrence.as_ref(),
+            named.due_at
+        ),
+        ("Check twice", Some(&daily(9)), routine.due_at)
+    );
+    let moved = db
+        .edit_timer(
+            routine.id,
+            None,
+            Some((&daily(10), Timestamp::from_millis(5000))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            moved.instruction.as_str(),
+            moved.recurrence.as_ref(),
+            moved.due_at
+        ),
+        (
+            "Check twice",
+            Some(&daily(10)),
+            Timestamp::from_millis(5000)
+        )
+    );
+    assert!(matches!(
+        db.edit_timer(
+            follow_up.id,
+            None,
+            Some((&daily(9), Timestamp::from_millis(1)))
+        )
+        .await,
+        Err(StoreError::Invalid(_))
+    ));
+    db.cancel_timer(routine.id).await.unwrap();
+    assert!(matches!(
+        db.edit_timer(routine.id, Some("Late"), None).await,
+        Err(StoreError::Conflict(_))
+    ));
+    let ended = db.timer(routine.id).await.unwrap().unwrap();
+    assert_eq!(
+        (ended.status, ended.instruction.as_str()),
+        (TimerStatus::Cancelled, "Check twice")
+    );
+}

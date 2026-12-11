@@ -19,7 +19,7 @@ use threadlane_core::model::{
 };
 use threadlane_core::recurrence::upcoming;
 use threadlane_core::runtime::NoHooks;
-use threadlane_core::runtime::steps::scheduler;
+use threadlane_core::runtime::steps::{perform, scheduler};
 use threadlane_core::store::{DecisionStore, InboxStore, OrgStore, SessionStore, TimerStore};
 use threadlane_core::time::{Clock, Timestamp};
 use threadlane_core::tools::ToolError;
@@ -29,7 +29,7 @@ use threadlane_hub::{
 };
 use threadlane_testkit::CrashPlan;
 
-use crate::common::{TestHub, begin};
+use crate::common::{PAST_LEASE, Stop, TestHub, begin};
 
 /// One run in progress, and the link it calls tools through.
 struct Running<'a> {
@@ -1230,7 +1230,7 @@ async fn the_lead_lists_its_projects_runs_with_their_error_text_and_no_other_pro
 }
 
 #[tokio::test]
-async fn the_lead_changes_its_own_routines_at_once_and_yours_only_when_you_approve() {
+async fn the_lead_pauses_its_own_timers_at_once_and_changes_yours_only_when_you_approve() {
     let hub = hub().await;
     let yours = your_routine(&hub, daily(9, 0, "UTC")).await;
     let lead = lead_run(&hub, "m-1").await;
@@ -1251,18 +1251,6 @@ async fn the_lead_changes_its_own_routines_at_once_and_yours_only_when_you_appro
         .await
         .unwrap();
     assert_eq!(paused["status"], json!("paused"));
-    let edited = lead
-        .call(
-            "e1",
-            CHANGE_ROUTINE,
-            json!({ "timer_id": set["timer_id"], "action": "edit", "instruction": "later" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        (&edited["instruction"], &edited["status"]),
-        (&json!("later"), &json!("paused"))
-    );
     refused(
         lead.call(
             "e2",
@@ -1365,6 +1353,174 @@ async fn the_lead_changes_its_own_routines_at_once_and_yours_only_when_you_appro
     }
     .end()
     .await;
+}
+
+/// Approves `decision`, kills the hub just after the next run performs it,
+/// and has the run after the restart perform it again, as a recovery does.
+/// Returns the restarted hub and the outcome it records.
+async fn approve_and_recover(
+    hub: TestHub,
+    plan: &CrashPlan,
+    decision: DecisionId,
+) -> (TestHub, Json) {
+    hub.api
+        .decisions(DecisionRequest::Answer {
+            decision,
+            option: "approve".into(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let (lease, after) = begin(&*hub.link).await;
+    assert_eq!(after.perform, [decision]);
+    let killed = hub.link.begin_perform(&lease, after.run_id, decision).await;
+    assert!(Stop::from(killed.unwrap_err()).is_killed());
+    assert_eq!(plan.killed(), Some(perform::AFTER_EFFECT));
+    hub.clock.advance(PAST_LEASE);
+    let hub = hub.restart(Arc::new(NoHooks)).await;
+    hub.core.sweep_once().await.unwrap();
+    hub.hello().await;
+    let (lease, after) = begin(&*hub.link).await;
+    assert_eq!(after.perform, [decision], "still to be acted on");
+    let Perform::Recorded { outcome } = hub
+        .link
+        .begin_perform(&lease, after.run_id, decision)
+        .await
+        .unwrap()
+    else {
+        panic!("the hub changes a timer itself");
+    };
+    Running {
+        link: &*hub.link,
+        lease,
+        run: after,
+    }
+    .end()
+    .await;
+    (hub, outcome)
+}
+
+#[tokio::test]
+async fn editing_an_agents_routine_asks_as_creating_one_does_and_a_recovery_changes_nothing_more() {
+    let plan = CrashPlan::kill_at(perform::AFTER_EFFECT);
+    let hub = TestHub::with(HubSettings::default(), Arc::new(plan.clone())).await;
+    hub.hello().await;
+    let general = hub.general().await;
+    let agents = hub
+        .db
+        .create_timer(&NewTimer {
+            project_id: general.id,
+            lane_id: general.lead_lane_id,
+            agent_id: None,
+            task_ref: None,
+            category: TimerCategory::Schedule,
+            due_at: hub.clock.now() + Duration::from_secs(3600),
+            recurrence: Some(daily(9, 0, "UTC")),
+            instruction: "Check the build.".into(),
+            created_by: TimerCreator::Agent,
+            created_by_call: Some("set-1".into()),
+            requested: false,
+        })
+        .await
+        .unwrap();
+    let lead = lead_run(&hub, "m-1").await;
+    // A pause lowers activity: it runs at once.
+    let paused = lead
+        .call(
+            "p1",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": agents.id.to_string(), "action": "pause" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused["status"], json!("paused"));
+    // An edit sets what it does and how often: it asks below Autonomous.
+    assert_eq!(
+        lead.call(
+            "e1",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": agents.id.to_string(), "action": "edit",
+                    "instruction": "Run every check.", "rule": "interval",
+                    "minutes": 15, "zone": "UTC" }),
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(lead.end().await, RunOutcome::Deferred);
+    let before = hub.db.timer(agents.id).await.unwrap().unwrap();
+    assert_eq!(
+        before.instruction, "Check the build.",
+        "nothing before you answer"
+    );
+    let decision = hub
+        .db
+        .lane_decisions(general.lead_lane_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|decision| decision.tool == CHANGE_ROUTINE)
+        .unwrap();
+    assert!(
+        decision.context.contains("a routine an agent set")
+            && decision.context.contains("Run every check."),
+        "{}",
+        decision.context
+    );
+    let changed_at = hub.clock.now();
+    let (hub, outcome) = approve_and_recover(hub, &plan, decision.id).await;
+    assert_eq!(outcome["performed"], json!(true), "{outcome}");
+    let changed = hub.db.timer(agents.id).await.unwrap().unwrap();
+    assert_eq!(changed.instruction, "Run every check.");
+    assert_eq!(
+        changed
+            .recurrence
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        outcome["result"]["recurrence"].as_str()
+    );
+    assert!(
+        changed.due_at <= changed_at + Duration::from_secs(15 * 60),
+        "the next occurrence counts from the change, not from the recovery"
+    );
+    assert_eq!(
+        outcome["result"]["due_at"],
+        json!(threadlane_hub::format_time(changed.due_at))
+    );
+}
+
+#[tokio::test]
+async fn a_recovered_approved_cancel_reports_the_cancel_not_a_failure() {
+    let plan = CrashPlan::kill_at(perform::AFTER_EFFECT);
+    let hub = TestHub::with(HubSettings::default(), Arc::new(plan.clone())).await;
+    hub.hello().await;
+    let yours = your_routine(&hub, daily(9, 0, "UTC")).await;
+    let lead = lead_run(&hub, "m-1").await;
+    assert_eq!(
+        lead.call(
+            "c1",
+            CHANGE_ROUTINE,
+            json!({ "timer_id": yours.id.to_string(), "action": "cancel" }),
+        )
+        .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    lead.end().await;
+    let decision = hub
+        .db
+        .lane_decisions(hub.general().await.lead_lane_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|decision| decision.tool == CHANGE_ROUTINE)
+        .unwrap();
+    let (hub, outcome) = approve_and_recover(hub, &plan, decision.id).await;
+    assert_eq!(outcome["performed"], json!(true), "{outcome}");
+    assert_eq!(outcome["result"]["status"], json!("cancelled"), "{outcome}");
+    assert_eq!(
+        hub.db.timer(yours.id).await.unwrap().unwrap().status,
+        TimerStatus::Cancelled
+    );
 }
 
 #[tokio::test]
