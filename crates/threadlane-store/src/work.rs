@@ -219,10 +219,12 @@ impl HubDb {
            WHERE rg.run_id=r.id AND g.project_id=?1 AND g.source='timer' AND g.kind='timer_fired'
              AND json_extract(g.payload,'$.category')='schedule')
         FROM runs r JOIN lanes l ON l.id=r.lane_id
-        LEFT JOIN events e ON e.id=(SELECT MIN(re.event_id) FROM run_events re
+        LEFT JOIN events e ON e.id=(SELECT re.event_id FROM run_events re
           JOIN events f ON f.id=re.event_id
           WHERE re.run_id=r.id AND f.project_id=?1 AND f.source='timer' AND f.kind='timer_fired'
-            AND (?2 IS NULL OR json_extract(f.payload,'$.timer_id')=?2))
+            AND (?2 IS NULL OR json_extract(f.payload,'$.timer_id')=?2)
+          ORDER BY CASE WHEN json_extract(f.payload,'$.category')='schedule' THEN 0 ELSE 1 END,
+            re.event_id LIMIT 1)
         WHERE l.project_id=?1
           AND (e.id IS NOT NULL
             OR (?2 IS NULL AND l.kind='lead' AND r.status IN ('failed','abandoned')))

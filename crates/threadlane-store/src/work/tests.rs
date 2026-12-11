@@ -692,6 +692,29 @@ async fn edit_timer_changes_only_what_it_is_given_and_refuses_ended_timers() {
 }
 
 #[tokio::test]
+async fn a_run_that_took_a_follow_up_before_its_routine_is_shown_as_that_routine_s() {
+    // The follow-up fired first, so it has the lower event id, but the row
+    // is the routine's: a follow-up is no routine.
+    let db = hub().await;
+    let tx = db.db.begin().await.unwrap();
+    tx.conn().execute_batch(r#"
+        INSERT INTO sessions(id,lane_id,status,created_at,last_active_at) VALUES(1,1,'open',0,0);
+        INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,status,started_at,ended_at,error,rationale)
+          VALUES(1,1,1,1,1,'committed',100,101,NULL,'Fine');
+        INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status,status_reason)
+          VALUES(1,1,1,'timer','9:80','timer_fired','{"timer_id":9,"category":"follow_up","instruction":"Look again","occurrence":80}','system',1,80,'done',NULL),
+                (2,1,1,'timer','7:90','timer_fired','{"timer_id":7,"category":"schedule","instruction":"Check CI","occurrence":90}','system',1,90,'done',NULL);
+        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(1,2);
+    "#).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let all = db.project_runs(ProjectId(1), None, None, 50).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].timer, Some(TimerId(7)));
+    assert!(all[0].shared_with.is_empty(), "one routine");
+}
+
+#[tokio::test]
 async fn routine_usage_counts_a_shared_run_once_in_its_own_bucket_and_unknowns_as_unknown() {
     // Run 2 also took a follow-up, and run 5 took only one: a follow-up is
     // no routine, so neither makes a bucket of its own.
