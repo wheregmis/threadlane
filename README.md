@@ -311,7 +311,9 @@ To use OpenCode, install OpenCode 2 on the runner machine and connect a provider
 with `opencode auth`, then select it with `threadlane agent edit Lead --backend opencode`.
 Each run starts its own private OpenCode server (`--standalone`), so the background
 service is not needed. OpenCode has no listed skills or model-turn limit yet;
-Threadlane enforces the wall-time limit.
+Threadlane enforces the wall-time limit. Its JSON output does not say when a
+session compacts, so Threadlane cannot stop a run that keeps compacting
+without progress before that limit (docs/opencode-compaction.md).
 
 Starter agents (docs/agent-templates.md) come compiled into the hub: Chief of
 Staff, Engineer, Fullstack Developer, Backend Developer, Frontend Developer,
@@ -378,7 +380,17 @@ threadlane routine add -p web --weekdays mon,wed,fri --at 17:30 --zone Europe/Be
 threadlane routine pause 3                               # its number, as routines lists it
 threadlane routine resume 3                              # at its next occurrence
 threadlane routine cancel 3                              # for good
+threadlane routine watch-pr 3 acme/web#42                # skip runs while that PR is unchanged
+threadlane routine watch-pr 3 --off
 ```
+
+`watch-pr` is for a routine that only reads one pull request. Before each
+occurrence the hub reads that pull request's head, state, checks and reviews
+through `gh` (GET requests only). When they match what the last occurrence
+saw, and a run handled that occurrence successfully, the occurrence is logged
+as "Checked, no change." and no model starts. A first check, any change, a
+failed read, or a run that failed or has not finished yet still wakes the
+lead.
 
 `add` takes exactly one cadence: `--every` (minutes, or with a unit, such as
 `90m` or `2h`), `--daily HH:MM`, or `--weekdays` with `--at HH:MM`. Times are

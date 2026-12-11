@@ -53,6 +53,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0045_reply_streaming.sql"),
     include_str!("../migrations/0046_worker_paused.sql"),
     include_str!("../migrations/0047_reference_links.sql"),
+    include_str!("../migrations/0048_routine_pr_watch.sql"),
     include_str!("../migrations/0049_version_retention.sql"),
 ];
 

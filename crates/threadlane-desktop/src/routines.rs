@@ -293,11 +293,14 @@ fn row_of(timer: &Timer, when: &When, confirming: bool) -> RoutineRow {
         TimerCreator::Agent => "Set by an agent",
         TimerCreator::System => "Set by the system",
     };
-    let by = if timer.requested {
+    let mut by = if timer.requested {
         format!("{by} · work you requested")
     } else {
         by.to_owned()
     };
+    if let Some(pull) = &timer.watch_pr {
+        by.push_str(&format!(" · watches {pull}, skips when unchanged"));
+    }
     let fired = match (timer.fire_count, timer.last_fired_at) {
         (0, _) => "Not fired yet".to_owned(),
         (count, last) => {

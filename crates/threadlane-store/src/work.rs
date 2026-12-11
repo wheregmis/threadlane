@@ -184,7 +184,9 @@ impl HubDb {
 
     /// A project's run history (#897), newest first, at most `limit` rows: runs that
     /// consumed one of its timer events, its lead's failed or abandoned runs (only when
-    /// no `timer` is given), and timer occurrences that started no run. Scoped to
+    /// no `timer` is given), and timer occurrences that started no run. A run that took
+    /// events of several routines is one row naming them all in `shared_with` (#905),
+    /// and each of those routines' histories finds it. Scoped to
     /// `project` in both queries, so another project's runs never appear.
     pub async fn project_runs(
         &self,
@@ -210,7 +212,10 @@ impl HubDb {
             ELSE COALESCE(json_extract(e.payload,'$.occurrence'),e.received_at) END,
           COALESCE(json_extract(e.payload,'$.manual'),0), e.status_reason,
           (SELECT substr(json_extract(o.body,'$.text'),1,4000) FROM outbox o
-           WHERE o.run_id=r.id AND o.kind='message' ORDER BY o.id DESC LIMIT 1)
+           WHERE o.run_id=r.id AND o.kind='message' ORDER BY o.id DESC LIMIT 1),
+          (SELECT json_group_array(DISTINCT json_extract(g.payload,'$.timer_id')) FROM run_events rg
+           JOIN events g ON g.id=rg.event_id
+           WHERE rg.run_id=r.id AND g.project_id=?1 AND g.source='timer' AND g.kind='timer_fired')
         FROM runs r JOIN lanes l ON l.id=r.lane_id
         LEFT JOIN events e ON e.id=(SELECT MIN(re.event_id) FROM run_events re
           JOIN events f ON f.id=re.event_id
@@ -234,6 +239,18 @@ impl HubDb {
                     .filter(|text| !text.trim().is_empty())
                     .or(c.opt_text(15)?)
                     .map(|text| text.chars().take(4000).collect());
+                let mut routines: Vec<TimerId> = c
+                    .opt_de::<Vec<Option<i64>>>(16)?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flatten()
+                    .map(TimerId)
+                    .collect();
+                routines.sort_unstable();
+                routines.dedup();
+                if routines.len() < 2 {
+                    routines.clear();
+                }
                 Ok(RoutineRun {
                     position: RunCursor {
                         at: started,
@@ -243,6 +260,7 @@ impl HubDb {
                     lane: c.id(1)?,
                     task: c.opt_id(2)?,
                     timer: c.opt_id(10)?,
+                    shared_with: routines,
                     event: c.opt_id(9)?,
                     instruction: c.opt_text(11)?,
                     due: c.opt_ts(12)?,
@@ -289,6 +307,7 @@ impl HubDb {
                         lane: c.id(1)?,
                         task: c.opt_id(2)?,
                         timer: c.opt_id(3)?,
+                        shared_with: Vec::new(),
                         event: Some(event),
                         instruction: c.opt_text(4)?,
                         due: Some(due),
