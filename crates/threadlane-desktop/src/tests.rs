@@ -1187,6 +1187,7 @@ fn timer(id: i64, project: ProjectId, recurrence: Option<Recurrence>, by: TimerC
         last_fired_at: None,
         fire_count: 0,
         missed_grace_minutes: None,
+        watch_pr: None,
         requested: by == TimerCreator::User,
     }
 }
