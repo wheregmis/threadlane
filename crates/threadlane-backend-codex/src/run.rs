@@ -15,6 +15,7 @@ use tempfile::TempDir;
 use threadlane_core::backend::{BackendError, BackendEvent, BackendRun, NativeSession};
 pub use threadlane_core::codex_policy::RULES_FILE;
 use threadlane_core::codex_policy::{RULE_SUFFIX, is_generated_rules};
+use threadlane_core::time::{Clock, SystemClock, Timestamp};
 use threadlane_mcp::{McpServer, SERVER_NAME};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
@@ -466,6 +467,10 @@ pub(crate) struct CodexRun {
     /// The line being read. Kept here so a cancelled `next_event` loses nothing.
     line: Vec<u8>,
     done: bool,
+    /// When Codex said it had reached a usage limit.
+    limit_at: Option<Timestamp>,
+    /// Whether a usage limit's reset has been looked for.
+    reset_read: bool,
     server: Option<McpServer>,
     rules: Option<RulesFile>,
     /// Holds a one-shot question's answer schema; removed with the run.
@@ -506,6 +511,8 @@ impl CodexRun {
             pending: VecDeque::new(),
             line: Vec::new(),
             done: false,
+            limit_at: None,
+            reset_read: false,
             server,
             rules,
             _scratch: scratch,
@@ -521,6 +528,14 @@ impl CodexRun {
     async fn take_line(&mut self) {
         let bytes = mem::take(&mut self.line);
         let events = self.parser.line(&String::from_utf8_lossy(&bytes));
+        // Before the wait for the process to exit: a time of day in the
+        // message is on this day, whatever day the wait ends on.
+        if events
+            .iter()
+            .any(|event| matches!(event, BackendEvent::UsageLimit { .. }))
+        {
+            self.limit_at = Some(SystemClock.now());
+        }
         self.pending.extend(events);
         if !self.parser.ended() {
             return;
@@ -536,7 +551,30 @@ impl CodexRun {
         self.end();
     }
 
+    /// Gives a usage limit that is next to be returned its confirmed reset,
+    /// if there is one. The event stays queued meanwhile and the mark is set
+    /// last, so a cancelled `next_event` loses nothing and looks again.
+    async fn read_reset(&mut self) {
+        if self.reset_read
+            || !matches!(
+                self.pending.front(),
+                Some(BackendEvent::UsageLimit { resets_at: None })
+            )
+        {
+            return;
+        }
+        let said = self.parser.limit_said().unwrap_or_default();
+        let said_at = self.limit_at.unwrap_or_else(|| SystemClock.now());
+        let confirmed = crate::reset::confirmed(self.launch.home.as_deref(), said, said_at).await;
+        if let Some(BackendEvent::UsageLimit { resets_at }) = self.pending.front_mut() {
+            *resets_at = confirmed;
+        }
+        self.reset_read = true;
+    }
+
     async fn on_eof(&mut self) {
+        // Whatever Codex said, it said before it closed its output.
+        let closed_at = SystemClock.now();
         let secret = self.server.as_ref().map(|server| server.token().to_owned());
         if let Some(process) = self.process.as_mut() {
             let status = process.exit_within(EXIT_AFTER_EOF).await;
@@ -544,6 +582,9 @@ impl CodexRun {
             let status =
                 status.map_or_else(|| "did not exit".to_owned(), |status| status.to_string());
             let event = self.parser.closed(&stderr, &status);
+            if matches!(event, BackendEvent::UsageLimit { .. }) {
+                self.limit_at = Some(closed_at);
+            }
             self.pending.push_back(event);
         }
         self.end();
@@ -554,6 +595,7 @@ impl CodexRun {
 impl BackendRun for CodexRun {
     async fn next_event(&mut self) -> Option<BackendEvent> {
         loop {
+            self.read_reset().await;
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }

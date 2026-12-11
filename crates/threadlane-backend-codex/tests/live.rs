@@ -64,7 +64,7 @@ fn the_deny_rules_are_what_codex_s_own_checker_forbids() {
 
 #[tokio::test]
 #[ignore = "runs the real codex on the logged-in account"]
-async fn real_codex_conforms() {
+async fn real_codex_confirms() {
     let backend = CodexBackend::new(CodexConfig::default());
     let probe = backend.probe().await.expect("probe succeeds");
     eprintln!("probe: {probe:?}");

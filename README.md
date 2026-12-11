@@ -545,7 +545,7 @@ tools, resume by id, each deny rule refusing its command, and the usage limit.
 forge test -p threadlane-backend-claude --test live -- --ignored real_claude_passes_the_conformance_suite
 forge test -p threadlane-backend-antigravity --test live -- --ignored
 THREADLANE_OPENCODE=opencode2 THREADLANE_OPENCODE_MODEL=<provider/model> forge test -p threadlane-backend-opencode --test live -- --ignored
-THREADLANE_CODEX_MODEL=<model> forge test -p threadlane-backend-codex --test live -- --ignored real_codex_conforms
+THREADLANE_CODEX_MODEL=<model> forge test -p threadlane-backend-codex --test live -- --ignored real_codex_confirms
 forge test -p threadlane-backend-codex --test live -- --ignored the_deny_rules   # codex execpolicy check only; no model
 ```
 
