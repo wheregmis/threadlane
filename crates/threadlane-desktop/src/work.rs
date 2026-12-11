@@ -1188,7 +1188,11 @@ impl RunLines {
             (false, Some(_)) => "Scheduled".to_owned(),
             (false, None) => "Lead run".to_owned(),
         }];
-        if let Some(timer) = row.timer {
+        if row.shared_with.len() > 1 {
+            // One run took several routines' events (#905): name each.
+            let routines: Vec<String> = row.shared_with.iter().map(|t| format!("#{t}")).collect();
+            origin.push(format!("Shared run of routines {}", routines.join(", ")));
+        } else if let Some(timer) = row.timer {
             origin.push(format!("Routine #{timer}"));
         }
         if let Some(run) = row.run {
@@ -1366,6 +1370,7 @@ mod run_tests {
             lane: LaneId(3),
             task: None,
             timer: Some(TimerId(4)),
+            shared_with: Vec::new(),
             event: None,
             instruction: Some("Triage issues".into()),
             due: Some(Timestamp::from_millis(0)),
@@ -1417,6 +1422,22 @@ mod run_tests {
             at,
         );
         assert_eq!(lead.origin, "Lead run · Run 12");
+
+        let shared = RunLines::of(
+            &RoutineRun {
+                shared_with: vec![TimerId(4), TimerId(9)],
+                ..failed_run()
+            },
+            at,
+        );
+        assert_eq!(
+            shared.origin,
+            "Scheduled · Shared run of routines #4, #9 · Run 12"
+        );
+        assert_eq!(
+            shared.error.as_deref(),
+            Some("Error: codex exited with code 1: rate limited")
+        );
 
         let skipped = RunLines::of(
             &RoutineRun {

@@ -527,6 +527,75 @@ async fn project_runs_pages_mixed_rows_and_keeps_to_the_project_and_its_lead() {
 }
 
 #[tokio::test]
+async fn a_run_shared_by_two_routines_is_one_row_naming_both_and_each_routine_finds_it() {
+    let db = hub().await;
+    let tx = db.db.begin().await.unwrap();
+    tx.conn().execute_batch(r#"
+        INSERT INTO projects (id,name,max_parallel_tasks,created_at) VALUES (2,'Other',1,0);
+        INSERT INTO lanes(id,project_id,kind,task_id) VALUES(30,2,'lead',NULL);
+        INSERT INTO sessions(id,lane_id,status,created_at,last_active_at)
+          VALUES(1,1,'open',0,0),(3,30,'open',0,0);
+        INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,status,started_at,ended_at,error,rationale)
+          VALUES(1,1,1,1,1,'committed',100,101,NULL,'Fine'),
+                (2,1,1,1,2,'failed',200,201,'codex exited with code 1',NULL),
+                (3,1,1,1,3,'committed',300,301,NULL,'Fine');
+        INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status,status_reason)
+          VALUES(1,1,1,'timer','7:90','timer_fired','{"timer_id":7,"instruction":"Check CI","occurrence":90}','system',1,90,'done',NULL),
+                (2,1,1,'timer','8:190','timer_fired','{"timer_id":8,"instruction":"Check mail","occurrence":190}','system',1,190,'dead','Retries ran out'),
+                (3,1,1,'timer','7:195','timer_fired','{"timer_id":7,"instruction":"Check CI","occurrence":195}','system',1,195,'dead','Retries ran out'),
+                (4,1,1,'timer','8:290','timer_fired','{"timer_id":8,"instruction":"Check mail","occurrence":290}','system',1,290,'done',NULL),
+                (5,1,1,'timer','9:250','timer_fired','{"timer_id":9,"instruction":"Weekly","occurrence":250}','system',1,250,'pending',NULL),
+                (6,2,30,'timer','5:195','timer_fired','{"timer_id":5,"instruction":"Elsewhere","occurrence":195}','system',1,195,'done',NULL);
+        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,2),(2,3),(2,6),(3,4);
+    "#).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let all = db.project_runs(ProjectId(1), None, None, 50).await.unwrap();
+    let keys: Vec<_> = all
+        .iter()
+        .map(|row| (row.position.at.as_millis(), row.position.key))
+        .collect();
+    // The batched failure is one row; the unclaimed weekly event has no run.
+    assert_eq!(keys, [(300, 3), (250, -5), (200, 2), (100, 1)]);
+    let shared = &all[2];
+    assert_eq!(shared.run, Some(RunId(2)));
+    assert_eq!(shared.status, "failed");
+    assert_eq!(shared.error.as_deref(), Some("codex exited with code 1"));
+    assert_eq!(
+        shared.shared_with,
+        [TimerId(7), TimerId(8)],
+        "both routines, and not the other project's"
+    );
+    assert_eq!(shared.timer, Some(TimerId(8)), "the earliest event's routine");
+    assert!(all[0].shared_with.is_empty(), "a run of one routine");
+    assert!(all[1].shared_with.is_empty(), "an occurrence with no run");
+    assert_eq!(all[1].timer, Some(TimerId(9)));
+
+    for timer in [7, 8] {
+        let only = db
+            .project_runs(ProjectId(1), Some(TimerId(timer)), None, 50)
+            .await
+            .unwrap();
+        let found: Vec<_> = only.iter().filter(|row| row.run == Some(RunId(2))).collect();
+        assert_eq!(found.len(), 1, "routine {timer} finds the shared run once");
+        assert_eq!(found[0].timer, Some(TimerId(timer)));
+        assert_eq!(found[0].shared_with, [TimerId(7), TimerId(8)]);
+        assert_eq!(found[0].error.as_deref(), Some("codex exited with code 1"));
+    }
+
+    // One row per page: the shared run is neither repeated nor dropped.
+    let mut paged = Vec::new();
+    let mut before = None;
+    loop {
+        let page = db.project_runs(ProjectId(1), None, before, 1).await.unwrap();
+        let Some(last) = page.last() else { break };
+        before = Some(last.position);
+        paged.extend(page);
+    }
+    assert_eq!(paged, all);
+}
+
+#[tokio::test]
 async fn edit_timer_changes_only_what_it_is_given_and_refuses_ended_timers() {
     use threadlane_core::model::{
         NewTimer, Recurrence, Rule, TimerCategory, TimerCreator, TimerStatus,

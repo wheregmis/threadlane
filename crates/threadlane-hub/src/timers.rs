@@ -371,6 +371,7 @@ fn run_json(row: &RoutineRun) -> Json {
             None => "lead".to_owned(),
         },
         "timer_id": row.timer.map(|id| id.to_string()),
+        "shared_with_timer_ids": row.shared_with.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "instruction": row.instruction,
         "manual": row.manual,
         "due_at": row.due.map(format_time),
