@@ -1008,6 +1008,11 @@ pub struct Timer {
     /// Owner-created schedules can skip when lateness exceeds this grace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_grace_minutes: Option<u16>,
+    /// An owner routine that only reads this pull request: an occurrence
+    /// whose head, checks and reviews match the last one a run handled is
+    /// logged as checked with no change, without a model run (#910).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_pr: Option<Box<PrWatch>>,
     pub instruction: String,
     pub status: TimerStatus,
     pub created_by: TimerCreator,
@@ -1029,6 +1034,56 @@ impl Timer {
             && self.missed_grace_minutes.is_some_and(|minutes| {
                 now.saturating_since(self.due_at) > Duration::from_secs(u64::from(minutes) * 60)
             })
+    }
+}
+
+/// The pull request a routine watches (#910): `owner/name#number`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrWatch {
+    /// `owner/name`.
+    pub repository: String,
+    pub number: u64,
+}
+
+impl PrWatch {
+    /// Whether `name` is a plausible `owner/name`: two non-empty parts of
+    /// letters, digits, `-`, `_` and `.`, neither starting with a dot.
+    #[must_use]
+    pub fn valid_repository(name: &str) -> bool {
+        let mut parts = name.split('/');
+        let part = |part: Option<&str>| {
+            part.is_some_and(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+        };
+        part(parts.next()) && part(parts.next()) && parts.next().is_none()
+    }
+}
+
+impl fmt::Display for PrWatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.repository, self.number)
+    }
+}
+
+impl FromStr for PrWatch {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let wrong = || format!("expected owner/name#number, not {text:?}");
+        let (repository, number) = text.trim().rsplit_once('#').ok_or_else(wrong)?;
+        let number: u64 = number.parse().map_err(|_| wrong())?;
+        if number == 0 || !Self::valid_repository(repository) {
+            return Err(wrong());
+        }
+        Ok(Self {
+            repository: repository.to_owned(),
+            number,
+        })
     }
 }
 

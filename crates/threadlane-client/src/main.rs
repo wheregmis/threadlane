@@ -12,7 +12,9 @@ use clap::{ArgGroup, Parser, Subcommand};
 use threadlane_client::{ClientCore, ClientDirs, SpaceFeedItem};
 use threadlane_core::client::{ApiError, OperationsRequest, OrgRequest};
 use threadlane_core::model::{AnsweredBy, BackendKind, Mode, OutboxKind};
-use threadlane_core::model::{Recurrence, Rule, Timer, TimerCreator, TimerStatus, Weekday};
+use threadlane_core::model::{
+    PrWatch, Recurrence, Rule, Timer, TimerCreator, TimerStatus, Weekday,
+};
 use threadlane_core::time::{Clock as _, SystemClock};
 
 /// Talk to your Threadlane hubs.
@@ -652,6 +654,23 @@ enum RoutineCommand {
         space: Option<String>,
         /// Its number, as `threadlane routines` lists it.
         timer: String,
+    },
+    /// Make a routine of yours a read-only watch of one pull request: when
+    /// its head, checks and reviews are as the last handled run saw them,
+    /// the run is logged as checked with no change and no model is started.
+    #[command(name = "watch-pr", group(ArgGroup::new("watch").required(true)))]
+    WatchPr {
+        /// The space (paired hub name); may be left out if only one is paired.
+        #[arg(short, long)]
+        space: Option<String>,
+        /// Its number, as `threadlane routines` lists it.
+        timer: String,
+        /// The pull request, as owner/name#number.
+        #[arg(group = "watch", value_name = "OWNER/NAME#NUMBER")]
+        pull_request: Option<PrWatch>,
+        /// Stop watching: wake on every occurrence again.
+        #[arg(long, group = "watch")]
+        off: bool,
     },
 }
 
@@ -1401,6 +1420,17 @@ async fn routine(core: &ClientCore, command: RoutineCommand) -> anyhow::Result<(
             let timer = core.cancel_timer(space.as_deref(), &timer).await?;
             println!("cancelled {}", timer.id);
         }
+        RoutineCommand::WatchPr {
+            space,
+            timer,
+            pull_request,
+            off: _,
+        } => {
+            let timer = core
+                .watch_pull_request(space.as_deref(), &timer, pull_request)
+                .await?;
+            println!("{}", timer_line(&timer));
+        }
     }
     Ok(())
 }
@@ -1430,8 +1460,11 @@ fn timer_line(timer: &Timer) -> String {
     let policy = timer
         .missed_grace_minutes
         .map_or_else(String::new, |n| format!(", skip if more than {n}m late"));
+    let watch = timer.watch_pr.as_ref().map_or_else(String::new, |pull| {
+        format!(", watching {pull}: skips when unchanged")
+    });
     format!(
-        "{} {what}, {next}{paused}{by}{policy}: {}",
+        "{} {what}, {next}{paused}{by}{policy}{watch}: {}",
         timer.id, timer.instruction
     )
 }

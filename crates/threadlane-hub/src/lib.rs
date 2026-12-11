@@ -31,6 +31,7 @@ mod pacing;
 mod page;
 mod pairing;
 mod placement;
+mod pr_watch;
 mod proposal;
 mod publish;
 pub mod remote_runner;

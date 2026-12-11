@@ -3,7 +3,7 @@
 
 use threadlane_core::client::{ApiError, TimerReply, TimerRequest};
 use threadlane_core::ids::TimerId;
-use threadlane_core::model::{Recurrence, Timer};
+use threadlane_core::model::{PrWatch, Recurrence, Timer};
 
 use crate::{ClientCore, ClientError, api_error, wrong_reply};
 
@@ -107,6 +107,30 @@ impl ClientCore {
     ) -> Result<Timer, ClientError> {
         let timer = self.timer_id(space, timer)?;
         self.one_timer(space, TimerRequest::Pause { timer }).await
+    }
+
+    /// Makes routine `timer` a read-only watch of `pull_request`, so an
+    /// occurrence that finds it as the last handled run saw it wakes nothing,
+    /// or with `None` an ordinary routine again (#910).
+    ///
+    /// # Errors
+    ///
+    /// No such hub or timer, several hubs and none named, or the hub's error.
+    pub async fn watch_pull_request(
+        &self,
+        space: Option<&str>,
+        timer: &str,
+        pull_request: Option<PrWatch>,
+    ) -> Result<Timer, ClientError> {
+        let timer = self.timer_id(space, timer)?;
+        self.one_timer(
+            space,
+            TimerRequest::WatchPullRequest {
+                timer,
+                pull_request,
+            },
+        )
+        .await
     }
 
     /// Resumes a paused timer.

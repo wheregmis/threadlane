@@ -937,8 +937,44 @@ impl HubCore {
                 inner.hook.reach(scheduler::AFTER_FIRE)?;
                 continue;
             }
+            // A pull-request watch reads its pull request first (#910): as the
+            // last handled run saw it, the occurrence is only logged.
+            let watch = match (&timer.watch_pr, next, inner.github.as_deref()) {
+                (Some(watch), Some(next), Some(github)) => {
+                    let read = crate::pr_watch::read(github, watch).await;
+                    if let Ok(snapshot) = &read
+                        && inner.db.handled_pr_snapshot(timer.id).await?.as_ref() == Some(snapshot)
+                    {
+                        match inner
+                            .db
+                            .skip_unchanged_routine(
+                                timer.id,
+                                timer.due_at,
+                                next,
+                                now,
+                                crate::pr_watch::note(watch, &read),
+                            )
+                            .await
+                        {
+                            Ok(())
+                            | Err(
+                                StoreError::Conflict(_)
+                                | StoreError::NotFound { kind: "timer", .. },
+                            ) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        inner.hook.reach(scheduler::AFTER_FIRE)?;
+                        continue;
+                    }
+                    Some(crate::pr_watch::note(watch, &read))
+                }
+                _ => None,
+            };
             match inner.db.fire(timer.id, timer.due_at, next, now).await {
-                Ok(Inserted::New(_)) => {
+                Ok(Inserted::New(event)) => {
+                    if let Some(watch) = &watch {
+                        inner.db.note_pr_watch(event, watch).await?;
+                    }
                     lanes.insert(timer.lane_id);
                 }
                 Ok(Inserted::Duplicate(_)) => {}
@@ -1081,6 +1117,21 @@ pub(crate) async fn handle(core: &HubCore, request: TimerRequest) -> Result<Time
                         other => ended(other),
                     },
                 )?,
+            })
+        }
+        TimerRequest::WatchPullRequest {
+            timer: id,
+            pull_request,
+        } => {
+            timer(db, id).await?;
+            Ok(TimerReply::Timer {
+                timer: db
+                    .set_routine_pr_watch(id, pull_request.as_ref())
+                    .await
+                    .map_err(|error| match error {
+                        StoreError::Invalid(why) => ApiError::Invalid(why),
+                        other => ended(other),
+                    })?,
             })
         }
         TimerRequest::Cancel { timer: id } => {

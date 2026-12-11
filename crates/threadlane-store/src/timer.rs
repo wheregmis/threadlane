@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use threadlane_core::ids::{EventId, ProjectId, TimerId};
 use threadlane_core::model::{
-    EventKind, Inserted, MAX_MISSED_GRACE_MINUTES, NewEvent, NewTimer, Recurrence, Timer,
+    EventKind, Inserted, MAX_MISSED_GRACE_MINUTES, NewEvent, NewTimer, PrWatch, Recurrence, Timer,
     TimerCategory, TimerCreator, TimerStatus, Trust,
 };
 use threadlane_core::store::{StoreError, StoreResult, TimerStore};
@@ -17,13 +17,24 @@ use crate::decision::{expire_in, expiring_decision};
 use crate::inbox::{insert_event_in, insert_event_with_skip_in};
 use crate::row::{Cols, json_text, opt_raw, params};
 
+/// Why a watched routine's occurrence was skipped (#910).
+pub const PR_UNCHANGED: &str = "Checked, no change.";
+
+/// Why a routine occurrence records a receipt and wakes nothing.
+enum Skip {
+    /// More than its grace late.
+    Late,
+    /// Its pull request is as the last handled run saw it, with what was read.
+    Unchanged(serde_json::Value),
+}
+
 /// Source name of `timer_fired` events.
 pub const TIMER_SOURCE: &str = "timer";
 
 pub(crate) const TIMER_FIELDS: &str =
     "id, project_id, lane_id, agent_id, task_ref, category, due_at,
     recurrence, instruction, status, created_by, created_by_call, last_fired_at, fire_count,
-    requested, missed_grace_minutes";
+    requested, missed_grace_minutes, watch_pr";
 
 pub(crate) fn decode_timer(row: &Row) -> StoreResult<Timer> {
     let c = Cols(row);
@@ -48,6 +59,7 @@ pub(crate) fn decode_timer(row: &Row) -> StoreResult<Timer> {
             .map(u16::try_from)
             .transpose()
             .map_err(|_| StoreError::Corrupt("invalid stored missed-run grace".into()))?,
+        watch_pr: c.opt_de(16)?,
     })
 }
 
@@ -199,6 +211,34 @@ impl HubDb {
         next: Timestamp,
         now: Timestamp,
     ) -> StoreResult<()> {
+        self.skip_routine(id, occurrence, next, now, Skip::Late)
+            .await
+    }
+
+    /// Like [`Self::skip_late_routine`], for a pull-request watch whose pull
+    /// request is as the last handled run saw it (#910): one skipped receipt
+    /// saying it was checked with no change, carrying `watch` (the
+    /// repository, number and snapshot read), and no wake.
+    pub async fn skip_unchanged_routine(
+        &self,
+        id: TimerId,
+        occurrence: Timestamp,
+        next: Timestamp,
+        now: Timestamp,
+        watch: serde_json::Value,
+    ) -> StoreResult<()> {
+        self.skip_routine(id, occurrence, next, now, Skip::Unchanged(watch))
+            .await
+    }
+
+    async fn skip_routine(
+        &self,
+        id: TimerId,
+        occurrence: Timestamp,
+        next: Timestamp,
+        now: Timestamp,
+        skip: Skip,
+    ) -> StoreResult<()> {
         if next <= now || next <= occurrence {
             return Err(StoreError::Invalid(
                 "the next routine occurrence must be in the future".into(),
@@ -209,10 +249,11 @@ impl HubDb {
         let timer = timer_in(conn, id)
             .await?
             .ok_or_else(|| StoreError::not_found("timer", id))?;
-        if timer.due_at != occurrence
-            || timer.status != TimerStatus::Active
-            || !timer.skips_late_at(now)
-        {
+        let still = match &skip {
+            Skip::Late => timer.skips_late_at(now),
+            Skip::Unchanged(_) => timer.watch_pr.is_some(),
+        };
+        if timer.due_at != occurrence || timer.status != TimerStatus::Active || !still {
             return Err(StoreError::Conflict(format!(
                 "routine {id} changed before it could be skipped"
             )));
@@ -228,8 +269,21 @@ impl HubDb {
                 "routine {id} cannot be skipped at {occurrence}"
             )));
         }
-        let grace = timer.missed_grace_minutes.expect("skip has a grace");
-        let reason = format!("Skipped because it was more than {grace} minutes late.");
+        let mut payload = json!({
+            "timer_id": id, "category": timer.category, "instruction": timer.instruction,
+            "occurrence": occurrence, "created_by": timer.created_by, "next_due_at": next,
+        });
+        let reason = match skip {
+            Skip::Late => {
+                let grace = timer.missed_grace_minutes.expect("skip has a grace");
+                payload["grace_minutes"] = json!(grace);
+                format!("Skipped because it was more than {grace} minutes late.")
+            }
+            Skip::Unchanged(watch) => {
+                payload["pr_watch"] = watch;
+                PR_UNCHANGED.to_owned()
+            }
+        };
         let receipt = insert_event_with_skip_in(
             conn,
             &NewEvent {
@@ -244,11 +298,7 @@ impl HubDb {
                 decision_ref: None,
                 reply_to_ref: None,
                 received_at: now,
-                payload: json!({
-                    "timer_id": id, "category": timer.category, "instruction": timer.instruction,
-                    "occurrence": occurrence, "created_by": timer.created_by, "next_due_at": next,
-                    "grace_minutes": grace,
-                }),
+                payload,
             },
             Some(&reason),
         )
@@ -258,6 +308,103 @@ impl HubDb {
                 "routine {id} already recorded {occurrence}"
             )));
         }
+        tx.commit().await
+    }
+
+    /// Marks an owner routine as a read-only watch of `watch`, or with
+    /// `None` as an ordinary routine again (#910).
+    pub async fn set_routine_pr_watch(
+        &self,
+        id: TimerId,
+        watch: Option<&PrWatch>,
+    ) -> StoreResult<Timer> {
+        if let Some(watch) = watch
+            && (watch.number == 0 || !PrWatch::valid_repository(&watch.repository))
+        {
+            return Err(StoreError::Invalid(format!(
+                "{watch} is not a pull request: expected owner/name#number"
+            )));
+        }
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let timer = timer_in(conn, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("timer", id))?;
+        if timer.category != TimerCategory::Schedule
+            || timer.created_by != TimerCreator::User
+            || timer.recurrence.is_none()
+            || !matches!(timer.status, TimerStatus::Active | TimerStatus::Paused)
+        {
+            return Err(StoreError::Invalid(
+                "Only an active or paused routine of yours can watch a pull request.".into(),
+            ));
+        }
+        let stored = watch
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StoreError::Invalid(error.to_string()))?;
+        exec(
+            conn,
+            "UPDATE timers SET watch_pr = ?1 WHERE id = ?2",
+            params![
+                stored.map_or(turso::Value::Null, turso::Value::Text),
+                id.get()
+            ],
+        )
+        .await?;
+        let saved = timer_in(conn, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("timer", id))?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    /// The pull-request snapshot the routine's last scheduled occurrence
+    /// recorded, when a run consumed that occurrence and committed (#910).
+    /// `None` when there is no such occurrence, it read no snapshot (GitHub
+    /// was unreachable, say), it has not been run yet, or its last run did
+    /// not commit: none of those is "handled", so the next check wakes.
+    /// Skipped receipts and runs you started by hand are passed over.
+    pub async fn handled_pr_snapshot(&self, id: TimerId) -> StoreResult<Option<String>> {
+        let conn = self.db.reader()?;
+        let last = query_opt(
+            &conn,
+            "SELECT json_extract(e.payload, '$.pr_watch.snapshot'),
+                    (SELECT r.status FROM run_events re JOIN runs r ON r.id = re.run_id
+                      WHERE re.event_id = e.id ORDER BY r.id DESC LIMIT 1)
+               FROM events e
+              WHERE e.source = ?1 AND e.kind = 'timer_fired' AND e.status <> 'skipped'
+                AND json_extract(e.payload, '$.timer_id') = ?2
+                AND json_extract(e.payload, '$.manual') IS NULL
+              ORDER BY e.id DESC LIMIT 1",
+            params![TIMER_SOURCE, id.get()],
+            |row| {
+                let c = Cols(row);
+                Ok((c.opt_text(0)?, c.opt_text(1)?))
+            },
+        )
+        .await?;
+        Ok(match last {
+            Some((Some(snapshot), Some(status))) if status == "committed" => Some(snapshot),
+            _ => None,
+        })
+    }
+
+    /// Records on a fired occurrence what its pull-request watch read
+    /// (#910): `watch` holds the repository, number, and either the snapshot
+    /// or why it could not be read.
+    pub async fn note_pr_watch(
+        &self,
+        event: EventId,
+        watch: &serde_json::Value,
+    ) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        exec(
+            tx.conn(),
+            "UPDATE events SET payload = json_set(payload, '$.pr_watch', json(?1)) WHERE id = ?2",
+            params![watch.to_string(), event.get()],
+        )
+        .await?;
         tx.commit().await
     }
 

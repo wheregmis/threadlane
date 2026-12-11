@@ -1597,3 +1597,207 @@ async fn you_edit_a_routine_from_the_app() {
         Err(ApiError::Invalid(_))
     ));
 }
+
+/// A pull request's state as the fake GitHub answers it (#910).
+fn pull(head: &str, checks: &[(&str, Option<&str>)]) -> threadlane_core::github::PullRequestState {
+    threadlane_core::github::PullRequestState {
+        head_repository: "acme/api".into(),
+        head_ref: "feature".into(),
+        base_ref: "main".into(),
+        head_sha: head.into(),
+        draft: false,
+        mergeable_state: "unknown".into(),
+        checks: checks
+            .iter()
+            .map(|(name, conclusion)| threadlane_core::github::CheckRun {
+                name: (*name).into(),
+                conclusion: conclusion.map(str::to_owned),
+            })
+            .collect(),
+        url: "https://github.com/acme/api/pull/7".into(),
+        state: "open".into(),
+        merged: false,
+    }
+}
+
+#[tokio::test]
+async fn a_watched_pull_request_that_did_not_change_since_a_handled_run_wakes_nothing() {
+    let github = threadlane_testkit::fakes::FakeGithub::default();
+    let plain = TestHub::start().await;
+    let core = plain.core.clone().with_github(Arc::new(github.clone()));
+    let hub = TestHub::around(core, plain.clock.clone()).await;
+    hub.hello().await;
+    hub.dreaming_off(None).await;
+    let routine = your_routine(
+        &hub,
+        Recurrence {
+            rule: Rule::Interval { minutes: 15 },
+            zone: "UTC".into(),
+        },
+    )
+    .await;
+    let watch: threadlane_core::model::PrWatch = "acme/api#7".parse().unwrap();
+    let TimerReply::Timer { timer: watched } = hub
+        .api
+        .timers(TimerRequest::WatchPullRequest {
+            timer: routine.id,
+            pull_request: Some(watch.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a timer");
+    };
+    assert_eq!(watched.watch_pr, Some(Box::new(watch)));
+    let reviews = "repos/acme/api/pulls/7/reviews?per_page=100";
+    github.set_read(reviews, json!([]));
+    github.set_pull_request("acme/api", 7, Ok(pull("abc", &[("test", Some("success"))])));
+    let lane = routine.lane_id;
+    let mut due = routine.due_at;
+    let mut occur = async |hub: &TestHub| {
+        hub.clock.set(due);
+        due = due + Duration::from_secs(15 * 60);
+        hub.core.schedule_once().await.unwrap()
+    };
+    let handle = async |hub: &TestHub| {
+        let (lease, run) = begin(&*hub.link).await;
+        assert_eq!(run.lane_kind, LaneKind::Lead);
+        hub.link.complete(&lease, run.run_id, None).await.unwrap();
+        hub.link.release(&lease).await.unwrap();
+    };
+
+    // The first check wakes the lead, and records what it read.
+    assert_eq!(occur(&hub).await, 1, "a first check wakes");
+    let first = hub.db.pending_events(lane).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].payload["pr_watch"]["snapshot"].is_string());
+    // Not handled yet: the same pull request wakes again.
+    assert_eq!(occur(&hub).await, 1, "an unhandled check is not unchanged");
+    handle(&hub).await;
+    assert!(
+        hub.db
+            .handled_pr_snapshot(routine.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Handled and unchanged: logged, no run, nothing pending.
+    assert_eq!(
+        occur(&hub).await,
+        0,
+        "an unchanged pull request wakes nothing"
+    );
+    assert!(hub.db.pending_events(lane).await.unwrap().is_empty());
+    let skipped = timer_events(&hub).await.pop().unwrap();
+    assert_eq!(skipped.status, EventStatus::Skipped);
+    assert_eq!(
+        skipped.status_reason.as_deref(),
+        Some(threadlane_store::PR_UNCHANGED)
+    );
+    // A restart marks nothing new as handled and keeps the handled snapshot.
+    let restarted = hub.restart(Arc::new(NoHooks)).await;
+    let core = restarted.core.clone().with_github(Arc::new(github.clone()));
+    let hub = TestHub::around(core, restarted.clock.clone()).await;
+    assert_eq!(occur(&hub).await, 0, "still unchanged after a restart");
+
+    // The same head with a new check result wakes once.
+    github.set_pull_request(
+        "acme/api",
+        7,
+        Ok(pull(
+            "abc",
+            &[("test", Some("success")), ("lint", Some("failure"))],
+        )),
+    );
+    assert_eq!(occur(&hub).await, 1, "a same-head check result wakes");
+    handle(&hub).await;
+    assert_eq!(occur(&hub).await, 0);
+
+    // A review wakes once.
+    github.set_read(reviews, json!([{"id": 1, "state": "CHANGES_REQUESTED"}]));
+    assert_eq!(occur(&hub).await, 1, "a review wakes");
+    handle(&hub).await;
+    assert_eq!(occur(&hub).await, 0);
+
+    // GitHub out of reach is no "no change": it wakes, saying so.
+    github.set_pull_request(
+        "acme/api",
+        7,
+        Err("HTTP 403: Resource not accessible".into()),
+    );
+    assert_eq!(occur(&hub).await, 1, "a failed read wakes");
+    let pending = hub.db.pending_events(lane).await.unwrap();
+    assert!(
+        pending[0].payload["pr_watch"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("403"),
+        "{:?}",
+        pending[0].payload
+    );
+    handle(&hub).await;
+    // Readable again but last handled with no snapshot: wakes once more.
+    github.set_pull_request(
+        "acme/api",
+        7,
+        Ok(pull(
+            "abc",
+            &[("test", Some("success")), ("lint", Some("failure"))],
+        )),
+    );
+    assert_eq!(
+        occur(&hub).await,
+        1,
+        "after a failed read the next check wakes"
+    );
+
+    // An ordinary routine again: it wakes every time.
+    hub.api
+        .timers(TimerRequest::WatchPullRequest {
+            timer: routine.id,
+            pull_request: None,
+        })
+        .await
+        .unwrap();
+    handle(&hub).await;
+    assert_eq!(occur(&hub).await, 1, "an ordinary routine always wakes");
+}
+
+#[tokio::test]
+async fn only_your_recurring_routines_can_watch_a_pull_request() {
+    let hub = hub().await;
+    let watch: threadlane_core::model::PrWatch = "acme/api#7".parse().unwrap();
+    let lead = lead_run(&hub, "m-1").await;
+    lead.call(
+        "c1",
+        SET_FOLLOW_UP,
+        json!({ "instruction": "Check the build.", "in_minutes": 30 }),
+    )
+    .await
+    .unwrap();
+    lead.end().await;
+    let id = hub.db.project_timers(hub.general().await.id).await.unwrap()[0].id;
+    let refused = hub
+        .api
+        .timers(TimerRequest::WatchPullRequest {
+            timer: id,
+            pull_request: Some(watch),
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(ApiError::Invalid(why)) if why.contains("routine of yours")),
+        "{refused:?}"
+    );
+    assert!("acme#7".parse::<threadlane_core::model::PrWatch>().is_err());
+    assert!(
+        "acme/api#0"
+            .parse::<threadlane_core::model::PrWatch>()
+            .is_err()
+    );
+    assert!(
+        "acme/api"
+            .parse::<threadlane_core::model::PrWatch>()
+            .is_err()
+    );
+}

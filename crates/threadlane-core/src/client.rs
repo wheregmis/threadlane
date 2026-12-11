@@ -20,7 +20,7 @@ use crate::ids::{
 use crate::live::{LiveCursor, LiveRunUpdate};
 use crate::model::{
     Account, Agent, BackendKind, Cell, Decision, DecisionStat, EventKind, Machine, MemoryFile,
-    Mode, OutboxMessage, Recurrence, Repository, Run, StandingRule, Task, Timer,
+    Mode, OutboxMessage, PrWatch, Recurrence, Repository, Run, StandingRule, Task, Timer,
 };
 use crate::reference::ReferenceLink;
 use crate::time::Timestamp;
@@ -1522,6 +1522,13 @@ pub enum TimerRequest {
         timer: TimerId,
         instruction: Option<String>,
         recurrence: Option<Recurrence>,
+    },
+    /// Marks a routine of yours as a read-only watch of one pull request, or
+    /// with `None` as an ordinary routine again (#910). A separate operation
+    /// so a hub before it refuses the opt-in rather than ignoring it.
+    WatchPullRequest {
+        timer: TimerId,
+        pull_request: Option<PrWatch>,
     },
 }
 
