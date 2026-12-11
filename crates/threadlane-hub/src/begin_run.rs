@@ -297,16 +297,18 @@ impl LocalLink {
                 &[]
             };
         // A fresh delegated task is told what else is underway here (#908).
-        let (siblings, more_siblings) = match &task {
+        // It is also handed what the tasks it waited on produced.
+        let (siblings, more_siblings, prerequisites) = match &task {
             Some(task) if !dreaming && review.is_none() && plan.new_native_id.is_some() => {
                 let tasks = db
                     .tasks_for_projects(&[project.id])
                     .await
                     .map_err(link_error)?;
                 let repositories = db.repositories(project.id).await.map_err(link_error)?;
-                crate::context::siblings(task, &tasks, &repositories)
+                let (siblings, more) = crate::context::siblings(task, &tasks, &repositories);
+                (siblings, more, crate::context::prerequisites(task, &tasks))
             }
-            _ => (Vec::new(), 0),
+            _ => (Vec::new(), 0, Vec::new()),
         };
         let decisions = if dreaming {
             Vec::new()
@@ -341,6 +343,7 @@ impl LocalLink {
                 references,
                 siblings: &siblings,
                 more_siblings,
+                prerequisites: &prerequisites,
                 recent: &recent,
                 decisions: &decisions,
                 events: &events,
