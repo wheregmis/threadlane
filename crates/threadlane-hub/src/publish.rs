@@ -740,6 +740,53 @@ pub(crate) async fn pr_readiness(
     Ok(view)
 }
 
+/// Why a `create_task` call's `pr_review` cannot be reviewed (#900), or
+/// `None`: GitHub has the repository but no pull request with that number in
+/// it, so every review run would fail to fetch its ref. When the hub does
+/// not read GitHub, cannot reach it, or cannot see the repository itself,
+/// the task is created as before and the runner reports a missing ref.
+pub(crate) async fn missing_review_pull_request(
+    db: &HubDb,
+    github: Option<&dyn threadlane_core::github::GithubSource>,
+    lane: &Lane,
+    arguments: &Json,
+) -> Result<Option<String>, ToolError> {
+    let Some(args) = arguments.get("pr_review") else {
+        return Ok(None);
+    };
+    // A malformed pr_review is refused by create_task itself, with its reason.
+    let Ok((_, repository, number)) =
+        crate::tools::review_pull_request(db, lane.project_id, args).await
+    else {
+        return Ok(None);
+    };
+    let (Some(github), Some(full_name)) = (github, github_repository(&repository.remote_url))
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        github
+            .read(&format!("repos/{full_name}/pulls/{number}"))
+            .await,
+        Ok(None)
+    ) {
+        return Ok(None);
+    }
+    // A repository gh cannot see answers 404 too: only refuse when it can.
+    if !matches!(
+        github.read(&format!("repos/{full_name}")).await,
+        Ok(Some(_))
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "pull request #{number} does not exist in {} ({full_name}), so the review task was not \
+         created. Check the PR number and the repository, and pass the registration whose \
+         remote has that pull request",
+        repository.name
+    )))
+}
+
 /// Why the lead may not merge (#763), or `None`: each pull request it names
 /// must still be at its `expected_head`, be green on GitHub, and have a code
 /// review that approved exactly that head. The owner is still asked after.

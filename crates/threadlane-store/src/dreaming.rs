@@ -1,5 +1,7 @@
 //! Durable dreaming configuration and history over timers, runs and memory versions.
 
+use std::borrow::Cow;
+
 use serde_json::{Value as Json, json};
 use threadlane_core::client::{DreamChange, DreamSummary};
 use threadlane_core::ids::{DecisionId, EventId, LaneId, ProjectId, RunId, TaskId, TimerId};
@@ -41,9 +43,14 @@ const UNFINISHED: &str = "r.status IN ('failed','abandoned','stopped')";
 /// from the hub-written prefix of its recorded `error` (#750). Backend text
 /// after the prefix, and any unrecognised or historical diagnostic, is
 /// withheld: it can carry credentials and Dreaming hands it to the lead model.
-fn end_reason(status: &str, error: Option<&str>) -> Option<(&'static str, &'static str)> {
+/// A setup failure (#900) is shown whole: its step and reason are written by
+/// the runner from fixed text, never copied from a command's output.
+fn end_reason(status: &str, error: Option<&str>) -> Option<(&'static str, Cow<'static, str>)> {
     let error = error.unwrap_or_default();
-    Some(match status {
+    if status == "failed" && error.starts_with(crate::task::SETUP_FAILED_ERROR) {
+        return Some(("setup_failed", Cow::Owned(error.to_owned())));
+    }
+    let (code, summary) = match status {
         "stopped" => ("stopped_by_user", "stopped by the user"),
         "abandoned" if error == "stopped by the user" => ("stopped_by_user", "stopped by the user"),
         "abandoned" if error == crate::inbox::LEASE_TIMED_OUT => (
@@ -91,7 +98,8 @@ fn end_reason(status: &str, error: Option<&str>) -> Option<(&'static str, &'stat
             "the run failed; the backend's diagnostic is withheld",
         ),
         _ => return None,
-    })
+    };
+    Some((code, Cow::Borrowed(summary)))
 }
 
 /// Sets `end_code` and `end_reason` on `run` when it ended without committing.
@@ -753,6 +761,25 @@ mod tests {
             ),
             "backend_not_installed"
         );
+    }
+
+    #[test]
+    fn a_setup_failure_shows_its_step_and_reason() {
+        let error = crate::task::setup_failed_error(
+            "fetching refs/pull/9/head from app",
+            "the remote has no such ref; pull request #9 may not exist in app",
+        );
+        let (code, summary) = end_reason("failed", Some(&error)).unwrap();
+        assert_eq!(code, "setup_failed");
+        assert!(
+            summary.contains("fetching refs/pull/9/head from app"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("pull request #9 may not exist"),
+            "{summary}"
+        );
+        assert!(!summary.contains("withheld"), "{summary}");
     }
 
     fn code_of(status: &str, error: &str) -> &'static str {

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use threadlane_core::codex_policy::{RULE_SUFFIX, RULES_FILE};
 use threadlane_core::forge::{ApprovedBranch, Forge};
 use threadlane_core::ids::{ProjectId, RepositoryId, RunId, TaskId};
-use threadlane_core::link::{PROGRESS_WRITTEN, PullRequestReview, RunReview};
+use threadlane_core::link::{PROGRESS_WRITTEN, PullRequestReview, RunFailure, RunReview};
 use threadlane_core::model::{LaneKind, Repository};
 use threadlane_core::workspace::{
     ReviewCheckout, ReviewRevision, SavedRemoval, WorkspaceRemoval, Workspaces, task_branch,
@@ -768,6 +768,78 @@ async fn a_standalone_pr_review_fetches_its_head_and_completes_from_a_detached_c
         calls
             .iter()
             .any(|call| matches!(call, Call::Complete { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_pr_review_of_a_pull_request_the_remote_lacks_fails_without_a_retry() {
+    let h = Harness::new();
+    let mut s = setup();
+    s.workspaces = GitWorkspaces::new(h.config.lanes_dir.parent().unwrap().join("workspaces"));
+    s.prepare(T1).await;
+    let mut assignment = assignment(12);
+    assignment.lane_kind = LaneKind::Task;
+    assignment.task_id = Some(T1);
+    // No refs/pull/43/head was ever pushed, and the commit is not in the clone.
+    assignment.pr_review = Some(PullRequestReview {
+        number: 43,
+        revision: ReviewRevision {
+            repository: s.repository.id,
+            commit: "b".repeat(40),
+        },
+    });
+    assignment.repositories.push(s.repository.clone());
+    h.link.grant(lease(LANE));
+    h.link.push_begin(Ok(run(assignment)));
+    h.runner.work_once().await.unwrap();
+
+    assert!(h.backend.scripted.received().is_empty());
+    let failures: Vec<RunFailure> = h
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Fail { failure, .. } => Some(failure),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [RunFailure::SetupFailed {
+            step: "fetching refs/pull/43/head from app".into(),
+            reason: "the remote has no such ref, so pull request #43 does not exist in app. \
+                     Check the PR number and repository"
+                .into(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_review_commit_on_a_pull_request_the_remote_has_is_retried_as_usual() {
+    let s = setup();
+    s.prepare(T1).await;
+    let seed = s.dir.path().join("remotes/app-seed");
+    git(
+        &seed,
+        &["push", &s.repository.remote_url, "HEAD:refs/pull/44/head"],
+    );
+    let revision = ReviewRevision {
+        repository: s.repository.id,
+        commit: "c".repeat(40),
+    };
+    let prepared = s
+        .workspaces
+        .prepare_review(
+            T1,
+            ReviewCheckout::PullRequest(44),
+            std::slice::from_ref(&s.repository),
+            std::slice::from_ref(&revision),
+        )
+        .await;
+    assert!(prepared.is_err(), "{prepared:?}");
+    // The ref exists, so the hub can't be told retrying is pointless.
+    assert_eq!(
+        s.workspaces.review_setup_failure(&s.repository, 44).await,
+        None
     );
 }
 

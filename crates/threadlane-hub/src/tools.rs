@@ -1274,6 +1274,18 @@ pub(crate) async fn review_head(
     project: ProjectId,
     args: &Json,
 ) -> Result<PrReviewHead, ToolError> {
+    review_pull_request(db, project, args)
+        .await
+        .map(|(target, _, _)| target)
+}
+
+/// The head a `pr_review` argument names, with the registration and number
+/// of its pull request.
+pub(crate) async fn review_pull_request(
+    db: &HubDb,
+    project: ProjectId,
+    args: &Json,
+) -> Result<(PrReviewHead, Repository, u64), ToolError> {
     let object = fields(args, &["repository", "number", "head"])?;
     let name = text_field(object, "repository")?.ok_or_else(|| missing("repository"))?;
     let from_url = threadlane_core::github::pull_request_number(name);
@@ -1287,7 +1299,8 @@ pub(crate) async fn review_head(
     let head = text_field(object, "head")?.ok_or_else(|| missing("head"))?;
     let repositories = db.repositories(project).await.map_err(tool_error)?;
     let repository = resolve_review_repository(&repositories, name)?;
-    PrReviewHead::new(repository, number, head).map_err(tool_error)
+    let target = PrReviewHead::new(repository, number, head).map_err(tool_error)?;
+    Ok((target, repository.clone(), number))
 }
 
 /// The registration `name` names: its registration name, or its GitHub
