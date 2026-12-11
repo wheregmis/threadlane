@@ -2327,8 +2327,26 @@ async fn the_lead_updates_lists_and_cancels_tasks_and_a_cancelled_task_runs_no_m
         UPDATE_TASK,
         json!({ "task_id": 1, "title": "x" }),
     )
+    .await
+    .unwrap();
+    // An ended task can still be renamed (#914), but stays ended.
+    assert_eq!(
+        (&late["title"], &late["status"]),
+        (&json!("x"), &json!("cancelled"))
+    );
+    let reopened = call(
+        &hub,
+        &lease,
+        &run,
+        "toolu_7b",
+        UPDATE_TASK,
+        json!({ "task_id": 1, "depends_on": [] }),
+    )
     .await;
-    assert!(matches!(late, Err(ToolError::Failed(_))), "{late:?}");
+    assert!(
+        matches!(reopened, Err(ToolError::Failed(_))),
+        "{reopened:?}"
+    );
     // The docs task waited for the page, which can now never be done: it
     // is cancelled with it, and says why.
     let results = task_results(&hub).await;
