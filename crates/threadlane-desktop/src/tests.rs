@@ -5449,7 +5449,13 @@ async fn metrics_cards_show_each_hubs_snapshot_and_its_own_error() {
         "timer_lateness": {"count": 2, "mean_ms": 24_520.0, "max_ms": 7_200_000},
         "outbox_lag_ms": 125_000, "messages_per_day": {"2026-01-01": 4},
         "silent_run_ratio": 0.25, "decisions_per_day": 5,
-        "answer_latency": {"count": 0, "mean_ms": null, "max_ms": null}, "standing_rules_created": 1
+        "answer_latency": {"count": 0, "mean_ms": null, "max_ms": null}, "standing_rules_created": 1,
+        "review_outcomes": [
+            {"agent": "Iris", "backend": "claude", "model": "opus", "reviewed": 4,
+             "approved": 3, "first_reviews": 2, "first_pass": 1},
+            {"agent": "Rex", "backend": "codex", "model": null, "reviewed": 1,
+             "approved": 1, "first_reviews": 1, "first_pass": 1}
+        ]
     })).unwrap());
     for space in ["work", "home"] {
         state.apply_metrics(space.to_owned(), load_metrics(&core, space).await);
@@ -5473,6 +5479,11 @@ async fn metrics_cards_show_each_hubs_snapshot_and_its_own_error() {
     );
     assert_eq!(rows["Decisions in 24 hours"], "5 by you · 0 automatic");
     assert_eq!(rows["Silent runs"], "25%");
+    assert_eq!(
+        rows["Review outcomes"],
+        "Iris on claude opus: 3 of 4 approved, 1 of 2 tasks first time · \
+         Rex on codex: 1 of 1 approved, 1 of 1 task first time"
+    );
     assert!(
         state
             .metrics_rows("home", &when)

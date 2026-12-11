@@ -11,8 +11,8 @@ use threadlane_core::model::{
 use threadlane_core::store::{OrgStore, SessionStore, TaskStore};
 use threadlane_core::time::Clock;
 use threadlane_hub::{
-    BUILD_COMMIT, CREATE_TASK, LEAD_INSTRUCTIONS, LEAD_RULES, MEMORY_CREATE, TASK_RULES,
-    format_time,
+    BUILD_COMMIT, CREATE_TASK, FINISH_TASK, LEAD_INSTRUCTIONS, LEAD_RULES, MEMORY_CREATE,
+    TASK_RULES, format_time,
 };
 
 use crate::common::{Reply, TestHub, begin, play};
@@ -454,6 +454,94 @@ async fn a_fresh_delegated_task_is_told_of_the_other_tasks_underway_in_its_proje
     );
     let own = task_run.task_id.unwrap();
     assert!(!prompt.contains(&format!("- {own} (")), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_task_that_waited_on_another_is_handed_its_report() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let engineer = hub
+        .db
+        .create_agent(&NewAgent::named("Iris", "engineer"))
+        .await
+        .unwrap();
+    hub.db
+        .bind(&NewBinding {
+            project_id: hub.general().await.id,
+            agent_id: engineer.id,
+            mode: Some(Mode::OnRequest),
+            is_lead: false,
+            max_parallel: 1,
+        })
+        .await
+        .unwrap();
+    hub.send("m-1", "Design the schema, then build the API on it")
+        .await;
+    run_with(
+        &*hub.link,
+        &[
+            (
+                CREATE_TASK,
+                json!({ "title": "schema", "goal": "the schema is designed", "agent": "Iris" }),
+            ),
+            (
+                CREATE_TASK,
+                json!({
+                    "title": "api",
+                    "goal": "the API serves the schema",
+                    "agent": "Iris",
+                    "depends_on": ["T-0001"],
+                }),
+            ),
+        ],
+    )
+    .await;
+
+    let mut prompt = None;
+    for _ in 0..20 {
+        let (lease, run) = begin(&*hub.link).await;
+        match run.task_id.map(|id| id.to_string()).as_deref() {
+            Some("T-0001") => {
+                assert!(
+                    !run.prompt.contains("This task waited on"),
+                    "{}",
+                    run.prompt
+                );
+                call_all(
+                    &*hub.link,
+                    &lease,
+                    &run,
+                    &[
+                        write("project/tasks/T-0001.md", "# Schema\nDone."),
+                        (
+                            FINISH_TASK,
+                            json!({ "summary": "Users table with email unique.\nSee migrations/0001.sql." }),
+                        ),
+                    ],
+                )
+                .await;
+            }
+            Some("T-0002") => prompt = Some(run.prompt.clone()),
+            _ => {}
+        }
+        hub.link.complete(&lease, run.run_id, None).await.unwrap();
+        assert_eq!(hub.link.begin_run(&lease).await.unwrap(), Begin::Idle);
+        hub.link.release(&lease).await.unwrap();
+        if prompt.is_some() {
+            break;
+        }
+    }
+    let prompt = prompt.expect("the dependent task ran");
+    let waited = prompt
+        .find("This task waited on the tasks below, and they have finished.")
+        .unwrap_or_else(|| panic!("{prompt}"));
+    assert!(
+        prompt.contains(
+            "- T-0001 \"schema\" reported:\n  > Users table with email unique.\n  > See migrations/0001.sql.\n"
+        ),
+        "{prompt}"
+    );
+    assert!(waited < prompt.find("New events").unwrap(), "{prompt}");
 }
 
 #[tokio::test]

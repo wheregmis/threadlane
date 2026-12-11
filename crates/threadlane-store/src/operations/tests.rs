@@ -540,3 +540,66 @@ async fn bindings_at_their_project_mode_follow_it_and_no_other_changes() -> Stor
     assert_eq!(version, crate::SCHEMA_VERSION);
     Ok(())
 }
+
+#[tokio::test]
+async fn review_outcomes_credit_each_verdict_to_the_submitting_agent_backend_and_model() {
+    let db = history().await;
+    let tx = db.db.begin().await.unwrap();
+    tx.conn()
+        .execute_batch(
+            "INSERT INTO agents (id, name, role) VALUES (10, 'Iris', 'engineer'), (11, 'Rex', 'reviewer');
+             INSERT INTO lanes (id, project_id, kind) VALUES
+               (5, 1, 'task'), (6, 1, 'task'), (7, 1, 'task'), (8, 2, 'task');
+             INSERT INTO sessions (id, lane_id, status, created_at, last_active_at) VALUES
+               (5, 5, 'open', 0, 0), (6, 6, 'open', 0, 0), (7, 7, 'open', 0, 0), (8, 8, 'open', 0, 0);
+             INSERT INTO tasks (id, project_id, lane_id, agent_id, title, goal, origin, status, created_at)
+               VALUES (1, 1, 5, 10, 'a', 'a', 'agent', 'done', 0),
+                      (2, 1, 6, 10, 'b', 'b', 'agent', 'done', 0),
+                      (3, 1, 7, 10, 'c', 'c', 'agent', 'in_review', 0),
+                      (4, 2, 8, 10, 'd', 'd', 'agent', 'done', 0);
+             INSERT INTO runs (id, lane_id, session_id, machine_id, lease_epoch, agent_id, backend,
+                               model, status, started_at, ended_at)
+               VALUES (101, 5, 5, 1, 1, 10, 'claude', 'opus', 'committed', 0, 1),
+                      (102, 5, 5, 1, 1, 10, 'claude', 'opus', 'committed', 2, 3),
+                      (103, 6, 6, 1, 1, 10, 'codex', NULL, 'committed', 0, 1),
+                      (104, 7, 7, 1, 1, 10, 'claude', 'opus', 'committed', 0, 1),
+                      (105, 7, 7, 1, 1, 10, 'claude', 'opus', 'committed', 2, 3),
+                      (106, 8, 8, 1, 1, 10, 'claude', 'opus', 'committed', 0, 1);
+             INSERT INTO task_reviews (submission_run, task_id, reviewer, revisions,
+                                       implementation_result, state, verdict)
+               VALUES (101, 1, 11, '[]', '{}', 'changes_requested', 'changes_requested'),
+                      (102, 1, 11, '[]', '{}', 'approved', 'approved'),
+                      (103, 2, 11, '[]', '{}', 'approved', 'approved'),
+                      (104, 3, 11, '[]', '{}', 'cancelled', NULL),
+                      (105, 3, 11, '[]', '{}', 'pending', 'approved'),
+                      (106, 4, 11, '[]', '{}', 'approved', 'approved');",
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let outcome = |backend: &str, model: Option<&str>, counts: [i64; 4]| ReviewOutcome {
+        agent: "Iris".to_owned(),
+        backend: Some(backend.to_owned()),
+        model: model.map(str::to_owned),
+        reviewed: counts[0],
+        approved: counts[1],
+        first_reviews: counts[2],
+        first_pass: counts[3],
+    };
+    assert_eq!(
+        db.operations_metrics(Some(GENERAL))
+            .await
+            .unwrap()
+            .review_outcomes,
+        [
+            outcome("claude", Some("opus"), [2, 1, 1, 0]),
+            outcome("codex", None, [1, 1, 1, 1]),
+        ],
+        "a pending or cancelled round has no verdict yet"
+    );
+    assert_eq!(
+        db.operations_metrics(None).await.unwrap().review_outcomes[0],
+        outcome("claude", Some("opus"), [3, 2, 2, 1])
+    );
+    assert!(metrics().await.review_outcomes.is_empty());
+}

@@ -1683,6 +1683,27 @@ pub struct Latency {
     pub max_ms: Option<i64>,
 }
 
+/// How the Reviewer judged the work one agent submitted on one backend and
+/// model: the factory's own quality signal, to compare agents, backends and
+/// models on real tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOutcome {
+    /// The agent that submitted the work.
+    pub agent: String,
+    /// The backend of the submitting run, absent for runs that did not record it.
+    pub backend: Option<String>,
+    /// The model of the submitting run, absent when it ran the backend's default.
+    pub model: Option<String>,
+    /// Submissions that got a verdict.
+    pub reviewed: i64,
+    /// Of those, the ones approved.
+    pub approved: i64,
+    /// Tasks whose first submission with a verdict came from this agent, backend and model.
+    pub first_reviews: i64,
+    /// Of those tasks, the ones approved on that first review.
+    pub first_pass: i64,
+}
+
 /// Delivery state counts for an operations snapshot, scoped like its outbox lag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryHealth {
@@ -1739,6 +1760,10 @@ pub struct OperationsMetrics {
     pub answer_latency: Latency,
     /// Standing rules ever created, including revoked rules.
     pub standing_rules_created: i64,
+    /// Reviewer verdicts on submitted work by agent, backend and model, most
+    /// reviewed first; empty from older hubs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_outcomes: Vec<ReviewOutcome>,
 }
 
 fn deserialize_lane_lag<'de, D>(deserializer: D) -> Result<BTreeMap<LaneId, i64>, D::Error>

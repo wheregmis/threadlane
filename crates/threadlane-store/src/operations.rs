@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use threadlane_core::client::{
-    DeliveryHealth, LaneInspection, Latency, OperationsMetrics, TraceInspection, TracedToolCall,
+    DeliveryHealth, LaneInspection, Latency, OperationsMetrics, ReviewOutcome, TraceInspection,
+    TracedToolCall,
 };
 use threadlane_core::ids::{EventId, LaneId, ProjectId};
 use threadlane_core::model::Event;
@@ -200,6 +201,40 @@ impl HubDb {
             |row| Cols(row).i64(0),
         )
         .await?;
+        // Each verdict is credited to the run that submitted the work. A task's
+        // first verdict also says whether it passed review first time.
+        let review_outcomes = query_all(
+            &conn,
+            "WITH decided AS (
+                SELECT r.state = 'approved' AS approved, a.name AS agent, s.backend, s.model,
+                       r.submission_run = (SELECT MIN(f.submission_run) FROM task_reviews f
+                           WHERE f.task_id = r.task_id
+                             AND f.state IN ('approved', 'changes_requested')) AS first
+                FROM task_reviews r JOIN tasks t ON t.id = r.task_id
+                JOIN runs s ON s.id = r.submission_run JOIN agents a ON a.id = s.agent_id
+                WHERE r.state IN ('approved', 'changes_requested')
+                  AND (?1 IS NULL OR t.project_id = ?1)
+             )
+             SELECT agent, backend, model, COUNT(*), COUNT(CASE WHEN approved THEN 1 END),
+                    COUNT(CASE WHEN first THEN 1 END),
+                    COUNT(CASE WHEN first AND approved THEN 1 END)
+             FROM decided GROUP BY agent, backend, model
+             ORDER BY COUNT(*) DESC, agent, backend, model",
+            params![opt_raw(project, ProjectId::get)],
+            |row| {
+                let c = Cols(row);
+                Ok(ReviewOutcome {
+                    agent: c.text(0)?,
+                    backend: c.opt_text(1)?,
+                    model: c.opt_text(2)?,
+                    reviewed: c.i64(3)?,
+                    approved: c.i64(4)?,
+                    first_reviews: c.i64(5)?,
+                    first_pass: c.i64(6)?,
+                })
+            },
+        )
+        .await?;
         exec(&conn, "COMMIT", ()).await?;
         Ok(OperationsMetrics {
             at,
@@ -218,6 +253,7 @@ impl HubDb {
             classifier_decisions_per_day,
             answer_latency,
             standing_rules_created,
+            review_outcomes,
         })
     }
 
