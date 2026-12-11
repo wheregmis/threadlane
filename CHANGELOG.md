@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.73](https://github.com/wheregmis/threadlane/compare/v0.1.72...v0.1.73) (2026-12-11)
+
+
+### Bug Fixes
+
+* count only routine events in usage by routine and a run's routines ([887d740](https://github.com/wheregmis/threadlane/commit/887d740a2ee14713653bc8a98015a46eb9599140))
+* count only routine events in usage by routine and a run's routines ([aaf1b3d](https://github.com/wheregmis/threadlane/commit/aaf1b3db9b6187bcb8a2807297c21acd409c06fc))
+* show a run that also took a follow-up under its routine ([f807f94](https://github.com/wheregmis/threadlane/commit/f807f943b4813aba93f6a6ca77cf11c2d7af2ea5))
+
 ## [0.1.72](https://github.com/wheregmis/threadlane/compare/v0.1.71...v0.1.72) (2026-12-11)
 
 
