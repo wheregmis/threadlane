@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.72](https://github.com/wheregmis/threadlane/compare/v0.1.71...v0.1.72) (2026-12-11)
+
+
+### Features
+
+* bound oversized progress files in fresh task prompts ([#912](https://github.com/wheregmis/threadlane/issues/912)) ([f16196f](https://github.com/wheregmis/threadlane/commit/f16196fd6adbfd9c0704b64ff667cab65c349d58))
+* let a routine watch a pull request and skip runs when it has not changed ([#910](https://github.com/wheregmis/threadlane/issues/910)) ([70c9f23](https://github.com/wheregmis/threadlane/commit/70c9f2389d4ef4967e10062d452b64246b62edd3))
+* rank exact IDs and current-project work first in the #task picker ([#911](https://github.com/wheregmis/threadlane/issues/911)) ([c505255](https://github.com/wheregmis/threadlane/commit/c505255a46e800ef852ba89653cc80c6f886d03b))
+* show active sibling tasks in delegated task context ([#908](https://github.com/wheregmis/threadlane/issues/908)) ([693464a](https://github.com/wheregmis/threadlane/commit/693464ad546113262d0e8a0eb80d6b86faa52afa))
+* show token usage and reported cost by routine ([#909](https://github.com/wheregmis/threadlane/issues/909)) ([d7578fb](https://github.com/wheregmis/threadlane/commit/d7578fb3ec6c5a4f0d1d902d7ef12ca6baad6af6))
+
+
+### Bug Fixes
+
+* keep per-routine run history working with older hubs ([#904](https://github.com/wheregmis/threadlane/issues/904)) ([923498d](https://github.com/wheregmis/threadlane/commit/923498d1b994f5c20bfbcf51db142d3a229537b7))
+* report imported skill files apart from provider readiness ([#906](https://github.com/wheregmis/threadlane/issues/906)) ([d276c39](https://github.com/wheregmis/threadlane/commit/d276c397310d34c8a7eb2355591ca7c7bcdeacc1))
+* show every routine of a shared failed run in project history ([#905](https://github.com/wheregmis/threadlane/issues/905)) ([792c27b](https://github.com/wheregmis/threadlane/commit/792c27b8c7ab40842c1b401135b51fe29fcefbd9))
+
 ## [0.1.71](https://github.com/wheregmis/threadlane/compare/v0.1.70...v0.1.71) (2026-12-10)
 
 
