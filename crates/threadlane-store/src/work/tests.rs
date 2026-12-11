@@ -566,7 +566,11 @@ async fn a_run_shared_by_two_routines_is_one_row_naming_both_and_each_routine_fi
         [TimerId(7), TimerId(8)],
         "both routines, and not the other project's"
     );
-    assert_eq!(shared.timer, Some(TimerId(8)), "the earliest event's routine");
+    assert_eq!(
+        shared.timer,
+        Some(TimerId(8)),
+        "the earliest event's routine"
+    );
     assert!(all[0].shared_with.is_empty(), "a run of one routine");
     assert!(all[1].shared_with.is_empty(), "an occurrence with no run");
     assert_eq!(all[1].timer, Some(TimerId(9)));
@@ -576,7 +580,10 @@ async fn a_run_shared_by_two_routines_is_one_row_naming_both_and_each_routine_fi
             .project_runs(ProjectId(1), Some(TimerId(timer)), None, 50)
             .await
             .unwrap();
-        let found: Vec<_> = only.iter().filter(|row| row.run == Some(RunId(2))).collect();
+        let found: Vec<_> = only
+            .iter()
+            .filter(|row| row.run == Some(RunId(2)))
+            .collect();
         assert_eq!(found.len(), 1, "routine {timer} finds the shared run once");
         assert_eq!(found[0].timer, Some(TimerId(timer)));
         assert_eq!(found[0].shared_with, [TimerId(7), TimerId(8)]);
@@ -587,7 +594,10 @@ async fn a_run_shared_by_two_routines_is_one_row_naming_both_and_each_routine_fi
     let mut paged = Vec::new();
     let mut before = None;
     loop {
-        let page = db.project_runs(ProjectId(1), None, before, 1).await.unwrap();
+        let page = db
+            .project_runs(ProjectId(1), None, before, 1)
+            .await
+            .unwrap();
         let Some(last) = page.last() else { break };
         before = Some(last.position);
         paged.extend(page);
