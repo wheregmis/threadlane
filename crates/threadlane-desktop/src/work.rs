@@ -23,7 +23,7 @@ use threadlane_client::ClientCore;
 use threadlane_core::{
     client::{OverviewReply, OverviewRequest},
     ids::{EventId, TaskId, TimerId},
-    work::{CacheUsage, Occurrence, OutputSource, RoutineRun, RunCursor, UsageGroup},
+    work::{CacheUsage, Occurrence, OutputSource, RoutineRun, RoutineUsage, RunCursor, UsageGroup},
 };
 use threadlane_desktop::{Activity, When, count_form, format_count, format_usd};
 
@@ -44,6 +44,8 @@ pub(super) enum WorkPage {
     Agenda,
     Tomorrow(String),
     Usage(u32),
+    /// Usage by routine over so many days (#909).
+    RoutineUsage(u32),
     Outputs {
         project: String,
         search: String,
@@ -76,6 +78,7 @@ impl WorkPage {
                 tomorrow_in: Some(zone.clone()),
             },
             Self::Usage(days) => OverviewRequest::SpaceUsage { days: *days },
+            Self::RoutineUsage(days) => OverviewRequest::RoutineUsage { days: *days },
             Self::Outputs { project, search } => OverviewRequest::Outputs {
                 project: project.clone(),
                 search: search.clone(),
@@ -96,6 +99,7 @@ impl WorkPage {
             Self::History { .. } | Self::Runs { .. } => "Run history",
             Self::Agenda | Self::Tomorrow(_) => "Routine agenda",
             Self::Usage(_) => "Usage",
+            Self::RoutineUsage(_) => "Usage by routine",
             Self::Outputs { .. } => "Project outputs",
             Self::Image { .. } => "Attachment",
         }
@@ -470,6 +474,16 @@ impl Desktop {
                     choice
                 }
             }));
+        let range = range.child(div().w(rems(1.))).child(
+            self.work_link(
+                "usage-by-routine",
+                "By routine",
+                space,
+                WorkPage::RoutineUsage(days),
+                cx,
+            )
+            .tab_stop(true),
+        );
         let compact = usage_is_compact(
             window.viewport_size().width,
             window.rem_size(),
@@ -645,6 +659,42 @@ impl Desktop {
                     .child(div().w_full().pr(SCROLLBAR_GUTTER).pb_4().child(body)),
             )
             .into_any_element()
+    }
+
+    /// One routine's usage, or a shared bucket's, with links to the run
+    /// history of each routine in it (#909).
+    fn routine_usage_row(&self, space: &str, usage: &RoutineUsage, cx: &mut Context<Self>) -> Div {
+        let lines = RoutineUsageLines::of(usage);
+        v_flex()
+            .gap_1()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(section(lines.heading))
+            .child(meta(lines.figures, cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(usage.routines.iter().map(|timer| {
+                        self.work_link(
+                            format!("routine-usage-{}-{timer}", usage.project),
+                            if usage.shared() {
+                                format!("Runs of #{timer}")
+                            } else {
+                                "Run history".to_owned()
+                            },
+                            space,
+                            WorkPage::Runs {
+                                project: usage.project.clone(),
+                                timer: Some(*timer),
+                                before: None,
+                            },
+                            cx,
+                        )
+                        .tab_stop(true)
+                    })),
+            )
     }
 
     fn usage_group(
@@ -884,6 +934,12 @@ impl Desktop {
         }
         match (&self.work.data, page) {
             (None, _) => body = body.child(meta("Loading…", cx)),
+            (Some(Err(error)), WorkPage::RoutineUsage(_)) if error.contains("routine_usage") => {
+                body = body.child(meta(
+                    "This hub can’t show usage by routine yet. Update the hub to see it.",
+                    cx,
+                ));
+            }
             (Some(Err(error)), _) => {
                 body = body.child(meta(error.clone(), cx).text_color(cx.theme().danger));
             }
@@ -966,6 +1022,47 @@ impl Desktop {
                         page(Some(last.position)),
                         cx,
                     ));
+                }
+            }
+            (Some(Ok(OverviewReply::RoutineUsage { routines })), WorkPage::RoutineUsage(days)) => {
+                body = body.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children([1, 7, 30, 90].map(|d| {
+                            let choice = self
+                                .work_link(
+                                    format!("routine-range-{d}"),
+                                    format!("{d} {}", count_form(d, "day", "days")),
+                                    space,
+                                    WorkPage::RoutineUsage(d),
+                                    cx,
+                                )
+                                .tab_stop(true)
+                                .selected(d == *days);
+                            if d == *days {
+                                choice.secondary().outline()
+                            } else {
+                                choice
+                            }
+                        }))
+                        .child(div().w(rems(1.)))
+                        .child(
+                            self.work_link(
+                                "usage-by-agent",
+                                "By agent",
+                                space,
+                                WorkPage::Usage(*days),
+                                cx,
+                            )
+                            .tab_stop(true),
+                        ),
+                );
+                if routines.is_empty() {
+                    body = body.child(meta("No routine runs in this period.", cx).py_4());
+                }
+                for usage in routines {
+                    body = body.child(self.routine_usage_row(space, usage, cx));
                 }
             }
             (Some(Ok(OverviewReply::Agenda { recent, upcoming })), _) => {
@@ -1210,6 +1307,65 @@ impl Desktop {
 }
 
 /// A stable element key for a run history entry.
+/// What a row of usage by routine says (#909).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RoutineUsageLines {
+    pub heading: String,
+    pub figures: String,
+}
+
+impl RoutineUsageLines {
+    pub(super) fn of(usage: &RoutineUsage) -> Self {
+        let heading = if usage.shared() {
+            let routines: Vec<String> = usage.routines.iter().map(|t| format!("#{t}")).collect();
+            format!(
+                "{} · Shared runs of routines {}",
+                usage.project,
+                routines.join(", ")
+            )
+        } else {
+            let id = usage
+                .routines
+                .first()
+                .map_or_else(String::new, |t| format!("#{t}"));
+            let what = usage
+                .instruction
+                .as_deref()
+                .and_then(|text| text.lines().next())
+                .map_or_else(|| "Removed routine".to_owned(), str::to_owned);
+            format!("{} · {id} {what}", usage.project)
+        };
+        let runs = format!(
+            "{} {}",
+            format_count(u128::from(usage.runs)),
+            count_form(usage.runs, "run", "runs")
+        );
+        let tokens = match usage.median_tokens {
+            Some(median) => format!(
+                "median {} tokens ({} of {} reported)",
+                format_count(u128::from(median)),
+                usage.token_reports,
+                usage.runs
+            ),
+            None => "tokens unknown".to_owned(),
+        };
+        let cost = if usage.cost_reports == 0 {
+            "cost unknown".to_owned()
+        } else {
+            format!(
+                "{} reported ({} of {})",
+                format_usd(usage.cost),
+                usage.cost_reports,
+                usage.runs
+            )
+        };
+        Self {
+            heading,
+            figures: format!("{runs} · {tokens} · {cost}"),
+        }
+    }
+}
+
 fn run_key(row: &RoutineRun) -> String {
     format!("{}-{}", row.position.at.as_millis(), row.position.key)
 }
@@ -1718,5 +1874,52 @@ mod compat_tests {
         .expect("project runs");
         assert_eq!(answered, None);
         assert_eq!(reply, OverviewReply::ProjectRuns { rows: Vec::new() });
+    }
+}
+
+#[cfg(test)]
+mod routine_usage_tests {
+    use threadlane_core::ids::{RunId, TimerId};
+    use threadlane_core::work::RoutineUsage;
+
+    use super::RoutineUsageLines;
+
+    fn usage(routines: &[i64], runs: u64, token_reports: u64, cost_reports: u64) -> RoutineUsage {
+        RoutineUsage {
+            project: "web".into(),
+            routines: routines.iter().copied().map(TimerId).collect(),
+            instruction: (routines.len() == 1).then(|| "Check CI\nthen report".into()),
+            runs,
+            tokens: 4400,
+            token_reports,
+            median_tokens: (token_reports > 0).then_some(2200),
+            cost: 1.5,
+            cost_reports,
+            run_ids: vec![RunId(1)],
+        }
+    }
+
+    #[test]
+    fn a_routine_s_line_says_what_was_reported_and_what_is_unknown() {
+        assert_eq!(
+            RoutineUsageLines::of(&usage(&[7], 3, 2, 1)),
+            RoutineUsageLines {
+                heading: "web · #7 Check CI".into(),
+                figures: "3 runs · median 2,200 tokens (2 of 3 reported) · $1.50 reported (1 of 3)"
+                    .into(),
+            }
+        );
+        assert_eq!(
+            RoutineUsageLines::of(&usage(&[7], 1, 0, 0)).figures,
+            "1 run · tokens unknown · cost unknown"
+        );
+    }
+
+    #[test]
+    fn a_shared_bucket_is_marked_shared_and_names_each_routine() {
+        assert_eq!(
+            RoutineUsageLines::of(&usage(&[7, 8], 1, 1, 1)).heading,
+            "web · Shared runs of routines #7, #8"
+        );
     }
 }

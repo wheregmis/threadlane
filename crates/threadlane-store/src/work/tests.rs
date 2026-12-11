@@ -689,3 +689,67 @@ async fn edit_timer_changes_only_what_it_is_given_and_refuses_ended_timers() {
         (TimerStatus::Cancelled, "Check twice")
     );
 }
+
+#[tokio::test]
+async fn routine_usage_counts_a_shared_run_once_in_its_own_bucket_and_unknowns_as_unknown() {
+    let db = hub().await;
+    let tx = db.db.begin().await.unwrap();
+    tx.conn().execute_batch(r#"
+        INSERT INTO sessions(id,lane_id,status,created_at,last_active_at) VALUES(1,1,'open',0,0);
+        INSERT INTO timers(id,project_id,lane_id,category,due_at,instruction,status,created_by,fire_count,requested)
+          VALUES(7,1,1,'schedule',0,'Check CI','active','user',0,1),
+                (8,1,1,'schedule',0,'Check mail','active','user',0,1);
+        INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,backend,status,started_at,ended_at)
+          VALUES(1,1,1,1,1,'claude','committed',10,11),(2,1,1,1,2,'claude','committed',20,21),
+                (3,1,1,1,3,'claude','failed',30,31),(4,1,1,1,4,'claude','committed',40,41),
+                (5,1,1,1,5,'claude','committed',50,51),(6,1,1,1,6,'claude','committed',60,61);
+        INSERT INTO journal(run_id,seq,at,entry) VALUES
+          (1,1,11,'{"type":"finished","usage":{"usage":{"input_tokens":100,"output_tokens":10},"total_cost_usd":0.5}}'),
+          (2,1,21,'{"type":"finished","usage":{"usage":{"input_tokens":300,"output_tokens":30}}}'),
+          (4,1,41,'{"type":"finished","usage":{"usage":{"input_tokens":500,"output_tokens":50},"total_cost_usd":1.0}}'),
+          (6,1,61,'{"type":"finished","usage":{"usage":{"input_tokens":700,"output_tokens":70}}}');
+        INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status)
+          VALUES(1,1,1,'timer','7:9','timer_fired','{"timer_id":7}','system',1,9,'done'),
+                (2,1,1,'timer','7:19','timer_fired','{"timer_id":7}','system',1,19,'done'),
+                (3,1,1,'timer','7:29','timer_fired','{"timer_id":7}','system',1,29,'dead'),
+                (4,1,1,'timer','7:39','timer_fired','{"timer_id":7}','system',1,39,'done'),
+                (5,1,1,'timer','8:39','timer_fired','{"timer_id":8}','system',1,39,'done'),
+                (6,1,1,'web','m-1','user_message','{}','owner',1,49,'done'),
+                (7,1,1,'timer','8:59','timer_fired','{"timer_id":8}','system',1,59,'done');
+        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,2),(3,3),(4,4),(4,5),(5,6),(6,7);
+    "#).await.unwrap();
+    tx.commit().await.unwrap();
+    let usage = db
+        .routine_usage(Timestamp::EPOCH, Timestamp::from_millis(100))
+        .await
+        .unwrap();
+    let rows: Vec<_> = usage
+        .iter()
+        .map(|u| {
+            (
+                u.routines.iter().map(|t| t.get()).collect::<Vec<_>>(),
+                u.runs,
+                u.token_reports,
+                u.tokens,
+                u.median_tokens,
+                u.cost_reports,
+                u.run_ids.iter().map(|r| r.get()).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (vec![8], 1, 1, 770, Some(770), 0, vec![6]),
+            (vec![7, 8], 1, 1, 550, Some(550), 1, vec![4]),
+            // Run 3 reported nothing: counted as a run, not as zero tokens.
+            (vec![7], 3, 2, 440, Some(220), 1, vec![3, 2, 1]),
+        ],
+        "the message-only run 5 is no routine's"
+    );
+    assert!(usage[1].shared() && usage[1].instruction.is_none());
+    assert_eq!(usage[2].instruction.as_deref(), Some("Check CI"));
+    assert_eq!(usage[2].cost, 0.5);
+    let total: u64 = usage.iter().map(|u| u.runs).sum();
+    assert_eq!(total, 5, "each routine run once");
+}

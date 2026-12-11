@@ -91,6 +91,40 @@ pub struct UsageGroup {
     pub tasks: Vec<TaskId>,
 }
 
+/// Usage of the runs a routine started, or a shared bucket for runs that
+/// took events of several routines at once (#909): a shared run counts once,
+/// in the bucket, and in no single routine's row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutineUsage {
+    pub project: String,
+    /// The routine, or for a shared bucket each routine whose events its
+    /// runs consumed together, ascending.
+    pub routines: Vec<TimerId>,
+    /// The routine's instruction; `None` for a shared bucket or a routine
+    /// that no longer exists.
+    pub instruction: Option<String>,
+    pub runs: u64,
+    /// Tokens over the runs that reported them.
+    pub tokens: u64,
+    /// How many runs reported tokens; the rest are unknown, not zero.
+    pub token_reports: u64,
+    /// The median of the reported token counts; `None` when no run reported.
+    pub median_tokens: Option<u64>,
+    /// Cost over the runs that reported it.
+    pub cost: f64,
+    pub cost_reports: u64,
+    /// The runs, newest first.
+    pub run_ids: Vec<RunId>,
+}
+
+impl RoutineUsage {
+    /// Whether this is the bucket of runs shared by several routines.
+    #[must_use]
+    pub fn shared(&self) -> bool {
+        self.routines.len() > 1
+    }
+}
+
 /// Cached input and its matching denominator, excluding runs without a cache measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheUsage {
