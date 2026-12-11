@@ -328,6 +328,27 @@ impl HubDb {
         source_event_id: String,
         now: Timestamp,
     ) -> StoreResult<Option<i64>> {
+        self.stop_lane_from(
+            lane,
+            "client_stop",
+            source_event_id,
+            "Stopped by the user.",
+            now,
+        )
+        .await
+    }
+
+    /// Records a stop from `source` with `text` and pauses the lane
+    /// atomically, as [`Self::stop_lane`] does. Returns the epoch to
+    /// interrupt; `None` for a repeated stop or a lane with no lease.
+    pub async fn stop_lane_from(
+        &self,
+        lane: LaneId,
+        source: &str,
+        source_event_id: String,
+        text: &str,
+        now: Timestamp,
+    ) -> StoreResult<Option<i64>> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
         let (project_id, epoch) = query_opt(
@@ -344,10 +365,10 @@ impl HubDb {
             &NewEvent {
                 project_id,
                 lane_id: lane,
-                source: "client_stop".to_owned(),
+                source: source.to_owned(),
                 source_event_id,
                 kind: EventKind::Stop,
-                payload: json!({ "text": "Stopped by the user." }),
+                payload: json!({ "text": text }),
                 trust: Trust::User,
                 requested: true,
                 session_ref: None,

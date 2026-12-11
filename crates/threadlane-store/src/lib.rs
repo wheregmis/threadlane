@@ -28,6 +28,7 @@ mod session;
 #[cfg(test)]
 mod smoke_tests;
 mod task;
+mod task_admin;
 mod task_archive;
 mod task_review;
 mod timer;
@@ -55,6 +56,7 @@ pub use crate::task::{
     TaskListPage, UNATTACHED_REPO_REASON, UNWOKEN_REASON, USAGE_LIMIT_ERROR, USAGE_LIMIT_HOLD,
     setup_failed_error,
 };
+pub use crate::task_admin::{Dependent, TaskCleanupFilter, TaskDeletion, TaskPublication};
 pub use crate::task_archive::{DEFAULT_ARCHIVE_FINISHED_DAYS, MAX_ARCHIVE_FINISHED_DAYS};
 pub use crate::task_review::{GithubReview, TASK_REVIEW_SOURCE, TaskReview};
 pub use crate::timer::{PR_UNCHANGED, TIMER_SOURCE};

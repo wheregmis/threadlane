@@ -1,0 +1,756 @@
+//! The lead's task housekeeping (#914): stopping and resuming tasks,
+//! archiving and unarchiving them, deleting them, and cleaning up ended
+//! ones. Each acts on a batch and reports, per task, what it changed and
+//! what it skipped and why. Stopping and archiving are reversible, so they
+//! run at once; deleting and cleaning up always ask you first, and the hub
+//! performs them once you approve. Only a task that has ended, with nothing
+//! running on it, is ever archived or deleted.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use serde_json::{Map, Value as Json, json};
+use threadlane_core::github::normalize_remote;
+use threadlane_core::ids::{ProjectId, TaskId};
+use threadlane_core::link::HubMessage;
+use threadlane_core::model::{Decision, Lane, Task, TaskStatus};
+use threadlane_core::runtime::WakeTarget;
+use threadlane_core::store::{OrgStore, TaskStore};
+use threadlane_core::time::Timestamp;
+use threadlane_core::tools::{Tier, ToolContext, ToolDefinition, ToolError};
+use threadlane_store::{HubDb, TaskCleanupFilter};
+
+use super::{HubTools, effect_key, fields, invalid, task_ref};
+use crate::error::tool_error;
+use crate::publish::Proposal;
+
+/// The lead stops a task's lane without cancelling it, or resumes it.
+pub const STOP_TASK: &str = "stop_task";
+/// The lead archives ended tasks, or unarchives them.
+pub const ARCHIVE_TASKS: &str = "archive_tasks";
+/// The lead deletes ended tasks, once you approve.
+pub const DELETE_TASKS: &str = "delete_tasks";
+/// The lead archives or deletes ended tasks by status and age, once you
+/// approve.
+pub const CLEANUP_TASKS: &str = "cleanup_tasks";
+
+/// The most tasks one call names.
+pub(crate) const MAX_BATCH: usize = 50;
+/// The most tasks one cleanup takes, and how many it takes by default.
+const MAX_CLEANUP: usize = 100;
+const DEFAULT_CLEANUP: usize = 50;
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether `tool` always asks you, in every mode, and is performed by the
+/// hub once you approve: it cannot be undone or acts on many tasks at once.
+pub(crate) fn always_asks(tool: &str) -> bool {
+    matches!(tool, DELETE_TASKS | CLEANUP_TASKS)
+}
+
+/// The definitions, in the order they are offered.
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
+    let task_ids = json!({
+        "type": "array",
+        "items": { "type": "string", "description": "A task id, for example T-0042." },
+        "minItems": 1,
+        "maxItems": MAX_BATCH,
+        "description": "The tasks to act on."
+    });
+    let define = |name: &str, description: &str, tier: Tier, schema: Json| ToolDefinition {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        input_schema: schema,
+        tier,
+        safe_to_repeat: true,
+    };
+    vec![
+        define(
+            STOP_TASK,
+            "Stop tasks without cancelling them: a running task's run is interrupted, its \
+             work and pending messages are kept, and it starts no run until resumed. Pass \
+             resume true to resume stopped tasks. Reports what it changed and skipped.",
+            Tier::Local,
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_ids": task_ids.clone(),
+                    "resume": { "type": "boolean", "description": "Resume instead of stop." }
+                },
+                "required": ["task_ids"],
+                "additionalProperties": false
+            }),
+        ),
+        define(
+            ARCHIVE_TASKS,
+            "Archive done, failed or cancelled tasks: they leave the board and task lists but \
+             stay readable, and nothing is deleted. Pass archived false to unarchive them. A \
+             task still running is skipped. Reports what it changed and skipped.",
+            Tier::Local,
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_ids": task_ids.clone(),
+                    "archived": {
+                        "type": "boolean",
+                        "description": "false to unarchive; defaults to true."
+                    }
+                },
+                "required": ["task_ids"],
+                "additionalProperties": false
+            }),
+        ),
+        define(
+            DELETE_TASKS,
+            "Delete done, failed or cancelled tasks for good: their records, sessions and \
+             worktrees (a worktree with unsaved changes is kept). The user is always asked \
+             first and shown the tasks that wait for each, its pull requests, and work never \
+             pushed; the call returns \"waiting on you\", and you must then end your turn. A \
+             task still running, or one an unfinished task waits for, is skipped. Prefer \
+             archive_tasks, which can be undone.",
+            Tier::SharedHardToUndo,
+            json!({
+                "type": "object",
+                "properties": { "task_ids": task_ids },
+                "required": ["task_ids"],
+                "additionalProperties": false
+            }),
+        ),
+        define(
+            CLEANUP_TASKS,
+            "Archive or delete this project's ended tasks in bulk, optionally only those with \
+             the statuses given or that ended more than older_than_days ago, oldest first. \
+             The user is always asked first and shown the tasks it takes; the call returns \
+             \"waiting on you\", and you must then end your turn. Only the tasks shown are \
+             taken; a task with an active run never is.",
+            Tier::SharedHardToUndo,
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["archive", "delete"],
+                        "description": "archive hides them and can be undone; delete removes them."
+                    },
+                    "statuses": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["done", "failed", "cancelled"] },
+                        "description": "Only tasks that ended so; defaults to all three."
+                    },
+                    "older_than_days": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Only tasks that ended more than this many days ago."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_CLEANUP,
+                        "description": "The most tasks taken; defaults to 50."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// The tasks named, each once, in order.
+fn task_ids(object: &Map<String, Json>) -> Result<Vec<TaskId>, ToolError> {
+    let Some(Json::Array(items)) = object.get("task_ids") else {
+        return Err(invalid("task_ids must be a list of task ids"));
+    };
+    if items.is_empty() || items.len() > MAX_BATCH {
+        return Err(ToolError::InvalidArguments(format!(
+            "name 1 to {MAX_BATCH} tasks in task_ids"
+        )));
+    }
+    let mut ids: Vec<TaskId> = Vec::with_capacity(items.len());
+    for item in items {
+        let id = task_ref(item)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn flag(object: &Map<String, Json>, name: &str, default: bool) -> Result<bool, ToolError> {
+    match object.get(name) {
+        None | Some(Json::Null) => Ok(default),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "{name} must be true or false"
+        ))),
+    }
+}
+
+/// What one batch call did: each task changed, and each skipped with why.
+#[derive(Debug, Default)]
+struct Outcome {
+    changed: Vec<Json>,
+    skipped: Vec<Json>,
+}
+
+impl Outcome {
+    fn change(&mut self, task: &Task, extra: Json) {
+        let mut entry = json!({ "task_id": task.id.to_string(), "title": task.title });
+        if let (Some(entry), Json::Object(extra)) = (entry.as_object_mut(), extra) {
+            entry.extend(extra);
+        }
+        self.changed.push(entry);
+    }
+
+    fn skip(&mut self, id: TaskId, reason: impl Into<String>) {
+        self.skipped
+            .push(json!({ "task_id": id.to_string(), "reason": reason.into() }));
+    }
+
+    /// The call's result, with a one-line summary: `done` is what happened
+    /// to each changed task, as "archived".
+    fn into_json(self, done: &str) -> Json {
+        let ids = |entries: &[Json]| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["task_id"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut summary = if self.changed.is_empty() {
+            format!("No task was {done}.")
+        } else {
+            format!(
+                "{} {} {done}: {}.",
+                self.changed.len(),
+                if self.changed.len() == 1 {
+                    "task was"
+                } else {
+                    "tasks were"
+                },
+                ids(&self.changed)
+            )
+        };
+        if !self.skipped.is_empty() {
+            let _ = write!(
+                summary,
+                " {} skipped: {}.",
+                self.skipped.len(),
+                ids(&self.skipped)
+            );
+        }
+        json!({ "summary": summary, "changed": self.changed, "skipped": self.skipped })
+    }
+}
+
+/// The project's task `id`, or why it is skipped.
+async fn project_task(
+    db: &HubDb,
+    project: ProjectId,
+    id: TaskId,
+) -> Result<Option<Task>, ToolError> {
+    Ok(db
+        .task(id)
+        .await
+        .map_err(tool_error)?
+        .filter(|task| task.project_id == project))
+}
+
+impl HubTools {
+    /// [`STOP_TASK`]: stops or resumes each task's lane, as your Stop does.
+    pub(super) async fn stop_tasks(
+        &self,
+        context: &ToolContext,
+        arguments: &Json,
+    ) -> Result<Json, ToolError> {
+        let object = fields(arguments, &["task_ids", "resume"])?;
+        let ids = task_ids(object)?;
+        let resume = flag(object, "resume", false)?;
+        let run = self.run(context).await?;
+        let key = effect_key(context, &run, STOP_TASK, arguments);
+        let mut outcome = Outcome::default();
+        for id in ids {
+            let Some(task) = project_task(&self.db, context.project_id, id).await? else {
+                outcome.skip(id, "no such task in this project");
+                continue;
+            };
+            let stopped = self
+                .db
+                .lane_stopped(task.lane_id)
+                .await
+                .map_err(tool_error)?;
+            if resume {
+                if !stopped {
+                    outcome.skip(id, "it is not stopped");
+                    continue;
+                }
+                self.db
+                    .resume_lane(task.lane_id)
+                    .await
+                    .map_err(tool_error)?;
+                self.waker.wake(WakeTarget::Lane(task.lane_id));
+                outcome.change(&task, json!({ "status": task.status }));
+                continue;
+            }
+            if task.status.is_terminal() {
+                outcome.skip(
+                    id,
+                    format!("it is {}, so nothing runs to stop", task.status),
+                );
+                continue;
+            }
+            if stopped {
+                outcome.skip(id, "it is already stopped");
+                continue;
+            }
+            let epoch = self
+                .db
+                .stop_lane_from(
+                    task.lane_id,
+                    "lead_stop",
+                    format!("{key}:{id}"),
+                    "Stopped by the project lead.",
+                    self.clock.now(),
+                )
+                .await
+                .map_err(tool_error)?;
+            if let (Some(epoch), Some(wake)) = (epoch, &self.wake_hub) {
+                wake.push(HubMessage::Cancel {
+                    lane_id: task.lane_id,
+                    epoch,
+                });
+            }
+            outcome.change(
+                &task,
+                json!({ "status": task.status, "interrupted_run": epoch.is_some() }),
+            );
+        }
+        Ok(outcome.into_json(if resume { "resumed" } else { "stopped" }))
+    }
+
+    /// [`ARCHIVE_TASKS`]: archives or unarchives each task, as the app does.
+    pub(super) async fn archive_tasks(
+        &self,
+        context: &ToolContext,
+        arguments: &Json,
+    ) -> Result<Json, ToolError> {
+        let object = fields(arguments, &["task_ids", "archived"])?;
+        let ids = task_ids(object)?;
+        let archived = flag(object, "archived", true)?;
+        let mut outcome = Outcome::default();
+        for id in ids {
+            let Some(task) = project_task(&self.db, context.project_id, id).await? else {
+                outcome.skip(id, "no such task in this project");
+                continue;
+            };
+            if task.is_archived() == archived {
+                outcome.skip(
+                    id,
+                    if archived {
+                        "it is already archived"
+                    } else {
+                        "it is not archived"
+                    },
+                );
+                continue;
+            }
+            if archived
+                && let Some(reason) = self
+                    .db
+                    .task_not_idle_reason(context.project_id, id)
+                    .await
+                    .map_err(tool_error)?
+            {
+                outcome.skip(id, reason);
+                continue;
+            }
+            match self
+                .db
+                .set_task_archived(id, archived, self.clock.now())
+                .await
+            {
+                Ok(_) => outcome.change(&task, json!({ "status": task.status })),
+                // It started again meanwhile.
+                Err(threadlane_core::store::StoreError::Conflict(reason)) => {
+                    outcome.skip(id, reason);
+                }
+                Err(error) => return Err(tool_error(error)),
+            }
+        }
+        Ok(outcome.into_json(if archived { "archived" } else { "unarchived" }))
+    }
+}
+
+/// A cleanup's arguments: whether it deletes, and which tasks it takes as
+/// of `at`.
+#[derive(Debug)]
+pub(crate) struct Cleanup {
+    pub delete: bool,
+    pub filter: TaskCleanupFilter,
+}
+
+impl Cleanup {
+    /// The cleanup `arguments` ask for, as of `at`: only tasks that ended
+    /// before `at`, so one performed later takes no task that ended since
+    /// you were asked.
+    pub(crate) fn parse(arguments: &Json, at: Timestamp) -> Result<Self, ToolError> {
+        let object = fields(
+            arguments,
+            &["action", "statuses", "older_than_days", "limit"],
+        )?;
+        let delete = match object.get("action").and_then(Json::as_str) {
+            Some("archive") => false,
+            Some("delete") => true,
+            _ => return Err(invalid("action must be archive or delete")),
+        };
+        let statuses = match object.get("statuses") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .and_then(|text| text.parse::<TaskStatus>().ok())
+                        .filter(|status| status.is_terminal())
+                        .ok_or_else(|| invalid("statuses must name only done, failed or cancelled"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(invalid("statuses must be a list")),
+        };
+        let days = match object.get("older_than_days") {
+            None | Some(Json::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|days| u32::try_from(days).ok())
+                .filter(|days| *days <= threadlane_store::MAX_ARCHIVE_FINISHED_DAYS)
+                .ok_or_else(|| invalid("older_than_days must be a whole number of days"))?,
+        };
+        let limit = match object.get("limit") {
+            None | Some(Json::Null) => DEFAULT_CLEANUP,
+            Some(value) => value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .filter(|limit| (1..=MAX_CLEANUP).contains(limit))
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(format!("limit must be 1 to {MAX_CLEANUP}"))
+                })?,
+        };
+        Ok(Self {
+            delete,
+            filter: TaskCleanupFilter {
+                statuses,
+                finished_before: Some(at - DAY * days),
+                include_archived: delete,
+                limit,
+            },
+        })
+    }
+}
+
+/// What deleting `task` leaves behind, for you to weigh first: the
+/// unfinished tasks that wait for it (it is then skipped), its pull requests
+/// not known to be merged or closed, and work never pushed.
+async fn warnings(
+    db: &HubDb,
+    task: &Task,
+    ended_pulls: &[String],
+) -> Result<Vec<String>, ToolError> {
+    let mut warnings = Vec::new();
+    let dependents = db.task_dependents(task.id).await.map_err(tool_error)?;
+    if !dependents.is_empty() {
+        let list = dependents
+            .iter()
+            .map(|dependent| {
+                format!(
+                    "{} ({}{})",
+                    dependent.id,
+                    dependent.status,
+                    if dependent.child { ", its subtask" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "{list} has not ended and waits for it, so it will be skipped"
+        ));
+    }
+    let published = db.task_publication(task.id).await.map_err(tool_error)?;
+    for url in &published.pull_requests {
+        if !ended_pulls.iter().any(|ended| ended == url) {
+            warnings.push(format!(
+                "pull request {url} is not recorded as merged or closed"
+            ));
+        }
+    }
+    if !task.repositories.is_empty() && published.branches.is_empty() {
+        warnings.push(format!(
+            "its branch was never pushed: its commits exist only on the local branch {}",
+            threadlane_core::workspace::task_branch(task.id)
+        ));
+    }
+    Ok(warnings)
+}
+
+/// The URLs of the project's pull requests a performed call merged or
+/// closed, in the form a task's result records them.
+async fn ended_pulls(db: &HubDb, project: ProjectId) -> Result<Vec<String>, ToolError> {
+    let ended = db.ended_pull_requests(project).await.map_err(tool_error)?;
+    if ended.is_empty() {
+        return Ok(Vec::new());
+    }
+    let repositories = db.repositories(project).await.map_err(tool_error)?;
+    Ok(ended
+        .into_iter()
+        .filter_map(|(name, number)| {
+            let repository = repositories
+                .iter()
+                .find(|repository| repository.name == name)?;
+            let remote = normalize_remote(&repository.remote_url)?;
+            Some(format!("https://{remote}/pull/{number}"))
+        })
+        .collect())
+}
+
+/// One line for `task` on the card, with its warnings indented below.
+fn card_line(out: &mut String, task: &Task, warnings: &[String]) {
+    let _ = writeln!(out, "- {} “{}” ({})", task.id, task.title, task.status);
+    for warning in warnings {
+        let _ = writeln!(out, "  ⚠ {warning}");
+    }
+}
+
+/// The card you are asked with, checked before you are asked: a call that
+/// would change nothing is refused instead.
+pub(crate) async fn proposal(
+    db: &HubDb,
+    lane: &Lane,
+    tool: &str,
+    arguments: &Json,
+    now: Timestamp,
+) -> Result<Proposal, ToolError> {
+    let project = lane.project_id;
+    let pulls = ended_pulls(db, project).await?;
+    let mut context = String::new();
+    if tool == DELETE_TASKS {
+        let object = fields(arguments, &["task_ids"])?;
+        let mut taken = 0;
+        let mut skipped = String::new();
+        for id in task_ids(object)? {
+            let Some(task) = project_task(db, project, id).await? else {
+                let _ = writeln!(skipped, "- {id}: no such task in this project");
+                continue;
+            };
+            if let Some(reason) = db
+                .task_not_idle_reason(project, id)
+                .await
+                .map_err(tool_error)?
+            {
+                let _ = writeln!(skipped, "- {id} “{}”: {reason}", task.title);
+                continue;
+            }
+            let warnings = warnings(db, &task, &pulls).await?;
+            card_line(&mut context, &task, &warnings);
+            taken += 1;
+        }
+        if taken == 0 {
+            return Err(ToolError::InvalidArguments(format!(
+                "none of these tasks can be deleted now:\n{skipped}"
+            )));
+        }
+        if !skipped.is_empty() {
+            let _ = write!(context, "\nSkipped:\n{skipped}");
+        }
+        let _ = write!(
+            context,
+            "\nDeleting removes their records, sessions and worktrees for good; a worktree \
+             with unsaved changes is kept. Archiving instead can be undone."
+        );
+        return Ok(Proposal {
+            question: format!(
+                "Delete {taken} {} for good?",
+                if taken == 1 { "task" } else { "tasks" }
+            ),
+            context,
+        });
+    }
+    let cleanup = Cleanup::parse(arguments, now)?;
+    let ids = db
+        .cleanup_candidates(project, &cleanup.filter)
+        .await
+        .map_err(tool_error)?;
+    if ids.is_empty() {
+        return Err(invalid(
+            "no ended task matches, and none with an active run is ever taken; nothing to clean up",
+        ));
+    }
+    for &id in &ids {
+        let Some(task) = project_task(db, project, id).await? else {
+            continue;
+        };
+        let warnings = if cleanup.delete {
+            warnings(db, &task, &pulls).await?
+        } else {
+            Vec::new()
+        };
+        card_line(&mut context, &task, &warnings);
+    }
+    let count = ids.len();
+    let noun = if count == 1 { "task" } else { "tasks" };
+    if cleanup.delete {
+        let _ = write!(
+            context,
+            "\nDeleting removes their records, sessions and worktrees for good; a worktree \
+             with unsaved changes is kept. Only these tasks are taken."
+        );
+        Ok(Proposal {
+            question: format!("Delete {count} ended {noun} for good?"),
+            context,
+        })
+    } else {
+        let _ = write!(
+            context,
+            "\nArchived tasks leave the board and lists but stay readable, and can be \
+             unarchived. Only these tasks are taken."
+        );
+        Ok(Proposal {
+            question: format!("Archive {count} ended {noun}?"),
+            context,
+        })
+    }
+}
+
+/// Performs an approved [`DELETE_TASKS`] or [`CLEANUP_TASKS`] call in
+/// `lane`'s project. Each task is checked again now, so one that started
+/// running since you were asked is skipped. Returns the result and the
+/// deleted tasks' worktrees, for the hub to remove.
+pub(crate) async fn perform(
+    db: &HubDb,
+    lane: &Lane,
+    decision: &Decision,
+    now: Timestamp,
+) -> Result<(Json, Vec<threadlane_core::workspace::WorkspaceRemoval>), ToolError> {
+    let project = lane.project_id;
+    let (ids, delete) = if decision.tool == DELETE_TASKS {
+        let object = fields(&decision.arguments, &["task_ids"])?;
+        (task_ids(object)?, true)
+    } else {
+        // As of when you were asked, so no task that ended since is taken.
+        let cleanup = Cleanup::parse(&decision.arguments, decision.created_at)?;
+        let ids = db
+            .cleanup_candidates(project, &cleanup.filter)
+            .await
+            .map_err(tool_error)?;
+        (ids, cleanup.delete)
+    };
+    let mut titles = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        titles.push(project_task(db, project, id).await?);
+    }
+    let mut outcome = Outcome::default();
+    if delete {
+        let deletion = db
+            .delete_ended_tasks(project, &ids)
+            .await
+            .map_err(tool_error)?;
+        for (id, task) in ids.iter().zip(&titles) {
+            if let Some((_, reason)) = deletion.skipped.iter().find(|(skipped, _)| skipped == id) {
+                outcome.skip(*id, reason.clone());
+            } else if let Some(task) = task {
+                outcome.change(task, json!({ "status": task.status }));
+            }
+        }
+        return Ok((outcome.into_json("deleted"), deletion.workspace_removals));
+    }
+    for (id, task) in ids.iter().zip(&titles) {
+        let Some(task) = task else {
+            outcome.skip(*id, "no such task in this project");
+            continue;
+        };
+        if task.is_archived() {
+            outcome.skip(*id, "it is already archived");
+            continue;
+        }
+        if let Some(reason) = db
+            .task_not_idle_reason(project, *id)
+            .await
+            .map_err(tool_error)?
+        {
+            outcome.skip(*id, reason);
+            continue;
+        }
+        match db.set_task_archived(*id, true, now).await {
+            Ok(_) => outcome.change(task, json!({ "status": task.status })),
+            Err(threadlane_core::store::StoreError::Conflict(reason)) => outcome.skip(*id, reason),
+            Err(error) => return Err(tool_error(error)),
+        }
+    }
+    Ok((outcome.into_json("archived"), Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_names_one_to_fifty_tasks_each_once() {
+        let object = |value: Json| value.as_object().unwrap().clone();
+        assert_eq!(
+            task_ids(&object(json!({ "task_ids": ["T-0002", 2, "T-0003"] }))).unwrap(),
+            [TaskId(2), TaskId(3)]
+        );
+        for bad in [
+            json!({}),
+            json!({ "task_ids": [] }),
+            json!({ "task_ids": "T-0001" }),
+            json!({ "task_ids": ["nope"] }),
+            json!({ "task_ids": (1..=51).collect::<Vec<_>>() }),
+        ] {
+            assert!(task_ids(&object(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_cleanup_takes_only_ended_statuses_and_tasks_that_ended_before_it_was_asked() {
+        let at = Timestamp::from_millis(100 * 24 * 60 * 60 * 1000);
+        let cleanup = Cleanup::parse(
+            &json!({ "action": "archive", "statuses": ["failed"], "older_than_days": 7 }),
+            at,
+        )
+        .unwrap();
+        assert!(!cleanup.delete);
+        assert_eq!(cleanup.filter.statuses, [TaskStatus::Failed]);
+        assert_eq!(cleanup.filter.finished_before, Some(at - DAY * 7));
+        assert!(!cleanup.filter.include_archived);
+        assert_eq!(cleanup.filter.limit, DEFAULT_CLEANUP);
+
+        let delete = Cleanup::parse(&json!({ "action": "delete", "limit": 3 }), at).unwrap();
+        assert!(delete.delete && delete.filter.include_archived);
+        assert_eq!(delete.filter.finished_before, Some(at));
+        assert!(delete.filter.statuses.is_empty());
+
+        for bad in [
+            json!({}),
+            json!({ "action": "purge" }),
+            json!({ "action": "archive", "statuses": ["running"] }),
+            json!({ "action": "archive", "older_than_days": -1 }),
+            json!({ "action": "archive", "limit": 0 }),
+            json!({ "action": "archive", "limit": 101 }),
+            json!({ "action": "archive", "status": ["done"] }),
+        ] {
+            assert!(Cleanup::parse(&bad, at).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_delete_and_cleanup_always_ask() {
+        assert!(always_asks(DELETE_TASKS) && always_asks(CLEANUP_TASKS));
+        assert!(!always_asks(STOP_TASK) && !always_asks(ARCHIVE_TASKS));
+        for definition in definitions() {
+            let tier = definition.tier;
+            assert_eq!(
+                always_asks(&definition.name),
+                tier == Tier::SharedHardToUndo,
+                "{}",
+                definition.name
+            );
+        }
+    }
+}

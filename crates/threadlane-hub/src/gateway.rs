@@ -739,6 +739,9 @@ impl LocalLink {
                 )));
             }
             proposal
+        } else if crate::tools::always_asks_you(tool) {
+            crate::tools::task_admin_proposal(&inner.db, lane, tool, arguments, inner.clock.now())
+                .await?
         } else {
             let mut args = arguments.clone();
             if matches!(asked, Asked::Dream)
@@ -959,6 +962,9 @@ impl LocalLink {
         }
         if decision.tool == CREATE_TASK {
             return self.perform_task(lease, run_id, &decision).await;
+        }
+        if crate::tools::always_asks_you(&decision.tool) {
+            return self.perform_task_admin(lease, run_id, &decision).await;
         }
         if matches!(
             decision.tool.as_str(),
@@ -1194,6 +1200,45 @@ impl LocalLink {
                 ),
                 "result": task,
             }),
+            Err(ToolError::LeaseLost) => {
+                return Err(LinkError::StaleLease {
+                    lane_id: lease.lane_id,
+                });
+            }
+            Err(error) => json!({ "performed": false, "error": error.to_string() }),
+        };
+        inner.hook.reach(perform::AFTER_EFFECT)?;
+        self.finish_perform(lease, run_id, decision.id, &outcome)
+            .await?;
+        Ok(Perform::Recorded { outcome })
+    }
+
+    /// Deletes or cleans up the tasks of an approved call in the hub, which
+    /// is where tasks are, with the same record and step boundaries as
+    /// [`Self::perform_memory`] (#914). Each task is checked again, so one
+    /// that started running since you were asked is skipped; performing it
+    /// again after an interruption finds those tasks already done.
+    async fn perform_task_admin(
+        &self,
+        lease: &Lease,
+        run_id: RunId,
+        decision: &Decision,
+    ) -> Result<Perform, LinkError> {
+        let inner = &self.core.inner;
+        let lane = self.check_lease(lease).await?;
+        let now = inner.clock.now();
+        let outcome = match crate::tools::perform_task_admin(&inner.db, &lane, decision, now).await
+        {
+            Ok((result, removals)) => {
+                self.core
+                    .remove_deleted_worktrees(&removals, "deleted", now)
+                    .await;
+                json!({
+                    "performed": true,
+                    "summary": result["summary"].clone(),
+                    "result": result,
+                })
+            }
             Err(ToolError::LeaseLost) => {
                 return Err(LinkError::StaleLease {
                     lane_id: lease.lane_id,

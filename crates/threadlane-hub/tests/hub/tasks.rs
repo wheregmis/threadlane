@@ -1814,6 +1814,10 @@ async fn each_lane_kind_is_offered_only_its_tools_and_the_hub_refuses_the_others
             UPDATE_TASK,
             RETRY_TASK,
             CANCEL_TASK,
+            threadlane_hub::STOP_TASK,
+            threadlane_hub::ARCHIVE_TASKS,
+            threadlane_hub::DELETE_TASKS,
+            threadlane_hub::CLEANUP_TASKS,
             LIST_TASKS,
             threadlane_hub::VIEW_ISSUE,
             threadlane_hub::PR_READINESS,
@@ -4656,6 +4660,7 @@ async fn project_team_review_followup(child_ends_first: bool) {
                 goal: None,
                 priority: None,
                 repositories: &[],
+                depends_on: None,
                 wake: Some(TaskWake {
                     call_key: "new-review-finding".into(),
                     instruction: "Recheck the final report",

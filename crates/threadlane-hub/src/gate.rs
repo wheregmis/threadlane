@@ -258,7 +258,9 @@ pub fn gate(input: &GateInput<'_>) -> Verdict {
         }
         mode => (mode, ceiling),
     };
-    if input.tool == ASK_USER {
+    // Deleting tasks and bulk cleanup are always yours to approve, in every
+    // mode, and no standing rule covers them (#914).
+    if input.tool == ASK_USER || crate::tools::always_asks_you(input.tool) {
         return Verdict::Ask { offers_rule: false };
     }
     // Editing a routine sets what it does and how often, as creating one does.

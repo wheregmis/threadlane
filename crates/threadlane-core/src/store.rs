@@ -364,13 +364,17 @@ pub trait TimerStore: Send + Sync {
     async fn resume_timer(&self, id: TimerId, due_at: Option<Timestamp>) -> StoreResult<Timer>;
 }
 
-/// Changes to an unfinished task. Repository attachments are additive.
+/// Changes to a task. Repository attachments are additive. A task that has
+/// ended takes only its title, goal and priority (#914).
 #[derive(Debug, Default)]
 pub struct TaskUpdate<'a> {
     pub title: Option<&'a str>,
     pub goal: Option<&'a str>,
     pub priority: Option<i64>,
     pub repositories: &'a [RepositoryId],
+    /// The whole set of tasks it waits for, replacing the old one; only for
+    /// a task that has not started.
+    pub depends_on: Option<&'a [TaskId]>,
     pub wake: Option<TaskWake<'a>>,
 }
 

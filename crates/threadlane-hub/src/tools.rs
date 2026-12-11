@@ -30,6 +30,11 @@ use threadlane_store::{HubDb, PrReviewAssignment, PrReviewHead, PrReviewStatus};
 
 use crate::error::tool_error;
 
+mod task_admin;
+pub(crate) use task_admin::always_asks as always_asks_you;
+pub use task_admin::{ARCHIVE_TASKS, CLEANUP_TASKS, DELETE_TASKS, STOP_TASK};
+pub(crate) use task_admin::{perform as perform_task_admin, proposal as task_admin_proposal};
+
 /// The channel ordinary messages are queued on in milestone 1.
 pub const CLIENT_CHANNEL: &str = "client";
 
@@ -85,6 +90,10 @@ pub fn offered_in(tool: &str, kind: LaneKind) -> bool {
         | UPDATE_TASK
         | CANCEL_TASK
         | RETRY_TASK
+        | STOP_TASK
+        | ARCHIVE_TASKS
+        | DELETE_TASKS
+        | CLEANUP_TASKS
         | VIEW_ISSUE
         | PR_READINESS
         | crate::space_lead::ASK_PROJECT_LEAD
@@ -179,6 +188,8 @@ pub struct HubTools {
     removal: Arc<tokio::sync::Mutex<()>>,
     /// [`crate::HubSettings::default_models`], for what the lead is told.
     default_models: HashMap<BackendKind, String>,
+    /// Where a stop's interruption of a running task is sent (#914).
+    wake_hub: Option<Arc<crate::wake::WakeHub>>,
 }
 
 impl HubTools {
@@ -197,7 +208,15 @@ impl HubTools {
             reviewer,
             removal: Arc::default(),
             default_models: HashMap::new(),
+            wake_hub: None,
         }
+    }
+
+    /// The same tools, interrupting a stopped task's run through `wake`.
+    #[must_use]
+    pub(crate) fn with_wake_hub(mut self, wake: Arc<crate::wake::WakeHub>) -> Self {
+        self.wake_hub = Some(wake);
+        self
     }
 
     /// The same tools, sharing the hub's worktree cleanup lock.
@@ -535,6 +554,7 @@ impl HubTools {
                 "goal",
                 "priority",
                 "repositories",
+                "depends_on",
                 "wake",
             ],
         )?;
@@ -547,6 +567,11 @@ impl HubTools {
         let repositories = named_repositories(&self.db, context.project_id, object)
             .await?
             .unwrap_or_default();
+        let depends_on: Option<Vec<TaskId>> = match object.get("depends_on") {
+            None | Some(Json::Null) => None,
+            Some(Json::Array(items)) => Some(items.iter().map(task_ref).collect::<Result<_, _>>()?),
+            Some(_) => return Err(invalid("depends_on must be a list of task ids")),
+        };
         let instruction = text_field(object, "wake")?
             .map(|text| format!("The project lead asks you to resume: {text}"));
         let wake = if let Some(instruction) = &instruction {
@@ -573,12 +598,13 @@ impl HubTools {
                     goal: text_field(object, "goal")?,
                     priority: priority_field(object)?,
                     repositories: &repositories,
+                    depends_on: depends_on.as_deref(),
                     wake,
                 },
             )
             .await
             .map_err(tool_error)?;
-        if instruction.is_some() {
+        if instruction.is_some() || depends_on.is_some() {
             self.waker.wake(WakeTarget::Lane(updated.lane_id));
         }
         Ok(task_json(&updated))
@@ -1665,8 +1691,19 @@ fn ask_user_definition() -> ToolDefinition {
     }
 }
 
-/// The definitions of the task tools, in the order they are offered.
+/// The definitions of the task tools, in the order they are offered: the
+/// lead's housekeeping tools follow cancel_task (#914).
 fn task_definitions() -> Vec<ToolDefinition> {
+    let mut tools = core_task_definitions();
+    let at = tools
+        .iter()
+        .position(|tool| tool.name == CANCEL_TASK)
+        .map_or(tools.len(), |at| at + 1);
+    tools.splice(at..at, task_admin::definitions());
+    tools
+}
+
+fn core_task_definitions() -> Vec<ToolDefinition> {
     let task_id = json!({
         "type": "string",
         "description": "The task's id, for example T-0042."
@@ -1742,7 +1779,10 @@ fn task_definitions() -> Vec<ToolDefinition> {
         ),
         define(
             UPDATE_TASK,
-            "Edit an unfinished task, attach registered repositories, or wake it with an instruction. Waking a finished task reopens it on its own branch and session.",
+            "Edit a task's title, goal or priority, even after it ended; replace what a task \
+             that has not started waits for; attach registered repositories to an unfinished \
+             task; or wake it with an instruction. Waking a finished task reopens it on its own \
+             branch and session.",
             Tier::Local,
             json!({
                 "type": "object",
@@ -1760,6 +1800,13 @@ fn task_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Registered repository names to add. Worktrees are available on the next run."
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": task_id.clone(),
+                        "description": "The whole list of tasks it must wait for, replacing the \
+                                        old one; [] to wait for none. Only for a task that has \
+                                        not started."
                     },
                     "wake": {
                         "type": "string",
@@ -2012,6 +2059,12 @@ impl ToolRegistry for HubTools {
             CREATE_TASK => self.create_task(context, &arguments).await,
             UPDATE_TASK => self.update_task(context, &arguments).await,
             CANCEL_TASK => self.cancel_task(context, &arguments).await,
+            STOP_TASK => self.stop_tasks(context, &arguments).await,
+            ARCHIVE_TASKS => self.archive_tasks(context, &arguments).await,
+            // The gate always asks before these, and the hub performs them.
+            DELETE_TASKS | CLEANUP_TASKS => Err(ToolError::Failed(format!(
+                "{name} is performed by the hub once the user approves it"
+            ))),
             RETRY_TASK => self.retry_task(context, &arguments).await,
             LIST_TASKS => self.list_tasks(context, &arguments).await,
             PR_REVIEW_STATUS => {
@@ -2321,6 +2374,10 @@ mod tests {
                     UPDATE_TASK,
                     RETRY_TASK,
                     CANCEL_TASK,
+                    STOP_TASK,
+                    ARCHIVE_TASKS,
+                    DELETE_TASKS,
+                    CLEANUP_TASKS,
                     LIST_TASKS,
                     VIEW_ISSUE,
                     PR_READINESS,

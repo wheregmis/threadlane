@@ -249,6 +249,100 @@ async fn published(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
         .any(|outcome| outcome["performed"] == true && outcome["branch"].is_string()))
 }
 
+/// Replaces what a task that has not started waits for (#914). Each task
+/// it names must be another of its project's that could still be done and
+/// does not, through its own dependencies, wait for this one.
+async fn set_dependencies(
+    conn: &Connection,
+    task: &Task,
+    depends_on: &[TaskId],
+) -> StoreResult<()> {
+    if !matches!(task.status, TaskStatus::Proposed | TaskStatus::Queued)
+        || started(conn, task).await?
+    {
+        return Err(StoreError::Conflict(format!(
+            "task {} has started; what it waits for only gates its start",
+            task.id
+        )));
+    }
+    let mut wanted: Vec<TaskId> = Vec::with_capacity(depends_on.len());
+    for &other in depends_on {
+        if wanted.contains(&other) {
+            continue;
+        }
+        if other == task.id {
+            return Err(StoreError::Invalid(format!(
+                "task {other} cannot wait for itself"
+            )));
+        }
+        let found = query_opt(
+            conn,
+            "SELECT project_id, status FROM tasks WHERE id = ?1",
+            params![other.get()],
+            |row| Ok((Cols(row).id::<ProjectId>(0)?, Cols(row).text(1)?)),
+        )
+        .await?;
+        let Some((_, status)) = found.filter(|(project, _)| *project == task.project_id) else {
+            return Err(StoreError::Invalid(format!(
+                "{other} is not a task of project {}",
+                task.project_id
+            )));
+        };
+        if matches!(status.as_str(), "failed" | "cancelled") {
+            return Err(StoreError::Invalid(format!(
+                "task {other} has ended ({status}); it cannot be waited for"
+            )));
+        }
+        // Whether `other` already waits, directly or not, for this task.
+        let cycle = query_one(
+            conn,
+            "WITH RECURSIVE upstream(id) AS (
+                 SELECT depends_on FROM task_dependencies WHERE task_id = ?1
+                 UNION
+                 SELECT d.depends_on FROM task_dependencies d JOIN upstream u ON d.task_id = u.id
+             )
+             SELECT COUNT(*) FROM upstream WHERE id = ?2",
+            params![other.get(), task.id.get()],
+            |row| Cols(row).i64(0),
+        )
+        .await?;
+        if cycle > 0 {
+            return Err(StoreError::Invalid(format!(
+                "task {other} already waits for {}, so {} cannot wait for it",
+                task.id, task.id
+            )));
+        }
+        wanted.push(other);
+    }
+    exec(
+        conn,
+        "DELETE FROM task_dependencies WHERE task_id = ?1",
+        params![task.id.get()],
+    )
+    .await?;
+    for other in wanted {
+        exec(
+            conn,
+            "INSERT INTO task_dependencies (task_id, depends_on) VALUES (?1, ?2)",
+            params![task.id.get(), other.get()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether a run on the task's lane has started.
+async fn started(conn: &Connection, task: &Task) -> StoreResult<bool> {
+    let runs = query_one(
+        conn,
+        "SELECT COUNT(*) FROM runs WHERE lane_id = ?1",
+        params![task.lane_id.get()],
+        |row| Cols(row).i64(0),
+    )
+    .await?;
+    Ok(runs > 0)
+}
+
 /// The first child of a team parent whose result is not final.
 async fn open_team_child(conn: &Connection, task: &Task) -> StoreResult<Option<TaskId>> {
     if task.origin != TaskOrigin::TeamRequest {
@@ -2282,11 +2376,22 @@ impl TaskStore for HubDb {
         // A finished task's pull request still collects reviews, so a wake
         // reopens it: the agent that did the work fixes what they find.
         let reopen = task.status == TaskStatus::Done && update.wake.is_some();
+        // An ended task keeps its work as it is; only how it reads and
+        // ranks can change (#914).
         if task.status.is_terminal() && !reopen {
-            return Err(StoreError::Conflict(format!(
-                "task {id} is {}; it can no longer change",
-                task.status
-            )));
+            let attaches = update
+                .repositories
+                .iter()
+                .any(|repository| !task.repositories.contains(repository));
+            if attaches || update.wake.is_some() || update.depends_on.is_some() {
+                return Err(StoreError::Conflict(format!(
+                    "task {id} is {}; only its title, goal and priority can change",
+                    task.status
+                )));
+            }
+        }
+        if let Some(depends_on) = update.depends_on {
+            set_dependencies(conn, &task, depends_on).await?;
         }
         // The same call, repeated after the task finished again, reopens nothing.
         if reopen
