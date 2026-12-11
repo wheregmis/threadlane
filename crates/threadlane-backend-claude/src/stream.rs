@@ -7,6 +7,10 @@ use threadlane_core::model::Urgency;
 use threadlane_core::time::Timestamp;
 use threadlane_mcp::SERVER_NAME;
 
+mod cache;
+
+use cache::StreamedCache;
+
 /// Text in an error result that means the session to resume does not exist.
 const NO_CONVERSATION: &str = "No conversation found";
 
@@ -32,6 +36,8 @@ pub(crate) struct StreamParser {
     rate_limited: Option<Option<Timestamp>>,
     /// The `send_message` call whose input is streaming (#860).
     reply: Option<StreamedReply>,
+    /// The cache counts this turn's partial messages reported (#902).
+    cache: StreamedCache,
 }
 
 /// A `send_message` call's input as it streams in.
@@ -59,6 +65,7 @@ impl StreamParser {
             ended_by_result: false,
             rate_limited: None,
             reply: None,
+            cache: StreamedCache::default(),
         }
     }
 
@@ -82,6 +89,7 @@ impl StreamParser {
     pub(crate) fn next_turn(&mut self) {
         self.ended = false;
         self.ended_by_result = false;
+        self.cache = StreamedCache::default();
     }
 
     /// The events one stdout line produces, in order.
@@ -115,7 +123,16 @@ impl StreamParser {
             }
             Some("result") => {
                 self.ended_by_result = true;
-                vec![self.result(message)]
+                let cache = std::mem::take(&mut self.cache);
+                let mut event = self.result(message);
+                if let BackendEvent::Finished {
+                    usage: Json::Object(usage),
+                    ..
+                } = &mut event
+                {
+                    cache.fill(message, usage);
+                }
+                vec![event]
             }
             other => {
                 tracing::debug!(kind = ?other, "ignoring a stream line of unknown type");
@@ -279,11 +296,13 @@ impl StreamParser {
     /// a text block's delta is kept, as [`BackendEvent::TextDelta`], and
     /// the text of a `send_message` call as it is written, as
     /// [`BackendEvent::ReplyDraft`]. Other tool input and thinking deltas
-    /// are dropped; their blocks arrive whole later.
+    /// are dropped; their blocks arrive whole later. Message usage is kept
+    /// for the turn's result, in [`StreamedCache`].
     fn stream_event(&mut self, message: &Map<String, Json>) -> Vec<BackendEvent> {
         let Some(event) = message.get("event") else {
             return Vec::new();
         };
+        self.cache.event(message, event);
         let index = event["index"].as_u64();
         let delta = &event["delta"];
         match event["type"].as_str() {
