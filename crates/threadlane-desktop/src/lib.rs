@@ -98,8 +98,8 @@ pub use memory::{
     editable, load_memory,
 };
 pub use mention::{
-    MENTION_LIMIT, MentionAgent, MentionItem, MentionKind, MentionQuery, complete_mention,
-    fuzzy_rank, mention_at, step_selection, task_refs,
+    MENTION_LIMIT, MentionAgent, MentionItem, MentionKind, MentionQuery, MentionTask,
+    complete_mention, fuzzy_rank, mention_at, step_selection, task_refs,
 };
 pub use permissions::{
     AgentRow, CeilingCard, CellChoice, MODES, MayDo, ModeChoice, RuleRow, Statement, allows,
