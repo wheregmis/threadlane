@@ -505,6 +505,42 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Sets how many versions `space` keeps of each note, skill and
+    /// routine; `0` keeps all of them.
+    pub(crate) fn set_version_retention(
+        &mut self,
+        space: String,
+        versions: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let set = core
+                    .read()
+                    .await
+                    .set_version_retention(Some(&space), versions)
+                    .await;
+                (space, set)
+            },
+            |this, (space, set), cx| match set {
+                Ok(versions) => {
+                    this.state
+                        .apply_version_retention(space.clone(), Ok(versions));
+                    this.state.report(Activity::Done(if versions == 0 {
+                        format!("{space} keeps every version.")
+                    } else {
+                        format!("{space} keeps the newest {versions} versions of each item.")
+                    }));
+                    this.refresh(cx);
+                }
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Sets after how many days `space` archives finished tasks; `0` is off.
     pub(crate) fn set_task_archiving(&mut self, space: String, days: u32, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);

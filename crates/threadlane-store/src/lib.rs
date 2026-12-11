@@ -31,6 +31,7 @@ mod task;
 mod task_archive;
 mod task_review;
 mod timer;
+mod version_retention;
 mod work;
 
 use std::path::Path;
@@ -57,6 +58,9 @@ pub use crate::task::{
 pub use crate::task_archive::{DEFAULT_ARCHIVE_FINISHED_DAYS, MAX_ARCHIVE_FINISHED_DAYS};
 pub use crate::task_review::{GithubReview, TASK_REVIEW_SOURCE, TaskReview};
 pub use crate::timer::{PR_UNCHANGED, TIMER_SOURCE};
+pub use crate::version_retention::{
+    DEFAULT_KEEP_VERSIONS, MAX_KEEP_VERSIONS, MIN_VERSION_AGE, VersionPruningReport,
+};
 
 /// Name of the built-in project every space has (Plan.md §2.1).
 pub const GENERAL_PROJECT_NAME: &str = "General";

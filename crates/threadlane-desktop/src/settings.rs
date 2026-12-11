@@ -575,6 +575,46 @@ impl AppState {
             .insert(space, days.map_err(|error| describe(&error)));
     }
 
+    /// Takes the version retention setting reported by one hub.
+    pub fn apply_version_retention(
+        &mut self,
+        space: String,
+        versions: Result<u32, threadlane_client::ClientError>,
+    ) {
+        self.version_retention
+            .insert(space, versions.map_err(|error| describe(&error)));
+    }
+
+    /// The choices for how many versions `space` keeps of each note, skill
+    /// and routine, the reported one selected and keeping everything last;
+    /// a value set elsewhere is offered as its own choice. `Err` while it
+    /// loads or when the hub could not say.
+    pub fn version_retention_choices(&self, space: &str) -> Result<Vec<VersionChoice>, &str> {
+        let versions = match self.version_retention.get(space) {
+            Some(Ok(versions)) => *versions,
+            Some(Err(why)) => return Err(why),
+            None => return Err("Loading…"),
+        };
+        let mut offered = KEEP_VERSIONS.to_vec();
+        if versions != 0 && !offered.contains(&versions) {
+            offered.push(versions);
+            offered.sort_unstable();
+        }
+        offered.push(0);
+        Ok(offered
+            .into_iter()
+            .map(|choice| VersionChoice {
+                versions: choice,
+                label: if choice == 0 {
+                    "All".to_owned()
+                } else {
+                    choice.to_string()
+                },
+                selected: choice == versions,
+            })
+            .collect())
+    }
+
     /// Takes whether one hub streams the Lead's replies (#860).
     pub fn apply_reply_streaming(
         &mut self,
@@ -720,6 +760,19 @@ impl AppState {
 
 /// The archiving choices Settings offers: off, then days.
 pub const ARCHIVE_DAYS: [u32; 5] = [0, 7, 14, 30, 90];
+
+/// How many versions of each note, skill and routine Settings offers to
+/// keep, besides keeping all of them.
+pub const KEEP_VERSIONS: [u32; 5] = [5, 10, 20, 50, 100];
+
+/// One choice of how many versions each note, skill and routine keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionChoice {
+    /// `0` keeps all of them.
+    pub versions: u32,
+    pub label: String,
+    pub selected: bool,
+}
 
 /// One choice of after how many days finished tasks are archived.
 #[derive(Debug, Clone, PartialEq, Eq)]

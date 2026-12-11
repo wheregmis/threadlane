@@ -59,6 +59,8 @@ struct FakeHub {
     pacing: Mutex<Pacing>,
     /// Days after which finished tasks are archived; 30 until set.
     archive_days: Mutex<Option<u32>>,
+    /// Versions kept of each item; 20 until set.
+    keep_versions: Mutex<Option<u32>>,
     /// Whether the Lead's replies stream (#860).
     stream_replies: Mutex<bool>,
     held: Mutex<Option<HeldResults>>,
@@ -294,6 +296,13 @@ impl HubApi for FakeHub {
             OrgRequest::SetTaskArchiving { days } => {
                 *self.archive_days.lock().unwrap() = Some(days);
                 Ok(OrgReply::TaskArchiving { days })
+            }
+            OrgRequest::VersionRetention => Ok(OrgReply::VersionRetention {
+                versions: self.keep_versions.lock().unwrap().unwrap_or(20),
+            }),
+            OrgRequest::SetVersionRetention { versions } => {
+                *self.keep_versions.lock().unwrap() = Some(versions);
+                Ok(OrgReply::VersionRetention { versions })
             }
             OrgRequest::ReplyStreaming => Ok(OrgReply::ReplyStreaming {
                 on: *self.stream_replies.lock().unwrap(),
@@ -8720,6 +8729,40 @@ async fn settings_offer_archiving_choices_with_off_and_the_hub_value_selected() 
     );
     let off = state.task_archiving_choices("work").unwrap();
     assert!(off[0].selected && off[0].label == "Off");
+}
+
+#[tokio::test]
+async fn settings_offer_version_choices_with_all_last_and_the_hub_value_selected() {
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work"]);
+    assert!(state.version_retention_choices("work").is_err(), "loading");
+
+    state.apply_version_retention("work".into(), core.version_retention(Some("work")).await);
+    let choices = state.version_retention_choices("work").unwrap();
+    let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+    assert_eq!(labels, ["5", "10", "20", "50", "100", "All"]);
+    let selected: Vec<u32> = choices
+        .iter()
+        .filter(|choice| choice.selected)
+        .map(|choice| choice.versions)
+        .collect();
+    assert_eq!(selected, [20], "the default");
+
+    // A value set elsewhere is shown as its own choice, in order.
+    let set = core.set_version_retention(Some("work"), 30).await;
+    state.apply_version_retention("work".into(), set);
+    let choices = state.version_retention_choices("work").unwrap();
+    let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+    assert_eq!(labels, ["5", "10", "20", "30", "50", "100", "All"]);
+    assert!(choices[3].selected);
+
+    state.apply_version_retention(
+        "work".into(),
+        core.set_version_retention(Some("work"), 0).await,
+    );
+    let all = state.version_retention_choices("work").unwrap();
+    assert!(all.last().unwrap().selected && all.last().unwrap().label == "All");
 }
 
 #[test]
