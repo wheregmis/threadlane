@@ -23,7 +23,7 @@ use threadlane_client::ClientCore;
 use threadlane_core::{
     client::{OverviewReply, OverviewRequest},
     ids::{EventId, TaskId, TimerId},
-    work::{CacheUsage, Occurrence, OutputSource, UsageGroup},
+    work::{CacheUsage, Occurrence, OutputSource, RoutineRun, RunCursor, UsageGroup},
 };
 use threadlane_desktop::{Activity, When, count_form, format_count, format_usd};
 
@@ -32,6 +32,14 @@ pub(super) enum WorkPage {
     History {
         timer: TimerId,
         before: Option<EventId>,
+    },
+    /// One project's run history (#897): its routines' runs, its lead's
+    /// failed runs and occurrences that started none. `timer` keeps one
+    /// routine's entries.
+    Runs {
+        project: String,
+        timer: Option<TimerId>,
+        before: Option<RunCursor>,
     },
     Agenda,
     Tomorrow(String),
@@ -51,6 +59,15 @@ impl WorkPage {
     fn query(&self) -> OverviewRequest {
         match self {
             Self::History { timer, before } => OverviewRequest::RoutineHistory {
+                timer: *timer,
+                before: *before,
+            },
+            Self::Runs {
+                project,
+                timer,
+                before,
+            } => OverviewRequest::ProjectRuns {
+                project: Some(project.clone()),
                 timer: *timer,
                 before: *before,
             },
@@ -76,7 +93,7 @@ impl WorkPage {
     }
     fn title(&self) -> &'static str {
         match self {
-            Self::History { .. } => "Run history",
+            Self::History { .. } | Self::Runs { .. } => "Run history",
             Self::Agenda | Self::Tomorrow(_) => "Routine agenda",
             Self::Usage(_) => "Usage",
             Self::Outputs { .. } => "Project outputs",
@@ -726,6 +743,57 @@ impl Desktop {
             ),
         )
     }
+    /// One entry of a project's run history: status and start time first,
+    /// then how it ended, the error of a failed run and its final note.
+    fn run_row(
+        &self,
+        space: &str,
+        project: &str,
+        row: &RoutineRun,
+        when: &When,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let lines = RunLines::of(row, |at| self.work.moment(at, when));
+        let key = run_key(row);
+        let mut line = v_flex()
+            .id(SharedString::from(format!("run-{key}")))
+            .role(Role::Group)
+            .aria_label(lines.summary())
+            .test_support()
+            .gap(SM)
+            .py(MD)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(section(lines.heading.clone()))
+            .child(meta(lines.origin.clone(), cx));
+        if let Some(ended) = &lines.ended {
+            line = line.child(meta(ended.clone(), cx));
+        }
+        if let Some(error) = &lines.error {
+            line = line.child(
+                div()
+                    .whitespace_normal()
+                    .text_color(cx.theme().danger)
+                    .child(Text::new(
+                        SharedString::from(format!("run-error-{key}")).into(),
+                        error.clone().into(),
+                    )),
+            );
+        }
+        if let Some(note) = row.note.as_ref().filter(|note| !note.trim().is_empty()) {
+            line = line.child(self.prose(
+                format!("run-note-{key}"),
+                space,
+                Some(project),
+                note.clone(),
+                cx,
+            ));
+        }
+        let task = row
+            .task
+            .map(|id| self.source_task(space, id, format!("run-task-{key}"), cx));
+        line.children(task)
+    }
     pub(super) fn work_screen(
         &mut self,
         space: &str,
@@ -739,7 +807,14 @@ impl Desktop {
             WorkPage::Outputs { project: p, .. } | WorkPage::Image { project: p, .. } => {
                 format!("{space} / {p}")
             }
-            WorkPage::History { timer, .. } => format!("{space} / Routine #{timer}"),
+            WorkPage::History { timer, .. }
+            | WorkPage::Runs {
+                timer: Some(timer), ..
+            } => match page {
+                WorkPage::Runs { project, .. } => format!("{space} / {project} / Routine #{timer}"),
+                _ => format!("{space} / Routine #{timer}"),
+            },
+            WorkPage::Runs { project, .. } => format!("{space} / {project}"),
             _ => space.to_owned(),
         };
         let refresh = button("refresh-work")
@@ -792,6 +867,52 @@ impl Desktop {
                             timer: *timer,
                             before: Some(last.event),
                         },
+                        cx,
+                    ));
+                }
+            }
+            (
+                Some(Ok(OverviewReply::ProjectRuns { rows })),
+                WorkPage::Runs {
+                    project,
+                    timer,
+                    before,
+                },
+            ) => {
+                let page = |before| WorkPage::Runs {
+                    project: project.clone(),
+                    timer: *timer,
+                    before,
+                };
+                if timer.is_some() {
+                    body = body.child(self.work_link(
+                        "all-project-runs",
+                        "All runs in this project",
+                        space,
+                        WorkPage::Runs {
+                            project: project.clone(),
+                            timer: None,
+                            before: None,
+                        },
+                        cx,
+                    ));
+                }
+                if rows.is_empty() {
+                    body = body.child(meta("No runs on this page.", cx));
+                }
+                for row in rows {
+                    body = body.child(self.run_row(space, project, row, when, cx));
+                }
+                if before.is_some() {
+                    body =
+                        body.child(self.work_link("latest", "Latest runs", space, page(None), cx));
+                }
+                if let Some(last) = rows.last().filter(|_| rows.len() == 50) {
+                    body = body.child(self.work_link(
+                        "older",
+                        "Older runs",
+                        space,
+                        page(Some(last.position)),
                         cx,
                     ));
                 }
@@ -1037,6 +1158,78 @@ impl Desktop {
     }
 }
 
+/// A stable element key for a run history entry.
+fn run_key(row: &RoutineRun) -> String {
+    format!("{}-{}", row.position.at.as_millis(), row.position.key)
+}
+
+/// What a run history entry says, line by line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunLines {
+    /// `failed · Started Mon Dec 07 09:00 EST`, or the due time when it never started.
+    heading: String,
+    /// `Scheduled · Routine #4 · Run 12`, `Run once by owner · …` or `Lead run · Run 12`.
+    origin: String,
+    /// `Ended Mon Dec 07 09:02 EST · sent`: when it ended and how.
+    ended: Option<String>,
+    /// `Error: …` for a run that failed or an occurrence that never ran.
+    error: Option<String>,
+}
+
+impl RunLines {
+    fn of(row: &RoutineRun, moment: impl Fn(threadlane_core::time::Timestamp) -> String) -> Self {
+        let heading = match (row.started, row.due) {
+            (Some(at), _) => format!("{} · Started {}", row.status, moment(at)),
+            (None, Some(at)) => format!("{} · Due {} · not started", row.status, moment(at)),
+            (None, None) => format!("{} · not started", row.status),
+        };
+        let mut origin = vec![match (row.manual, row.timer) {
+            (true, _) => "Run once by owner".to_owned(),
+            (false, Some(_)) => "Scheduled".to_owned(),
+            (false, None) => "Lead run".to_owned(),
+        }];
+        if let Some(timer) = row.timer {
+            origin.push(format!("Routine #{timer}"));
+        }
+        if let Some(run) = row.run {
+            origin.push(format!("Run {run}"));
+        }
+        let ended = match (row.ended, &row.outcome) {
+            (Some(at), Some(outcome)) => Some(format!("Ended {} · {outcome}", moment(at))),
+            (Some(at), None) => Some(format!("Ended {}", moment(at))),
+            (None, Some(outcome)) => Some(format!("Ended · {outcome}")),
+            (None, None) => None,
+        };
+        let error = row
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+            .map(|error| format!("Error: {error}"));
+        Self {
+            heading,
+            origin: origin.join(" · "),
+            ended,
+            error,
+        }
+    }
+
+    /// Every line in one sentence for assistive technology.
+    fn summary(&self) -> String {
+        [
+            Some(&self.heading),
+            Some(&self.origin),
+            self.ended.as_ref(),
+            self.error.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(". ")
+    }
+}
+
 /// Switches the usage breakdown to compact stacked rows when the content area
 /// cannot hold the agent name and numeric columns comfortably at the current
 /// zoom and sidebar width.
@@ -1144,5 +1337,170 @@ mod usage_tests {
         assert!(!usage_is_compact(px(880.), px(16.), true, px(220.)));
         assert!(usage_is_compact(px(1040.), px(16.), false, px(400.)));
         assert!(usage_is_compact(px(1180.), px(24.), false, px(220.)));
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext, WindowOptions, gpui};
+    use threadlane_client::{ClientCore, ClientDirs};
+    use threadlane_core::client::OverviewReply;
+    use threadlane_core::ids::{LaneId, RunId, TaskId, TimerId};
+    use threadlane_core::time::Timestamp;
+    use threadlane_core::work::{RoutineRun, RunCursor};
+    use threadlane_desktop::AppState;
+    use tokio::sync::{RwLock, mpsc};
+
+    use super::{RunLines, WorkPage, run_key};
+
+    fn failed_run() -> RoutineRun {
+        RoutineRun {
+            position: RunCursor {
+                at: Timestamp::from_millis(60_000),
+                key: 12,
+            },
+            run: Some(RunId(12)),
+            lane: LaneId(3),
+            task: None,
+            timer: Some(TimerId(4)),
+            event: None,
+            instruction: Some("Triage issues".into()),
+            due: Some(Timestamp::from_millis(0)),
+            started: Some(Timestamp::from_millis(60_000)),
+            ended: Some(Timestamp::from_millis(120_000)),
+            manual: false,
+            status: "failed".into(),
+            outcome: None,
+            error: Some("  codex exited with code 1: rate limited \n".into()),
+            note: None,
+        }
+    }
+
+    fn at(stamp: Timestamp) -> String {
+        format!("t{}", stamp.as_millis() / 60_000)
+    }
+
+    #[test]
+    fn a_run_shows_status_start_end_code_and_error() {
+        let failed = RunLines::of(&failed_run(), at);
+        assert_eq!(failed.heading, "failed · Started t1");
+        assert_eq!(failed.origin, "Scheduled · Routine #4 · Run 12");
+        assert_eq!(failed.ended.as_deref(), Some("Ended t2"));
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("Error: codex exited with code 1: rate limited")
+        );
+
+        let sent = RunLines::of(
+            &RoutineRun {
+                manual: true,
+                status: "committed".into(),
+                outcome: Some("sent".into()),
+                error: None,
+                task: Some(TaskId(7)),
+                ..failed_run()
+            },
+            at,
+        );
+        assert_eq!(sent.origin, "Run once by owner · Routine #4 · Run 12");
+        assert_eq!(sent.ended.as_deref(), Some("Ended t2 · sent"));
+        assert_eq!(sent.error, None);
+
+        let lead = RunLines::of(
+            &RoutineRun {
+                timer: None,
+                ..failed_run()
+            },
+            at,
+        );
+        assert_eq!(lead.origin, "Lead run · Run 12");
+
+        let skipped = RunLines::of(
+            &RoutineRun {
+                run: None,
+                started: None,
+                ended: None,
+                status: "skipped".into(),
+                error: Some("more than 15 min late".into()),
+                ..failed_run()
+            },
+            at,
+        );
+        assert_eq!(skipped.heading, "skipped · Due t0 · not started");
+        assert_eq!(skipped.ended, None);
+        assert_eq!(
+            skipped.error.as_deref(),
+            Some("Error: more than 15 min late")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_project_run_history_page_renders_a_failed_run_with_its_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(RwLock::new(
+            ClientCore::load(ClientDirs::new(dir.path())).expect("empty client core"),
+        ));
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let tokio_handle = runtime.handle().clone();
+        let (shown, received) = mpsc::unbounded_channel();
+        let state = AppState::paired(["work"]);
+        let screen = crate::Screen::Work {
+            space: "work".into(),
+            page: WorkPage::Runs {
+                project: "api".into(),
+                timer: Some(TimerId(4)),
+                before: None,
+            },
+        };
+        let row = failed_run();
+        let key = format!("run-{}", run_key(&row));
+        let (window, _view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let feed = crate::Feed { shown, received };
+                    let mut desktop = crate::Desktop::new(
+                        state,
+                        core,
+                        tokio_handle,
+                        feed,
+                        Some(screen),
+                        window,
+                        cx,
+                    );
+                    desktop._tasks.clear();
+                    desktop.work.loading = false;
+                    desktop.work.data = Some(Ok(OverviewReply::ProjectRuns { rows: vec![row] }));
+                    desktop
+                })
+            })
+            .expect("open window")
+        });
+        cx.run_until_parked();
+        let label = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find(SharedString::from(key.clone()))
+                    .label()
+                    .expect("a label")
+                    .to_owned()
+            })
+            .expect("window");
+        assert!(label.starts_with("failed · Started "), "{label}");
+        assert!(label.contains("Scheduled · Routine #4 · Run 12"), "{label}");
+        assert!(label.contains("Ended "), "{label}");
+        assert!(
+            label.contains("Error: codex exited with code 1: rate limited"),
+            "{label}"
+        );
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("all-project-runs").is_some());
+        })
+        .expect("window");
+        let _ = cx.update_window(window, |_, window, _| window.remove_window());
     }
 }
