@@ -102,6 +102,47 @@ impl WorkPage {
     }
 }
 
+/// What the project-wide run history says on a hub that predates it (#904).
+pub(super) const PROJECT_RUNS_NEED_NEWER_HUB: &str = "This hub is older than the app and has no \
+project-wide run history. Update the hub to see all of this project's runs here. Each routine's \
+own Run history still opens.";
+
+/// Loads `page` through `ask`. A hub from before project run history (#897,
+/// v0.1.71 and older) refuses `project_runs` as an unknown request; one
+/// routine's runs then come from its own history, the view such a hub always
+/// had, and that page is returned with the answer so the app shows it in
+/// place of `page` (#904). The project-wide view has no such stand-in and says
+/// to update the hub. Any other error, such as an unreachable hub or a
+/// refusal, is shown as it is.
+pub(super) async fn load_page<F, Fut>(
+    page: &WorkPage,
+    ask: F,
+) -> Result<(Option<WorkPage>, OverviewReply), String>
+where
+    F: Fn(OverviewRequest) -> Fut,
+    Fut: Future<Output = Result<OverviewReply, threadlane_client::ClientError>>,
+{
+    match ask(page.query()).await {
+        Ok(reply) => Ok((None, reply)),
+        Err(error) if threadlane_client::unknown_overview(&error, "project_runs") => match page {
+            WorkPage::Runs {
+                timer: Some(timer), ..
+            } => {
+                let history = WorkPage::History {
+                    timer: *timer,
+                    before: None,
+                };
+                ask(history.query())
+                    .await
+                    .map(|reply| (Some(history), reply))
+                    .map_err(|e| describe(&e))
+            }
+            _ => Err(PROJECT_RUNS_NEED_NEWER_HUB.to_owned()),
+        },
+        Err(error) => Err(describe(&error)),
+    }
+}
+
 pub(super) struct WorkView {
     data: Option<Result<OverviewReply, String>>,
     loading: bool,
@@ -363,17 +404,27 @@ impl Desktop {
         let core = Arc::clone(&self.core);
         self.run(
             async move {
-                core.read()
-                    .await
-                    .overview(Some(&space), page.query())
-                    .await
-                    .map(|(_, reply)| reply)
-                    .map_err(|e| describe(&e))
+                let core = core.read().await;
+                load_page(&page, |request| async {
+                    core.overview(Some(&space), request)
+                        .await
+                        .map(|(_, reply)| reply)
+                })
+                .await
             },
             move |this, result, _| {
                 if this.work.generation == generation {
                     this.work.loading = false;
-                    this.work.data = Some(result);
+                    this.work.data = Some(result.map(|(answered, reply)| {
+                        // An older hub answered with one routine's own
+                        // history (#904): show that page in place of this one.
+                        if let (Some(answered), Screen::Work { page, .. }) =
+                            (answered, &mut this.screen)
+                        {
+                            *page = answered;
+                        }
+                        reply
+                    }));
                 }
             },
             cx,
@@ -1502,5 +1553,149 @@ mod run_tests {
         })
         .expect("window");
         let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use std::sync::Mutex;
+
+    use threadlane_client::ClientError;
+    use threadlane_core::client::{ApiError, OverviewReply, OverviewRequest};
+    use threadlane_core::ids::{EventId, TimerId};
+
+    use super::{PROJECT_RUNS_NEED_NEWER_HUB, WorkPage, load_page};
+
+    /// A hub as of v0.1.71: it knows routine history, not project runs.
+    fn old_hub(
+        asked: &Mutex<Vec<OverviewRequest>>,
+        request: OverviewRequest,
+    ) -> Result<OverviewReply, ClientError> {
+        asked.lock().unwrap().push(request.clone());
+        match request {
+            OverviewRequest::RoutineHistory { .. } => {
+                Ok(OverviewReply::RoutineHistory { rows: Vec::new() })
+            }
+            _ => Err(ClientError::Api {
+                space: "work".into(),
+                source: ApiError::Invalid(
+                    "unknown variant `project_runs`, expected one of `routine_history`".into(),
+                ),
+            }),
+        }
+    }
+
+    fn runs(timer: Option<TimerId>) -> WorkPage {
+        WorkPage::Runs {
+            project: "api".into(),
+            timer,
+            before: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_routine_s_run_history_falls_back_to_its_own_history_on_an_older_hub() {
+        let asked = Mutex::new(Vec::new());
+        let (page, reply) = load_page(&runs(Some(TimerId(4))), |request| {
+            let answer = old_hub(&asked, request);
+            async move { answer }
+        })
+        .await
+        .expect("the routine's history");
+        assert_eq!(
+            page,
+            Some(WorkPage::History {
+                timer: TimerId(4),
+                before: None,
+            })
+        );
+        assert_eq!(reply, OverviewReply::RoutineHistory { rows: Vec::new() });
+        assert_eq!(
+            asked.lock().unwrap().last(),
+            Some(&OverviewRequest::RoutineHistory {
+                timer: TimerId(4),
+                before: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn older_routine_pages_still_page_on_an_older_hub() {
+        let asked = Mutex::new(Vec::new());
+        let page = WorkPage::History {
+            timer: TimerId(4),
+            before: Some(EventId(90)),
+        };
+        let (answered, _) = load_page(&page, |request| {
+            let answer = old_hub(&asked, request);
+            async move { answer }
+        })
+        .await
+        .expect("an older page");
+        assert_eq!(answered, None, "a history page is already the right one");
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            [OverviewRequest::RoutineHistory {
+                timer: TimerId(4),
+                before: Some(EventId(90)),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_project_wide_history_asks_for_a_hub_update_on_an_older_hub() {
+        let asked = Mutex::new(Vec::new());
+        let error = load_page(&runs(None), |request| {
+            let answer = old_hub(&asked, request);
+            async move { answer }
+        })
+        .await
+        .expect_err("no stand-in");
+        assert_eq!(error, PROJECT_RUNS_NEED_NEWER_HUB);
+        assert_eq!(asked.lock().unwrap().len(), 1, "nothing else is asked");
+    }
+
+    #[tokio::test]
+    async fn other_failures_are_shown_as_they_are() {
+        fn failure(which: usize) -> ClientError {
+            match which {
+                0 => ClientError::Unreachable {
+                    space: "work".into(),
+                    reason: "connection refused".into(),
+                },
+                1 => ClientError::Api {
+                    space: "work".into(),
+                    source: ApiError::Invalid("you are not a member of this space".into()),
+                },
+                _ => ClientError::Api {
+                    space: "work".into(),
+                    source: ApiError::Internal("database is locked".into()),
+                },
+            }
+        }
+        for which in 0..3 {
+            let shown = super::describe(&failure(which));
+            let asked = Mutex::new(0);
+            let error = load_page(&runs(Some(TimerId(4))), |_| {
+                *asked.lock().unwrap() += 1;
+                let answer = Err(failure(which));
+                async move { answer }
+            })
+            .await
+            .expect_err("a failure");
+            assert_eq!(error, shown);
+            assert_eq!(*asked.lock().unwrap(), 1, "no fallback for {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_hub_keeps_the_project_view() {
+        let (answered, reply) = load_page(&runs(Some(TimerId(4))), |_| async {
+            Ok(OverviewReply::ProjectRuns { rows: Vec::new() })
+        })
+        .await
+        .expect("project runs");
+        assert_eq!(answered, None);
+        assert_eq!(reply, OverviewReply::ProjectRuns { rows: Vec::new() });
     }
 }
