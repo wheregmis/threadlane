@@ -303,7 +303,7 @@ impl HubDb {
             )
             .await?,
         );
-        rows.sort_by(|a, b| (b.position.at, b.position.key).cmp(&(a.position.at, a.position.key)));
+        rows.sort_by_key(|row| std::cmp::Reverse((row.position.at, row.position.key)));
         rows.truncate(limit as usize);
         Ok(rows)
     }
