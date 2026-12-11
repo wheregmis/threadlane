@@ -117,8 +117,8 @@ pub use routines::{
     Cadence, RoutineForm, RoutineGroup, RoutineRow, RoutineText, RoutinesLoad, load_routines,
 };
 pub use settings::{
-    ARCHIVE_DAYS, Appearance, ArchiveChoice, Models, Notifications, PACING_FIELDS, PacingField,
-    SETTINGS_FILE, SpaceRow, load_metrics, parse_pacing,
+    ARCHIVE_DAYS, Appearance, ArchiveChoice, KEEP_VERSIONS, Models, Notifications, PACING_FIELDS,
+    PacingField, SETTINGS_FILE, SpaceRow, VersionChoice, load_metrics, parse_pacing,
 };
 pub use skill_import::{
     ImportBusy, InstallRequest, SkillImportView, import_worker_label, license_line,
@@ -1529,6 +1529,8 @@ pub struct AppState {
     pacing: HashMap<String, Result<Pacing, String>>,
     /// Each space's days after which finished tasks are archived.
     task_archiving: HashMap<String, Result<u32, String>>,
+    /// How many versions each space keeps of each note, skill and routine.
+    version_retention: HashMap<String, Result<u32, String>>,
     /// Whether each space streams the Lead's replies as they are written.
     reply_streaming: HashMap<String, Result<bool, String>>,
     pacing_edit: Option<String>,

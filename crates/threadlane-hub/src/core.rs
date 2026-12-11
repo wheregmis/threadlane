@@ -22,7 +22,7 @@ use threadlane_core::tools::ToolRegistry;
 use threadlane_core::workspace::{SavedRemoval, WorkspaceRemoval, Workspaces, task_ref};
 use threadlane_runner::GitWorkspaces;
 use threadlane_runner::disk::format_bytes;
-use threadlane_store::{HubDb, TaskPruningPolicy, TaskPruningReport};
+use threadlane_store::{HubDb, TaskPruningPolicy, TaskPruningReport, VersionPruningReport};
 use threadlane_transport_iroh::{EndpointAddr, Gate};
 
 use crate::defaults::ensure_defaults;
@@ -62,6 +62,8 @@ pub(crate) struct Inner {
     pub(crate) last_pruned: Arc<tokio::sync::Mutex<Option<Timestamp>>>,
     /// When finished tasks were last archived; separate from pruning.
     pub(crate) last_archived: Arc<tokio::sync::Mutex<Option<Timestamp>>>,
+    /// When old versions were last pruned.
+    pub(crate) last_versions_pruned: Arc<tokio::sync::Mutex<Option<Timestamp>>>,
     /// Reads the free bytes on the disk holding the workspaces (#803).
     pub(crate) disk_space: DiskSpace,
     /// Whether the last disk check found the workspaces' disk low on space.
@@ -177,6 +179,7 @@ impl HubCore {
                 kept_worktrees: Arc::default(),
                 last_pruned: Arc::default(),
                 last_archived: Arc::default(),
+                last_versions_pruned: Arc::default(),
                 disk_space: DiskSpace::default(),
                 disk_low: Arc::default(),
                 pull_status: Arc::default(),
@@ -635,6 +638,51 @@ impl HubCore {
         Ok(archived)
     }
 
+    /// Prunes old versions of notes, skills and instructions, and trims the
+    /// transcripts of old routine runs, under the space's version retention,
+    /// in bounded batches until nothing is left to prune. Returns what it
+    /// removed.
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub async fn prune_versions_once(&self) -> Result<VersionPruningReport, HubError> {
+        let now = self.inner.clock.now();
+        let batch = self.inner.settings.pruning_batch_size.max(1);
+        let mut total = VersionPruningReport::default();
+        loop {
+            let report = self.inner.db.prune_versions_batch(now, batch).await?;
+            total.removed_versions += report.removed_versions;
+            total.trimmed_routine_runs += report.trimmed_routine_runs;
+            total.removed_journal_rows += report.removed_journal_rows;
+            total.removed_tool_calls += report.removed_tool_calls;
+            if report.removed_versions < batch && report.trimmed_routine_runs < batch {
+                break;
+            }
+        }
+        *self.inner.last_versions_pruned.lock().await = Some(now);
+        if !total.is_empty() {
+            tracing::info!(
+                removed_versions = total.removed_versions,
+                trimmed_routine_runs = total.trimmed_routine_runs,
+                removed_journal_rows = total.removed_journal_rows,
+                removed_tool_calls = total.removed_tool_calls,
+                "pruned old versions"
+            );
+        }
+        Ok(total)
+    }
+
+    async fn prune_versions_if_due(&self, now: Timestamp) -> Result<(), HubError> {
+        if let Some(previous) = *self.inner.last_versions_pruned.lock().await
+            && now.saturating_since(previous) < self.inner.settings.pruning_interval
+        {
+            return Ok(());
+        }
+        self.prune_versions_once().await?;
+        Ok(())
+    }
+
     async fn archive_finished_tasks_if_due(&self, now: Timestamp) -> Result<(), HubError> {
         if let Some(previous) = *self.inner.last_archived.lock().await
             && now.saturating_since(previous) < self.inner.settings.pruning_interval
@@ -692,6 +740,7 @@ impl HubCore {
         self.remove_idle_worktrees(now, disk_low).await?;
         self.archive_finished_tasks_if_due(now).await?;
         self.prune_tasks_if_due(now).await?;
+        self.prune_versions_if_due(now).await?;
         Ok(expired.into_iter().map(|lease| lease.lane_id).collect())
     }
 

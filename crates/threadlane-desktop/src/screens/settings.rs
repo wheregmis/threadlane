@@ -66,6 +66,7 @@ impl Desktop {
             let ceiling = self.space_ceiling(&row.paired_as, cx);
             let pacing = self.space_pacing(&row.paired_as, cx);
             let archiving = self.task_archiving(&row.paired_as, cx);
+            let retention = self.version_retention(&row.paired_as, cx);
             let streaming = self.reply_streaming(&row.paired_as, cx);
             let mut metrics = v_flex().gap(XS).pt(SM).child(section("Metrics"));
             metrics = match self.state.metrics_rows(&row.paired_as, when) {
@@ -110,6 +111,7 @@ impl Desktop {
                     ))
                     .child(ceiling)
                     .child(archiving)
+                    .child(retention)
                     .child(streaming)
                     .child(pacing)
                     .child(metrics),
@@ -369,6 +371,71 @@ impl Desktop {
             .child(meta(
                 "Done, cancelled and failed tasks leave the board and lists after this long. \
                  They stay searchable and can be unarchived; nothing is deleted.",
+                cx,
+            ))
+    }
+}
+
+impl Desktop {
+    /// How many versions of each note, skill and instruction file, and how
+    /// many runs of each routine, keep their full history.
+    fn version_retention(&self, space: &str, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let control = match self.state.version_retention_choices(space) {
+            Ok(choices) => {
+                let named = space.to_owned();
+                let versions: Vec<u32> = choices.iter().map(|choice| choice.versions).collect();
+                ButtonGroup::new(SharedString::from(format!("version-retention-{space}")))
+                    .outline()
+                    .compact()
+                    .children(choices.iter().map(|choice| {
+                        button(SharedString::from(format!(
+                            "version-retention-{space}-{}",
+                            choice.versions
+                        )))
+                        .label(choice.label.clone())
+                        .accessibility_label(if choice.versions == 0 {
+                            format!("Keep every version in {space}")
+                        } else {
+                            format!(
+                                "Keep the newest {} versions of each item in {space}",
+                                choice.versions
+                            )
+                        })
+                        .selected(choice.selected)
+                    }))
+                    .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+                        if let Some(versions) =
+                            clicked.first().and_then(|index| versions.get(*index))
+                        {
+                            this.set_version_retention(named.clone(), *versions, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            Err(why) => meta(why.to_owned(), cx).into_any_element(),
+        };
+        v_flex()
+            .gap(XS)
+            .pt(SM)
+            .child(
+                h_flex()
+                    .gap(MD)
+                    .text_size(TYPE_BODY)
+                    .child(
+                        div()
+                            .w(LABEL_WIDTH)
+                            .flex_none()
+                            .text_color(muted)
+                            .child("Versions to keep"),
+                    )
+                    .child(control),
+            )
+            .child(meta(
+                "How many versions of each note, skill and instruction file, and how many \
+                 runs of each routine, keep their full history. Older ones are pruned, but \
+                 nothing from the last day, the current version, or anything a task, run or \
+                 Dreaming still uses.",
                 cx,
             ))
     }

@@ -2475,6 +2475,44 @@ impl ClientCore {
             .await
     }
 
+    /// Reads how many versions of each note, skill and instruction file,
+    /// and how many runs of each routine, the space keeps in full; `0`
+    /// keeps everything.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn version_retention(&self, space: Option<&str>) -> Result<u32, ClientError> {
+        self.version_retention_request(space, OrgRequest::VersionRetention)
+            .await
+    }
+
+    /// Sets how many versions each item keeps in full; `0` keeps
+    /// everything.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn set_version_retention(
+        &self,
+        space: Option<&str>,
+        versions: u32,
+    ) -> Result<u32, ClientError> {
+        self.version_retention_request(space, OrgRequest::SetVersionRetention { versions })
+            .await
+    }
+
+    async fn version_retention_request(
+        &self,
+        space: Option<&str>,
+        request: OrgRequest,
+    ) -> Result<u32, ClientError> {
+        match self.org(space, request).await? {
+            (_, OrgReply::VersionRetention { versions }) => Ok(versions),
+            (space, _) => Err(wrong_reply(&space, "version retention")),
+        }
+    }
+
     /// Reads whether the space streams the Lead's direct replies to the
     /// client as they are written (#860).
     ///

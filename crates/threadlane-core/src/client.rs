@@ -331,6 +331,15 @@ pub enum OrgRequest {
     /// from the board and lists but deletes nothing, and is independent of
     /// worktree cleanup. Answered with [`OrgReply::TaskArchiving`].
     SetTaskArchiving { days: u32 },
+    /// Reads how many versions of each note, skill and instruction file,
+    /// and how many runs of each routine, keep their full history. Answered
+    /// with [`OrgReply::VersionRetention`].
+    VersionRetention,
+    /// Sets how many versions each memory file, and how many runs each
+    /// routine, keep in full; `0` keeps everything. Older ones are pruned,
+    /// except anything from the last day or that the hub still reads.
+    /// Answered with [`OrgReply::VersionRetention`].
+    SetVersionRetention { versions: u32 },
     /// Reads whether the Lead's long direct replies stream to the client as
     /// they are written. Answered with [`OrgReply::ReplyStreaming`].
     ReplyStreaming,
@@ -588,6 +597,10 @@ pub enum OrgReply {
     /// After how many days finished tasks are archived; `0` means never.
     TaskArchiving {
         days: u32,
+    },
+    /// How many versions each item keeps in full; `0` keeps everything.
+    VersionRetention {
+        versions: u32,
     },
     /// Whether the Lead's direct replies stream to the client.
     ReplyStreaming {

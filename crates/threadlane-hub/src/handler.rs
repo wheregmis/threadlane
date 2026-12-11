@@ -1197,6 +1197,24 @@ impl HubApi for ClientApi {
                     .map_err(|error| ApiError::Internal(error.to_string()))?;
                 Ok(OrgReply::TaskArchiving { days })
             }
+            OrgRequest::VersionRetention => Ok(OrgReply::VersionRetention {
+                versions: db.keep_versions().await.map_err(api_error)?,
+            }),
+            OrgRequest::SetVersionRetention { versions } => {
+                if versions > threadlane_store::MAX_KEEP_VERSIONS {
+                    return Err(ApiError::Invalid(format!(
+                        "keep at most {} versions, or 0 for all of them",
+                        threadlane_store::MAX_KEEP_VERSIONS
+                    )));
+                }
+                db.set_keep_versions(versions).await.map_err(api_error)?;
+                // Apply the new setting now rather than at the next hourly pass.
+                self.core
+                    .prune_versions_once()
+                    .await
+                    .map_err(|error| ApiError::Internal(error.to_string()))?;
+                Ok(OrgReply::VersionRetention { versions })
+            }
             OrgRequest::ReplyStreaming => Ok(OrgReply::ReplyStreaming {
                 on: db.stream_replies().await.map_err(api_error)?,
             }),
