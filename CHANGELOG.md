@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.74](https://github.com/wheregmis/threadlane/compare/v0.1.73...v0.1.74) (2026-12-11)
+
+
+### Features
+
+* hand dependent tasks their inputs and score reviews by agent, backend and model ([8ba29f6](https://github.com/wheregmis/threadlane/commit/8ba29f6ed0358468dd4d4c47657b8b19f2b54ac3))
+
+
+### Bug Fixes
+
+* list every prerequisite and point cut reports to list_tasks ([d662c9e](https://github.com/wheregmis/threadlane/commit/d662c9e65ee804cd3c0c7cb698d0eb5119240fc2))
+
 ## [0.1.73](https://github.com/wheregmis/threadlane/compare/v0.1.72...v0.1.73) (2026-12-11)
 
 
