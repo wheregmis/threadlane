@@ -80,9 +80,9 @@ async fn appended_instructions_are_byte_identical_between_runs() {
     assert!(first.starts_with(LEAD_INSTRUCTIONS));
     assert!(first.contains(LEAD_RULES));
     for rule in [
-        "Reply to the user with the send_message tool",
+        "Reply to the user with send_message",
         "call stay_silent with the reason",
-        "Send nothing when nothing needs saying",
+        "When nothing needs saying",
         "at most one message per reply",
     ] {
         assert!(first.contains(rule), "the lead rules say {rule:?}");

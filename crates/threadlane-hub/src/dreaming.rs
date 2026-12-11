@@ -231,12 +231,22 @@ pub(crate) fn report_definition() -> ToolDefinition {
         name: REPORT_LIMITATION.into(),
         description:
             "Report a public-safe Threadlane limitation to wheregmis/threadlane on GitHub. \
+                      Describe the behavior and a suggested improvement in terms suitable for \
+                      a public tracker, leaving out project and user names, paths, links, code, \
+                      secrets and private task details. Reuse a stable title for the same \
+                      limitation and report it once. \
                       Set require_approval if you are unsure Threadlane caused the blocker. \
                       If the call answers 'waiting on you', end your turn. \
                       To retry an approved report that failed to file, pass only retry with its \
                       decision id (as D-0123); its saved text is filed under the same approval."
                 .into(),
-        input_schema: json!({"type":"object","properties":{"title":{"type":"string"},"situation":{"type":"string"},"suggestion":{"type":"string"},"require_approval":{"type":"boolean"},"retry":{"type":"string"}},"additionalProperties":false}),
+        input_schema: json!({"type":"object","properties":{
+            "title":{"type":"string","description":"One stable line naming the limitation."},
+            "situation":{"type":"string","description":"What Threadlane did and what that blocked, in generic terms."},
+            "suggestion":{"type":"string","description":"The change to Threadlane that would remove the blocker."},
+            "require_approval":{"type":"boolean","description":"Have the user review the report before it is filed."},
+            "retry":{"type":"string","description":"The decision id of an approved report that failed to file, as D-0123."}
+        },"additionalProperties":false}),
         tier: Tier::SharedReversible,
         safe_to_repeat: false,
     }
