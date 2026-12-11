@@ -960,6 +960,28 @@ async fn paused_routine_records_manual_work_and_resumes_on_its_original_cadence(
     };
     assert_eq!(groups.iter().map(|g| g.runs).sum::<u64>(), 1);
     assert_eq!(groups[0].cost_reports, 0);
+    // By routine (#909): the routine's one run, as its history lists it.
+    let OverviewReply::RoutineUsage { routines } = hub
+        .api
+        .overview(OverviewRequest::RoutineUsage { days: 7 })
+        .await
+        .unwrap()
+    else {
+        panic!("usage by routine")
+    };
+    let [usage] = routines.as_slice() else {
+        panic!("{routines:?}")
+    };
+    assert_eq!(usage.routines, [timer.id]);
+    assert_eq!(usage.runs, rows.len() as u64);
+    assert_eq!(usage.run_ids.len(), 1);
+    assert_eq!(usage.median_tokens, None, "nothing reported is unknown");
+    assert!(matches!(
+        hub.api
+            .overview(OverviewRequest::RoutineUsage { days: 0 })
+            .await,
+        Err(ApiError::Invalid(_))
+    ));
 }
 
 /// What the desktop app previews before saving is what the hub then plans,

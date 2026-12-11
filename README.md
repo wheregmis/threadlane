@@ -396,7 +396,10 @@ backend. Sort by most tokens, highest reported cost, or project, and expand a ro
 to open the tasks behind it. For Claude and Codex reports that include cache
 usage, **Cached input** shows what share of measured input was read from cache,
 alongside the number of runs with a usable measurement. Missing reports are not
-treated as zero or used to estimate billing.
+treated as zero or used to estimate billing. **By routine** shows, for each
+routine, its runs, their median reported tokens and total reported cost, with
+how many runs reported each, and links to its run history. A run that took
+several routines' events at once counts once, in a shared row that names them.
 
 From a project's **Tasks**, open **Outputs** to search published pull
 requests, saved reports and attached images.

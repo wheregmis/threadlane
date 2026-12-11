@@ -413,6 +413,21 @@ pub(super) async fn handle(
                 recent: db.routine_history(None, None).await.map_err(api_error)?,
             })
         }
+        OverviewRequest::RoutineUsage { days } => {
+            if !(1..=366).contains(&days) {
+                return Err(ApiError::Invalid("Choose 1 to 366 days.".into()));
+            }
+            let now = api.core.inner.clock.now();
+            Ok(OverviewReply::RoutineUsage {
+                routines: db
+                    .routine_usage(
+                        now - std::time::Duration::from_secs(u64::from(days) * 86400),
+                        now,
+                    )
+                    .await
+                    .map_err(api_error)?,
+            })
+        }
         OverviewRequest::SpaceUsage { days } => {
             if !(1..=366).contains(&days) {
                 return Err(ApiError::Invalid("Choose 1 to 366 days.".into()));

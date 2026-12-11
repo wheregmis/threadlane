@@ -15,7 +15,8 @@ use threadlane_core::model::{DecisionKind, DecisionOption, NewDecision, Task};
 use threadlane_core::store::{StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
 use threadlane_core::work::{
-    CacheUsage, Occurrence, OutputSource, ProjectOutput, RoutineRun, RunCursor, UsageGroup,
+    CacheUsage, Occurrence, OutputSource, ProjectOutput, RoutineRun, RoutineUsage, RunCursor,
+    UsageGroup,
 };
 use turso::Connection;
 use turso::Value;
@@ -432,6 +433,130 @@ impl HubDb {
         .await
     }
 
+    /// Usage by routine for runs started in the window (#909), counted as
+    /// [`Self::space_usage`] counts it. A run belongs to the set of the
+    /// project's routines whose `timer_fired` events it consumed: one routine,
+    /// or a shared bucket when it took several routines' events at once, so
+    /// a run is counted once. Runs that consumed no routine event are left
+    /// out. Busiest first.
+    pub async fn routine_usage(
+        &self,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> StoreResult<Vec<RoutineUsage>> {
+        let sql = format!(
+            "WITH scope AS (SELECT session_id FROM runs WHERE started_at BETWEEN ?1 AND ?2), {RUN_USAGE},
+        fired AS (
+          SELECT DISTINCT re.run_id, CAST(json_extract(e.payload,'$.timer_id') AS INTEGER) timer
+          FROM run_events re JOIN events e ON e.id=re.event_id JOIN runs r ON r.id=re.run_id
+          JOIN lanes l ON l.id=r.lane_id
+          WHERE e.source='timer' AND e.kind='timer_fired' AND e.project_id=l.project_id
+            AND json_extract(e.payload,'$.timer_id') IS NOT NULL
+            AND r.started_at BETWEEN ?1 AND ?2)
+        SELECT r.id, p.name,
+          (SELECT json_group_array(f.timer) FROM fired f WHERE f.run_id=r.id),
+          u.input, u.output, u.cost
+        FROM runs r JOIN lanes l ON l.id=r.lane_id JOIN projects p ON p.id=l.project_id
+        LEFT JOIN run_usage u ON u.run_id=r.id
+        WHERE r.started_at BETWEEN ?1 AND ?2 AND r.id IN (SELECT run_id FROM fired)
+        ORDER BY r.id DESC"
+        );
+        let conn = self.db.reader()?;
+        let runs = query_all(
+            &conn,
+            &sql,
+            params![since.as_millis(), now.as_millis()],
+            |row| {
+                let c = Cols(row);
+                let mut timers: Vec<TimerId> = c.de(2)?;
+                timers.sort();
+                timers.dedup();
+                let tokens = match (c.opt_i64(3)?, c.opt_i64(4)?) {
+                    (Some(input), Some(output)) => Some((input.max(0) + output.max(0)) as u64),
+                    _ => None,
+                };
+                Ok((
+                    c.id::<RunId>(0)?,
+                    c.text(1)?,
+                    timers,
+                    tokens,
+                    c.opt_real(5)?,
+                ))
+            },
+        )
+        .await?;
+        let instructions: HashMap<TimerId, String> = query_all(
+            &conn,
+            "SELECT id, instruction FROM timers WHERE category = 'schedule'",
+            Vec::<Value>::new(),
+            |row| {
+                let c = Cols(row);
+                Ok((c.id(0)?, c.text(1)?))
+            },
+        )
+        .await?
+        .into_iter()
+        .collect();
+        let mut buckets: Vec<(RoutineUsage, Vec<u64>)> = Vec::new();
+        for (run, project, routines, tokens, cost) in runs {
+            let at = match buckets
+                .iter()
+                .position(|(b, _)| b.project == project && b.routines == routines)
+            {
+                Some(at) => at,
+                None => {
+                    let instruction = match routines.as_slice() {
+                        [one] => instructions.get(one).cloned(),
+                        _ => None,
+                    };
+                    buckets.push((
+                        RoutineUsage {
+                            project,
+                            routines,
+                            instruction,
+                            runs: 0,
+                            tokens: 0,
+                            token_reports: 0,
+                            median_tokens: None,
+                            cost: 0.0,
+                            cost_reports: 0,
+                            run_ids: Vec::new(),
+                        },
+                        Vec::new(),
+                    ));
+                    buckets.len() - 1
+                }
+            };
+            let (bucket, reported) = &mut buckets[at];
+            bucket.runs += 1;
+            bucket.run_ids.push(run);
+            if let Some(tokens) = tokens {
+                bucket.tokens += tokens;
+                bucket.token_reports += 1;
+                reported.push(tokens);
+            }
+            if let Some(cost) = cost {
+                bucket.cost += cost;
+                bucket.cost_reports += 1;
+            }
+        }
+        let mut usage: Vec<RoutineUsage> = buckets
+            .into_iter()
+            .map(|(mut bucket, mut reported)| {
+                reported.sort_unstable();
+                bucket.median_tokens = median(&reported);
+                bucket
+            })
+            .collect();
+        usage.sort_by(|a, b| {
+            b.tokens
+                .cmp(&a.tokens)
+                .then(b.runs.cmp(&a.runs))
+                .then_with(|| (&a.project, &a.routines).cmp(&(&b.project, &b.routines)))
+        });
+        Ok(usage)
+    }
+
     /// Search published records without reading worktree paths or returning image bytes.
     pub async fn project_outputs(
         &self,
@@ -497,5 +622,16 @@ impl HubDb {
             |row| Cols(row).de(0),
         )
         .await
+    }
+}
+
+/// The median of sorted counts: the mean of the middle two, rounded down,
+/// for an even number. `None` for none.
+fn median(sorted: &[u64]) -> Option<u64> {
+    let n = sorted.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(sorted[n / 2]),
+        _ => Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2),
     }
 }

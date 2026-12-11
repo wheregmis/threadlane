@@ -913,6 +913,12 @@ pub enum OverviewRequest {
     SpaceUsage {
         days: u32,
     },
+    /// Usage by routine over the last `days` (#909): runs that consumed a
+    /// routine's events, by routine, with runs shared by several routines in
+    /// buckets of their own. Runs no routine started are left out.
+    RoutineUsage {
+        days: u32,
+    },
     Outputs {
         project: String,
         search: String,
@@ -1054,6 +1060,9 @@ pub enum OverviewReply {
     },
     SpaceUsage {
         groups: Vec<crate::work::UsageGroup>,
+    },
+    RoutineUsage {
+        routines: Vec<crate::work::RoutineUsage>,
     },
     Outputs {
         rows: Vec<crate::work::ProjectOutput>,

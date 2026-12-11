@@ -145,7 +145,7 @@ pub(crate) fn space_page(screen: &Screen) -> Option<(&str, usize)> {
         Screen::Routines(Some(space)) => Some((space, 1)),
         Screen::Work {
             space,
-            page: crate::WorkPage::Usage(_),
+            page: crate::WorkPage::Usage(_) | crate::WorkPage::RoutineUsage(_),
         } => Some((space, 2)),
         Screen::Settings(Some(space)) => Some((space, 3)),
         _ => None,
