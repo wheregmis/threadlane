@@ -311,7 +311,9 @@ To use OpenCode, install OpenCode 2 on the runner machine and connect a provider
 with `opencode auth`, then select it with `threadlane agent edit Lead --backend opencode`.
 Each run starts its own private OpenCode server (`--standalone`), so the background
 service is not needed. OpenCode has no listed skills or model-turn limit yet;
-Threadlane enforces the wall-time limit.
+Threadlane enforces the wall-time limit. Its JSON output does not say when a
+session compacts, so Threadlane cannot stop a run that keeps compacting
+without progress before that limit (docs/opencode-compaction.md).
 
 Starter agents (docs/agent-templates.md) come compiled into the hub: Chief of
 Staff, Engineer, Fullstack Developer, Backend Developer, Frontend Developer,
