@@ -119,16 +119,52 @@ pub(crate) fn merge_playbooks(agent: &[String], requested: &[String], text: &str
     out
 }
 
+/// Introduces the skill playbooks attached to the agent that this run did
+/// not ask for by name. They are listed, not loaded, so a run reads only
+/// those its work calls for (progressive disclosure).
+const ATTACHED_PLAYBOOKS: &str = "Skill playbooks attached to you. Each is a guide for one kind \
+of work: read it with memory_view before you do that kind of work.";
+
+/// The longest a listed playbook's title and description may be together,
+/// as for a line of a notes index.
+const ATTACHED_LINE: usize = threadlane_core::memory::INDEX_LINE_BUDGET;
+
+/// One attached playbook's line: its title and description as a notes index
+/// shows them, or only its path when it has neither. `None` when it is empty.
+fn attached_line(slug: &str, content: &str) -> Option<String> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let path = threadlane_core::memory::skill_path(slug);
+    let first = content.lines().map(str::trim).find(|line| !line.is_empty());
+    Some(match threadlane_core::memory::summary(content) {
+        Some((title, description)) => {
+            let title = cut(title, ATTACHED_LINE);
+            let description = cut(description, ATTACHED_LINE - title.len());
+            format!("- [{title}]({path}): {description}")
+        }
+        None => match first.map(|line| line.trim_start_matches('#').trim()) {
+            Some(title) if !title.is_empty() => {
+                format!("- [{}]({path})", cut(title, ATTACHED_LINE))
+            }
+            _ => format!("- {path}"),
+        },
+    })
+}
+
 /// The appended instructions for a run of `agent` in a lane of `kind`: the
 /// agent's instructions, the fixed rules of the lane kind, each loaded
-/// memory part under its heading, and each active skill playbook, separated by
-/// blank lines. `memory` is `(heading, content)` in the order of
-/// [`loaded_memory`]; an empty part is left out with no trace.
+/// memory part under its heading, each skill playbook the task or the user
+/// asked for in full, and a list of the other playbooks attached to the
+/// agent, separated by blank lines. `memory` is `(heading, content)` in the
+/// order of [`loaded_memory`]; `playbooks` and `attached` are
+/// `(slug, content)`. An empty part is left out with no trace.
 pub(crate) fn appended_instructions(
     agent: &Agent,
     kind: LaneKind,
     memory: &[(&str, String)],
     playbooks: &[(String, String)],
+    attached: &[(String, String)],
 ) -> String {
     let rules = match kind {
         LaneKind::Lead => LEAD_RULES,
@@ -153,6 +189,13 @@ pub(crate) fn appended_instructions(
                 )
             }),
     );
+    let listed: Vec<String> = attached
+        .iter()
+        .filter_map(|(slug, content)| attached_line(slug, content))
+        .collect();
+    if !listed.is_empty() {
+        parts.push(format!("{ATTACHED_PLAYBOOKS}\n{}", listed.join("\n")));
+    }
     parts.retain(|part| !part.is_empty());
     let mut text = parts.join("\n\n");
     text.push('\n');
@@ -924,6 +967,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_attached_playbook_is_listed_by_its_title_and_description() {
+        assert_eq!(
+            attached_line(
+                "rust-review",
+                "# Rust review\nChecks clippy and error paths.\n\nBody"
+            )
+            .as_deref(),
+            Some("- [Rust review](space/skills/rust-review.md): Checks clippy and error paths.")
+        );
+        assert_eq!(
+            attached_line("one-line", "# Only a title\n").as_deref(),
+            Some("- [Only a title](space/skills/one-line.md)")
+        );
+        assert_eq!(attached_line("empty", "  \n"), None);
+        let long = format!("# T\n{}", "é".repeat(400));
+        let line = attached_line("long", &long).unwrap();
+        assert!(line.len() <= ATTACHED_LINE + "- [](space/skills/long.md): ".len());
+    }
+
+    #[test]
+    fn attached_playbooks_are_listed_after_the_loaded_ones() {
+        let agent = Agent {
+            id: threadlane_core::ids::AgentId(1),
+            name: "Reviewer".into(),
+            role: "reviewer".into(),
+            instructions: "Review.".into(),
+            backends: Vec::new(),
+            models: Json::Null,
+            tools: Json::Null,
+            requirements: Json::Null,
+            skills: Vec::new(),
+            playbooks: Vec::new(),
+        };
+        let text = appended_instructions(
+            &agent,
+            LaneKind::Task,
+            &[],
+            &[("asked".into(), "# Asked\nIn full.".into())],
+            &[("other".into(), "# Other\nOn demand.".into())],
+        );
+        let loaded = text
+            .find("Skill playbook, space/skills/asked.md:\n# Asked")
+            .unwrap();
+        let listed = text
+            .find(&format!(
+                "{ATTACHED_PLAYBOOKS}\n- [Other](space/skills/other.md): On demand."
+            ))
+            .unwrap();
+        assert!(loaded < listed, "{text}");
+        assert!(!text.contains("Skill playbook, space/skills/other.md"));
+        assert!(
+            !appended_instructions(&agent, LaneKind::Task, &[], &[], &[])
+                .contains(ATTACHED_PLAYBOOKS)
+        );
     }
 
     #[test]

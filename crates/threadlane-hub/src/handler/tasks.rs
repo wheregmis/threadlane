@@ -114,11 +114,10 @@ pub(super) async fn handle(api: &ClientApi, request: TaskRequest) -> Result<Task
                         priority: 0,
                         created_by_call: Some(format!("client:{client_request_id}")),
                         created_at: inner.clock.now(),
-                        playbooks: crate::context::merge_playbooks(
-                            &agent.playbooks,
-                            &requested_playbooks,
-                            goal,
-                        ),
+                        // The agent's own playbooks are listed to each run
+                        // instead (begin_run), so a task keeps only those
+                        // asked for.
+                        playbooks: crate::context::merge_playbooks(&[], &requested_playbooks, goal),
                     },
                 )
                 .await

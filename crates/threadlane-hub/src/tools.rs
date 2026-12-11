@@ -376,8 +376,7 @@ impl HubTools {
                 .ok_or_else(|| ToolError::Failed(format!("run {} has no agent", run.id)))?,
         };
         self.check_setup(context.project_id, agent_id).await?;
-        let agent = self
-            .db
+        self.db
             .agent(agent_id)
             .await
             .map_err(tool_error)?
@@ -485,7 +484,8 @@ impl HubTools {
             priority,
             created_by_call: Some(created_by_call),
             created_at: self.clock.now(),
-            playbooks: crate::context::merge_playbooks(&agent.playbooks, &[], goal),
+            // The agent's own playbooks are listed to each run instead.
+            playbooks: crate::context::merge_playbooks(&[], &[], goal),
         };
         let start = start_patches(object, context.task_id.is_some(), &spec.repositories)?;
         if !start.is_empty() && object.contains_key("pr_review") {

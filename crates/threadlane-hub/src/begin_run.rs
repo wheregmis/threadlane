@@ -520,9 +520,13 @@ impl LocalLink {
             ));
         }
         let mut playbooks = Vec::new();
+        let mut attached = Vec::new();
         if !dreaming {
+            // Playbooks the task or this run's user message names are loaded
+            // in full; the agent's other attached ones are only listed, and
+            // read on demand.
             let mut slugs = merge_playbooks(
-                &agent.playbooks,
+                &[],
                 task.as_ref().map_or(&[], |t| t.playbooks.as_slice()),
                 "",
             );
@@ -538,19 +542,25 @@ impl LocalLink {
                     }
                 }
             }
-            for slug in slugs {
-                let path = threadlane_core::memory::skill_path(&slug);
-                if let Some(file) = db.read(&path).await.map_err(link_error)?
-                    && !file.content.trim().is_empty()
-                {
-                    playbooks.push((slug, file.content));
+            let listed: Vec<String> = merge_playbooks(&agent.playbooks, &[], "")
+                .into_iter()
+                .filter(|slug| !slugs.contains(slug))
+                .collect();
+            for (slugs, into) in [(slugs, &mut playbooks), (listed, &mut attached)] {
+                for slug in slugs {
+                    let path = threadlane_core::memory::skill_path(&slug);
+                    if let Some(file) = db.read(&path).await.map_err(link_error)?
+                        && !file.content.trim().is_empty()
+                    {
+                        into.push((slug, file.content));
+                    }
                 }
             }
         }
         let appended_instructions = if dreaming {
             String::new()
         } else {
-            appended_instructions(&agent, lane.kind, &memory, &playbooks)
+            appended_instructions(&agent, lane.kind, &memory, &playbooks, &attached)
         };
         let repositories = self
             .task_repositories(
