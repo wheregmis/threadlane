@@ -116,8 +116,9 @@ impl StreamedCache {
         if self.messages.iter().any(|message| !message.stopped) {
             return;
         }
+        // Only a result naming the session the events named is their turn's.
         let result_session = result.get("session_id").and_then(Json::as_str);
-        if result_session.is_some_and(|session| self.session.as_deref() != Some(session)) {
+        if result_session.is_none() || result_session != self.session.as_deref() {
             return;
         }
         let Some(Json::Object(counts)) = usage.get_mut("usage") else {
@@ -254,6 +255,52 @@ mod tests {
             usage_after(&mut parser, &lines),
             json!({"input_tokens": 5, "output_tokens": 1})
         );
+    }
+
+    #[test]
+    fn a_count_the_result_reports_is_kept_and_only_the_missing_one_is_filled() {
+        let mut parser = StreamParser::new(false);
+        let mut lines = late_only_turn();
+        *lines.last_mut().unwrap() = result(json!({"input_tokens": 5,
+            "cache_read_input_tokens": 7}));
+        assert_eq!(
+            usage_after(&mut parser, &lines),
+            json!({"input_tokens": 5, "cache_read_input_tokens": 7,
+                "cache_creation_input_tokens": 20})
+        );
+    }
+
+    #[test]
+    fn a_result_without_the_events_session_leaves_counts_unknown() {
+        let mut absent = late_only_turn();
+        *absent.last_mut().unwrap() = json!({"type": "result", "subtype": "success",
+            "is_error": false, "result": "Done.", "usage": {"input_tokens": 5}})
+        .to_string();
+        let mut mismatched = late_only_turn();
+        *mismatched.last_mut().unwrap() = json!({"type": "result", "subtype": "success",
+            "is_error": false, "result": "Done.", "session_id": "another",
+            "usage": {"input_tokens": 5}})
+        .to_string();
+        // Events that named no session can't be matched to any result.
+        let unnamed = vec![
+            json!({"type": "stream_event", "event": {"type": "message_start",
+                "message": {"id": "msg_01", "usage": {"cache_read_input_tokens": 100}}}})
+            .to_string(),
+            json!({"type": "stream_event", "event": {"type": "message_stop"}}).to_string(),
+            result(json!({"input_tokens": 5})),
+        ];
+        for (name, lines) in [
+            ("absent", absent),
+            ("mismatched", mismatched),
+            ("unnamed events", unnamed),
+        ] {
+            let mut parser = StreamParser::new(false);
+            assert_eq!(
+                usage_after(&mut parser, &lines),
+                json!({"input_tokens": 5}),
+                "{name}"
+            );
+        }
     }
 
     #[test]
