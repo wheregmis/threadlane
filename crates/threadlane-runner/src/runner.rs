@@ -442,7 +442,7 @@ impl Inner {
         };
         let working_dir = match self.working_dir(lane, assignment).await {
             Ok(dir) => dir,
-            Err(message) => return self.fail(lane, run_id, RunFailure::Error { message }).await,
+            Err(failure) => return self.fail(lane, run_id, failure).await,
         };
         if assignment.lane_kind == LaneKind::Task {
             self.reach(AFTER_PREPARE_WORKSPACE)?;
@@ -1505,7 +1505,8 @@ impl Inner {
         &self,
         lane: &LaneState,
         assignment: &RunAssignment,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, RunFailure> {
+        let error = |message: String| RunFailure::Error { message };
         if let Some(task) = assignment.task_id {
             let paths = match &assignment.review {
                 Some(review) => {
@@ -1529,7 +1530,12 @@ impl Inner {
                         .await
                 }
             }
-            .map_err(|error| setup_failure("could not set up the task's worktrees", &error))?;
+            .map_err(|failure| {
+                error(setup_failure(
+                    "could not set up the task's worktrees",
+                    &failure,
+                ))
+            })?;
             // Task checkpoints and approved actions still use the managed task branches.
             // Give the Reviewer its own checkout, even when the target is not the first repository.
             if let Some(review) = &assignment.pr_review {
@@ -1537,8 +1543,8 @@ impl Inner {
                     .repositories
                     .iter()
                     .find(|repo| repo.id == review.revision.repository)
-                    .ok_or_else(|| "the assigned PR repository is missing".to_owned())?;
-                return self
+                    .ok_or_else(|| error("the assigned PR repository is missing".to_owned()))?;
+                let prepared = self
                     .workspaces
                     .prepare_review(
                         task,
@@ -1546,19 +1552,40 @@ impl Inner {
                         std::slice::from_ref(repository),
                         std::slice::from_ref(&review.revision),
                     )
-                    .await
-                    .map_err(|error| {
-                        setup_failure("could not prepare the PR review checkout", &error)
-                    })?
+                    .await;
+                let paths = match prepared {
+                    Ok(paths) => paths,
+                    // A pull request the remote does not have fails the same
+                    // way on every retry: say where, and don't retry (#900).
+                    Err(failure) => {
+                        return Err(
+                            match self
+                                .workspaces
+                                .review_setup_failure(repository, review.number)
+                                .await
+                            {
+                                Some(setup) => RunFailure::SetupFailed {
+                                    step: setup.step,
+                                    reason: setup.reason,
+                                },
+                                None => error(setup_failure(
+                                    "could not prepare the PR review checkout",
+                                    &failure,
+                                )),
+                            },
+                        );
+                    }
+                };
+                return paths
                     .into_iter()
                     .next()
-                    .ok_or_else(|| "no PR review checkout was set up".to_owned());
+                    .ok_or_else(|| error("no PR review checkout was set up".to_owned()));
             }
             if !assignment.repositories.is_empty() {
                 return paths
                     .into_iter()
                     .next()
-                    .ok_or_else(|| "no worktree was set up".to_owned());
+                    .ok_or_else(|| error("no worktree was set up".to_owned()));
             }
         }
         let dir = self.config.lanes_dir.join(lane.lease().lane_id.to_string());
@@ -1566,11 +1593,11 @@ impl Inner {
             Some(review) => dir.join("reviews").join(review.submission.to_string()),
             None => dir,
         };
-        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-            setup_failure(
+        tokio::fs::create_dir_all(&dir).await.map_err(|failure| {
+            error(setup_failure(
                 &format!("could not create the working directory {}", dir.display()),
-                &error,
-            )
+                &failure,
+            ))
         })?;
         Ok(dir)
     }

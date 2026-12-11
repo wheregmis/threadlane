@@ -220,6 +220,17 @@ impl LocalLink {
                     configuration: true,
                 },
             ),
+            // A workspace that cannot be set up fails the same way on every
+            // retry (#900): die on this attempt and say where it failed.
+            RunFailure::SetupFailed { step, reason } => (
+                threadlane_store::setup_failed_error(step, reason),
+                RetryPolicy {
+                    count_attempt: true,
+                    max_attempts: 1,
+                    backoff_until: now,
+                    configuration: false,
+                },
+            ),
             counted => {
                 let error = match counted {
                     RunFailure::Error { message } => message.clone(),

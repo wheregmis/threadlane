@@ -295,6 +295,30 @@ impl LocalLink {
                 return Err(refused);
             }
         }
+        // A review of a pull request the repository does not have would fail
+        // every run (#900): refuse it before any task or card is made.
+        if dream.is_none() && tool == CREATE_TASK {
+            let refused = match crate::publish::missing_review_pull_request(
+                db,
+                inner.github.as_deref(),
+                &lane,
+                arguments,
+            )
+            .await
+            {
+                Ok(None) => None,
+                Ok(Some(reason)) => Some(ToolError::InvalidArguments(reason)),
+                Err(error) => Some(error),
+            };
+            if let Some(refused) = refused {
+                if let Some(record) = error_record(&refused) {
+                    db.finish_tool_call(lease, &key, &record, inner.clock.now())
+                        .await
+                        .map_err(tool_error)?;
+                }
+                return Err(refused);
+            }
+        }
         // A run that waits on you can't finish its work (Plan.md §9.4). Each
         // further gated call gets its own card (#675), and ungated calls such
         // as a message or a timer still run (#718).

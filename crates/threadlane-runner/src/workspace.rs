@@ -30,8 +30,9 @@ use threadlane_core::ids::{RepositoryId, TaskId};
 use threadlane_core::model::Repository;
 use threadlane_core::workspace::{
     DiffFileStat, DiffPreview, MAX_START_PATCH, MergeCheck, PublishPreview, ReviewCheckout,
-    ReviewRevision, SavedRemoval, StartPatch, WorkspaceCounts, WorkspaceError, WorkspaceRemoval,
-    Workspaces, task_branch, valid_branch_name, valid_commit_id, valid_repository_name,
+    ReviewRevision, SavedRemoval, SetupFailure, StartPatch, WorkspaceCounts, WorkspaceError,
+    WorkspaceRemoval, Workspaces, task_branch, valid_branch_name, valid_commit_id,
+    valid_repository_name,
 };
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -1052,6 +1053,31 @@ impl Workspaces for GitWorkspaces {
             paths.push(path);
         }
         Ok(paths)
+    }
+
+    async fn review_setup_failure(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Option<SetupFailure> {
+        let clone = self.root.join("clones").join(repository.id.to_string());
+        if check(repository).is_err() || !clone.join(".git").is_dir() {
+            return None;
+        }
+        let pull_ref = format!("refs/pull/{number}/head");
+        // ls-remote succeeds with no output when the remote has no such ref,
+        // and fails when the remote cannot be reached: only the first is sure.
+        let listed = git(Some(&clone), ["ls-remote", "origin", &pull_ref])
+            .await
+            .ok()?;
+        listed.trim().is_empty().then(|| SetupFailure {
+            step: format!("fetching {pull_ref} from {}", repository.name),
+            reason: format!(
+                "the remote has no such ref, so pull request #{number} does not exist in {}. \
+                 Check the PR number and repository",
+                repository.name
+            ),
+        })
     }
 
     async fn checkpoint(

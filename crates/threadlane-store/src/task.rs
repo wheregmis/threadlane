@@ -40,6 +40,20 @@ pub const BLOCKED_REASON: &str = "blocked: every model account it can use is at 
 /// before doing any work has not started and may still be reassigned (#776).
 pub const USAGE_LIMIT_ERROR: &str = "the account reached its usage limit";
 
+/// The start of the `error` the hub records on a run whose workspace setup
+/// failed in a way retrying cannot fix (#900), followed by the step and the
+/// reason. The task fails with the same text.
+pub const SETUP_FAILED_ERROR: &str = "the run's setup failed at ";
+
+/// The `error` for a run whose workspace setup failed at `step` for
+/// `reason`, both written by the runner.
+#[must_use]
+pub fn setup_failed_error(step: &str, reason: &str) -> String {
+    format!(
+        "{SETUP_FAILED_ERROR}{step}: {reason}. Retrying fails the same way, so it was not retried"
+    )
+}
+
 /// The start of the `waiting_reason` of a task whose own run stopped at a
 /// usage limit, followed by when the limit resets (#796). It starts like
 /// [`BLOCKED_REASON`], and eligibility keeps it while the task is blocked.
@@ -1176,6 +1190,18 @@ pub(crate) async fn on_run_failed(
                     "backend": run.backend,
                     "model": run.model,
                 });
+                exec(
+                    conn,
+                    "UPDATE tasks SET result = ?1 WHERE id = ?2",
+                    params![json_text(&result)?, task.id.get()],
+                )
+                .await?;
+                existing_task(conn, task.id).await?
+            }
+            // A setup that cannot work is kept on the task, so its record
+            // says where it failed and why (#900).
+            None if error.starts_with(SETUP_FAILED_ERROR) => {
+                let result = json!({ "setup_failure": true, "error": error });
                 exec(
                     conn,
                     "UPDATE tasks SET result = ?1 WHERE id = ?2",

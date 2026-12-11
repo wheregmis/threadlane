@@ -1275,14 +1275,37 @@ async fn create_task_makes_one_queued_task_per_call_however_often_it_is_repeated
 
 /// A hub whose Checker reviews PRs, with the widgets repository registered.
 async fn pr_review_hub() -> TestHub {
-    let hub = TestHub::with(
-        threadlane_hub::HubSettings {
-            reviewer: Some("Checker".into()),
-            ..Default::default()
-        },
-        std::sync::Arc::new(NoHooks),
-    )
-    .await;
+    pr_review_hub_on(None).await
+}
+
+/// [`pr_review_hub`], reading GitHub from `github` when given.
+async fn pr_review_hub_on(github: Option<threadlane_testkit::fakes::FakeGithub>) -> TestHub {
+    let settings = threadlane_hub::HubSettings {
+        reviewer: Some("Checker".into()),
+        ..Default::default()
+    };
+    let hub = match github {
+        None => TestHub::with(settings, std::sync::Arc::new(NoHooks)).await,
+        Some(github) => {
+            let clock = threadlane_testkit::FakeClock::at_default_start();
+            let db = threadlane_store::HubDb::open_in_memory(
+                &threadlane_store::Bootstrap::default(),
+                std::sync::Arc::new(clock.clone()),
+            )
+            .await
+            .unwrap();
+            let core = threadlane_hub::HubCore::new(
+                db,
+                std::sync::Arc::new(clock.clone()),
+                std::sync::Arc::new(NoHooks),
+                settings,
+            )
+            .await
+            .unwrap()
+            .with_github(std::sync::Arc::new(github));
+            TestHub::around(core, clock).await
+        }
+    };
     hub.hello().await;
     engineer(&hub, 2).await;
     let project = hub.general().await;
@@ -1312,6 +1335,116 @@ async fn pr_review_hub() -> TestHub {
         .await
         .unwrap();
     hub
+}
+
+#[tokio::test]
+async fn a_review_of_a_pull_request_the_repository_lacks_is_refused_at_creation() {
+    let github = threadlane_testkit::fakes::FakeGithub::default();
+    github.set_read("repos/acme/widgets", json!({ "full_name": "acme/widgets" }));
+    github.set_read("repos/acme/widgets/pulls/42", json!({ "number": 42 }));
+    let hub = pr_review_hub_on(Some(github.clone())).await;
+    hub.send("scan", "Review the PRs").await;
+    let (lease, lead) = begin(&*hub.link).await;
+    let head = "a".repeat(40);
+    let review = |number: u64| {
+        json!({"title":format!("Review PR {number}"),"goal":"Review the diff","agent":ENGINEER,
+            "pr_review":{"repository":"widgets","number":number,"head":head}})
+    };
+
+    let refused = call(&hub, &lease, &lead, "missing", CREATE_TASK, review(7)).await;
+    let Err(ToolError::InvalidArguments(message)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        message.contains("pull request #7 does not exist in widgets (acme/widgets)"),
+        "{message}"
+    );
+    assert!(tasks(&hub).await.is_empty());
+    // A repeated call replays the refusal rather than asking GitHub again.
+    let replayed = call(&hub, &lease, &lead, "missing", CREATE_TASK, review(7)).await;
+    assert!(
+        matches!(replayed, Err(ToolError::InvalidArguments(_))),
+        "{replayed:?}"
+    );
+
+    // A pull request the repository has is created as before.
+    let created = call(&hub, &lease, &lead, "present", CREATE_TASK, review(42))
+        .await
+        .unwrap();
+    assert!(created["task_id"].is_string(), "{created}");
+    assert_eq!(tasks(&hub).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_review_is_created_when_github_cannot_see_the_repository() {
+    // gh answers 404 for a repository it cannot see, as for a missing PR:
+    // the hub cannot tell them apart, so it does not refuse.
+    let github = threadlane_testkit::fakes::FakeGithub::default();
+    let hub = pr_review_hub_on(Some(github)).await;
+    hub.send("scan", "Review the PRs").await;
+    let (lease, lead) = begin(&*hub.link).await;
+    let scan = json!({"title":"Review PR 7","goal":"Review the diff","agent":ENGINEER,
+        "pr_review":{"repository":"widgets","number":7,"head":"a".repeat(40)}});
+    let created = call(&hub, &lease, &lead, "private", CREATE_TASK, scan)
+        .await
+        .unwrap();
+    assert!(created["task_id"].is_string(), "{created}");
+}
+
+#[tokio::test]
+async fn a_review_whose_checkout_cannot_be_set_up_fails_once_with_the_step_and_reason() {
+    let hub = pr_review_hub().await;
+    hub.send("scan", "Review the PRs").await;
+    let (lease, lead) = begin(&*hub.link).await;
+    let scan = json!({"title":"Review PR 7","goal":"Review the diff","agent":ENGINEER,
+        "pr_review":{"repository":"widgets","number":7,"head":"a".repeat(40)}});
+    call(&hub, &lease, &lead, "scan", CREATE_TASK, scan)
+        .await
+        .unwrap();
+    finish_run(&hub, &lease, &lead).await;
+
+    let (lease, review) = begin(&*hub.link).await;
+    let task_id = review.task_id.unwrap();
+    hub.link
+        .fail(
+            &lease,
+            review.run_id,
+            &RunFailure::SetupFailed {
+                step: "fetching refs/pull/7/head from widgets".into(),
+                reason: "the remote has no such ref, so pull request #7 does not exist in widgets"
+                    .into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let task = hub.db.task(task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    let result = task.result.clone().unwrap();
+    assert_eq!(result["setup_failure"], true, "{result}");
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("setup failed at fetching refs/pull/7/head from widgets"),
+        "{error}"
+    );
+    assert!(
+        error.contains("pull request #7 does not exist in widgets"),
+        "{error}"
+    );
+    assert!(!error.contains("withheld"), "{error}");
+    // The run record says the same, and the task's events died on the first
+    // attempt rather than being retried.
+    let runs = hub.db.lane_runs(task.lane_id).await.unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].error.as_deref(), Some(error));
+    assert!(error.contains("was not retried"), "{error}");
+    assert!(
+        hub.db
+            .pending_events(task.lane_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

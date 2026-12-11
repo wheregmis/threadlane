@@ -18,6 +18,16 @@ use crate::model::Repository;
 #[error("workspace: {0}")]
 pub struct WorkspaceError(pub String);
 
+/// A workspace setup that fails again on every retry (#900): the step that
+/// failed and a short reason. Both are written from fixed text and names the
+/// hub already has, never copied from a command's output, so they can be
+/// shown to the lead and the owner as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupFailure {
+    pub step: String,
+    pub reason: String,
+}
+
 /// Local workspace paths to inspect or remove after deleting a project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRemoval {
@@ -218,6 +228,20 @@ pub trait Workspaces: Send + Sync + fmt::Debug {
         repositories: &[Repository],
         revisions: &[ReviewRevision],
     ) -> Result<Vec<PathBuf>, WorkspaceError>;
+
+    /// After [`Self::prepare_review`] failed for pull request `number` of
+    /// `repository`, whether retrying would fail the same way: the remote
+    /// has no `refs/pull/<number>/head`, so the pull request does not exist
+    /// there (#900). `None` when it cannot tell, such as when the remote
+    /// cannot be reached; the run is then retried as usual.
+    async fn review_setup_failure(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Option<SetupFailure> {
+        let _ = (repository, number);
+        None
+    }
 
     /// Confirms that the Engineer ended the run on the commits submitted for review.
     async fn verify_submission(

@@ -197,6 +197,12 @@ pub enum RunFailure {
     /// The backend refused the run's setup, such as a model the account
     /// cannot use. Retrying cannot help, so the events die at once.
     Rejected { message: String },
+    /// Setting up the run's workspace failed in a way that fails again on
+    /// every retry, such as a PR review whose pull request ref the remote
+    /// does not have (#900). The events die at once, and the run and its
+    /// task show `step` and `reason`. Both are written by the runner, never
+    /// copied from a command's output, so they can be shown as they are.
+    SetupFailed { step: String, reason: String },
 }
 
 /// Messages the hub pushes to a runner.
