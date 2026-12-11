@@ -54,6 +54,21 @@ impl Desktop {
                             .gap(SM)
                             .flex_wrap()
                             .child(
+                                self.work_link(
+                                    "project-run-history",
+                                    "Run history",
+                                    space,
+                                    crate::WorkPage::Runs {
+                                        project: project.to_owned(),
+                                        timer: None,
+                                        before: None,
+                                    },
+                                    cx,
+                                )
+                                .icon(AppIcon::Clock)
+                                .accessibility_label(format!("Run history for {project}")),
+                            )
+                            .child(
                                 button("project-space-routines")
                                     .small()
                                     .ghost()
@@ -259,8 +274,9 @@ impl Desktop {
             let view = cx.entity().downgrade();
             let screen = Screen::Work {
                 space: space.to_owned(),
-                page: crate::WorkPage::History {
-                    timer: id,
+                page: crate::WorkPage::Runs {
+                    project: project.to_owned(),
+                    timer: Some(id),
                     before: None,
                 },
             };
@@ -426,16 +442,20 @@ impl Desktop {
                     .flex_wrap()
                     .gap(XS)
                     .child(details)
-                    .child(self.work_link(
-                        format!("history-{key}"),
-                        "Run history",
-                        space,
-                        crate::WorkPage::History {
-                            timer: id,
-                            before: None,
-                        },
-                        cx,
-                    ))
+                    .child(
+                        self.work_link(
+                            format!("history-{key}"),
+                            "Run history",
+                            space,
+                            crate::WorkPage::Runs {
+                                project: project.to_owned(),
+                                timer: Some(id),
+                                before: None,
+                            },
+                            cx,
+                        )
+                        .accessibility_label(format!("Run history for routine {id}")),
+                    )
                     .children(actions.into_iter().flatten().flatten()),
             )
     }
@@ -750,6 +770,14 @@ mod tests {
             })
             .expect("window");
         };
+
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("project-run-history").is_some());
+            assert!(window.try_find("project-space-routines").is_some());
+        })
+        .expect("window");
 
         retype(cx, true, "Asia/Tokyo");
         let tokyo = shown(cx);
