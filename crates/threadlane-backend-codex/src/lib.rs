@@ -89,13 +89,19 @@ impl Default for CodexConfig {
 #[derive(Debug, Clone, Default)]
 pub struct CodexBackend {
     config: CodexConfig,
+    /// Why this Codex refused the imported skills' folder on its last
+    /// listing, if it did (#906).
+    refused_imports: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl CodexBackend {
     /// A backend that runs `config.program`.
     #[must_use]
     pub fn new(config: CodexConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            refused_imports: std::sync::Arc::default(),
+        }
     }
 
     fn launch(&self, working_dir: PathBuf, prompt: String, model: Option<String>) -> Launch {
@@ -164,11 +170,21 @@ impl AgentBackend for CodexBackend {
         &self,
         cwd: Option<&std::path::Path>,
     ) -> Result<Vec<String>, BackendError> {
-        skills::list(&self.config, cwd).await
+        skills::list(&self.config, cwd, &self.refused_imports).await
     }
 
     fn imported_skills(&self) -> Option<&std::path::Path> {
         self.config.imported_skills.as_deref()
+    }
+
+    fn imported_skills_unsupported(&self) -> Option<String> {
+        if self.config.imported_skills.is_none() {
+            return Some("does not load skills that Threadlane imports".to_owned());
+        }
+        self.refused_imports
+            .lock()
+            .expect("refused imports lock poisoned")
+            .clone()
     }
 
     async fn probe(&self) -> Result<Probe, BackendError> {

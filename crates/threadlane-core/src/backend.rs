@@ -503,6 +503,16 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Why this backend cannot load the skills imported into this runner's
+    /// space, if it cannot (#906): it does not read them, or its CLI refused
+    /// their folder on its last listing. The reason reads after the
+    /// backend's name and says what to do.
+    fn imported_skills_unsupported(&self) -> Option<String> {
+        self.imported_skills()
+            .is_none()
+            .then(|| "does not load skills that Threadlane imports".to_owned())
+    }
+
     /// Why an installed skill `name` cannot be used by a run, if it cannot. It reads as
     /// "<backend> skill \"name\" <reason>". The skill is then left out of [`Self::installed_skills`].
     async fn unusable_skill(&self, _name: &str) -> Option<String> {

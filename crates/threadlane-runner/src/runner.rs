@@ -31,7 +31,9 @@ use threadlane_core::runtime::steps::runner::{
     AFTER_DEBOUNCE, AFTER_PREPARE_WORKSPACE, AFTER_RECHECK, AFTER_RELEASE, AFTER_START_RUN,
 };
 use threadlane_core::runtime::{Killed, Step, StepHook};
-use threadlane_core::skill_import::{ImportOutcome, SkillBundle, SkillResult};
+use threadlane_core::skill_import::{
+    ImportOutcome, ProviderReadiness, SkillBundle, SkillReadiness, SkillResult,
+};
 use threadlane_core::time::{Clock, Timestamp};
 use threadlane_core::workspace::{
     MergeCheck, ReviewCheckout, Workspaces, task_branch, task_ref, valid_commit_id,
@@ -81,6 +83,7 @@ impl Runner {
                 lanes: Mutex::default(),
                 probes: Mutex::default(),
                 skills: Mutex::new(Json::Null),
+                skill_listing_errors: Mutex::new(Vec::new()),
                 importing: tokio::sync::Mutex::new(()),
                 gh_login: AtomicBool::new(false),
             }),
@@ -331,6 +334,8 @@ struct Inner {
     /// first listed.
     skills: Mutex<Json>,
     /// Held while an import is written, so two never mix.
+    /// The usable backends whose last skill listing failed, and why (#906).
+    skill_listing_errors: Mutex<Vec<(BackendKind, String)>>,
     importing: tokio::sync::Mutex<()>,
     /// Whether `hello` found the forge logged in.
     gh_login: AtomicBool,
@@ -1690,6 +1695,7 @@ impl Inner {
                 .collect()
         };
         let mut listed = Vec::new();
+        let mut failed = Vec::new();
         for kind in usable {
             let Some(backend) = self.backends.iter().find(|b| b.kind() == kind) else {
                 continue;
@@ -1698,12 +1704,70 @@ impl Inner {
                 Ok(Ok(names)) => listed.push((kind, names)),
                 Ok(Err(error)) => {
                     debug!(backend = %kind, %error, "could not list skills for the machine report");
+                    failed.push((kind, error.to_string()));
                 }
-                Err(_) => debug!(backend = %kind, "listing skills timed out"),
+                Err(_) => {
+                    debug!(backend = %kind, "listing skills timed out");
+                    failed.push((
+                        kind,
+                        format!(
+                            "listing its skills took over {} seconds",
+                            SKILL_LISTING.as_secs()
+                        ),
+                    ));
+                }
             }
         }
         *self.skills.lock().expect("skills lock poisoned") =
             threadlane_core::worker_skills::encode(&listed);
+        *self
+            .skill_listing_errors
+            .lock()
+            .expect("skill listing errors lock poisoned") = failed;
+    }
+
+    /// Whether each usable backend can load the imported skill `name`, from
+    /// its last listing (#906): listed, refused with a reason, or unknown
+    /// because the listing failed or left it out without one.
+    async fn readiness(&self, name: &str) -> Vec<ProviderReadiness> {
+        let usable: Vec<BackendKind> = {
+            let probes = self.probes.lock().expect("probes lock poisoned");
+            probes
+                .iter()
+                .filter(|(_, probe)| probe.usable())
+                .map(|(kind, _)| *kind)
+                .collect()
+        };
+        let listed = self.listed_by(name);
+        let failed = self
+            .skill_listing_errors
+            .lock()
+            .expect("skill listing errors lock poisoned")
+            .clone();
+        let mut readiness = Vec::new();
+        for kind in usable {
+            let Some(backend) = self.backends.iter().find(|b| b.kind() == kind) else {
+                continue;
+            };
+            let state = if listed.contains(&kind) {
+                SkillReadiness::Ready
+            } else if let Some(reason) = backend.imported_skills_unsupported() {
+                SkillReadiness::Unsupported { reason }
+            } else if let Some((_, reason)) = failed.iter().find(|(failed, _)| *failed == kind) {
+                SkillReadiness::DiscoveryFailed {
+                    reason: reason.clone(),
+                }
+            } else if let Some(reason) = backend.unusable_skill(name).await {
+                SkillReadiness::Unsupported { reason }
+            } else {
+                SkillReadiness::NotListed
+            };
+            readiness.push(ProviderReadiness {
+                backend: kind,
+                state,
+            });
+        }
+        readiness
     }
 
     /// The backends that last listed the skill `name`.
@@ -1753,6 +1817,7 @@ impl Inner {
         for skill in &mut outcome {
             if !matches!(skill.result, SkillResult::Kept { .. }) {
                 skill.found_by = self.listed_by(&skill.name);
+                skill.readiness = self.readiness(&skill.name).await;
             }
         }
         Ok(outcome)

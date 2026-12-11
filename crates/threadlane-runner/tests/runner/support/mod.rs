@@ -187,6 +187,10 @@ impl AgentBackend for CountingBackend {
         self.scripted.installed_skills(cwd).await
     }
 
+    fn imported_skills_unsupported(&self) -> Option<String> {
+        self.scripted.imported_skills_unsupported()
+    }
+
     async fn run(&self, request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
         let inner = self.scripted.run(request).await?;
         Ok(Box::new(CountingRun {

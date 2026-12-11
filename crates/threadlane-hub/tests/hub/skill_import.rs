@@ -211,6 +211,7 @@ async fn the_reviewed_revision_goes_to_the_selected_worker_only() {
             name: "junit".into(),
             result: SkillResult::Installed,
             found_by: Vec::new(),
+            readiness: Vec::new(),
         }];
         // Another worker cannot answer for it.
         assert!(matches!(

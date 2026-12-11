@@ -14,6 +14,7 @@ use crate::{CodexConfig, PROBE_TIMEOUT};
 pub(super) async fn list(
     config: &CodexConfig,
     cwd: Option<&Path>,
+    refused: &std::sync::Mutex<Option<String>>,
 ) -> Result<Vec<String>, BackendError> {
     let scratch = if cwd.is_none() {
         Some(tempfile::tempdir().map_err(failed)?)
@@ -51,9 +52,13 @@ pub(super) async fn list(
         if let Some(root) = config.imported_skills.as_ref().filter(|root| root.is_dir()) {
             let extra = json!({"id":3,"method":"skills/extraRoots/set","params":{"extraRoots":[root]}});
             // An older Codex refuses this, and then lists only its own skills.
-            if let Err(error) = call(&mut stdin, &mut lines, extra).await {
+            let refusal = call(&mut stdin, &mut lines, extra).await.err().map(|error| {
                 tracing::debug!(%error, "Codex did not take the imported skills");
-            }
+                "did not take the folder of imported skills, so it cannot load them; \
+                 update Codex on this worker"
+                    .to_owned()
+            });
+            *refused.lock().expect("refused imports lock poisoned") = refusal;
         }
         let list = call(&mut stdin,&mut lines,json!({"id":2,"method":"skills/list","params":{}})).await?;
         let skills = list["data"][0]["skills"].as_array().ok_or_else(||failed("invalid skill catalog"))?;

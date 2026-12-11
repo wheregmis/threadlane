@@ -314,6 +314,33 @@ pub struct SkillOutcome {
     /// The backends whose own skill listing on the worker now has it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub found_by: Vec<BackendKind>,
+    /// Whether each usable provider on the worker can load it (#906), apart
+    /// from whether its files are in place. Empty from an older worker, or
+    /// one with no usable provider: readiness is then unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readiness: Vec<ProviderReadiness>,
+}
+
+/// Whether one provider on a worker can load an imported skill (#906).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderReadiness {
+    pub backend: BackendKind,
+    pub state: SkillReadiness,
+}
+
+/// What a provider's own skill listing showed for an imported skill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SkillReadiness {
+    /// Its listing has the skill, so a run can use it.
+    Ready,
+    /// It cannot load the skill, for this reason (for example, it does not
+    /// read skills Threadlane imports, or its CLI refused their folder).
+    Unsupported { reason: String },
+    /// Its listing failed, so whether it can load the skill is unknown.
+    DiscoveryFailed { reason: String },
+    /// Its listing worked but left the skill out, and it gave no reason.
+    NotListed,
 }
 
 /// What a worker reports: each skill's outcome, or why it wrote nothing more.
