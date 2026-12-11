@@ -1696,6 +1696,8 @@ async fn each_lane_kind_is_offered_only_its_tools_and_the_hub_refuses_the_others
             CREATE_SCHEDULE,
             LIST_TIMERS,
             CANCEL_TIMER,
+            threadlane_hub::LIST_RUNS,
+            threadlane_hub::CHANGE_ROUTINE,
             ASK_USER,
             ASK_PROJECT_LEAD,
             REPORT_LIMITATION,

@@ -218,6 +218,8 @@ async fn on_request_a_shared_tool_asks_and_a_forbidden_one_is_blocked() {
             CREATE_SCHEDULE,
             LIST_TIMERS,
             CANCEL_TIMER,
+            threadlane_hub::LIST_RUNS,
+            threadlane_hub::CHANGE_ROUTINE,
             ASK_USER,
             ASK_PROJECT_LEAD,
             REPORT_LIMITATION,

@@ -140,9 +140,13 @@ impl LocalLink {
         // A merge that overrides red CI is yours to approve in every mode,
         // never a rule's, a default's or the classifier's (#835).
         let red_ci_override = dream.is_none() && crate::publish::overrides_red_ci(tool, arguments);
+        // A routine the user made changes only once they approve, in every
+        // mode, and never by a standing rule (#897).
+        let owner_routine = dream.is_none()
+            && timers::changes_owner_routine(db, lane.project_id, tool, arguments).await?;
         let mut asked = match verdict {
             Verdict::Block { reason } => return Err(ToolError::Blocked(reason)),
-            _ if red_ci_override => Some(Asked::You {
+            _ if red_ci_override || owner_routine => Some(Asked::You {
                 offers_rule: false,
                 proposal: false,
             }),
@@ -926,7 +930,7 @@ impl LocalLink {
         if memory::is_change(&decision.tool) {
             return self.perform_memory(lease, run_id, &decision).await;
         }
-        if decision.tool == timers::CREATE_SCHEDULE {
+        if decision.tool == timers::CREATE_SCHEDULE || decision.tool == timers::CHANGE_ROUTINE {
             return self.perform_schedule(lease, run_id, &decision).await;
         }
         if decision.tool == CREATE_TASK {
@@ -1083,24 +1087,39 @@ impl LocalLink {
     ) -> Result<Perform, LinkError> {
         let inner = &self.core.inner;
         let lane = self.check_lease(lease).await?;
-        let outcome =
-            match timers::perform_schedule(&inner.db, inner.clock.now(), &lane, decision).await {
-                Ok(result) => json!({
-                    "performed": true,
-                    "summary": format!(
-                        "Routine {} is created; it is next due at {}.",
-                        result["timer_id"].as_str().unwrap_or_default(),
-                        result["due_at"].as_str().unwrap_or_default()
-                    ),
-                    "result": result,
-                }),
-                Err(ToolError::LeaseLost) => {
-                    return Err(LinkError::StaleLease {
-                        lane_id: lease.lane_id,
-                    });
-                }
-                Err(error) => json!({ "performed": false, "error": error.to_string() }),
-            };
+        let now = inner.clock.now();
+        let performed = if decision.tool == timers::CHANGE_ROUTINE {
+            timers::perform_change(&inner.db, now, &lane, decision).await
+        } else {
+            timers::perform_schedule(&inner.db, now, &lane, decision).await
+        };
+        let outcome = match performed {
+            Ok(result) if decision.tool == timers::CHANGE_ROUTINE => json!({
+                "performed": true,
+                "summary": format!(
+                    "Routine {} is now {}; it is next due at {}.",
+                    result["timer_id"].as_str().unwrap_or_default(),
+                    result["status"].as_str().unwrap_or_default(),
+                    result["due_at"].as_str().unwrap_or_default()
+                ),
+                "result": result,
+            }),
+            Ok(result) => json!({
+                "performed": true,
+                "summary": format!(
+                    "Routine {} is created; it is next due at {}.",
+                    result["timer_id"].as_str().unwrap_or_default(),
+                    result["due_at"].as_str().unwrap_or_default()
+                ),
+                "result": result,
+            }),
+            Err(ToolError::LeaseLost) => {
+                return Err(LinkError::StaleLease {
+                    lane_id: lease.lane_id,
+                });
+            }
+            Err(error) => json!({ "performed": false, "error": error.to_string() }),
+        };
         inner.hook.reach(perform::AFTER_EFFECT)?;
         self.finish_perform(lease, run_id, decision.id, &outcome)
             .await?;

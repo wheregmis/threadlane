@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use threadlane_core::ids::{EventId, ProjectId, TimerId};
 use threadlane_core::model::{
-    EventKind, Inserted, MAX_MISSED_GRACE_MINUTES, NewEvent, NewTimer, Timer, TimerCategory,
-    TimerCreator, TimerStatus, Trust,
+    EventKind, Inserted, MAX_MISSED_GRACE_MINUTES, NewEvent, NewTimer, Recurrence, Timer,
+    TimerCategory, TimerCreator, TimerStatus, Trust,
 };
 use threadlane_core::store::{StoreError, StoreResult, TimerStore};
 use threadlane_core::time::Timestamp;
@@ -302,6 +302,49 @@ impl HubDb {
             .ok_or_else(|| StoreError::not_found("timer", id))?;
         tx.commit().await?;
         Ok(result)
+    }
+
+    /// Changes an active or paused timer's instruction, and a routine's recurrence
+    /// with the due time it moves to. Its status and history stay as they are; a
+    /// timer that has ended cannot change.
+    pub async fn edit_timer(
+        &self,
+        id: TimerId,
+        instruction: Option<&str>,
+        recurrence: Option<(&Recurrence, Timestamp)>,
+    ) -> StoreResult<Timer> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let timer = timer_in(conn, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("timer", id))?;
+        if !matches!(timer.status, TimerStatus::Active | TimerStatus::Paused) {
+            return Err(StoreError::Conflict(format!(
+                "timer {id} is {}, so it cannot change",
+                timer.status
+            )));
+        }
+        if recurrence.is_some() && timer.category != TimerCategory::Schedule {
+            return Err(StoreError::Invalid(format!(
+                "timer {id} is not a routine, so it has no recurrence to change"
+            )));
+        }
+        let (recurrence, due_at) = match recurrence {
+            Some((recurrence, due_at)) => (Some(json_text(recurrence)?), due_at),
+            None => (None, timer.due_at),
+        };
+        exec(
+            conn,
+            "UPDATE timers SET instruction = COALESCE(?1, instruction),
+                 recurrence = COALESCE(?2, recurrence), due_at = ?3 WHERE id = ?4",
+            params![instruction, recurrence, due_at.as_millis(), id.get()],
+        )
+        .await?;
+        let changed = timer_in(conn, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("timer", id))?;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Saves a follow-up and the space Lead's ask that it continues.

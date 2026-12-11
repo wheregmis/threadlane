@@ -70,7 +70,9 @@ pub use crate::node::Hub;
 pub use crate::pairing::JOIN_CODE_TTL;
 pub use crate::settings::HubSettings;
 pub use crate::space_lead::{ASK_PROJECT_LEAD, PROJECT_LEAD_SOURCE, SPACE_LEAD_SOURCE};
-pub use crate::timers::{CANCEL_TIMER, CREATE_SCHEDULE, LIST_TIMERS, SET_FOLLOW_UP};
+pub use crate::timers::{
+    CANCEL_TIMER, CHANGE_ROUTINE, CREATE_SCHEDULE, LIST_RUNS, LIST_TIMERS, SET_FOLLOW_UP,
+};
 pub use crate::tools::ASK_USER;
 pub use crate::tools::{
     CANCEL_TASK, CLIENT_CHANNEL, CREATE_TASK, CombinedTools, FINISH_TASK, HubTools, LIST_TASKS,

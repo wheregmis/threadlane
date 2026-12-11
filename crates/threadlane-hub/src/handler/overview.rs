@@ -336,6 +336,19 @@ pub(super) async fn handle(
                 .await
                 .map_err(api_error)?,
         }),
+        OverviewRequest::ProjectRuns {
+            project,
+            timer,
+            before,
+        } => {
+            let project = api.project_named(project.as_deref()).await?;
+            Ok(OverviewReply::ProjectRuns {
+                rows: db
+                    .project_runs(project.id, timer, before, 50)
+                    .await
+                    .map_err(api_error)?,
+            })
+        }
         OverviewRequest::Agenda { tomorrow_in } => {
             use threadlane_core::model::{TimerCategory, TimerStatus};
             use threadlane_core::store::TimerStore as _;

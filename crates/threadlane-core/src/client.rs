@@ -898,6 +898,15 @@ pub enum OverviewRequest {
         timer: TimerId,
         before: Option<EventId>,
     },
+    /// One project's run history (#897), newest first, 50 at most: runs of its
+    /// timers' events, its lead's failed or abandoned runs, and occurrences
+    /// that started no run. `timer` keeps one timer's entries; `before` reads
+    /// the page after a row's position. `None` means the General project.
+    ProjectRuns {
+        project: Option<String>,
+        timer: Option<TimerId>,
+        before: Option<crate::work::RunCursor>,
+    },
     Agenda {
         tomorrow_in: Option<String>,
     },
@@ -1035,6 +1044,9 @@ pub struct TaskActivityEntry {
 pub enum OverviewReply {
     RoutineHistory {
         rows: Vec<crate::work::Occurrence>,
+    },
+    ProjectRuns {
+        rows: Vec<crate::work::RoutineRun>,
     },
     Agenda {
         recent: Vec<crate::work::Occurrence>,
@@ -1504,6 +1516,13 @@ pub enum TimerRequest {
     Resume { timer: TimerId },
     /// Cancels a timer for good.
     Cancel { timer: TimerId },
+    /// Changes an active or paused routine's instruction, its recurrence, or
+    /// both; a new recurrence moves it to its next occurrence from now.
+    Edit {
+        timer: TimerId,
+        instruction: Option<String>,
+        recurrence: Option<Recurrence>,
+    },
 }
 
 /// The answer to a [`TimerRequest`].

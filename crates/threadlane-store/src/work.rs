@@ -14,8 +14,11 @@ use threadlane_core::ids::{EventId, LaneId, ProjectId, SessionId, TaskId, TimerI
 use threadlane_core::model::{DecisionKind, DecisionOption, NewDecision, Task};
 use threadlane_core::store::{StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
-use threadlane_core::work::{CacheUsage, Occurrence, OutputSource, ProjectOutput, UsageGroup};
+use threadlane_core::work::{
+    CacheUsage, Occurrence, OutputSource, ProjectOutput, RoutineRun, RunCursor, UsageGroup,
+};
 use turso::Connection;
+use turso::Value;
 
 #[cfg(test)]
 mod tests;
@@ -177,6 +180,133 @@ impl HubDb {
             },
         )
         .await
+    }
+
+    /// A project's run history (#897), newest first, at most `limit` rows: runs that
+    /// consumed one of its timer events, its lead's failed or abandoned runs (only when
+    /// no `timer` is given), and timer occurrences that started no run. Scoped to
+    /// `project` in both queries, so another project's runs never appear.
+    pub async fn project_runs(
+        &self,
+        project: ProjectId,
+        timer: Option<TimerId>,
+        before: Option<RunCursor>,
+        limit: u32,
+    ) -> StoreResult<Vec<RoutineRun>> {
+        let limit = i64::from(limit.clamp(1, 50));
+        let (at, key) = before.map_or((Value::Null, Value::Null), |cursor| {
+            (
+                Value::Integer(cursor.at.as_millis()),
+                Value::Integer(cursor.key),
+            )
+        });
+        let timer = opt_raw(timer, TimerId::get);
+        let conn = self.db.reader()?;
+        let runs = "
+        SELECT r.id, r.lane_id, l.task_id, r.started_at, r.ended_at, r.status, r.outcome,
+          r.error, r.rationale, e.id, json_extract(e.payload,'$.timer_id'),
+          json_extract(e.payload,'$.instruction'),
+          CASE WHEN e.id IS NULL THEN NULL
+            ELSE COALESCE(json_extract(e.payload,'$.occurrence'),e.received_at) END,
+          COALESCE(json_extract(e.payload,'$.manual'),0), e.status_reason,
+          (SELECT substr(json_extract(o.body,'$.text'),1,4000) FROM outbox o
+           WHERE o.run_id=r.id AND o.kind='message' ORDER BY o.id DESC LIMIT 1)
+        FROM runs r JOIN lanes l ON l.id=r.lane_id
+        LEFT JOIN events e ON e.id=(SELECT MIN(re.event_id) FROM run_events re
+          JOIN events f ON f.id=re.event_id
+          WHERE re.run_id=r.id AND f.project_id=?1 AND f.source='timer' AND f.kind='timer_fired'
+            AND (?2 IS NULL OR json_extract(f.payload,'$.timer_id')=?2))
+        WHERE l.project_id=?1
+          AND (e.id IS NOT NULL
+            OR (?2 IS NULL AND l.kind='lead' AND r.status IN ('failed','abandoned')))
+          AND (?3 IS NULL OR r.started_at<?3 OR (r.started_at=?3 AND r.id<?4))
+        ORDER BY r.started_at DESC, r.id DESC LIMIT ?5";
+        let mut rows = query_all(
+            &conn,
+            runs,
+            params![project.get(), timer.clone(), at.clone(), key.clone(), limit],
+            |row| {
+                let c = Cols(row);
+                let started = c.ts(3)?;
+                let run: RunId = c.id(0)?;
+                let note = c
+                    .opt_text(8)?
+                    .filter(|text| !text.trim().is_empty())
+                    .or(c.opt_text(15)?)
+                    .map(|text| text.chars().take(4000).collect());
+                Ok(RoutineRun {
+                    position: RunCursor {
+                        at: started,
+                        key: run.get(),
+                    },
+                    run: Some(run),
+                    lane: c.id(1)?,
+                    task: c.opt_id(2)?,
+                    timer: c.opt_id(10)?,
+                    event: c.opt_id(9)?,
+                    instruction: c.opt_text(11)?,
+                    due: c.opt_ts(12)?,
+                    started: Some(started),
+                    ended: c.opt_ts(4)?,
+                    manual: c.bool(13)?,
+                    status: c.text(5)?,
+                    outcome: c.opt_text(6)?,
+                    error: c.opt_text(7)?.or(c.opt_text(14)?),
+                    note,
+                })
+            },
+        )
+        .await?;
+        let idle = "
+        SELECT e.id, e.lane_id, l.task_id, json_extract(e.payload,'$.timer_id'),
+          json_extract(e.payload,'$.instruction'),
+          COALESCE(json_extract(e.payload,'$.occurrence'),e.received_at),
+          COALESCE(json_extract(e.payload,'$.manual'),0), e.status, e.status_reason
+        FROM events e JOIN lanes l ON l.id=e.lane_id
+        WHERE e.project_id=?1 AND e.source='timer' AND e.kind='timer_fired'
+          AND (?2 IS NULL OR json_extract(e.payload,'$.timer_id')=?2)
+          AND NOT EXISTS (SELECT 1 FROM run_events re WHERE re.event_id=e.id)
+          AND (?3 IS NULL
+            OR COALESCE(json_extract(e.payload,'$.occurrence'),e.received_at)<?3
+            OR (COALESCE(json_extract(e.payload,'$.occurrence'),e.received_at)=?3 AND -e.id<?4))
+        ORDER BY COALESCE(json_extract(e.payload,'$.occurrence'),e.received_at) DESC, e.id ASC
+        LIMIT ?5";
+        rows.extend(
+            query_all(
+                &conn,
+                idle,
+                params![project.get(), timer, at, key, limit],
+                |row| {
+                    let c = Cols(row);
+                    let event: EventId = c.id(0)?;
+                    let due = c.ts(5)?;
+                    Ok(RoutineRun {
+                        position: RunCursor {
+                            at: due,
+                            key: -event.get(),
+                        },
+                        run: None,
+                        lane: c.id(1)?,
+                        task: c.opt_id(2)?,
+                        timer: c.opt_id(3)?,
+                        event: Some(event),
+                        instruction: c.opt_text(4)?,
+                        due: Some(due),
+                        started: None,
+                        ended: None,
+                        manual: c.bool(6)?,
+                        status: c.text(7)?,
+                        outcome: None,
+                        error: c.opt_text(8)?,
+                        note: None,
+                    })
+                },
+            )
+            .await?,
+        );
+        rows.sort_by_key(|row| std::cmp::Reverse((row.position.at, row.position.key)));
+        rows.truncate(limit as usize);
+        Ok(rows)
     }
 
     /// Input tokens of the last model request in `session`'s latest finished run: how much

@@ -1,5 +1,5 @@
 //! Owner-facing routine activity and project outputs.
-use crate::ids::{EventId, RunId, TaskId, TimerId};
+use crate::ids::{EventId, LaneId, RunId, TaskId, TimerId};
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,48 @@ pub struct Occurrence {
     pub status: String,
     pub result: Option<String>,
     pub tasks: Vec<TaskId>,
+}
+
+/// Where a [`RoutineRun`] sits in a project's run history, newest first: pass a row's
+/// position as `before` to read the page after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCursor {
+    pub at: Timestamp,
+    /// A run's id, or minus the event id of an occurrence that started no run.
+    pub key: i64,
+}
+
+/// One entry of a project's run history (#897): a run that consumed one of the
+/// project's timer events, a failed or abandoned run of the project's lead, or a
+/// routine occurrence that started no run (pending, dead or skipped).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRun {
+    pub position: RunCursor,
+    /// `None` for an occurrence that started no run.
+    pub run: Option<RunId>,
+    pub lane: LaneId,
+    /// The task whose lane ran it; `None` for the lead.
+    pub task: Option<TaskId>,
+    /// The timer whose event it consumed, if any.
+    pub timer: Option<TimerId>,
+    /// The timer event it consumed, if any.
+    pub event: Option<EventId>,
+    pub instruction: Option<String>,
+    /// When the occurrence was due.
+    pub due: Option<Timestamp>,
+    pub started: Option<Timestamp>,
+    pub ended: Option<Timestamp>,
+    /// Run once from the app rather than at its time.
+    pub manual: bool,
+    /// The run's status (active, committed, failed, abandoned, stopped), or the
+    /// event's (pending, dead, skipped) when no run started.
+    pub status: String,
+    /// How a committed run ended: sent, silent or deferred.
+    pub outcome: Option<String>,
+    /// The run's error as the session feed shows it, else the event's status reason.
+    pub error: Option<String>,
+    /// The run's final text, or the last message it sent, cut to 4000 characters.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
