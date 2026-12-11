@@ -252,6 +252,7 @@ impl HubApi for FakeHub {
                 name: name.into(),
                 result,
                 found_by: found_by.to_vec(),
+                readiness: Vec::new(),
             };
             let kept = SkillResult::Kept {
                 reason: "it exists".into(),
@@ -12753,7 +12754,7 @@ async fn a_bundle_is_reviewed_then_installed_on_the_worker_picked() {
     assert_eq!(worker, "hub");
     assert_eq!(
         skill_outcome_line(&skills[0]),
-        ("junit: installed; available to codex".into(), false)
+        ("junit: files installed; available to codex".into(), false)
     );
     assert_eq!(
         skill_outcome_line(&skills[1]),
@@ -12764,9 +12765,105 @@ async fn a_bundle_is_reviewed_then_installed_on_the_worker_picked() {
             name: "x".into(),
             result: SkillResult::Unchanged,
             found_by: Vec::new(),
+            readiness: Vec::new(),
         })
         .1,
         "a skill no provider lists is flagged"
+    );
+}
+
+#[test]
+fn an_import_line_tells_the_files_apart_from_whether_a_provider_can_use_them() {
+    use threadlane_core::model::BackendKind;
+    use threadlane_core::skill_import::{
+        ProviderReadiness, SkillOutcome, SkillReadiness, SkillResult,
+    };
+    let outcome = |result, readiness: Vec<(BackendKind, SkillReadiness)>| SkillOutcome {
+        name: "junit".into(),
+        result,
+        found_by: Vec::new(),
+        readiness: readiness
+            .into_iter()
+            .map(|(backend, state)| ProviderReadiness { backend, state })
+            .collect(),
+    };
+    // Ready on a supported worker, even beside a provider that can't.
+    assert_eq!(
+        skill_outcome_line(&outcome(
+            SkillResult::Installed,
+            vec![
+                (BackendKind::Codex, SkillReadiness::Ready),
+                (
+                    BackendKind::Antigravity,
+                    SkillReadiness::Unsupported {
+                        reason: "does not load skills that Threadlane imports".into()
+                    }
+                ),
+            ]
+        )),
+        (
+            "junit: files installed; ready for Codex; Antigravity can't use it: it does not \
+             load skills that Threadlane imports"
+                .into(),
+            false
+        )
+    );
+    // Copied, but the only provider can't load it: the step needs no re-import.
+    let (line, problem) = skill_outcome_line(&outcome(
+        SkillResult::Unchanged,
+        vec![(
+            BackendKind::Codex,
+            SkillReadiness::Unsupported {
+                reason: "did not take the folder of imported skills, so it cannot load them; \
+                         update Codex on this worker"
+                    .into(),
+            },
+        )],
+    ));
+    assert!(problem);
+    assert!(
+        line.starts_with("junit: files already installed; Codex can't use it: it did not take"),
+        "{line}"
+    );
+    assert!(line.ends_with("without another import."), "{line}");
+    // A failed listing is reported with its reason, not as unusable.
+    let (line, problem) = skill_outcome_line(&outcome(
+        SkillResult::Installed,
+        vec![(
+            BackendKind::Claude,
+            SkillReadiness::DiscoveryFailed {
+                reason: "cannot list personal skills: permission denied".into(),
+            },
+        )],
+    ));
+    assert!(problem);
+    assert!(
+        line.contains("Claude couldn't be checked: cannot list personal skills"),
+        "{line}"
+    );
+    // Left out with no reason given, or no word from the worker: unknown.
+    let (line, problem) = skill_outcome_line(&outcome(
+        SkillResult::Installed,
+        vec![(BackendKind::Claude, SkillReadiness::NotListed)],
+    ));
+    assert!(
+        problem && line.contains("whether it can use it is unknown"),
+        "{line}"
+    );
+    let (line, problem) = skill_outcome_line(&outcome(SkillResult::Installed, Vec::new()));
+    assert!(problem && line.contains("unknown"), "{line}");
+    // A confirmed name conflict installs nothing and says why.
+    assert_eq!(
+        skill_outcome_line(&outcome(
+            SkillResult::Kept {
+                reason: "this worker already has a claude skill of that name".into()
+            },
+            Vec::new()
+        )),
+        (
+            "junit: not installed, this worker already has a claude skill of that name".into(),
+            true
+        )
     );
 }
 

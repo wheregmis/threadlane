@@ -209,6 +209,9 @@ struct State {
     sessions: Vec<String>,
     /// What [`AgentBackend::installed_skills`] answers.
     skills: Result<Vec<String>, BackendError>,
+    /// What [`AgentBackend::imported_skills_unsupported`] says: `None`, the
+    /// default, takes imported skills.
+    imports_unsupported: Option<String>,
 }
 
 impl State {
@@ -265,6 +268,7 @@ impl ScriptedBackend {
                 received: Vec::new(),
                 sessions: Vec::new(),
                 skills: Ok(Vec::new()),
+                imports_unsupported: None,
             })),
         }
     }
@@ -316,6 +320,11 @@ impl ScriptedBackend {
     /// Replaces what [`AgentBackend::installed_skills`] answers.
     pub fn set_skills(&self, skills: Result<Vec<String>, BackendError>) {
         self.state().skills = skills;
+    }
+
+    /// Makes this backend refuse imported skills, for this reason (#906).
+    pub fn set_imports_unsupported(&self, reason: Option<String>) {
+        self.state().imports_unsupported = reason;
     }
 
     /// Replaces what [`AgentBackend::probe`] reports.
@@ -374,6 +383,10 @@ impl AgentBackend for ScriptedBackend {
         _cwd: Option<&std::path::Path>,
     ) -> Result<Vec<String>, BackendError> {
         self.state().skills.clone()
+    }
+
+    fn imported_skills_unsupported(&self) -> Option<String> {
+        self.state().imports_unsupported.clone()
     }
 
     async fn probe(&self) -> Result<Probe, BackendError> {

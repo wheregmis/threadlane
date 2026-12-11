@@ -95,7 +95,8 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     use threadlane_core::link::HubMessage;
     use threadlane_core::model::BackendKind;
     use threadlane_core::skill_import::{
-        BundleSkill, BundleSource, SkillBundle, SkillFile, SkillResult,
+        BundleSkill, BundleSource, ProviderReadiness, SkillBundle, SkillFile, SkillReadiness,
+        SkillResult,
     };
     let mut base = None;
     let h = Harness::with_config(|config| {
@@ -144,11 +145,30 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     assert_eq!(id, "one");
     assert_eq!(outcome[0].result, SkillResult::Unchanged);
     assert_eq!(outcome[0].found_by, [BackendKind::Claude]);
-    assert!(matches!(outcome[1].result, SkillResult::Kept { .. }));
+    // A confirmed name conflict: the backend already lists one of that name.
+    let SkillResult::Kept { reason } = &outcome[1].result else {
+        panic!("kept: {:?}", outcome[1].result);
+    };
+    assert!(reason.contains("claude skill of that name"), "{reason}");
+    assert!(outcome[1].readiness.is_empty());
     assert!(!base.join("skills/mine").exists());
     assert_eq!(outcome[2].result, SkillResult::Installed);
+    assert_eq!(
+        outcome[0].readiness,
+        [ProviderReadiness {
+            backend: BackendKind::Claude,
+            state: SkillReadiness::Ready,
+        }]
+    );
     // The scripted backend never lists it, and the report says so.
     assert!(outcome[2].found_by.is_empty());
+    assert_eq!(
+        outcome[2].readiness,
+        [ProviderReadiness {
+            backend: BackendKind::Claude,
+            state: SkillReadiness::NotListed,
+        }]
+    );
     assert_eq!(
         std::fs::read_to_string(base.join("skills/fresh/SKILL.md")).unwrap(),
         "reviewed"
@@ -156,6 +176,89 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
 
     shutdown.send(()).expect("runner is running");
     task.await.expect("task").expect("run");
+}
+
+/// Imports one skill into a harness whose backend is set up by `setup`, and
+/// returns what the worker reported of it.
+async fn import_one(
+    setup: impl FnOnce(&threadlane_testkit::ScriptedBackend),
+) -> threadlane_core::skill_import::SkillOutcome {
+    use threadlane_core::link::HubMessage;
+    use threadlane_core::skill_import::{BundleSkill, BundleSource, SkillBundle, SkillFile};
+    let h = Harness::with_config(|config| {
+        config.poll = HOUR;
+        config.heartbeat = HOUR;
+    });
+    setup(&h.backend.scripted);
+    let (shutdown, task) = h.spawn_run();
+    eventually("the first claim", || h.link.count(is_request_work) == 1).await;
+    h.link.push(HubMessage::ImportSkills {
+        id: "one".into(),
+        bundle: Box::new(SkillBundle {
+            name: "testing".into(),
+            source: BundleSource {
+                repository: "acme/plugins".into(),
+                path: String::new(),
+                commit: "a".repeat(40),
+            },
+            license: None,
+            license_text: None,
+            skills: vec![BundleSkill {
+                name: "fresh".into(),
+                files: vec![SkillFile {
+                    path: "SKILL.md".into(),
+                    executable: false,
+                    data: b"reviewed".as_slice().into(),
+                }],
+            }],
+        }),
+    });
+    eventually("the import's report", || !h.link.imported().is_empty()).await;
+    let (_, outcome) = h.link.imported().remove(0);
+    shutdown.send(()).expect("runner is running");
+    task.await.expect("task").expect("run");
+    outcome.expect("imported").remove(0)
+}
+
+#[tokio::test]
+async fn an_imported_skill_s_files_are_reported_apart_from_whether_a_provider_can_load_it() {
+    use threadlane_core::skill_import::{ProviderReadiness, SkillReadiness, SkillResult};
+    let claude = |state| {
+        vec![ProviderReadiness {
+            backend: BackendKind::Claude,
+            state,
+        }]
+    };
+    // Copied, but the provider cannot load imported skills.
+    let unsupported = import_one(|backend| {
+        backend.set_imports_unsupported(Some("did not take the folder; update it".into()));
+    })
+    .await;
+    assert_eq!(unsupported.result, SkillResult::Installed);
+    assert_eq!(
+        unsupported.readiness,
+        claude(SkillReadiness::Unsupported {
+            reason: "did not take the folder; update it".into()
+        })
+    );
+    // Copied, but the provider's listing failed, so it is unknown.
+    let failed = import_one(|backend| {
+        backend.set_skills(Err(threadlane_core::backend::BackendError::Failed(
+            "the catalog was invalid".into(),
+        )));
+    })
+    .await;
+    assert_eq!(failed.result, SkillResult::Installed);
+    let [
+        ProviderReadiness {
+            state: SkillReadiness::DiscoveryFailed { reason },
+            ..
+        },
+    ] = failed.readiness.as_slice()
+    else {
+        panic!("a failed listing: {:?}", failed.readiness);
+    };
+    assert!(reason.contains("the catalog was invalid"), "{reason}");
 }
 
 #[tokio::test]

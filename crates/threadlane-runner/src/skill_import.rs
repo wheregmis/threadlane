@@ -82,6 +82,7 @@ fn write(
             name: skill.name.clone(),
             result,
             found_by: Vec::new(),
+            readiness: Vec::new(),
         });
     }
     for (from, to) in ready {

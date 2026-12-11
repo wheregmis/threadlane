@@ -905,3 +905,47 @@ fi
     assert!(prompt.contains(&line), "{prompt}");
     assert!(prompt.ends_with("Say hello."), "{prompt}");
 }
+
+/// A Codex that refuses the imported skills' folder says so, so an import
+/// can report its files as in place but unusable by it (#906).
+#[tokio::test]
+async fn a_codex_that_refuses_the_imported_folder_reports_imports_unsupported() {
+    let fake = Fake::new(&format!(
+        r#"if [ "$1" = app-server ]; then
+    read -r init
+    echo '{{"id":1,"result":{{}}}}'
+    read -r initialized
+    read -r roots
+    echo '{{"id":3,"error":{{"code":-32601,"message":"unknown method"}}}}'
+    read -r list
+    echo '{{"id":2,"result":{{"data":[{{"skills":[{{"name":"review","enabled":true,"scope":"user"}}]}}]}}}}'
+    exit
+fi
+{FAKE}"#
+    ));
+    let space = tempfile::tempdir().unwrap();
+    let root = space.path().join("skills");
+    std::fs::create_dir_all(root.join("junit")).unwrap();
+    let backend = CodexBackend::new(CodexConfig {
+        imported_skills: Some(root),
+        program: fake.program(),
+        home: None,
+    });
+    assert_eq!(
+        backend.imported_skills_unsupported(),
+        None,
+        "not listed yet"
+    );
+    assert_eq!(
+        backend.installed_skills(None).await,
+        Ok(vec!["review".into()])
+    );
+    let reason = backend.imported_skills_unsupported().expect("refused");
+    assert!(reason.contains("update Codex"), "{reason}");
+    let without = CodexBackend::new(CodexConfig {
+        imported_skills: None,
+        program: fake.program(),
+        home: None,
+    });
+    assert!(without.imported_skills_unsupported().is_some());
+}

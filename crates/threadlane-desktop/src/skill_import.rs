@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use threadlane_core::ids::MachineId;
 use threadlane_core::skill_import::{
-    BundlePreview, ImportState, ImportWorker, SkillOutcome, SkillResult,
+    BundlePreview, ImportState, ImportWorker, SkillOutcome, SkillReadiness, SkillResult,
 };
 
+use crate::machines::provider_name;
 use crate::{AppState, count_form};
 
 /// What the pane waits for.
@@ -92,28 +93,77 @@ pub fn import_worker_label(worker: &ImportWorker) -> String {
     format!("{}{place}{state}", worker.name)
 }
 
-/// What became of one skill, and whether it is a problem.
+/// What became of one skill, and whether it is a problem. Its files are
+/// reported apart from whether each provider on the worker can load it
+/// (#906); a worker that cannot say leaves that unknown.
 #[must_use]
 pub fn skill_outcome_line(outcome: &SkillOutcome) -> (String, bool) {
-    let found: Vec<&str> = outcome.found_by.iter().map(|kind| kind.as_str()).collect();
-    let found = if found.is_empty() {
-        "; no provider on the worker lists it yet".to_owned()
-    } else {
-        format!("; available to {}", found.join(" and "))
-    };
-    match &outcome.result {
-        SkillResult::Installed => (
-            format!("{}: installed{found}", outcome.name),
-            outcome.found_by.is_empty(),
-        ),
-        SkillResult::Unchanged => (
-            format!("{}: already installed{found}", outcome.name),
-            outcome.found_by.is_empty(),
-        ),
+    let files = match &outcome.result {
+        SkillResult::Installed => "files installed",
+        SkillResult::Unchanged => "files already installed",
         SkillResult::Kept { reason } => {
-            (format!("{}: not installed, {reason}", outcome.name), true)
+            return (format!("{}: not installed, {reason}", outcome.name), true);
+        }
+    };
+    if outcome.readiness.is_empty() {
+        // An older worker reports only who lists it, or no usable provider.
+        let found: Vec<&str> = outcome.found_by.iter().map(|kind| kind.as_str()).collect();
+        return if found.is_empty() {
+            (
+                format!(
+                    "{}: {files}; whether a provider can use it is unknown, as none on the \
+                     worker confirmed it",
+                    outcome.name
+                ),
+                true,
+            )
+        } else {
+            (
+                format!(
+                    "{}: {files}; available to {}",
+                    outcome.name,
+                    found.join(" and ")
+                ),
+                false,
+            )
+        };
+    }
+    let ready: Vec<&str> = outcome
+        .readiness
+        .iter()
+        .filter(|provider| provider.state == SkillReadiness::Ready)
+        .map(|provider| provider_name(provider.backend))
+        .collect();
+    let mut parts = Vec::new();
+    if !ready.is_empty() {
+        parts.push(format!("ready for {}", ready.join(" and ")));
+    }
+    for provider in &outcome.readiness {
+        let name = provider_name(provider.backend);
+        match &provider.state {
+            SkillReadiness::Ready => {}
+            SkillReadiness::Unsupported { reason } => {
+                parts.push(format!("{name} can't use it: it {reason}"));
+            }
+            SkillReadiness::DiscoveryFailed { reason } => {
+                parts.push(format!("{name} couldn't be checked: {reason}"));
+            }
+            SkillReadiness::NotListed => {
+                parts.push(format!(
+                    "{name} doesn't list it, so whether it can use it is unknown"
+                ));
+            }
         }
     }
+    let mut line = format!("{}: {files}; {}", outcome.name, parts.join("; "));
+    let problem = ready.is_empty();
+    if problem {
+        line.push_str(
+            ". The files are in place, so once the provider is fixed it can use them \
+             without another import.",
+        );
+    }
+    (line, problem)
 }
 
 impl AppState {
