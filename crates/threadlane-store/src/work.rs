@@ -216,7 +216,8 @@ impl HubDb {
            WHERE o.run_id=r.id AND o.kind='message' ORDER BY o.id DESC LIMIT 1),
           (SELECT json_group_array(DISTINCT json_extract(g.payload,'$.timer_id')) FROM run_events rg
            JOIN events g ON g.id=rg.event_id
-           WHERE rg.run_id=r.id AND g.project_id=?1 AND g.source='timer' AND g.kind='timer_fired')
+           WHERE rg.run_id=r.id AND g.project_id=?1 AND g.source='timer' AND g.kind='timer_fired'
+             AND json_extract(g.payload,'$.category')='schedule')
         FROM runs r JOIN lanes l ON l.id=r.lane_id
         LEFT JOIN events e ON e.id=(SELECT MIN(re.event_id) FROM run_events re
           JOIN events f ON f.id=re.event_id
@@ -451,6 +452,7 @@ impl HubDb {
           FROM run_events re JOIN events e ON e.id=re.event_id JOIN runs r ON r.id=re.run_id
           JOIN lanes l ON l.id=r.lane_id
           WHERE e.source='timer' AND e.kind='timer_fired' AND e.project_id=l.project_id
+            AND json_extract(e.payload,'$.category')='schedule'
             AND json_extract(e.payload,'$.timer_id') IS NOT NULL
             AND r.started_at BETWEEN ?1 AND ?2)
         SELECT r.id, p.name,

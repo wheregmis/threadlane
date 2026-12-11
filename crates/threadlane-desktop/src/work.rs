@@ -665,6 +665,14 @@ impl Desktop {
     /// history of each routine in it (#909).
     fn routine_usage_row(&self, space: &str, usage: &RoutineUsage, cx: &mut Context<Self>) -> Div {
         let lines = RoutineUsageLines::of(usage);
+        // A routine can sit in its own row and in a shared one, so each
+        // link's ID names its whole bucket, not only its routine.
+        let bucket = usage
+            .routines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("_");
         v_flex()
             .gap_1()
             .py_2()
@@ -678,7 +686,7 @@ impl Desktop {
                     .flex_wrap()
                     .children(usage.routines.iter().map(|timer| {
                         self.work_link(
-                            format!("routine-usage-{}-{timer}", usage.project),
+                            format!("routine-usage-{}-{}-{timer}", usage.project, bucket),
                             if usage.shared() {
                                 format!("Runs of #{timer}")
                             } else {

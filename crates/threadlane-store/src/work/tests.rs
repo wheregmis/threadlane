@@ -540,13 +540,14 @@ async fn a_run_shared_by_two_routines_is_one_row_naming_both_and_each_routine_fi
                 (2,1,1,1,2,'failed',200,201,'codex exited with code 1',NULL),
                 (3,1,1,1,3,'committed',300,301,NULL,'Fine');
         INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status,status_reason)
-          VALUES(1,1,1,'timer','7:90','timer_fired','{"timer_id":7,"instruction":"Check CI","occurrence":90}','system',1,90,'done',NULL),
-                (2,1,1,'timer','8:190','timer_fired','{"timer_id":8,"instruction":"Check mail","occurrence":190}','system',1,190,'dead','Retries ran out'),
-                (3,1,1,'timer','7:195','timer_fired','{"timer_id":7,"instruction":"Check CI","occurrence":195}','system',1,195,'dead','Retries ran out'),
-                (4,1,1,'timer','8:290','timer_fired','{"timer_id":8,"instruction":"Check mail","occurrence":290}','system',1,290,'done',NULL),
-                (5,1,1,'timer','9:250','timer_fired','{"timer_id":9,"instruction":"Weekly","occurrence":250}','system',1,250,'pending',NULL),
-                (6,2,30,'timer','5:195','timer_fired','{"timer_id":5,"instruction":"Elsewhere","occurrence":195}','system',1,195,'done',NULL);
-        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,2),(2,3),(2,6),(3,4);
+          VALUES(1,1,1,'timer','7:90','timer_fired','{"timer_id":7,"category":"schedule","instruction":"Check CI","occurrence":90}','system',1,90,'done',NULL),
+                (2,1,1,'timer','8:190','timer_fired','{"timer_id":8,"category":"schedule","instruction":"Check mail","occurrence":190}','system',1,190,'dead','Retries ran out'),
+                (3,1,1,'timer','7:195','timer_fired','{"timer_id":7,"category":"schedule","instruction":"Check CI","occurrence":195}','system',1,195,'dead','Retries ran out'),
+                (4,1,1,'timer','8:290','timer_fired','{"timer_id":8,"category":"schedule","instruction":"Check mail","occurrence":290}','system',1,290,'done',NULL),
+                (5,1,1,'timer','9:250','timer_fired','{"timer_id":9,"category":"schedule","instruction":"Weekly","occurrence":250}','system',1,250,'pending',NULL),
+                (6,2,30,'timer','5:195','timer_fired','{"timer_id":5,"category":"schedule","instruction":"Elsewhere","occurrence":195}','system',1,195,'done',NULL),
+                (7,1,1,'timer','10:198','timer_fired','{"timer_id":10,"category":"follow_up","instruction":"Look again","occurrence":198}','system',1,198,'done',NULL);
+        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,2),(2,3),(2,6),(2,7),(3,4);
     "#).await.unwrap();
     tx.commit().await.unwrap();
 
@@ -564,7 +565,7 @@ async fn a_run_shared_by_two_routines_is_one_row_naming_both_and_each_routine_fi
     assert_eq!(
         shared.shared_with,
         [TimerId(7), TimerId(8)],
-        "both routines, and not the other project's"
+        "both routines, and not the other project's or the follow-up"
     );
     assert_eq!(
         shared.timer,
@@ -692,13 +693,16 @@ async fn edit_timer_changes_only_what_it_is_given_and_refuses_ended_timers() {
 
 #[tokio::test]
 async fn routine_usage_counts_a_shared_run_once_in_its_own_bucket_and_unknowns_as_unknown() {
+    // Run 2 also took a follow-up, and run 5 took only one: a follow-up is
+    // no routine, so neither makes a bucket of its own.
     let db = hub().await;
     let tx = db.db.begin().await.unwrap();
     tx.conn().execute_batch(r#"
         INSERT INTO sessions(id,lane_id,status,created_at,last_active_at) VALUES(1,1,'open',0,0);
         INSERT INTO timers(id,project_id,lane_id,category,due_at,instruction,status,created_by,fire_count,requested)
           VALUES(7,1,1,'schedule',0,'Check CI','active','user',0,1),
-                (8,1,1,'schedule',0,'Check mail','active','user',0,1);
+                (8,1,1,'schedule',0,'Check mail','active','user',0,1),
+                (9,1,1,'follow_up',0,'Look again','done','agent',0,1);
         INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,backend,status,started_at,ended_at)
           VALUES(1,1,1,1,1,'claude','committed',10,11),(2,1,1,1,2,'claude','committed',20,21),
                 (3,1,1,1,3,'claude','failed',30,31),(4,1,1,1,4,'claude','committed',40,41),
@@ -709,14 +713,16 @@ async fn routine_usage_counts_a_shared_run_once_in_its_own_bucket_and_unknowns_a
           (4,1,41,'{"type":"finished","usage":{"usage":{"input_tokens":500,"output_tokens":50},"total_cost_usd":1.0}}'),
           (6,1,61,'{"type":"finished","usage":{"usage":{"input_tokens":700,"output_tokens":70}}}');
         INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status)
-          VALUES(1,1,1,'timer','7:9','timer_fired','{"timer_id":7}','system',1,9,'done'),
-                (2,1,1,'timer','7:19','timer_fired','{"timer_id":7}','system',1,19,'done'),
-                (3,1,1,'timer','7:29','timer_fired','{"timer_id":7}','system',1,29,'dead'),
-                (4,1,1,'timer','7:39','timer_fired','{"timer_id":7}','system',1,39,'done'),
-                (5,1,1,'timer','8:39','timer_fired','{"timer_id":8}','system',1,39,'done'),
+          VALUES(1,1,1,'timer','7:9','timer_fired','{"timer_id":7,"category":"schedule"}','system',1,9,'done'),
+                (2,1,1,'timer','7:19','timer_fired','{"timer_id":7,"category":"schedule"}','system',1,19,'done'),
+                (3,1,1,'timer','7:29','timer_fired','{"timer_id":7,"category":"schedule"}','system',1,29,'dead'),
+                (4,1,1,'timer','7:39','timer_fired','{"timer_id":7,"category":"schedule"}','system',1,39,'done'),
+                (5,1,1,'timer','8:39','timer_fired','{"timer_id":8,"category":"schedule"}','system',1,39,'done'),
                 (6,1,1,'web','m-1','user_message','{}','owner',1,49,'done'),
-                (7,1,1,'timer','8:59','timer_fired','{"timer_id":8}','system',1,59,'done');
-        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,2),(3,3),(4,4),(4,5),(5,6),(6,7);
+                (7,1,1,'timer','8:59','timer_fired','{"timer_id":8,"category":"schedule"}','system',1,59,'done'),
+                (8,1,1,'timer','9:18','timer_fired','{"timer_id":9,"category":"follow_up"}','system',1,18,'done'),
+                (9,1,1,'timer','9:48','timer_fired','{"timer_id":9,"category":"follow_up"}','system',1,48,'done');
+        INSERT INTO run_events(run_id,event_id) VALUES(1,1),(2,2),(2,8),(3,3),(4,4),(4,5),(5,6),(5,9),(6,7);
     "#).await.unwrap();
     tx.commit().await.unwrap();
     let usage = db
@@ -745,7 +751,7 @@ async fn routine_usage_counts_a_shared_run_once_in_its_own_bucket_and_unknowns_a
             // Run 3 reported nothing: counted as a run, not as zero tokens.
             (vec![7], 3, 2, 440, Some(220), 1, vec![3, 2, 1]),
         ],
-        "the message-only run 5 is no routine's"
+        "run 5, a message and a follow-up, is no routine's"
     );
     assert!(usage[1].shared() && usage[1].instruction.is_none());
     assert_eq!(usage[2].instruction.as_deref(), Some("Check CI"));
