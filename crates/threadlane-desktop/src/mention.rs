@@ -122,13 +122,25 @@ pub struct MentionAgent {
     pub busy: bool,
 }
 
+/// One task the `#` popover offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionTask {
+    /// What `#T-0196` inserts.
+    pub id: TaskId,
+    pub title: String,
+    /// Its project's name, shown so similar titles can be told apart.
+    pub project: String,
+    /// Its status as the board names it.
+    pub status: &'static str,
+}
+
 /// One row of the popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MentionItem {
     /// An agent to dispatch.
     Agent(MentionAgent),
-    /// A task to reference, with its title.
-    Task(TaskId, String),
+    /// A task to reference.
+    Task(MentionTask),
 }
 
 impl MentionItem {
@@ -137,9 +149,49 @@ impl MentionItem {
     pub fn insert(&self) -> String {
         match self {
             Self::Agent(agent) => format!("@{}", agent.name),
-            Self::Task(id, _) => format!("#{id}"),
+            Self::Task(task) => format!("#{}", task.id),
         }
     }
+}
+
+/// Where a task falls in the `#` popover, best first (#911): an exact ID,
+/// then how well the text matches (prefix, substring, letters in order),
+/// then active work in the draft's own project, then the most recent, then
+/// the finer match.
+type TaskRank = (bool, usize, bool, bool, std::cmp::Reverse<i64>, usize);
+
+fn task_rank(
+    query: &str,
+    summary: &threadlane_core::client::TaskSummary,
+    project: Option<&str>,
+) -> Option<TaskRank> {
+    let task = &summary.task;
+    let exact = TaskId::parse(query.trim()).is_some_and(|id| id == task.id);
+    let rank = if exact {
+        0
+    } else {
+        fuzzy_rank(query, &format!("{} {}", task.id, task.title))?
+    };
+    let class = match rank {
+        0 => 0,
+        1..1000 => 1,
+        _ => 2,
+    };
+    let here = project.is_some_and(|project| project == summary.project);
+    let active = !task.status.is_terminal() && !task.is_archived();
+    let recent = [summary.running_since, summary.completed_at]
+        .into_iter()
+        .flatten()
+        .fold(task.created_at, std::cmp::max)
+        .as_millis();
+    Some((
+        !exact,
+        class,
+        !here,
+        !active,
+        std::cmp::Reverse(recent),
+        rank,
+    ))
 }
 
 impl AppState {
@@ -213,24 +265,51 @@ impl AppState {
                 let space = match destination {
                     Destination::Lead(space, _) | Destination::Task(space, _) => space,
                 };
+                let project = self
+                    .mention_project(destination)
+                    .map(|(_, project)| project);
                 let mut tasks: Vec<_> = self
                     .space(space)
-                    .map(|space| space.tasks.iter().rev().map(|summary| &summary.task))
+                    .map(|space| space.tasks.iter().rev())
                     .into_iter()
                     .flatten()
-                    .filter_map(|task| {
-                        let rank =
-                            fuzzy_rank(&mention.query, &format!("{} {}", task.id, task.title))?;
-                        Some((rank, MentionItem::Task(task.id, task.title.clone())))
+                    .filter_map(|summary| {
+                        let rank = task_rank(&mention.query, summary, project.as_deref())?;
+                        let task = &summary.task;
+                        Some((
+                            rank,
+                            MentionItem::Task(MentionTask {
+                                id: task.id,
+                                title: task.title.clone(),
+                                project: summary.project.clone(),
+                                status: if task.is_archived() {
+                                    "Archived"
+                                } else {
+                                    crate::tasks::status_label(
+                                        task.status,
+                                        task.waiting_reason.as_deref(),
+                                    )
+                                },
+                            }),
+                        ))
                     })
                     .collect();
                 let mut seen = Vec::new();
                 tasks.retain(|(_, item)| {
-                    let new = !seen.contains(item);
-                    seen.push(item.clone());
+                    let id = match item {
+                        MentionItem::Task(task) => Some(task.id),
+                        MentionItem::Agent(_) => None,
+                    };
+                    let new = !seen.contains(&id);
+                    seen.push(id);
                     new
                 });
-                tasks
+                tasks.sort_by_key(|(rank, _)| *rank);
+                return tasks
+                    .into_iter()
+                    .map(|(_, item)| item)
+                    .take(MENTION_LIMIT)
+                    .collect();
             }
         };
         ranked.sort_by_key(|(rank, _)| *rank);

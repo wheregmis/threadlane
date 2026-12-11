@@ -440,14 +440,20 @@ impl Desktop {
                                     agent.role.clone()
                                 }),
                         ),
-                    MentionItem::Task(id, title) => row
+                    MentionItem::Task(task) => row
                         .child(
                             div()
                                 .flex_none()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .child(id.to_string()),
+                                .child(task.id.to_string()),
                         )
-                        .child(div().min_w_0().truncate().child(title.clone())),
+                        .child(div().min_w_0().truncate().child(task.title.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{} · {}", task.project, task.status)),
+                        ),
                 };
                 row.on_click(cx.listener(move |this, _, window, cx| {
                     this.pick_mention(draft, &item, window, cx);

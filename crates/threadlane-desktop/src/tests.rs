@@ -9661,6 +9661,65 @@ async fn the_review_walks_a_tasks_files_and_quotes_a_hunk_into_its_draft() {
 }
 
 #[tokio::test]
+async fn the_task_picker_puts_an_exact_id_then_active_work_of_this_project_first() {
+    let work = FakeHub::new("Work", Vec::new());
+    {
+        let mut tasks = work.tasks.lock().expect("lock");
+        for (id, title, project, status, created) in [
+            (1, "Fix login", "api", TaskStatus::Done, 1_000),
+            (2, "Fix login page", "web", TaskStatus::Running, 5_000),
+            (3, "Fix login flow", "api", TaskStatus::Queued, 3_000),
+            (4, "Fix login flow", "api", TaskStatus::Done, 9_000),
+            (5, "Fix login", "api", TaskStatus::Queued, 2_000),
+        ] {
+            let mut summary = task(id, status, None);
+            summary.task.title = title.to_owned();
+            summary.task.created_at = Timestamp::from_millis(created);
+            summary.running_since = None;
+            summary.project = project.to_owned();
+            tasks.push(summary);
+        }
+    }
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work"]);
+    state.apply(refresh(&core).await);
+    let to = Destination::Lead("work".into(), "api".into());
+    let ids = |query: &str| -> Vec<i64> {
+        let mention = mention_at(query, query.len()).expect("mention");
+        state
+            .mention_items(&to, &mention)
+            .iter()
+            .map(|item| match item {
+                MentionItem::Task(task) => task.id.get(),
+                MentionItem::Agent(_) => panic!("agent"),
+            })
+            .collect()
+    };
+    // Similar titles: active work here, newest first, then this project's
+    // finished work, then other projects.
+    assert_eq!(ids("#login"), [3, 5, 4, 1, 2]);
+    // An exact ID wins though it is old and finished.
+    assert_eq!(ids("#T-0001").first(), Some(&1));
+    let to_web = Destination::Lead("work".into(), "web".into());
+    let mention = mention_at("#T-0004", 7).expect("mention");
+    assert_eq!(
+        state.mention_items(&to_web, &mention).first(),
+        Some(&MentionItem::Task(MentionTask {
+            id: TaskId(4),
+            title: "Fix login flow".to_owned(),
+            project: "api".to_owned(),
+            status: "Done",
+        })),
+        "an exact ID from another project still wins, and its row names that project"
+    );
+    // A pick still inserts only the reference.
+    let first = state
+        .mention_items(&to, &mention_at("#login", 6).expect("mention"))
+        .remove(0);
+    assert_eq!(first.insert(), "#T-0003");
+}
+
+#[tokio::test]
 async fn an_agent_mention_dispatches_a_task_with_the_thread_and_referenced_tasks() {
     let work = FakeHub::new("Work", Vec::new());
     {
@@ -9700,7 +9759,12 @@ async fn an_agent_mention_dispatches_a_task_with_the_thread_and_referenced_tasks
     let query = mention_at("#login", 6).expect("mention");
     assert_eq!(
         state.mention_items(&to, &query),
-        [MentionItem::Task(TaskId(2), "Fix login".to_owned())]
+        [MentionItem::Task(MentionTask {
+            id: TaskId(2),
+            title: "Fix login".to_owned(),
+            project: "api".to_owned(),
+            status: "Done",
+        })]
     );
 
     state.edit_draft(&to, "check it");
