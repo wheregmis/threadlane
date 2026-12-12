@@ -61,6 +61,23 @@ pub struct TaskDeletion {
     pub workspace_removals: Vec<WorkspaceRemoval>,
 }
 
+/// When a task ended, for a cleanup: its last recorded result (a task
+/// cancelled before it ran has no run to date it by) or its last run, or
+/// its unarchiving, whichever is latest.
+const ENDED_SQL: &str = "MAX(
+    COALESCE((SELECT MAX(e.received_at) FROM events e
+              WHERE e.source = 'task'
+                AND (e.source_event_id = 'result:' || t.id
+                     OR (e.source_event_id >= 'result:' || t.id || ':'
+                         AND e.source_event_id < 'result:' || t.id || ';'))), 0),
+    {FINISHED_SQL}
+)";
+
+/// [`ENDED_SQL`] with [`FINISHED_SQL`] filled in.
+fn ended_sql() -> String {
+    ENDED_SQL.replace("{FINISHED_SQL}", FINISHED_SQL)
+}
+
 /// Why `id` cannot be deleted or archived now, if it cannot.
 async fn not_idle_reason(
     conn: &turso::Connection,
@@ -82,7 +99,7 @@ async fn not_idle_reason(
         Some((status, _)) if !matches!(status.as_str(), "done" | "failed" | "cancelled") => {
             Some(format!("it is {status}, not ended"))
         }
-        Some((_, false)) => Some("a run is still active on it".to_owned()),
+        Some((_, false)) => Some("a run or a lease is still active on its lane".to_owned()),
         Some(_) => None,
     })
 }
@@ -127,6 +144,7 @@ impl HubDb {
             .map(|status| format!("'{status}'"))
             .collect::<Vec<_>>()
             .join(", ");
+        let ended = ended_sql();
         let conn = self.db.reader()?;
         query_all(
             &conn,
@@ -136,8 +154,8 @@ impl HubDb {
                    AND {IDLE_TERMINAL_SQL}
                    AND t.status IN ({wanted})
                    AND (?2 = 1 OR t.archived_at IS NULL)
-                   AND (?3 IS NULL OR {FINISHED_SQL} <= ?3)
-                 ORDER BY {FINISHED_SQL} ASC, t.id ASC
+                   AND (?3 IS NULL OR {ended} <= ?3)
+                 ORDER BY {ended} ASC, t.id ASC
                  LIMIT ?4"
             ),
             params![

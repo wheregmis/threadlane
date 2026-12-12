@@ -687,6 +687,8 @@ impl LocalLink {
         let inner = &self.core.inner;
         // Checks the call, so a refused one is refused before any ask
         // (invariant 19).
+        // The arguments recorded with the decision, when they are not the call's.
+        let mut recorded = None;
         let mut proposal = if tool == REPORT_LIMITATION {
             let (title, body) = dreaming::report_issue(arguments)?;
             let existing = inner.db.lane_decisions(lane.id).await.map_err(tool_error)?;
@@ -740,8 +742,16 @@ impl LocalLink {
             }
             proposal
         } else if crate::tools::always_asks_you(tool) {
-            crate::tools::task_admin_proposal(&inner.db, lane, tool, arguments, inner.clock.now())
-                .await?
+            let (proposal, shown) = crate::tools::task_admin_proposal(
+                &inner.db,
+                lane,
+                tool,
+                arguments,
+                inner.clock.now(),
+            )
+            .await?;
+            recorded = Some(shown);
+            proposal
         } else {
             let mut args = arguments.clone();
             if matches!(asked, Asked::Dream)
@@ -822,6 +832,7 @@ impl LocalLink {
             (DecisionKind::Approval, approval_options(), Some(0))
         };
         let now = inner.clock.now();
+        let recorded = recorded.unwrap_or_else(|| arguments.clone());
         let mut decision = NewDecision {
             project_id: lane.project_id,
             lane_id: lane.id,
@@ -830,8 +841,8 @@ impl LocalLink {
             run_id: Some(run.id),
             tool_call_id: Some(key.key.clone()),
             tool: tool.to_owned(),
-            arguments: arguments.clone(),
-            arguments_hash: derived_call_key(tool, arguments),
+            arguments_hash: derived_call_key(tool, &recorded),
+            arguments: recorded,
             kind,
             question: proposal.question,
             context: proposal.context,
@@ -1216,8 +1227,9 @@ impl LocalLink {
     /// Deletes or cleans up the tasks of an approved call in the hub, which
     /// is where tasks are, with the same record and step boundaries as
     /// [`Self::perform_memory`] (#914). Each task is checked again, so one
-    /// that started running since you were asked is skipped; performing it
-    /// again after an interruption finds those tasks already done.
+    /// that started running since you were asked is skipped. Performing it
+    /// again after an interruption deletes nothing more: the tasks the first
+    /// attempt deleted are reported as skipped, no longer found.
     async fn perform_task_admin(
         &self,
         lease: &Lease,

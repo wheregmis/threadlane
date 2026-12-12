@@ -204,6 +204,9 @@ async fn the_lead_stops_a_running_task_without_cancelling_it_and_resumes_it() {
     let (_task_lease, task_run) = begin(&*hub.link).await;
     assert_eq!(task_run.lane_kind, LaneKind::Task);
     let done = cancel(&hub, &create(&hub, "ended", &[], &[]).await).await;
+    // Stopped by you, which the lead does not lift.
+    let yours = create(&hub, "yours", &[], &[]).await;
+    hold(&hub, &yours).await;
 
     let (lease, run) = lead(&hub, "m-1").await;
     let stopped = call(
@@ -257,13 +260,21 @@ async fn the_lead_stops_a_running_task_without_cancelling_it_and_resumes_it() {
         &run,
         "resume-1",
         STOP_TASK,
-        json!({ "task_ids": [running.id.to_string(), done.id.to_string()], "resume": true }),
+        json!({ "task_ids": [running.id.to_string(), done.id.to_string(), yours.id.to_string()], "resume": true }),
     )
     .await
     .unwrap();
     assert_eq!(ids(&resumed, "changed"), [running.id.to_string()]);
     assert!(reason(&resumed, &done).contains("not stopped"));
+    assert!(
+        reason(&resumed, &yours).contains("user stopped it"),
+        "{resumed}"
+    );
     assert!(!hub.db.lane_stopped(running.lane_id).await.unwrap());
+    assert!(
+        hub.db.lane_stopped(yours.lane_id).await.unwrap(),
+        "still yours"
+    );
 }
 
 #[tokio::test]
@@ -325,7 +336,11 @@ async fn cleanup_asks_first_and_never_takes_a_task_with_an_active_run() {
     assert_eq!(task_run.lane_kind, LaneKind::Task);
     let busy = cancel(&hub, &busy).await;
     let old = cancel(&hub, &create(&hub, "old", &[], &[]).await).await;
+    // Created long ago but cancelled, before it ever ran, only now.
+    let stale = create(&hub, "stale", &[], &[]).await;
+    hold(&hub, &stale).await;
     hub.clock.advance(Duration::from_secs(10 * 24 * 60 * 60));
+    let stale = cancel(&hub, &stale).await;
     let recent = cancel(&hub, &create(&hub, "recent", &[], &[]).await).await;
     hub.clock.advance(MINUTE);
 
@@ -385,10 +400,13 @@ async fn cleanup_asks_first_and_never_takes_a_task_with_an_active_run() {
         "{}",
         decision.context
     );
-    assert!(
-        !decision.context.contains(&recent.id.to_string()),
-        "too recent"
-    );
+    for recent in [&recent, &stale] {
+        assert!(
+            !decision.context.contains(&recent.id.to_string()),
+            "{} ended too recently",
+            recent.id
+        );
+    }
     assert!(!decision.context.contains(&busy.id.to_string()), "running");
     assert!(!decision.offers_standing_rule, "never a standing rule");
 
@@ -399,7 +417,7 @@ async fn cleanup_asks_first_and_never_takes_a_task_with_an_active_run() {
     assert_eq!(outcome["performed"], json!(true), "{outcome}");
     assert_eq!(ids(&outcome["result"], "changed"), [old.id.to_string()]);
     assert!(current(&hub, &old).await.is_none(), "deleted");
-    for kept in [&busy, &recent, &late] {
+    for kept in [&busy, &recent, &stale, &late] {
         assert!(current(&hub, kept).await.is_some(), "{} kept", kept.id);
     }
 }
@@ -451,8 +469,14 @@ async fn deleting_warns_of_dependents_pull_requests_and_unpushed_work_first() {
     let published = create(&hub, "published", &["app"], &[]).await;
     open_pull_request(&hub, &published).await;
     let published = cancel(&hub, &published).await;
-    // A task in a repository that never pushed anything.
-    let unpushed = cancel(&hub, &create(&hub, "unpushed", &["app"], &[]).await).await;
+    // A task in a repository that ran but never pushed anything.
+    let unpushed = create(&hub, "unpushed", &["app"], &[]).await;
+    run_once(&hub, &unpushed).await;
+    let unpushed = cancel(&hub, &unpushed).await;
+    // One that never ran has no work to lose.
+    let never_ran = create(&hub, "never-ran", &["app"], &[]).await;
+    hold(&hub, &never_ran).await;
+    let never_ran = cancel(&hub, &never_ran).await;
     hub.clock.advance(MINUTE);
 
     let (lease, run) = lead(&hub, "m-1").await;
@@ -462,7 +486,7 @@ async fn deleting_warns_of_dependents_pull_requests_and_unpushed_work_first() {
         &run,
         "delete-1",
         DELETE_TASKS,
-        json!({ "task_ids": [base.id.to_string(), published.id.to_string(), unpushed.id.to_string(), "T-0099"] }),
+        json!({ "task_ids": [base.id.to_string(), published.id.to_string(), unpushed.id.to_string(), never_ran.id.to_string(), "T-0099"] }),
     )
     .await;
     assert_eq!(asked, Err(ToolError::WaitingOnYou));
@@ -474,6 +498,7 @@ async fn deleting_warns_of_dependents_pull_requests_and_unpushed_work_first() {
         .unwrap();
     let decision = &pending[0];
     assert_eq!(decision.tool, DELETE_TASKS);
+    // The task that waits keeps its base, which is shown skipped, not counted.
     assert_eq!(decision.question, "Delete 3 tasks for good?");
     let card = &decision.context;
     assert!(
@@ -497,14 +522,24 @@ async fn deleting_warns_of_dependents_pull_requests_and_unpushed_work_first() {
         "{card}"
     );
     assert!(card.contains("T-0099: no such task"), "{card}");
+    assert!(
+        !card.contains(&format!("threadlane/{}", never_ran.id)),
+        "{card}"
+    );
+    let skipped = &card[card.find("Skipped:").expect("a skipped section")..];
+    assert!(skipped.contains(&base.id.to_string()), "{card}");
 
     let outcome = approve_and_perform(&hub, decision.id).await;
     let result = &outcome["result"];
     assert_eq!(
         ids(result, "changed"),
-        [published.id.to_string(), unpushed.id.to_string()]
+        [
+            published.id.to_string(),
+            unpushed.id.to_string(),
+            never_ran.id.to_string()
+        ]
     );
-    assert!(reason(result, &base).contains("waits for it"), "{result}");
+    assert!(ids(result, "skipped").is_empty(), "{result}");
     assert!(current(&hub, &base).await.is_some());
     assert!(current(&hub, &published).await.is_none());
     assert!(current(&hub, &unpushed).await.is_none());
@@ -606,6 +641,64 @@ async fn update_task_edits_ended_tasks_and_replaces_dependencies_of_unstarted_on
     .await
     .unwrap();
     assert!(current(&hub, &third).await.unwrap().depends_on.is_empty());
+}
+
+/// Runs `task` once, ending its run without finishing it.
+async fn run_once(hub: &TestHub, task: &Task) {
+    let (lease, run) = begin(&*hub.link).await;
+    assert_eq!(
+        hub.db.lane(lease.lane_id).await.unwrap().unwrap().task_id,
+        Some(task.id)
+    );
+    hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    hub.link.release(&lease).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_approved_cleanup_takes_only_the_tasks_its_card_listed() {
+    let hub = hub().await;
+    let first = cancel(&hub, &create(&hub, "first", &[], &[]).await).await;
+    hub.clock.advance(MINUTE);
+    let second = cancel(&hub, &create(&hub, "second", &[], &[]).await).await;
+    hub.clock.advance(MINUTE);
+    let third = cancel(&hub, &create(&hub, "third", &[], &[]).await).await;
+    hub.clock.advance(MINUTE);
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let asked = call(
+        &hub,
+        &lease,
+        &run,
+        "cleanup-1",
+        CLEANUP_TASKS,
+        json!({ "action": "delete", "limit": 2 }),
+    )
+    .await;
+    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    end(&hub, &lease, &run).await;
+    let pending = hub
+        .db
+        .pending_decisions(run_lane(&hub).await)
+        .await
+        .unwrap();
+    let decision = &pending[0];
+    assert_eq!(decision.question, "Delete 2 ended tasks for good?");
+    assert!(!decision.context.contains(&third.id.to_string()));
+
+    // One shown task leaves the cleanup before you approve.
+    let general = hub.general().await;
+    hub.db
+        .delete_ended_tasks(general.id, &[first.id])
+        .await
+        .unwrap();
+    let outcome = approve_and_perform(&hub, decision.id).await;
+    let result = &outcome["result"];
+    assert_eq!(ids(result, "changed"), [second.id.to_string()]);
+    assert!(reason(result, &first).contains("no such task"), "{result}");
+    assert!(
+        current(&hub, &third).await.is_some(),
+        "never shown, never taken"
+    );
 }
 
 /// The lead lane of General.

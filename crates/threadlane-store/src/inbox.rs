@@ -398,6 +398,20 @@ impl HubDb {
         tx.commit().await
     }
 
+    /// The source of the lane's latest stop (`client_stop` for yours,
+    /// `lead_stop` for the project lead's), if it was ever stopped.
+    pub async fn last_stop_source(&self, lane: LaneId) -> StoreResult<Option<String>> {
+        let conn = self.db.reader()?;
+        query_opt(
+            &conn,
+            "SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
+             ORDER BY id DESC LIMIT 1",
+            params![lane.get()],
+            |row| Cols(row).text(0),
+        )
+        .await
+    }
+
     /// Whether the lane was stopped and has yet to resume.
     pub async fn lane_stopped(&self, lane: LaneId) -> StoreResult<bool> {
         let conn = self.db.reader()?;
