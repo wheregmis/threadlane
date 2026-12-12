@@ -159,14 +159,20 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// The tasks named, each once, in order.
+/// The tasks the lead named, each once, in order: 1 to `MAX_BATCH` of them.
 fn task_ids(object: &Map<String, Json>) -> Result<Vec<TaskId>, ToolError> {
-    let Some(Json::Array(items)) = object.get("task_ids") else {
+    listed_ids(object.get("task_ids"), MAX_BATCH)
+}
+
+/// The tasks in `list`, each once, in order: 1 to `max` of them. A cleanup
+/// card may list up to `MAX_CLEANUP` tasks, more than the lead may name.
+fn listed_ids(list: Option<&Json>, max: usize) -> Result<Vec<TaskId>, ToolError> {
+    let Some(Json::Array(items)) = list else {
         return Err(invalid("task_ids must be a list of task ids"));
     };
-    if items.is_empty() || items.len() > MAX_BATCH {
+    if items.is_empty() || items.len() > max {
         return Err(ToolError::InvalidArguments(format!(
-            "name 1 to {MAX_BATCH} tasks in task_ids"
+            "name 1 to {max} tasks in task_ids"
         )));
     }
     let mut ids: Vec<TaskId> = Vec::with_capacity(items.len());
@@ -668,7 +674,7 @@ pub(crate) async fn perform(
         .as_object_mut()
         .and_then(|object| object.remove("task_ids"))
         .ok_or_else(|| invalid("the tasks shown were not recorded; ask again"))?;
-    let ids = task_ids(&Map::from_iter([("task_ids".to_owned(), shown)]))?;
+    let ids = listed_ids(Some(&shown), MAX_CLEANUP)?;
     // The tasks the cleanup still matches, as of when you were asked.
     let (delete, matching) = if decision.tool == DELETE_TASKS {
         (true, None)
@@ -756,6 +762,16 @@ mod tests {
         ] {
             assert!(task_ids(&object(bad.clone())).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_cleanup_card_may_list_more_tasks_than_a_batch() {
+        let listed = json!((1..=MAX_CLEANUP as u64).collect::<Vec<_>>());
+        assert_eq!(
+            listed_ids(Some(&listed), MAX_CLEANUP).unwrap().len(),
+            MAX_CLEANUP
+        );
+        assert!(listed_ids(Some(&listed), MAX_BATCH).is_err());
     }
 
     #[test]

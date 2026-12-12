@@ -701,6 +701,41 @@ async fn an_approved_cleanup_takes_only_the_tasks_its_card_listed() {
     );
 }
 
+#[tokio::test]
+async fn an_approved_cleanup_of_more_than_a_batch_is_performed() {
+    let hub = hub().await;
+    let mut ended = Vec::new();
+    for n in 0..52 {
+        ended.push(cancel(&hub, &create(&hub, &format!("ended-{n}"), &[], &[]).await).await);
+    }
+    hub.clock.advance(MINUTE);
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let asked = call(
+        &hub,
+        &lease,
+        &run,
+        "cleanup-1",
+        CLEANUP_TASKS,
+        json!({ "action": "archive", "limit": 60 }),
+    )
+    .await;
+    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    end(&hub, &lease, &run).await;
+    let pending = hub
+        .db
+        .pending_decisions(run_lane(&hub).await)
+        .await
+        .unwrap();
+    assert_eq!(pending[0].question, "Archive 52 ended tasks?");
+    let outcome = approve_and_perform(&hub, pending[0].id).await;
+    assert_eq!(outcome["performed"], true, "{outcome}");
+    assert_eq!(ids(&outcome["result"], "changed").len(), 52, "{outcome}");
+    for task in &ended {
+        assert!(current(&hub, task).await.unwrap().is_archived());
+    }
+}
+
 /// The lead lane of General.
 async fn run_lane(hub: &TestHub) -> threadlane_core::ids::LaneId {
     hub.general().await.lead_lane_id
