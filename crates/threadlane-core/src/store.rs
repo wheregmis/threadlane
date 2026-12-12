@@ -365,7 +365,8 @@ pub trait TimerStore: Send + Sync {
 }
 
 /// Changes to a task. Repository attachments are additive. A task that has
-/// ended takes only its title, goal and priority (#914).
+/// ended takes only its title, goal and priority (#914), except that a
+/// fresh `wake` reopens a Done task, which then takes any change.
 #[derive(Debug, Default)]
 pub struct TaskUpdate<'a> {
     pub title: Option<&'a str>,

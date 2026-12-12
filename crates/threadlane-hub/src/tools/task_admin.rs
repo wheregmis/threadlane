@@ -18,7 +18,7 @@ use threadlane_core::runtime::WakeTarget;
 use threadlane_core::store::{OrgStore, SessionStore, TaskStore};
 use threadlane_core::time::Timestamp;
 use threadlane_core::tools::{Tier, ToolContext, ToolDefinition, ToolError};
-use threadlane_store::{HubDb, TaskCleanupFilter};
+use threadlane_store::{HubDb, LaneStop, TaskCleanupFilter};
 
 use super::{HubTools, effect_key, fields, invalid, task_ref};
 use crate::error::tool_error;
@@ -283,35 +283,31 @@ impl HubTools {
                 outcome.skip(id, "no such task in this project");
                 continue;
             };
-            let stopped = self
-                .db
-                .lane_stopped(task.lane_id)
-                .await
-                .map_err(tool_error)?;
             if resume {
-                if !stopped {
-                    outcome.skip(id, "it is not stopped");
-                    continue;
-                }
-                // Your Stop is yours to lift, from the app.
-                let source = self
+                // Only a stop the lead made is lifted, checked as it is
+                // lifted: your Stop, even one made after the lead's, is
+                // yours to lift, from the app.
+                if self
                     .db
-                    .last_stop_source(task.lane_id)
+                    .resume_lane_from(task.lane_id, LEAD_STOP)
                     .await
-                    .map_err(tool_error)?;
-                if source.as_deref() != Some(LEAD_STOP) {
+                    .map_err(tool_error)?
+                {
+                    self.waker.wake(WakeTarget::Lane(task.lane_id));
+                    outcome.change(&task, json!({ "status": task.status }));
+                } else if self
+                    .db
+                    .lane_stopped(task.lane_id)
+                    .await
+                    .map_err(tool_error)?
+                {
                     outcome.skip(
                         id,
                         "the user stopped it; only they can resume it, from the app",
                     );
-                    continue;
+                } else {
+                    outcome.skip(id, "it is not stopped");
                 }
-                self.db
-                    .resume_lane(task.lane_id)
-                    .await
-                    .map_err(tool_error)?;
-                self.waker.wake(WakeTarget::Lane(task.lane_id));
-                outcome.change(&task, json!({ "status": task.status }));
                 continue;
             }
             if task.status.is_terminal() {
@@ -321,13 +317,11 @@ impl HubTools {
                 );
                 continue;
             }
-            if stopped {
-                outcome.skip(id, "it is already stopped");
-                continue;
-            }
-            let epoch = self
+            // Stopped only if nobody stopped it meanwhile, so a stop the
+            // user made stays theirs.
+            match self
                 .db
-                .stop_lane_from(
+                .stop_unstopped_lane(
                     task.lane_id,
                     LEAD_STOP,
                     format!("{key}:{id}"),
@@ -335,17 +329,26 @@ impl HubTools {
                     self.clock.now(),
                 )
                 .await
-                .map_err(tool_error)?;
-            if let (Some(epoch), Some(wake)) = (epoch, &self.wake_hub) {
-                wake.push(HubMessage::Cancel {
-                    lane_id: task.lane_id,
+                .map_err(tool_error)?
+            {
+                LaneStop::Stopped {
                     epoch,
-                });
+                    interrupted_run,
+                } => {
+                    if let (Some(epoch), Some(wake)) = (epoch, &self.wake_hub) {
+                        wake.push(HubMessage::Cancel {
+                            lane_id: task.lane_id,
+                            epoch,
+                        });
+                    }
+                    outcome.change(
+                        &task,
+                        json!({ "status": task.status, "interrupted_run": interrupted_run }),
+                    );
+                }
+                LaneStop::AlreadyStopped => outcome.skip(id, "it is already stopped"),
+                LaneStop::Repeated => outcome.skip(id, "this stop was already made"),
             }
-            outcome.change(
-                &task,
-                json!({ "status": task.status, "interrupted_run": epoch.is_some() }),
-            );
         }
         Ok(outcome.into_json(if resume { "resumed" } else { "stopped" }))
     }
@@ -376,14 +379,18 @@ impl HubTools {
                 );
                 continue;
             }
-            if archived
-                && let Some(reason) = self
+            if archived {
+                // Checked as it is archived, so a run or lease that began
+                // meanwhile keeps it out.
+                match self
                     .db
-                    .task_not_idle_reason(context.project_id, id)
+                    .archive_idle_task(context.project_id, id, self.clock.now())
                     .await
                     .map_err(tool_error)?
-            {
-                outcome.skip(id, reason);
+                {
+                    None => outcome.change(&task, json!({ "status": task.status })),
+                    Some(reason) => outcome.skip(id, reason),
+                }
                 continue;
             }
             match self
@@ -463,6 +470,8 @@ impl Cleanup {
                 finished_before: Some(at - DAY * days),
                 include_archived: delete,
                 limit,
+                deletable_only: delete,
+                only: Vec::new(),
             },
         })
     }
@@ -484,19 +493,35 @@ async fn warnings(
             ));
         }
     }
-    // A task that never ran has no branch or commits to lose.
+    // A task that never ran has no branch or commits to lose. Each of its
+    // repositories with no push recorded is named.
     if !task.repositories.is_empty()
-        && published.branches.is_empty()
+        && !published.pushed_unnamed
         && !db
             .lane_runs(task.lane_id)
             .await
             .map_err(tool_error)?
             .is_empty()
     {
-        warnings.push(format!(
-            "its branch was never pushed: its commits exist only on the local branch {}",
-            threadlane_core::workspace::task_branch(task.id)
-        ));
+        let registered = db.repositories(task.project_id).await.map_err(tool_error)?;
+        let unpushed: Vec<String> = task
+            .repositories
+            .iter()
+            .map(|id| {
+                registered
+                    .iter()
+                    .find(|repository| repository.id == *id)
+                    .map_or_else(|| id.to_string(), |repository| repository.name.clone())
+            })
+            .filter(|name| !published.pushed_in.contains(name))
+            .collect();
+        if !unpushed.is_empty() {
+            warnings.push(format!(
+                "its branch was never pushed in {}: its commits exist only on the local branch {}",
+                unpushed.join(", "),
+                threadlane_core::workspace::task_branch(task.id)
+            ));
+        }
     }
     Ok(warnings)
 }
@@ -635,11 +660,17 @@ pub(crate) async fn proposal(
 }
 
 /// Why deleting `task` is skipped for the unfinished tasks that wait for it
-/// or are its subtasks, if any do.
+/// or are its subtasks, or for its parent that has not ended, if any.
 async fn waiting_dependents(db: &HubDb, task: &Task) -> Result<Option<String>, ToolError> {
     let dependents = db.task_dependents(task.id).await.map_err(tool_error)?;
     if dependents.is_empty() {
-        return Ok(None);
+        return Ok(db
+            .active_parent(task.id)
+            .await
+            .map_err(tool_error)?
+            .map(|(parent, status)| {
+                format!("its parent {parent} ({status}) has not ended and counts it to finish")
+            }));
     }
     let list = dependents
         .iter()
@@ -675,18 +706,17 @@ pub(crate) async fn perform(
         .and_then(|object| object.remove("task_ids"))
         .ok_or_else(|| invalid("the tasks shown were not recorded; ask again"))?;
     let ids = listed_ids(Some(&shown), MAX_CLEANUP)?;
-    // The tasks the cleanup still matches, as of when you were asked.
-    let (delete, matching) = if decision.tool == DELETE_TASKS {
-        (true, None)
+    // The cleanup as you were asked, limited to the tasks its card listed:
+    // each must still match it to be taken.
+    let cleanup = if decision.tool == DELETE_TASKS {
+        None
     } else {
         let mut cleanup = Cleanup::parse(&arguments, decision.created_at)?;
-        cleanup.filter.limit = usize::MAX;
-        let matching = db
-            .cleanup_candidates(project, &cleanup.filter)
-            .await
-            .map_err(tool_error)?;
-        (cleanup.delete, Some(matching))
+        cleanup.filter.limit = ids.len();
+        cleanup.filter.only.clone_from(&ids);
+        Some(cleanup)
     };
+    let delete = cleanup.as_ref().is_none_or(|cleanup| cleanup.delete);
     let mut outcome = Outcome::default();
     let mut tasks = Vec::with_capacity(ids.len());
     for &id in &ids {
@@ -698,27 +728,18 @@ pub(crate) async fn perform(
             outcome.skip(id, "it is already archived");
             continue;
         }
-        if let Some(reason) = db
-            .task_not_idle_reason(project, id)
-            .await
-            .map_err(tool_error)?
-        {
-            outcome.skip(id, reason);
-            continue;
-        }
-        if matching
-            .as_ref()
-            .is_some_and(|matching| !matching.contains(&id))
-        {
-            outcome.skip(id, "it no longer matches the cleanup");
-            continue;
-        }
         tasks.push(task);
     }
     if delete {
+        // Every check, the cleanup's too, is made again in the deletion's
+        // own transaction.
         let ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
         let deletion = db
-            .delete_ended_tasks(project, &ids)
+            .delete_ended_tasks(
+                project,
+                &ids,
+                cleanup.as_ref().map(|cleanup| &cleanup.filter),
+            )
             .await
             .map_err(tool_error)?;
         for task in &tasks {
@@ -730,12 +751,26 @@ pub(crate) async fn perform(
         }
         return Ok((outcome.into_json("deleted"), deletion.workspace_removals));
     }
+    let matching = match &cleanup {
+        Some(cleanup) => db
+            .cleanup_candidates(project, &cleanup.filter)
+            .await
+            .map_err(tool_error)?,
+        None => Vec::new(),
+    };
     for task in &tasks {
-        match db.set_task_archived(task.id, true, now).await {
-            Ok(_) => outcome.change(task, json!({ "status": task.status })),
-            Err(threadlane_core::store::StoreError::Conflict(reason)) => {
-                outcome.skip(task.id, reason);
-            }
+        if !matching.contains(&task.id) {
+            let reason = db
+                .task_not_idle_reason(project, task.id)
+                .await
+                .map_err(tool_error)?
+                .unwrap_or_else(|| "it no longer matches the cleanup".to_owned());
+            outcome.skip(task.id, reason);
+            continue;
+        }
+        match db.archive_idle_task(project, task.id, now).await {
+            Ok(None) => outcome.change(task, json!({ "status": task.status })),
+            Ok(Some(reason)) => outcome.skip(task.id, reason),
             Err(error) => return Err(tool_error(error)),
         }
     }

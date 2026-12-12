@@ -8777,6 +8777,29 @@ async fn settings_offer_version_choices_with_all_last_and_the_hub_value_selected
 }
 
 #[test]
+fn a_task_deletion_card_shows_every_task_and_warning_before_approval() {
+    let mut decision = decision(1, 100_000);
+    decision.question = "Delete 2 tasks for good?".into();
+    decision.tool = "delete_tasks".into();
+    decision.context = "- T-0001 “One” (done)\n  ⚠ pull request https://github.com/o/r/pull/9 is not recorded as merged or closed\n- T-0002 “Two” (failed)\n  ⚠ its branch was never pushed\n\nDeleting removes their records.".into();
+    decision.arguments = serde_json::json!({ "task_ids": ["T-0001", "T-0002"] });
+    let card = AppState::decision_card(&Queued {
+        space: "work".into(),
+        decision: decision.clone(),
+    });
+    let context = card.context.unwrap();
+    for shown in ["T-0001", "T-0002", "pull/9", "never pushed"] {
+        assert!(context.contains(shown), "{shown} missing from {context}");
+    }
+    assert!(
+        card.details
+            .contains(&"Tasks (2): T-0001, T-0002".to_owned())
+    );
+    // Summary surfaces keep the first line only.
+    assert_eq!(context_line(&decision), Some("- T-0001 “One” (done)"));
+}
+
+#[test]
 fn decision_card_and_changes_extract_diff_preview_without_leaking_into_details() {
     let preview = threadlane_core::workspace::DiffPreview {
         repository: "threadlane".into(),

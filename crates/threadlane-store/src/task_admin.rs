@@ -10,7 +10,7 @@ use threadlane_core::time::Timestamp;
 use threadlane_core::workspace::WorkspaceRemoval;
 
 use crate::HubDb;
-use crate::db::{query_all, query_one, query_opt};
+use crate::db::{exec, query_all, query_one, query_opt};
 use crate::deletion::preserve_floors;
 use crate::pruning::{
     CandidateTask, IDLE_TERMINAL_SQL, NO_ACTIVE_DEPENDENTS_SQL, TaskPruningReport,
@@ -31,6 +31,12 @@ pub struct TaskCleanupFilter {
     pub include_archived: bool,
     /// The most tasks picked, oldest first.
     pub limit: usize,
+    /// Only tasks a deletion may take: none that an unfinished task waits
+    /// for, and none whose parent has not ended. Checked before `limit`,
+    /// so such a task takes no place.
+    pub deletable_only: bool,
+    /// Only these tasks, when not empty.
+    pub only: Vec<TaskId>,
 }
 
 /// A task that waits for, or was started by, another and has not ended.
@@ -47,6 +53,11 @@ pub struct Dependent {
 pub struct TaskPublication {
     /// Branches pushed for it.
     pub branches: Vec<String>,
+    /// The repositories, by name, a branch was pushed in for it. A push
+    /// recorded without its repository counts for every repository.
+    pub pushed_in: Vec<String>,
+    /// Whether a push was recorded without its repository.
+    pub pushed_unnamed: bool,
     /// Pull requests opened for it, by URL.
     pub pull_requests: Vec<String>,
 }
@@ -76,6 +87,85 @@ const ENDED_SQL: &str = "MAX(
 /// [`ENDED_SQL`] with [`FINISHED_SQL`] filled in.
 fn ended_sql() -> String {
     ENDED_SQL.replace("{FINISHED_SQL}", FINISHED_SQL)
+}
+
+/// The task (`t`) has no parent that has not ended: a team parent counts
+/// its subtasks' records to finish.
+const NO_ACTIVE_PARENT_SQL: &str = "NOT EXISTS (
+        SELECT 1 FROM tasks parent
+        WHERE parent.id = t.parent_task_id
+          AND parent.status NOT IN ('done', 'failed', 'cancelled')
+    )";
+
+/// The ended, idle tasks of `project` `filter` picks, oldest first.
+async fn candidates(
+    conn: &turso::Connection,
+    project: ProjectId,
+    filter: &TaskCleanupFilter,
+) -> StoreResult<Vec<TaskId>> {
+    if filter.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let statuses: Vec<&str> = if filter.statuses.is_empty() {
+        vec!["done", "failed", "cancelled"]
+    } else {
+        filter
+            .statuses
+            .iter()
+            .filter(|status| status.is_terminal())
+            .map(|status| status.as_str())
+            .collect()
+    };
+    if statuses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted = statuses
+        .iter()
+        .map(|status| format!("'{status}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let deletable = if filter.deletable_only {
+        format!("AND {NO_ACTIVE_DEPENDENTS_SQL} AND {NO_ACTIVE_PARENT_SQL}")
+    } else {
+        String::new()
+    };
+    let only = if filter.only.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "AND t.id IN ({})",
+            filter
+                .only
+                .iter()
+                .map(|id| id.get().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let ended = ended_sql();
+    query_all(
+        conn,
+        &format!(
+            "SELECT t.id FROM tasks t
+             WHERE t.project_id = ?1
+               {only}
+               AND {IDLE_TERMINAL_SQL}
+               AND t.status IN ({wanted})
+               AND (?2 = 1 OR t.archived_at IS NULL)
+               AND (?3 IS NULL OR {ended} <= ?3)
+               {deletable}
+             ORDER BY {ended} ASC, t.id ASC
+             LIMIT ?4"
+        ),
+        params![
+            project.get(),
+            i64::from(filter.include_archived),
+            opt_ts(filter.finished_before),
+            i64::try_from(filter.limit).unwrap_or(i64::MAX)
+        ],
+        |row| Cols(row).id(0),
+    )
+    .await
 }
 
 /// Why `id` cannot be deleted or archived now, if it cannot.
@@ -117,54 +207,71 @@ impl HubDb {
         not_idle_reason(&conn, project, id).await
     }
 
+    /// Archives the project's task `id` if it has ended and nothing runs
+    /// on it, checked in the same statement that archives it, so a lease
+    /// granted meanwhile keeps it out. Why it was not archived, otherwise.
+    pub async fn archive_idle_task(
+        &self,
+        project: ProjectId,
+        id: TaskId,
+        now: Timestamp,
+    ) -> StoreResult<Option<String>> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let changed = exec(
+            conn,
+            &format!(
+                "UPDATE tasks SET archived_at = ?1
+                 WHERE id IN (SELECT t.id FROM tasks t
+                     WHERE t.id = ?2 AND t.project_id = ?3 AND t.archived_at IS NULL
+                       AND {IDLE_TERMINAL_SQL})"
+            ),
+            params![now.as_millis(), id.get(), project.get()],
+        )
+        .await?;
+        if changed == 0 {
+            let reason = match not_idle_reason(conn, project, id).await? {
+                Some(reason) => reason,
+                None => "it is already archived".to_owned(),
+            };
+            tx.rollback().await?;
+            return Ok(Some(reason));
+        }
+        tx.commit().await?;
+        Ok(None)
+    }
+
     /// The ended, idle tasks of `project` a cleanup picks, oldest first.
     pub async fn cleanup_candidates(
         &self,
         project: ProjectId,
         filter: &TaskCleanupFilter,
     ) -> StoreResult<Vec<TaskId>> {
-        if filter.limit == 0 {
-            return Ok(Vec::new());
-        }
-        let statuses: Vec<&str> = if filter.statuses.is_empty() {
-            vec!["done", "failed", "cancelled"]
-        } else {
-            filter
-                .statuses
-                .iter()
-                .filter(|status| status.is_terminal())
-                .map(|status| status.as_str())
-                .collect()
-        };
-        if statuses.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wanted = statuses
-            .iter()
-            .map(|status| format!("'{status}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ended = ended_sql();
         let conn = self.db.reader()?;
-        query_all(
+        candidates(&conn, project, filter).await
+    }
+
+    /// The parent of task `id` that has not ended, if it has one: deleting
+    /// `id` would take a record that parent still counts on to finish.
+    pub async fn active_parent(&self, id: TaskId) -> StoreResult<Option<(TaskId, TaskStatus)>> {
+        let conn = self.db.reader()?;
+        query_opt(
             &conn,
-            &format!(
-                "SELECT t.id FROM tasks t
-                 WHERE t.project_id = ?1
-                   AND {IDLE_TERMINAL_SQL}
-                   AND t.status IN ({wanted})
-                   AND (?2 = 1 OR t.archived_at IS NULL)
-                   AND (?3 IS NULL OR {ended} <= ?3)
-                 ORDER BY {ended} ASC, t.id ASC
-                 LIMIT ?4"
-            ),
-            params![
-                project.get(),
-                i64::from(filter.include_archived),
-                opt_ts(filter.finished_before),
-                i64::try_from(filter.limit).unwrap_or(i64::MAX)
-            ],
-            |row| Cols(row).id(0),
+            "SELECT p.id, p.status FROM tasks t JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = ?1 AND p.status NOT IN ('done', 'failed', 'cancelled')",
+            params![id.get()],
+            |row| {
+                let c = Cols(row);
+                let status = c.text(1)?;
+                Ok((
+                    c.id(0)?,
+                    status.parse().map_err(|_| {
+                        threadlane_core::store::StoreError::Corrupt(format!(
+                            "invalid task status {status}"
+                        ))
+                    })?,
+                ))
+            },
         )
         .await
     }
@@ -215,6 +322,15 @@ impl HubDb {
             .iter()
             .filter(|outcome| outcome["performed"] == true)
         {
+            if outcome["branch"].is_string() {
+                match outcome["repository"].as_str() {
+                    Some(name) if !publication.pushed_in.iter().any(|known| known == name) => {
+                        publication.pushed_in.push(name.to_owned());
+                    }
+                    Some(_) => {}
+                    None => publication.pushed_unnamed = true,
+                }
+            }
             for (key, list) in [
                 ("branch", &mut publication.branches),
                 ("pull_request", &mut publication.pull_requests),
@@ -264,19 +380,38 @@ impl HubDb {
     }
 
     /// Deletes the tasks named that have ended in `project` with nothing
-    /// running on them and no unfinished task waiting for them, with their
-    /// lanes, sessions, runs, events and decisions, as pruning does. Every
-    /// other task is skipped, with why. Returns the deleted tasks' worktrees
-    /// for the hub to remove.
+    /// running on them, no unfinished task waiting for them and no parent
+    /// that has not ended, with their lanes, sessions, runs, events and
+    /// decisions, as pruning does. With `cleanup`, a task must also still
+    /// match it, checked in the same transaction. Every other task is
+    /// skipped, with why. Returns the deleted tasks' worktrees for the hub
+    /// to remove.
     pub async fn delete_ended_tasks(
         &self,
         project: ProjectId,
         ids: &[TaskId],
+        cleanup: Option<&TaskCleanupFilter>,
     ) -> StoreResult<TaskDeletion> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
         let mut deletion = TaskDeletion::default();
         let mut to_delete: Vec<CandidateTask> = Vec::new();
+        let matching = match cleanup {
+            Some(filter) if !ids.is_empty() => Some(
+                candidates(
+                    conn,
+                    project,
+                    &TaskCleanupFilter {
+                        limit: ids.len(),
+                        deletable_only: false,
+                        only: ids.to_vec(),
+                        ..filter.clone()
+                    },
+                )
+                .await?,
+            ),
+            _ => None,
+        };
         for &id in ids {
             if deletion.deleted.contains(&id) || to_delete.iter().any(|task| task.id == id) {
                 continue;
@@ -299,6 +434,29 @@ impl HubDb {
                     id,
                     "a task that has not ended waits for it or is its subtask".to_owned(),
                 ));
+                continue;
+            }
+            let parent = query_opt(
+                conn,
+                &format!("SELECT t.parent_task_id FROM tasks t WHERE t.id = ?1 AND NOT ({NO_ACTIVE_PARENT_SQL})"),
+                params![id.get()],
+                |row| Cols(row).id::<TaskId>(0),
+            )
+            .await?;
+            if let Some(parent) = parent {
+                deletion.skipped.push((
+                    id,
+                    format!("its parent {parent} has not ended and counts it to finish"),
+                ));
+                continue;
+            }
+            if matching
+                .as_ref()
+                .is_some_and(|matching| !matching.contains(&id))
+            {
+                deletion
+                    .skipped
+                    .push((id, "it no longer matches the cleanup".to_owned()));
                 continue;
             }
             let task = query_one(

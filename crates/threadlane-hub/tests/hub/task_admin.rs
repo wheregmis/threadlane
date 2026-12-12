@@ -516,7 +516,7 @@ async fn deleting_warns_of_dependents_pull_requests_and_unpushed_work_first() {
     );
     assert!(
         card.contains(&format!(
-            "its branch was never pushed: its commits exist only on the local branch threadlane/{}",
+            "its branch was never pushed in app: its commits exist only on the local branch threadlane/{}",
             unpushed.id
         )),
         "{card}"
@@ -688,7 +688,7 @@ async fn an_approved_cleanup_takes_only_the_tasks_its_card_listed() {
     // One shown task leaves the cleanup before you approve.
     let general = hub.general().await;
     hub.db
-        .delete_ended_tasks(general.id, &[first.id])
+        .delete_ended_tasks(general.id, &[first.id], None)
         .await
         .unwrap();
     let outcome = approve_and_perform(&hub, decision.id).await;
@@ -833,4 +833,352 @@ async fn open_pull_request(hub: &TestHub, task: &Task) {
         .await
         .unwrap();
     end(hub, &lease, &run).await;
+}
+
+/// A queued task of `like`'s project made directly in the store, a team
+/// parent when `team`, a subtask of `parent` if one is given.
+async fn stored(hub: &TestHub, like: &Task, parent: Option<&Task>, team: bool) -> Task {
+    hub.db
+        .create_task(
+            None,
+            &threadlane_core::model::NewTask {
+                project_id: like.project_id,
+                agent_id: like.agent_id,
+                title: "Stored".to_owned(),
+                goal: "Finish it.".to_owned(),
+                repositories: Vec::new(),
+                parent_task_id: parent.map(|parent| parent.id),
+                depends_on: Vec::new(),
+                origin: if team {
+                    threadlane_core::model::TaskOrigin::TeamRequest
+                } else {
+                    threadlane_core::model::TaskOrigin::Agent
+                },
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_user_stop_made_after_the_lead_stop_is_the_users_to_lift() {
+    let hub = hub().await;
+    let running = create(&hub, "running", &[], &[]).await;
+    let (_task_lease, task_run) = begin(&*hub.link).await;
+    assert_eq!(task_run.lane_kind, LaneKind::Task);
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let stopped = call(
+        &hub,
+        &lease,
+        &run,
+        "stop-1",
+        STOP_TASK,
+        json!({ "task_ids": [running.id.to_string()] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&stopped, "changed"), [running.id.to_string()]);
+    // You press Stop on the task the lead stopped: the stop is now yours.
+    hub.db
+        .stop_lane(running.lane_id, "user-stop".into(), hub.clock.now())
+        .await
+        .unwrap();
+    let resumed = call(
+        &hub,
+        &lease,
+        &run,
+        "resume-1",
+        STOP_TASK,
+        json!({ "task_ids": [running.id.to_string()], "resume": true }),
+    )
+    .await
+    .unwrap();
+    assert!(ids(&resumed, "changed").is_empty(), "{resumed}");
+    assert!(reason(&resumed, &running).contains("user stopped it"));
+    assert!(hub.db.lane_stopped(running.lane_id).await.unwrap());
+    assert_eq!(
+        hub.db.last_stop_source(running.lane_id).await.unwrap(),
+        Some("client_stop".to_owned())
+    );
+    // A lead stop of a lane already stopped records nothing over yours.
+    let again = call(
+        &hub,
+        &lease,
+        &run,
+        "stop-2",
+        STOP_TASK,
+        json!({ "task_ids": [running.id.to_string()] }),
+    )
+    .await
+    .unwrap();
+    assert!(reason(&again, &running).contains("already stopped"));
+    assert_eq!(
+        hub.db.last_stop_source(running.lane_id).await.unwrap(),
+        Some("client_stop".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn an_ended_subtask_of_an_unfinished_parent_is_not_deleted() {
+    let hub = hub().await;
+    let like = create(&hub, "like", &[], &[]).await;
+    hold(&hub, &like).await;
+    let parent = stored(&hub, &like, None, false).await;
+    hold(&hub, &parent).await;
+    let child = stored(&hub, &like, Some(&parent), false).await;
+    hold(&hub, &child).await;
+    let child = cancel(&hub, &child).await;
+    hub.clock.advance(MINUTE);
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let refused = call(
+        &hub,
+        &lease,
+        &run,
+        "delete-1",
+        DELETE_TASKS,
+        json!({ "task_ids": [child.id.to_string()] }),
+    )
+    .await;
+    let Err(ToolError::InvalidArguments(why)) = refused else {
+        panic!("refused before asking: {refused:?}");
+    };
+    assert!(
+        why.contains(&format!("its parent {} (queued) has not ended", parent.id)),
+        "{why}"
+    );
+    // A cleanup does not offer it either.
+    let cleanup = call(
+        &hub,
+        &lease,
+        &run,
+        "cleanup-1",
+        CLEANUP_TASKS,
+        json!({ "action": "delete", "statuses": ["cancelled"] }),
+    )
+    .await;
+    assert!(cleanup.is_err(), "{cleanup:?}");
+    end(&hub, &lease, &run).await;
+    // The store checks it again as it deletes.
+    let deletion = hub
+        .db
+        .delete_ended_tasks(child.project_id, &[child.id], None)
+        .await
+        .unwrap();
+    assert!(deletion.deleted.is_empty());
+    assert!(deletion.skipped[0].1.contains("its parent"), "{deletion:?}");
+    assert!(current(&hub, &child).await.is_some());
+}
+
+#[tokio::test]
+async fn a_task_that_cannot_be_deleted_takes_no_place_in_the_cleanup_limit() {
+    let hub = hub().await;
+    let base = create(&hub, "base", &[], &[]).await;
+    let waiting = create(&hub, "waiting", &[], &[&base]).await;
+    hold(&hub, &waiting).await;
+    let base = finish(&hub, &base).await;
+    hub.clock.advance(MINUTE);
+    let free = cancel(&hub, &create(&hub, "free", &[], &[]).await).await;
+    hub.clock.advance(MINUTE);
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let asked = call(
+        &hub,
+        &lease,
+        &run,
+        "cleanup-1",
+        CLEANUP_TASKS,
+        json!({ "action": "delete", "limit": 1 }),
+    )
+    .await;
+    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    end(&hub, &lease, &run).await;
+    let pending = hub
+        .db
+        .pending_decisions(run_lane(&hub).await)
+        .await
+        .unwrap();
+    let decision = &pending[0];
+    assert_eq!(decision.question, "Delete 1 ended task for good?");
+    assert!(
+        decision.context.contains(&free.id.to_string()),
+        "{}",
+        decision.context
+    );
+    assert!(
+        !decision.context.contains(&base.id.to_string()),
+        "{}",
+        decision.context
+    );
+    let outcome = approve_and_perform(&hub, decision.id).await;
+    assert_eq!(ids(&outcome["result"], "changed"), [free.id.to_string()]);
+    assert!(current(&hub, &base).await.is_some());
+}
+
+#[tokio::test]
+async fn a_cleanup_deletion_skips_a_task_unarchived_since_you_were_asked() {
+    let hub = hub().await;
+    let kept = cancel(&hub, &create(&hub, "kept", &[], &[]).await).await;
+    let gone = cancel(&hub, &create(&hub, "gone", &[], &[]).await).await;
+    hub.clock.advance(Duration::from_secs(8 * 24 * 60 * 60));
+    hub.db
+        .set_task_archived(kept.id, true, hub.clock.now())
+        .await
+        .unwrap();
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let asked = call(
+        &hub,
+        &lease,
+        &run,
+        "cleanup-1",
+        CLEANUP_TASKS,
+        json!({ "action": "delete", "older_than_days": 7 }),
+    )
+    .await;
+    assert_eq!(asked, Err(ToolError::WaitingOnYou));
+    end(&hub, &lease, &run).await;
+    let pending = hub
+        .db
+        .pending_decisions(run_lane(&hub).await)
+        .await
+        .unwrap();
+    let decision = &pending[0];
+    assert_eq!(decision.question, "Delete 2 ended tasks for good?");
+    // You unarchive one before approving: it is fresh again, so the
+    // cleanup no longer takes it.
+    hub.clock.advance(MINUTE);
+    hub.db
+        .set_task_archived(kept.id, false, hub.clock.now())
+        .await
+        .unwrap();
+    let outcome = approve_and_perform(&hub, decision.id).await;
+    let result = &outcome["result"];
+    assert_eq!(ids(result, "changed"), [gone.id.to_string()]);
+    assert!(
+        reason(result, &kept).contains("no longer matches"),
+        "{result}"
+    );
+    assert!(current(&hub, &kept).await.is_some());
+    assert!(current(&hub, &gone).await.is_none());
+}
+
+#[tokio::test]
+async fn dependency_edits_wait_for_a_granted_start_and_see_team_waits() {
+    let hub = hub().await;
+    let base = create(&hub, "base", &[], &[]).await;
+    hold(&hub, &base).await;
+    let starting = create(&hub, "starting", &[], &[]).await;
+    // A lease is granted to start it, with no dependency to check.
+    let granted = hub
+        .link
+        .request_work()
+        .await
+        .unwrap()
+        .expect("a lane is granted");
+    assert_eq!(granted.lane_id, starting.lane_id);
+    // It waits for base, so its reason names base until that changes.
+    let waits = create(&hub, "waits", &[], &[&base]).await;
+    assert!(
+        hub.link.request_work().await.unwrap().is_none(),
+        "nothing else may start"
+    );
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    let refused = call(
+        &hub,
+        &lease,
+        &run,
+        "update-1",
+        UPDATE_TASK,
+        json!({ "task_id": starting.id.to_string(), "depends_on": [base.id.to_string()] }),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("may be starting")),
+        "{refused:?}"
+    );
+    hub.link.release(&granted).await.unwrap();
+    hold(&hub, &starting).await;
+    let edited = call(
+        &hub,
+        &lease,
+        &run,
+        "update-2",
+        UPDATE_TASK,
+        json!({ "task_id": starting.id.to_string(), "depends_on": [base.id.to_string()] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited["depends_on"], json!([base.id.to_string()]));
+
+    // Clearing what it waits for clears the reason that named it.
+    let reason = current(&hub, &waits).await.unwrap().waiting_reason;
+    assert_eq!(
+        reason,
+        Some(format!("waiting for {} to be done", base.id)),
+        "checked when work was last asked for"
+    );
+    hold(&hub, &waits).await;
+    call(
+        &hub,
+        &lease,
+        &run,
+        "update-4",
+        UPDATE_TASK,
+        json!({ "task_id": waits.id.to_string(), "depends_on": [] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(current(&hub, &waits).await.unwrap().waiting_reason, None);
+}
+
+#[tokio::test]
+async fn a_subtask_cannot_wait_for_its_running_team_parent() {
+    let hub = hub().await;
+    let like = create(&hub, "like", &[], &[]).await;
+    hold(&hub, &like).await;
+    let parent = stored(&hub, &like, None, true).await;
+    let (_parent_lease, parent_run) = begin(&*hub.link).await;
+    assert_eq!(parent_run.lane_kind, LaneKind::Task);
+    assert_eq!(
+        current(&hub, &parent).await.unwrap().status,
+        TaskStatus::Running
+    );
+    let child = stored(&hub, &like, Some(&parent), false).await;
+    hold(&hub, &child).await;
+
+    let (lease, run) = lead(&hub, "m-1").await;
+    // The parent cannot finish before its subtask, so the subtask cannot
+    // wait for it.
+    let cycle = call(
+        &hub,
+        &lease,
+        &run,
+        "update-1",
+        UPDATE_TASK,
+        json!({ "task_id": child.id.to_string(), "depends_on": [parent.id.to_string()] }),
+    )
+    .await;
+    assert!(
+        matches!(&cycle, Err(error) if error.to_string().contains("already waits for")),
+        "{cycle:?}"
+    );
+    // A task unrelated to it may still be waited for.
+    call(
+        &hub,
+        &lease,
+        &run,
+        "update-2",
+        UPDATE_TASK,
+        json!({ "task_id": child.id.to_string(), "depends_on": [like.id.to_string()] }),
+    )
+    .await
+    .unwrap();
 }

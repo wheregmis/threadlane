@@ -490,6 +490,27 @@ pub fn arguments(decision: &Decision) -> Vec<String> {
     known.chain(rest).collect()
 }
 
+/// Whether `decision` deletes or cleans up tasks (#914): its card lists
+/// every task it takes, with each one's warnings, in its context.
+#[must_use]
+pub fn is_task_admin(decision: &Decision) -> bool {
+    matches!(decision.tool.as_str(), "delete_tasks" | "cleanup_tasks")
+}
+
+/// A task-administration card's arguments: [`arguments`], with every task
+/// it takes named in full, never cut short.
+fn task_admin_arguments(decision: &Decision) -> Vec<String> {
+    let mut lines = arguments(decision);
+    let ids: Vec<&str> = decision.arguments["task_ids"]
+        .as_array()
+        .map(|ids| ids.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    if !ids.is_empty() {
+        lines.push(format!("Tasks ({}): {}", ids.len(), ids.join(", ")));
+    }
+    lines
+}
+
 /// The last action you took and where it stands, which the status area
 /// shows on every screen until the next one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1917,6 +1938,14 @@ impl AppState {
                 Vec::new(),
                 None,
                 "Your answer (optional)",
+            ),
+            // Deleting or cleaning up tasks shows every task it takes and
+            // every warning before you can approve, never only the first.
+            DecisionKind::Approval if is_task_admin(decision) => (
+                Some(decision.context.trim().to_owned()).filter(|context| !context.is_empty()),
+                task_admin_arguments(decision),
+                None,
+                "Note (optional)",
             ),
             DecisionKind::Approval => (
                 context_line(decision).map(str::to_owned),
