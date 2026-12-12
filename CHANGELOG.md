@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.75](https://github.com/wheregmis/threadlane/compare/v0.1.74...v0.1.75) (2026-12-12)
+
+
+### Features
+
+* give the lead stop, archive, delete and cleanup task tools ([d9ef2e6](https://github.com/wheregmis/threadlane/commit/d9ef2e61f7e083d27252203498bc0a44f2967fd3))
+* give the lead stop, archive, delete and cleanup task tools ([8b61c47](https://github.com/wheregmis/threadlane/commit/8b61c47ffa8f7ac014385560a65fa203e2bb15a8)), closes [#914](https://github.com/wheregmis/threadlane/issues/914)
+
+
+### Bug Fixes
+
+* perform an approved cleanup that lists more than 50 tasks ([884535d](https://github.com/wheregmis/threadlane/commit/884535d4447b69bc2b0d9955268992f22400b7f8))
+* show every task on delete cards and close task-admin races ([ee7fba1](https://github.com/wheregmis/threadlane/commit/ee7fba1e2dce2e6b66e770e0ff5db213c7c51089))
+* take only the tasks the cleanup card listed, and keep the user's stops ([136382c](https://github.com/wheregmis/threadlane/commit/136382c3152a15a9d5490c5e32e5d57d25c16b85))
+
 ## [0.1.74](https://github.com/wheregmis/threadlane/compare/v0.1.73...v0.1.74) (2026-12-11)
 
 
