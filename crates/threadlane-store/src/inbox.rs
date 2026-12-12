@@ -310,6 +310,21 @@ pub(crate) async fn check_running(conn: &Connection, lease: &Lease) -> StoreResu
     Ok(())
 }
 
+/// What [`HubDb::stop_unstopped_lane`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneStop {
+    /// Stopped now. `epoch` is the lease to interrupt, if one was held;
+    /// `interrupted_run` whether a run was active on it.
+    Stopped {
+        epoch: Option<i64>,
+        interrupted_run: bool,
+    },
+    /// It was stopped already, by anyone; nothing changed.
+    AlreadyStopped,
+    /// The same stop was recorded before; nothing changed.
+    Repeated,
+}
+
 async fn resume_lane_in(conn: &Connection, lane: LaneId) -> StoreResult<()> {
     exec(
         conn,
@@ -328,26 +343,85 @@ impl HubDb {
         source_event_id: String,
         now: Timestamp,
     ) -> StoreResult<Option<i64>> {
+        self.stop_lane_from(
+            lane,
+            "client_stop",
+            source_event_id,
+            "Stopped by the user.",
+            now,
+        )
+        .await
+    }
+
+    /// Records a stop from `source` with `text` and pauses the lane
+    /// atomically, as [`Self::stop_lane`] does. Returns the epoch to
+    /// interrupt; `None` for a repeated stop or a lane with no lease.
+    pub async fn stop_lane_from(
+        &self,
+        lane: LaneId,
+        source: &str,
+        source_event_id: String,
+        text: &str,
+        now: Timestamp,
+    ) -> StoreResult<Option<i64>> {
+        Ok(
+            match self
+                .stop_in(lane, source, source_event_id, text, now, false)
+                .await?
+            {
+                LaneStop::Stopped { epoch, .. } => epoch,
+                LaneStop::AlreadyStopped | LaneStop::Repeated => None,
+            },
+        )
+    }
+
+    /// Records a stop from `source` and pauses the lane, only if it is not
+    /// stopped already: checked in the same transaction, so a stop someone
+    /// else made meanwhile stays theirs.
+    pub async fn stop_unstopped_lane(
+        &self,
+        lane: LaneId,
+        source: &str,
+        source_event_id: String,
+        text: &str,
+        now: Timestamp,
+    ) -> StoreResult<LaneStop> {
+        self.stop_in(lane, source, source_event_id, text, now, true)
+            .await
+    }
+
+    async fn stop_in(
+        &self,
+        lane: LaneId,
+        source: &str,
+        source_event_id: String,
+        text: &str,
+        now: Timestamp,
+        unstopped_only: bool,
+    ) -> StoreResult<LaneStop> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
-        let (project_id, epoch) = query_opt(
+        let (project_id, epoch, stopped) = query_opt(
             conn,
-            "SELECT project_id, CASE WHEN lease_owner IS NOT NULL THEN lease_epoch END
+            "SELECT project_id, CASE WHEN lease_owner IS NOT NULL THEN lease_epoch END, stopped
              FROM lanes WHERE id = ?1",
             params![lane.get()],
-            |row| Ok((Cols(row).id(0)?, Cols(row).opt_i64(1)?)),
+            |row| Ok((Cols(row).id(0)?, Cols(row).opt_i64(1)?, Cols(row).bool(2)?)),
         )
         .await?
         .ok_or_else(|| StoreError::not_found("lane", lane))?;
+        if unstopped_only && stopped {
+            return Ok(LaneStop::AlreadyStopped);
+        }
         let inserted = insert_event_in(
             conn,
             &NewEvent {
                 project_id,
                 lane_id: lane,
-                source: "client_stop".to_owned(),
+                source: source.to_owned(),
                 source_event_id,
                 kind: EventKind::Stop,
-                payload: json!({ "text": "Stopped by the user." }),
+                payload: json!({ "text": text }),
                 trust: Trust::User,
                 requested: true,
                 session_ref: None,
@@ -358,8 +432,16 @@ impl HubDb {
         )
         .await?;
         if matches!(inserted, Inserted::Duplicate(_)) {
-            return Ok(None);
+            return Ok(LaneStop::Repeated);
         }
+        let running = query_one(
+            conn,
+            "SELECT COUNT(*) FROM runs WHERE lane_id = ?1 AND status = 'active'",
+            params![lane.get()],
+            |row| Cols(row).i64(0),
+        )
+        .await?
+            > 0;
         exec(
             conn,
             "UPDATE lanes SET stopped = 1, cancelled_epoch = ?1 WHERE id = ?2",
@@ -367,7 +449,10 @@ impl HubDb {
         )
         .await?;
         tx.commit().await?;
-        Ok(epoch)
+        Ok(LaneStop::Stopped {
+            epoch,
+            interrupted_run: running,
+        })
     }
 
     /// Resumes a lane without clearing cancellation of its previous run.
@@ -375,6 +460,40 @@ impl HubDb {
         let tx = self.db.begin().await?;
         resume_lane_in(tx.conn(), lane).await?;
         tx.commit().await
+    }
+
+    /// Resumes the lane only if it is stopped and its latest stop came from
+    /// `source`, checked in the same transaction, so a later stop from
+    /// someone else stays. Returns whether it resumed.
+    pub async fn resume_lane_from(&self, lane: LaneId, source: &str) -> StoreResult<bool> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let resumed = exec(
+            conn,
+            "UPDATE lanes SET stopped = 0, backoff_until = NULL
+             WHERE id = ?1 AND stopped = 1
+               AND (SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
+                    ORDER BY id DESC LIMIT 1) = ?2",
+            params![lane.get(), source],
+        )
+        .await?
+            > 0;
+        tx.commit().await?;
+        Ok(resumed)
+    }
+
+    /// The source of the lane's latest stop (`client_stop` for yours,
+    /// `lead_stop` for the project lead's), if it was ever stopped.
+    pub async fn last_stop_source(&self, lane: LaneId) -> StoreResult<Option<String>> {
+        let conn = self.db.reader()?;
+        query_opt(
+            &conn,
+            "SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
+             ORDER BY id DESC LIMIT 1",
+            params![lane.get()],
+            |row| Cols(row).text(0),
+        )
+        .await
     }
 
     /// Whether the lane was stopped and has yet to resume.

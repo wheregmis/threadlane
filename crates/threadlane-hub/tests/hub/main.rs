@@ -28,6 +28,7 @@ mod sessions;
 mod skill_import;
 mod socket;
 mod space_lead;
+mod task_admin;
 mod task_archive;
 mod tasks;
 mod timers;

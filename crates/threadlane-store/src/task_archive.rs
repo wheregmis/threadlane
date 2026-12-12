@@ -22,7 +22,7 @@ pub const MAX_ARCHIVE_FINISHED_DAYS: u32 = 3650;
 
 /// When a task last finished or was unarchived: its last run's end, or its
 /// creation when it never ran, and never before it was last unarchived.
-const FINISHED_SQL: &str = "MAX(
+pub(crate) const FINISHED_SQL: &str = "MAX(
     COALESCE(
         (SELECT MAX(COALESCE(r.ended_at, r.started_at)) FROM runs r WHERE r.lane_id = t.lane_id),
         t.created_at

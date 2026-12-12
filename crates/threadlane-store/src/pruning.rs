@@ -52,11 +52,11 @@ pub struct TaskPruningReport {
 }
 
 #[derive(Debug, Clone)]
-struct CandidateTask {
-    id: TaskId,
-    project_id: ProjectId,
-    lane_id: LaneId,
-    repositories: Vec<RepositoryId>,
+pub(crate) struct CandidateTask {
+    pub(crate) id: TaskId,
+    pub(crate) project_id: ProjectId,
+    pub(crate) lane_id: LaneId,
+    pub(crate) repositories: Vec<RepositoryId>,
 }
 
 const LAST_ACTIVITY_SQL: &str = "COALESCE(
@@ -64,7 +64,7 @@ const LAST_ACTIVITY_SQL: &str = "COALESCE(
     t.created_at
 )";
 
-const IDLE_TERMINAL_SQL: &str = "t.status IN ('done', 'failed', 'cancelled')
+pub(crate) const IDLE_TERMINAL_SQL: &str = "t.status IN ('done', 'failed', 'cancelled')
     AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.lane_id = t.lane_id AND r.status = 'active')
     AND NOT EXISTS (SELECT 1 FROM lanes l WHERE l.id = t.lane_id AND l.lease_owner IS NOT NULL)";
 
@@ -93,7 +93,7 @@ const DREAMING_BARRIER_SQL: &str = "(
     )
 )";
 
-const NO_ACTIVE_DEPENDENTS_SQL: &str = "NOT EXISTS (
+pub(crate) const NO_ACTIVE_DEPENDENTS_SQL: &str = "NOT EXISTS (
         SELECT 1 FROM tasks child
         WHERE child.parent_task_id = t.id
           AND child.status NOT IN ('done', 'failed', 'cancelled')
@@ -105,7 +105,7 @@ const NO_ACTIVE_DEPENDENTS_SQL: &str = "NOT EXISTS (
           AND dep.status NOT IN ('done', 'failed', 'cancelled')
     )";
 
-fn decode_candidate(row: &turso::Row) -> StoreResult<CandidateTask> {
+pub(crate) fn decode_candidate(row: &turso::Row) -> StoreResult<CandidateTask> {
     let c = Cols(row);
     let repos_raw = c.text(3)?;
     let repositories: Vec<RepositoryId> = serde_json::from_str(&repos_raw).unwrap_or_default();
@@ -220,7 +220,7 @@ async fn workspace_removal_for(
     }))
 }
 
-async fn prune_one(
+pub(crate) async fn prune_one(
     conn: &Connection,
     task: &CandidateTask,
     report: &mut TaskPruningReport,

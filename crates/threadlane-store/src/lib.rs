@@ -28,6 +28,7 @@ mod session;
 #[cfg(test)]
 mod smoke_tests;
 mod task;
+mod task_admin;
 mod task_archive;
 mod task_review;
 mod timer;
@@ -45,7 +46,7 @@ use crate::db::{Db, DbLocation, exec, query_all, query_opt};
 use crate::row::{Cols, json_text, params};
 
 pub use crate::decision::NO_RESPONSE;
-pub use crate::inbox::{LEASE_HOST_STOPPED, LEASE_RELEASED, LEASE_TIMED_OUT};
+pub use crate::inbox::{LEASE_HOST_STOPPED, LEASE_RELEASED, LEASE_TIMED_OUT, LaneStop};
 pub use crate::memory::{TASK_MEMORY_CHANGE_CHARS, TaskMemoryChange};
 pub use crate::migrate::SCHEMA_VERSION;
 pub use crate::pruning::{TaskPruningPolicy, TaskPruningReport};
@@ -55,6 +56,7 @@ pub use crate::task::{
     TaskListPage, UNATTACHED_REPO_REASON, UNWOKEN_REASON, USAGE_LIMIT_ERROR, USAGE_LIMIT_HOLD,
     setup_failed_error,
 };
+pub use crate::task_admin::{Dependent, TaskCleanupFilter, TaskDeletion, TaskPublication};
 pub use crate::task_archive::{DEFAULT_ARCHIVE_FINISHED_DAYS, MAX_ARCHIVE_FINISHED_DAYS};
 pub use crate::task_review::{GithubReview, TASK_REVIEW_SOURCE, TaskReview};
 pub use crate::timer::{PR_UNCHANGED, TIMER_SOURCE};

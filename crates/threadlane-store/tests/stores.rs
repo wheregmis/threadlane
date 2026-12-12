@@ -1898,11 +1898,26 @@ async fn a_cancelled_task_is_reported_once_and_changes_no_more() {
                 ..TaskUpdate::default()
             },
         )
-        .await;
-    assert!(
-        matches!(changed, Err(StoreError::Conflict(_))),
-        "{changed:?}"
+        .await
+        .unwrap();
+    // Its title can still change (#914), but it stays cancelled and reports
+    // nothing more.
+    assert_eq!(
+        (changed.title.as_str(), changed.status),
+        ("again", TaskStatus::Cancelled)
     );
+    assert_eq!(task_results(&hub, &general).await.len(), 1);
+    let waits = hub
+        .update_task(
+            Some(&lead),
+            created.id,
+            TaskUpdate {
+                depends_on: Some(&[]),
+                ..TaskUpdate::default()
+            },
+        )
+        .await;
+    assert!(matches!(waits, Err(StoreError::Conflict(_))), "{waits:?}");
 
     let other = hub
         .create_project(&NewProject {

@@ -156,7 +156,8 @@ impl HubCore {
                 settings.reviewer.clone(),
             )
             .with_default_models(settings.default_models.clone())
-            .with_removal_lock(Arc::clone(&project_removal)),
+            .with_removal_lock(Arc::clone(&project_removal))
+            .with_wake_hub(Arc::clone(&wake)),
         );
         let started_at = clock.now();
         let core = Self {
@@ -537,39 +538,8 @@ impl HubCore {
             .then(|| now - settings.worktree_retention),
         };
         let report = self.inner.db.prune_tasks_batch(policy, now).await?;
-        if !report.workspace_removals.is_empty()
-            && let Some(files) = &self.inner.workspace_files
-        {
-            let _removal = self.inner.project_removal.lock().await;
-            for removal in &report.workspace_removals {
-                // The task's records are gone, but unsaved work in its
-                // worktrees is never deleted with them.
-                let SavedRemoval { kept, leftovers } = files.remove_saved(removal).await;
-                for (task, reason) in kept {
-                    tracing::warn!(%task, %reason, "kept a pruned task's worktrees");
-                    let dir = self
-                        .inner
-                        .workspaces
-                        .as_ref()
-                        .map(|root| root.join("worktrees").join(task.to_string()));
-                    let place =
-                        dir.map_or_else(String::new, |dir| format!(" in {}", dir.display()));
-                    self.notice_kept_worktrees(
-                        task,
-                        &format!(
-                            "Task {task} was pruned, but its worktrees{place} were kept: {reason}. \
-                             Nothing removes them now. Save that work (its branch stays in the \
-                             repository), then delete the folder yourself."
-                        ),
-                        now,
-                    )
-                    .await;
-                }
-                if !leftovers.is_empty() {
-                    tracing::warn!(?removal.tasks, ?leftovers, "leftover workspace files after task prune");
-                }
-            }
-        }
+        self.remove_deleted_worktrees(&report.workspace_removals, "pruned", now)
+            .await;
         if report.compacted_tasks > 0 || report.pruned_tasks > 0 {
             tracing::info!(
                 compacted = report.compacted_tasks,
@@ -581,6 +551,50 @@ impl HubCore {
             );
         }
         Ok(report)
+    }
+
+    /// Removes the worktrees of tasks whose records were deleted (`how`:
+    /// pruned or deleted). Unsaved work in them is never deleted: those
+    /// worktrees are kept, with a notice saying where.
+    pub(crate) async fn remove_deleted_worktrees(
+        &self,
+        removals: &[WorkspaceRemoval],
+        how: &str,
+        now: Timestamp,
+    ) {
+        if !removals.is_empty()
+            && let Some(files) = &self.inner.workspace_files
+        {
+            let _removal = self.inner.project_removal.lock().await;
+            for removal in removals {
+                // The task's records are gone, but unsaved work in its
+                // worktrees is never deleted with them.
+                let SavedRemoval { kept, leftovers } = files.remove_saved(removal).await;
+                for (task, reason) in kept {
+                    tracing::warn!(%task, %reason, how, "kept a removed task's worktrees");
+                    let dir = self
+                        .inner
+                        .workspaces
+                        .as_ref()
+                        .map(|root| root.join("worktrees").join(task.to_string()));
+                    let place =
+                        dir.map_or_else(String::new, |dir| format!(" in {}", dir.display()));
+                    self.notice_kept_worktrees(
+                        task,
+                        &format!(
+                            "Task {task} was {how}, but its worktrees{place} were kept: {reason}. \
+                             Nothing removes them now. Save that work (its branch stays in the \
+                             repository), then delete the folder yourself."
+                        ),
+                        now,
+                    )
+                    .await;
+                }
+                if !leftovers.is_empty() {
+                    tracing::warn!(?removal.tasks, ?leftovers, "leftover workspace files after removing tasks");
+                }
+            }
+        }
     }
 
     async fn prune_tasks_if_due(&self, now: Timestamp) -> Result<(), HubError> {

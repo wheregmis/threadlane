@@ -1814,6 +1814,10 @@ async fn each_lane_kind_is_offered_only_its_tools_and_the_hub_refuses_the_others
             UPDATE_TASK,
             RETRY_TASK,
             CANCEL_TASK,
+            threadlane_hub::STOP_TASK,
+            threadlane_hub::ARCHIVE_TASKS,
+            threadlane_hub::DELETE_TASKS,
+            threadlane_hub::CLEANUP_TASKS,
             LIST_TASKS,
             threadlane_hub::VIEW_ISSUE,
             threadlane_hub::PR_READINESS,
@@ -2323,8 +2327,26 @@ async fn the_lead_updates_lists_and_cancels_tasks_and_a_cancelled_task_runs_no_m
         UPDATE_TASK,
         json!({ "task_id": 1, "title": "x" }),
     )
+    .await
+    .unwrap();
+    // An ended task can still be renamed (#914), but stays ended.
+    assert_eq!(
+        (&late["title"], &late["status"]),
+        (&json!("x"), &json!("cancelled"))
+    );
+    let reopened = call(
+        &hub,
+        &lease,
+        &run,
+        "toolu_7b",
+        UPDATE_TASK,
+        json!({ "task_id": 1, "depends_on": [] }),
+    )
     .await;
-    assert!(matches!(late, Err(ToolError::Failed(_))), "{late:?}");
+    assert!(
+        matches!(reopened, Err(ToolError::Failed(_))),
+        "{reopened:?}"
+    );
     // The docs task waited for the page, which can now never be done: it
     // is cancelled with it, and says why.
     let results = task_results(&hub).await;
@@ -4656,6 +4678,7 @@ async fn project_team_review_followup(child_ends_first: bool) {
                 goal: None,
                 priority: None,
                 repositories: &[],
+                depends_on: None,
                 wake: Some(TaskWake {
                     call_key: "new-review-finding".into(),
                     instruction: "Recheck the final report",
