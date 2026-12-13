@@ -363,7 +363,7 @@ impl Desktop {
             (PendingChange::Update(update), _) => format!("Update on {}", update.worker),
             (PendingChange::Remove { worker, .. }, _) => format!("Remove from {worker}"),
         };
-        let mut can_apply = !busy;
+        let mut can_apply = !busy && !view.change_blocked();
         match change {
             PendingChange::Update(update) => {
                 can_apply &= !update.is_current();

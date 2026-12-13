@@ -175,7 +175,10 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
         "reviewed"
     );
     // The report sent before the answer lists what this import wrote (#907).
-    let report = h.link.reports().pop().expect("a report after the import");
+    let report = h
+        .link
+        .report_before_answer("one")
+        .expect("a report before the answer");
     assert_eq!(report.capabilities["skill_change"], serde_json::json!(true));
     let listed = installed(&report.capabilities).expect("listed");
     assert_eq!(listed.len(), 1);
@@ -216,7 +219,10 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
         "reviewed",
         "another import's skill is left alone"
     );
-    let report = h.link.reports().pop().expect("a report after the update");
+    let report = h
+        .link
+        .report_before_answer("two")
+        .expect("a report before the answer");
     let listed = installed(&report.capabilities).expect("listed");
     assert_eq!(listed[0].source.commit, "b".repeat(40));
 
@@ -242,7 +248,10 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     assert_eq!(outcome.expect("removed")[0].result, SkillResult::Removed);
     assert!(!base.join("skills/fresh").exists());
     assert!(base.join("skills/junit").exists());
-    let report = h.link.reports().pop().expect("a report after the removal");
+    let report = h
+        .link
+        .report_before_answer("four")
+        .expect("a report before the answer");
     assert_eq!(installed(&report.capabilities), Some(Vec::new()));
 
     shutdown.send(()).expect("runner is running");

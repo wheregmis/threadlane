@@ -40,6 +40,15 @@ pub enum PendingChange {
 }
 
 impl PendingChange {
+    /// The worker the change is for.
+    #[must_use]
+    pub fn machine(&self) -> MachineId {
+        match self {
+            Self::Update(update) => update.machine,
+            Self::Remove { machine, .. } => *machine,
+        }
+    }
+
     /// The agents that bind a skill the change replaces or removes, each
     /// with those names.
     #[must_use]
@@ -110,6 +119,17 @@ impl SkillImportView {
             ..Self::open()
         };
         *self = listed;
+    }
+
+    /// Whether the latest listing says the worker of the pending change
+    /// cannot take it now: offline, or too old. The hub refuses it anyway.
+    #[must_use]
+    pub fn change_blocked(&self) -> bool {
+        self.change.as_ref().is_some_and(|change| {
+            self.imports().iter().any(|worker| {
+                worker.machine == change.machine() && worker.state != ImportState::Ready
+            })
+        })
     }
 
     /// The workers that list an import, in the hub's order.
@@ -573,7 +593,7 @@ impl AppState {
     /// revision than the one installed.
     pub fn begin_import_change(&mut self, space: &str) -> Option<ChangeRequest> {
         let view = self.skills.get_mut(space)?.import.as_mut()?;
-        if view.busy.is_some() {
+        if view.busy.is_some() || view.change_blocked() {
             return None;
         }
         let (request, busy) = match view.change.as_ref()? {

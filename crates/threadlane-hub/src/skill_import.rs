@@ -266,8 +266,16 @@ impl HubCore {
                 )));
             }
         }
+        // A worker that takes changes but lists no imports could not read
+        // them: that is not proof the import is gone.
         let found = installed(&worker.capabilities)
-            .unwrap_or_default()
+            .ok_or_else(|| {
+                ApiError::Internal(format!(
+                    "{} could not read which skills it imported; nothing was changed. Try \
+                     again in a minute",
+                    worker.name
+                ))
+            })?
             .into_iter()
             .find(|bundle| bundle.is(name, commit))
             .ok_or_else(|| {
