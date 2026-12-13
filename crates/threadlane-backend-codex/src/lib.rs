@@ -97,7 +97,7 @@ pub struct CodexBackend {
     config: CodexConfig,
     /// Why this Codex refused the imported skills' folder on its last
     /// listing, if it did (#906).
-    refused_imports: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    refused_imports: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl CodexBackend {
@@ -106,7 +106,7 @@ impl CodexBackend {
     pub fn new(config: CodexConfig) -> Self {
         Self {
             config,
-            refused_imports: std::sync::Arc::default(),
+            refused_imports: Arc::default(),
         }
     }
 
