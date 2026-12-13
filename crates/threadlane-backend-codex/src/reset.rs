@@ -14,16 +14,23 @@
 //!    the hub's zone never matters.
 //!
 //! Anything less certain is no reset at all, and the hub's fallback
-//! cooldown applies as before.
+//! cooldown applies as before. So is a reset further away than
+//! [`FURTHEST`]: nothing the hub applies can be cleared early, and a wrong
+//! unit or date must not park Codex on a machine for longer than any plan
+//! window lasts.
 
 use std::path::Path;
 use std::time::Duration;
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, TimeZone};
-use threadlane_core::time::{Clock, SystemClock, Timestamp};
+use threadlane_core::time::{Clock, Timestamp};
 
 use crate::usage;
+
+/// The furthest a reset can be and still be believed: the longest plan
+/// window is a week, and this leaves room for a reset read late in it.
+pub(crate) const FURTHEST: Duration = Duration::from_secs(10 * 86_400);
 
 /// What comes before the time in the message, lower-cased.
 const MARKER: &str = "try again at ";
@@ -43,6 +50,7 @@ pub(crate) async fn confirmed(
     home: Option<&Path>,
     said: &str,
     said_at: Timestamp,
+    clock: &dyn Clock,
 ) -> Option<Timestamp> {
     let usage = usage::body(home).await;
     let zone = TimeZone::try_system();
@@ -55,7 +63,7 @@ pub(crate) async fn confirmed(
         usage.as_deref(),
         said,
         said_at,
-        SystemClock.now(),
+        clock.now(),
         zone.ok().as_ref(),
     )
 }
@@ -80,9 +88,9 @@ fn resolve(
 }
 
 /// The reset `said` states, read on the clock of `zone`, if it states
-/// exactly one and that is after `now`. A time without a date is on the
-/// local day of `said_at`, when Codex wrote it, which near midnight is not
-/// always the day it is read on.
+/// exactly one and that is after `now`, by at most [`FURTHEST`]. A time
+/// without a date is on the local day of `said_at`, when Codex wrote it,
+/// which near midnight is not always the day it is read on.
 ///
 /// Codex drops the seconds, so the reset is taken at the end of the stated
 /// minute: a run started at its beginning could reach the limit again and
@@ -112,7 +120,7 @@ fn stated(said: &str, said_at: Timestamp, now: Timestamp, zone: &TimeZone) -> Op
         }
         reset = Some(instant);
     }
-    reset.filter(|at| *at > now)
+    reset.filter(|at| *at > now && *at <= now + FURTHEST)
 }
 
 /// The local time at the start of `rest`: "3:45 pm." on `today`, or "dec
@@ -220,12 +228,6 @@ mod tests {
                 "2026-12-14T23:39:00Z",
             ),
             ("UTC", "2026-12-09T03:30:00Z", "2026-12-14T15:39:00Z"),
-            // Across a change of clocks: the offset is the reset day's.
-            (
-                "America/New_York",
-                "2026-10-30T12:00:00-04:00",
-                "2026-12-14T20:39:00Z",
-            ),
         ] {
             assert_eq!(
                 stated_now(WEEKLY, at(now), &zone(worker)),
@@ -233,6 +235,15 @@ mod tests {
                 "{worker}"
             );
         }
+        // Across a change of clocks: the offset is the reset day's.
+        assert_eq!(
+            stated_now(
+                "try again at Nov 4th, 2026 3:38 PM.",
+                at("2026-10-28T12:00:00-04:00"),
+                &zone("America/New_York")
+            ),
+            Some(at("2026-11-04T20:39:00Z"))
+        );
     }
 
     #[test]
@@ -309,6 +320,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stated_reset_more_than_ten_days_away_is_not_believed() {
+        let utc = TimeZone::UTC;
+        let now = at("2026-12-09T03:30:00Z");
+        // The end of the stated minute is exactly ten days away.
+        assert_eq!(
+            stated_now("try again at Dec 19th, 2026 3:29 AM.", now, &utc),
+            Some(at("2026-12-19T03:30:00Z"))
+        );
+        // A minute more, and the hub's fallback cooldown applies instead.
+        assert_eq!(
+            stated_now("try again at Dec 19th, 2026 3:30 AM.", now, &utc),
+            None
+        );
+        assert_eq!(
+            stated_now("try again at Dec 9th, 2027 3:30 AM.", now, &utc),
+            None
+        );
+    }
+
+    #[test]
     fn a_time_of_day_is_on_the_day_it_was_said_not_the_day_it_is_read() {
         // Said seconds before local midnight; Codex may take until after it
         // to exit. Read then, the reset is not tomorrow night's.
@@ -358,6 +389,16 @@ mod tests {
             );
         }
         assert_eq!(resolve(None, said, now, now, None), None);
+        // A used-up window resetting further away than any plan window is
+        // not believed either: what Codex said.
+        let far = json!({"rate_limit": {
+            "secondary_window": {"used_percent": 100, "reset_at": secs + 11 * 86_400},
+        }})
+        .to_string();
+        assert_eq!(
+            resolve(Some(&far), said, now, now, Some(&utc)),
+            Some(at("2026-12-09T15:39:00Z"))
+        );
         assert_eq!(
             resolve(
                 Some(&usage(80)),
