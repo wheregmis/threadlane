@@ -1045,7 +1045,7 @@ impl Workspaces for GitWorkspaces {
                     ],
                 )
                 .await?;
-                link_dependencies(&self.worktree(task, repository), &path).await;
+                copy_dependencies(&self.worktree(task, repository), &path).await;
                 tokio::fs::write(&marker, b"").await.map_err(|error| {
                     io_error("marking the review worktree ready", &marker, &error)
                 })?;
@@ -1623,11 +1623,26 @@ async fn remove_worktree_set(
     remove_dir(dir).await
 }
 
-/// Links the ignored directories of the task's own worktree (installed
-/// dependencies and build caches such as `node_modules` or `target`) into a
-/// review checkout, so the Reviewer can rerun the build and tests the
-/// submitter set up. Best effort: a checkout without them is still reviewable.
-async fn link_dependencies(source: &Path, review: &Path) {
+/// How long one copy-on-write copy of an ignored directory may take before
+/// the review checkout goes without it.
+const COPY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// Gives a review checkout its own copies of the ignored directories of the
+/// task's worktree (installed dependencies and build outputs such as
+/// `node_modules` or `dist`), so the Reviewer can rerun the submitter's
+/// build and tests without writing into the submitter's worktree or
+/// resolving paths outside the checkout (#933).
+///
+/// Nothing is linked. Each real directory is copied copy-on-write only
+/// (`clonefile` on macOS, reflinks on Linux), so the copy is quick and costs
+/// no disk until either side changes it. Where the file system can't clone,
+/// or the copy runs out of time, the directory is left out and the Reviewer
+/// installs or builds it afresh. An ignored entry that is itself a symlink,
+/// such as the `target` link Mr. Boxington (`mbx`) manages, is left out
+/// too: the tool that owns it makes the review checkout its own on the
+/// first build, so the submitter's build cache is never shared. Best
+/// effort: a checkout without them is still reviewable.
+async fn copy_dependencies(source: &Path, review: &Path) {
     let Ok(ignored) = git(
         Some(source),
         [
@@ -1644,18 +1659,57 @@ async fn link_dependencies(source: &Path, review: &Path) {
         return;
     };
     for entry in ignored.split('\0').map(|entry| entry.trim_end_matches('/')) {
+        if entry.is_empty() {
+            continue;
+        }
         let (from, to) = (source.join(entry), review.join(entry));
-        // shortcut: symlinks are Unix-only; Windows reviewers get no dependencies.
-        #[cfg(unix)]
-        if !entry.is_empty()
-            && from.is_dir()
+        let is_real_dir = tokio::fs::symlink_metadata(&from)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        if is_real_dir
             && to.parent().is_some_and(Path::is_dir)
             && tokio::fs::symlink_metadata(&to).await.is_err()
         {
-            let _ = tokio::fs::symlink(&from, &to).await;
+            clone_dir(&from, &to).await;
         }
-        #[cfg(not(unix))]
-        let _ = (from, to);
+    }
+}
+
+/// Copies `from` to `to` copy-on-write, or leaves `to` absent. The copy is
+/// made under a hidden name first, so a failed or timed-out copy leaves no
+/// partial directory behind.
+async fn clone_dir(from: &Path, to: &Path) {
+    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+        return;
+    };
+    let mut staged_name = OsString::from(".");
+    staged_name.push(name);
+    staged_name.push(".threadlane-copy");
+    let staged = parent.join(staged_name);
+    if remove_dir(&staged).await.is_err() {
+        return;
+    }
+    // `cp -R` copies symlinks inside the directory as symlinks.
+    let flags: &[&str] = if cfg!(target_os = "macos") {
+        // `-c` clones with clonefile(2) and fails where it can't.
+        &["-c", "-R"]
+    } else if cfg!(target_os = "linux") {
+        &["-R", "--reflink=always"]
+    } else {
+        return;
+    };
+    let mut args: Vec<OsString> = flags.iter().map(OsString::from).collect();
+    args.extend([
+        OsString::from("--"),
+        from.as_os_str().to_owned(),
+        staged.as_os_str().to_owned(),
+    ]);
+    let mut command = Command::new("cp");
+    command.args(&args);
+    let copied = run(command, "cp", &args, COPY_TIMEOUT).await.is_ok()
+        && tokio::fs::rename(&staged, to).await.is_ok();
+    if !copied {
+        let _ = remove_dir(&staged).await;
     }
 }
 
