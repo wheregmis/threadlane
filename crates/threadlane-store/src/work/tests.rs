@@ -902,14 +902,19 @@ async fn the_backfill_trusts_only_a_retained_first_version_of_a_never_deleted_fi
        INSERT INTO memory_files(path,version,content,written_by_run,written_at) VALUES
          ('projects/1/notes/reports/kept.md',2,'v2',2,10),
          ('projects/1/notes/reports/pruned.md',3,'v3',1,10),
-         ('projects/1/notes/reports/recreated.md',3,'v3',2,10);
-       INSERT INTO memory_versions(path,version,content,deleted,written_by_run,written_at) VALUES
-         ('projects/1/notes/reports/kept.md',1,'v1',0,1,0),
-         ('projects/1/notes/reports/kept.md',2,'v2',0,2,10),
-         ('projects/1/notes/reports/pruned.md',3,'v3',0,1,10),
-         ('projects/1/notes/reports/recreated.md',1,'v1',0,1,0),
-         ('projects/1/notes/reports/recreated.md',2,'',1,1,5),
-         ('projects/1/notes/reports/recreated.md',3,'v3',0,2,10);
+         ('projects/1/notes/reports/recreated.md',3,'v3',2,10),
+         ('projects/1/notes/reports/renamed.md',1,'v1',2,10);
+       INSERT INTO memory_versions(path,version,content,deleted,written_by_run,written_at,written_by_call) VALUES
+         ('projects/1/notes/reports/kept.md',1,'v1',0,1,0,'a1'),
+         ('projects/1/notes/reports/kept.md',2,'v2',0,2,10,'b1'),
+         ('projects/1/notes/reports/pruned.md',3,'v3',0,1,10,'a2'),
+         ('projects/1/notes/reports/recreated.md',1,'v1',0,1,0,'a3'),
+         ('projects/1/notes/reports/recreated.md',2,'',1,1,5,'a4'),
+         ('projects/1/notes/reports/recreated.md',3,'v3',0,2,10,'b2'),
+         -- Task 2 renamed the report of task 1 (call b3).
+         ('projects/1/notes/reports/original.md',1,'v1',0,1,0,'a5'),
+         ('projects/1/notes/reports/original.md',2,'',1,2,10,'b3'),
+         ('projects/1/notes/reports/renamed.md',1,'v1',0,2,10,'b3');
        UPDATE memory_files SET published_by_task = NULL;
     "#).await.unwrap();
     tx.conn()
