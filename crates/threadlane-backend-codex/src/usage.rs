@@ -93,7 +93,8 @@ fn parse(body: &str, now_secs: i64) -> Vec<UsageWindow> {
 /// reached: the reset of the window that is used up, or the later one when
 /// both are. `None` when no window is used up (the limit reached is another
 /// one, such as a single model's), or when a used-up window names no reset
-/// or one that has passed, so the read does not settle it.
+/// or one that has passed or is more than [`crate::reset::FURTHEST`] away,
+/// so the read does not settle it.
 pub(crate) fn exhausted_until(body: &str, now_secs: i64) -> Option<Timestamp> {
     let now = Timestamp::from_millis(now_secs.saturating_mul(1000));
     let mut until = None;
@@ -102,7 +103,9 @@ pub(crate) fn exhausted_until(body: &str, now_secs: i64) -> Option<Timestamp> {
         .into_iter()
         .filter(|window| window.used >= 100.0)
     {
-        let resets_at = window.resets_at.filter(|at| *at > now)?;
+        let resets_at = window
+            .resets_at
+            .filter(|at| *at > now && *at <= now + crate::reset::FURTHEST)?;
         until = until.max(Some(resets_at));
     }
     until
@@ -230,6 +233,24 @@ mod tests {
             json!({"used_percent": 100, "reset_at": 900}),
         );
         assert_eq!(exhausted_until(&stale, 1_000), None);
+        // Ten days away at most: further is no plan window, so not believed.
+        let ten_days = 10 * 86_400;
+        let within = usage(
+            json!({"used_percent": 20, "reset_at": 2_000}),
+            json!({"used_percent": 100, "reset_at": 1_000 + ten_days}),
+        );
+        assert_eq!(exhausted_until(&within, 1_000), at(1_000 + ten_days));
+        let beyond = usage(
+            json!({"used_percent": 20, "reset_at": 2_000}),
+            json!({"used_percent": 100, "reset_at": 1_000 + ten_days + 1}),
+        );
+        assert_eq!(exhausted_until(&beyond, 1_000), None);
+        // A wrong unit puts it years away.
+        let millis = usage(
+            json!({"used_percent": 100, "reset_at": 500_000_000}),
+            json!({"used_percent": 40, "reset_at": 2_000}),
+        );
+        assert_eq!(exhausted_until(&millis, 1_000), None);
         assert_eq!(exhausted_until("not json", 1_000), None);
         assert_eq!(
             exhausted_until(&json!({"rate_limit": null}).to_string(), 1_000),
