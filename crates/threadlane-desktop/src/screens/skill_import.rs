@@ -100,8 +100,10 @@ impl Desktop {
                     .map_err(|error| describe(&error));
                 (space, result)
             },
-            move |this, (space, result), _| {
-                this.state.apply_imported_listing(&space, pane, result);
+            move |this, (space, result), cx| {
+                if this.state.apply_imported_listing(&space, pane, result) {
+                    this.load_imported_skills(space, cx);
+                }
             },
             cx,
         );

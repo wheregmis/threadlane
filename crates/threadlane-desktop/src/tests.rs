@@ -12921,7 +12921,12 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
         .imported_skills(Some("work"))
         .await
         .map_err(|error| describe(&error));
-    state.apply_imported_listing("work", pane, listed);
+    assert!(
+        state.apply_imported_listing("work", pane, listed.clone()),
+        "a listing asked for meanwhile is read next"
+    );
+    let pane = state.begin_imported_listing("work").unwrap();
+    assert!(!state.apply_imported_listing("work", pane, listed));
     let view = state.skill_import("work").unwrap();
     let workers: Vec<&str> = view.imports().iter().map(|w| w.name.as_str()).collect();
     assert_eq!(

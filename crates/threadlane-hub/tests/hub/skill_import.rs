@@ -557,6 +557,13 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
         matches!(&stale, ApiError::NotFound(why) if why.contains("no longer installed")),
         "{stale}"
     );
+    let odd = OrgRequest::RemoveSkillBundle {
+        machine: me,
+        name: "testing".into(),
+        commit: "é".repeat(20),
+    };
+    let stale = changed(&hub, odd).await.unwrap_err();
+    assert!(stale.to_string().contains("éééééééééééé is no"), "{stale}");
     let stale = preview_update(&hub, me, 'z').await.unwrap_err();
     assert!(stale.to_string().contains("no longer installed"), "{stale}");
     // A review this hub does not keep.

@@ -45,9 +45,20 @@ pub(crate) fn install(
     let cleared = remove(&staging);
     let outcome = written.map_err(failed)?;
     cleared.map_err(failed)?;
+    // An identical skill no import owns, that this same import's record
+    // lists, was written by an earlier attempt whose inventory could not be
+    // saved. One the user made is never claimed.
+    let recorded = recorded_skills(base, bundle);
     let installed: Vec<String> = outcome
         .iter()
-        .filter(|skill| skill.result == SkillResult::Installed)
+        .filter(|skill| match skill.result {
+            SkillResult::Installed => true,
+            SkillResult::Unchanged => {
+                recorded.contains(&skill.name)
+                    && !kept.iter().any(|entry| entry.skills.contains(&skill.name))
+            }
+            _ => false,
+        })
         .map(|skill| skill.name.clone())
         .collect();
     if !installed.is_empty() {
@@ -87,7 +98,7 @@ fn stale(name: &str, commit: &str) -> String {
     format!(
         "{name} at commit {} is no longer installed on this worker; it was updated or removed \
          since. Refresh the list and review again. Nothing was changed",
-        &commit[..commit.len().min(12)]
+        commit.chars().take(12).collect::<String>()
     )
 }
 
@@ -202,8 +213,7 @@ pub(crate) fn update(
         });
     let _ = remove(&staging);
     if let Err(error) = swapped {
-        swap.undo(&root);
-        return Err(failed(error));
+        return Err(swap.undo(&root, &error, "update"));
     }
     swap.finish();
     // The skills are in place; the license beside them is secondary.
@@ -230,8 +240,7 @@ pub(crate) fn uninstall(base: &Path, name: &str, commit: &str) -> ImportOutcome 
         .take(&root, &old.skills)
         .and_then(|()| save(base, &kept));
     if let Err(error) = removed {
-        swap.undo(&root);
-        return Err(failed(error));
+        return Err(swap.undo(&root, &error, "removal"));
     }
     swap.finish();
     let _ = remove(&record_dir(base, name, commit));
@@ -265,9 +274,8 @@ struct Swap {
 
 impl Swap {
     fn new(base: &Path, aside: &str) -> io::Result<Self> {
+        recover(base)?;
         let aside = base.join(aside);
-        // Only an interrupted change leaves one behind.
-        remove(&aside)?;
         fs::create_dir_all(&aside)?;
         Ok(Self {
             aside,
@@ -297,15 +305,27 @@ impl Swap {
         Ok(())
     }
 
-    /// Puts back what was there before.
-    fn undo(self, root: &Path) {
+    /// Puts back what was there before, after `error` stopped the `what`,
+    /// and says why it stopped. A skill that cannot be put back stays
+    /// aside, and the answer says where.
+    fn undo(self, root: &Path, error: &io::Error, what: &str) -> String {
+        let mut restored = true;
         for name in &self.put {
-            let _ = fs::remove_dir_all(root.join(name));
+            restored &= remove(&root.join(name)).is_ok();
         }
         for name in &self.taken {
-            let _ = fs::rename(self.aside.join(name), root.join(name));
+            restored &= fs::rename(self.aside.join(name), root.join(name)).is_ok();
         }
-        let _ = remove(&self.aside);
+        if restored {
+            let _ = remove(&self.aside);
+            format!("the {what} failed and changed nothing: {error}")
+        } else {
+            format!(
+                "the {what} failed ({error}), and some installed skills could not be put \
+                 back; they are kept in {}",
+                self.aside.display()
+            )
+        }
     }
 
     fn finish(self) {
@@ -313,11 +333,42 @@ impl Swap {
     }
 }
 
+/// Finishes what an interrupted update or removal left under `base`. A
+/// skill it moved aside and never replaced goes back. Anything else aside is
+/// kept under a new name, never deleted, since which revision was meant
+/// cannot be told.
+fn recover(base: &Path) -> io::Result<()> {
+    let root = skills_root(base);
+    for aside in [base.join("replaced"), base.join("removing")] {
+        if !exists(&aside)? {
+            continue;
+        }
+        for entry in fs::read_dir(&aside)? {
+            let entry = entry?;
+            let target = root.join(entry.file_name());
+            if !exists(&target)? {
+                fs::create_dir_all(&root)?;
+                fs::rename(entry.path(), target)?;
+            }
+        }
+        if fs::read_dir(&aside)?.next().is_some() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            fs::rename(&aside, aside.with_extension(format!("interrupted-{nanos}")))?;
+        } else {
+            remove(&aside)?;
+        }
+    }
+    Ok(())
+}
+
 /// Which import wrote which skill under `base`, for the machine report
 /// (#907). A skill whose directory is gone, deleted by hand, is left out.
 /// Imports from before #907 have no inventory; it is rebuilt from their
 /// records, the first import to name a skill having written it.
 pub(crate) fn inventory(base: &Path) -> io::Result<Vec<InstalledBundle>> {
+    recover(base)?;
     let mut kept: Vec<InstalledBundle> = match fs::read(base.join(INVENTORY)) {
         Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => from_records(base)?,
@@ -369,9 +420,21 @@ fn save(base: &Path, kept: &[InstalledBundle]) -> io::Result<()> {
     fs::rename(draft, base.join(INVENTORY))
 }
 
+/// The skills the record of `bundle`'s own import names, if one was kept.
+fn recorded_skills(base: &Path, bundle: &SkillBundle) -> Vec<String> {
+    fs::read(record_dir(base, &bundle.name, &bundle.source.commit).join("source.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<InstalledBundle>(&data).ok())
+        .filter(|record| record.source == bundle.source)
+        .map(|record| record.skills)
+        .unwrap_or_default()
+}
+
 fn record_dir(base: &Path, name: &str, commit: &str) -> PathBuf {
-    base.join("bundles")
-        .join(format!("{name}-{}", &commit[..commit.len().min(12)]))
+    base.join("bundles").join(format!(
+        "{name}-{}",
+        commit.chars().take(12).collect::<String>()
+    ))
 }
 
 fn write(
@@ -463,6 +526,16 @@ fn same(dir: &Path, skill: &BundleSkill) -> io::Result<bool> {
         return Ok(false);
     }
     for file in &skill.files {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            match fs::metadata(dir.join(&file.path)) {
+                Ok(meta) if (meta.permissions().mode() & 0o111 != 0) != file.executable => {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
         match fs::read(dir.join(&file.path)) {
             Ok(data) if data == *file.data => {}
             Ok(_) => return Ok(false),
@@ -849,5 +922,89 @@ mod tests {
         uninstall(base, "testing", &"a".repeat(40)).unwrap();
         assert!(!base.join("skills/junit").exists());
         assert!(inventory(base).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_change_is_put_back_before_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        install(
+            base,
+            &at('a', vec![skill("junit", &[("SKILL.md", "old", false)])]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        // Stopped after moving the skill aside, before anything replaced it.
+        fs::create_dir(base.join("replaced")).unwrap();
+        fs::rename(base.join("skills/junit"), base.join("replaced/junit")).unwrap();
+        let kept = inventory(base).unwrap();
+        assert_eq!(kept[0].skills, ["junit"], "put back, not lost");
+        assert_eq!(read(base, "junit/SKILL.md"), "old");
+        assert!(!base.join("replaced").exists());
+        // A backup whose skill was already replaced is kept, not deleted.
+        fs::create_dir_all(base.join("removing/junit")).unwrap();
+        fs::write(base.join("removing/junit/SKILL.md"), "backup").unwrap();
+        uninstall(base, "testing", &"a".repeat(40)).unwrap();
+        let kept_aside = fs::read_dir(base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("removing.interrupted-")
+            });
+        assert!(kept_aside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_change_alone_is_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        install(
+            base,
+            &at(
+                'a',
+                vec![skill(
+                    "junit",
+                    &[("SKILL.md", "x", false), ("run.sh", "y", false)],
+                )],
+            ),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let newer = at(
+            'b',
+            vec![skill(
+                "junit",
+                &[("SKILL.md", "x", false), ("run.sh", "y", true)],
+            )],
+        );
+        let outcome = update(base, "testing", &"a".repeat(40), &newer, &BTreeMap::new()).unwrap();
+        assert_eq!(outcome[0].result, SkillResult::Updated);
+    }
+
+    #[test]
+    fn an_import_whose_inventory_was_not_saved_is_claimed_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let reviewed = at('a', vec![skill("junit", &[("SKILL.md", "x", false)])]);
+        fs::create_dir_all(base.join("installed.json.draft")).unwrap();
+        assert!(install(base, &reviewed, &BTreeMap::new()).is_err());
+        fs::remove_dir(base.join("installed.json.draft")).unwrap();
+        assert_eq!(
+            results(install(base, &reviewed, &BTreeMap::new())),
+            [SkillResult::Unchanged]
+        );
+        assert_eq!(inventory(base).unwrap()[0].skills, ["junit"]);
+        // An identical skill another import owns stays that import's.
+        let twin = SkillBundle {
+            name: "twin".into(),
+            ..at('d', vec![skill("junit", &[("SKILL.md", "x", false)])])
+        };
+        install(base, &twin, &BTreeMap::new()).unwrap();
+        let kept = inventory(base).unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
     }
 }

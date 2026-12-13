@@ -404,8 +404,9 @@ fn change_state(machine: &Machine) -> ImportState {
     )
 }
 
-fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(12)]
+/// The first 12 characters of `commit`, which a client may send as any text.
+fn short(commit: &str) -> String {
+    commit.chars().take(12).collect()
 }
 
 /// Where the owner pointed, before its commit is known.
@@ -484,7 +485,10 @@ async fn resolve(github: &Arc<dyn GithubSource>, pointer: Pointer) -> Result<Bun
         if let Some(commit) = found.as_ref().and_then(|found| found["sha"].as_str()) {
             // A link to a commit follows the default branch when updated.
             let named = rest[..split].join("/");
-            let reference = (split > 0 && !commit.starts_with(&named)).then_some(named);
+            let is_commit = named.len() >= 7
+                && named.bytes().all(|b| b.is_ascii_hexdigit())
+                && commit.starts_with(&named.to_ascii_lowercase());
+            let reference = (split > 0 && !is_commit).then_some(named);
             return Ok(BundleSource {
                 path: rest[split..].join("/"),
                 commit: commit.to_owned(),

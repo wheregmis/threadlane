@@ -69,6 +69,9 @@ pub struct SkillImportView {
     pane: u64,
     /// Whether the listing is being read.
     pub listing: bool,
+    /// Whether another listing was asked for while one was being read, so
+    /// it runs once that one ends: a change may have finished in between.
+    relist: bool,
     /// What Threadlane imported on the space's workers (#907).
     pub imported: Option<ImportedSkills>,
     pub listing_error: Option<String>,
@@ -89,6 +92,7 @@ impl SkillImportView {
             outcome: None,
             pane: token,
             listing: false,
+            relist: false,
             imported: None,
             listing_error: None,
             change: None,
@@ -100,6 +104,7 @@ impl SkillImportView {
         let listed = Self {
             pane: self.pane,
             listing: self.listing,
+            relist: self.relist,
             imported: self.imported.take(),
             listing_error: self.listing_error.take(),
             ..Self::open()
@@ -153,8 +158,8 @@ pub struct UpdateReviewRequest {
 
 /// The first 12 characters of a commit.
 #[must_use]
-pub fn short_commit(commit: &str) -> &str {
-    &commit[..commit.len().min(12)]
+pub fn short_commit(commit: &str) -> String {
+    commit.chars().take(12).collect()
 }
 
 /// Where an import came from and what it follows, for the list.
@@ -443,27 +448,31 @@ impl AppState {
     pub fn begin_imported_listing(&mut self, space: &str) -> Option<u64> {
         let view = self.skills.get_mut(space)?.import.as_mut()?;
         if view.listing {
+            view.relist = true;
             return None;
         }
         view.listing = true;
         Some(view.pane)
     }
 
+    /// Shows a listing. Returns whether another was asked for meanwhile and
+    /// should be read now.
     pub fn apply_imported_listing(
         &mut self,
         space: &str,
         pane: u64,
         result: Result<ImportedSkills, String>,
-    ) {
+    ) -> bool {
         let Some(view) = self
             .skills
             .get_mut(space)
             .and_then(|view| view.import.as_mut())
             .filter(|view| view.pane == pane)
         else {
-            return;
+            return false;
         };
         view.listing = false;
+        let again = std::mem::take(&mut view.relist);
         match result {
             Ok(imported) => {
                 view.imported = Some(imported);
@@ -471,6 +480,7 @@ impl AppState {
             }
             Err(why) => view.listing_error = Some(why),
         }
+        again
     }
 
     /// Starts reading the import `name` at `commit` on `machine` again, for
