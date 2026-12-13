@@ -3320,6 +3320,48 @@ async fn a_failed_task_cancels_what_waits_for_it_transitively_with_one_result_ea
 }
 
 #[tokio::test]
+async fn a_failed_run_keeps_a_sanitized_category_and_never_the_secret_in_its_text() {
+    const SECRET: &str = "sk-ant-api03-SYNTHETIC0123456789";
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let flaky = hub
+        .create_task(None, &new_task(&general, agent, "flaky", vec![]))
+        .await
+        .unwrap();
+    let lease = hub
+        .grant_lease(flaky.lane_id, a, T0, LEASE_TTL)
+        .await
+        .unwrap()
+        .expect("free");
+    let events = hub.pending_events(flaky.lane_id).await.unwrap();
+    let run = hub
+        .start_run(&lease, &new_run(events.iter().map(|e| e.id).collect(), T0))
+        .await
+        .unwrap();
+    assert_eq!(run.failure, None);
+    let error = format!("API Error: 429 rate limited; x-api-key: {SECRET}");
+    hub.fail_run(&lease, run.id, &error, retry(true, 1), T0)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+
+    // The run record keeps the category with the run, and the dead task's
+    // result names it, with nothing of the backend's text.
+    let runs = hub.lane_runs(flaky.lane_id).await.unwrap();
+    let failure = runs[0].failure.expect("a failed run has a category");
+    assert_eq!(failure.category, FailureCategory::RateLimit);
+    assert!(failure.retry_safe);
+    let failed = task(&hub, flaky.id).await;
+    assert_eq!(failed.status, TaskStatus::Failed);
+    let result = failed.result.expect("a result");
+    assert_eq!(result["failure_category"], "rate_limit", "{result}");
+    assert_eq!(result["retry_safe"], true, "{result}");
+    assert!(!result.to_string().contains(SECRET), "{result}");
+}
+
+#[tokio::test]
 async fn a_configuration_failure_records_its_setup_and_blocks_what_waits_for_it() {
     let hub = hub().await;
     let general = hub.general_project().await.unwrap();
@@ -3372,6 +3414,8 @@ async fn a_configuration_failure_records_its_setup_and_blocks_what_waits_for_it(
     assert_eq!(result["error"], "model is not supported");
     assert_eq!(result["backend"], "codex");
     assert_eq!(result["model"], "gpt-x");
+    assert_eq!(result["failure_category"], "configuration");
+    assert_eq!(result["retry_safe"], false);
     assert_eq!(
         hub.configuration_failures(general.id)
             .await

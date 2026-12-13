@@ -878,6 +878,9 @@ impl Desktop {
         if let Some(ended) = &lines.ended {
             line = line.child(meta(ended.clone(), cx));
         }
+        if let Some(cause) = &lines.cause {
+            line = line.child(meta(cause.clone(), cx));
+        }
         if let Some(error) = &lines.error {
             line = line.child(
                 div()
@@ -1387,6 +1390,9 @@ struct RunLines {
     origin: String,
     /// `Ended Mon Dec 07 09:02 EST · sent`: when it ended and how.
     ended: Option<String>,
+    /// `Cause: rate limited by the provider · safe to retry` for a run that
+    /// ended without committing (#934).
+    cause: Option<String>,
     /// `Error: …` for a run that failed or an occurrence that never ran.
     error: Option<String>,
 }
@@ -1429,6 +1435,7 @@ impl RunLines {
             heading,
             origin: origin.join(" · "),
             ended,
+            cause: row.failure.map(failure_line),
             error,
         }
     }
@@ -1439,6 +1446,7 @@ impl RunLines {
             Some(&self.heading),
             Some(&self.origin),
             self.ended.as_ref(),
+            self.cause.as_ref(),
             self.error.as_ref(),
         ]
         .into_iter()
@@ -1447,6 +1455,16 @@ impl RunLines {
         .collect::<Vec<_>>()
         .join(". ")
     }
+}
+
+/// A run's sanitized failure category and retry-safe flag (#934) in one line.
+pub(crate) fn failure_line(class: threadlane_core::model::RunFailureClass) -> String {
+    let retry = if class.retry_safe {
+        "safe to retry"
+    } else {
+        "retrying unchanged may not help"
+    };
+    format!("Cause: {} · {retry}", class.category.label())
 }
 
 /// Switches the usage breakdown to compact stacked rows when the content area
@@ -1568,6 +1586,7 @@ mod run_tests {
     use threadlane_client::{ClientCore, ClientDirs};
     use threadlane_core::client::OverviewReply;
     use threadlane_core::ids::{LaneId, RunId, TaskId, TimerId};
+    use threadlane_core::model::{FailureCategory, RunFailureClass};
     use threadlane_core::time::Timestamp;
     use threadlane_core::work::{RoutineRun, RunCursor};
     use threadlane_desktop::AppState;
@@ -1595,6 +1614,10 @@ mod run_tests {
             status: "failed".into(),
             outcome: None,
             error: Some("  codex exited with code 1: rate limited \n".into()),
+            failure: Some(RunFailureClass {
+                category: FailureCategory::RateLimit,
+                retry_safe: true,
+            }),
             note: None,
         }
     }
@@ -1613,6 +1636,27 @@ mod run_tests {
             failed.error.as_deref(),
             Some("Error: codex exited with code 1: rate limited")
         );
+        assert_eq!(
+            failed.cause.as_deref(),
+            Some("Cause: rate limited by the provider · safe to retry")
+        );
+        assert!(failed.summary().contains("Cause: rate limited"));
+        let crashed = RunLines::of(
+            &RoutineRun {
+                failure: Some(RunFailureClass {
+                    category: FailureCategory::AgentCrash,
+                    retry_safe: false,
+                }),
+                ..failed_run()
+            },
+            at,
+        );
+        assert_eq!(
+            crashed.cause.as_deref(),
+            Some(
+                "Cause: agent crashed or ended without a result · retrying unchanged may not help"
+            )
+        );
 
         let sent = RunLines::of(
             &RoutineRun {
@@ -1620,6 +1664,7 @@ mod run_tests {
                 status: "committed".into(),
                 outcome: Some("sent".into()),
                 error: None,
+                failure: None,
                 task: Some(TaskId(7)),
                 ..failed_run()
             },
@@ -1628,6 +1673,7 @@ mod run_tests {
         assert_eq!(sent.origin, "Run once by owner · Routine #4 · Run 12");
         assert_eq!(sent.ended.as_deref(), Some("Ended t2 · sent"));
         assert_eq!(sent.error, None);
+        assert_eq!(sent.cause, None);
 
         let lead = RunLines::of(
             &RoutineRun {

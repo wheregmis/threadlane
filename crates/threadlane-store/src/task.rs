@@ -11,8 +11,8 @@ use threadlane_core::ids::{
 };
 use threadlane_core::memory::progress_path;
 use threadlane_core::model::{
-    BackendKind, EventKind, Inserted, LaneKind, Lease, NewEvent, NewTask, Run, RunStatus,
-    SessionStatus, Task, TaskOrigin, TaskStatus, Trust,
+    BackendKind, EventKind, Inserted, LaneKind, Lease, NewEvent, NewTask, Run, RunFailureClass,
+    RunStatus, SessionStatus, Task, TaskOrigin, TaskStatus, Trust,
 };
 use threadlane_core::store::{StoreError, StoreResult, TaskStore, TaskUpdate};
 use threadlane_core::time::Timestamp;
@@ -1270,13 +1270,15 @@ async fn left_unwoken(conn: &Connection, lane_id: LaneId) -> StoreResult<bool> {
 /// its events died.
 ///
 /// [`SessionStore::fail_run`]: threadlane_core::store::SessionStore::fail_run
-/// `configuration` is the run, when its backend refused the agent's setup:
+/// `class` is the run's sanitized failure category (#934). `configuration`
+/// is the run, when its backend refused the agent's setup:
 /// a task that dies of it records a configuration failure as its result.
 pub(crate) async fn on_run_failed(
     conn: &Connection,
     lane_id: LaneId,
     died: bool,
     error: &str,
+    class: RunFailureClass,
     configuration: Option<&Run>,
     now: Timestamp,
 ) -> StoreResult<()> {
@@ -1345,37 +1347,35 @@ pub(crate) async fn on_run_failed(
         return Ok(());
     }
     if died {
-        let task = match configuration {
-            Some(run) => {
-                let result = json!({
-                    "configuration_failure": true,
-                    "error": error,
-                    "agent_id": run.agent_id,
-                    "backend": run.backend,
-                    "model": run.model,
-                });
-                exec(
-                    conn,
-                    "UPDATE tasks SET result = ?1 WHERE id = ?2",
-                    params![json_text(&result)?, task.id.get()],
-                )
-                .await?;
-                existing_task(conn, task.id).await?
-            }
+        let mut result = match configuration {
+            Some(run) => json!({
+                "configuration_failure": true,
+                "error": error,
+                "agent_id": run.agent_id,
+                "backend": run.backend,
+                "model": run.model,
+            }),
             // A setup that cannot work is kept on the task, so its record
             // says where it failed and why (#900).
             None if error.starts_with(SETUP_FAILED_ERROR) => {
-                let result = json!({ "setup_failure": true, "error": error });
-                exec(
-                    conn,
-                    "UPDATE tasks SET result = ?1 WHERE id = ?2",
-                    params![json_text(&result)?, task.id.get()],
-                )
-                .await?;
-                existing_task(conn, task.id).await?
+                json!({ "setup_failure": true, "error": error })
             }
-            None => task,
+            None => match &task.result {
+                Some(Json::Object(result)) => Json::Object(result.clone()),
+                _ => json!({}),
+            },
         };
+        // The sanitized cause of the run that killed it, never the backend's
+        // text, so the lead can choose a recovery (#934).
+        result["failure_category"] = json!(class.category);
+        result["retry_safe"] = json!(class.retry_safe);
+        exec(
+            conn,
+            "UPDATE tasks SET result = ?1 WHERE id = ?2",
+            params![json_text(&result)?, task.id.get()],
+        )
+        .await?;
+        let task = existing_task(conn, task.id).await?;
         end_task(conn, &task, TaskStatus::Failed, Some(error), now).await
     } else if wait_on_decision(conn, &task).await? {
         Ok(())

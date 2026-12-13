@@ -1994,6 +1994,13 @@ async fn sessions_give_the_reason_each_failed_or_abandoned_run_ended() {
     assert_eq!(gone["end_code"], "lease_host_stopped");
     assert_eq!(gone["agent"], name.as_str());
     assert_eq!(run(missing)["end_code"], "backend_not_installed");
+    // The sanitized cause (#934): a fixed category, never the backend's text.
+    assert_eq!(listed["failure_category"], "unknown", "{listed}");
+    assert_eq!(listed["retry_safe"], false, "{listed}");
+    assert_eq!(gone["failure_category"], "host_lost", "{gone}");
+    assert_eq!(gone["retry_safe"], true, "{gone}");
+    assert_eq!(run(missing)["failure_category"], "configuration");
+    assert_eq!(run(missing)["retry_safe"], false);
     let committed = page["runs"]
         .as_array()
         .unwrap()
@@ -2001,6 +2008,7 @@ async fn sessions_give_the_reason_each_failed_or_abandoned_run_ended() {
         .find(|r| r["status"] == "committed")
         .expect("a committed run");
     assert!(committed.get("end_reason").is_none(), "{committed}");
+    assert!(committed.get("failure_category").is_none(), "{committed}");
     assert!(committed.get("agent").is_none(), "{committed}");
 
     let detail = |offset: usize| {

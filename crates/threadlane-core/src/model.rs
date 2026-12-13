@@ -766,6 +766,137 @@ pub struct Run {
     /// The trace of the oldest event that triggered this run.
     #[serde(default)]
     pub trace_id: String,
+    /// Why a run that ended without committing ended, as a fixed category
+    /// and whether retrying it unchanged is expected to work (#934). `None`
+    /// for an active or committed run, and from hubs before #934.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunFailureClass>,
+}
+
+/// The sanitized cause of a run that ended without committing (#934): one of
+/// a fixed set of categories, never text copied from a backend, so it can be
+/// shown to any agent without leaking credentials or private content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    /// The provider throttled requests (HTTP 429, "rate limit").
+    RateLimit,
+    /// The model account reached its usage limit; it waits for the reset.
+    UsageLimit,
+    /// The provider's service was down or overloaded (HTTP 5xx, 529).
+    BackendOutage,
+    /// A connection failed or timed out on the way to the provider or hub.
+    Network,
+    /// The backend was not logged in or its credentials were refused.
+    Authentication,
+    /// The agent process crashed or ended without a result.
+    AgentCrash,
+    /// The run hit its wall-time or turn limit.
+    TurnOrTimeLimit,
+    /// The agent's setup was refused or is missing, such as its model or
+    /// backend executable.
+    Configuration,
+    /// The run's workspace could not be set up (#900).
+    Setup,
+    /// The backend no longer had the native session; retried in a new one.
+    SessionMissing,
+    /// The run's host went away or gave up its lease.
+    HostLost,
+    /// The user stopped the run.
+    Stopped,
+    /// None of the above could be recognised. Also any category a newer hub
+    /// sends that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl FailureCategory {
+    /// Every category, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::RateLimit,
+        Self::UsageLimit,
+        Self::BackendOutage,
+        Self::Network,
+        Self::Authentication,
+        Self::AgentCrash,
+        Self::TurnOrTimeLimit,
+        Self::Configuration,
+        Self::Setup,
+        Self::SessionMissing,
+        Self::HostLost,
+        Self::Stopped,
+        Self::Unknown,
+    ];
+
+    /// The value stored in the database and used on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::UsageLimit => "usage_limit",
+            Self::BackendOutage => "backend_outage",
+            Self::Network => "network",
+            Self::Authentication => "authentication",
+            Self::AgentCrash => "agent_crash",
+            Self::TurnOrTimeLimit => "turn_or_time_limit",
+            Self::Configuration => "configuration",
+            Self::Setup => "setup",
+            Self::SessionMissing => "session_missing",
+            Self::HostLost => "host_lost",
+            Self::Stopped => "stopped",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// A short phrase for people, such as "network error".
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate limited by the provider",
+            Self::UsageLimit => "account usage limit reached",
+            Self::BackendOutage => "provider outage or overload",
+            Self::Network => "network error",
+            Self::Authentication => "authentication failed",
+            Self::AgentCrash => "agent crashed or ended without a result",
+            Self::TurnOrTimeLimit => "turn or time limit reached",
+            Self::Configuration => "agent setup refused or missing",
+            Self::Setup => "workspace setup failed",
+            Self::SessionMissing => "backend session missing",
+            Self::HostLost => "host lost or released the run",
+            Self::Stopped => "stopped by the user",
+            Self::Unknown => "unknown cause",
+        }
+    }
+}
+
+impl FromStr for FailureCategory {
+    type Err = ParseEnumError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|category| category.as_str() == value)
+            .ok_or_else(|| ParseEnumError {
+                kind: "FailureCategory",
+                value: value.to_owned(),
+            })
+    }
+}
+
+impl fmt::Display for FailureCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A run's [`FailureCategory`] and whether the same run, retried unchanged,
+/// is expected to work: the cause was transient, such as a rate limit, an
+/// outage, a network error or a lost host (#934).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RunFailureClass {
+    pub category: FailureCategory,
+    pub retry_safe: bool,
 }
 
 /// How a failed run's events are retried (Plan.md §4.9).

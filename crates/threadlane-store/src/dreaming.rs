@@ -102,11 +102,25 @@ fn end_reason(status: &str, error: Option<&str>) -> Option<(&'static str, Cow<'s
     Some((code, Cow::Borrowed(summary)))
 }
 
-/// Sets `end_code` and `end_reason` on `run` when it ended without committing.
-fn put_end_reason(run: &mut Json, status: &str, error: Option<&str>) {
+/// Sets `end_code` and `end_reason` on `run` when it ended without
+/// committing, with its sanitized `failure_category` and `retry_safe` flag
+/// (#934) from the stored `class` (`failure_category`, `retry_safe` columns).
+fn put_end_reason(
+    run: &mut Json,
+    status: &str,
+    error: Option<&str>,
+    class: (Option<String>, Option<i64>),
+) {
     if let Some((code, summary)) = end_reason(status, error) {
         run["end_code"] = json!(code);
         run["end_reason"] = json!(summary);
+        let class = status.parse().ok().and_then(|status| {
+            crate::failure::stored_or_classified(status, error, class.0.as_deref(), class.1)
+        });
+        if let Some(class) = class {
+            run["failure_category"] = json!(class.category);
+            run["retry_safe"] = json!(class.retry_safe);
+        }
     }
 }
 
@@ -680,13 +694,14 @@ impl HubDb {
         query_all(&self.db.reader()?, "SELECT r.id,r.session_id,r.outcome,r.rationale,r.status,
             (SELECT json_group_array(json_object('body',json(o.body),'sent_at',o.sent_at)) FROM
                 (SELECT body,sent_at FROM outbox WHERE run_id=r.id AND project_id=?1 AND status='sent' AND kind='message' ORDER BY id) o),
-            r.error,l.task_id,(SELECT name FROM agents WHERE id=r.agent_id)
+            r.error,l.task_id,(SELECT name FROM agents WHERE id=r.agent_id),
+            r.failure_category,r.retry_safe
             FROM runs r JOIN lanes l ON l.id=r.lane_id WHERE l.project_id=?1 AND r.id IN (SELECT value FROM json_each(?2)) ORDER BY r.id",
             params![project.get(),json!(ids).to_string()], |row|{
                 let c=Cols(row);
                 let status = c.text(4)?;
                 let mut run = json!({"run_id":c.i64(0)?,"session_id":c.i64(1)?,"outcome":c.opt_text(2)?,"rationale":c.opt_text(3)?,"status":status,"sent_messages":c.json(5)?});
-                put_end_reason(&mut run, &status, c.opt_text(6)?.as_deref());
+                put_end_reason(&mut run, &status, c.opt_text(6)?.as_deref(), (c.opt_text(9)?, c.opt_i64(10)?));
                 if run.get("end_code").is_some() {
                     // A lead run has no task.
                     run["task_id"] = json!(c.opt_id::<TaskId>(7)?.map(|id| id.to_string()));
@@ -706,13 +721,13 @@ impl HubDb {
         task: i64,
     ) -> StoreResult<Vec<Json>> {
         query_all(&self.db.reader()?, &format!("SELECT r.id,r.status,r.error,r.ended_at,
-            (SELECT name FROM agents WHERE id=r.agent_id) FROM runs r JOIN tasks t ON t.lane_id=r.lane_id
+            (SELECT name FROM agents WHERE id=r.agent_id),r.failure_category,r.retry_safe FROM runs r JOIN tasks t ON t.lane_id=r.lane_id
             WHERE t.project_id=?1 AND t.id=?2 AND {UNFINISHED} ORDER BY r.id DESC"),
             params![project.get(),task], |row|{
                 let c=Cols(row);
                 let status = c.text(1)?;
                 let mut run = json!({"run_id":c.i64(0)?,"status":status,"agent":c.opt_text(4)?,"ended_at":c.opt_ts(3)?});
-                put_end_reason(&mut run, &status, c.opt_text(2)?.as_deref());
+                put_end_reason(&mut run, &status, c.opt_text(2)?.as_deref(), (c.opt_text(5)?, c.opt_i64(6)?));
                 Ok(run)
             }).await
     }

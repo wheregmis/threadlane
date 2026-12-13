@@ -8,7 +8,7 @@ use threadlane_core::backend::usable_backends;
 use threadlane_core::ids::{EventId, LaneId, MachineId, ProjectId};
 use threadlane_core::model::{
     Event, EventKind, EventStatus, Inserted, LEAD_SLOTS, Lane, LaneKind, Lease, MachineStatus,
-    NewEvent, Trust,
+    NewEvent, RunStatus, Trust,
 };
 use threadlane_core::store::{InboxStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
@@ -265,15 +265,32 @@ pub(crate) async fn reclaim_lane(
             }
         }
     };
+    let class = |status| {
+        crate::failure::classify_failure(status, Some(error))
+            .expect("an ended run always has a category")
+    };
+    let (stopped, lost) = (class(RunStatus::Stopped), class(RunStatus::Abandoned));
     let abandoned = exec(
         conn,
         "UPDATE runs SET ended_at = ?1,
              status = CASE WHEN lease_epoch = (SELECT cancelled_epoch FROM lanes WHERE id = ?2)
                            THEN 'stopped' ELSE 'abandoned' END,
              error = CASE WHEN lease_epoch = (SELECT cancelled_epoch FROM lanes WHERE id = ?2)
-                          THEN 'stopped by the user' ELSE ?3 END
+                          THEN 'stopped by the user' ELSE ?3 END,
+             failure_category = CASE WHEN lease_epoch = (SELECT cancelled_epoch FROM lanes WHERE id = ?2)
+                          THEN ?4 ELSE ?5 END,
+             retry_safe = CASE WHEN lease_epoch = (SELECT cancelled_epoch FROM lanes WHERE id = ?2)
+                          THEN ?6 ELSE ?7 END
          WHERE lane_id = ?2 AND status = 'active'",
-        params![now.as_millis(), lane_id.get(), error],
+        params![
+            now.as_millis(),
+            lane_id.get(),
+            error,
+            stopped.category.as_str(),
+            lost.category.as_str(),
+            i64::from(stopped.retry_safe),
+            i64::from(lost.retry_safe)
+        ],
     )
     .await?;
     task::on_lane_reclaimed(conn, lane_id, abandoned > 0, error, now).await?;

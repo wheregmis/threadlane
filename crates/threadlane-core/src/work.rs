@@ -62,6 +62,11 @@ pub struct RoutineRun {
     pub outcome: Option<String>,
     /// The run's error as the session feed shows it, else the event's status reason.
     pub error: Option<String>,
+    /// The sanitized cause of a run that ended without committing, and
+    /// whether retrying it unchanged is expected to work (#934). `None` for
+    /// other rows and from hubs before #934.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<crate::model::RunFailureClass>,
     /// The run's final text, or the last message it sent, cut to 4000 characters.
     pub note: Option<String>,
 }
