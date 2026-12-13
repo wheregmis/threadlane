@@ -4611,3 +4611,122 @@ async fn reference_links_are_kept_per_project_and_replaced_only_when_current() {
     let cleared = hub.set_reference_links(site.id, &links, &[]).await.unwrap();
     assert_eq!(cleared.reference_links, []);
 }
+
+/// An author for memory writes by a run of `task`'s own lane.
+async fn task_author(hub: &HubDb, task: &Task, machine_name: &str, call: &str) -> MemoryAuthor {
+    let m = machine(hub, machine_name).await;
+    let (lease, run) = run_pending(hub, task.lane_id, m, T0).await;
+    MemoryAuthor {
+        expected_version: None,
+        lease,
+        run_id: run.id,
+        call_key: call.into(),
+        at: T0,
+    }
+}
+
+fn report_paths(outputs: &[threadlane_core::work::ProjectOutput]) -> Vec<String> {
+    outputs
+        .iter()
+        .map(|o| match &o.source {
+            threadlane_core::work::OutputSource::Report(path) => path.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_report_stays_its_publishing_task_s_through_edits_renames_and_is_hidden_once_deleted() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 3).await;
+    let a = hub
+        .create_task(None, &new_task(&general, agent, "publisher", vec![]))
+        .await
+        .unwrap();
+    let b = hub
+        .create_task(None, &new_task(&general, agent, "editor", vec![]))
+        .await
+        .unwrap();
+    let by_a = task_author(&hub, &a, "ta", "a1").await;
+    let by_b = task_author(&hub, &b, "tb", "b1").await;
+    let weekly = "projects/1/notes/reports/weekly.md";
+    let spare = "projects/1/notes/reports/spare.md";
+    hub.write(&by_a, weekly, "# Weekly\nv1").await.unwrap();
+    hub.write(&keyed(&by_a, "a2"), spare, "# Spare\nv1")
+        .await
+        .unwrap();
+    // A note outside reports/ is not an output.
+    hub.write(&keyed(&by_a, "a3"), "projects/1/notes/other.md", "# O\nx")
+        .await
+        .unwrap();
+
+    // Task B and a person edit A's report: it stays A's, at its live version.
+    hub.edit(&by_b, weekly, "v1", "v2").await.unwrap();
+    hub.write_by_owner(weekly, "# Weekly\nv3", T0)
+        .await
+        .unwrap();
+    let outputs = hub.task_outputs(general.id, a.id, 10).await.unwrap();
+    let mut paths = report_paths(&outputs);
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "project/notes/reports/spare.md".to_owned(),
+            "project/notes/reports/weekly.md".to_owned()
+        ]
+    );
+    assert!(outputs.iter().all(|o| o.task == Some(a.id)));
+    assert!(hub.task_outputs(general.id, b.id, 10).await.unwrap().is_empty());
+
+    // B renames A's report: it moves, and stays A's.
+    let moved = "projects/1/notes/reports/weekly-2026.md";
+    hub.rename(&keyed(&by_b, "b2"), weekly, moved).await.unwrap();
+    let mut paths = report_paths(&hub.task_outputs(general.id, a.id, 10).await.unwrap());
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "project/notes/reports/spare.md".to_owned(),
+            "project/notes/reports/weekly-2026.md".to_owned()
+        ]
+    );
+    assert!(hub.task_outputs(general.id, b.id, 10).await.unwrap().is_empty());
+
+    // Deleted, it is no longer listed; recreated by B, it is B's.
+    hub.delete(&keyed(&by_b, "b3"), spare).await.unwrap();
+    assert_eq!(
+        report_paths(&hub.task_outputs(general.id, a.id, 10).await.unwrap()),
+        vec!["project/notes/reports/weekly-2026.md".to_owned()]
+    );
+    hub.write(&keyed(&by_b, "b4"), spare, "# Spare\nB's")
+        .await
+        .unwrap();
+    assert_eq!(
+        report_paths(&hub.task_outputs(general.id, b.id, 10).await.unwrap()),
+        vec!["project/notes/reports/spare.md".to_owned()]
+    );
+
+    // Another project: A's id there lists nothing, even for the same name.
+    let other = hub
+        .create_project(&NewProject {
+            name: "Other".into(),
+            ..NewProject::default()
+        })
+        .await
+        .unwrap();
+    hub.write_by_owner(
+        &format!("projects/{}/notes/reports/weekly-2026.md", other.id),
+        "# Weekly\nother",
+        T0,
+    )
+    .await
+    .unwrap();
+    assert!(hub.task_outputs(other.id, a.id, 10).await.unwrap().is_empty());
+    // A lead's or a person's report is nobody's.
+    let (lead, _) = memory_author(&hub).await;
+    hub.write(&lead, "projects/1/notes/reports/lead.md", "# Lead\nx")
+        .await
+        .unwrap();
+    assert_eq!(hub.task_outputs(general.id, a.id, 10).await.unwrap().len(), 1);
+}

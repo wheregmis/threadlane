@@ -77,7 +77,7 @@ async fn seed(db: &HubDb, id: i64, name: &str) {
             VALUES ({id}, {id}, {id}, NULL, 'schedule', 0, 'routine', 'active', 'user'),
                    ({child}, {id}, {child}, {id}, 'follow_up', 0, 'follow-up', 'active', 'agent'),
                    ({id}+2, {id}, {id}, NULL, 'dreaming', 0, 'dream', 'active', 'system');
-         INSERT INTO memory_files VALUES ('projects/{id}/notes/a.md', 1, '{name}', 0, {id}, 0),
+         INSERT INTO memory_files (path, version, content, deleted, written_by_run, written_at) VALUES ('projects/{id}/notes/a.md', 1, '{name}', 0, {id}, 0),
             ('projects/{id}/notes/INDEX.md', 1, 'index', 0, {id}, 0);
          INSERT INTO memory_versions (id, path, version, content, written_by_run, written_at)
             VALUES ({id}, 'projects/{id}/notes/a.md', 1, '{name}', {id}, 0),
@@ -130,7 +130,7 @@ async fn deletion_removes_every_owned_row_and_preserves_the_other_project() {
             VALUES (1, 'Machine', 'endpoint', 'trusted', 'online', 1);
          INSERT INTO accounts (id, label, backend) VALUES (1, 'Account', 'codex');
          INSERT INTO machine_accounts VALUES (1, 1);
-         INSERT INTO memory_files VALUES ('space/notes/shared.md', 1, 'shared', 0, NULL, 0);
+         INSERT INTO memory_files (path, version, content, deleted, written_by_run, written_at) VALUES ('space/notes/shared.md', 1, 'shared', 0, NULL, 0);
          INSERT INTO memory_versions (id, path, version, content, written_at)
             VALUES (1, 'space/notes/shared.md', 1, 'shared', 0);
          INSERT INTO source_cursors VALUES ('github:notifications', 'feed', 0);",

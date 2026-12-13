@@ -782,3 +782,132 @@ async fn routine_usage_counts_a_shared_run_once_in_its_own_bucket_and_unknowns_a
     let total: u64 = usage.iter().map(|u| u.runs).sum();
     assert_eq!(total, 5, "each routine run once");
 }
+
+#[tokio::test]
+async fn task_outputs_are_scoped_to_the_project_and_task_and_deduplicated_before_the_limit() {
+    let db = hub().await;
+    let tx = db.db.begin().await.unwrap();
+    // Task 1 (project 1): PR /1 pushed three times (newest at 50), PR /2 at
+    // 40, its report at 30. Task 2 (project 1) and task 3 (project 2) have
+    // outputs with the same names, and there are unowned ones.
+    tx.conn().execute_batch(r#"
+       INSERT INTO projects (id,name,max_parallel_tasks,created_at) VALUES (2,'Other',1,0);
+       INSERT INTO agents(id,name,role) VALUES (99,'Engineer','engineer');
+       INSERT INTO lanes(id,project_id,kind,task_id) VALUES(11,1,'task',1),(12,1,'task',2),(13,2,'task',3);
+       INSERT INTO tasks(id,project_id,lane_id,agent_id,title,goal,origin,status,created_at)
+        VALUES(1,1,11,99,'Mine','g','user','done',0),(2,1,12,99,'Sibling','g','user','done',0),
+              (3,2,13,99,'Elsewhere','g','user','done',0);
+       INSERT INTO memory_files(path,version,content,written_at,published_by_task) VALUES
+         ('projects/1/notes/reports/weekly.md',1,'mine',30,1),
+         ('projects/1/notes/reports/sibling.md',1,'theirs',60,2),
+         ('projects/1/notes/reports/unowned.md',1,'nobody',60,NULL),
+         ('projects/1/notes/reports/INDEX.md',1,'index',60,1),
+         ('projects/1/notes/elsewhere.md',1,'not a report',60,1),
+         ('projects/1/notes/reports/gone.md',1,'',60,1),
+         ('projects/2/notes/reports/weekly.md',1,'other project',60,1);
+       UPDATE memory_files SET deleted=1 WHERE path='projects/1/notes/reports/gone.md';
+    "#).await.unwrap();
+    let pr = |task: &str, project: i64, n: u32, at: i64| {
+        format!(
+            "INSERT INTO decisions(project_id,lane_id,task_id,tool,arguments,arguments_hash,kind,question,options,status,created_at,outcome)
+             VALUES({project},1,{task},'publish_branch','{{}}','','input','?','[]','answered',{at},
+               '{{\"performed\":true,\"pull_request\":\"https://github.com/example/app/pull/{n}\"}}');"
+        )
+    };
+    let mut sql = String::new();
+    for (task, project, n, at) in [
+        ("1", 1, 1, 45),
+        ("1", 1, 1, 50),
+        ("1", 1, 1, 35),
+        ("1", 1, 2, 40),
+        ("2", 1, 3, 70),
+        ("NULL", 1, 4, 70),
+        ("1", 2, 5, 70),
+    ] {
+        sql.push_str(&pr(task, project, n, at));
+    }
+    tx.conn().execute_batch(&sql).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let label = |o: &ProjectOutput| match &o.source {
+        OutputSource::PullRequest(url) => url.rsplit('/').next().unwrap().to_owned(),
+        OutputSource::Report(path) => path.clone(),
+        OutputSource::Attachment { .. } => "image".to_owned(),
+    };
+    let rows = db.task_outputs(ProjectId(1), TaskId(1), 100).await.unwrap();
+    assert_eq!(
+        rows.iter().map(label).collect::<Vec<_>>(),
+        ["1", "2", "project/notes/reports/weekly.md"]
+    );
+    assert_eq!(rows[0].at.as_millis(), 50);
+    assert_eq!(rows[2].name, "weekly.md");
+    assert!(rows.iter().all(|r| r.task == Some(TaskId(1))));
+    // Repeated pushes of PR /1 do not crowd PR /2 out of a limit of two.
+    assert_eq!(
+        db.task_outputs(ProjectId(1), TaskId(1), 2)
+            .await
+            .unwrap()
+            .iter()
+            .map(label)
+            .collect::<Vec<_>>(),
+        ["1", "2"]
+    );
+    // The project-wide Outputs view is unchanged: every publication is listed.
+    assert_eq!(db.project_outputs(ProjectId(1), "pull/1").await.unwrap().len(), 3);
+    // Other projects and tasks see only their own.
+    assert_eq!(
+        db.task_outputs(ProjectId(1), TaskId(2), 100)
+            .await
+            .unwrap()
+            .iter()
+            .map(label)
+            .collect::<Vec<_>>(),
+        ["3", "project/notes/reports/sibling.md"]
+    );
+    assert_eq!(
+        db.task_outputs(ProjectId(2), TaskId(1), 100)
+            .await
+            .unwrap()
+            .iter()
+            .map(label)
+            .collect::<Vec<_>>(),
+        ["5", "project/notes/reports/weekly.md"]
+    );
+    assert!(db.task_outputs(ProjectId(2), TaskId(3), 100).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_backfill_trusts_only_a_retained_first_version_of_a_never_deleted_file() {
+    let db = hub().await;
+    let tx = db.db.begin().await.unwrap();
+    tx.conn().execute_batch(r#"
+       INSERT INTO agents(id,name,role) VALUES (99,'Engineer','engineer');
+       INSERT INTO lanes(id,project_id,kind,task_id) VALUES(11,1,'task',1),(12,1,'task',2);
+       INSERT INTO tasks(id,project_id,lane_id,agent_id,title,goal,origin,status,created_at)
+        VALUES(1,1,11,99,'A','g','user','done',0),(2,1,12,99,'B','g','user','done',0);
+       INSERT INTO sessions(id,lane_id,status,created_at,last_active_at) VALUES(1,11,'open',0,0),(2,12,'open',0,0);
+       INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,status,started_at,ended_at)
+        VALUES(1,11,1,1,1,'committed',0,5),(2,12,2,1,1,'committed',6,10);
+       INSERT INTO memory_files(path,version,content,written_by_run,written_at) VALUES
+         ('projects/1/notes/reports/kept.md',2,'v2',2,10),
+         ('projects/1/notes/reports/pruned.md',3,'v3',1,10),
+         ('projects/1/notes/reports/recreated.md',3,'v3',2,10);
+       INSERT INTO memory_versions(path,version,content,deleted,written_by_run,written_at) VALUES
+         ('projects/1/notes/reports/kept.md',1,'v1',0,1,0),
+         ('projects/1/notes/reports/kept.md',2,'v2',0,2,10),
+         ('projects/1/notes/reports/pruned.md',3,'v3',0,1,10),
+         ('projects/1/notes/reports/recreated.md',1,'v1',0,1,0),
+         ('projects/1/notes/reports/recreated.md',2,'',1,1,5),
+         ('projects/1/notes/reports/recreated.md',3,'v3',0,2,10);
+       UPDATE memory_files SET published_by_task = NULL;
+    "#).await.unwrap();
+    tx.conn()
+        .execute_batch(include_str!("../../migrations/0051_memory_file_publisher.sql").split_once(";\n").unwrap().1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let rows = db.task_outputs(ProjectId(1), TaskId(1), 100).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(&rows[0].source, OutputSource::Report(p) if p == "project/notes/reports/kept.md"));
+    assert!(db.task_outputs(ProjectId(1), TaskId(2), 100).await.unwrap().is_empty());
+}
