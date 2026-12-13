@@ -1623,8 +1623,8 @@ async fn remove_worktree_set(
     remove_dir(dir).await
 }
 
-/// How long one copy-on-write copy of an ignored directory may take before
-/// the review checkout goes without it.
+/// How long `cp --reflink=always` may take to copy one ignored directory
+/// before the review checkout goes without it.
 const COPY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// Gives a review checkout its own copies of the ignored directories of the
@@ -1634,8 +1634,9 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// resolving paths outside the checkout (#933).
 ///
 /// Nothing is linked. Each real directory is copied copy-on-write only
-/// (`clonefile` on macOS, reflinks on Linux), so the copy is quick and costs
-/// no disk until either side changes it. Where the file system can't clone,
+/// (`fclonefileat(2)` on macOS, `cp --reflink=always` on Linux), so the copy
+/// is quick and costs no disk until either side changes it; there is never a
+/// full byte copy. Where the file system can't clone,
 /// or the copy runs out of time, the directory is left out and the Reviewer
 /// installs or builds it afresh. An ignored entry that is itself a symlink,
 /// such as the `target` link Mr. Boxington (`mbx`) manages, is left out
@@ -1689,28 +1690,57 @@ async fn clone_dir(from: &Path, to: &Path) {
     if remove_dir(&staged).await.is_err() {
         return;
     }
-    // `cp -R` copies symlinks inside the directory as symlinks.
-    let flags: &[&str] = if cfg!(target_os = "macos") {
-        // `-c` clones with clonefile(2) and fails where it can't.
-        &["-c", "-R"]
+    let copied = if cfg!(target_os = "macos") {
+        clone_tree(from, parent, &staged).await
     } else if cfg!(target_os = "linux") {
-        &["-R", "--reflink=always"]
+        // `cp -R` copies symlinks inside the directory as symlinks, and
+        // `--reflink=always` fails rather than copying the bytes.
+        let args: Vec<OsString> = vec![
+            "-R".into(),
+            "--reflink=always".into(),
+            "--".into(),
+            from.as_os_str().to_owned(),
+            staged.as_os_str().to_owned(),
+        ];
+        let mut command = Command::new("cp");
+        command.args(&args);
+        run(command, "cp", &args, COPY_TIMEOUT).await.is_ok()
     } else {
-        return;
+        false
     };
-    let mut args: Vec<OsString> = flags.iter().map(OsString::from).collect();
-    args.extend([
-        OsString::from("--"),
-        from.as_os_str().to_owned(),
-        staged.as_os_str().to_owned(),
-    ]);
-    let mut command = Command::new("cp");
-    command.args(&args);
-    let copied = run(command, "cp", &args, COPY_TIMEOUT).await.is_ok()
-        && tokio::fs::rename(&staged, to).await.is_ok();
+    let copied = copied && tokio::fs::rename(&staged, to).await.is_ok();
     if !copied {
         let _ = remove_dir(&staged).await;
     }
+}
+
+/// Clones the directory tree `from` to `staged` with one `fclonefileat(2)`
+/// call. Unlike `cp -c`, which falls back to a full byte copy where the file
+/// system can't clone (HFS+, exFAT, or across volumes), the call fails with
+/// `ENOTSUP` or `EXDEV` there, so a review checkout never costs a full copy.
+/// Symlinks inside the tree are cloned as symlinks.
+#[cfg(target_os = "macos")]
+async fn clone_tree(from: &Path, parent: &Path, staged: &Path) -> bool {
+    use rustix::fs::{CloneFlags, Mode, OFlags, fclonefileat, open};
+
+    let (from, parent) = (from.to_owned(), parent.to_owned());
+    let Some(name) = staged.file_name().map(OsStr::to_owned) else {
+        return false;
+    };
+    let clone = tokio::task::spawn_blocking(move || -> rustix::io::Result<()> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let source = open(&from, flags, Mode::empty())?;
+        let target_dir = open(&parent, flags, Mode::empty())?;
+        fclonefileat(&source, &target_dir, name.as_os_str(), CloneFlags::NOFOLLOW)
+    });
+    // Cloning copies metadata only, so it is not bounded by `COPY_TIMEOUT`;
+    // abandoning it midway would race the cleanup of the staged directory.
+    matches!(clone.await, Ok(Ok(())))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn clone_tree(_from: &Path, _parent: &Path, _staged: &Path) -> bool {
+    false
 }
 
 /// Refuses a repository whose name or default branch `git` could misread.
