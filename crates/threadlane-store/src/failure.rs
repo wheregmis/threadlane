@@ -61,7 +61,8 @@ const OUTAGE: &[&str] = &[
     "server error",
     "server_error",
     "upstream error",
-    "capacity",
+    "over capacity",
+    "at capacity",
 ];
 
 const NETWORK: &[&str] = &[
@@ -78,13 +79,12 @@ const NETWORK: &[&str] = &[
     "enotfound",
     "eai_again",
     "socket hang up",
-    "network",
-    "dns",
-    "could not resolve",
-    "failed to resolve",
-    "timed out",
-    "timeout",
-    "hub unreachable",
+    "network error",
+    "network is unreachable",
+    "dns error",
+    "could not resolve host",
+    "failed to resolve host",
+    "request timed out",
     "broken pipe",
     "tls handshake",
 ];
@@ -115,6 +115,22 @@ const CRASH: &[&str] = &[
     "did not load the",
     "could not start",
 ];
+
+/// The only transient signals trusted after a crash wrapper: the stderr or
+/// tool output a wrapper carries is arbitrary, so generic words in it say
+/// nothing about the backend.
+const CRASH_NETWORK: &[&str] = &[
+    "econnreset",
+    "econnrefused",
+    "econnaborted",
+    "etimedout",
+    "connection reset",
+];
+
+/// The `error` the runner records when a hub request failed because the hub
+/// could not be reached. Any other `hub request failed` (the hub rejected
+/// the request) would fail again on retry.
+const HUB_UNREACHABLE_ERROR: &str = "hub request failed during the run: hub unreachable";
 
 /// HTTP status codes, matched only as whole words.
 const RATE_LIMIT_CODES: &[&str] = &["429"];
@@ -212,11 +228,17 @@ fn failed(error: &str) -> (FailureCategory, bool) {
     if [LEASE_TIMED_OUT, LEASE_HOST_STOPPED, LEASE_RELEASED].contains(&error) {
         return (C::HostLost, true);
     }
-    if error.starts_with("hub request failed during the run") {
+    if error == HUB_UNREACHABLE_ERROR {
         return (C::Network, true);
     }
-    // Then the allow-list over backend text.
+    if error.starts_with("hub request failed during the run") {
+        return (C::Unknown, false);
+    }
     let text = error.to_lowercase();
+    if is_crash_wrapper(&text) {
+        return crashed(&text);
+    }
+    // Then the allow-list over backend text.
     let any = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
     let code = |codes: &[&str]| codes.iter().any(|code| has_word(&text, code));
     if any(AUTHENTICATION) || code(AUTHENTICATION_CODES) {
@@ -233,6 +255,53 @@ fn failed(error: &str) -> (FailureCategory, bool) {
         (C::AgentCrash, false)
     } else {
         (C::Unknown, false)
+    }
+}
+
+/// Whether `text` (lowercased) is a backend's crash wrapper, such as
+/// `claude ended without a result (…): {stderr}` or `codex exited with …`.
+fn is_crash_wrapper(text: &str) -> bool {
+    let rest = text
+        .strip_prefix("the backend ")
+        .unwrap_or_else(|| text.split_once(' ').map_or("", |(_, rest)| rest));
+    rest.starts_with("ended ") || rest.starts_with("exited ")
+}
+
+/// The class of a crash wrapper (lowercased `text`). It is an agent crash
+/// unless the wrapper's own head names a turn limit, or the text carries an
+/// auth failure or one of the narrow transient signals: an `API Error:
+/// <code>` or a connection error code.
+fn crashed(text: &str) -> (FailureCategory, bool) {
+    use FailureCategory as C;
+    let head = text.split_once(": ").map_or(text, |(head, _)| head);
+    if TURN_LIMIT.iter().any(|pattern| head.contains(pattern)) {
+        return (C::TurnOrTimeLimit, false);
+    }
+    if AUTHENTICATION.iter().any(|pattern| text.contains(pattern)) {
+        return (C::Authentication, false);
+    }
+    let api_code = |codes: &[&str]| {
+        text.match_indices("api error: ").any(|(at, prefix)| {
+            let after = &text[at + prefix.len()..];
+            codes.iter().any(|code| {
+                after.starts_with(code)
+                    && !after[code.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric)
+            })
+        })
+    };
+    if api_code(AUTHENTICATION_CODES) {
+        (C::Authentication, false)
+    } else if api_code(RATE_LIMIT_CODES) {
+        (C::RateLimit, true)
+    } else if api_code(OUTAGE_CODES) {
+        (C::BackendOutage, true)
+    } else if CRASH_NETWORK.iter().any(|pattern| text.contains(pattern)) {
+        (C::Network, true)
+    } else {
+        (C::AgentCrash, false)
     }
 }
 
@@ -293,6 +362,10 @@ mod tests {
             failed("hub request failed during the run: hub unreachable"),
             (C::Network, true)
         );
+        assert_eq!(
+            failed("hub request failed during the run: rejected: lane is closed"),
+            (C::Unknown, false)
+        );
         assert_eq!(failed(""), (C::Unknown, false));
     }
 
@@ -332,6 +405,80 @@ mod tests {
         for (error, category, retry_safe) in cases {
             assert_eq!(failed(error), (category, retry_safe), "{error}");
         }
+    }
+
+    /// The stderr or tool output after a crash wrapper is arbitrary: generic
+    /// words in it must not make the crash look transient.
+    #[test]
+    fn crash_wrappers_stay_crashes_unless_a_narrow_signal_matches() {
+        let cases = [
+            (
+                "codex exited with code 1: test suite timed out after 600s",
+                C::AgentCrash,
+                false,
+            ),
+            (
+                "claude ended without a result (exit status: 1): insufficient capacity for the requested heap",
+                C::AgentCrash,
+                false,
+            ),
+            (
+                "claude ended without a result (exit status: 1): network tests failed; dns stub; 503 lines; rate limit test",
+                C::AgentCrash,
+                false,
+            ),
+            (
+                "opencode exited with exit status: 1: Internal server error in fixture",
+                C::AgentCrash,
+                false,
+            ),
+            ("the backend ended without a result", C::AgentCrash, false),
+            (
+                "claude ended without a result (exit status: 1): API Error: 429 {\"type\":\"error\"}",
+                C::RateLimit,
+                true,
+            ),
+            (
+                "claude ended without a result (exit status: 1): API Error: 529 Overloaded",
+                C::BackendOutage,
+                true,
+            ),
+            (
+                "claude ended without a result (exit status: 1): API Error: 5290 lines",
+                C::AgentCrash,
+                false,
+            ),
+            (
+                "codex ended without a result (exit status: 1): stream error: connection reset by peer",
+                C::Network,
+                true,
+            ),
+            (
+                "claude ended without a result (exit status: 1): Invalid API key · Please run /login",
+                C::Authentication,
+                false,
+            ),
+            (
+                "claude ended with error_max_turns",
+                C::TurnOrTimeLimit,
+                false,
+            ),
+        ];
+        for (error, category, retry_safe) in cases {
+            assert_eq!(failed(error), (category, retry_safe), "{error}");
+        }
+    }
+
+    #[test]
+    fn generic_words_outside_a_wrapper_are_not_transient_signals() {
+        assert_eq!(failed("the test suite timed out"), (C::Unknown, false));
+        assert_eq!(failed("dns stub returned nothing"), (C::Unknown, false));
+        assert_eq!(failed("capacity planning doc"), (C::Unknown, false));
+        assert_eq!(failed("Request timed out."), (C::Network, true));
+        assert_eq!(
+            failed("Overloaded, over capacity"),
+            (C::BackendOutage, true)
+        );
     }
 
     #[test]
@@ -378,5 +525,113 @@ mod tests {
                 assert!(!class.category.label().contains("SECRET"));
             }
         }
+    }
+}
+
+/// The columns `reclaim_lane` and `fail_run` write, read back as they are,
+/// and the read-time fallback for a row that ended before #934.
+#[cfg(test)]
+mod stored {
+    use std::sync::Arc;
+
+    use threadlane_core::ids::LaneId;
+    use threadlane_core::model::FailureCategory as C;
+    use threadlane_core::store::SessionStore;
+    use threadlane_core::time::{SystemClock, Timestamp};
+
+    use crate::db::query_all;
+    use crate::inbox::{LEASE_RELEASED, LeaseEnd, reclaim_lane};
+    use crate::row::Cols;
+    use crate::{Bootstrap, HubDb};
+
+    #[tokio::test]
+    async fn reclaim_writes_both_branches_and_old_rows_fall_back() {
+        let db = HubDb::open_in_memory(&Bootstrap::default(), Arc::new(SystemClock))
+            .await
+            .unwrap();
+        let tx = db.db.begin().await.unwrap();
+        // Run 1 is under the cancelled lease (the user stopped it), run 2
+        // under a later lease, each reclaimed in turn. Run 3 failed before the columns existed, and
+        // run 4's stored class disagrees with its text, so only a read of
+        // the columns gives it back.
+        let seed = |sql: &'static str| {
+            let conn = tx.conn();
+            async move { conn.execute_batch(sql).await.unwrap() }
+        };
+        let reclaim = || {
+            reclaim_lane(
+                tx.conn(),
+                LaneId(1),
+                LeaseEnd::Released,
+                Timestamp::from_millis(10),
+            )
+        };
+        seed(
+            "UPDATE lanes SET cancelled_epoch = 1 WHERE id = 1;
+             INSERT INTO sessions(id,lane_id,status,created_at,last_active_at)
+               VALUES(1,1,'open',0,0);
+             INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,status,started_at,ended_at,error,failure_category,retry_safe)
+               VALUES(1,1,1,1,1,'active',1,NULL,NULL,NULL,NULL),
+                     (3,1,1,1,0,'failed',3,4,'API Error: 429 slow down',NULL,NULL),
+                     (4,1,1,1,0,'failed',5,6,'API Error: 429 slow down','authentication',0);",
+        )
+        .await;
+        reclaim().await.unwrap();
+        seed(
+            "INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,status,started_at)
+               VALUES(2,1,1,1,2,'active',2);",
+        )
+        .await;
+        reclaim().await.unwrap();
+        let columns = query_all(
+            tx.conn(),
+            "SELECT id, status, error, failure_category, retry_safe FROM runs ORDER BY id",
+            (),
+            |row| {
+                let row = Cols(row);
+                Ok((
+                    row.i64(0)?,
+                    row.text(1)?,
+                    row.opt_text(2)?,
+                    row.opt_text(3)?,
+                    row.opt_i64(4)?,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let text = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            columns[..2],
+            [
+                (
+                    1,
+                    "stopped".to_owned(),
+                    text("stopped by the user"),
+                    text("stopped"),
+                    Some(0)
+                ),
+                (
+                    2,
+                    "abandoned".to_owned(),
+                    text(LEASE_RELEASED),
+                    text("host_lost"),
+                    Some(1)
+                ),
+            ]
+        );
+        assert_eq!((columns[2].3.as_deref(), columns[2].4), (None, None));
+
+        let runs = db.lane_runs(LaneId(1)).await.unwrap();
+        let class = |id: i64| {
+            let run = runs.iter().find(|run| run.id.get() == id).unwrap();
+            let failure = run.failure.unwrap();
+            (failure.category, failure.retry_safe)
+        };
+        assert_eq!(class(1), (C::Stopped, false));
+        assert_eq!(class(2), (C::HostLost, true));
+        assert_eq!(class(3), (C::RateLimit, true), "the pre-#934 fallback");
+        assert_eq!(class(4), (C::Authentication, false), "the stored columns");
     }
 }

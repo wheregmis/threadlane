@@ -3416,6 +3416,13 @@ async fn a_configuration_failure_records_its_setup_and_blocks_what_waits_for_it(
     assert_eq!(result["model"], "gpt-x");
     assert_eq!(result["failure_category"], "configuration");
     assert_eq!(result["retry_safe"], false);
+    // The run row keeps it too: its text alone would read as unknown, so
+    // only fail_run's stored columns give configuration back.
+    let failure = hub.lane_runs(schema.lane_id).await.unwrap()[0]
+        .failure
+        .expect("a failed run has a category");
+    assert_eq!(failure.category, FailureCategory::Configuration);
+    assert!(!failure.retry_safe);
     assert_eq!(
         hub.configuration_failures(general.id)
             .await
