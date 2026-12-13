@@ -48,6 +48,7 @@ mod usage;
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -57,6 +58,7 @@ use threadlane_core::backend::{
     Probe, RunRequest, with_warnings,
 };
 use threadlane_core::model::BackendKind;
+use threadlane_core::time::SystemClock;
 use threadlane_mcp::McpServer;
 use tokio::process::Command;
 
@@ -323,7 +325,14 @@ fn start(
     rules: Option<RulesFile>,
     scratch: Option<tempfile::TempDir>,
 ) -> Result<Box<dyn BackendRun>, BackendError> {
-    match CodexRun::start(launch, session, server, rules, scratch) {
+    match CodexRun::start(
+        launch,
+        session,
+        server,
+        rules,
+        scratch,
+        Arc::new(SystemClock),
+    ) {
         Ok(run) => Ok(Box::new(run)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err(BackendError::NotInstalled)
