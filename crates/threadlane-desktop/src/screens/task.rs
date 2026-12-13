@@ -2700,6 +2700,7 @@ mod tests {
                     ended_at: (!active)
                         .then_some(Timestamp::from_millis(base_ms + i * 60_000 + 45_000)),
                     trace_id: format!("trace-{i}"),
+                    failure: None,
                 },
                 machine: "macbook-pro".into(),
                 steps: Vec::new(),

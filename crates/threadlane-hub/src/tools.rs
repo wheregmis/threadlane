@@ -1518,6 +1518,7 @@ pub(crate) fn task_json(task: &Task) -> Json {
         "publication_blocker": task.publication_blocker,
         "result": task.result,
     });
+    mark_failure(&mut entry, task);
     mark_archived(&mut entry, task);
     entry
 }
@@ -1558,8 +1559,25 @@ pub(crate) fn task_line(task: &Task) -> Json {
         "publication_blocker": task.publication_blocker.as_deref().map(line),
         "result": result,
     });
+    mark_failure(&mut entry, task);
     mark_archived(&mut entry, task);
     entry
+}
+
+/// Lifts a failed task's sanitized failure category and retry-safe flag
+/// (#934) out of its result, so a one-line entry still shows them.
+fn mark_failure(entry: &mut Json, task: &Task) {
+    if task.status != TaskStatus::Failed {
+        return;
+    }
+    let Some(result) = &task.result else {
+        return;
+    };
+    for key in ["failure_category", "retry_safe"] {
+        if let Some(value) = result.get(key) {
+            entry[key] = value.clone();
+        }
+    }
 }
 
 pub(crate) fn invalid(message: &str) -> ToolError {
@@ -1861,7 +1879,9 @@ fn core_task_definitions() -> Vec<ToolDefinition> {
         define(
             LIST_TASKS,
             "List this project's tasks with their status, why a queued one waits, and the \
-             result of a finished one in one line. By default it lists the unfinished tasks \
+             result of a finished one in one line. A failed task also has failure_category, \
+             the sanitized cause of the run that ended it, and retry_safe, true when retrying \
+             it unchanged is expected to work. By default it lists the unfinished tasks \
              and the 10 most recent finished ones, in pages. Pass task_id for one task's full \
              goal and result.",
             Tier::Read,

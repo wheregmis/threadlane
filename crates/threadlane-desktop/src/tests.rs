@@ -2118,6 +2118,7 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
         usage: None,
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(id),
             lane_id: LaneId(17),
             session_id: SessionId(1),
@@ -3243,6 +3244,7 @@ fn the_task_screen_shows_usage_and_whether_its_branch_is_published() {
         usage: None,
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(id),
             lane_id: LaneId(17),
             session_id: SessionId(1),
@@ -4824,6 +4826,7 @@ async fn quiet_lead_runs_group_in_chronological_order_and_reveal_why() {
         sent_message: outcome == Some(RunOutcome::Sent),
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(id),
             lane_id: LaneId(1),
             session_id: SessionId(1),
@@ -4923,6 +4926,7 @@ async fn running_elapsed_advances_on_home_and_the_task_without_reloading() {
         machine: "hub".to_owned(),
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(1),
             lane_id: running.task.lane_id,
             session_id: SessionId(1),
@@ -5011,6 +5015,7 @@ async fn stage_b_stops_running_lanes_and_sending_a_message_resumes_them() {
         .push(task(7, TaskStatus::Running, None));
     let stopped_run = Run {
         trace_id: String::new(),
+        failure: None,
         id: RunId(1),
         lane_id: LaneId(1),
         session_id: SessionId(1),
@@ -6906,6 +6911,7 @@ async fn task_header_and_activity_use_journal_clock_and_finished_usage() {
         machine: "macbook".to_owned(),
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(id),
             lane_id: running.task.lane_id,
             session_id: SessionId(1),
@@ -7318,6 +7324,7 @@ async fn machine_detail_reads_capabilities_and_filters_active_and_recent_runs_by
     let summary = task(1, TaskStatus::Running, None);
     let sample = |id, machine, status, ended_at| Run {
         trace_id: String::new(),
+        failure: None,
         id: RunId(id),
         lane_id: summary.task.lane_id,
         session_id: SessionId(1),
@@ -10226,6 +10233,7 @@ async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() 
         machine: "macbook".to_owned(),
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(1),
             lane_id: running.task.lane_id,
             session_id: SessionId(1),
@@ -10400,6 +10408,7 @@ fn task_details_usage_goal_and_outcome_banners_cover_every_task_state() {
                     usage: Option<RunUsage>| RunSummary {
         run: Run {
             trace_id: String::new(),
+            failure: None,
             id: RunId(id),
             lane_id: LaneId(1),
             session_id: SessionId(1),

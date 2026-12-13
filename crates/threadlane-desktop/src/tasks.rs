@@ -1758,10 +1758,22 @@ fn task_moments(
                     {
                         "paused at the model account's usage limit; its work is kept".to_owned()
                     }
-                    (RunStatus::Failed, _) => format!(
-                        "failed: {}",
-                        run_summary.error.as_deref().unwrap_or("no reason given")
-                    ),
+                    (RunStatus::Failed, _) => {
+                        // The sanitized cause first (#934), then the backend's text.
+                        let cause = run_summary.failure.map(|class| {
+                            let retry = if class.retry_safe {
+                                "safe to retry"
+                            } else {
+                                "retrying unchanged may not help"
+                            };
+                            format!(" ({}, {retry})", class.category.label())
+                        });
+                        let cause = cause.unwrap_or_default();
+                        format!(
+                            "failed{cause}: {}",
+                            run_summary.error.as_deref().unwrap_or("no reason given")
+                        )
+                    }
                     _ => "was abandoned when its machine was lost".to_owned(),
                 };
                 format!("{on}: worked for {took}, {outcome}")

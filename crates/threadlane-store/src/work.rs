@@ -217,7 +217,8 @@ impl HubDb {
           (SELECT json_group_array(DISTINCT json_extract(g.payload,'$.timer_id')) FROM run_events rg
            JOIN events g ON g.id=rg.event_id
            WHERE rg.run_id=r.id AND g.project_id=?1 AND g.source='timer' AND g.kind='timer_fired'
-             AND json_extract(g.payload,'$.category')='schedule')
+             AND json_extract(g.payload,'$.category')='schedule'),
+          r.failure_category, r.retry_safe
         FROM runs r JOIN lanes l ON l.id=r.lane_id
         LEFT JOIN events e ON e.id=(SELECT re.event_id FROM run_events re
           JOIN events f ON f.id=re.event_id
@@ -273,6 +274,12 @@ impl HubDb {
                     manual: c.bool(13)?,
                     status: c.text(5)?,
                     outcome: c.opt_text(6)?,
+                    failure: crate::failure::stored_or_classified(
+                        c.parse(5)?,
+                        c.opt_text(7)?.as_deref(),
+                        c.opt_text(17)?.as_deref(),
+                        c.opt_i64(18)?,
+                    ),
                     error: c.opt_text(7)?.or(c.opt_text(14)?),
                     note,
                 })
@@ -321,6 +328,7 @@ impl HubDb {
                         status: c.text(7)?,
                         outcome: None,
                         error: c.opt_text(8)?,
+                        failure: None,
                         note: None,
                     })
                 },

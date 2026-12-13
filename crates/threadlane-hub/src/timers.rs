@@ -380,6 +380,8 @@ fn run_json(row: &RoutineRun) -> Json {
         "status": row.status,
         "outcome": row.outcome,
         "error": row.error,
+        "failure_category": row.failure.map(|class| class.category),
+        "retry_safe": row.failure.map(|class| class.retry_safe),
         "note": row.note,
     })
 }
@@ -846,8 +848,11 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "List this project's recent runs, newest first: each run of a routine or \
              follow-up, each failed or abandoned run of the lead, and each occurrence \
              that started no run (pending, dead or skipped). A row has its start time, \
-             status, outcome and error text, as the session feed shows them. Give \
-             timer_id for one timer's runs, and before (a next_before) for older ones.",
+             status, outcome and error text, as the session feed shows them; a run that \
+             ended without committing also has a failure_category (such as rate_limit, \
+             backend_outage, network, authentication, agent_crash, turn_or_time_limit or \
+             unknown) and retry_safe, true when retrying it unchanged is expected to work. \
+             Give timer_id for one timer's runs, and before (a next_before) for older ones.",
             Tier::Read,
             json!({
                 "type": "object",

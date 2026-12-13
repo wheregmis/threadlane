@@ -48,11 +48,12 @@ pub(crate) fn decode_session(row: &Row) -> StoreResult<Session> {
 
 pub(crate) const RUN_FIELDS: &str =
     "id, lane_id, session_id, machine_id, lease_epoch, agent_id, backend,
-    status, outcome, rationale, error, started_at, ended_at, trace_id, model";
+    status, outcome, rationale, error, started_at, ended_at, trace_id, model,
+    failure_category, retry_safe";
 
 pub(crate) fn decode_run(row: &Row) -> StoreResult<Run> {
     let c = Cols(row);
-    Ok(Run {
+    let mut run = Run {
         id: c.id(0)?,
         lane_id: c.id(1)?,
         session_id: c.id(2)?,
@@ -68,7 +69,16 @@ pub(crate) fn decode_run(row: &Row) -> StoreResult<Run> {
         ended_at: c.opt_ts(12)?,
         trace_id: c.text(13)?,
         model: c.opt_text(14)?,
-    })
+        failure: None,
+    };
+    // Runs that ended before #934 have no stored category: classify them now.
+    run.failure = crate::failure::stored_or_classified(
+        run.status,
+        run.error.as_deref(),
+        c.opt_text(15)?.as_deref(),
+        c.opt_i64(16)?,
+    );
+    Ok(run)
 }
 
 /// The run, which must be active and belong to the lease's lane and epoch.
@@ -448,14 +458,18 @@ impl SessionStore for HubDb {
         check_lease(conn, lease).await?;
         check_running(conn, lease).await?;
         let run = active_run(conn, lease, run_id).await?;
+        let class = crate::failure::failed_run_class(error, retry.configuration);
         exec(
             conn,
-            "UPDATE runs SET status = ?1, error = ?2, ended_at = ?3 WHERE id = ?4",
+            "UPDATE runs SET status = ?1, error = ?2, ended_at = ?3,
+                 failure_category = ?5, retry_safe = ?6 WHERE id = ?4",
             params![
                 RunStatus::Failed.as_str(),
                 error,
                 ended_at.as_millis(),
-                run_id.get()
+                run_id.get(),
+                class.category.as_str(),
+                i64::from(class.retry_safe)
             ],
         )
         .await?;
@@ -508,6 +522,7 @@ impl SessionStore for HubDb {
             lease.lane_id,
             !failed.dead.is_empty(),
             error,
+            class,
             configuration,
             ended_at,
         )

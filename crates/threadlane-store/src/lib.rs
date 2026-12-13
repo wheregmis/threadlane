@@ -14,6 +14,7 @@ mod db;
 mod decision;
 mod deletion;
 mod dreaming;
+mod failure;
 mod inbox;
 mod machine;
 mod memory;
@@ -46,6 +47,7 @@ use crate::db::{Db, DbLocation, exec, query_all, query_opt};
 use crate::row::{Cols, json_text, params};
 
 pub use crate::decision::NO_RESPONSE;
+pub use crate::failure::classify_failure;
 pub use crate::inbox::{LEASE_HOST_STOPPED, LEASE_RELEASED, LEASE_TIMED_OUT, LaneStop};
 pub use crate::memory::{TASK_MEMORY_CHANGE_CHARS, TaskMemoryChange};
 pub use crate::migrate::SCHEMA_VERSION;
