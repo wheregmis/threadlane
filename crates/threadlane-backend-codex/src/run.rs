@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use threadlane_core::backend::{BackendError, BackendEvent, BackendRun, NativeSession};
 pub use threadlane_core::codex_policy::RULES_FILE;
 use threadlane_core::codex_policy::{RULE_SUFFIX, is_generated_rules};
-use threadlane_core::time::{Clock, SystemClock, Timestamp};
+use threadlane_core::time::{Clock, Timestamp};
 use threadlane_mcp::{McpServer, SERVER_NAME};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
@@ -471,6 +471,8 @@ pub(crate) struct CodexRun {
     limit_at: Option<Timestamp>,
     /// Whether a usage limit's reset has been looked for.
     reset_read: bool,
+    /// Tells when Codex said what it said, and whether a reset has passed.
+    clock: Arc<dyn Clock>,
     server: Option<McpServer>,
     rules: Option<RulesFile>,
     /// Holds a one-shot question's answer schema; removed with the run.
@@ -498,6 +500,7 @@ impl CodexRun {
         server: Option<McpServer>,
         rules: Option<RulesFile>,
         scratch: Option<TempDir>,
+        clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
         let process = launch.spawn(session, server.as_ref().map(McpServer::token))?;
         let resuming = match session {
@@ -513,6 +516,7 @@ impl CodexRun {
             done: false,
             limit_at: None,
             reset_read: false,
+            clock,
             server,
             rules,
             _scratch: scratch,
@@ -534,7 +538,7 @@ impl CodexRun {
             .iter()
             .any(|event| matches!(event, BackendEvent::UsageLimit { .. }))
         {
-            self.limit_at = Some(SystemClock.now());
+            self.limit_at = Some(self.clock.now());
         }
         self.pending.extend(events);
         if !self.parser.ended() {
@@ -564,8 +568,14 @@ impl CodexRun {
             return;
         }
         let said = self.parser.limit_said().unwrap_or_default();
-        let said_at = self.limit_at.unwrap_or_else(|| SystemClock.now());
-        let confirmed = crate::reset::confirmed(self.launch.home.as_deref(), said, said_at).await;
+        let said_at = self.limit_at.unwrap_or_else(|| self.clock.now());
+        let confirmed = crate::reset::confirmed(
+            self.launch.home.as_deref(),
+            said,
+            said_at,
+            self.clock.as_ref(),
+        )
+        .await;
         if let Some(BackendEvent::UsageLimit { resets_at }) = self.pending.front_mut() {
             *resets_at = confirmed;
         }
@@ -574,7 +584,7 @@ impl CodexRun {
 
     async fn on_eof(&mut self) {
         // Whatever Codex said, it said before it closed its output.
-        let closed_at = SystemClock.now();
+        let closed_at = self.clock.now();
         let secret = self.server.as_ref().map(|server| server.token().to_owned());
         if let Some(process) = self.process.as_mut() {
             let status = process.exit_within(EXIT_AFTER_EOF).await;
@@ -831,5 +841,84 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(!path.exists());
+    }
+
+    /// A clock that reads `from` when made and moves on in real time.
+    #[derive(Debug)]
+    struct Moving {
+        from: Timestamp,
+        made: std::time::Instant,
+    }
+
+    impl Clock for Moving {
+        fn now(&self) -> Timestamp {
+            self.from + self.made.elapsed()
+        }
+
+        fn sleep_until(&self, deadline: Timestamp) -> threadlane_core::time::Sleep {
+            Box::pin(tokio::time::sleep(deadline.saturating_since(self.now())))
+        }
+    }
+
+    /// The last event of a run of a codex that says `limit` as its turn
+    /// fails and takes `exit_after` seconds to exit, on a clock that reads
+    /// `from` as it starts.
+    async fn limit_read(limit: &str, exit_after: u32, from: Timestamp) -> Option<BackendEvent> {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("codex");
+        threadlane_testkit::script::write_executable(
+            &program,
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\ncat <<'LINES'\n{}\n{}\nLINES\nsleep {exit_after}\nexit 1\n",
+                serde_json::json!({"type": "thread.started", "thread_id": "t"}),
+                serde_json::json!({"type": "turn.failed", "error": {"message": limit}}),
+            ),
+        );
+        let launch = Launch {
+            program,
+            // No login, so no usage read over the network.
+            home: Some(dir.path().join("no-login")),
+            working_dir: dir.path().to_owned(),
+            ..launch()
+        };
+        let session = NativeSession::Start { id: String::new() };
+        let clock = Arc::new(Moving {
+            from,
+            made: std::time::Instant::now(),
+        });
+        let mut run = CodexRun::start(launch, &session, None, None, None, clock).unwrap();
+        let mut last = None;
+        while let Some(event) = run.next_event().await {
+            last = Some(event);
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn a_time_of_day_said_before_midnight_is_on_that_day_after_the_exit_wait() {
+        // Codex runs in this machine's zone; without one it states nothing.
+        let Ok(zone) = jiff::tz::TimeZone::try_system() else {
+            return;
+        };
+        let local = |text: &str| {
+            let local: jiff::civil::DateTime = text.parse().unwrap();
+            let instant = zone.to_ambiguous_timestamp(local).compatible().unwrap();
+            Timestamp::from_millis(instant.as_millisecond())
+        };
+        let said = "You've hit your usage limit. Try again at 12:05 AM.";
+        // Said just before midnight, and Codex exits seconds after it:
+        // this morning's 12:05 has passed, so the fallback cooldown, not a
+        // wait until tomorrow's.
+        assert_eq!(
+            limit_read(said, 3, local("2026-12-09T23:59:58.500")).await,
+            Some(BackendEvent::UsageLimit { resets_at: None })
+        );
+        // Said after midnight, the same words are minutes away.
+        assert_eq!(
+            limit_read(said, 0, local("2026-12-10T00:00:05")).await,
+            Some(BackendEvent::UsageLimit {
+                resets_at: Some(local("2026-12-10T00:06:00"))
+            })
+        );
     }
 }
