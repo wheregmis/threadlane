@@ -146,6 +146,11 @@ async fn a_preview_shows_the_commit_license_skills_and_what_is_left_out() {
     assert_eq!(shown.source.repository, "acme/plugins");
     assert_eq!(shown.source.path, FOLDER);
     assert_eq!(shown.source.commit, commit('a'));
+    assert_eq!(
+        shown.source.reference.as_deref(),
+        Some("main"),
+        "an update follows it"
+    );
     assert_eq!(shown.version.as_deref(), Some("1.2.0"));
     assert_eq!(shown.license.as_deref(), Some("MIT"));
     assert_eq!(shown.repository_license.as_deref(), Some("Apache-2.0"));
@@ -308,4 +313,336 @@ async fn an_unsafe_or_unreadable_bundle_is_refused() {
     publish(&github, &commit('a'), &[("README.md", "100644", "x")]);
     let refused = preview(&hub).await.unwrap_err();
     assert!(refused.to_string().contains("plugin.json"), "{refused}");
+}
+
+// Updating and removing imported skills (#907).
+
+/// A worker that can change its imports and lists `bundles` as imported.
+fn changing(bundles: &[(&str, char, &[&str])]) -> MachineReport {
+    let mut report = usable_report();
+    let bundles: Vec<Json> = bundles
+        .iter()
+        .map(|(name, digit, skills)| {
+            json!({"name": name, "skills": skills, "source": {
+                "repository": "acme/plugins", "path": FOLDER,
+                "commit": commit(*digit), "reference": "main"}})
+        })
+        .collect();
+    report.capabilities = json!({"skill_import": true, "skill_change": true,
+        "imported_skills": bundles});
+    report
+}
+
+async fn org(hub: &TestHub, request: OrgRequest) -> Result<OrgReply, ApiError> {
+    hub.api.org(request).await
+}
+
+async fn imported(hub: &TestHub) -> threadlane_core::skill_import::ImportedSkills {
+    match org(hub, OrgRequest::ImportedSkills).await.unwrap() {
+        OrgReply::ImportedSkills { imported } => imported,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn preview_update(
+    hub: &TestHub,
+    machine: MachineId,
+    at: char,
+) -> Result<threadlane_core::skill_import::SkillUpdate, ApiError> {
+    let request = OrgRequest::PreviewSkillUpdate {
+        machine,
+        name: "testing".into(),
+        commit: commit(at),
+    };
+    match org(hub, request).await? {
+        OrgReply::SkillUpdate { update } => Ok(*update),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn changed(hub: &TestHub, request: OrgRequest) -> Result<Vec<SkillOutcome>, ApiError> {
+    match org(hub, request).await? {
+        OrgReply::SkillsImported { skills } => Ok(skills),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn update_request(review: &str, machine: MachineId, at: char) -> OrgRequest {
+    OrgRequest::UpdateSkillBundle {
+        review: review.to_owned(),
+        machine,
+        name: "testing".into(),
+        commit: commit(at),
+    }
+}
+
+fn remove_request(machine: MachineId, at: char) -> OrgRequest {
+    OrgRequest::RemoveSkillBundle {
+        machine,
+        name: "testing".into(),
+        commit: commit(at),
+    }
+}
+
+/// The next change `link` is sent, if any comes soon.
+async fn change_received(
+    link: &Arc<dyn HubLink>,
+) -> Option<(String, threadlane_core::skill_import::SkillChange)> {
+    let next = async {
+        loop {
+            if let HubMessage::ChangeSkills { id, change } = link.next_message().await? {
+                return Some((id, change));
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(300), next)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn outcome(name: &str, result: SkillResult) -> SkillOutcome {
+    SkillOutcome {
+        name: name.into(),
+        result,
+        found_by: Vec::new(),
+        readiness: Vec::new(),
+    }
+}
+
+fn publish_junit(github: &FakeGithub, at: char, notes: &str) {
+    let junit = skill_md("junit");
+    publish(
+        github,
+        &commit(at),
+        &[
+            ("plugin.json", "100644", &manifest()),
+            ("skills/junit/SKILL.md", "100644", &junit),
+            ("skills/junit/notes.md", "100644", notes),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn an_update_shows_both_commits_and_sends_the_reviewed_one_to_that_worker_only() {
+    use threadlane_core::model::{BackendKind, NewAgent, SkillBinding};
+    use threadlane_core::skill_import::SkillChange;
+    use threadlane_core::store::OrgStore as _;
+
+    let (hub, github) = hub().await;
+    hub.link
+        .hello(&changing(&[("testing", 'a', &["junit", "pytest"])]))
+        .await
+        .unwrap();
+    let (laptop, laptop_link) = hub.other_machine("laptop").await;
+    laptop_link
+        .hello(&changing(&[("testing", 'a', &["junit", "pytest"])]))
+        .await
+        .unwrap();
+    let (_older, _older_link) = hub.other_machine("older").await;
+    hub.db
+        .create_agent(&NewAgent {
+            skills: vec![SkillBinding {
+                backend: BackendKind::Codex,
+                name: "pytest".into(),
+            }],
+            ..NewAgent::named("Tester", "Tests")
+        })
+        .await
+        .unwrap();
+
+    let listed = imported(&hub).await;
+    let on = |id| listed.workers.iter().find(|w| w.machine == id).unwrap();
+    assert_eq!(on(laptop).state, ImportState::Ready);
+    assert_eq!(on(laptop).bundles[0].source.commit, commit('a'));
+    assert_eq!(on(_older).state, ImportState::Outdated);
+    assert!(on(_older).bundles.is_empty());
+    let bound =
+        threadlane_core::skill_import::bound_to(&listed.bound, &on(laptop).bundles[0].skills);
+    assert_eq!(bound, [("Tester", vec!["pytest"])]);
+
+    publish_junit(&github, 'b', "reviewed");
+    let update = preview_update(&hub, laptop, 'a').await.unwrap();
+    assert_eq!(update.installed.source.commit, commit('a'));
+    assert_eq!(update.preview.source.commit, commit('b'));
+    assert_eq!(update.preview.source.reference.as_deref(), Some("main"));
+    assert_eq!(update.worker, "laptop");
+    assert!(!update.is_current());
+    assert_eq!(update.dropped(), ["pytest"], "dropped skills are shown");
+    assert_eq!(update.bound.len(), 1);
+    assert!(
+        change_received(&laptop_link).await.is_none(),
+        "a review changes nothing"
+    );
+
+    // The branch moves on between the review and the update.
+    publish_junit(&github, 'c', "newer");
+    let worker = async {
+        let (id, change) = change_received(&laptop_link)
+            .await
+            .expect("the selected worker");
+        assert!(
+            hub.link
+                .skills_imported(&id, &Ok(Vec::new()))
+                .await
+                .is_err(),
+            "another worker cannot answer for it"
+        );
+        let answer = vec![
+            outcome("junit", SkillResult::Updated),
+            outcome("pytest", SkillResult::Removed),
+        ];
+        laptop_link.skills_imported(&id, &Ok(answer)).await.unwrap();
+        change
+    };
+    let (result, change) = tokio::join!(
+        changed(&hub, update_request(&update.preview.review, laptop, 'a')),
+        worker
+    );
+    assert_eq!(result.unwrap()[1].result, SkillResult::Removed);
+    let SkillChange::Update {
+        name,
+        commit: from,
+        bundle,
+    } = change
+    else {
+        panic!("{change:?}")
+    };
+    assert_eq!((name.as_str(), from), ("testing", commit('a')));
+    assert_eq!(
+        bundle.source.commit,
+        commit('b'),
+        "exactly the reviewed revision"
+    );
+    assert_eq!(&*bundle.skills[0].files[1].data, b"reviewed");
+    assert!(change_received(&hub.link).await.is_none(), "not selected");
+
+    // Removal goes to that worker alone too.
+    let worker = async {
+        let (id, change) = change_received(&laptop_link)
+            .await
+            .expect("the selected worker");
+        laptop_link
+            .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Removed)]))
+            .await
+            .unwrap();
+        change
+    };
+    let (result, change) = tokio::join!(changed(&hub, remove_request(laptop, 'a')), worker);
+    assert_eq!(result.unwrap()[0].result, SkillResult::Removed);
+    assert_eq!(
+        change,
+        SkillChange::Remove {
+            name: "testing".into(),
+            commit: commit('a')
+        }
+    );
+    assert!(change_received(&hub.link).await.is_none(), "not selected");
+}
+
+#[tokio::test]
+async fn stale_offline_and_refused_changes_fail_clearly() {
+    let (hub, github) = hub().await;
+    hub.link
+        .hello(&changing(&[("testing", 'a', &["junit"])]))
+        .await
+        .unwrap();
+    let me = hub.machine;
+    publish_junit(&github, 'b', "newer");
+    let review = preview_update(&hub, me, 'a').await.unwrap().preview.review;
+
+    // An import the worker no longer reports.
+    let stale = changed(&hub, remove_request(me, 'z')).await.unwrap_err();
+    assert!(
+        matches!(&stale, ApiError::NotFound(why) if why.contains("no longer installed")),
+        "{stale}"
+    );
+    let odd = OrgRequest::RemoveSkillBundle {
+        machine: me,
+        name: "testing".into(),
+        commit: "é".repeat(20),
+    };
+    let stale = changed(&hub, odd).await.unwrap_err();
+    assert!(stale.to_string().contains("éééééééééééé is no"), "{stale}");
+    let stale = preview_update(&hub, me, 'z').await.unwrap_err();
+    assert!(stale.to_string().contains("no longer installed"), "{stale}");
+    // A review this hub does not keep.
+    let unknown = changed(&hub, update_request("not-a-review", me, 'a'))
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.to_string().contains("review the update again"),
+        "{unknown}"
+    );
+    // A review of another folder.
+    let elsewhere = preview(&hub).await;
+    assert!(elsewhere.is_ok());
+    let mut other = changing(&[("testing", 'a', &["junit"])]);
+    other.capabilities["imported_skills"][0]["source"]["path"] = json!("plugins/other");
+    hub.link.hello(&other).await.unwrap();
+    let wrong = changed(&hub, update_request(&review, me, 'a'))
+        .await
+        .unwrap_err();
+    assert!(wrong.to_string().contains("not of the folder"), "{wrong}");
+    hub.link
+        .hello(&changing(&[("testing", 'a', &["junit"])]))
+        .await
+        .unwrap();
+
+    // The worker refuses, for example because its revision changed since.
+    let worker = async {
+        let (id, _) = change_received(&hub.link).await.expect("sent");
+        hub.link
+            .skills_imported(&id, &Err("no longer installed".into()))
+            .await
+            .unwrap();
+    };
+    let (refused, ()) = tokio::join!(changed(&hub, update_request(&review, me, 'a')), worker);
+    let refused = refused.unwrap_err();
+    assert!(
+        refused.to_string().contains("refused: no longer installed"),
+        "{refused}"
+    );
+
+    // A branch GitHub no longer has.
+    let mut gone = changing(&[("testing", 'a', &["junit"])]);
+    gone.capabilities["imported_skills"][0]["source"]["reference"] = json!("gone");
+    hub.link.hello(&gone).await.unwrap();
+    let unreadable = preview_update(&hub, me, 'a').await.unwrap_err();
+    assert!(unreadable.to_string().contains("\"gone\""), "{unreadable}");
+
+    // An older worker, and an offline one.
+    hub.link.hello(&importing()).await.unwrap();
+    let older = changed(&hub, remove_request(me, 'a')).await.unwrap_err();
+    assert!(older.to_string().contains("older version"), "{older}");
+    hub.link
+        .hello(&changing(&[("testing", 'a', &["junit"])]))
+        .await
+        .unwrap();
+    hub.db
+        .set_machine_status(me, MachineStatus::Offline)
+        .await
+        .unwrap();
+    for request in [update_request(&review, me, 'a'), remove_request(me, 'a')] {
+        let offline = changed(&hub, request).await.unwrap_err();
+        assert!(offline.to_string().contains("offline"), "{offline}");
+    }
+    let offline = preview_update(&hub, me, 'a').await.unwrap_err();
+    assert!(offline.to_string().contains("offline"), "{offline}");
+    assert!(change_received(&hub.link).await.is_none());
+    // The list still shows what it last reported.
+    let listed = imported(&hub).await;
+    let mine = listed.workers.iter().find(|w| w.machine == me).unwrap();
+    assert_eq!(mine.state, ImportState::Offline);
+    assert_eq!(mine.bundles.len(), 1);
+
+    // Another space lists none of it.
+    let other = TestHub::start().await;
+    assert!(
+        imported(&other)
+            .await
+            .workers
+            .iter()
+            .all(|w| w.bundles.is_empty())
+    );
 }

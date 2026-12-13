@@ -500,6 +500,7 @@ mod tests {
                 repository: "acme/plugins".into(),
                 path: String::new(),
                 commit: "a".repeat(40),
+                reference: None,
             },
             license: None,
             license_text: None,

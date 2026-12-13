@@ -245,6 +245,31 @@ pub enum OrgRequest {
     /// Installs the reviewed bundle on one worker of the space. `review` is
     /// [`BundlePreview::review`](crate::skill_import::BundlePreview::review).
     InstallSkillBundle { review: String, machine: MachineId },
+    /// What Threadlane imported on each worker of the space, and the agents
+    /// that bind those skills (#907). Older hubs reject it.
+    ImportedSkills,
+    /// Reads the import `name` at `commit` on `machine` again from its
+    /// repository folder, for review before an update (#907).
+    PreviewSkillUpdate {
+        machine: MachineId,
+        name: String,
+        commit: String,
+    },
+    /// Replaces the import `name` at `commit` on `machine` with the reviewed
+    /// revision `review` (#907).
+    UpdateSkillBundle {
+        review: String,
+        machine: MachineId,
+        name: String,
+        commit: String,
+    },
+    /// Deletes the skills of the import `name` at `commit` from `machine`
+    /// (#907).
+    RemoveSkillBundle {
+        machine: MachineId,
+        name: String,
+        commit: String,
+    },
     CreateAgentWithSkills {
         name: String,
         role: String,
@@ -537,6 +562,12 @@ pub enum OrgReply {
     },
     SkillsImported {
         skills: Vec<crate::skill_import::SkillOutcome>,
+    },
+    ImportedSkills {
+        imported: crate::skill_import::ImportedSkills,
+    },
+    SkillUpdate {
+        update: Box<crate::skill_import::SkillUpdate>,
     },
     Models {
         models: BTreeMap<BackendKind, Vec<crate::backend::ModelChoice>>,

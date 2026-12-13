@@ -1019,6 +1019,92 @@ impl ClientCore {
         }
     }
 
+    /// What Threadlane imported on each worker of the space, and the agents
+    /// that bind those skills (#907). Older hubs refuse it.
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn imported_skills(
+        &self,
+        space: Option<&str>,
+    ) -> Result<threadlane_core::skill_import::ImportedSkills, ClientError> {
+        match self.org(space, OrgRequest::ImportedSkills).await? {
+            (_, OrgReply::ImportedSkills { imported }) => Ok(imported),
+            (space, _) => Err(wrong_reply(&space, "imported skills")),
+        }
+    }
+
+    /// Reads the import `name` at `commit` on `machine` again, for review
+    /// before an update (#907).
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn preview_skill_update(
+        &self,
+        space: Option<&str>,
+        machine: threadlane_core::ids::MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<threadlane_core::skill_import::SkillUpdate, ClientError> {
+        let request = OrgRequest::PreviewSkillUpdate {
+            machine,
+            name: name.to_owned(),
+            commit: commit.to_owned(),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::SkillUpdate { update }) => Ok(*update),
+            (space, _) => Err(wrong_reply(&space, "a skill update")),
+        }
+    }
+
+    /// Replaces the import `name` at `commit` on `machine` with the revision
+    /// reviewed as `review` (#907).
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn update_skill_bundle(
+        &self,
+        space: Option<&str>,
+        review: &str,
+        machine: threadlane_core::ids::MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<Vec<threadlane_core::skill_import::SkillOutcome>, ClientError> {
+        let request = OrgRequest::UpdateSkillBundle {
+            review: review.to_owned(),
+            machine,
+            name: name.to_owned(),
+            commit: commit.to_owned(),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::SkillsImported { skills }) => Ok(skills),
+            (space, _) => Err(wrong_reply(&space, "updated skills")),
+        }
+    }
+
+    /// Deletes the skills of the import `name` at `commit` from `machine`
+    /// (#907).
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors.
+    pub async fn remove_skill_bundle(
+        &self,
+        space: Option<&str>,
+        machine: threadlane_core::ids::MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<Vec<threadlane_core::skill_import::SkillOutcome>, ClientError> {
+        let request = OrgRequest::RemoveSkillBundle {
+            machine,
+            name: name.to_owned(),
+            commit: commit.to_owned(),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::SkillsImported { skills }) => Ok(skills),
+            (space, _) => Err(wrong_reply(&space, "removed skills")),
+        }
+    }
+
     /// Lists the models each backend on the selected hub offers, with the
     /// backends that could not list theirs.
     ///

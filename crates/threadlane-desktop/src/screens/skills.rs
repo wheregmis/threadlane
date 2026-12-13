@@ -100,6 +100,7 @@ impl Desktop {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.state.skill_import(&import_space).is_none() {
                             this.state.open_skill_import(&import_space);
+                            this.load_imported_skills(import_space.clone(), cx);
                         }
                         cx.notify();
                     })),

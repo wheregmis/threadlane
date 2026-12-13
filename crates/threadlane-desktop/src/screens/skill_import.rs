@@ -1,5 +1,6 @@
 //! The "Import from GitHub" pane of `Team → Skills` (#884): a link, the
-//! review of what it holds, a worker, and an explicit install.
+//! review of what it holds, a worker, and an explicit install. Above it,
+//! what Threadlane imported on each worker, with Update and Remove (#907).
 
 use std::sync::Arc;
 
@@ -9,10 +10,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::*;
-use threadlane_core::skill_import::{BundlePreview, ImportState};
+use threadlane_core::ids::MachineId;
+use threadlane_core::skill_import::{BundlePreview, ImportState, SkillResult, SkillUpdate};
 use threadlane_desktop::{
-    Activity, ImportBusy, SkillImportView, count_form, describe, import_worker_label, license_line,
-    skill_outcome_line,
+    Activity, ImportBusy, PendingChange, SkillImportView, bound_warning, count_form, describe,
+    import_worker_label, installed_line, license_line, short_commit, skill_outcome_line,
 };
 
 use crate::Desktop;
@@ -67,8 +69,11 @@ impl Desktop {
                     .map_err(|error| describe(&error));
                 (space, request, result)
             },
-            |this, (space, request, result), _| {
+            |this, (space, request, result), cx| {
                 let note = this.state.apply_bundle_install(&space, &request, result);
+                if note.is_ok() {
+                    this.load_imported_skills(space, cx);
+                }
                 this.state.report(match note {
                     Ok(note) => Activity::Done(note),
                     Err(why) => Activity::Failed(why),
@@ -77,6 +82,411 @@ impl Desktop {
             cx,
         );
         cx.notify();
+    }
+
+    /// Reads what Threadlane imported on the space's workers (#907).
+    pub(super) fn load_imported_skills(&mut self, space: String, cx: &mut Context<Self>) {
+        let Some(pane) = self.state.begin_imported_listing(&space) else {
+            return;
+        };
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let result = core
+                    .read()
+                    .await
+                    .imported_skills(Some(&space))
+                    .await
+                    .map_err(|error| describe(&error));
+                (space, result)
+            },
+            move |this, (space, result), cx| {
+                if this.state.apply_imported_listing(&space, pane, result) {
+                    this.load_imported_skills(space, cx);
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn review_skill_update(
+        &mut self,
+        space: String,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self
+            .state
+            .begin_update_review(&space, machine, name, commit)
+        else {
+            return;
+        };
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let result = core
+                    .read()
+                    .await
+                    .preview_skill_update(
+                        Some(&space),
+                        request.machine,
+                        &request.name,
+                        &request.commit,
+                    )
+                    .await
+                    .map_err(|error| describe(&error));
+                (space, request.token, result)
+            },
+            |this, (space, token, result), _| {
+                this.state.apply_update_review(&space, token, result);
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Applies the update or removal the pane shows.
+    fn apply_import_change(&mut self, space: String, cx: &mut Context<Self>) {
+        let Some(request) = self.state.begin_import_change(&space) else {
+            return;
+        };
+        self.state.report(Activity::Working(match request.review {
+            Some(_) => format!("Updating {} on {}…", request.name, request.worker),
+            None => format!("Removing {} from {}…", request.name, request.worker),
+        }));
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let client = core.read().await;
+                let result = match &request.review {
+                    Some(review) => {
+                        client
+                            .update_skill_bundle(
+                                Some(&space),
+                                review,
+                                request.machine,
+                                &request.name,
+                                &request.commit,
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .remove_skill_bundle(
+                                Some(&space),
+                                request.machine,
+                                &request.name,
+                                &request.commit,
+                            )
+                            .await
+                    }
+                }
+                .map_err(|error| describe(&error));
+                (space, request, result)
+            },
+            |this, (space, request, result), cx| {
+                let note = this.state.apply_import_change(&space, &request, result);
+                // Either way the worker may have changed; list it again.
+                this.load_imported_skills(space, cx);
+                this.state.report(match note {
+                    Ok(note) => Activity::Done(note),
+                    Err(why) => Activity::Failed(why),
+                });
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// What Threadlane imported on each worker, with Update and Remove.
+    fn imported_list<E: ParentElement>(
+        &self,
+        mut pane: E,
+        space: &str,
+        view: &SkillImportView,
+        cx: &mut Context<Self>,
+    ) -> E {
+        let busy = view.busy.is_some();
+        let refresh = space.to_owned();
+        pane = pane.child(
+            section("Installed by Threadlane").child(
+                button("skill-imports-refresh")
+                    .small()
+                    .ghost()
+                    .label(if view.listing {
+                        "Reading…"
+                    } else {
+                        "Refresh"
+                    })
+                    .disabled(view.listing)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_imported_skills(refresh.clone(), cx);
+                    })),
+            ),
+        );
+        if let Some(why) = &view.listing_error {
+            pane = pane.child(
+                meta(format!("Could not list imported skills: {why}"), cx)
+                    .whitespace_normal()
+                    .text_color(Status::Failed.text(cx.theme())),
+            );
+        }
+        let workers = view.imports();
+        if view.imported.is_some() && workers.is_empty() {
+            pane = pane.child(
+                meta(
+                    "No worker of this space lists a skill imported from GitHub. Skills from a provider's own folders are not shown here and are never changed.",
+                    cx,
+                )
+                .whitespace_normal(),
+            );
+        }
+        let bound = view
+            .imported
+            .as_ref()
+            .map(|imported| imported.bound.as_slice())
+            .unwrap_or_default();
+        for worker in workers {
+            let state = match worker.state {
+                ImportState::Ready => None,
+                ImportState::Offline => Some("offline; shows what it last reported"),
+                ImportState::Outdated => Some("needs an update to change its imports"),
+            };
+            for bundle in &worker.bundles {
+                let id = format!(
+                    "{}-{}-{}",
+                    worker.machine,
+                    bundle.name,
+                    short_commit(&bundle.source.commit)
+                );
+                let (update, remove) = (space.to_owned(), space.to_owned());
+                let (machine, name, commit) = (
+                    worker.machine,
+                    bundle.name.clone(),
+                    bundle.source.commit.clone(),
+                );
+                let (remove_name, remove_commit) = (name.clone(), commit.clone());
+                let mut row = v_flex()
+                    .gap(XS)
+                    .child(
+                        div()
+                            .text_size(TYPE_BODY)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{} on {}", bundle.name, worker.name)),
+                    )
+                    .child(meta(installed_line(bundle), cx).whitespace_normal());
+                let agents = threadlane_core::skill_import::bound_to(bound, &bundle.skills);
+                if !agents.is_empty() {
+                    let names: Vec<String> = agents
+                        .iter()
+                        .map(|(agent, skills)| format!("{agent} ({})", skills.join(", ")))
+                        .collect();
+                    row = row.child(
+                        meta(format!("Bound to {}", names.join(", ")), cx).whitespace_normal(),
+                    );
+                }
+                if let Some(state) = state {
+                    row = row.child(
+                        meta(format!("{}: {state}", worker.name), cx)
+                            .whitespace_normal()
+                            .text_color(Status::Waiting.text(cx.theme())),
+                    );
+                }
+                let ready = worker.state == ImportState::Ready;
+                row = row.child(
+                    h_flex()
+                        .gap(XS)
+                        .child(
+                            button(SharedString::from(format!("skill-import-update-{id}")))
+                                .small()
+                                .outline()
+                                .label("Update…")
+                                .disabled(busy || !ready)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.review_skill_update(
+                                        update.clone(),
+                                        machine,
+                                        &name,
+                                        &commit,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            button(SharedString::from(format!("skill-import-remove-{id}")))
+                                .small()
+                                .ghost()
+                                .label("Remove…")
+                                .disabled(busy || !ready)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.ask_import_removal(
+                                        &remove,
+                                        machine,
+                                        &remove_name,
+                                        &remove_commit,
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                pane = pane.child(row);
+            }
+        }
+        if let Some(change) = &view.change {
+            pane = self.pending_change(pane, space, view, change, cx);
+        }
+        pane
+    }
+
+    /// The update's two commits and review, or the removal to confirm,
+    /// with the agents bound to what changes.
+    fn pending_change<E: ParentElement>(
+        &self,
+        mut pane: E,
+        space: &str,
+        view: &SkillImportView,
+        change: &PendingChange,
+        cx: &mut Context<Self>,
+    ) -> E {
+        let busy = view.busy.is_some();
+        let (apply, cancel) = (space.to_owned(), space.to_owned());
+        let warning = bound_warning(
+            &change.bound(),
+            matches!(change, PendingChange::Remove { .. }),
+        );
+        let label = match (change, view.busy) {
+            (_, Some(ImportBusy::Updating)) => "Updating…".to_owned(),
+            (_, Some(ImportBusy::Removing)) => "Removing…".to_owned(),
+            (PendingChange::Update(update), _) => format!("Update on {}", update.worker),
+            (PendingChange::Remove { worker, .. }, _) => format!("Remove from {worker}"),
+        };
+        let mut can_apply = !busy;
+        match change {
+            PendingChange::Update(update) => {
+                can_apply &= !update.is_current();
+                pane = self.update_commits(pane, update, cx);
+            }
+            PendingChange::Remove { worker, bundle, .. } => {
+                pane = pane.child(section(format!("Remove {} from {worker}?", bundle.name))).child(
+                    meta(
+                        format!(
+                            "Deletes {} from {worker}'s imported skills for this space only. Other workers, other spaces and provider skills stay as they are.",
+                            bundle.skills.join(", ")
+                        ),
+                        cx,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+        }
+        if let Some(warning) = warning {
+            pane = pane.child(
+                meta(warning, cx)
+                    .whitespace_normal()
+                    .text_color(Status::Waiting.text(cx.theme())),
+            );
+        }
+        let confirm = button("skill-import-apply-change").label(label);
+        let confirm = if matches!(change, PendingChange::Remove { .. }) {
+            confirm.danger()
+        } else {
+            confirm.primary()
+        };
+        pane =
+            pane.child(
+                h_flex()
+                    .gap(XS)
+                    .child(confirm.disabled(!can_apply).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.apply_import_change(apply.clone(), cx);
+                        },
+                    )))
+                    .child(
+                        button("skill-import-cancel-change")
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.cancel_import_change(&cancel);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if let PendingChange::Update(update) = change {
+            pane = self.bundle_review(pane, &update.preview, cx);
+        }
+        pane
+    }
+
+    /// Both pinned commits of an update, and what it removes.
+    fn update_commits<E: ParentElement>(
+        &self,
+        mut pane: E,
+        update: &SkillUpdate,
+        cx: &mut Context<Self>,
+    ) -> E {
+        let mono = cx.theme().mono_font_family.clone();
+        pane = pane
+            .child(section(format!(
+                "Update {} on {}",
+                update.installed.name, update.worker
+            )))
+            .child(
+                h_flex().gap(XS).child(meta("Installed", cx)).child(
+                    self.copyable(
+                        "skill-update-installed",
+                        update.installed.source.commit.clone(),
+                        cx,
+                    )
+                    .font_family(mono.clone()),
+                ),
+            )
+            .child(
+                h_flex().gap(XS).child(meta("Reviewed", cx)).child(
+                    self.copyable(
+                        "skill-update-reviewed",
+                        update.preview.source.commit.clone(),
+                        cx,
+                    )
+                    .font_family(mono),
+                ),
+            );
+        if update.is_current() {
+            pane = pane.child(
+                meta(
+                    "The installed commit is the latest; there is nothing to update.",
+                    cx,
+                )
+                .whitespace_normal(),
+            );
+        } else {
+            pane = pane.child(
+                meta(
+                    "Exactly the reviewed commit is installed. If any step fails, the installed one stays as it is.",
+                    cx,
+                )
+                .whitespace_normal(),
+            );
+        }
+        let dropped = update.dropped();
+        if !dropped.is_empty() {
+            pane = pane.child(
+                meta(
+                    format!(
+                        "The newer revision no longer has {}; updating removes {}.",
+                        dropped.join(", "),
+                        if dropped.len() == 1 { "it" } else { "them" }
+                    ),
+                    cx,
+                )
+                .whitespace_normal()
+                .text_color(Status::Waiting.text(cx.theme())),
+            );
+        }
+        pane
     }
 
     pub(super) fn skill_import_pane(
@@ -138,6 +548,7 @@ impl Desktop {
                             })),
                     ),
             );
+        pane = self.imported_list(pane, space, view, cx);
         if let Some(preview) = &view.preview {
             pane = self.bundle_review(pane, preview, cx);
             pane = self.bundle_install(pane, space, view, preview, cx);
@@ -160,13 +571,21 @@ impl Desktop {
                     line
                 });
             }
-            pane = pane.child(
-                meta(
-                    "To use one, open an agent and pick it under its provider's skills.",
-                    cx,
+            let usable = skills.iter().any(|skill| {
+                !matches!(
+                    skill.result,
+                    SkillResult::Removed | SkillResult::Kept { .. }
                 )
-                .whitespace_normal(),
-            );
+            });
+            if usable {
+                pane = pane.child(
+                    meta(
+                        "To use one, open an agent and pick it under its provider's skills.",
+                        cx,
+                    )
+                    .whitespace_normal(),
+                );
+            }
         }
         pane.into_any_element()
     }

@@ -121,7 +121,8 @@ pub use settings::{
     PacingField, SETTINGS_FILE, SpaceRow, VersionChoice, load_metrics, parse_pacing,
 };
 pub use skill_import::{
-    ImportBusy, InstallRequest, SkillImportView, import_worker_label, license_line,
+    ChangeRequest, ImportBusy, InstallRequest, PendingChange, SkillImportView, UpdateReviewRequest,
+    bound_warning, import_worker_label, installed_line, license_line, short_commit,
     skill_outcome_line,
 };
 pub use skills::{

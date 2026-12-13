@@ -95,8 +95,8 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     use threadlane_core::link::HubMessage;
     use threadlane_core::model::BackendKind;
     use threadlane_core::skill_import::{
-        BundleSkill, BundleSource, ProviderReadiness, SkillBundle, SkillFile, SkillReadiness,
-        SkillResult,
+        BundleSkill, BundleSource, ProviderReadiness, SkillBundle, SkillChange, SkillFile,
+        SkillReadiness, SkillResult, installed,
     };
     let mut base = None;
     let h = Harness::with_config(|config| {
@@ -133,6 +133,7 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
                 repository: "acme/plugins".into(),
                 path: String::new(),
                 commit: "a".repeat(40),
+                reference: None,
             },
             license: None,
             license_text: None,
@@ -173,6 +174,76 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
         std::fs::read_to_string(base.join("skills/fresh/SKILL.md")).unwrap(),
         "reviewed"
     );
+    // The report sent before the answer lists what this import wrote (#907).
+    let report = h.link.reports().pop().expect("a report after the import");
+    assert_eq!(report.capabilities["skill_change"], serde_json::json!(true));
+    let listed = installed(&report.capabilities).expect("listed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].skills, ["fresh"], "only what it wrote");
+
+    // An update replaces exactly that import's skills.
+    let mut newer = skill("fresh");
+    newer.files[0].data = b"newer".as_slice().into();
+    h.link.push(HubMessage::ChangeSkills {
+        id: "two".into(),
+        change: SkillChange::Update {
+            name: "testing".into(),
+            commit: "a".repeat(40),
+            bundle: Box::new(SkillBundle {
+                name: "testing".into(),
+                source: BundleSource {
+                    repository: "acme/plugins".into(),
+                    path: String::new(),
+                    commit: "b".repeat(40),
+                    reference: None,
+                },
+                license: None,
+                license_text: None,
+                skills: vec![newer],
+            }),
+        },
+    });
+    eventually("the update's report", || h.link.imported().len() == 2).await;
+    let (id, outcome) = h.link.imported().remove(1);
+    assert_eq!(id, "two");
+    assert_eq!(outcome.expect("updated")[0].result, SkillResult::Updated);
+    assert_eq!(
+        std::fs::read_to_string(base.join("skills/fresh/SKILL.md")).unwrap(),
+        "newer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join("skills/junit/SKILL.md")).unwrap(),
+        "reviewed",
+        "another import's skill is left alone"
+    );
+    let report = h.link.reports().pop().expect("a report after the update");
+    let listed = installed(&report.capabilities).expect("listed");
+    assert_eq!(listed[0].source.commit, "b".repeat(40));
+
+    // A removal naming the replaced revision is stale and changes nothing.
+    let remove = |id: &str, digit: char| HubMessage::ChangeSkills {
+        id: id.into(),
+        change: SkillChange::Remove {
+            name: "testing".into(),
+            commit: digit.to_string().repeat(40),
+        },
+    };
+    h.link.push(remove("three", 'a'));
+    eventually("the stale removal's report", || {
+        h.link.imported().len() == 3
+    })
+    .await;
+    let (_, outcome) = h.link.imported().remove(2);
+    assert!(outcome.unwrap_err().contains("no longer installed"));
+    assert!(base.join("skills/fresh").exists());
+    h.link.push(remove("four", 'b'));
+    eventually("the removal's report", || h.link.imported().len() == 4).await;
+    let (_, outcome) = h.link.imported().remove(3);
+    assert_eq!(outcome.expect("removed")[0].result, SkillResult::Removed);
+    assert!(!base.join("skills/fresh").exists());
+    assert!(base.join("skills/junit").exists());
+    let report = h.link.reports().pop().expect("a report after the removal");
+    assert_eq!(installed(&report.capabilities), Some(Vec::new()));
 
     shutdown.send(()).expect("runner is running");
     task.await.expect("task").expect("run");
@@ -200,6 +271,7 @@ async fn import_one(
                 repository: "acme/plugins".into(),
                 path: String::new(),
                 commit: "a".repeat(40),
+                reference: None,
             },
             license: None,
             license_text: None,
