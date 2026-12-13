@@ -274,12 +274,16 @@ async fn conformance_a_usage_limit_is_reported_as_the_runner_expects() {
 }
 
 /// A local time some days from now that this machine's clocks show once,
-/// as Codex writes it in a usage-limit message, and the instant it names.
-fn a_reset_days_away() -> (String, jiff::Timestamp) {
+/// as Codex writes it in a usage-limit message, and the instant it names
+/// if this machine's zone is known, as the backend needs it to be.
+fn a_reset_days_away() -> (String, Option<jiff::Timestamp>) {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let zone = jiff::tz::TimeZone::system();
+    let (zone, known) = match jiff::tz::TimeZone::try_system() {
+        Ok(zone) => (zone, true),
+        Err(_) => (jiff::tz::TimeZone::UTC, false),
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
@@ -310,7 +314,7 @@ fn a_reset_days_away() -> (String, jiff::Timestamp) {
             local.minute(),
             if local.hour() < 12 { "AM" } else { "PM" },
         );
-        return (said, offset.to_timestamp(minute).unwrap());
+        return (said, known.then(|| offset.to_timestamp(minute).unwrap()));
     }
     panic!("no unambiguous local time in three days");
 }
@@ -334,12 +338,14 @@ async fn a_usage_limit_carries_the_reset_codex_states_on_this_machine_s_clock() 
         .await
         .expect("run starts");
     let events = collect(run.as_mut()).await;
-    let stated = threadlane_core::time::Timestamp::from_millis(reset.as_millisecond());
+    // In an unknown zone the stated time names no instant, so none is sent.
+    let stated = reset.map(|reset| {
+        threadlane_core::time::Timestamp::from_millis(reset.as_millisecond())
+            + Duration::from_secs(60)
+    });
     assert_eq!(
         events.last(),
-        Some(&BackendEvent::UsageLimit {
-            resets_at: Some(stated + Duration::from_secs(60))
-        }),
+        Some(&BackendEvent::UsageLimit { resets_at: stated }),
         "the end of the minute in {said:?}"
     );
 
