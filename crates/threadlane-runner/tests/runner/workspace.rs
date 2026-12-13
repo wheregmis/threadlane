@@ -909,19 +909,27 @@ async fn a_review_uses_the_submitted_commit_after_the_implementation_branch_move
         std::fs::read_to_string(implementation.join("work.txt")).unwrap(),
         "later edit"
     );
-    // The submitter's installed dependencies are reused, not left out of the checkout.
-    #[cfg(unix)]
-    {
-        assert!(
-            std::fs::symlink_metadata(review.join("node_modules"))
-                .unwrap()
-                .is_symlink()
-        );
-        assert_eq!(
-            std::fs::read_to_string(review.join("node_modules/dep.js")).unwrap(),
-            "installed"
-        );
+    // The submitter's installed dependencies are copied copy-on-write where
+    // the file system can clone them, and never linked (#933).
+    match std::fs::symlink_metadata(review.join("node_modules")) {
+        Ok(metadata) => {
+            assert!(metadata.is_dir(), "{metadata:?}");
+            assert_eq!(
+                std::fs::read_to_string(review.join("node_modules/dep.js")).unwrap(),
+                "installed"
+            );
+            // The Reviewer's build writes to its own copy only.
+            std::fs::write(review.join("node_modules/dep.js"), "rebuilt").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(implementation.join("node_modules/dep.js")).unwrap(),
+                "installed"
+            );
+        }
+        // APFS always clones; other file systems may not.
+        Err(error) if cfg!(target_os = "macos") => panic!("APFS clones: {error}"),
+        Err(_) => {}
     }
+    assert!(!review.join(".node_modules.threadlane-copy").exists());
     assert_eq!(
         s.workspaces
             .prepare_review(
@@ -1794,4 +1802,71 @@ async fn a_submodule_change_is_not_unchanged_when_git_ignores_submodules() {
     );
     let check = s.check_merge(T1).await;
     assert!(!check.unchanged, "{check:?}");
+}
+
+/// A build-cache link in the submitter's worktree, such as the `target` link
+/// Mr. Boxington manages, is neither linked nor copied into a review
+/// checkout: the tool makes the checkout its own, so the Reviewer's build
+/// never writes into the submitter's cache (#933).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_review_checkout_never_links_into_the_submitters_worktree() {
+    let s = setup();
+    let implementation = s.prepare(T1).await;
+    std::fs::write(implementation.join(".gitignore"), "target\ndist/\n").unwrap();
+    let cache = s.dir.path().join("build-cache");
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("artifact"), "submitter's build").unwrap();
+    std::os::unix::fs::symlink(&cache, implementation.join("target")).unwrap();
+    std::fs::create_dir_all(implementation.join("dist/assets")).unwrap();
+    std::fs::write(implementation.join("dist/assets/logo.svg"), "<svg/>").unwrap();
+    s.checkpoint(T1).await;
+    let submitted = s.check_merge(T1).await.revision.unwrap();
+
+    let paths = s
+        .workspaces
+        .prepare_review(
+            T1,
+            ReviewCheckout::Submission(RunId(10)),
+            std::slice::from_ref(&s.repository),
+            &[ReviewRevision {
+                repository: s.repository.id,
+                commit: submitted,
+            }],
+        )
+        .await
+        .unwrap();
+    let review = &paths[0];
+
+    assert!(
+        std::fs::symlink_metadata(review.join("target")).is_err(),
+        "the submitter's target link is left for the build tool to recreate"
+    );
+    match std::fs::symlink_metadata(review.join("dist")) {
+        Ok(metadata) => {
+            assert!(metadata.is_dir() && !metadata.is_symlink());
+            let logo = std::fs::canonicalize(review.join("dist/assets/logo.svg")).unwrap();
+            assert!(
+                logo.starts_with(std::fs::canonicalize(review).unwrap()),
+                "{logo:?} resolves outside the review checkout"
+            );
+            std::fs::remove_dir_all(review.join("dist")).unwrap();
+        }
+        Err(error) if cfg!(target_os = "macos") => panic!("APFS clones: {error}"),
+        Err(_) => {}
+    }
+    assert_eq!(
+        std::fs::read_to_string(implementation.join("dist/assets/logo.svg")).unwrap(),
+        "<svg/>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(implementation.join("target/artifact")).unwrap(),
+        "submitter's build"
+    );
+    assert!(
+        git(review, &["status", "--porcelain", "--ignored"])
+            .lines()
+            .all(|line| !line.contains("threadlane-copy")),
+        "no staged copy is left behind"
+    );
 }

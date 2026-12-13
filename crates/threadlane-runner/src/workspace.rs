@@ -1045,7 +1045,7 @@ impl Workspaces for GitWorkspaces {
                     ],
                 )
                 .await?;
-                link_dependencies(&self.worktree(task, repository), &path).await;
+                copy_dependencies(&self.worktree(task, repository), &path).await;
                 tokio::fs::write(&marker, b"").await.map_err(|error| {
                     io_error("marking the review worktree ready", &marker, &error)
                 })?;
@@ -1623,11 +1623,27 @@ async fn remove_worktree_set(
     remove_dir(dir).await
 }
 
-/// Links the ignored directories of the task's own worktree (installed
-/// dependencies and build caches such as `node_modules` or `target`) into a
-/// review checkout, so the Reviewer can rerun the build and tests the
-/// submitter set up. Best effort: a checkout without them is still reviewable.
-async fn link_dependencies(source: &Path, review: &Path) {
+/// How long `cp --reflink=always` may take to copy one ignored directory
+/// before the review checkout goes without it.
+const COPY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// Gives a review checkout its own copies of the ignored directories of the
+/// task's worktree (installed dependencies and build outputs such as
+/// `node_modules` or `dist`), so the Reviewer can rerun the submitter's
+/// build and tests without writing into the submitter's worktree or
+/// resolving paths outside the checkout (#933).
+///
+/// Nothing is linked. Each real directory is copied copy-on-write only
+/// (`fclonefileat(2)` on macOS, `cp --reflink=always` on Linux), so the copy
+/// is quick and costs no disk until either side changes it; there is never a
+/// full byte copy. Where the file system can't clone,
+/// or the copy runs out of time, the directory is left out and the Reviewer
+/// installs or builds it afresh. An ignored entry that is itself a symlink,
+/// such as the `target` link Mr. Boxington (`mbx`) manages, is left out
+/// too: the tool that owns it makes the review checkout its own on the
+/// first build, so the submitter's build cache is never shared. Best
+/// effort: a checkout without them is still reviewable.
+async fn copy_dependencies(source: &Path, review: &Path) {
     let Ok(ignored) = git(
         Some(source),
         [
@@ -1644,19 +1660,87 @@ async fn link_dependencies(source: &Path, review: &Path) {
         return;
     };
     for entry in ignored.split('\0').map(|entry| entry.trim_end_matches('/')) {
+        if entry.is_empty() {
+            continue;
+        }
         let (from, to) = (source.join(entry), review.join(entry));
-        // shortcut: symlinks are Unix-only; Windows reviewers get no dependencies.
-        #[cfg(unix)]
-        if !entry.is_empty()
-            && from.is_dir()
+        let is_real_dir = tokio::fs::symlink_metadata(&from)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        if is_real_dir
             && to.parent().is_some_and(Path::is_dir)
             && tokio::fs::symlink_metadata(&to).await.is_err()
         {
-            let _ = tokio::fs::symlink(&from, &to).await;
+            clone_dir(&from, &to).await;
         }
-        #[cfg(not(unix))]
-        let _ = (from, to);
     }
+}
+
+/// Copies `from` to `to` copy-on-write, or leaves `to` absent. The copy is
+/// made under a hidden name first, so a failed or timed-out copy leaves no
+/// partial directory behind.
+async fn clone_dir(from: &Path, to: &Path) {
+    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+        return;
+    };
+    let mut staged_name = OsString::from(".");
+    staged_name.push(name);
+    staged_name.push(".threadlane-copy");
+    let staged = parent.join(staged_name);
+    if remove_dir(&staged).await.is_err() {
+        return;
+    }
+    let copied = if cfg!(target_os = "macos") {
+        clone_tree(from, parent, &staged).await
+    } else if cfg!(target_os = "linux") {
+        // `cp -R` copies symlinks inside the directory as symlinks, and
+        // `--reflink=always` fails rather than copying the bytes.
+        let args: Vec<OsString> = vec![
+            "-R".into(),
+            "--reflink=always".into(),
+            "--".into(),
+            from.as_os_str().to_owned(),
+            staged.as_os_str().to_owned(),
+        ];
+        let mut command = Command::new("cp");
+        command.args(&args);
+        run(command, "cp", &args, COPY_TIMEOUT).await.is_ok()
+    } else {
+        false
+    };
+    let copied = copied && tokio::fs::rename(&staged, to).await.is_ok();
+    if !copied {
+        let _ = remove_dir(&staged).await;
+    }
+}
+
+/// Clones the directory tree `from` to `staged` with one `fclonefileat(2)`
+/// call. Unlike `cp -c`, which falls back to a full byte copy where the file
+/// system can't clone (HFS+, exFAT, or across volumes), the call fails with
+/// `ENOTSUP` or `EXDEV` there, so a review checkout never costs a full copy.
+/// Symlinks inside the tree are cloned as symlinks.
+#[cfg(target_os = "macos")]
+async fn clone_tree(from: &Path, parent: &Path, staged: &Path) -> bool {
+    use rustix::fs::{CloneFlags, Mode, OFlags, fclonefileat, open};
+
+    let (from, parent) = (from.to_owned(), parent.to_owned());
+    let Some(name) = staged.file_name().map(OsStr::to_owned) else {
+        return false;
+    };
+    let clone = tokio::task::spawn_blocking(move || -> rustix::io::Result<()> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let source = open(&from, flags, Mode::empty())?;
+        let target_dir = open(&parent, flags, Mode::empty())?;
+        fclonefileat(&source, &target_dir, name.as_os_str(), CloneFlags::NOFOLLOW)
+    });
+    // Cloning copies metadata only, so it is not bounded by `COPY_TIMEOUT`;
+    // abandoning it midway would race the cleanup of the staged directory.
+    matches!(clone.await, Ok(Ok(())))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn clone_tree(_from: &Path, _parent: &Path, _staged: &Path) -> bool {
+    false
 }
 
 /// Refuses a repository whose name or default branch `git` could misread.
