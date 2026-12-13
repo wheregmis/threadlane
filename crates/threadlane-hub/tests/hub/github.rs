@@ -2098,3 +2098,39 @@ async fn files_read_while_the_head_moved_are_not_cached_or_returned() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_task_s_outputs_list_its_own_pull_request_once() {
+    let github = FakeGithub::default();
+    let (hub, _) = start(&github, Arc::new(NoHooks)).await;
+    let (task, lease) = leased_task(&hub).await;
+    record_pull_request(&hub, &task, &lease).await;
+    // Pushing to it again does not list it twice.
+    record_updated_pull_request(&hub, &task, &lease).await;
+    hub.db.release_lease(&lease).await.unwrap();
+    let outputs = |task| {
+        let api = &hub.api;
+        async move {
+            match api.overview(OverviewRequest::TaskOutputs { task }).await {
+                Ok(OverviewReply::TaskOutputs { rows }) => Ok(rows),
+                Ok(other) => panic!("{other:?}"),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let rows = outputs(task.id).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].source,
+        threadlane_core::work::OutputSource::PullRequest(
+            "https://github.com/acme/widgets/pull/42".into()
+        )
+    );
+    assert_eq!(rows[0].task, Some(task.id));
+
+    let (other, lease) = leased_task_for(&hub, &hub.general().await).await;
+    hub.db.release_lease(&lease).await.unwrap();
+    assert!(outputs(other.id).await.unwrap().is_empty());
+    let missing = outputs(threadlane_core::ids::TaskId(999)).await;
+    assert!(matches!(missing, Err(ApiError::NotFound(_))), "{missing:?}");
+}

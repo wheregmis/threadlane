@@ -853,7 +853,13 @@ async fn task_outputs_are_scoped_to_the_project_and_task_and_deduplicated_before
         ["1", "2"]
     );
     // The project-wide Outputs view is unchanged: every publication is listed.
-    assert_eq!(db.project_outputs(ProjectId(1), "pull/1").await.unwrap().len(), 3);
+    assert_eq!(
+        db.project_outputs(ProjectId(1), "pull/1")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
     // Other projects and tasks see only their own.
     assert_eq!(
         db.task_outputs(ProjectId(1), TaskId(2), 100)
@@ -873,7 +879,12 @@ async fn task_outputs_are_scoped_to_the_project_and_task_and_deduplicated_before
             .collect::<Vec<_>>(),
         ["5", "project/notes/reports/weekly.md"]
     );
-    assert!(db.task_outputs(ProjectId(2), TaskId(3), 100).await.unwrap().is_empty());
+    assert!(
+        db.task_outputs(ProjectId(2), TaskId(3), 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -902,12 +913,24 @@ async fn the_backfill_trusts_only_a_retained_first_version_of_a_never_deleted_fi
        UPDATE memory_files SET published_by_task = NULL;
     "#).await.unwrap();
     tx.conn()
-        .execute_batch(include_str!("../../migrations/0051_memory_file_publisher.sql").split_once(";\n").unwrap().1)
+        .execute_batch(
+            include_str!("../../migrations/0051_memory_file_publisher.sql")
+                .split_once(";\n")
+                .unwrap()
+                .1,
+        )
         .await
         .unwrap();
     tx.commit().await.unwrap();
     let rows = db.task_outputs(ProjectId(1), TaskId(1), 100).await.unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(matches!(&rows[0].source, OutputSource::Report(p) if p == "project/notes/reports/kept.md"));
-    assert!(db.task_outputs(ProjectId(1), TaskId(2), 100).await.unwrap().is_empty());
+    assert!(
+        matches!(&rows[0].source, OutputSource::Report(p) if p == "project/notes/reports/kept.md")
+    );
+    assert!(
+        db.task_outputs(ProjectId(1), TaskId(2), 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

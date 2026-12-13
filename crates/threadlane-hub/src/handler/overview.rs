@@ -25,6 +25,10 @@ use crate::context::event_text;
 use crate::error::api_error;
 use crate::tools::CLIENT_CHANNEL;
 
+/// The most outputs a task's detail page is sent (#939): it shows the
+/// newest three and the rest under "Show all".
+const TASK_OUTPUTS_LIMIT: u32 = 100;
+
 /// The names a summary shows instead of ids.
 struct Names {
     projects: HashMap<ProjectId, String>,
@@ -550,6 +554,19 @@ pub(super) async fn handle(
                 .await
                 .map_err(|error| ApiError::Internal(error.to_string()))?;
             Ok(OverviewReply::TaskPullRequests { pulls })
+        }
+        OverviewRequest::TaskOutputs { task } => {
+            let found = db
+                .task(task)
+                .await
+                .map_err(api_error)?
+                .ok_or_else(|| ApiError::NotFound(format!("task {task}")))?;
+            Ok(OverviewReply::TaskOutputs {
+                rows: db
+                    .task_outputs(found.project_id, task, TASK_OUTPUTS_LIMIT)
+                    .await
+                    .map_err(api_error)?,
+            })
         }
         OverviewRequest::TaskPullFiles { task } => {
             db.task(task)

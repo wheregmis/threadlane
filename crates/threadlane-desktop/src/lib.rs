@@ -1203,6 +1203,9 @@ pub struct TaskLoad {
     task: TaskId,
     detail: Result<TaskDetail, ClientError>,
     pulls: Result<Vec<threadlane_core::client::TaskPullRequest>, ClientError>,
+    /// The task's reports and pull requests (#939); empty from a hub that
+    /// cannot tell.
+    outputs: Result<Vec<threadlane_core::work::ProjectOutput>, ClientError>,
 }
 
 impl TaskLoad {
@@ -1218,36 +1221,68 @@ impl TaskLoad {
             task: detail.summary.task.id,
             detail: Ok(detail),
             pulls: Ok(pulls),
+            outputs: Ok(Vec::new()),
         }
+    }
+
+    /// The same snapshot with the task's outputs.
+    #[must_use]
+    pub fn with_outputs(mut self, outputs: Vec<threadlane_core::work::ProjectOutput>) -> Self {
+        self.outputs = Ok(outputs);
+        self
+    }
+}
+
+/// How many of a task's outputs its detail page shows before "Show all" (#939).
+pub const TASK_OUTPUTS_SHOWN: usize = 3;
+
+/// The outputs a task's detail page lists, newest first, and how many more
+/// "Show all" reveals: the newest [`TASK_OUTPUTS_SHOWN`] unless `all`.
+#[must_use]
+pub fn shown_task_outputs(
+    outputs: &[threadlane_core::work::ProjectOutput],
+    all: bool,
+) -> (&[threadlane_core::work::ProjectOutput], usize) {
+    if all || outputs.len() <= TASK_OUTPUTS_SHOWN {
+        (outputs, 0)
+    } else {
+        (
+            &outputs[..TASK_OUTPUTS_SHOWN],
+            outputs.len() - TASK_OUTPUTS_SHOWN,
+        )
     }
 }
 
 /// Asks the hub of `space` for task `task` in full.
 pub async fn load_task(core: &ClientCore, space: &str, task: TaskId) -> TaskLoad {
     let id = task.to_string();
-    let (detail, pulls) = tokio::join!(
+    let (detail, pulls, outputs) = tokio::join!(
         core.task(Some(space), &id),
-        core.task_pull_requests(space, task)
+        core.task_pull_requests(space, task),
+        core.task_outputs(space, task)
     );
     TaskLoad {
         space: space.to_owned(),
         task,
         detail,
         pulls,
+        outputs,
     }
 }
 
 /// Asks the hub for the task screen's initial details.
 pub async fn load_task_overview(core: &ClientCore, space: &str, task: TaskId) -> TaskLoad {
-    let (detail, pulls) = tokio::join!(
+    let (detail, pulls, outputs) = tokio::join!(
         core.task_overview(space, task),
-        core.task_pull_requests(space, task)
+        core.task_pull_requests(space, task),
+        core.task_outputs(space, task)
     );
     TaskLoad {
         space: space.to_owned(),
         task,
         detail,
         pulls,
+        outputs,
     }
 }
 
@@ -1506,6 +1541,8 @@ pub struct AppState {
     task_activity: HashSet<InSpace<TaskId>>,
     /// Each task's pull requests as last read.
     pulls: HashMap<InSpace<TaskId>, Vec<threadlane_core::client::TaskPullRequest>>,
+    /// Each task's reports and pull requests as last read (#939).
+    task_outputs: HashMap<InSpace<TaskId>, Vec<threadlane_core::work::ProjectOutput>>,
     /// Each reviewed task's pull request files, or why they could not be read.
     pull_files:
         HashMap<InSpace<TaskId>, Result<Vec<threadlane_core::client::PullRequestFiles>, String>>,
@@ -2473,6 +2510,7 @@ impl AppState {
         self.machine_history.remove(name);
         self.task_activity.retain(|(space, _)| space != name);
         self.pulls.retain(|(space, _), _| space != name);
+        self.task_outputs.retain(|(space, _), _| space != name);
         self.pull_files.retain(|(space, _), _| space != name);
         self.routines.retain(|(space, _), _| space != name);
         if self
@@ -3297,6 +3335,13 @@ impl AppState {
         if let Ok(pulls) = load.pulls {
             self.pulls.insert(key.clone(), pulls);
         }
+        // A failed read keeps what was shown; the task still opens.
+        if let Ok(mut outputs) = load.outputs {
+            // The hub lists each once; keep the newest of any repeat anyway.
+            let mut seen = HashSet::new();
+            outputs.retain(|output| seen.insert(output.source.clone()));
+            self.task_outputs.insert(key.clone(), outputs);
+        }
         match load.detail {
             Ok(detail) => {
                 let records: Vec<_> = detail
@@ -3314,6 +3359,20 @@ impl AppState {
                 self.task_failures.insert(key, describe(&error));
             }
         }
+    }
+
+    /// The reports and pull requests task `task` of `space` produced, newest
+    /// first, as last read (#939). Empty when it has none, or its hub cannot
+    /// tell.
+    #[must_use]
+    pub fn task_outputs(
+        &self,
+        space: &str,
+        task: TaskId,
+    ) -> &[threadlane_core::work::ProjectOutput] {
+        self.task_outputs
+            .get(&(space.to_owned(), task))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// What to show in place of task `task` of `space`, if anything.
