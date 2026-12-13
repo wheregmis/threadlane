@@ -27,7 +27,10 @@
 //! - **Appended instructions**: `-c developer_instructions=...`, added after
 //!   Codex's own.
 //! - **Usage**: the `usage` of `turn.completed`. **Usage limit**: recognised
-//!   from the error text, without a reset time (see `stream.rs`).
+//!   from the error text (see `stream.rs`). Its reset is the one the plan's
+//!   usage shows for the window that is used up, otherwise the time the
+//!   text states, read on this machine's clock; without either, none (see
+//!   `reset.rs`).
 //! - **Ask**: `exec --output-schema` in a read-only sandbox, ephemeral, in a
 //!   temporary directory, ignoring user tool configuration and disabling shell, image, app,
 //!   plugin and multi-agent features. Tool activity invalidates the answer.
@@ -37,6 +40,7 @@
 //! - **Turn cap, mid-run messages**: none; the runner's wall-time limit
 //!   applies.
 
+mod reset;
 mod run;
 mod skills;
 mod stream;
@@ -44,6 +48,7 @@ mod usage;
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -53,6 +58,7 @@ use threadlane_core::backend::{
     Probe, RunRequest, with_warnings,
 };
 use threadlane_core::model::BackendKind;
+use threadlane_core::time::SystemClock;
 use threadlane_mcp::McpServer;
 use tokio::process::Command;
 
@@ -91,7 +97,7 @@ pub struct CodexBackend {
     config: CodexConfig,
     /// Why this Codex refused the imported skills' folder on its last
     /// listing, if it did (#906).
-    refused_imports: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    refused_imports: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl CodexBackend {
@@ -100,7 +106,7 @@ impl CodexBackend {
     pub fn new(config: CodexConfig) -> Self {
         Self {
             config,
-            refused_imports: std::sync::Arc::default(),
+            refused_imports: Arc::default(),
         }
     }
 
@@ -335,7 +341,14 @@ fn start(
     rules: Option<RulesFile>,
     scratch: Option<tempfile::TempDir>,
 ) -> Result<Box<dyn BackendRun>, BackendError> {
-    match CodexRun::start(launch, session, server, rules, scratch) {
+    match CodexRun::start(
+        launch,
+        session,
+        server,
+        rules,
+        scratch,
+        Arc::new(SystemClock),
+    ) {
         Ok(run) => Ok(Box::new(run)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err(BackendError::NotInstalled)

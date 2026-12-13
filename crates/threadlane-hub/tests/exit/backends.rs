@@ -10,7 +10,7 @@ use threadlane_core::backend::{NativeSession, Probe};
 use threadlane_core::model::{
     BackendKind, EventStatus, Mode, NewAgent, NewBinding, Run, RunStatus, SessionStatus, TaskStatus,
 };
-use threadlane_core::store::{OrgStore, SessionStore};
+use threadlane_core::store::{MachineStore, OrgStore, SessionStore};
 use threadlane_core::time::Clock;
 use threadlane_testkit::{CrashPlan, Script, ScriptStep, ScriptedBackend};
 
@@ -193,6 +193,82 @@ async fn at_a_usage_limit_the_task_goes_on_on_the_other_backend_in_a_fresh_sessi
     );
     assert_quiet(&sim, "usage limit on each backend").await;
     assert_invariants(&sim, "usage limit on each backend").await;
+}
+
+#[tokio::test]
+async fn a_weekly_limit_keeps_work_off_its_account_until_the_stated_reset_while_the_other_backend_goes_on()
+ {
+    // #893: Codex names a reset days away. Its account gets no run before
+    // then, however many fallback cooldowns pass, and work goes on on Claude.
+    let world = world().await;
+    let sim = world.boot(CrashPlan::new()).await;
+    let codex = codex(&sim.world).clone();
+    let on_codex = |runs: Vec<Run>| {
+        runs.iter()
+            .filter(|run| run.backend == Some(BackendKind::Codex))
+            .count()
+    };
+    sim.send("m-1", "Build the page").await;
+    assert!(sim.work_once().await.unwrap(), "the lead plans, on Claude");
+
+    let limited_at = sim.clock().now();
+    let resets = limited_at + Duration::from_secs(5 * 86_400);
+    codex.push(Script::new().then(ScriptStep::UsageLimit(Some(resets))));
+    sim.work_until_idle().await.unwrap();
+    sim.dispatch().await.unwrap();
+    assert_eq!(
+        task_backends(&sim).await,
+        [Some(BackendKind::Codex), Some(BackendKind::Claude)],
+        "the task goes on on Claude at once"
+    );
+    assert_eq!(sim.task("T-0001").await.status, TaskStatus::Done);
+    let accounts = sim.db().accounts().await.unwrap();
+    let cooling: Vec<_> = accounts
+        .iter()
+        .filter(|account| account.cooldown_until.is_some())
+        .map(|account| (account.backend, account.cooldown_until))
+        .collect();
+    assert_eq!(cooling, [(BackendKind::Codex, Some(resets))]);
+
+    // Past the 30-minute fallback, a day on, and in the last hour before
+    // the reset: each new task runs, and none of it on Codex. (The steps
+    // are far enough apart for the lead to plan each in a new session.)
+    let mut task = 1;
+    for at in [
+        limited_at + Duration::from_secs(31 * 60),
+        limited_at + Duration::from_secs(86_400),
+        resets - Duration::from_secs(3_600),
+    ] {
+        sim.clock().set(at);
+        sim.core.sweep_once().await.unwrap();
+        task += 1;
+        sim.send(&format!("m-{task}"), "Build the page").await;
+        sim.work_until_idle().await.unwrap();
+        sim.dispatch().await.unwrap();
+        let id = format!("T-{task:04}");
+        assert_eq!(sim.task(&id).await.status, TaskStatus::Done, "{id}");
+        assert_eq!(
+            on_codex(sim.runs().await),
+            1,
+            "{id} ran on Codex before the reset"
+        );
+    }
+
+    // At the reset the account is free again, and the engineer prefers it.
+    sim.clock().set(resets);
+    sim.core.sweep_once().await.unwrap();
+    task += 1;
+    sim.send(&format!("m-{task}"), "Build the page").await;
+    sim.work_until_idle().await.unwrap();
+    sim.dispatch().await.unwrap();
+    let id = format!("T-{task:04}");
+    assert_eq!(sim.task(&id).await.status, TaskStatus::Done);
+    assert!(
+        on_codex(sim.runs().await) > 1,
+        "Codex runs again at its reset"
+    );
+    assert_quiet(&sim, "a weekly usage limit").await;
+    assert_invariants(&sim, "a weekly usage limit").await;
 }
 
 #[tokio::test]
