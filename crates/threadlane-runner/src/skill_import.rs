@@ -1,19 +1,26 @@
-//! Writing reviewed skills into the space's own directory (#884).
+//! Writing reviewed skills into the space's own directory (#884), and
+//! updating or removing them again (#907).
 //!
-//! `<base>/skills/<name>` holds each skill and `<base>/bundles` a record of
-//! where it came from. Files are only written, never run, and nothing that
-//! exists is replaced: a skill is written to a staging directory and then
-//! moved to a name that is free.
+//! `<base>/skills/<name>` holds each skill, `<base>/bundles` a record of
+//! where it came from, and `<base>/installed.json` which import wrote which
+//! skill. Files are only written, never run. An import replaces nothing
+//! that exists: a skill is written to a staging directory and then moved to
+//! a name that is free. An update or a removal touches only the skills its
+//! import wrote, and puts every one of them back if any step fails.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use threadlane_core::model::BackendKind;
 use threadlane_core::skill_import::{
-    BundleSkill, ImportOutcome, SkillBundle, SkillOutcome, SkillResult, skills_root,
+    BundleSkill, ImportOutcome, InstalledBundle, SkillBundle, SkillOutcome, SkillResult,
+    skills_root,
 };
+
+/// Which import wrote which skill.
+const INVENTORY: &str = "installed.json";
 
 /// Installs `bundle` under `base`. `taken` names the skills the worker's
 /// backends already list, and which of them do.
@@ -27,6 +34,9 @@ pub(crate) fn install(
     let staging = base.join("staging");
     let failed = |error: io::Error| format!("could not write the skills: {error}");
     fs::create_dir_all(&root).map_err(failed)?;
+    // Read before anything is written, so an inventory from before #907 is
+    // rebuilt from the records alone.
+    let mut kept = inventory(base).map_err(failed)?;
     // Only an interrupted import leaves one behind.
     remove(&staging).map_err(failed)?;
     fs::create_dir(&staging).map_err(failed)?;
@@ -35,15 +45,332 @@ pub(crate) fn install(
     let cleared = remove(&staging);
     let outcome = written.map_err(failed)?;
     cleared.map_err(failed)?;
-    if outcome
+    let installed: Vec<String> = outcome
         .iter()
-        .any(|skill| skill.result == SkillResult::Installed)
-    {
-        record(base, bundle).map_err(|error| {
+        .filter(|skill| skill.result == SkillResult::Installed)
+        .map(|skill| skill.name.clone())
+        .collect();
+    if !installed.is_empty() {
+        let unrecorded = |error: io::Error| {
             format!("the skills were installed, but not the record of their source: {error}")
-        })?;
+        };
+        record(base, bundle).map_err(unrecorded)?;
+        claim(&mut kept, bundle, installed);
+        save(base, &kept).map_err(unrecorded)?;
     }
     Ok(outcome)
+}
+
+/// Adds `skills` to the entry of `bundle` in `kept`.
+fn claim(kept: &mut Vec<InstalledBundle>, bundle: &SkillBundle, skills: Vec<String>) {
+    let entry = match kept
+        .iter()
+        .position(|entry| entry.is(&bundle.name, &bundle.source.commit))
+    {
+        Some(at) => &mut kept[at],
+        None => {
+            kept.push(InstalledBundle {
+                name: bundle.name.clone(),
+                source: bundle.source.clone(),
+                skills: Vec::new(),
+            });
+            kept.last_mut().expect("just pushed")
+        }
+    };
+    entry.skills.extend(skills);
+    entry.skills.sort();
+    entry.skills.dedup();
+}
+
+/// Why a change found its import gone or replaced since the review.
+fn stale(name: &str, commit: &str) -> String {
+    format!(
+        "{name} at commit {} is no longer installed on this worker; it was updated or removed \
+         since. Refresh the list and review again. Nothing was changed",
+        &commit[..commit.len().min(12)]
+    )
+}
+
+/// Replaces the skills `name` at `commit` wrote under `base` with the
+/// reviewed `bundle` (#907). The newer revision's skills are all staged
+/// first. A name it adds that anything else on the worker has refuses the
+/// whole update, and a step that fails puts every old skill back, so the
+/// installed revision stays usable.
+pub(crate) fn update(
+    base: &Path,
+    name: &str,
+    commit: &str,
+    bundle: &SkillBundle,
+    taken: &BTreeMap<String, Vec<BackendKind>>,
+) -> ImportOutcome {
+    bundle.check()?;
+    let failed = |error: io::Error| format!("the update failed and changed nothing: {error}");
+    let mut kept = inventory(base).map_err(failed)?;
+    let at = kept
+        .iter()
+        .position(|entry| entry.is(name, commit))
+        .ok_or_else(|| stale(name, commit))?;
+    let old = kept[at].clone();
+    if (&bundle.source.repository, &bundle.source.path)
+        != (&old.source.repository, &old.source.path)
+    {
+        return Err(format!(
+            "the reviewed revision comes from {}, not from where {name} was imported ({}). \
+             Nothing was changed",
+            place(&bundle.source),
+            place(&old.source)
+        ));
+    }
+    let root = skills_root(base);
+    let mut outcome = Vec::new();
+    for skill in &bundle.skills {
+        let result = if old.skills.contains(&skill.name) {
+            if same(&root.join(&skill.name), skill).unwrap_or(false) {
+                SkillResult::Unchanged
+            } else {
+                SkillResult::Updated
+            }
+        } else if exists(&root.join(&skill.name)).map_err(failed)? {
+            return Err(format!(
+                "the newer revision adds {}, and another import of that name is already on \
+                 this worker. Nothing was changed",
+                skill.name
+            ));
+        } else if let Some(backends) = taken.get(&skill.name) {
+            let names: Vec<&str> = backends.iter().map(|kind| kind.as_str()).collect();
+            return Err(format!(
+                "the newer revision adds {}, and this worker already has a {} skill of that \
+                 name. Nothing was changed",
+                skill.name,
+                names.join(" and ")
+            ));
+        } else {
+            SkillResult::Installed
+        };
+        outcome.push(SkillOutcome {
+            name: skill.name.clone(),
+            result,
+            found_by: Vec::new(),
+            readiness: Vec::new(),
+        });
+    }
+    for dropped in &old.skills {
+        if !bundle.skills.iter().any(|skill| &skill.name == dropped) {
+            outcome.push(SkillOutcome {
+                name: dropped.clone(),
+                result: SkillResult::Removed,
+                found_by: Vec::new(),
+                readiness: Vec::new(),
+            });
+        }
+    }
+
+    let staging = base.join("staging");
+    remove(&staging).map_err(failed)?;
+    fs::create_dir(&staging).map_err(failed)?;
+    let staged = bundle
+        .skills
+        .iter()
+        .try_for_each(|skill| stage(&staging.join(&skill.name), skill));
+    if let Err(error) = staged {
+        let _ = remove(&staging);
+        return Err(failed(error));
+    }
+    let incoming: Vec<(PathBuf, String)> = bundle
+        .skills
+        .iter()
+        .map(|skill| (staging.join(&skill.name), skill.name.clone()))
+        .collect();
+    let mut swap = Swap::new(base, "replaced").map_err(failed)?;
+    let swapped = swap.take(&root, &old.skills).and_then(|()| {
+        swap.put(&root, &incoming)?;
+        kept[at] = InstalledBundle {
+            name: bundle.name.clone(),
+            source: bundle.source.clone(),
+            skills: Vec::new(),
+        };
+        let mut names: Vec<String> = bundle.skills.iter().map(|s| s.name.clone()).collect();
+        // Another entry for this revision, from a plain import, is the same import.
+        if let Some(other) = kept.iter().enumerate().position(|(index, entry)| {
+            index != at && entry.is(&bundle.name, &bundle.source.commit)
+        }) {
+            names.extend(kept.remove(other).skills);
+        }
+        claim(&mut kept, bundle, names);
+        save(base, &kept)
+    });
+    let _ = remove(&staging);
+    if let Err(error) = swapped {
+        swap.undo(&root);
+        return Err(failed(error));
+    }
+    swap.finish();
+    // The skills are in place; the license beside them is secondary.
+    let _ = record(base, bundle);
+    if !kept.iter().any(|entry| entry.is(name, commit)) {
+        let _ = remove(&record_dir(base, name, commit));
+    }
+    Ok(outcome)
+}
+
+/// Deletes the skills `name` at `commit` wrote under `base` (#907), and only
+/// those. A step that fails puts them all back.
+pub(crate) fn uninstall(base: &Path, name: &str, commit: &str) -> ImportOutcome {
+    let failed = |error: io::Error| format!("the removal failed and changed nothing: {error}");
+    let mut kept = inventory(base).map_err(failed)?;
+    let at = kept
+        .iter()
+        .position(|entry| entry.is(name, commit))
+        .ok_or_else(|| stale(name, commit))?;
+    let old = kept.remove(at);
+    let root = skills_root(base);
+    let mut swap = Swap::new(base, "removing").map_err(failed)?;
+    let removed = swap
+        .take(&root, &old.skills)
+        .and_then(|()| save(base, &kept));
+    if let Err(error) = removed {
+        swap.undo(&root);
+        return Err(failed(error));
+    }
+    swap.finish();
+    let _ = remove(&record_dir(base, name, commit));
+    Ok(old
+        .skills
+        .into_iter()
+        .map(|name| SkillOutcome {
+            name,
+            result: SkillResult::Removed,
+            found_by: Vec::new(),
+            readiness: Vec::new(),
+        })
+        .collect())
+}
+
+fn place(source: &threadlane_core::skill_import::BundleSource) -> String {
+    if source.path.is_empty() {
+        source.repository.clone()
+    } else {
+        format!("{}/{}", source.repository, source.path)
+    }
+}
+
+/// Skill directories moved aside, and ones moved into place, so a failed
+/// change can be undone.
+struct Swap {
+    aside: PathBuf,
+    taken: Vec<String>,
+    put: Vec<String>,
+}
+
+impl Swap {
+    fn new(base: &Path, aside: &str) -> io::Result<Self> {
+        let aside = base.join(aside);
+        // Only an interrupted change leaves one behind.
+        remove(&aside)?;
+        fs::create_dir_all(&aside)?;
+        Ok(Self {
+            aside,
+            taken: Vec::new(),
+            put: Vec::new(),
+        })
+    }
+
+    /// Moves the skills `names` out of `root`. One already gone is skipped.
+    fn take(&mut self, root: &Path, names: &[String]) -> io::Result<()> {
+        for name in names {
+            let from = root.join(name);
+            if exists(&from)? {
+                fs::rename(&from, self.aside.join(name))?;
+                self.taken.push(name.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves staged skills into `root`.
+    fn put(&mut self, root: &Path, staged: &[(PathBuf, String)]) -> io::Result<()> {
+        for (from, name) in staged {
+            fs::rename(from, root.join(name))?;
+            self.put.push(name.clone());
+        }
+        Ok(())
+    }
+
+    /// Puts back what was there before.
+    fn undo(self, root: &Path) {
+        for name in &self.put {
+            let _ = fs::remove_dir_all(root.join(name));
+        }
+        for name in &self.taken {
+            let _ = fs::rename(self.aside.join(name), root.join(name));
+        }
+        let _ = remove(&self.aside);
+    }
+
+    fn finish(self) {
+        let _ = remove(&self.aside);
+    }
+}
+
+/// Which import wrote which skill under `base`, for the machine report
+/// (#907). A skill whose directory is gone, deleted by hand, is left out.
+/// Imports from before #907 have no inventory; it is rebuilt from their
+/// records, the first import to name a skill having written it.
+pub(crate) fn inventory(base: &Path) -> io::Result<Vec<InstalledBundle>> {
+    let mut kept: Vec<InstalledBundle> = match fs::read(base.join(INVENTORY)) {
+        Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => from_records(base)?,
+        Err(error) => return Err(error),
+    };
+    let root = skills_root(base);
+    for entry in &mut kept {
+        entry.skills.retain(|name| {
+            threadlane_core::skill_import::valid_skill_name(name)
+                && fs::symlink_metadata(root.join(name)).is_ok()
+        });
+    }
+    kept.retain(|entry| !entry.skills.is_empty());
+    Ok(kept)
+}
+
+fn from_records(base: &Path) -> io::Result<Vec<InstalledBundle>> {
+    let mut records = Vec::new();
+    match fs::read_dir(base.join("bundles")) {
+        Ok(dirs) => {
+            for dir in dirs {
+                let file = dir?.path().join("source.json");
+                let Ok(data) = fs::read(&file) else { continue };
+                let Ok(record) = serde_json::from_slice::<InstalledBundle>(&data) else {
+                    continue;
+                };
+                let written = fs::metadata(&file).and_then(|m| m.modified()).ok();
+                records.push((written, record));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut claimed = std::collections::BTreeSet::new();
+    let mut kept = Vec::new();
+    for (_, mut record) in records {
+        record.skills.retain(|name| claimed.insert(name.clone()));
+        record.skills.sort();
+        kept.push(record);
+    }
+    Ok(kept)
+}
+
+fn save(base: &Path, kept: &[InstalledBundle]) -> io::Result<()> {
+    let draft = base.join(format!("{INVENTORY}.draft"));
+    let data = serde_json::to_vec_pretty(kept).map_err(io::Error::other)?;
+    fs::write(&draft, data)?;
+    fs::rename(draft, base.join(INVENTORY))
+}
+
+fn record_dir(base: &Path, name: &str, commit: &str) -> PathBuf {
+    base.join("bundles")
+        .join(format!("{name}-{}", &commit[..commit.len().min(12)]))
 }
 
 fn write(
@@ -147,10 +474,7 @@ fn same(dir: &Path, skill: &BundleSkill) -> io::Result<bool> {
 
 /// Keeps the source, the license and its text beside the skills.
 fn record(base: &Path, bundle: &SkillBundle) -> io::Result<()> {
-    let commit = &bundle.source.commit[..12];
-    let dir = base
-        .join("bundles")
-        .join(format!("{}-{commit}", bundle.name));
+    let dir = record_dir(base, &bundle.name, &bundle.source.commit);
     fs::create_dir_all(&dir)?;
     let names: Vec<&str> = bundle.skills.iter().map(|s| s.name.as_str()).collect();
     let source = serde_json::json!({
@@ -208,6 +532,7 @@ mod tests {
                 repository: "acme/plugins".into(),
                 path: String::new(),
                 commit: "c".repeat(40),
+                reference: None,
             },
             license: Some("MIT".into()),
             license_text: Some("MIT License".into()),

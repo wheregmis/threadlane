@@ -743,6 +743,38 @@ impl HubApi for ClientApi {
             OrgRequest::InstallSkillBundle { review, machine } => Ok(OrgReply::SkillsImported {
                 skills: self.core.install_skill_bundle(&review, machine).await?,
             }),
+            OrgRequest::ImportedSkills => Ok(OrgReply::ImportedSkills {
+                imported: self.core.imported_skills().await?,
+            }),
+            OrgRequest::PreviewSkillUpdate {
+                machine,
+                name,
+                commit,
+            } => Ok(OrgReply::SkillUpdate {
+                update: Box::new(
+                    self.core
+                        .preview_skill_update(machine, &name, &commit)
+                        .await?,
+                ),
+            }),
+            OrgRequest::UpdateSkillBundle {
+                review,
+                machine,
+                name,
+                commit,
+            } => Ok(OrgReply::SkillsImported {
+                skills: self
+                    .core
+                    .update_skill_bundle(&review, machine, &name, &commit)
+                    .await?,
+            }),
+            OrgRequest::RemoveSkillBundle {
+                machine,
+                name,
+                commit,
+            } => Ok(OrgReply::SkillsImported {
+                skills: self.core.remove_skill_bundle(machine, &name, &commit).await?,
+            }),
             OrgRequest::Models => {
                 let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());
                 for backend in &self.core.inner.backends {

@@ -18,10 +18,12 @@ use threadlane_core::ids::MachineId;
 use threadlane_core::link::HubMessage;
 use threadlane_core::model::{Machine, MachineStatus};
 use threadlane_core::skill_import::{
-    BundlePreview, BundleSkill, BundleSource, ImportOutcome, ImportState, ImportWorker, LeftOut,
-    MAX_BYTES, MAX_FILES, PreviewFile, PreviewSkill, SKILL_FILE, SkillBundle, SkillFile,
-    SkillOutcome, safe_path, too_large, valid_bundle_name, valid_skill_name,
+    BoundAgent, BundlePreview, BundleSkill, BundleSource, ImportOutcome, ImportState,
+    ImportWorker, ImportedSkills, InstalledBundle, LeftOut, MAX_BYTES, MAX_FILES, PreviewFile,
+    PreviewSkill, SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome, SkillUpdate,
+    WorkerImports, installed, safe_path, too_large, valid_bundle_name, valid_skill_name,
 };
+use threadlane_core::store::OrgStore as _;
 use threadlane_core::store::MachineStore as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -104,29 +106,15 @@ impl HubCore {
         &self,
         source: &str,
     ) -> Result<BundlePreview, ApiError> {
-        let github = self
-            .inner
-            .github
-            .clone()
-            .ok_or_else(|| ApiError::Invalid("this hub does not read GitHub".to_owned()))?;
+        let github = self.github()?;
         let (bundle, mut preview) = tokio::time::timeout(PREVIEW_TIMEOUT, read(&github, source))
             .await
             .map_err(|_| ApiError::Internal("GitHub took too long; try again".to_owned()))?
             .map_err(ApiError::Invalid)?;
-        let content =
-            serde_json::to_vec(&bundle).map_err(|error| ApiError::Internal(error.to_string()))?;
-        for byte in Sha256::digest(&content).iter() {
-            // Writing to a String cannot fail.
-            let _ = write!(preview.review, "{byte:02x}");
-        }
         preview.workers = self
-            .inner
-            .db
-            .machines()
-            .await
-            .map_err(api_error)?
+            .workers()
+            .await?
             .into_iter()
-            .filter(|machine| machine.status != MachineStatus::Revoked)
             .map(|machine| ImportWorker {
                 state: state(&machine),
                 machine: machine.id,
@@ -134,8 +122,51 @@ impl HubCore {
                 is_hub: machine.is_hub,
             })
             .collect();
-        self.inner.skill_imports.keep(&preview.review, bundle);
+        self.keep_review(bundle, &mut preview)?;
         Ok(preview)
+    }
+
+    fn github(&self) -> Result<Arc<dyn GithubSource>, ApiError> {
+        self.inner
+            .github
+            .clone()
+            .ok_or_else(|| ApiError::Invalid("this hub does not read GitHub".to_owned()))
+    }
+
+    /// Keeps `bundle` under its hash, which becomes the preview's review.
+    fn keep_review(&self, bundle: SkillBundle, preview: &mut BundlePreview) -> Result<(), ApiError> {
+        let content =
+            serde_json::to_vec(&bundle).map_err(|error| ApiError::Internal(error.to_string()))?;
+        preview.review.clear();
+        for byte in Sha256::digest(&content).iter() {
+            // Writing to a String cannot fail.
+            let _ = write!(preview.review, "{byte:02x}");
+        }
+        self.inner.skill_imports.keep(&preview.review, bundle);
+        Ok(())
+    }
+
+    /// The workers of the space that are not revoked.
+    async fn workers(&self) -> Result<Vec<Machine>, ApiError> {
+        Ok(self
+            .inner
+            .db
+            .machines()
+            .await
+            .map_err(api_error)?
+            .into_iter()
+            .filter(|machine| machine.status != MachineStatus::Revoked)
+            .collect())
+    }
+
+    async fn worker(&self, machine: MachineId) -> Result<Machine, ApiError> {
+        self.inner
+            .db
+            .machine(machine)
+            .await
+            .map_err(api_error)?
+            .filter(|worker| worker.status != MachineStatus::Revoked)
+            .ok_or_else(|| ApiError::NotFound("no such worker in this space".to_owned()))
     }
 
     pub(crate) async fn install_skill_bundle(
@@ -143,22 +174,13 @@ impl HubCore {
         review: &str,
         machine: MachineId,
     ) -> Result<Vec<SkillOutcome>, ApiError> {
-        let imports = &self.inner.skill_imports;
-        let bundle = imports.reviewed(review).ok_or_else(|| {
+        let bundle = self.inner.skill_imports.reviewed(review).ok_or_else(|| {
             ApiError::NotFound("that review is no longer kept; preview the bundle again".to_owned())
         })?;
-        let worker = self
-            .inner
-            .db
-            .machine(machine)
-            .await
-            .map_err(api_error)?
-            .filter(|worker| worker.status != MachineStatus::Revoked)
-            .ok_or_else(|| ApiError::NotFound("no such worker in this space".to_owned()))?;
-        let offline = || ApiError::Invalid(format!("{} is offline", worker.name));
+        let worker = self.worker(machine).await?;
         match state(&worker) {
             ImportState::Ready => {}
-            ImportState::Offline => return Err(offline()),
+            ImportState::Offline => return Err(offline(&worker)),
             ImportState::Outdated => {
                 return Err(ApiError::Invalid(format!(
                     "{} runs an older version that cannot import skills; update it first",
@@ -166,20 +188,190 @@ impl HubCore {
                 )));
             }
         }
+        self.ask(&worker, "install", |id| HubMessage::ImportSkills {
+            id,
+            bundle: Box::new(bundle),
+        })
+        .await
+    }
+
+    /// What Threadlane imported on each worker of the space, and the agents
+    /// that bind skill names (#907).
+    pub(crate) async fn imported_skills(&self) -> Result<ImportedSkills, ApiError> {
+        let workers = self
+            .workers()
+            .await?
+            .into_iter()
+            .map(|machine| WorkerImports {
+                state: change_state(&machine),
+                bundles: installed(&machine.capabilities).unwrap_or_default(),
+                machine: machine.id,
+                name: machine.name,
+                is_hub: machine.is_hub,
+            })
+            .collect();
+        Ok(ImportedSkills {
+            workers,
+            bound: self.bound().await?,
+        })
+    }
+
+    async fn bound(&self) -> Result<Vec<BoundAgent>, ApiError> {
+        Ok(self
+            .inner
+            .db
+            .agents()
+            .await
+            .map_err(api_error)?
+            .into_iter()
+            .filter(|agent| !agent.skills.is_empty())
+            .map(|agent| {
+                let mut skills: Vec<String> =
+                    agent.skills.into_iter().map(|binding| binding.name).collect();
+                skills.sort();
+                skills.dedup();
+                BoundAgent {
+                    agent: agent.id,
+                    name: agent.name,
+                    skills,
+                }
+            })
+            .collect())
+    }
+
+    /// The worker `machine`, if it can change its imports now, and its
+    /// import `name` at `commit` as it last reported it.
+    async fn changeable(
+        &self,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<(Machine, InstalledBundle), ApiError> {
+        let worker = self.worker(machine).await?;
+        match change_state(&worker) {
+            ImportState::Ready => {}
+            ImportState::Offline => return Err(offline(&worker)),
+            ImportState::Outdated => {
+                return Err(ApiError::Invalid(format!(
+                    "{} runs an older version that cannot update or remove imported skills; \
+                     update it first",
+                    worker.name
+                )));
+            }
+        }
+        let found = installed(&worker.capabilities)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|bundle| bundle.is(name, commit))
+            .ok_or_else(|| {
+                ApiError::NotFound(format!(
+                    "{name} at commit {} is no longer installed on {}; refresh the list",
+                    short(commit),
+                    worker.name
+                ))
+            })?;
+        Ok((worker, found))
+    }
+
+    /// Reads the import `name` at `commit` on `machine` again, at the latest
+    /// commit of the branch it followed, for review before an update (#907).
+    pub(crate) async fn preview_skill_update(
+        &self,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<SkillUpdate, ApiError> {
+        let (worker, installed) = self.changeable(machine, name, commit).await?;
+        let github = self.github()?;
+        let read = async {
+            let source = latest(&github, &installed.source).await?;
+            read_at(&github, source).await
+        };
+        let (bundle, mut preview) = tokio::time::timeout(PREVIEW_TIMEOUT, read)
+            .await
+            .map_err(|_| ApiError::Internal("GitHub took too long; try again".to_owned()))?
+            .map_err(|why| ApiError::Invalid(format!("could not read {name} again: {why}")))?;
+        self.keep_review(bundle, &mut preview)?;
+        Ok(SkillUpdate {
+            machine,
+            worker: worker.name,
+            installed,
+            preview,
+            bound: self.bound().await?,
+        })
+    }
+
+    /// Replaces the import `name` at `commit` on `machine` with exactly the
+    /// reviewed revision (#907).
+    pub(crate) async fn update_skill_bundle(
+        &self,
+        review: &str,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<Vec<SkillOutcome>, ApiError> {
+        let bundle = self.inner.skill_imports.reviewed(review).ok_or_else(|| {
+            ApiError::NotFound(
+                "that review is no longer kept; review the update again".to_owned(),
+            )
+        })?;
+        let (worker, installed) = self.changeable(machine, name, commit).await?;
+        if (&bundle.source.repository, &bundle.source.path)
+            != (&installed.source.repository, &installed.source.path)
+        {
+            return Err(ApiError::Invalid(format!(
+                "that review is not of the folder {name} was imported from; review the update again"
+            )));
+        }
+        self.ask(&worker, "update", |id| HubMessage::ChangeSkills {
+            id,
+            change: SkillChange::Update {
+                name: name.to_owned(),
+                commit: commit.to_owned(),
+                bundle: Box::new(bundle),
+            },
+        })
+        .await
+    }
+
+    /// Deletes the skills of the import `name` at `commit` from `machine`
+    /// (#907).
+    pub(crate) async fn remove_skill_bundle(
+        &self,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Result<Vec<SkillOutcome>, ApiError> {
+        let (worker, _) = self.changeable(machine, name, commit).await?;
+        self.ask(&worker, "removal", |id| HubMessage::ChangeSkills {
+            id,
+            change: SkillChange::Remove {
+                name: name.to_owned(),
+                commit: commit.to_owned(),
+            },
+        })
+        .await
+    }
+
+    /// Sends `worker` the message `message` builds for a fresh id, and waits
+    /// for its answer.
+    async fn ask(
+        &self,
+        worker: &Machine,
+        what: &str,
+        message: impl FnOnce(String) -> HubMessage,
+    ) -> Result<Vec<SkillOutcome>, ApiError> {
+        let imports = &self.inner.skill_imports;
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, answer) = oneshot::channel();
         imports
             .waiting
             .lock()
             .expect("imports lock poisoned")
-            .insert(id.clone(), (machine, sender));
-        let message = HubMessage::ImportSkills {
-            id: id.clone(),
-            bundle: Box::new(bundle),
-        };
-        if !self.inner.wake.push_to(machine, &message) {
+            .insert(id.clone(), (worker.id, sender));
+        if !self.inner.wake.push_to(worker.id, &message(id.clone())) {
             imports.forget(&id);
-            return Err(offline());
+            return Err(offline(worker));
         }
         match tokio::time::timeout(INSTALL_TIMEOUT, answer).await {
             Ok(Ok(outcome)) => {
@@ -188,12 +380,27 @@ impl HubCore {
             _ => {
                 imports.forget(&id);
                 Err(ApiError::Internal(format!(
-                    "{} has not answered and may still finish; install again to check",
+                    "{} has not answered and may still finish the {what}; refresh to check",
                     worker.name
                 )))
             }
         }
     }
+}
+
+fn offline(worker: &Machine) -> ApiError {
+    ApiError::Invalid(format!("{} is offline", worker.name))
+}
+
+fn change_state(machine: &Machine) -> ImportState {
+    ImportState::of_change(
+        machine.status == MachineStatus::Online,
+        &machine.capabilities,
+    )
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(12)]
 }
 
 /// Where the owner pointed, before its commit is known.
@@ -270,16 +477,47 @@ async fn resolve(github: &Arc<dyn GithubSource>, pointer: Pointer) -> Result<Bun
         };
         let found = get(github, &format!("repos/{repository}/commits/{reference}")).await?;
         if let Some(commit) = found.as_ref().and_then(|found| found["sha"].as_str()) {
+            // A link to a commit follows the default branch when updated.
+            let named = rest[..split].join("/");
+            let reference = (split > 0 && !commit.starts_with(&named)).then_some(named);
             return Ok(BundleSource {
                 path: rest[split..].join("/"),
                 commit: commit.to_owned(),
                 repository,
+                reference,
             });
         }
     }
     Err(format!(
         "GitHub has no such repository, branch or commit in {repository}, or the hub's gh login cannot see it"
     ))
+}
+
+/// The commit the branch or tag an import followed points at now (#907).
+async fn latest(github: &Arc<dyn GithubSource>, installed: &BundleSource) -> Result<BundleSource, String> {
+    let reference = installed.reference.as_deref().unwrap_or("HEAD");
+    let found = get(
+        github,
+        &format!("repos/{}/commits/{}", installed.repository, encode(reference)),
+    )
+    .await?;
+    let commit = found
+        .as_ref()
+        .and_then(|found| found["sha"].as_str())
+        .ok_or_else(|| {
+            let branch = installed
+                .reference
+                .as_deref()
+                .map_or_else(|| "its default branch".to_owned(), |name| format!("{name:?}"));
+            format!(
+                "GitHub has no {branch} in {} any more, or the hub's gh login cannot see it",
+                installed.repository
+            )
+        })?;
+    Ok(BundleSource {
+        commit: commit.to_owned(),
+        ..installed.clone()
+    })
 }
 
 /// One entry of the bundle's tree.
@@ -644,7 +882,14 @@ async fn read(
     github: &Arc<dyn GithubSource>,
     source: &str,
 ) -> Result<(SkillBundle, BundlePreview), String> {
-    let source = resolve(github, pointer(source)?).await?;
+    read_at(github, resolve(github, pointer(source)?).await?).await
+}
+
+/// Reads the bundle in `source`'s folder at its commit.
+async fn read_at(
+    github: &Arc<dyn GithubSource>,
+    source: BundleSource,
+) -> Result<(SkillBundle, BundlePreview), String> {
     let entries = tree(github, &source).await?;
     let entry = entries
         .iter()

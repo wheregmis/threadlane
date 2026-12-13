@@ -22,6 +22,16 @@ use crate::model::BackendKind;
 /// `capabilities` a runner sets to `true` when it can import skills.
 pub const CAPABILITY: &str = "skill_import";
 
+/// The field of a [`MachineReport`](crate::model::MachineReport)'s
+/// `capabilities` a runner sets to `true` when it can update and remove the
+/// skills it imported (#907).
+pub const CHANGE_CAPABILITY: &str = "skill_change";
+
+/// The field of a [`MachineReport`](crate::model::MachineReport)'s
+/// `capabilities` that lists the bundles a runner imported, as
+/// [`InstalledBundle`]s (#907).
+pub const INSTALLED_CAPABILITY: &str = "imported_skills";
+
 /// The file that makes a directory a skill.
 pub const SKILL_FILE: &str = "SKILL.md";
 
@@ -126,6 +136,11 @@ pub struct BundleSource {
     pub path: String,
     /// The full commit it was read at.
     pub commit: String,
+    /// The branch or tag the link named, which an update reads again
+    /// (#907). `None` for the default branch, and for imports from before
+    /// #907.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 impl BundleSource {
@@ -261,9 +276,19 @@ impl ImportState {
     /// Reads it from whether the worker is online and what it last reported.
     #[must_use]
     pub fn of(online: bool, capabilities: &Json) -> Self {
+        Self::with(online, capabilities, CAPABILITY)
+    }
+
+    /// Whether the worker can update or remove its imports now (#907).
+    #[must_use]
+    pub fn of_change(online: bool, capabilities: &Json) -> Self {
+        Self::with(online, capabilities, CHANGE_CAPABILITY)
+    }
+
+    fn with(online: bool, capabilities: &Json, capability: &str) -> Self {
         if !online {
             Self::Offline
-        } else if capabilities.get(CAPABILITY) == Some(&Json::Bool(true)) {
+        } else if capabilities.get(capability) == Some(&Json::Bool(true)) {
             Self::Ready
         } else {
             Self::Outdated
@@ -304,6 +329,10 @@ pub enum SkillResult {
     Kept {
         reason: String,
     },
+    /// An update replaced its files with the reviewed revision's (#907).
+    Updated,
+    /// An update or a removal deleted it from the worker (#907).
+    Removed,
 }
 
 /// One skill's result, and which backends list it afterwards.
@@ -346,6 +375,128 @@ pub enum SkillReadiness {
 /// What a worker reports: each skill's outcome, or why it wrote nothing more.
 pub type ImportOutcome = Result<Vec<SkillOutcome>, String>;
 
+/// A bundle Threadlane imported on a worker, and the skills it put there
+/// (#907). One bundle imported at two commits is two of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledBundle {
+    pub name: String,
+    pub source: BundleSource,
+    /// The skill directories this import wrote, sorted. Skills it left as
+    /// they were belong to whatever wrote them.
+    pub skills: Vec<String>,
+}
+
+impl InstalledBundle {
+    /// Whether this is the import of `name` at `commit`.
+    #[must_use]
+    pub fn is(&self, name: &str, commit: &str) -> bool {
+        self.name == name && self.source.commit == commit
+    }
+}
+
+/// The imports a machine's `capabilities` list, or `None` when it lists
+/// none: a runner from before #907, or one that takes no imports.
+#[must_use]
+pub fn installed(capabilities: &Json) -> Option<Vec<InstalledBundle>> {
+    serde_json::from_value(capabilities.get(INSTALLED_CAPABILITY)?.clone()).ok()
+}
+
+/// A worker of the space and what Threadlane imported there (#907).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerImports {
+    pub machine: MachineId,
+    pub name: String,
+    pub is_hub: bool,
+    /// Whether it can update or remove them now. An offline worker shows
+    /// what it last reported.
+    pub state: ImportState,
+    pub bundles: Vec<InstalledBundle>,
+}
+
+/// An agent of the space and the skill names it binds (#907). Bindings are
+/// by name, so an agent bound to a skill uses it on every worker that has
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundAgent {
+    pub agent: crate::ids::AgentId,
+    pub name: String,
+    pub skills: Vec<String>,
+}
+
+/// The agents among `bound` that bind any of `skills`, each with the names
+/// it binds of them.
+#[must_use]
+pub fn bound_to<'a>(bound: &'a [BoundAgent], skills: &[String]) -> Vec<(&'a str, Vec<&'a str>)> {
+    bound
+        .iter()
+        .filter_map(|agent| {
+            let names: Vec<&str> = agent
+                .skills
+                .iter()
+                .filter(|name| skills.contains(name))
+                .map(String::as_str)
+                .collect();
+            (!names.is_empty()).then_some((agent.name.as_str(), names))
+        })
+        .collect()
+}
+
+/// What Threadlane imported on each worker of the space, and which agents
+/// bind which skill names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSkills {
+    pub workers: Vec<WorkerImports>,
+    pub bound: Vec<BoundAgent>,
+}
+
+/// What the owner reviews before updating an import (#907): the revision
+/// installed now and the one the update would install in its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUpdate {
+    pub machine: MachineId,
+    pub worker: String,
+    pub installed: InstalledBundle,
+    /// The newer revision. Its `review` is what an update installs.
+    pub preview: BundlePreview,
+    pub bound: Vec<BoundAgent>,
+}
+
+impl SkillUpdate {
+    /// Whether the reviewed revision is the one installed.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.installed.source.commit == self.preview.source.commit
+    }
+
+    /// The installed skills the newer revision no longer has, which an
+    /// update removes.
+    #[must_use]
+    pub fn dropped(&self) -> Vec<String> {
+        self.installed
+            .skills
+            .iter()
+            .filter(|name| !self.preview.skills.iter().any(|skill| &skill.name == *name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// A change to what a worker imported (#907). The worker refuses it whole
+/// unless `name` at `commit` is still installed there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SkillChange {
+    /// Replace the skills of that import with the reviewed `bundle`, read
+    /// from the same repository folder.
+    Update {
+        name: String,
+        commit: String,
+        bundle: Box<SkillBundle>,
+    },
+    /// Delete the skills of that import.
+    Remove { name: String, commit: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +508,7 @@ mod tests {
                 repository: "acme/plugins".into(),
                 path: "plugins/testing automation".into(),
                 commit: "a".repeat(40),
+                reference: None,
             },
             license: None,
             license_text: None,

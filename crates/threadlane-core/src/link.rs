@@ -228,6 +228,14 @@ pub enum HubMessage {
         id: String,
         bundle: Box<crate::skill_import::SkillBundle>,
     },
+    /// Update or remove skills this worker imported (#907). Sent only to the
+    /// worker the owner selected, and only when it reported
+    /// [`crate::skill_import::CHANGE_CAPABILITY`]. It answers with
+    /// [`HubLink::skills_imported`], naming `id`.
+    ChangeSkills {
+        id: String,
+        change: crate::skill_import::SkillChange,
+    },
 }
 
 /// Why a hub request failed.
@@ -403,7 +411,8 @@ pub trait HubLink: Send + Sync + fmt::Debug {
         failure: &RunFailure,
     ) -> Result<(), LinkError>;
 
-    /// Reports what became of the [`HubMessage::ImportSkills`] called `id`.
+    /// Reports what became of the [`HubMessage::ImportSkills`] or
+    /// [`HubMessage::ChangeSkills`] called `id`.
     async fn skills_imported(
         &self,
         _id: &str,

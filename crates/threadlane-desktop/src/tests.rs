@@ -12753,6 +12753,7 @@ fn bundle_preview() -> threadlane_core::skill_import::BundlePreview {
             repository: "acme/plugins".into(),
             path: "plugins/testing".into(),
             commit: "a".repeat(40),
+            reference: None,
         },
         name: "testing".into(),
         version: None,
