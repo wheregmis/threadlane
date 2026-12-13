@@ -649,4 +649,204 @@ mod tests {
         assert!(outcome.unwrap_err().contains("unsafe path"));
         assert!(!base.exists());
     }
+
+    fn at(digit: char, skills: Vec<BundleSkill>) -> SkillBundle {
+        let mut bundle = bundle(skills);
+        bundle.source.commit = digit.to_string().repeat(40);
+        bundle
+    }
+
+    fn read(base: &Path, path: &str) -> String {
+        fs::read_to_string(base.join("skills").join(path)).unwrap()
+    }
+
+    #[test]
+    fn an_update_replaces_only_its_own_skills_with_the_reviewed_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let old = at(
+            'a',
+            vec![
+                skill("junit", &[("SKILL.md", "old junit", false)]),
+                skill("pytest", &[("SKILL.md", "old pytest", false)]),
+                skill("same", &[("SKILL.md", "same", false)]),
+            ],
+        );
+        install(base, &old, &BTreeMap::new()).unwrap();
+        // Another import, and the user's own skill, are left alone.
+        let other = SkillBundle {
+            name: "other".into(),
+            ..at('d', vec![skill("other", &[("SKILL.md", "other", false)])])
+        };
+        install(base, &other, &BTreeMap::new()).unwrap();
+        let newer = at(
+            'b',
+            vec![
+                skill("junit", &[("SKILL.md", "new junit", false)]),
+                skill("same", &[("SKILL.md", "same", false)]),
+                skill("fresh", &[("SKILL.md", "fresh", false)]),
+            ],
+        );
+        let outcome = update(base, "testing", &"a".repeat(40), &newer, &BTreeMap::new()).unwrap();
+        let results: Vec<(&str, &SkillResult)> = outcome
+            .iter()
+            .map(|skill| (skill.name.as_str(), &skill.result))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("junit", &SkillResult::Updated),
+                ("same", &SkillResult::Unchanged),
+                ("fresh", &SkillResult::Installed),
+                ("pytest", &SkillResult::Removed),
+            ]
+        );
+        assert_eq!(read(base, "junit/SKILL.md"), "new junit");
+        assert_eq!(read(base, "fresh/SKILL.md"), "fresh");
+        assert_eq!(read(base, "other/SKILL.md"), "other");
+        assert!(!base.join("skills/pytest").exists());
+        assert!(!base.join("replaced").exists() && !base.join("staging").exists());
+        let kept = inventory(base).unwrap();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let testing = kept.iter().find(|entry| entry.name == "testing").unwrap();
+        assert_eq!(testing.source.commit, "b".repeat(40));
+        assert_eq!(testing.skills, ["fresh", "junit", "same"]);
+        assert!(base.join("bundles/testing-bbbbbbbbbbbb/LICENSE").exists());
+        assert!(!base.join("bundles/testing-aaaaaaaaaaaa").exists());
+
+        // The review was of the revision now gone: stale, nothing changes.
+        let stale = update(base, "testing", &"a".repeat(40), &newer, &BTreeMap::new());
+        assert!(stale.unwrap_err().contains("no longer installed"));
+        assert_eq!(read(base, "junit/SKILL.md"), "new junit");
+    }
+
+    #[test]
+    fn an_update_that_cannot_finish_leaves_the_installed_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let old = at('a', vec![skill("junit", &[("SKILL.md", "old", false)])]);
+        install(base, &old, &BTreeMap::new()).unwrap();
+        let unchanged = |base: &Path| {
+            assert_eq!(read(base, "junit/SKILL.md"), "old");
+            let kept = inventory(base).unwrap();
+            assert_eq!(kept[0].source.commit, "a".repeat(40));
+            assert_eq!(kept[0].skills, ["junit"]);
+        };
+        let commit = "a".repeat(40);
+        // A new name a provider already has refuses the whole update.
+        let adds = at(
+            'b',
+            vec![
+                skill("junit", &[("SKILL.md", "new", false)]),
+                skill("mine", &[("SKILL.md", "theirs", false)]),
+            ],
+        );
+        let taken = BTreeMap::from([("mine".to_owned(), vec![BackendKind::Claude])]);
+        let refused = update(base, "testing", &commit, &adds, &taken).unwrap_err();
+        assert!(refused.contains("claude skill"), "{refused}");
+        unchanged(base);
+        // So does one another import wrote, or the user made.
+        fs::create_dir_all(base.join("skills/mine")).unwrap();
+        let refused = update(base, "testing", &commit, &adds, &BTreeMap::new()).unwrap_err();
+        assert!(refused.contains("another import"), "{refused}");
+        unchanged(base);
+        // A revision from another folder.
+        let mut moved = at('b', vec![skill("junit", &[("SKILL.md", "new", false)])]);
+        moved.source.path = "elsewhere".into();
+        let refused = update(base, "testing", &commit, &moved, &BTreeMap::new()).unwrap_err();
+        assert!(refused.contains("not from where"), "{refused}");
+        unchanged(base);
+        // An unsafe revision is refused before anything is written.
+        let unsafe_files = at(
+            'b',
+            vec![skill(
+                "junit",
+                &[("SKILL.md", "new", false), ("../evil", "x", false)],
+            )],
+        );
+        assert!(update(base, "testing", &commit, &unsafe_files, &BTreeMap::new()).is_err());
+        unchanged(base);
+        // The new skills are in place but the inventory cannot be saved:
+        // they are taken out and every old skill is put back.
+        let newer = at('b', vec![skill("junit", &[("SKILL.md", "new", false)])]);
+        fs::create_dir(base.join("installed.json.draft")).unwrap();
+        let failed = update(base, "testing", &commit, &newer, &BTreeMap::new()).unwrap_err();
+        assert!(failed.contains("changed nothing"), "{failed}");
+        unchanged(base);
+        assert!(!base.join("replaced").exists());
+        fs::remove_dir(base.join("installed.json.draft")).unwrap();
+        assert!(update(base, "testing", &commit, &newer, &BTreeMap::new()).is_ok());
+        assert_eq!(read(base, "junit/SKILL.md"), "new");
+    }
+
+    #[test]
+    fn a_removal_deletes_only_that_imports_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        install(
+            base,
+            &at(
+                'a',
+                vec![
+                    skill("junit", &[("SKILL.md", "x", false)]),
+                    skill("pytest", &[("SKILL.md", "y", false)]),
+                ],
+            ),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let other = SkillBundle {
+            name: "other".into(),
+            ..at('d', vec![skill("other", &[("SKILL.md", "o", false)])])
+        };
+        install(base, &other, &BTreeMap::new()).unwrap();
+        fs::create_dir_all(base.join("skills/mine")).unwrap();
+
+        let stale = uninstall(base, "testing", &"b".repeat(40)).unwrap_err();
+        assert!(stale.contains("no longer installed"), "{stale}");
+        assert!(base.join("skills/junit").exists());
+
+        let removed = uninstall(base, "testing", &"a".repeat(40)).unwrap();
+        assert!(
+            removed
+                .iter()
+                .all(|skill| skill.result == SkillResult::Removed)
+        );
+        assert_eq!(removed.len(), 2);
+        assert!(!base.join("skills/junit").exists());
+        assert!(!base.join("skills/pytest").exists());
+        assert!(base.join("skills/other").exists());
+        assert!(base.join("skills/mine").exists());
+        assert!(!base.join("bundles/testing-aaaaaaaaaaaa").exists());
+        let kept = inventory(base).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "other");
+    }
+
+    #[test]
+    fn imports_from_before_the_inventory_are_found_from_their_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        install(
+            base,
+            &at('a', vec![skill("junit", &[("SKILL.md", "x", false)])]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        // As #884 left it: records, no inventory, and a skill deleted by hand.
+        fs::remove_file(base.join(INVENTORY)).unwrap();
+        let record = base.join("bundles/testing-aaaaaaaaaaaa/source.json");
+        let mut source: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+        source["skills"] = serde_json::json!(["junit", "deleted"]);
+        fs::write(&record, source.to_string()).unwrap();
+
+        let kept = inventory(base).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].skills, ["junit"]);
+        assert_eq!(kept[0].source.reference, None);
+        uninstall(base, "testing", &"a".repeat(40)).unwrap();
+        assert!(!base.join("skills/junit").exists());
+        assert!(inventory(base).unwrap().is_empty());
+    }
 }
