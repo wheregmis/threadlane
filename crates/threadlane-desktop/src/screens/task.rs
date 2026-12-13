@@ -11,19 +11,21 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, InteractiveElementExt as _, Selectable as _, Sizable as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, InteractiveElementExt as _, Selectable as _,
+    Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadlane_core::client::TaskDetail;
 use threadlane_core::ids::{DecisionId, RepositoryId, TaskId};
 use threadlane_core::model::{RunStatus, TaskStatus};
+use threadlane_core::work::OutputSource;
 use threadlane_desktop::{
     Consequence, DecisionKey, Destination, EmptyRegion, FoldedMilestone, LatestStep, MilestoneKind,
-    Moment, ProseLimit, Queued, ReplyQuote, TaskControl, TaskOutcomeBanner, TaskOutcomeTone, When,
-    changes, fold_repeats, milestone_summary, milestones, status_label, task_details, task_goal,
-    task_header, task_outcome_banner, task_usage,
+    Moment, ProseLimit, Queued, ReplyQuote, TASK_OUTPUTS_SHOWN, TaskControl, TaskOutcomeBanner,
+    TaskOutcomeTone, When, changes, fold_repeats, milestone_summary, milestones,
+    shown_task_outputs, status_label, task_details, task_goal, task_header, task_outcome_banner,
+    task_usage,
 };
 
 use super::decision::{DecisionRevealTarget, PendingRevealBounds};
@@ -86,6 +88,10 @@ enum TaskRowKey {
         body_len: usize,
         expanded: bool,
     },
+    Outputs {
+        count: usize,
+        all: bool,
+    },
     ActivityHeader {
         expanded: bool,
         live: bool,
@@ -126,6 +132,7 @@ enum TaskRowAnchor {
     WaitingBanner,
     StoppedBanner,
     OutcomeBanner,
+    Outputs,
     ActivityHeader,
     ActivityNotice(u8),
     ActivityNewest,
@@ -150,6 +157,7 @@ impl TaskRowKey {
             Self::WaitingBanner(_) => TaskRowAnchor::WaitingBanner,
             Self::StoppedBanner(_) => TaskRowAnchor::StoppedBanner,
             Self::OutcomeBanner { .. } => TaskRowAnchor::OutcomeBanner,
+            Self::Outputs { .. } => TaskRowAnchor::Outputs,
             Self::ActivityHeader { .. } => TaskRowAnchor::ActivityHeader,
             Self::ActivityNotice(kind) => TaskRowAnchor::ActivityNotice(*kind),
             Self::ActivityNewest => TaskRowAnchor::ActivityNewest,
@@ -186,6 +194,10 @@ enum TaskRow {
     WaitingBanner(String, Status),
     StoppedBanner,
     OutcomeBanner(TaskOutcomeBanner),
+    /// The task's reports and pull requests (#939): the newest few, or all.
+    Outputs {
+        all: bool,
+    },
     ActivityHeader,
     ActivityNotice(ActivityNoticeKind),
     ActivityNewest,
@@ -220,6 +232,7 @@ struct TaskMainSnapshot {
     timeline: Vec<Moment>,
     pending_decisions: Vec<Queued>,
     past_decisions: Vec<Queued>,
+    outputs: Vec<threadlane_core::work::ProjectOutput>,
     rows: Vec<TaskRow>,
 }
 
@@ -245,6 +258,7 @@ impl Default for TaskMainSnapshot {
             timeline: Vec::new(),
             pending_decisions: Vec::new(),
             past_decisions: Vec::new(),
+            outputs: Vec::new(),
             rows: Vec::new(),
         }
     }
@@ -570,6 +584,23 @@ impl Render for TaskMainView {
             )
             .vertical_scrollbar(&self.list_state)
     }
+}
+
+/// A pull request's short name, as `owner/repo#42`, or its URL.
+fn pull_request_label(url: &str) -> String {
+    url.strip_prefix("https://github.com/")
+        .and_then(|rest| {
+            let mut parts = rest.split('/');
+            let (owner, repo, kind, number) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            (kind == "pull" && !number.is_empty()).then(|| format!("{owner}/{repo}#{number}"))
+        })
+        .unwrap_or_else(|| url.to_owned())
+}
+
+/// The expansion key of a task's "Show all" outputs.
+fn task_outputs_key(space: &str, task: TaskId) -> String {
+    format!("task-outputs-{space}-{task}")
 }
 
 fn task_sync_key(
@@ -1275,6 +1306,18 @@ impl Desktop {
             rows.push(TaskRow::OutcomeBanner(banner));
         }
 
+        // Near the result: what the task published, and nothing when it
+        // published nothing or its hub cannot tell (#939).
+        let outputs = self.state.task_outputs(space, task).to_vec();
+        if !outputs.is_empty() {
+            let all = self.state.message_expanded(&task_outputs_key(space, task));
+            keys.push(TaskRowKey::Outputs {
+                count: outputs.len(),
+                all,
+            });
+            rows.push(TaskRow::Outputs { all });
+        }
+
         let activity_expanded = live.is_some() || self.state.activity_open(space, task);
         keys.push(TaskRowKey::ActivityHeader {
             expanded: activity_expanded,
@@ -1368,9 +1411,107 @@ impl Desktop {
             timeline,
             pending_decisions,
             past_decisions,
+            outputs,
             rows,
         };
         (keys, snapshot, current_decision_row)
+    }
+
+    /// The task's reports and pull requests (#939): the newest
+    /// [`TASK_OUTPUTS_SHOWN`], or all of them, each opening where the
+    /// project-wide Outputs view opens it. Only shown when there are some.
+    fn task_outputs_section(
+        &self,
+        desktop: &WeakEntity<Self>,
+        snapshot: &TaskMainSnapshot,
+        all: bool,
+        cx: &App,
+    ) -> Div {
+        let space = snapshot.space.as_str();
+        let task = snapshot.task;
+        let (shown, _) = shown_task_outputs(&snapshot.outputs, all);
+        let mut list = v_flex().w_full().min_w_0().gap_1();
+        for output in shown {
+            let link = match &output.source {
+                OutputSource::Report(path) => {
+                    let (s, p, path) = (space.to_owned(), snapshot.project.clone(), path.clone());
+                    button(SharedString::from(format!(
+                        "task-output-report-{task}-{path}"
+                    )))
+                    .small()
+                    .ghost()
+                    .tab_stop(true)
+                    .icon(AppIcon::FileText)
+                    .label(output.name.clone())
+                    .accessibility_label(format!("Open report {}", output.name))
+                    .on_click(desktop_listener(
+                        desktop,
+                        move |this, _, _, cx| {
+                            this.go(
+                                Screen::Project {
+                                    space: s.clone(),
+                                    project: p.clone(),
+                                    tab: Tab::Memory,
+                                },
+                                cx,
+                            );
+                            this.select_memory(&s, &p, &path, cx);
+                        },
+                    ))
+                }
+                OutputSource::PullRequest(url) => {
+                    let target = url.clone();
+                    button(SharedString::from(format!("task-output-pr-{task}-{url}")))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .icon(AppIcon::ExternalLink)
+                        .label(pull_request_label(url))
+                        .tooltip(target.clone())
+                        .accessibility_label(format!("Open pull request {url} in your browser"))
+                        .disabled(!target.starts_with("https://"))
+                        .on_click(move |_, _, cx| {
+                            if target.starts_with("https://") {
+                                cx.open_url(&target);
+                            }
+                        })
+                }
+                // Images are not listed on a task (#939).
+                OutputSource::Attachment { .. } => continue,
+            };
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(link)
+                    .child(meta(snapshot.when.moment(output.at), cx)),
+            );
+        }
+        let key = task_outputs_key(space, task);
+        let toggle = (snapshot.outputs.len() > TASK_OUTPUTS_SHOWN).then(|| {
+            button("task-outputs-all")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .label(if all {
+                    "Show fewer".to_owned()
+                } else {
+                    format!("Show all {}", snapshot.outputs.len())
+                })
+                .on_click(desktop_listener(desktop, move |this, _, _, cx| {
+                    this.state.toggle_message(&key);
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(section("Outputs"))
+            .child(list)
+            .children(toggle)
     }
 
     #[allow(
@@ -1573,6 +1714,9 @@ impl Desktop {
                     )))
                     .into_any_element()
             }
+            TaskRow::Outputs { all } => self
+                .task_outputs_section(desktop, snapshot, *all, cx)
+                .into_any_element(),
             TaskRow::ActivityHeader => {
                 let heading = h_flex()
                     .w_full()
@@ -1871,6 +2015,7 @@ impl Desktop {
                 | TaskRow::WaitingBanner(_, _)
                 | TaskRow::StoppedBanner
                 | TaskRow::OutcomeBanner(_)
+                | TaskRow::Outputs { .. }
                 | TaskRow::ActivityHeader
                 | TaskRow::TimelineHeader { .. }
                 | TaskRow::PastDecisionsHeader => el.pt_6(),

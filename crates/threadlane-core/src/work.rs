@@ -138,7 +138,7 @@ pub struct CacheUsage {
     pub reports: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OutputSource {
     PullRequest(String),
     Report(String),

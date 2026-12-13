@@ -103,6 +103,9 @@ struct FakeHub {
     /// Each task's pull request files; a task without any answers like a
     /// hub from before they could be read.
     pull_files: Mutex<BTreeMap<TaskId, Vec<threadlane_core::client::PullRequestFiles>>>,
+    /// Each task's outputs (#939); `None` answers like a hub from before
+    /// task outputs could be read.
+    task_outputs: Mutex<Option<BTreeMap<TaskId, Vec<threadlane_core::work::ProjectOutput>>>>,
 }
 
 impl FakeHub {
@@ -878,6 +881,20 @@ impl HubApi for FakeHub {
                 .cloned()
                 .map(|pulls| OverviewReply::TaskPullFiles { pulls })
                 .ok_or_else(|| ApiError::Invalid("unknown variant `task_pull_files`".to_owned())),
+            OverviewRequest::TaskOutputs { task } => self
+                .task_outputs
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|outputs| OverviewReply::TaskOutputs {
+                    rows: outputs.get(&task).cloned().unwrap_or_default(),
+                })
+                .ok_or_else(|| {
+                    ApiError::Invalid(
+                        "unknown variant `task_outputs`, expected one of `routine_history`"
+                            .to_owned(),
+                    )
+                }),
             other => Err(ApiError::Invalid(format!("unsupported {other:?}"))),
         }
     }
@@ -13285,4 +13302,74 @@ fn a_late_answer_does_not_fill_a_reopened_import_pane() {
         failed,
         Err("Could not import testing on hub: offline".into())
     );
+}
+
+fn output(
+    source: threadlane_core::work::OutputSource,
+    at: i64,
+) -> threadlane_core::work::ProjectOutput {
+    threadlane_core::work::ProjectOutput {
+        name: format!("{source:?}"),
+        at: Timestamp::from_millis(at),
+        source,
+        task: Some(TaskId(1)),
+        run: None,
+    }
+}
+
+#[tokio::test]
+async fn a_task_from_an_older_hub_opens_without_outputs() {
+    let work = FakeHub::new("Work", Vec::new());
+    *work.tasks.lock().expect("lock") = vec![task(1, TaskStatus::Done, None)];
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply_project(load_project(&core, "work", "api").await);
+    for load in [
+        load_task(&core, "work", TaskId(1)).await,
+        load_task_overview(&core, "work", TaskId(1)).await,
+    ] {
+        state.apply_task(load);
+        assert!(state.task("work", TaskId(1)).is_some());
+        assert!(state.task_gap("work", TaskId(1)).is_none());
+        assert!(state.task_outputs("work", TaskId(1)).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_task_lists_its_own_outputs_newest_three_first_and_each_once() {
+    use threadlane_core::work::OutputSource;
+    let work = FakeHub::new("Work", Vec::new());
+    *work.tasks.lock().expect("lock") = vec![
+        task(1, TaskStatus::Done, None),
+        task(2, TaskStatus::Done, None),
+    ];
+    let pr = |n: u32| OutputSource::PullRequest(format!("https://github.com/acme/app/pull/{n}"));
+    let report = |name: &str| OutputSource::Report(format!("project/notes/reports/{name}.md"));
+    *work.task_outputs.lock().unwrap() = Some(BTreeMap::from([(
+        TaskId(1),
+        vec![
+            output(pr(1), 50),
+            output(report("weekly"), 40),
+            // A repeat from the hub does not take a place of its own.
+            output(pr(1), 35),
+            output(pr(2), 30),
+            output(report("audit"), 20),
+        ],
+    )]));
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::default();
+    state.apply_project(load_project(&core, "work", "api").await);
+    state.apply_task(load_task_overview(&core, "work", TaskId(1)).await);
+    let outputs = state.task_outputs("work", TaskId(1));
+    let sources: Vec<_> = outputs.iter().map(|o| o.source.clone()).collect();
+    assert_eq!(sources, [pr(1), report("weekly"), pr(2), report("audit")]);
+    let (shown, more) = shown_task_outputs(outputs, false);
+    assert_eq!(shown.len(), TASK_OUTPUTS_SHOWN);
+    assert_eq!(more, 1);
+    assert_eq!(shown_task_outputs(outputs, true), (outputs, 0));
+
+    // A task without outputs has none to show.
+    state.apply_task(load_task_overview(&core, "work", TaskId(2)).await);
+    assert!(state.task("work", TaskId(2)).is_some());
+    assert!(state.task_outputs("work", TaskId(2)).is_empty());
 }

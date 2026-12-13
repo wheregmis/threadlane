@@ -1002,6 +1002,12 @@ pub enum OverviewRequest {
     TaskPullFiles {
         task: TaskId,
     },
+    /// The reports the task published and the pull requests it opened or
+    /// pushed to (#939), newest first: only the task's own, in its project,
+    /// each pull request once. Older hubs refuse it as an unknown variant.
+    TaskOutputs {
+        task: TaskId,
+    },
     /// Active projects' task and lead summaries.
     Work,
 
@@ -1128,6 +1134,10 @@ pub enum OverviewReply {
     /// Each pull request's changed files, in the order of `TaskPullRequests`.
     TaskPullFiles {
         pulls: Vec<PullRequestFiles>,
+    },
+    /// The task's outputs, newest first, for [`OverviewRequest::TaskOutputs`].
+    TaskOutputs {
+        rows: Vec<crate::work::ProjectOutput>,
     },
     Tasks {
         tasks: Vec<TaskSummary>,

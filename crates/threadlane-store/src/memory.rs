@@ -184,11 +184,19 @@ async fn write_version(
     let at = by.at.as_millis();
     exec(
         conn,
-        "INSERT INTO memory_files (path, version, content, deleted, written_by_run, written_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        // The publishing task (#939) is the task of the run that creates
+        // the file, or recreates it after a deletion; edits, deletions and
+        // writes by you keep the one it has.
+        "INSERT INTO memory_files
+             (path, version, content, deleted, written_by_run, written_at, published_by_task)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?4 THEN NULL ELSE
+             (SELECT l.task_id FROM runs r JOIN lanes l ON l.id = r.lane_id WHERE r.id = ?5) END)
          ON CONFLICT (path) DO UPDATE SET version = excluded.version, content = excluded.content,
              deleted = excluded.deleted, written_by_run = excluded.written_by_run,
-             written_at = excluded.written_at",
+             written_at = excluded.written_at,
+             published_by_task = CASE WHEN memory_files.deleted AND NOT excluded.deleted
+                 THEN COALESCE(excluded.published_by_task, memory_files.published_by_task)
+                 ELSE memory_files.published_by_task END",
         params![path, version, content, deleted, run.clone(), at],
     )
     .await?;
@@ -521,6 +529,15 @@ impl MemoryStore for HubDb {
         }
         write_version(conn, by.into(), from, "", true).await?;
         let file = write_version(conn, by.into(), to, &current.content, false).await?;
+        // A rename moves the file, not its publisher (#939).
+        exec(
+            conn,
+            "UPDATE memory_files SET published_by_task =
+                 (SELECT published_by_task FROM memory_files WHERE path = ?1)
+             WHERE path = ?2",
+            params![from, to],
+        )
+        .await?;
         reindex_in(conn, by.into(), &[from, to]).await?;
         tx.commit().await?;
         Ok(file)

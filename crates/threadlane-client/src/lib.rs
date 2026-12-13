@@ -1608,6 +1608,24 @@ impl ClientCore {
         }
     }
 
+    /// The reports the task published and its pull requests, newest first
+    /// (#939); none from a hub that cannot tell.
+    pub async fn task_outputs(
+        &self,
+        space: &str,
+        task: TaskId,
+    ) -> Result<Vec<threadlane_core::work::ProjectOutput>, ClientError> {
+        match self
+            .overview(Some(space), OverviewRequest::TaskOutputs { task })
+            .await
+        {
+            Ok((_, OverviewReply::TaskOutputs { rows })) => Ok(rows),
+            Ok((space, _)) => Err(wrong_reply(&space, "task outputs")),
+            Err(error) if unknown_overview(&error, "task_outputs") => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Every file the task's pull requests change, with patches; none from
     /// a hub that cannot tell.
     pub async fn task_pull_files(

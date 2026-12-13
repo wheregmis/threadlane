@@ -361,6 +361,10 @@ pub(crate) async fn prune_one(
             params![lane],
         ),
         (
+            "UPDATE memory_files SET published_by_task = NULL WHERE published_by_task = ?1",
+            params![tid],
+        ),
+        (
             "DELETE FROM run_events
              WHERE run_id IN (SELECT id FROM runs WHERE lane_id = ?1)
                 OR event_id IN (SELECT id FROM events WHERE lane_id = ?1)",

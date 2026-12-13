@@ -619,6 +619,60 @@ impl HubDb {
         .await
     }
 
+    /// The reports `task` published and the pull requests it opened or
+    /// pushed to, in `project`, newest first, `limit` at most (#939).
+    ///
+    /// Scoped to the project and the exact task before the limit, and each
+    /// pull request URL counts once (its newest publication), so repeated
+    /// pushes never crowd out other outputs. A report is the task's when one
+    /// of its runs created it (`published_by_task`), whoever edited it since;
+    /// it is listed under its current path while it is live.
+    pub async fn task_outputs(
+        &self,
+        project: ProjectId,
+        task: TaskId,
+        limit: u32,
+    ) -> StoreResult<Vec<ProjectOutput>> {
+        let prefix = format!("projects/{}/", project.get());
+        let sql = "
+        SELECT kind,name,at,run_id,target FROM (
+          SELECT 'pr' kind,p.url name,p.at,NULL run_id,p.url target FROM (
+            SELECT json_extract(d.outcome,'$.pull_request') url,MAX(d.created_at) at
+            FROM decisions d WHERE d.project_id=?1 AND d.task_id=?2
+              AND d.tool IN ('publish_branch','open_pull_request')
+              AND json_extract(d.outcome,'$.performed')=1
+              AND json_type(d.outcome,'$.pull_request')='text'
+            GROUP BY url) p
+          UNION ALL
+          SELECT 'report',substr(m.path,length(?3)+15),m.written_at,m.written_by_run,
+            'project/'||substr(m.path,length(?3)+1)
+          FROM memory_files m
+          WHERE m.deleted=0 AND m.published_by_task=?2
+            AND substr(m.path,1,length(?3)+14)=?3||'notes/reports/'
+            AND m.path NOT LIKE '%/INDEX.md'
+        ) ORDER BY at DESC,kind,target LIMIT ?4";
+        query_all(
+            &self.db.reader()?,
+            sql,
+            params![project.get(), task.get(), prefix, i64::from(limit)],
+            |row| {
+                let c = Cols(row);
+                let source = match c.text(0)?.as_str() {
+                    "pr" => OutputSource::PullRequest(c.text(4)?),
+                    _ => OutputSource::Report(c.text(4)?),
+                };
+                Ok(ProjectOutput {
+                    name: c.text(1)?,
+                    at: c.ts(2)?,
+                    source,
+                    task: Some(task),
+                    run: c.opt_id(3)?,
+                })
+            },
+        )
+        .await
+    }
+
     /// Fetch one selected attachment in its originating project.
     pub async fn output_image(
         &self,
