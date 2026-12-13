@@ -773,7 +773,10 @@ impl HubApi for ClientApi {
                 name,
                 commit,
             } => Ok(OrgReply::SkillsImported {
-                skills: self.core.remove_skill_bundle(machine, &name, &commit).await?,
+                skills: self
+                    .core
+                    .remove_skill_bundle(machine, &name, &commit)
+                    .await?,
             }),
             OrgRequest::Models => {
                 let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());

@@ -18,13 +18,13 @@ use threadlane_core::ids::MachineId;
 use threadlane_core::link::HubMessage;
 use threadlane_core::model::{Machine, MachineStatus};
 use threadlane_core::skill_import::{
-    BoundAgent, BundlePreview, BundleSkill, BundleSource, ImportOutcome, ImportState,
-    ImportWorker, ImportedSkills, InstalledBundle, LeftOut, MAX_BYTES, MAX_FILES, PreviewFile,
-    PreviewSkill, SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome, SkillUpdate,
-    WorkerImports, installed, safe_path, too_large, valid_bundle_name, valid_skill_name,
+    BoundAgent, BundlePreview, BundleSkill, BundleSource, ImportOutcome, ImportState, ImportWorker,
+    ImportedSkills, InstalledBundle, LeftOut, MAX_BYTES, MAX_FILES, PreviewFile, PreviewSkill,
+    SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome, SkillUpdate, WorkerImports,
+    installed, safe_path, too_large, valid_bundle_name, valid_skill_name,
 };
-use threadlane_core::store::OrgStore as _;
 use threadlane_core::store::MachineStore as _;
+use threadlane_core::store::OrgStore as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
@@ -134,7 +134,11 @@ impl HubCore {
     }
 
     /// Keeps `bundle` under its hash, which becomes the preview's review.
-    fn keep_review(&self, bundle: SkillBundle, preview: &mut BundlePreview) -> Result<(), ApiError> {
+    fn keep_review(
+        &self,
+        bundle: SkillBundle,
+        preview: &mut BundlePreview,
+    ) -> Result<(), ApiError> {
         let content =
             serde_json::to_vec(&bundle).map_err(|error| ApiError::Internal(error.to_string()))?;
         preview.review.clear();
@@ -226,8 +230,11 @@ impl HubCore {
             .into_iter()
             .filter(|agent| !agent.skills.is_empty())
             .map(|agent| {
-                let mut skills: Vec<String> =
-                    agent.skills.into_iter().map(|binding| binding.name).collect();
+                let mut skills: Vec<String> = agent
+                    .skills
+                    .into_iter()
+                    .map(|binding| binding.name)
+                    .collect();
                 skills.sort();
                 skills.dedup();
                 BoundAgent {
@@ -311,9 +318,7 @@ impl HubCore {
         commit: &str,
     ) -> Result<Vec<SkillOutcome>, ApiError> {
         let bundle = self.inner.skill_imports.reviewed(review).ok_or_else(|| {
-            ApiError::NotFound(
-                "that review is no longer kept; review the update again".to_owned(),
-            )
+            ApiError::NotFound("that review is no longer kept; review the update again".to_owned())
         })?;
         let (worker, installed) = self.changeable(machine, name, commit).await?;
         if (&bundle.source.repository, &bundle.source.path)
@@ -494,21 +499,28 @@ async fn resolve(github: &Arc<dyn GithubSource>, pointer: Pointer) -> Result<Bun
 }
 
 /// The commit the branch or tag an import followed points at now (#907).
-async fn latest(github: &Arc<dyn GithubSource>, installed: &BundleSource) -> Result<BundleSource, String> {
+async fn latest(
+    github: &Arc<dyn GithubSource>,
+    installed: &BundleSource,
+) -> Result<BundleSource, String> {
     let reference = installed.reference.as_deref().unwrap_or("HEAD");
     let found = get(
         github,
-        &format!("repos/{}/commits/{}", installed.repository, encode(reference)),
+        &format!(
+            "repos/{}/commits/{}",
+            installed.repository,
+            encode(reference)
+        ),
     )
     .await?;
     let commit = found
         .as_ref()
         .and_then(|found| found["sha"].as_str())
         .ok_or_else(|| {
-            let branch = installed
-                .reference
-                .as_deref()
-                .map_or_else(|| "its default branch".to_owned(), |name| format!("{name:?}"));
+            let branch = installed.reference.as_deref().map_or_else(
+                || "its default branch".to_owned(),
+                |name| format!("{name:?}"),
+            );
             format!(
                 "GitHub has no {branch} in {} any more, or the hub's gh login cannot see it",
                 installed.repository

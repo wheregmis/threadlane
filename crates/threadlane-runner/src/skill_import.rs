@@ -182,23 +182,24 @@ pub(crate) fn update(
         .map(|skill| (staging.join(&skill.name), skill.name.clone()))
         .collect();
     let mut swap = Swap::new(base, "replaced").map_err(failed)?;
-    let swapped = swap.take(&root, &old.skills).and_then(|()| {
-        swap.put(&root, &incoming)?;
-        kept[at] = InstalledBundle {
-            name: bundle.name.clone(),
-            source: bundle.source.clone(),
-            skills: Vec::new(),
-        };
-        let mut names: Vec<String> = bundle.skills.iter().map(|s| s.name.clone()).collect();
-        // Another entry for this revision, from a plain import, is the same import.
-        if let Some(other) = kept.iter().enumerate().position(|(index, entry)| {
-            index != at && entry.is(&bundle.name, &bundle.source.commit)
-        }) {
-            names.extend(kept.remove(other).skills);
-        }
-        claim(&mut kept, bundle, names);
-        save(base, &kept)
-    });
+    let swapped =
+        swap.take(&root, &old.skills).and_then(|()| {
+            swap.put(&root, &incoming)?;
+            kept[at] = InstalledBundle {
+                name: bundle.name.clone(),
+                source: bundle.source.clone(),
+                skills: Vec::new(),
+            };
+            let mut names: Vec<String> = bundle.skills.iter().map(|s| s.name.clone()).collect();
+            // Another entry for this revision, from a plain import, is the same import.
+            if let Some(other) = kept.iter().enumerate().position(|(index, entry)| {
+                index != at && entry.is(&bundle.name, &bundle.source.commit)
+            }) {
+                names.extend(kept.remove(other).skills);
+            }
+            claim(&mut kept, bundle, names);
+            save(base, &kept)
+        });
     let _ = remove(&staging);
     if let Err(error) = swapped {
         swap.undo(&root);
@@ -350,7 +351,7 @@ fn from_records(base: &Path) -> io::Result<Vec<InstalledBundle>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    records.sort_by(|a, b| a.0.cmp(&b.0));
+    records.sort_by_key(|record| record.0);
     let mut claimed = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
     for (_, mut record) in records {

@@ -229,7 +229,10 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
         },
     };
     h.link.push(remove("three", 'a'));
-    eventually("the stale removal's report", || h.link.imported().len() == 3).await;
+    eventually("the stale removal's report", || {
+        h.link.imported().len() == 3
+    })
+    .await;
     let (_, outcome) = h.link.imported().remove(2);
     assert!(outcome.unwrap_err().contains("no longer installed"));
     assert!(base.join("skills/fresh").exists());

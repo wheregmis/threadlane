@@ -12875,11 +12875,16 @@ fn imported_skills() -> threadlane_core::skill_import::ImportedSkills {
                     skills: vec!["junit".into(), "pytest".into()],
                 }],
             ),
-            worker(2, "laptop", ImportState::Offline, vec![InstalledBundle {
-                name: "testing".into(),
-                source,
-                skills: vec!["junit".into()],
-            }]),
+            worker(
+                2,
+                "laptop",
+                ImportState::Offline,
+                vec![InstalledBundle {
+                    name: "testing".into(),
+                    source,
+                    skills: vec!["junit".into()],
+                }],
+            ),
             worker(3, "empty", ImportState::Ready, Vec::new()),
         ],
         bound: vec![
@@ -12899,15 +12904,19 @@ fn imported_skills() -> threadlane_core::skill_import::ImportedSkills {
 
 #[tokio::test]
 async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
-    use threadlane_core::skill_import::SkillResult;
     use crate::{PendingChange, bound_warning, installed_line};
+    use threadlane_core::skill_import::SkillResult;
     let work = FakeHub::new("Work", Vec::new());
     let (_dir, core) = core(&[("work", &work)]);
     let mut state = AppState::paired(["work", "home"]);
     assert_eq!(state.begin_imported_listing("work"), None, "pane closed");
     state.open_skill_import("work");
     let pane = state.begin_imported_listing("work").unwrap();
-    assert_eq!(state.begin_imported_listing("work"), None, "already reading");
+    assert_eq!(
+        state.begin_imported_listing("work"),
+        None,
+        "already reading"
+    );
     let listed = core
         .imported_skills(Some("work"))
         .await
@@ -12915,7 +12924,11 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
     state.apply_imported_listing("work", pane, listed);
     let view = state.skill_import("work").unwrap();
     let workers: Vec<&str> = view.imports().iter().map(|w| w.name.as_str()).collect();
-    assert_eq!(workers, ["hub", "laptop"], "a worker with no import is left out");
+    assert_eq!(
+        workers,
+        ["hub", "laptop"],
+        "a worker with no import is left out"
+    );
     assert_eq!(
         installed_line(&view.imports()[0].bundles[0]),
         "acme/plugins/plugins/testing at aaaaaaaaaaaa · updates follow main · junit, pytest"
@@ -12932,7 +12945,12 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
         "already reading"
     );
     let update = core
-        .preview_skill_update(Some("work"), request.machine, &request.name, &request.commit)
+        .preview_skill_update(
+            Some("work"),
+            request.machine,
+            &request.name,
+            &request.commit,
+        )
         .await
         .map_err(|error| describe(&error));
     state.apply_update_review("work", request.token, update);
@@ -12952,7 +12970,10 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
     );
     let apply = state.begin_import_change("work").unwrap();
     assert_eq!(apply.review.as_deref(), Some("update-hash"));
-    assert_eq!(apply.commit, a, "the installed commit, checked by the worker");
+    assert_eq!(
+        apply.commit, a,
+        "the installed commit, checked by the worker"
+    );
     assert_eq!(state.begin_import_change("work"), None, "already applying");
     let result = core
         .update_skill_bundle(
@@ -12972,24 +12993,40 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
     assert!(view.change.is_none());
     let (_, skills) = view.outcome.clone().unwrap();
     assert_eq!(skills[0].result, SkillResult::Updated);
-    assert_eq!(skill_outcome_line(&skills[1]), ("pytest: removed".into(), false));
+    assert_eq!(
+        skill_outcome_line(&skills[1]),
+        ("pytest: removed".into(), false)
+    );
 
     // A stale update fails clearly and keeps its review on screen.
     let request = state
         .begin_update_review("work", MachineId::from(1), "testing", &a)
         .unwrap();
     let update = core
-        .preview_skill_update(Some("work"), request.machine, &request.name, &request.commit)
+        .preview_skill_update(
+            Some("work"),
+            request.machine,
+            &request.name,
+            &request.commit,
+        )
         .await
         .map_err(|error| describe(&error));
     state.apply_update_review("work", request.token, update);
     let mut stale = state.begin_import_change("work").unwrap();
     stale.commit = "b".repeat(40);
     let result = core
-        .update_skill_bundle(Some("work"), "update-hash", stale.machine, &stale.name, &stale.commit)
+        .update_skill_bundle(
+            Some("work"),
+            "update-hash",
+            stale.machine,
+            &stale.name,
+            &stale.commit,
+        )
         .await
         .map_err(|error| describe(&error));
-    let failed = state.apply_import_change("work", &stale, result).unwrap_err();
+    let failed = state
+        .apply_import_change("work", &stale, result)
+        .unwrap_err();
     assert!(failed.contains("no longer installed"), "{failed}");
     let view = state.skill_import("work").unwrap();
     assert!(view.error.as_deref().unwrap().contains("refresh the list"));
@@ -12999,7 +13036,10 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
 
     // Remove: the bound agents are shown and the owner confirms.
     state.ask_import_removal("work", MachineId::from(2), "testing", "unknown");
-    assert!(state.skill_import("work").unwrap().change.is_none(), "not listed");
+    assert!(
+        state.skill_import("work").unwrap().change.is_none(),
+        "not listed"
+    );
     state.ask_import_removal("work", MachineId::from(1), "testing", &a);
     let change = state.skill_import("work").unwrap().change.clone().unwrap();
     assert!(matches!(change, PendingChange::Remove { .. }));
@@ -13012,7 +13052,10 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
     );
     let remove = state.begin_import_change("work").unwrap();
     assert_eq!(remove.review, None);
-    assert_eq!((remove.machine, remove.worker.as_str()), (MachineId::from(1), "hub"));
+    assert_eq!(
+        (remove.machine, remove.worker.as_str()),
+        (MachineId::from(1), "hub")
+    );
     let result = core
         .remove_skill_bundle(Some("work"), remove.machine, &remove.name, &remove.commit)
         .await

@@ -214,7 +214,11 @@ impl Desktop {
                 button("skill-imports-refresh")
                     .small()
                     .ghost()
-                    .label(if view.listing { "Reading…" } else { "Refresh" })
+                    .label(if view.listing {
+                        "Reading…"
+                    } else {
+                        "Refresh"
+                    })
                     .disabled(view.listing)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.load_imported_skills(refresh.clone(), cx);
@@ -250,10 +254,18 @@ impl Desktop {
                 ImportState::Outdated => Some("needs an update to change its imports"),
             };
             for bundle in &worker.bundles {
-                let id = format!("{}-{}-{}", worker.machine, bundle.name, short_commit(&bundle.source.commit));
+                let id = format!(
+                    "{}-{}-{}",
+                    worker.machine,
+                    bundle.name,
+                    short_commit(&bundle.source.commit)
+                );
                 let (update, remove) = (space.to_owned(), space.to_owned());
-                let (machine, name, commit) =
-                    (worker.machine, bundle.name.clone(), bundle.source.commit.clone());
+                let (machine, name, commit) = (
+                    worker.machine,
+                    bundle.name.clone(),
+                    bundle.source.commit.clone(),
+                );
                 let (remove_name, remove_commit) = (name.clone(), commit.clone());
                 let mut row = v_flex()
                     .gap(XS)
@@ -270,7 +282,9 @@ impl Desktop {
                         .iter()
                         .map(|(agent, skills)| format!("{agent} ({})", skills.join(", ")))
                         .collect();
-                    row = row.child(meta(format!("Bound to {}", names.join(", ")), cx).whitespace_normal());
+                    row = row.child(
+                        meta(format!("Bound to {}", names.join(", ")), cx).whitespace_normal(),
+                    );
                 }
                 if let Some(state) = state {
                     row = row.child(
@@ -337,7 +351,10 @@ impl Desktop {
     ) -> E {
         let busy = view.busy.is_some();
         let (apply, cancel) = (space.to_owned(), space.to_owned());
-        let warning = bound_warning(&change.bound(), matches!(change, PendingChange::Remove { .. }));
+        let warning = bound_warning(
+            &change.bound(),
+            matches!(change, PendingChange::Remove { .. }),
+        );
         let label = match (change, view.busy) {
             (_, Some(ImportBusy::Updating)) => "Updating…".to_owned(),
             (_, Some(ImportBusy::Removing)) => "Removing…".to_owned(),
@@ -376,27 +393,26 @@ impl Desktop {
         } else {
             confirm.primary()
         };
-        pane = pane.child(
-            h_flex()
-                .gap(XS)
-                .child(
-                    confirm
-                        .disabled(!can_apply)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+        pane =
+            pane.child(
+                h_flex()
+                    .gap(XS)
+                    .child(confirm.disabled(!can_apply).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             this.apply_import_change(apply.clone(), cx);
-                        })),
-                )
-                .child(
-                    button("skill-import-cancel-change")
-                        .ghost()
-                        .label("Cancel")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.cancel_import_change(&cancel);
-                            cx.notify();
-                        })),
-                ),
-        );
+                        },
+                    )))
+                    .child(
+                        button("skill-import-cancel-change")
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.cancel_import_change(&cancel);
+                                cx.notify();
+                            })),
+                    ),
+            );
         if let PendingChange::Update(update) = change {
             pane = self.bundle_review(pane, &update.preview, cx);
         }
@@ -438,8 +454,11 @@ impl Desktop {
             );
         if update.is_current() {
             pane = pane.child(
-                meta("The installed commit is the latest; there is nothing to update.", cx)
-                    .whitespace_normal(),
+                meta(
+                    "The installed commit is the latest; there is nothing to update.",
+                    cx,
+                )
+                .whitespace_normal(),
             );
         } else {
             pane = pane.child(
@@ -550,9 +569,12 @@ impl Desktop {
                     line
                 });
             }
-            let usable = skills
-                .iter()
-                .any(|skill| !matches!(skill.result, SkillResult::Removed | SkillResult::Kept { .. }));
+            let usable = skills.iter().any(|skill| {
+                !matches!(
+                    skill.result,
+                    SkillResult::Removed | SkillResult::Kept { .. }
+                )
+            });
             if usable {
                 pane = pane.child(
                     meta(

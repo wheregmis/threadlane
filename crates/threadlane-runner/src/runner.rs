@@ -1911,7 +1911,12 @@ impl Inner {
             self.config.imported_skills.is_some().into();
         capabilities[threadlane_core::skill_import::CHANGE_CAPABILITY] =
             self.config.imported_skills.is_some().into();
-        if let Some(imported) = self.imported.lock().expect("imported lock poisoned").clone() {
+        if let Some(imported) = self
+            .imported
+            .lock()
+            .expect("imported lock poisoned")
+            .clone()
+        {
             capabilities[threadlane_core::skill_import::INSTALLED_CAPABILITY] = imported;
         }
         let skills = self.skills.lock().expect("skills lock poisoned").clone();

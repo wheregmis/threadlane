@@ -193,10 +193,7 @@ pub fn bound_warning(bound: &[(&str, Vec<&str>)], removing: bool) -> Option<Stri
     } else {
         "their next runs on this worker use the updated skills"
     };
-    Some(format!(
-        "Bound to {}: {effect}.",
-        agents.join(", ")
-    ))
+    Some(format!("Bound to {}: {effect}.", agents.join(", ")))
 }
 
 /// An install the owner asked for: exactly this review on this worker.
@@ -516,7 +513,13 @@ impl AppState {
 
     /// Shows the removal of the import `name` at `commit` on `machine` for
     /// the owner to confirm, with the agents that bind its skills.
-    pub fn ask_import_removal(&mut self, space: &str, machine: MachineId, name: &str, commit: &str) {
+    pub fn ask_import_removal(
+        &mut self,
+        space: &str,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+    ) {
         let Some(view) = self.skills.get_mut(space).and_then(|v| v.import.as_mut()) else {
             return;
         };

@@ -146,7 +146,11 @@ async fn a_preview_shows_the_commit_license_skills_and_what_is_left_out() {
     assert_eq!(shown.source.repository, "acme/plugins");
     assert_eq!(shown.source.path, FOLDER);
     assert_eq!(shown.source.commit, commit('a'));
-    assert_eq!(shown.source.reference.as_deref(), Some("main"), "an update follows it");
+    assert_eq!(
+        shown.source.reference.as_deref(),
+        Some("main"),
+        "an update follows it"
+    );
     assert_eq!(shown.version.as_deref(), Some("1.2.0"));
     assert_eq!(shown.license.as_deref(), Some("MIT"));
     assert_eq!(shown.repository_license.as_deref(), Some("Apache-2.0"));
@@ -453,10 +457,8 @@ async fn an_update_shows_both_commits_and_sends_the_reviewed_one_to_that_worker_
     assert_eq!(on(laptop).bundles[0].source.commit, commit('a'));
     assert_eq!(on(_older).state, ImportState::Outdated);
     assert!(on(_older).bundles.is_empty());
-    let bound = threadlane_core::skill_import::bound_to(
-        &listed.bound,
-        &on(laptop).bundles[0].skills,
-    );
+    let bound =
+        threadlane_core::skill_import::bound_to(&listed.bound, &on(laptop).bundles[0].skills);
     assert_eq!(bound, [("Tester", vec!["pytest"])]);
 
     publish_junit(&github, 'b', "reviewed");
@@ -468,14 +470,22 @@ async fn an_update_shows_both_commits_and_sends_the_reviewed_one_to_that_worker_
     assert!(!update.is_current());
     assert_eq!(update.dropped(), ["pytest"], "dropped skills are shown");
     assert_eq!(update.bound.len(), 1);
-    assert!(change_received(&laptop_link).await.is_none(), "a review changes nothing");
+    assert!(
+        change_received(&laptop_link).await.is_none(),
+        "a review changes nothing"
+    );
 
     // The branch moves on between the review and the update.
     publish_junit(&github, 'c', "newer");
     let worker = async {
-        let (id, change) = change_received(&laptop_link).await.expect("the selected worker");
+        let (id, change) = change_received(&laptop_link)
+            .await
+            .expect("the selected worker");
         assert!(
-            hub.link.skills_imported(&id, &Ok(Vec::new())).await.is_err(),
+            hub.link
+                .skills_imported(&id, &Ok(Vec::new()))
+                .await
+                .is_err(),
             "another worker cannot answer for it"
         );
         let answer = vec![
@@ -499,13 +509,19 @@ async fn an_update_shows_both_commits_and_sends_the_reviewed_one_to_that_worker_
         panic!("{change:?}")
     };
     assert_eq!((name.as_str(), from), ("testing", commit('a')));
-    assert_eq!(bundle.source.commit, commit('b'), "exactly the reviewed revision");
+    assert_eq!(
+        bundle.source.commit,
+        commit('b'),
+        "exactly the reviewed revision"
+    );
     assert_eq!(&*bundle.skills[0].files[1].data, b"reviewed");
     assert!(change_received(&hub.link).await.is_none(), "not selected");
 
     // Removal goes to that worker alone too.
     let worker = async {
-        let (id, change) = change_received(&laptop_link).await.expect("the selected worker");
+        let (id, change) = change_received(&laptop_link)
+            .await
+            .expect("the selected worker");
         laptop_link
             .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Removed)]))
             .await
@@ -547,14 +563,19 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
     let unknown = changed(&hub, update_request("not-a-review", me, 'a'))
         .await
         .unwrap_err();
-    assert!(unknown.to_string().contains("review the update again"), "{unknown}");
+    assert!(
+        unknown.to_string().contains("review the update again"),
+        "{unknown}"
+    );
     // A review of another folder.
     let elsewhere = preview(&hub).await;
     assert!(elsewhere.is_ok());
     let mut other = changing(&[("testing", 'a', &["junit"])]);
     other.capabilities["imported_skills"][0]["source"]["path"] = json!("plugins/other");
     hub.link.hello(&other).await.unwrap();
-    let wrong = changed(&hub, update_request(&review, me, 'a')).await.unwrap_err();
+    let wrong = changed(&hub, update_request(&review, me, 'a'))
+        .await
+        .unwrap_err();
     assert!(wrong.to_string().contains("not of the folder"), "{wrong}");
     hub.link
         .hello(&changing(&[("testing", 'a', &["junit"])]))
@@ -571,7 +592,10 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
     };
     let (refused, ()) = tokio::join!(changed(&hub, update_request(&review, me, 'a')), worker);
     let refused = refused.unwrap_err();
-    assert!(refused.to_string().contains("refused: no longer installed"), "{refused}");
+    assert!(
+        refused.to_string().contains("refused: no longer installed"),
+        "{refused}"
+    );
 
     // A branch GitHub no longer has.
     let mut gone = changing(&[("testing", 'a', &["junit"])]);
@@ -607,5 +631,11 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
 
     // Another space lists none of it.
     let other = TestHub::start().await;
-    assert!(imported(&other).await.workers.iter().all(|w| w.bundles.is_empty()));
+    assert!(
+        imported(&other)
+            .await
+            .workers
+            .iter()
+            .all(|w| w.bundles.is_empty())
+    );
 }
