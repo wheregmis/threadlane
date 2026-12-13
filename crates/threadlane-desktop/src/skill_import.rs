@@ -1,11 +1,14 @@
 //! Importing an Agent Plugins bundle from GitHub into a space (#884): the
 //! link, the review the hub answers with, the worker picked, and the result.
+//! Also what Threadlane imported on each worker, and updating or removing
+//! it (#907).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use threadlane_core::ids::MachineId;
 use threadlane_core::skill_import::{
-    BundlePreview, ImportState, ImportWorker, SkillOutcome, SkillReadiness, SkillResult,
+    BoundAgent, BundlePreview, ImportState, ImportWorker, ImportedSkills, InstalledBundle,
+    SkillOutcome, SkillReadiness, SkillResult, SkillUpdate, WorkerImports, bound_to,
 };
 
 use crate::machines::provider_name;
@@ -16,6 +19,36 @@ use crate::{AppState, count_form};
 pub enum ImportBusy {
     Reading,
     Installing,
+    /// Reading an import again for an update's review (#907).
+    ReviewingUpdate,
+    Updating,
+    Removing,
+}
+
+/// An update or a removal the pane shows before it is applied (#907).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingChange {
+    /// The installed revision and the newer one, for review.
+    Update(Box<SkillUpdate>),
+    /// A removal waiting for the owner to confirm it.
+    Remove {
+        machine: MachineId,
+        worker: String,
+        bundle: InstalledBundle,
+        bound: Vec<BoundAgent>,
+    },
+}
+
+impl PendingChange {
+    /// The agents that bind a skill the change replaces or removes, each
+    /// with those names.
+    #[must_use]
+    pub fn bound(&self) -> Vec<(&str, Vec<&str>)> {
+        match self {
+            Self::Update(update) => bound_to(&update.bound, &update.installed.skills),
+            Self::Remove { bundle, bound, .. } => bound_to(bound, &bundle.skills),
+        }
+    }
 }
 
 /// The open import pane of one space.
@@ -31,19 +64,57 @@ pub struct SkillImportView {
     pub worker: Option<MachineId>,
     /// What the worker called by this name did.
     pub outcome: Option<(String, Vec<SkillOutcome>)>,
+    /// Names the pane while it is open, for the listing of imports, which
+    /// a new preview does not drop.
+    pane: u64,
+    /// Whether the listing is being read.
+    pub listing: bool,
+    /// What Threadlane imported on the space's workers (#907).
+    pub imported: Option<ImportedSkills>,
+    pub listing_error: Option<String>,
+    /// An update or removal shown for review or confirmation.
+    pub change: Option<PendingChange>,
 }
 
 impl SkillImportView {
     fn open() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let token = NEXT.fetch_add(1, Ordering::Relaxed);
         Self {
-            token: NEXT.fetch_add(1, Ordering::Relaxed),
+            token,
             busy: None,
             error: None,
             preview: None,
             worker: None,
             outcome: None,
+            pane: token,
+            listing: false,
+            imported: None,
+            listing_error: None,
+            change: None,
         }
+    }
+
+    /// A fresh start for a new action, keeping the listing of imports.
+    fn restart(&mut self) {
+        let listed = Self {
+            pane: self.pane,
+            listing: self.listing,
+            imported: self.imported.take(),
+            listing_error: self.listing_error.take(),
+            ..Self::open()
+        };
+        *self = listed;
+    }
+
+    /// The workers that list an import, in the hub's order.
+    #[must_use]
+    pub fn imports(&self) -> Vec<&WorkerImports> {
+        self.imported
+            .iter()
+            .flat_map(|imported| &imported.workers)
+            .filter(|worker| !worker.bundles.is_empty())
+            .collect()
     }
 
     /// The worker picked, if it can take the import now.
@@ -56,6 +127,76 @@ impl SkillImportView {
             .find(|worker| Some(worker.machine) == self.worker)
             .filter(|worker| worker.state == ImportState::Ready)
     }
+}
+
+/// An update or removal the owner confirmed (#907).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRequest {
+    pub token: u64,
+    /// The review an update installs; `None` for a removal.
+    pub review: Option<String>,
+    pub machine: MachineId,
+    pub worker: String,
+    /// The import changed: its name and installed commit.
+    pub name: String,
+    pub commit: String,
+}
+
+/// A request to read an import again for an update's review (#907).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReviewRequest {
+    pub token: u64,
+    pub machine: MachineId,
+    pub name: String,
+    pub commit: String,
+}
+
+/// The first 12 characters of a commit.
+#[must_use]
+pub fn short_commit(commit: &str) -> &str {
+    &commit[..commit.len().min(12)]
+}
+
+/// Where an import came from and what it follows, for the list.
+#[must_use]
+pub fn installed_line(bundle: &InstalledBundle) -> String {
+    let source = &bundle.source;
+    let place = if source.path.is_empty() {
+        source.repository.clone()
+    } else {
+        format!("{}/{}", source.repository, source.path)
+    };
+    let follows = source
+        .reference
+        .as_deref()
+        .map_or_else(|| "the default branch".to_owned(), str::to_owned);
+    format!(
+        "{place} at {} · updates follow {follows} · {}",
+        short_commit(&source.commit),
+        bundle.skills.join(", ")
+    )
+}
+
+/// The warning about agents bound to skills a change replaces or removes,
+/// or `None` when no agent binds them.
+#[must_use]
+pub fn bound_warning(bound: &[(&str, Vec<&str>)], removing: bool) -> Option<String> {
+    if bound.is_empty() {
+        return None;
+    }
+    let agents: Vec<String> = bound
+        .iter()
+        .map(|(agent, skills)| format!("{agent} ({})", skills.join(", ")))
+        .collect();
+    let effect = if removing {
+        "they can't use these skills on this worker once they are removed"
+    } else {
+        "their next runs on this worker use the updated skills"
+    };
+    Some(format!(
+        "Bound to {}: {effect}.",
+        agents.join(", ")
+    ))
 }
 
 /// An install the owner asked for: exactly this review on this worker.
@@ -101,6 +242,8 @@ pub fn skill_outcome_line(outcome: &SkillOutcome) -> (String, bool) {
     let files = match &outcome.result {
         SkillResult::Installed => "files installed",
         SkillResult::Unchanged => "files already installed",
+        SkillResult::Updated => "files updated",
+        SkillResult::Removed => return (format!("{}: removed", outcome.name), false),
         SkillResult::Kept { reason } => {
             return (format!("{}: not installed, {reason}", outcome.name), true);
         }
@@ -199,7 +342,7 @@ impl AppState {
         if view.busy.is_some() {
             return None;
         }
-        *view = SkillImportView::open();
+        view.restart();
         view.busy = Some(ImportBusy::Reading);
         Some(view.token)
     }
@@ -293,6 +436,214 @@ impl AppState {
                     view.error = Some(why.clone());
                 }
                 Err(format!("Could not import {bundle} on {worker}: {why}"))
+            }
+        }
+    }
+
+    /// Starts reading what Threadlane imported on the space's workers.
+    /// Returns the token to answer with, or `None` while the pane is closed
+    /// or already reading it.
+    pub fn begin_imported_listing(&mut self, space: &str) -> Option<u64> {
+        let view = self.skills.get_mut(space)?.import.as_mut()?;
+        if view.listing {
+            return None;
+        }
+        view.listing = true;
+        Some(view.pane)
+    }
+
+    pub fn apply_imported_listing(
+        &mut self,
+        space: &str,
+        pane: u64,
+        result: Result<ImportedSkills, String>,
+    ) {
+        let Some(view) = self
+            .skills
+            .get_mut(space)
+            .and_then(|view| view.import.as_mut())
+            .filter(|view| view.pane == pane)
+        else {
+            return;
+        };
+        view.listing = false;
+        match result {
+            Ok(imported) => {
+                view.imported = Some(imported);
+                view.listing_error = None;
+            }
+            Err(why) => view.listing_error = Some(why),
+        }
+    }
+
+    /// Starts reading the import `name` at `commit` on `machine` again, for
+    /// an update's review. Drops any other review the pane shows.
+    pub fn begin_update_review(
+        &mut self,
+        space: &str,
+        machine: MachineId,
+        name: &str,
+        commit: &str,
+    ) -> Option<UpdateReviewRequest> {
+        let view = self.skills.get_mut(space)?.import.as_mut()?;
+        if view.busy.is_some() {
+            return None;
+        }
+        view.restart();
+        view.busy = Some(ImportBusy::ReviewingUpdate);
+        Some(UpdateReviewRequest {
+            token: view.token,
+            machine,
+            name: name.to_owned(),
+            commit: commit.to_owned(),
+        })
+    }
+
+    pub fn apply_update_review(
+        &mut self,
+        space: &str,
+        token: u64,
+        result: Result<SkillUpdate, String>,
+    ) {
+        if let Some(view) = self.import_mut(space, token) {
+            view.busy = None;
+            match result {
+                Ok(update) => view.change = Some(PendingChange::Update(Box::new(update))),
+                Err(why) => view.error = Some(why),
+            }
+        }
+    }
+
+    /// Shows the removal of the import `name` at `commit` on `machine` for
+    /// the owner to confirm, with the agents that bind its skills.
+    pub fn ask_import_removal(&mut self, space: &str, machine: MachineId, name: &str, commit: &str) {
+        let Some(view) = self.skills.get_mut(space).and_then(|v| v.import.as_mut()) else {
+            return;
+        };
+        if view.busy.is_some() {
+            return;
+        }
+        let Some(imported) = view.imported.clone() else {
+            return;
+        };
+        let Some((worker, bundle)) = imported.workers.iter().find_map(|worker| {
+            let bundle = worker
+                .bundles
+                .iter()
+                .find(|bundle| bundle.is(name, commit))?;
+            (worker.machine == machine).then(|| (worker.name.clone(), bundle.clone()))
+        }) else {
+            return;
+        };
+        view.restart();
+        view.change = Some(PendingChange::Remove {
+            machine,
+            worker,
+            bundle,
+            bound: imported.bound,
+        });
+    }
+
+    /// Drops the update or removal the pane shows.
+    pub fn cancel_import_change(&mut self, space: &str) {
+        if let Some(view) = self
+            .skills
+            .get_mut(space)
+            .and_then(|view| view.import.as_mut())
+            .filter(|view| view.busy.is_none())
+        {
+            view.change = None;
+        }
+    }
+
+    /// Starts the update or removal the pane shows. An update needs a newer
+    /// revision than the one installed.
+    pub fn begin_import_change(&mut self, space: &str) -> Option<ChangeRequest> {
+        let view = self.skills.get_mut(space)?.import.as_mut()?;
+        if view.busy.is_some() {
+            return None;
+        }
+        let (request, busy) = match view.change.as_ref()? {
+            PendingChange::Update(update) => {
+                if update.is_current() {
+                    return None;
+                }
+                (
+                    ChangeRequest {
+                        token: view.token,
+                        review: Some(update.preview.review.clone()),
+                        machine: update.machine,
+                        worker: update.worker.clone(),
+                        name: update.installed.name.clone(),
+                        commit: update.installed.source.commit.clone(),
+                    },
+                    ImportBusy::Updating,
+                )
+            }
+            PendingChange::Remove {
+                machine,
+                worker,
+                bundle,
+                ..
+            } => (
+                ChangeRequest {
+                    token: view.token,
+                    review: None,
+                    machine: *machine,
+                    worker: worker.clone(),
+                    name: bundle.name.clone(),
+                    commit: bundle.source.commit.clone(),
+                },
+                ImportBusy::Removing,
+            ),
+        };
+        view.busy = Some(busy);
+        view.error = None;
+        view.outcome = None;
+        Some(request)
+    }
+
+    /// Shows an update's or removal's result if the pane is still open.
+    /// Returns the status line, which stands on its own if it is not.
+    ///
+    /// # Errors
+    ///
+    /// The status line of a change that failed. The pane keeps the review,
+    /// so the owner can see what was not applied.
+    pub fn apply_import_change(
+        &mut self,
+        space: &str,
+        request: &ChangeRequest,
+        result: Result<Vec<SkillOutcome>, String>,
+    ) -> Result<String, String> {
+        let view = self.import_mut(space, request.token);
+        let ChangeRequest {
+            worker,
+            name,
+            review,
+            ..
+        } = request;
+        let updating = review.is_some();
+        match result {
+            Ok(skills) => {
+                if let Some(view) = view {
+                    view.busy = None;
+                    view.change = None;
+                    view.outcome = Some((worker.clone(), skills));
+                }
+                Ok(if updating {
+                    format!("Updated {name} on {worker}.")
+                } else {
+                    format!("Removed {name} from {worker}.")
+                })
+            }
+            Err(why) => {
+                if let Some(view) = view {
+                    view.busy = None;
+                    view.error = Some(why.clone());
+                }
+                let what = if updating { "update" } else { "remove" };
+                Err(format!("Could not {what} {name} on {worker}: {why}"))
             }
         }
     }

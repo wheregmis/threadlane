@@ -239,6 +239,9 @@ impl HubApi for FakeHub {
             project.archived = archived;
             return Ok(OrgReply::Project { project });
         }
+        if let Some(reply) = imported_skill_reply(&request) {
+            return reply;
+        }
         if let OrgRequest::PreviewSkillBundle { .. } = request {
             return Ok(OrgReply::SkillBundle {
                 preview: bundle_preview(),
@@ -12773,6 +12776,264 @@ fn bundle_preview() -> threadlane_core::skill_import::BundlePreview {
             worker(3, "old", false, ImportState::Outdated),
         ],
     }
+}
+
+/// What the fake hub answers for #907's requests.
+fn imported_skill_reply(request: &OrgRequest) -> Option<Result<OrgReply, ApiError>> {
+    use threadlane_core::skill_import::{SkillOutcome, SkillResult, SkillUpdate};
+    let outcome = |name: &str, result| SkillOutcome {
+        name: name.into(),
+        result,
+        found_by: Vec::new(),
+        readiness: Vec::new(),
+    };
+    Some(match request {
+        OrgRequest::ImportedSkills => Ok(OrgReply::ImportedSkills {
+            imported: imported_skills(),
+        }),
+        OrgRequest::PreviewSkillUpdate {
+            machine,
+            name,
+            commit,
+        } => {
+            assert_eq!(
+                (*machine, name.as_str(), commit.as_str()),
+                (MachineId::from(1), "testing", "a".repeat(40).as_str())
+            );
+            let mut preview = bundle_preview();
+            preview.review = "update-hash".into();
+            preview.source.commit = "b".repeat(40);
+            let imported = imported_skills();
+            Ok(OrgReply::SkillUpdate {
+                update: Box::new(SkillUpdate {
+                    machine: *machine,
+                    worker: "hub".into(),
+                    installed: imported.workers[0].bundles[0].clone(),
+                    preview,
+                    bound: imported.bound,
+                }),
+            })
+        }
+        OrgRequest::UpdateSkillBundle {
+            review,
+            machine,
+            name,
+            commit,
+        } => {
+            assert_eq!(
+                (review.as_str(), *machine, name.as_str()),
+                ("update-hash", MachineId::from(1), "testing")
+            );
+            if commit != &"a".repeat(40) {
+                return Some(Err(ApiError::NotFound(
+                    "testing at commit bbbbbbbbbbbb is no longer installed on hub; refresh the list"
+                        .into(),
+                )));
+            }
+            Ok(OrgReply::SkillsImported {
+                skills: vec![
+                    outcome("junit", SkillResult::Updated),
+                    outcome("pytest", SkillResult::Removed),
+                ],
+            })
+        }
+        OrgRequest::RemoveSkillBundle { machine, name, .. } => {
+            assert_eq!((*machine, name.as_str()), (MachineId::from(1), "testing"));
+            Ok(OrgReply::SkillsImported {
+                skills: vec![
+                    outcome("junit", SkillResult::Removed),
+                    outcome("pytest", SkillResult::Removed),
+                ],
+            })
+        }
+        _ => return None,
+    })
+}
+
+fn imported_skills() -> threadlane_core::skill_import::ImportedSkills {
+    use threadlane_core::skill_import::{
+        BoundAgent, ImportState, ImportedSkills, InstalledBundle, WorkerImports,
+    };
+    let mut source = bundle_preview().source;
+    source.reference = Some("main".into());
+    let worker = |id, name: &str, state, bundles| WorkerImports {
+        machine: MachineId::from(id),
+        name: name.into(),
+        is_hub: id == 1,
+        state,
+        bundles,
+    };
+    ImportedSkills {
+        workers: vec![
+            worker(
+                1,
+                "hub",
+                ImportState::Ready,
+                vec![InstalledBundle {
+                    name: "testing".into(),
+                    source: source.clone(),
+                    skills: vec!["junit".into(), "pytest".into()],
+                }],
+            ),
+            worker(2, "laptop", ImportState::Offline, vec![InstalledBundle {
+                name: "testing".into(),
+                source,
+                skills: vec!["junit".into()],
+            }]),
+            worker(3, "empty", ImportState::Ready, Vec::new()),
+        ],
+        bound: vec![
+            BoundAgent {
+                agent: AgentId::from(7),
+                name: "Tester".into(),
+                skills: vec!["other".into(), "pytest".into()],
+            },
+            BoundAgent {
+                agent: AgentId::from(8),
+                name: "Writer".into(),
+                skills: vec!["docs".into()],
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
+    use threadlane_core::skill_import::SkillResult;
+    use crate::{PendingChange, bound_warning, installed_line};
+    let work = FakeHub::new("Work", Vec::new());
+    let (_dir, core) = core(&[("work", &work)]);
+    let mut state = AppState::paired(["work", "home"]);
+    assert_eq!(state.begin_imported_listing("work"), None, "pane closed");
+    state.open_skill_import("work");
+    let pane = state.begin_imported_listing("work").unwrap();
+    assert_eq!(state.begin_imported_listing("work"), None, "already reading");
+    let listed = core
+        .imported_skills(Some("work"))
+        .await
+        .map_err(|error| describe(&error));
+    state.apply_imported_listing("work", pane, listed);
+    let view = state.skill_import("work").unwrap();
+    let workers: Vec<&str> = view.imports().iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(workers, ["hub", "laptop"], "a worker with no import is left out");
+    assert_eq!(
+        installed_line(&view.imports()[0].bundles[0]),
+        "acme/plugins/plugins/testing at aaaaaaaaaaaa · updates follow main · junit, pytest"
+    );
+    let a = "a".repeat(40);
+
+    // Update: both commits are shown before anything is applied.
+    let request = state
+        .begin_update_review("work", MachineId::from(1), "testing", &a)
+        .unwrap();
+    assert_eq!(
+        state.begin_update_review("work", MachineId::from(1), "testing", &a),
+        None,
+        "already reading"
+    );
+    let update = core
+        .preview_skill_update(Some("work"), request.machine, &request.name, &request.commit)
+        .await
+        .map_err(|error| describe(&error));
+    state.apply_update_review("work", request.token, update);
+    let view = state.skill_import("work").unwrap();
+    assert!(view.imported.is_some(), "a review keeps the listing");
+    let Some(PendingChange::Update(update)) = &view.change else {
+        panic!("{:?}", view.change)
+    };
+    assert_eq!(update.installed.source.commit, a);
+    assert_eq!(update.preview.source.commit, "b".repeat(40));
+    assert_eq!(update.dropped(), ["pytest"]);
+    let change = view.change.clone().unwrap();
+    assert_eq!(change.bound(), [("Tester", vec!["pytest"])]);
+    assert_eq!(
+        bound_warning(&change.bound(), false).as_deref(),
+        Some("Bound to Tester (pytest): their next runs on this worker use the updated skills.")
+    );
+    let apply = state.begin_import_change("work").unwrap();
+    assert_eq!(apply.review.as_deref(), Some("update-hash"));
+    assert_eq!(apply.commit, a, "the installed commit, checked by the worker");
+    assert_eq!(state.begin_import_change("work"), None, "already applying");
+    let result = core
+        .update_skill_bundle(
+            Some("work"),
+            apply.review.as_deref().unwrap(),
+            apply.machine,
+            &apply.name,
+            &apply.commit,
+        )
+        .await
+        .map_err(|error| describe(&error));
+    assert_eq!(
+        state.apply_import_change("work", &apply, result),
+        Ok("Updated testing on hub.".into())
+    );
+    let view = state.skill_import("work").unwrap();
+    assert!(view.change.is_none());
+    let (_, skills) = view.outcome.clone().unwrap();
+    assert_eq!(skills[0].result, SkillResult::Updated);
+    assert_eq!(skill_outcome_line(&skills[1]), ("pytest: removed".into(), false));
+
+    // A stale update fails clearly and keeps its review on screen.
+    let request = state
+        .begin_update_review("work", MachineId::from(1), "testing", &a)
+        .unwrap();
+    let update = core
+        .preview_skill_update(Some("work"), request.machine, &request.name, &request.commit)
+        .await
+        .map_err(|error| describe(&error));
+    state.apply_update_review("work", request.token, update);
+    let mut stale = state.begin_import_change("work").unwrap();
+    stale.commit = "b".repeat(40);
+    let result = core
+        .update_skill_bundle(Some("work"), "update-hash", stale.machine, &stale.name, &stale.commit)
+        .await
+        .map_err(|error| describe(&error));
+    let failed = state.apply_import_change("work", &stale, result).unwrap_err();
+    assert!(failed.contains("no longer installed"), "{failed}");
+    let view = state.skill_import("work").unwrap();
+    assert!(view.error.as_deref().unwrap().contains("refresh the list"));
+    assert!(matches!(view.change, Some(PendingChange::Update(_))));
+    state.cancel_import_change("work");
+    assert!(state.skill_import("work").unwrap().change.is_none());
+
+    // Remove: the bound agents are shown and the owner confirms.
+    state.ask_import_removal("work", MachineId::from(2), "testing", "unknown");
+    assert!(state.skill_import("work").unwrap().change.is_none(), "not listed");
+    state.ask_import_removal("work", MachineId::from(1), "testing", &a);
+    let change = state.skill_import("work").unwrap().change.clone().unwrap();
+    assert!(matches!(change, PendingChange::Remove { .. }));
+    assert_eq!(
+        bound_warning(&change.bound(), true).as_deref(),
+        Some(
+            "Bound to Tester (pytest): they can't use these skills on this worker once they \
+             are removed."
+        )
+    );
+    let remove = state.begin_import_change("work").unwrap();
+    assert_eq!(remove.review, None);
+    assert_eq!((remove.machine, remove.worker.as_str()), (MachineId::from(1), "hub"));
+    let result = core
+        .remove_skill_bundle(Some("work"), remove.machine, &remove.name, &remove.commit)
+        .await
+        .map_err(|error| describe(&error));
+    assert_eq!(
+        state.apply_import_change("work", &remove, result),
+        Ok("Removed testing from hub.".into())
+    );
+
+    // A late review answer for an earlier action is dropped.
+    let late = state
+        .begin_update_review("work", MachineId::from(1), "testing", &a)
+        .unwrap();
+    state.apply_update_review("work", late.token, Err("slow".into()));
+    let token = state.begin_bundle_preview("work").unwrap();
+    state.apply_update_review("work", late.token, Err("late".into()));
+    let view = state.skill_import("work").unwrap();
+    assert_eq!(view.error, None);
+    assert!(view.imported.is_some(), "a new preview keeps the listing");
+    state.apply_bundle_preview("work", token, Err("done".into()));
+    assert!(state.skill_import("home").is_none(), "one space only");
 }
 
 #[tokio::test]
