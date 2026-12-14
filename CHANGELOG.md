@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.1.75](https://github.com/wheregmis/threadlane/compare/v0.1.74...v0.1.75) (2026-12-13)
+
+
+### Features
+
+* give the lead stop, archive, delete and cleanup task tools ([d9ef2e6](https://github.com/wheregmis/threadlane/commit/d9ef2e61f7e083d27252203498bc0a44f2967fd3))
+* give the lead stop, archive, delete and cleanup task tools ([8b61c47](https://github.com/wheregmis/threadlane/commit/8b61c47ffa8f7ac014385560a65fa203e2bb15a8)), closes [#914](https://github.com/wheregmis/threadlane/issues/914)
+* list a task's reports and pull requests on its detail page ([#939](https://github.com/wheregmis/threadlane/issues/939)) ([1563340](https://github.com/wheregmis/threadlane/commit/15633408efff38394d4bc4cda4027632a4135e43))
+* sanitized failure category and retry-safe flag on failed runs ([6810611](https://github.com/wheregmis/threadlane/commit/681061106481abf7837da844f72ec7e911c10aab))
+* sanitized failure category and retry-safe flag on failed runs ([55044a6](https://github.com/wheregmis/threadlane/commit/55044a6ab91675dfa1e00b767596645dd901463d)), closes [#934](https://github.com/wheregmis/threadlane/issues/934)
+* update and remove imported skills from Team → Skills ([b4a81ae](https://github.com/wheregmis/threadlane/commit/b4a81aecddcef21ca8b47ae4ccf80a26dd2ee650))
+* update and remove imported skills from Team → Skills ([#907](https://github.com/wheregmis/threadlane/issues/907)) ([1986c03](https://github.com/wheregmis/threadlane/commit/1986c03caac817c1257eb7c3821f61941340816a))
+
+
+### Bug Fixes
+
+* **codex:** address review of the usage-limit reset ([#893](https://github.com/wheregmis/threadlane/issues/893)) ([529edd2](https://github.com/wheregmis/threadlane/commit/529edd2bcdf345381a6f8575e85a3403742bbcbe))
+* **codex:** do not believe a usage-limit reset more than ten days away ([df7bf40](https://github.com/wheregmis/threadlane/commit/df7bf406da30a0e1251fe8bce7879bfe19276428))
+* **codex:** do not believe a usage-limit reset more than ten days away ([e038b11](https://github.com/wheregmis/threadlane/commit/e038b114f945f51ed9219208053e4ea4762e99b4))
+* **codex:** honor the confirmed usage-limit reset before retrying ([#893](https://github.com/wheregmis/threadlane/issues/893)) ([ee1e5ca](https://github.com/wheregmis/threadlane/commit/ee1e5cad081436f02fc5133205edf85ae945e7ee))
+* **codex:** trust a usage-limit reset only when it is confirmed (continues [#896](https://github.com/wheregmis/threadlane/issues/896)) ([94b3e45](https://github.com/wheregmis/threadlane/commit/94b3e455b4d0bc30bc7dfae89a0fd04f416f2cb7))
+* **desktop:** import Disableable for the PR output button ([ae5f4ba](https://github.com/wheregmis/threadlane/commit/ae5f4bacb835b37850c8b81d2bf5f74116646f4c))
+* give review checkouts their own copies instead of links into the submitter's worktree ([97480a0](https://github.com/wheregmis/threadlane/commit/97480a0498354b74b475a98aa99c3e5502e3c682))
+* give review checkouts their own copies instead of links into the submitter's worktree ([9a5d9ad](https://github.com/wheregmis/threadlane/commit/9a5d9ad742e740b661f664fc0c0af2c0c97a1feb)), closes [#933](https://github.com/wheregmis/threadlane/issues/933)
+* perform an approved cleanup that lists more than 50 tasks ([884535d](https://github.com/wheregmis/threadlane/commit/884535d4447b69bc2b0d9955268992f22400b7f8))
+* recover interrupted skill swaps and address review points on [#935](https://github.com/wheregmis/threadlane/issues/935) ([e2089e5](https://github.com/wheregmis/threadlane/commit/e2089e5118003ab76f8f9c7a03c5685de418a0ca))
+* **runner:** clone review dependencies with fclonefileat on macOS ([443e4c4](https://github.com/wheregmis/threadlane/commit/443e4c4e5fcf6debc8ca668703ca8dc11e9c1498))
+* show every task on delete cards and close task-admin races ([ee7fba1](https://github.com/wheregmis/threadlane/commit/ee7fba1e2dce2e6b66e770e0ff5db213c7c51089))
+* **store:** keep retry_safe conservative for rejected hub requests and crash wrappers ([ff5cc92](https://github.com/wheregmis/threadlane/commit/ff5cc92d3218b9b39ea1a7c35a2ac3e2945ea7b6))
+* **store:** leave pre-migration rename destinations unowned in the backfill ([013556f](https://github.com/wheregmis/threadlane/commit/013556f4a2a8945844ea068c5a758fa570e688fc))
+* take only the tasks the cleanup card listed, and keep the user's stops ([136382c](https://github.com/wheregmis/threadlane/commit/136382c3152a15a9d5490c5e32e5d57d25c16b85))
+
 ## [0.1.74](https://github.com/wheregmis/threadlane/compare/v0.1.73...v0.1.74) (2026-12-11)
 
 
