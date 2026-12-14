@@ -1303,6 +1303,67 @@ async fn an_ended_tasks_worktrees_go_only_once_nothing_in_them_would_be_lost() {
     }
 }
 
+/// Dependencies, caches and tool state left in an ended task's checkouts do
+/// not keep its worktrees on disk, while real work beside them still does.
+#[tokio::test]
+async fn tool_clutter_does_not_keep_an_ended_tasks_worktrees() {
+    let s = setup();
+    let repositories = std::slice::from_ref(&s.repository);
+    let path = s.prepare(T1).await;
+    let task_dir = path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(path.join("web")).unwrap();
+    std::fs::write(path.join("web/index.js"), "finished").unwrap();
+    s.push(&path, T1);
+    let commit = git(&path, &["rev-parse", "HEAD"]).trim().to_owned();
+    let review = s
+        .workspaces
+        .prepare_review(
+            T1,
+            ReviewCheckout::Submission(RunId(10)),
+            repositories,
+            &[ReviewRevision {
+                repository: s.repository.id,
+                commit,
+            }],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    for dir in [&path, &review] {
+        std::fs::create_dir_all(dir.join("node_modules/left-pad")).unwrap();
+        std::fs::write(dir.join("node_modules/left-pad/index.js"), "x").unwrap();
+        std::fs::create_dir_all(dir.join(".tokensave")).unwrap();
+        std::fs::write(dir.join(".tokensave/state.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("web/node_modules")).unwrap();
+        std::fs::write(dir.join("web/node_modules/a.js"), "x").unwrap();
+        std::fs::write(dir.join(".DS_Store"), "x").unwrap();
+    }
+
+    std::fs::write(review.join("notes.txt"), "a reviewer's note").unwrap();
+    let reason = s
+        .workspaces
+        .remove_finished(T1, repositories)
+        .await
+        .unwrap()
+        .expect("real work beside the clutter keeps them");
+    assert!(reason.contains("uncommitted"), "{reason}");
+    std::fs::remove_file(review.join("notes.txt")).unwrap();
+
+    assert_eq!(
+        s.workspaces
+            .remove_finished(T1, repositories)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!task_dir.exists());
+    let clone = s.clones().join(s.repository.id.to_string());
+    git(
+        &clone,
+        &["rev-parse", "--verify", "refs/heads/threadlane/T-0001"],
+    );
+}
+
 impl Setup {
     fn removal(&self, tasks: &[TaskId]) -> WorkspaceRemoval {
         WorkspaceRemoval {

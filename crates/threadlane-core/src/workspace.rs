@@ -304,7 +304,9 @@ pub trait Workspaces: Send + Sync + fmt::Debug {
 
     /// Removes local worktrees and clones as [`Workspaces::remove`] does,
     /// but keeps each task's worktrees that hold uncommitted changes
-    /// (untracked files included) or a commit that no remote branch has, and
+    /// (untracked files included, but not tools' own dependencies, caches
+    /// and state such as `node_modules`) or a commit that no remote branch
+    /// has, and
     /// keeps every clone while any task's worktrees are kept. A task whose
     /// worktrees cannot be checked is kept too.
     async fn remove_saved(&self, removal: &WorkspaceRemoval) -> SavedRemoval;
