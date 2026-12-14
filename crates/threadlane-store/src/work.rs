@@ -77,6 +77,39 @@ const RUN_USAGE: &str = "
       END cache_read
     FROM previous)";
 
+/// The runs started in the window `?1..=?2` that consumed a scheduled routine's `timer_fired`
+/// event in their own project, one row per `(run, routine)`. Follow-ups and other events don't
+/// count, so a run that took only those is no routine's.
+const ROUTINE_FIRED: &str = "
+  fired AS (
+    SELECT DISTINCT re.run_id, CAST(json_extract(e.payload,'$.timer_id') AS INTEGER) timer
+    FROM run_events re JOIN events e ON e.id=re.event_id JOIN runs r ON r.id=re.run_id
+    JOIN lanes l ON l.id=r.lane_id
+    WHERE e.source='timer' AND e.kind='timer_fired' AND e.project_id=l.project_id
+      AND json_extract(e.payload,'$.category')='schedule'
+      AND json_extract(e.payload,'$.timer_id') IS NOT NULL
+      AND r.started_at BETWEEN ?1 AND ?2)";
+
+/// The `scope` for [`RUN_USAGE`] in Usage by Routine (#942): only the sessions of the runs in
+/// `fired`, once each. `RUN_USAGE` still reads every run of those sessions, inside the window or
+/// not, so each run's cumulative baseline is the same as when every session in the window was
+/// in scope; sessions with no routine run no longer cost anything.
+const ROUTINE_SCOPE: &str =
+    "scope AS (SELECT DISTINCT r.session_id FROM fired f JOIN runs r ON r.id=f.run_id)";
+
+fn routine_usage_sql() -> String {
+    format!(
+        "WITH {ROUTINE_FIRED}, {ROUTINE_SCOPE}, {RUN_USAGE}
+        SELECT r.id, p.name,
+          (SELECT json_group_array(f.timer) FROM fired f WHERE f.run_id=r.id),
+          u.input, u.output, u.cost
+        FROM runs r JOIN lanes l ON l.id=r.lane_id JOIN projects p ON p.id=l.project_id
+        LEFT JOIN run_usage u ON u.run_id=r.id
+        WHERE r.started_at BETWEEN ?1 AND ?2 AND r.id IN (SELECT run_id FROM fired)
+        ORDER BY r.id DESC"
+    )
+}
+
 pub(crate) async fn needs_owner_decision(
     conn: &Connection,
     task: &Task,
@@ -455,28 +488,22 @@ impl HubDb {
         since: Timestamp,
         now: Timestamp,
     ) -> StoreResult<Vec<RoutineUsage>> {
-        let sql = format!(
-            "WITH scope AS (SELECT session_id FROM runs WHERE started_at BETWEEN ?1 AND ?2), {RUN_USAGE},
-        fired AS (
-          SELECT DISTINCT re.run_id, CAST(json_extract(e.payload,'$.timer_id') AS INTEGER) timer
-          FROM run_events re JOIN events e ON e.id=re.event_id JOIN runs r ON r.id=re.run_id
-          JOIN lanes l ON l.id=r.lane_id
-          WHERE e.source='timer' AND e.kind='timer_fired' AND e.project_id=l.project_id
-            AND json_extract(e.payload,'$.category')='schedule'
-            AND json_extract(e.payload,'$.timer_id') IS NOT NULL
-            AND r.started_at BETWEEN ?1 AND ?2)
-        SELECT r.id, p.name,
-          (SELECT json_group_array(f.timer) FROM fired f WHERE f.run_id=r.id),
-          u.input, u.output, u.cost
-        FROM runs r JOIN lanes l ON l.id=r.lane_id JOIN projects p ON p.id=l.project_id
-        LEFT JOIN run_usage u ON u.run_id=r.id
-        WHERE r.started_at BETWEEN ?1 AND ?2 AND r.id IN (SELECT run_id FROM fired)
-        ORDER BY r.id DESC"
-        );
+        self.routine_usage_from(&routine_usage_sql(), since, now)
+            .await
+    }
+
+    /// [`Self::routine_usage`] over `sql`, which returns `(run, project, timers JSON, input,
+    /// output, cost)` for the window `?1..=?2`. Tests pass the earlier query to compare.
+    async fn routine_usage_from(
+        &self,
+        sql: &str,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> StoreResult<Vec<RoutineUsage>> {
         let conn = self.db.reader()?;
         let runs = query_all(
             &conn,
-            &sql,
+            sql,
             params![since.as_millis(), now.as_millis()],
             |row| {
                 let c = Cols(row);
