@@ -1500,20 +1500,21 @@ async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, Work
                 return Ok(Some(format!("{} is not a known worktree", path.display())));
             }
             // Explicit, so `status.showUntrackedFiles=no` or a submodule's
-            // `ignore = all` cannot hide changes.
-            if !git(
+            // `ignore = all` cannot hide changes. `normal` lists an untracked
+            // directory once, not every file under it, so a stray
+            // `node_modules` cannot overflow the output.
+            let status = git(
                 Some(&path),
                 [
                     "status",
-                    "--porcelain",
-                    "--untracked-files=all",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=normal",
                     "--ignore-submodules=none",
                 ],
             )
-            .await?
-            .trim()
-            .is_empty()
-            {
+            .await?;
+            if has_real_changes(&status) {
                 return Ok(Some(format!("{} has uncommitted changes", path.display())));
             }
             if !git(
@@ -1532,6 +1533,62 @@ async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, Work
         }
     }
     Ok(None)
+}
+
+/// Untracked directories and files that tools write into a checkout for
+/// themselves: installed dependencies, caches and tool state. No one's work
+/// lives in them, and they can always be installed or built again, so
+/// leaving them behind does not keep an ended task's worktrees on disk.
+/// Matched against each component of an untracked path, so
+/// `web/node_modules/` counts too. Real work beside them still counts.
+const TOOL_CLUTTER: &[&str] = &[
+    // Dependencies.
+    "node_modules",
+    ".pnpm-store",
+    "bower_components",
+    ".venv",
+    "venv",
+    // Build and tool caches.
+    "target",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".cache",
+    ".gradle",
+    ".dart_tool",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".eslintcache",
+    ".nyc_output",
+    // Tool and editor state.
+    ".tokensave",
+    ".DS_Store",
+    "Thumbs.db",
+];
+
+/// Whether `git status --porcelain=v1 -z` output lists anything that would
+/// be lost: a tracked change, or an untracked path that is not
+/// [`TOOL_CLUTTER`]. Ignored files are never listed.
+fn has_real_changes(status: &str) -> bool {
+    for entry in status.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((code, path)) = entry.split_at_checked(3) else {
+            return true;
+        };
+        let clutter = code == "?? "
+            && path
+                .split('/')
+                .any(|component| TOOL_CLUTTER.contains(&component));
+        if !clutter {
+            return true;
+        }
+    }
+    false
 }
 
 async fn remove_task_dir(
@@ -2113,6 +2170,26 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tool_clutter_is_not_uncommitted_work() {
+        assert!(!has_real_changes(""));
+        assert!(!has_real_changes(
+            "?? node_modules/\0?? .tokensave/\0?? web/node_modules/\0?? .DS_Store\0"
+        ));
+        assert!(has_real_changes("?? notes.txt\0"));
+        assert!(has_real_changes("?? node_modules/\0?? src/new.rs\0"));
+        assert!(
+            has_real_changes("?? scratch/\0"),
+            "a whole untracked directory"
+        );
+        assert!(
+            has_real_changes(" M node_modules/patched.js\0"),
+            "a tracked change"
+        );
+        assert!(has_real_changes("R  new.rs\0old.rs\0"));
+        assert!(has_real_changes("?? not-node_modules/\0"));
     }
 
     #[test]
