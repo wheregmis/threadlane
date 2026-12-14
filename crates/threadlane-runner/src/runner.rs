@@ -86,6 +86,8 @@ impl Runner {
                 skill_listing_errors: Mutex::new(Vec::new()),
                 imported: Mutex::new(None),
                 importing: tokio::sync::Mutex::new(()),
+                recovery_pending: AtomicBool::new(false),
+                beating: tokio::sync::Mutex::new(()),
                 gh_login: AtomicBool::new(false),
             }),
         }
@@ -158,6 +160,7 @@ impl Runner {
     /// when an injected crash stops the runner or any of its lanes.
     pub async fn run(&self, shutdown: impl Future<Output = ()> + Send) -> Result<(), RunnerError> {
         tokio::fs::create_dir_all(&self.inner.config.lanes_dir).await?;
+        self.inner.recover_imports().await;
         self.hello().await?;
 
         let clock = &self.inner.clock;
@@ -184,6 +187,9 @@ impl Runner {
         usage.spawn(async move {
             loop {
                 tokio::time::sleep(USAGE_REFRESH).await;
+                if inner.recovery_pending.load(Ordering::Acquire) {
+                    inner.recover_imports().await;
+                }
                 inner.refresh_skills().await;
             }
         });
@@ -345,6 +351,12 @@ struct Inner {
     /// (#907). `None` until first read, or when it cannot be read.
     imported: Mutex<Option<Json>>,
     importing: tokio::sync::Mutex<()>,
+    /// Set while an interrupted change could not be finished (#907). The
+    /// inventory then stays unknown, and each skill refresh retries.
+    recovery_pending: AtomicBool,
+    /// Held from reading a heartbeat's report until the hub answers it, so
+    /// an older report never lands after a newer one (#907).
+    beating: tokio::sync::Mutex<()>,
     /// Whether `hello` found the forge logged in.
     gh_login: AtomicBool,
 }
@@ -1637,6 +1649,7 @@ impl Inner {
     /// Reports load and renews the leases held. A lease the hub did not
     /// renew stops its lane.
     async fn heartbeat(&self) -> Result<(), RunnerError> {
+        let _beating = self.beating.lock().await;
         let lanes = self.running();
         let held: Vec<Lease> = lanes.iter().map(|lane| lane.lease()).collect();
         let report = self.report(saturating_u32(lanes.len()));
@@ -1702,13 +1715,32 @@ impl Inner {
                 .map(|(kind, _)| *kind)
                 .collect()
         };
-        let mut listed = Vec::new();
-        let mut failed = Vec::new();
-        for kind in usable {
+        // All at once, so a listing takes at most `SKILL_LISTING` however
+        // many backends there are, and a change answers in time (#907).
+        let mut listings = JoinSet::new();
+        for (index, kind) in usable.into_iter().enumerate() {
             let Some(backend) = self.backends.iter().find(|b| b.kind() == kind) else {
                 continue;
             };
-            match tokio::time::timeout(SKILL_LISTING, backend.installed_skills(None)).await {
+            let backend = Arc::clone(backend);
+            listings.spawn(async move {
+                let listing =
+                    tokio::time::timeout(SKILL_LISTING, backend.installed_skills(None)).await;
+                (index, kind, listing)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = listings.join_next().await {
+            match joined {
+                Ok(result) => results.push(result),
+                Err(error) => debug!(%error, "a skill listing stopped"),
+            }
+        }
+        results.sort_by_key(|(index, _, _)| *index);
+        let mut listed = Vec::new();
+        let mut failed = Vec::new();
+        for (_, kind, listing) in results {
+            match listing {
                 Ok(Ok(names)) => listed.push((kind, names)),
                 Ok(Err(error)) => {
                     debug!(backend = %kind, %error, "could not list skills for the machine report");
@@ -1735,9 +1767,46 @@ impl Inner {
         self.refresh_imported();
     }
 
+    /// Finishes what an import, update or removal interrupted by a stop
+    /// left (#907). Runs before the first report, under the import lock.
+    /// When it fails, the inventory stays unknown and the periodic skill
+    /// refresh retries it, so a skill set aside is never reported missing.
+    async fn recover_imports(&self) {
+        let _importing = self.importing.lock().await;
+        self.recover_locked().await;
+    }
+
+    /// [`Self::recover_imports`] for a caller already holding `importing`.
+    async fn recover_locked(&self) {
+        let Some(base) = self.config.imported_skills.clone() else {
+            return;
+        };
+        let recovered =
+            tokio::task::spawn_blocking(move || crate::skill_import::recover(&base)).await;
+        let failed = match recovered {
+            Ok(Ok(_)) => false,
+            Ok(Err(error)) => {
+                warn!(%error, "could not finish an interrupted change to imported skills");
+                true
+            }
+            Err(error) => {
+                warn!(%error, "finishing an interrupted change to imported skills stopped");
+                true
+            }
+        };
+        self.recovery_pending.store(failed, Ordering::Release);
+        if !failed {
+            self.refresh_imported();
+        }
+    }
+
     /// Reads which bundles this worker imported, for the machine report
-    /// (#907).
+    /// (#907). Only reads, so it may run while a change does.
     fn refresh_imported(&self) {
+        if self.recovery_pending.load(Ordering::Acquire) {
+            *self.imported.lock().expect("imported lock poisoned") = None;
+            return;
+        }
         let listed = self.config.imported_skills.as_deref().and_then(|base| {
             match crate::skill_import::inventory(base) {
                 Ok(kept) => serde_json::to_value(kept).ok(),
@@ -1839,25 +1908,34 @@ impl Inner {
             return Err("this worker takes no imported skills".to_owned());
         };
         let _importing = self.importing.lock().await;
+        if self.recovery_pending.load(Ordering::Acquire) {
+            self.recover_locked().await;
+        }
         let updating = matches!(change, SkillChange::Update { .. });
-        let taken = match &change {
+        let (taken, unlisted) = match &change {
             SkillChange::Update { bundle, .. } => {
                 self.refresh_skills().await;
-                bundle
+                let taken = bundle
                     .skills
                     .iter()
                     .map(|skill| (skill.name.clone(), self.listed_by(&skill.name)))
                     .filter(|(_, listed)| !listed.is_empty())
-                    .collect()
+                    .collect();
+                let unlisted = self
+                    .skill_listing_errors
+                    .lock()
+                    .expect("skill listing errors lock poisoned")
+                    .clone();
+                (taken, unlisted)
             }
-            SkillChange::Remove { .. } => BTreeMap::new(),
+            SkillChange::Remove { .. } => (BTreeMap::new(), Vec::new()),
         };
         let changed = tokio::task::spawn_blocking(move || match change {
             SkillChange::Update {
                 name,
                 commit,
                 bundle,
-            } => crate::skill_import::update(&base, &name, &commit, &bundle, &taken),
+            } => crate::skill_import::update(&base, &name, &commit, &bundle, &taken, &unlisted),
             SkillChange::Remove { name, commit } => {
                 crate::skill_import::uninstall(&base, &name, &commit)
             }
@@ -1882,6 +1960,9 @@ impl Inner {
             return Err("this worker takes no imported skills".to_owned());
         };
         let _importing = self.importing.lock().await;
+        if self.recovery_pending.load(Ordering::Acquire) {
+            self.recover_locked().await;
+        }
         // Listed now, so a skill the user just added is seen.
         self.refresh_skills().await;
         let taken = bundle

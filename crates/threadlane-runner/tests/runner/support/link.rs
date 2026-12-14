@@ -62,6 +62,10 @@ pub enum Call {
     Release {
         lease: Lease,
     },
+    /// The answer to a skill import, update or removal.
+    SkillsImported {
+        id: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +127,22 @@ impl FakeLink {
 
     pub fn reports(&self) -> Vec<MachineReport> {
         self.state().reports.clone()
+    }
+
+    /// The last report sent before the answer to the skill change `id`.
+    pub fn report_before_answer(&self, id: &str) -> Option<MachineReport> {
+        let state = self.state();
+        let mut sent: usize = 0;
+        for call in &state.calls {
+            match call {
+                Call::Hello | Call::Heartbeat { .. } => sent += 1,
+                Call::SkillsImported { id: answered } if answered == id => {
+                    return sent.checked_sub(1).map(|last| state.reports[last].clone());
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub fn journal(&self) -> Vec<JournalEntry> {
@@ -414,7 +434,9 @@ impl HubLink for FakeLink {
 
     async fn skills_imported(&self, id: &str, outcome: &ImportOutcome) -> Result<(), LinkError> {
         let outcome = outcome.clone();
-        self.state().imported.push((id.to_owned(), outcome));
+        let mut state = self.state();
+        state.calls.push(Call::SkillsImported { id: id.to_owned() });
+        state.imported.push((id.to_owned(), outcome));
         Ok(())
     }
 

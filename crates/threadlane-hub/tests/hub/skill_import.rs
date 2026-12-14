@@ -611,6 +611,20 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
     let unreadable = preview_update(&hub, me, 'a').await.unwrap_err();
     assert!(unreadable.to_string().contains("\"gone\""), "{unreadable}");
 
+    // A worker that could not read its inventory: not the same as removed.
+    let mut unread = changing(&[("testing", 'a', &["junit"])]);
+    unread
+        .capabilities
+        .as_object_mut()
+        .unwrap()
+        .remove("imported_skills");
+    hub.link.hello(&unread).await.unwrap();
+    let unread = changed(&hub, remove_request(me, 'a')).await.unwrap_err();
+    assert!(
+        unread.to_string().contains("could not read which skills"),
+        "{unread}"
+    );
+
     // An older worker, and an offline one.
     hub.link.hello(&importing()).await.unwrap();
     let older = changed(&hub, remove_request(me, 'a')).await.unwrap_err();

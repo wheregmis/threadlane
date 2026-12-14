@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use threadlane_core::model::BackendKind;
 use threadlane_core::skill_import::{
@@ -21,6 +22,10 @@ use threadlane_core::skill_import::{
 
 /// Which import wrote which skill.
 const INVENTORY: &str = "installed.json";
+/// How long before its record an import from before #907 can have
+/// written a skill. A skill older than that was there before the import,
+/// which kept it, so it is not the import's to replace or delete.
+const LEGACY_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// Installs `bundle` under `base`. `taken` names the skills the worker's
 /// backends already list, and which of them do.
@@ -34,9 +39,22 @@ pub(crate) fn install(
     let staging = base.join("staging");
     let failed = |error: io::Error| format!("could not write the skills: {error}");
     fs::create_dir_all(&root).map_err(failed)?;
+    recover(base).map_err(failed)?;
     // Read before anything is written, so an inventory from before #907 is
     // rebuilt from the records alone.
     let mut kept = inventory(base).map_err(failed)?;
+    if let Some(other) = kept
+        .iter()
+        .find(|entry| entry.is(&bundle.name, &bundle.source.commit) && !from_same(entry, bundle))
+    {
+        return Err(format!(
+            "{} at commit {} is already imported from {}, and one import cannot come from two \
+             folders. Nothing was written",
+            bundle.name,
+            short(&bundle.source.commit),
+            place(&other.source)
+        ));
+    }
     // Only an interrupted import leaves one behind.
     remove(&staging).map_err(failed)?;
     fs::create_dir(&staging).map_err(failed)?;
@@ -72,11 +90,21 @@ pub(crate) fn install(
     Ok(outcome)
 }
 
+/// Whether `entry` was imported from the folder `bundle` comes from.
+fn from_same(entry: &InstalledBundle, bundle: &SkillBundle) -> bool {
+    (&entry.source.repository, &entry.source.path)
+        == (&bundle.source.repository, &bundle.source.path)
+}
+
+fn short(commit: &str) -> String {
+    commit.chars().take(12).collect()
+}
+
 /// Adds `skills` to the entry of `bundle` in `kept`.
 fn claim(kept: &mut Vec<InstalledBundle>, bundle: &SkillBundle, skills: Vec<String>) {
     let entry = match kept
         .iter()
-        .position(|entry| entry.is(&bundle.name, &bundle.source.commit))
+        .position(|entry| entry.is(&bundle.name, &bundle.source.commit) && from_same(entry, bundle))
     {
         Some(at) => &mut kept[at],
         None => {
@@ -98,7 +126,7 @@ fn stale(name: &str, commit: &str) -> String {
     format!(
         "{name} at commit {} is no longer installed on this worker; it was updated or removed \
          since. Refresh the list and review again. Nothing was changed",
-        commit.chars().take(12).collect::<String>()
+        short(commit)
     )
 }
 
@@ -106,16 +134,20 @@ fn stale(name: &str, commit: &str) -> String {
 /// reviewed `bundle` (#907). The newer revision's skills are all staged
 /// first. A name it adds that anything else on the worker has refuses the
 /// whole update, and a step that fails puts every old skill back, so the
-/// installed revision stays usable.
+/// installed revision stays usable. `unlisted` names the backends whose
+/// skills could not be listed, and why: a name added while one is unknown
+/// might be taken, so it refuses the update too.
 pub(crate) fn update(
     base: &Path,
     name: &str,
     commit: &str,
     bundle: &SkillBundle,
     taken: &BTreeMap<String, Vec<BackendKind>>,
+    unlisted: &[(BackendKind, String)],
 ) -> ImportOutcome {
     bundle.check()?;
     let failed = |error: io::Error| format!("the update failed and changed nothing: {error}");
+    recover(base).map_err(failed)?;
     let mut kept = inventory(base).map_err(failed)?;
     let at = kept
         .iter()
@@ -130,6 +162,17 @@ pub(crate) fn update(
              Nothing was changed",
             place(&bundle.source),
             place(&old.source)
+        ));
+    }
+    if let Some(other) = kept.iter().enumerate().find(|(index, entry)| {
+        *index != at && entry.is(&bundle.name, &bundle.source.commit) && !from_same(entry, bundle)
+    }) {
+        return Err(format!(
+            "{} at commit {} is already imported from {}, and one import cannot come from two \
+             folders. Nothing was changed",
+            bundle.name,
+            short(&bundle.source.commit),
+            place(&other.1.source)
         ));
     }
     let root = skills_root(base);
@@ -154,6 +197,12 @@ pub(crate) fn update(
                  name. Nothing was changed",
                 skill.name,
                 names.join(" and ")
+            ));
+        } else if let Some((backend, why)) = unlisted.first() {
+            return Err(format!(
+                "the newer revision adds {}, and {backend} could not list its skills to show the \
+                 name is free ({why}). Try again once it can. Nothing was changed",
+                skill.name
             ));
         } else {
             SkillResult::Installed
@@ -202,7 +251,8 @@ pub(crate) fn update(
                 skills: Vec::new(),
             };
             let mut names: Vec<String> = bundle.skills.iter().map(|s| s.name.clone()).collect();
-            // Another entry for this revision, from a plain import, is the same import.
+            // Another entry for this revision, from a plain import of the
+            // same folder, is the same import.
             if let Some(other) = kept.iter().enumerate().position(|(index, entry)| {
                 index != at && entry.is(&bundle.name, &bundle.source.commit)
             }) {
@@ -228,6 +278,7 @@ pub(crate) fn update(
 /// those. A step that fails puts them all back.
 pub(crate) fn uninstall(base: &Path, name: &str, commit: &str) -> ImportOutcome {
     let failed = |error: io::Error| format!("the removal failed and changed nothing: {error}");
+    recover(base).map_err(failed)?;
     let mut kept = inventory(base).map_err(failed)?;
     let at = kept
         .iter()
@@ -273,8 +324,9 @@ struct Swap {
 }
 
 impl Swap {
+    /// Call after [`recover`], so nothing an interrupted change moved
+    /// aside is in the way.
     fn new(base: &Path, aside: &str) -> io::Result<Self> {
-        recover(base)?;
         let aside = base.join(aside);
         fs::create_dir_all(&aside)?;
         Ok(Self {
@@ -336,8 +388,9 @@ impl Swap {
 /// Finishes what an interrupted update or removal left under `base`. A
 /// skill it moved aside and never replaced goes back. Anything else aside is
 /// kept under a new name, never deleted, since which revision was meant
-/// cannot be told.
-fn recover(base: &Path) -> io::Result<()> {
+/// cannot be told. Only call it while no other change can run: the
+/// runner's import lock is held, or the runner is starting.
+pub(crate) fn recover(base: &Path) -> io::Result<()> {
     let root = skills_root(base);
     for aside in [base.join("replaced"), base.join("removing")] {
         if !exists(&aside)? {
@@ -367,11 +420,17 @@ fn recover(base: &Path) -> io::Result<()> {
 /// (#907). A skill whose directory is gone, deleted by hand, is left out.
 /// Imports from before #907 have no inventory; it is rebuilt from their
 /// records, the first import to name a skill having written it.
+///
+/// Only reads: it never finishes an interrupted change, so a report read
+/// while a change runs cannot undo it.
 pub(crate) fn inventory(base: &Path) -> io::Result<Vec<InstalledBundle>> {
-    recover(base)?;
+    inventory_within(base, LEGACY_WINDOW)
+}
+
+fn inventory_within(base: &Path, window: Duration) -> io::Result<Vec<InstalledBundle>> {
     let mut kept: Vec<InstalledBundle> = match fs::read(base.join(INVENTORY)) {
         Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => from_records(base)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => from_records(base, window)?,
         Err(error) => return Err(error),
     };
     let root = skills_root(base);
@@ -385,7 +444,19 @@ pub(crate) fn inventory(base: &Path) -> io::Result<Vec<InstalledBundle>> {
     Ok(kept)
 }
 
-fn from_records(base: &Path) -> io::Result<Vec<InstalledBundle>> {
+/// Rebuilds the inventory from the records imports before #907 kept. A
+/// record names every skill of its bundle, also ones the import kept as
+/// they were, so a skill is claimed only if its directory was made at
+/// most `window` before the record. Where creation times are not kept,
+/// none is claimed: such a skill stays, unmanaged, rather than be deleted
+/// by mistake.
+fn from_records(base: &Path, window: Duration) -> io::Result<Vec<InstalledBundle>> {
+    let root = skills_root(base);
+    let made = |path: &Path| {
+        fs::symlink_metadata(path)
+            .and_then(|meta| meta.created())
+            .ok()
+    };
     let mut records = Vec::new();
     match fs::read_dir(base.join("bundles")) {
         Ok(dirs) => {
@@ -396,7 +467,8 @@ fn from_records(base: &Path) -> io::Result<Vec<InstalledBundle>> {
                     continue;
                 };
                 let written = fs::metadata(&file).and_then(|m| m.modified()).ok();
-                records.push((written, record));
+                let since = made(&file).and_then(|made| made.checked_sub(window));
+                records.push((written, since, record));
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -405,8 +477,19 @@ fn from_records(base: &Path) -> io::Result<Vec<InstalledBundle>> {
     records.sort_by_key(|record| record.0);
     let mut claimed = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
-    for (_, mut record) in records {
-        record.skills.retain(|name| claimed.insert(name.clone()));
+    for (_, since, mut record) in records {
+        record.skills.retain(|name| {
+            // Named first by this record, so no later import may claim it.
+            if !claimed.insert(name.clone()) {
+                return false;
+            }
+            let path = root.join(name);
+            match (since, made(&path)) {
+                (Some(since), Some(skill)) => skill >= since,
+                // Gone: the inventory leaves it out anyway.
+                _ => !exists(&path).unwrap_or(true),
+            }
+        });
         record.skills.sort();
         kept.push(record);
     }
@@ -431,10 +514,8 @@ fn recorded_skills(base: &Path, bundle: &SkillBundle) -> Vec<String> {
 }
 
 fn record_dir(base: &Path, name: &str, commit: &str) -> PathBuf {
-    base.join("bundles").join(format!(
-        "{name}-{}",
-        commit.chars().take(12).collect::<String>()
-    ))
+    base.join("bundles")
+        .join(format!("{name}-{}", short(commit)))
 }
 
 fn write(
@@ -761,7 +842,15 @@ mod tests {
                 skill("fresh", &[("SKILL.md", "fresh", false)]),
             ],
         );
-        let outcome = update(base, "testing", &"a".repeat(40), &newer, &BTreeMap::new()).unwrap();
+        let outcome = update(
+            base,
+            "testing",
+            &"a".repeat(40),
+            &newer,
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
         let results: Vec<(&str, &SkillResult)> = outcome
             .iter()
             .map(|skill| (skill.name.as_str(), &skill.result))
@@ -789,7 +878,14 @@ mod tests {
         assert!(!base.join("bundles/testing-aaaaaaaaaaaa").exists());
 
         // The review was of the revision now gone: stale, nothing changes.
-        let stale = update(base, "testing", &"a".repeat(40), &newer, &BTreeMap::new());
+        let stale = update(
+            base,
+            "testing",
+            &"a".repeat(40),
+            &newer,
+            &BTreeMap::new(),
+            &[],
+        );
         assert!(stale.unwrap_err().contains("no longer installed"));
         assert_eq!(read(base, "junit/SKILL.md"), "new junit");
     }
@@ -816,18 +912,24 @@ mod tests {
             ],
         );
         let taken = BTreeMap::from([("mine".to_owned(), vec![BackendKind::Claude])]);
-        let refused = update(base, "testing", &commit, &adds, &taken).unwrap_err();
+        let refused = update(base, "testing", &commit, &adds, &taken, &[]).unwrap_err();
         assert!(refused.contains("claude skill"), "{refused}");
+        unchanged(base);
+        // So does a new name while a provider's skills could not be listed.
+        let unlisted = [(BackendKind::Claude, "listing timed out".to_owned())];
+        let refused =
+            update(base, "testing", &commit, &adds, &BTreeMap::new(), &unlisted).unwrap_err();
+        assert!(refused.contains("could not list"), "{refused}");
         unchanged(base);
         // So does one another import wrote, or the user made.
         fs::create_dir_all(base.join("skills/mine")).unwrap();
-        let refused = update(base, "testing", &commit, &adds, &BTreeMap::new()).unwrap_err();
+        let refused = update(base, "testing", &commit, &adds, &BTreeMap::new(), &[]).unwrap_err();
         assert!(refused.contains("another import"), "{refused}");
         unchanged(base);
         // A revision from another folder.
         let mut moved = at('b', vec![skill("junit", &[("SKILL.md", "new", false)])]);
         moved.source.path = "elsewhere".into();
-        let refused = update(base, "testing", &commit, &moved, &BTreeMap::new()).unwrap_err();
+        let refused = update(base, "testing", &commit, &moved, &BTreeMap::new(), &[]).unwrap_err();
         assert!(refused.contains("not from where"), "{refused}");
         unchanged(base);
         // An unsafe revision is refused before anything is written.
@@ -838,18 +940,39 @@ mod tests {
                 &[("SKILL.md", "new", false), ("../evil", "x", false)],
             )],
         );
-        assert!(update(base, "testing", &commit, &unsafe_files, &BTreeMap::new()).is_err());
+        assert!(
+            update(
+                base,
+                "testing",
+                &commit,
+                &unsafe_files,
+                &BTreeMap::new(),
+                &[]
+            )
+            .is_err()
+        );
         unchanged(base);
         // The new skills are in place but the inventory cannot be saved:
         // they are taken out and every old skill is put back.
         let newer = at('b', vec![skill("junit", &[("SKILL.md", "new", false)])]);
         fs::create_dir(base.join("installed.json.draft")).unwrap();
-        let failed = update(base, "testing", &commit, &newer, &BTreeMap::new()).unwrap_err();
+        let failed = update(base, "testing", &commit, &newer, &BTreeMap::new(), &[]).unwrap_err();
         assert!(failed.contains("changed nothing"), "{failed}");
         unchanged(base);
         assert!(!base.join("replaced").exists());
         fs::remove_dir(base.join("installed.json.draft")).unwrap();
-        assert!(update(base, "testing", &commit, &newer, &BTreeMap::new()).is_ok());
+        // An update that adds no name needs no listing.
+        assert!(
+            update(
+                base,
+                "testing",
+                &commit,
+                &newer,
+                &BTreeMap::new(),
+                &unlisted
+            )
+            .is_ok()
+        );
         assert_eq!(read(base, "junit/SKILL.md"), "new");
     }
 
@@ -937,6 +1060,13 @@ mod tests {
         // Stopped after moving the skill aside, before anything replaced it.
         fs::create_dir(base.join("replaced")).unwrap();
         fs::rename(base.join("skills/junit"), base.join("replaced/junit")).unwrap();
+        // Reading the inventory for a report, perhaps while a change runs,
+        // moves nothing back.
+        inventory(base).unwrap();
+        assert!(base.join("replaced/junit").exists());
+        assert!(!base.join("skills/junit").exists());
+        // The next change, or the runner starting, puts it back first.
+        recover(base).unwrap();
         let kept = inventory(base).unwrap();
         assert_eq!(kept[0].skills, ["junit"], "put back, not lost");
         assert_eq!(read(base, "junit/SKILL.md"), "old");
@@ -981,14 +1111,80 @@ mod tests {
                 &[("SKILL.md", "x", false), ("run.sh", "y", true)],
             )],
         );
-        let outcome = update(base, "testing", &"a".repeat(40), &newer, &BTreeMap::new()).unwrap();
+        let outcome = update(
+            base,
+            "testing",
+            &"a".repeat(40),
+            &newer,
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(outcome[0].result, SkillResult::Updated);
+    }
+
+    #[test]
+    fn one_import_cannot_come_from_two_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut one = at('a', vec![skill("junit", &[("SKILL.md", "x", false)])]);
+        one.source.path = "plugins/one".into();
+        install(base, &one, &BTreeMap::new()).unwrap();
+        let mut two = at('a', vec![skill("pytest", &[("SKILL.md", "y", false)])]);
+        two.source.path = "plugins/two".into();
+        let refused = install(base, &two, &BTreeMap::new()).unwrap_err();
+        assert!(refused.contains("plugins/one"), "{refused}");
+        assert!(!base.join("skills/pytest").exists());
+        let kept = inventory(base).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].skills, ["junit"]);
+        assert_eq!(kept[0].source.path, "plugins/one");
+    }
+
+    #[test]
+    fn a_skill_older_than_its_legacy_record_stays_unmanaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        // The user's own skill, from before the import.
+        fs::create_dir_all(base.join("skills/mine")).unwrap();
+        if fs::metadata(base.join("skills/mine"))
+            .and_then(|meta| meta.created())
+            .is_err()
+        {
+            // No creation times here, so nothing would be claimed.
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        install(
+            base,
+            &at(
+                'a',
+                vec![
+                    skill("mine", &[("SKILL.md", "theirs", false)]),
+                    skill("fresh", &[("SKILL.md", "x", false)]),
+                ],
+            ),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        // As #884 left it: a record naming both, no inventory.
+        fs::remove_file(base.join(INVENTORY)).unwrap();
+        let record = base.join("bundles/testing-aaaaaaaaaaaa/source.json");
+        assert!(fs::read_to_string(&record).unwrap().contains("mine"));
+        let kept = inventory_within(base, Duration::from_millis(200)).unwrap();
+        assert_eq!(kept[0].skills, ["fresh"]);
     }
 
     #[test]
     fn an_import_whose_inventory_was_not_saved_is_claimed_on_retry() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
+        // An earlier import's inventory is there, and stays authoritative.
+        let earlier = SkillBundle {
+            name: "other".into(),
+            ..at('d', vec![skill("other", &[("SKILL.md", "o", false)])])
+        };
+        install(base, &earlier, &BTreeMap::new()).unwrap();
         let reviewed = at('a', vec![skill("junit", &[("SKILL.md", "x", false)])]);
         fs::create_dir_all(base.join("installed.json.draft")).unwrap();
         assert!(install(base, &reviewed, &BTreeMap::new()).is_err());
@@ -997,7 +1193,9 @@ mod tests {
             results(install(base, &reviewed, &BTreeMap::new())),
             [SkillResult::Unchanged]
         );
-        assert_eq!(inventory(base).unwrap()[0].skills, ["junit"]);
+        let kept = inventory(base).unwrap();
+        let testing = kept.iter().find(|entry| entry.name == "testing").unwrap();
+        assert_eq!(testing.skills, ["junit"]);
         // An identical skill another import owns stays that import's.
         let twin = SkillBundle {
             name: "twin".into(),
@@ -1005,6 +1203,7 @@ mod tests {
         };
         install(base, &twin, &BTreeMap::new()).unwrap();
         let kept = inventory(base).unwrap();
-        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.iter().all(|entry| entry.name != "twin"));
     }
 }
