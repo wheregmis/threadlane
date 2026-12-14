@@ -258,6 +258,94 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     task.await.expect("task").expect("run");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_startup_recovery_that_fails_leaves_the_inventory_unknown_until_it_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    use threadlane_core::link::HubMessage;
+    use threadlane_core::skill_import::{
+        BundleSkill, BundleSource, SkillBundle, SkillChange, SkillFile, installed,
+    };
+    let mut base = None;
+    let first = Harness::with_config(|config| {
+        config.poll = HOUR;
+        config.heartbeat = HOUR;
+        base = config.imported_skills.clone();
+    });
+    let base = base.expect("the harness takes imports");
+    let (shutdown, task) = first.spawn_run();
+    eventually("the first claim", || first.link.count(is_request_work) == 1).await;
+    first.link.push(HubMessage::ImportSkills {
+        id: "one".into(),
+        bundle: Box::new(SkillBundle {
+            name: "testing".into(),
+            source: BundleSource {
+                repository: "acme/plugins".into(),
+                path: String::new(),
+                commit: "a".repeat(40),
+                reference: None,
+            },
+            license: None,
+            license_text: None,
+            skills: vec![BundleSkill {
+                name: "fresh".into(),
+                files: vec![SkillFile {
+                    path: "SKILL.md".into(),
+                    executable: false,
+                    data: b"reviewed".as_slice().into(),
+                }],
+            }],
+        }),
+    });
+    eventually("the import's report", || !first.link.imported().is_empty()).await;
+    shutdown.send(()).expect("runner is running");
+    task.await.expect("task").expect("run");
+
+    // A stop left the skill aside, and its folder can't be written for now.
+    std::fs::create_dir_all(base.join("replaced")).unwrap();
+    std::fs::rename(base.join("skills/fresh"), base.join("replaced/fresh")).unwrap();
+    let skills = base.join("skills");
+    std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let again = base.clone();
+    let second = Harness::with_config(move |config| {
+        config.poll = HOUR;
+        config.heartbeat = HOUR;
+        config.imported_skills = Some(again);
+    });
+    let (shutdown, task) = second.spawn_run();
+    eventually("the first claim", || {
+        second.link.count(is_request_work) == 1
+    })
+    .await;
+    let hello = second.link.reports()[0].clone();
+    assert_eq!(
+        installed(&hello.capabilities),
+        None,
+        "unknown, never reported without the skill set aside"
+    );
+
+    // Writable again: the next change retries the recovery first.
+    std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o755)).unwrap();
+    second.link.push(HubMessage::ChangeSkills {
+        id: "two".into(),
+        change: SkillChange::Remove {
+            name: "other".into(),
+            commit: "c".repeat(40),
+        },
+    });
+    eventually("the change's report", || !second.link.imported().is_empty()).await;
+    assert!(base.join("skills/fresh/SKILL.md").exists(), "put back");
+    let report = second
+        .link
+        .report_before_answer("two")
+        .expect("a report before the answer");
+    let listed = installed(&report.capabilities).expect("known again");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].skills, ["fresh"]);
+    shutdown.send(()).expect("runner is running");
+    task.await.expect("task").expect("run");
+}
+
 /// Imports one skill into a harness whose backend is set up by `setup`, and
 /// returns what the worker reported of it.
 async fn import_one(

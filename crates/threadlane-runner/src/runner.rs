@@ -86,6 +86,7 @@ impl Runner {
                 skill_listing_errors: Mutex::new(Vec::new()),
                 imported: Mutex::new(None),
                 importing: tokio::sync::Mutex::new(()),
+                recovery_pending: AtomicBool::new(false),
                 beating: tokio::sync::Mutex::new(()),
                 gh_login: AtomicBool::new(false),
             }),
@@ -186,6 +187,9 @@ impl Runner {
         usage.spawn(async move {
             loop {
                 tokio::time::sleep(USAGE_REFRESH).await;
+                if inner.recovery_pending.load(Ordering::Acquire) {
+                    inner.recover_imports().await;
+                }
                 inner.refresh_skills().await;
             }
         });
@@ -347,6 +351,9 @@ struct Inner {
     /// (#907). `None` until first read, or when it cannot be read.
     imported: Mutex<Option<Json>>,
     importing: tokio::sync::Mutex<()>,
+    /// Set while an interrupted change could not be finished (#907). The
+    /// inventory then stays unknown, and each skill refresh retries.
+    recovery_pending: AtomicBool,
     /// Held from reading a heartbeat's report until the hub answers it, so
     /// an older report never lands after a newer one (#907).
     beating: tokio::sync::Mutex<()>,
@@ -1762,21 +1769,44 @@ impl Inner {
 
     /// Finishes what an import, update or removal interrupted by a stop
     /// left (#907). Runs before the first report, under the import lock.
+    /// When it fails, the inventory stays unknown and the periodic skill
+    /// refresh retries it, so a skill set aside is never reported missing.
     async fn recover_imports(&self) {
+        let _importing = self.importing.lock().await;
+        self.recover_locked().await;
+    }
+
+    /// [`Self::recover_imports`] for a caller already holding `importing`.
+    async fn recover_locked(&self) {
         let Some(base) = self.config.imported_skills.clone() else {
             return;
         };
-        let _importing = self.importing.lock().await;
         let recovered =
             tokio::task::spawn_blocking(move || crate::skill_import::recover(&base)).await;
-        if let Ok(Err(error)) = recovered {
-            warn!(%error, "could not finish an interrupted change to imported skills");
+        let failed = match recovered {
+            Ok(Ok(_)) => false,
+            Ok(Err(error)) => {
+                warn!(%error, "could not finish an interrupted change to imported skills");
+                true
+            }
+            Err(error) => {
+                warn!(%error, "finishing an interrupted change to imported skills stopped");
+                true
+            }
+        };
+        self.recovery_pending.store(failed, Ordering::Release);
+        if !failed {
+            self.refresh_imported();
         }
     }
 
     /// Reads which bundles this worker imported, for the machine report
     /// (#907). Only reads, so it may run while a change does.
     fn refresh_imported(&self) {
+        if self.recovery_pending.load(Ordering::Acquire) {
+            *self.imported.lock().expect("imported lock poisoned") = None;
+            return;
+        }
         let listed = self.config.imported_skills.as_deref().and_then(|base| {
             match crate::skill_import::inventory(base) {
                 Ok(kept) => serde_json::to_value(kept).ok(),
@@ -1878,6 +1908,9 @@ impl Inner {
             return Err("this worker takes no imported skills".to_owned());
         };
         let _importing = self.importing.lock().await;
+        if self.recovery_pending.load(Ordering::Acquire) {
+            self.recover_locked().await;
+        }
         let updating = matches!(change, SkillChange::Update { .. });
         let (taken, unlisted) = match &change {
             SkillChange::Update { bundle, .. } => {
@@ -1927,6 +1960,9 @@ impl Inner {
             return Err("this worker takes no imported skills".to_owned());
         };
         let _importing = self.importing.lock().await;
+        if self.recovery_pending.load(Ordering::Acquire) {
+            self.recover_locked().await;
+        }
         // Listed now, so a skill the user just added is seen.
         self.refresh_skills().await;
         let taken = bundle

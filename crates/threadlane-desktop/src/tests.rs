@@ -13095,6 +13095,18 @@ async fn an_import_is_updated_after_review_and_removed_after_a_warning() {
     state.apply_imported_listing("work", pane, Ok(offline));
     assert!(state.skill_import("work").unwrap().change_blocked());
     assert_eq!(state.begin_import_change("work"), None, "worker offline");
+    // An offline worker that lists no bundles still holds it back.
+    let mut bare = ready.clone();
+    bare.workers[0].state = threadlane_core::skill_import::ImportState::Offline;
+    bare.workers[0].bundles.clear();
+    let pane = state.begin_imported_listing("work").unwrap();
+    state.apply_imported_listing("work", pane, Ok(bare));
+    assert!(state.skill_import("work").unwrap().change_blocked());
+    assert_eq!(
+        state.begin_import_change("work"),
+        None,
+        "offline, no bundles"
+    );
     let pane = state.begin_imported_listing("work").unwrap();
     state.apply_imported_listing("work", pane, Ok(ready));
     assert!(!state.skill_import("work").unwrap().change_blocked());

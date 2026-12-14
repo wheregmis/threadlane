@@ -126,9 +126,14 @@ impl SkillImportView {
     #[must_use]
     pub fn change_blocked(&self) -> bool {
         self.change.as_ref().is_some_and(|change| {
-            self.imports().iter().any(|worker| {
-                worker.machine == change.machine() && worker.state != ImportState::Ready
-            })
+            // Every listed worker, not only those with bundles: a worker
+            // that went offline may list none and must still block.
+            self.imported
+                .iter()
+                .flat_map(|imported| &imported.workers)
+                .any(|worker| {
+                    worker.machine == change.machine() && worker.state != ImportState::Ready
+                })
         })
     }
 
