@@ -939,3 +939,372 @@ async fn the_backfill_trusts_only_a_retained_first_version_of_a_never_deleted_fi
             .is_empty()
     );
 }
+
+/// Usage by Routine before #942: every session with a run in the window seeded `RUN_USAGE`.
+fn window_wide_routine_usage_sql() -> String {
+    format!(
+        "WITH scope AS (SELECT session_id FROM runs WHERE started_at BETWEEN ?1 AND ?2), {RUN_USAGE},
+        {ROUTINE_FIRED}
+        SELECT r.id, p.name,
+          (SELECT json_group_array(f.timer) FROM fired f WHERE f.run_id=r.id),
+          u.input, u.output, u.cost
+        FROM runs r JOIN lanes l ON l.id=r.lane_id JOIN projects p ON p.id=l.project_id
+        LEFT JOIN run_usage u ON u.run_id=r.id
+        WHERE r.started_at BETWEEN ?1 AND ?2 AND r.id IN (SELECT run_id FROM fired)
+        ORDER BY r.id DESC"
+    )
+}
+
+/// Builds routine usage data as SQL: sessions on lane 1 of project 1, their runs and reports,
+/// and the `timer_fired` events the runs consumed.
+#[derive(Default)]
+struct Routines {
+    sql: String,
+    event: i64,
+}
+
+impl Routines {
+    fn new() -> Self {
+        let mut r = Self::default();
+        r.sql.push_str(
+            "INSERT INTO projects (id,name,max_parallel_tasks,created_at) VALUES (2,'Other',1,0);
+             INSERT INTO lanes(id,project_id,kind,task_id) VALUES(30,2,'lead',NULL);
+             INSERT INTO timers(id,project_id,lane_id,category,due_at,instruction,status,created_by,fire_count,requested)
+               VALUES(7,1,1,'schedule',0,'Check CI','active','user',0,1),
+                     (8,1,1,'schedule',0,'Check mail','active','user',0,1),
+                     (9,1,1,'schedule',0,'Weekly','active','user',0,1),
+                     (10,1,1,'follow_up',0,'Look again','done','agent',0,1);\n",
+        );
+        r
+    }
+
+    /// A run of `session`, with its `finished` usage JSON when it reported one.
+    fn run(&mut self, id: i64, session: i64, backend: &str, started: i64, usage: Option<&str>) {
+        self.sql.push_str(&format!(
+            "INSERT OR IGNORE INTO sessions(id,lane_id,status,created_at,last_active_at) VALUES({session},1,'open',0,0);
+             INSERT INTO runs(id,lane_id,session_id,machine_id,lease_epoch,backend,status,started_at,ended_at)
+               VALUES({id},1,{session},1,1,'{backend}','committed',{started},{started}+1);\n"
+        ));
+        if let Some(usage) = usage {
+            self.sql.push_str(&format!(
+                "INSERT INTO journal(run_id,seq,at,entry)
+                   VALUES({id},1,{started},json_object('type','finished','usage',json('{usage}')));\n"
+            ));
+        }
+    }
+
+    /// `run` consumed a `timer_fired` event of `timer` in `category`, from `project`.
+    fn fired(&mut self, run: i64, timer: i64, category: &str, project: i64) {
+        self.event += 1;
+        let (id, lane) = (self.event, if project == 1 { 1 } else { 30 });
+        self.sql.push_str(&format!(
+            "INSERT INTO events(id,project_id,lane_id,source,source_event_id,kind,payload,trust,requested,received_at,status)
+               VALUES({id},{project},{lane},'timer','{timer}:{id}','timer_fired',
+                 '{{\"timer_id\":{timer},\"category\":\"{category}\"}}','system',1,0,'done');
+             INSERT INTO run_events(run_id,event_id) VALUES({run},{id});\n"
+        ));
+    }
+
+    async fn build(self) -> HubDb {
+        let db = hub().await;
+        let tx = db.db.begin().await.unwrap();
+        tx.conn().execute_batch(&self.sql).await.unwrap();
+        tx.commit().await.unwrap();
+        db
+    }
+}
+
+async fn routine_usage_between(db: &HubDb, since: i64, now: i64) -> Vec<RoutineUsage> {
+    db.routine_usage(Timestamp::from_millis(since), Timestamp::from_millis(now))
+        .await
+        .unwrap()
+}
+
+/// The sessions `scope` seeds `RUN_USAGE` with, and how many runs' reports it then reads.
+async fn routine_scope(db: &HubDb, scope: &str, since: i64, now: i64) -> (Vec<i64>, i64) {
+    let conn = db.db.reader().unwrap();
+    let window = || params![since, now];
+    let sessions = query_all(
+        &conn,
+        &format!("WITH {ROUTINE_FIRED}, {scope} SELECT session_id FROM scope ORDER BY 1"),
+        window(),
+        |row| Cols(row).i64(0),
+    )
+    .await
+    .unwrap();
+    let reports = query_one(
+        &conn,
+        &format!("WITH {ROUTINE_FIRED}, {scope}, {RUN_USAGE} SELECT count(*) FROM reports"),
+        window(),
+        |row| Cols(row).i64(0),
+    )
+    .await
+    .unwrap();
+    (sessions, reports)
+}
+
+const WINDOW_WIDE_SCOPE: &str =
+    "scope AS (SELECT session_id FROM runs WHERE started_at BETWEEN ?1 AND ?2)";
+
+#[tokio::test]
+async fn routine_usage_matches_the_window_wide_query_on_mixed_sessions() {
+    // A fixed pseudo-random mix of interactive, routine, shared, follow-up and other-project
+    // runs over Claude and Codex sessions, with missing reports and restarted totals.
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut data = Routines::new();
+    let mut id = 0;
+    for session in 1..=40 {
+        let backend = if session % 2 == 0 { "codex" } else { "claude" };
+        let (mut tokens, mut cost) = (0u64, 0.0f64);
+        for step in 0..8 {
+            id += 1;
+            if next(6) == 0 {
+                (tokens, cost) = (0, 0.0);
+            }
+            tokens += 10 + next(500);
+            cost += (1 + next(40)) as f64 / 8.0;
+            let usage = match next(10) {
+                0 => None,
+                1 => Some("{}".to_owned()),
+                _ if backend == "codex" => Some(codex(tokens, tokens / 10)),
+                _ => Some(claude(cost, tokens)),
+            };
+            data.run(id, session, backend, session + step * 50, usage.as_deref());
+            match next(10) {
+                0..=2 => data.fired(id, 7 + next(3) as i64, "schedule", 1),
+                3 => {
+                    data.fired(id, 7, "schedule", 1);
+                    data.fired(id, 8, "schedule", 1);
+                }
+                4 => data.fired(id, 10, "follow_up", 1),
+                5 => {
+                    data.fired(id, 10, "follow_up", 1);
+                    data.fired(id, 9, "schedule", 1);
+                }
+                6 => data.fired(id, 7, "schedule", 2),
+                _ => {}
+            }
+        }
+    }
+    let db = data.build().await;
+    let old = window_wide_routine_usage_sql();
+    let mut nonempty = 0;
+    for (since, now) in [
+        (0, 1000),
+        (0, 120),
+        (100, 260),
+        (151, 199),
+        (300, 450),
+        (900, 1000),
+    ] {
+        let new = routine_usage_between(&db, since, now).await;
+        let before = db
+            .routine_usage_from(
+                &old,
+                Timestamp::from_millis(since),
+                Timestamp::from_millis(now),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new, before, "window {since}..={now}");
+        nonempty += usize::from(!new.is_empty());
+    }
+    assert!(nonempty >= 4, "the windows hold routine runs");
+    let all = routine_usage_between(&db, 0, 1000).await;
+    assert!(all.iter().any(|u| u.shared()), "a shared bucket");
+    assert!(
+        all.iter().any(|u| u.token_reports < u.runs),
+        "a run with no report"
+    );
+}
+
+#[tokio::test]
+async fn a_routine_run_counts_from_an_earlier_interactive_or_out_of_window_report() {
+    let mut data = Routines::new();
+    // Codex session 1: an interactive run before the window, then a routine run in it.
+    data.run(1, 1, "codex", 10, Some(&codex(100, 10)));
+    data.run(2, 1, "codex", 60, Some(&codex(250, 25)));
+    data.fired(2, 7, "schedule", 1);
+    // Claude session 2: an interactive run in the window, then a routine run.
+    data.run(3, 2, "claude", 55, Some(&claude(0.5, 1)));
+    data.run(4, 2, "claude", 65, Some(&claude(0.75, 2)));
+    data.fired(4, 8, "schedule", 1);
+    // Codex session 3 restarted lower: its routine run counts its whole total.
+    data.run(5, 3, "codex", 20, Some(&codex(300, 30)));
+    data.run(6, 3, "codex", 70, Some(&codex(50, 5)));
+    data.fired(6, 9, "schedule", 1);
+    // Claude session 4's cost restarted lower too, before the window.
+    data.run(7, 4, "claude", 30, Some(&claude(2.0, 1)));
+    data.run(8, 4, "claude", 80, Some(&claude(0.25, 1)));
+    data.fired(8, 9, "schedule", 1);
+    let db = data.build().await;
+    let usage = routine_usage_between(&db, 50, 100).await;
+    let row = |timer: i64| {
+        usage
+            .iter()
+            .find(|u| u.routines == [TimerId(timer)])
+            .unwrap()
+    };
+    assert_eq!((row(7).runs, row(7).tokens), (1, 150 + 15));
+    assert_eq!(row(8).runs, 1);
+    assert!((row(8).cost - 0.25).abs() < 1e-9, "{}", row(8).cost);
+    // Claude tokens are per run: 2 new + 100 read + 10 written + 1 output.
+    assert_eq!(row(8).tokens, 113);
+    assert_eq!(
+        (row(9).runs, row(9).tokens, row(9).cost_reports),
+        (2, 55 + 112, 1)
+    );
+    assert!((row(9).cost - 0.25).abs() < 1e-9, "{}", row(9).cost);
+    let before = db
+        .routine_usage_from(
+            &window_wide_routine_usage_sql(),
+            Timestamp::from_millis(50),
+            Timestamp::from_millis(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage, before);
+}
+
+#[tokio::test]
+async fn a_follow_up_alone_makes_no_session_eligible_and_a_two_event_run_counts_once() {
+    let mut data = Routines::new();
+    data.run(1, 1, "claude", 60, Some(&claude(0.5, 1)));
+    data.fired(1, 10, "follow_up", 1);
+    // A routine event of another project doesn't count either.
+    data.run(2, 2, "claude", 60, Some(&claude(0.5, 1)));
+    data.fired(2, 7, "schedule", 2);
+    data.run(3, 3, "codex", 70, Some(&codex(100, 10)));
+    data.fired(3, 7, "schedule", 1);
+    data.fired(3, 8, "schedule", 1);
+    data.fired(3, 10, "follow_up", 1);
+    let db = data.build().await;
+    assert_eq!(
+        routine_scope(&db, ROUTINE_SCOPE, 50, 100).await,
+        (vec![3], 1),
+        "only the routine run's session, once"
+    );
+    let usage = routine_usage_between(&db, 50, 100).await;
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].routines, [TimerId(7), TimerId(8)]);
+    assert_eq!(
+        (usage[0].runs, usage[0].tokens, usage[0].run_ids.clone()),
+        (1, 110, vec![RunId(3)])
+    );
+}
+
+/// `unrelated` task sessions of `runs` reported runs each, then `routine` sessions with one
+/// interactive run and one routine run each, all before time 10_000.
+fn many_unrelated_sessions(unrelated: i64, routine: i64, runs: i64) -> Routines {
+    let mut data = Routines::new();
+    let mut id = 0;
+    for session in 1..=unrelated + routine {
+        let is_routine = session > unrelated;
+        let count = if is_routine { 2 } else { runs };
+        for step in 0..count {
+            id += 1;
+            let usage = codex(100 * (step as u64 + 1), 10 * (step as u64 + 1));
+            data.run(id, session, "codex", 100 + step, Some(&usage));
+            if is_routine && step == 1 {
+                data.fired(id, 7 + session % 3, "schedule", 1);
+            }
+        }
+    }
+    data
+}
+
+#[tokio::test]
+async fn unrelated_task_sessions_no_longer_seed_routine_usage() {
+    let (unrelated, routine, runs) = (200, 3, 5);
+    let db = many_unrelated_sessions(unrelated, routine, runs)
+        .build()
+        .await;
+    let routine_sessions: Vec<i64> = (unrelated + 1..=unrelated + routine).collect();
+    // The window holds every run: before #942 every session was read.
+    let (sessions, reports) = routine_scope(&db, WINDOW_WIDE_SCOPE, 0, 1000).await;
+    assert_eq!(
+        (sessions.len() as i64, reports),
+        (
+            unrelated * runs + routine * 2,
+            unrelated * runs + routine * 2
+        ),
+        "the window-wide scope names a session once per run and reads every report"
+    );
+    assert_eq!(
+        routine_scope(&db, ROUTINE_SCOPE, 0, 1000).await,
+        (routine_sessions, routine * 2),
+        "only the routine sessions, with their earlier interactive runs"
+    );
+    // A window with task runs but no routine run reads nothing; before, it read every run of
+    // each session that ran in it.
+    let (_, before) = routine_scope(&db, WINDOW_WIDE_SCOPE, 100, 100).await;
+    assert_eq!(before, unrelated * runs + routine * 2);
+    assert_eq!(
+        routine_scope(&db, ROUTINE_SCOPE, 100, 100).await,
+        (vec![], 0)
+    );
+    assert!(routine_usage_between(&db, 100, 100).await.is_empty());
+    let usage = routine_usage_between(&db, 0, 1000).await;
+    assert_eq!(usage.iter().map(|u| u.runs).sum::<u64>(), routine as u64);
+    assert!(usage.iter().all(|u| u.tokens == u.runs * 110));
+}
+
+/// Times both queries on synthetic data. Run with
+/// `forge test -p threadlane-store --filter routine_usage_benchmark -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn routine_usage_benchmark() {
+    let (unrelated, routine, runs) = (
+        env_i64("ROUTINE_BENCH_UNRELATED", 2000),
+        env_i64("ROUTINE_BENCH_ROUTINE", 5),
+        env_i64("ROUTINE_BENCH_RUNS", 5),
+    );
+    let db = many_unrelated_sessions(unrelated, routine, runs)
+        .build()
+        .await;
+    let old = window_wide_routine_usage_sql();
+    let new = routine_usage_sql();
+    for (label, since, now) in [
+        ("routine window", 0, 1000),
+        ("empty-routine window", 100, 100),
+    ] {
+        for (name, sql) in [("window-wide", &old), ("routine-only", &new)] {
+            let mut times = Vec::new();
+            let mut result = Vec::new();
+            for _ in 0..7 {
+                let start = std::time::Instant::now();
+                result = db
+                    .routine_usage_from(
+                        sql,
+                        Timestamp::from_millis(since),
+                        Timestamp::from_millis(now),
+                    )
+                    .await
+                    .unwrap();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!(
+                "{unrelated} unrelated x {runs} runs, {routine} routine sessions, {label}, {name}: \
+                 median {:?} (min {:?}, max {:?}), {} buckets",
+                times[3],
+                times[0],
+                times[6],
+                result.len()
+            );
+        }
+    }
+}
+
+fn env_i64(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
