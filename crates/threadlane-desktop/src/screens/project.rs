@@ -22,7 +22,7 @@ use threadlane_core::model::Mode;
 use threadlane_desktop::{
     Consequence, Destination, EarlierStatus, EmptyRegion, LeadPresence, Line, ModeChoice, Part,
     ProjectTasksViewMode, ReplyQuote, SpaceTasksViewMode, TaskGroup, When, build_task_dag,
-    message_limit, newest_message, status_label, work_elapsed,
+    message_limit, newest_message, status_label, work_counts, work_elapsed,
 };
 
 use super::{delete_project::delete_project_item, empty, gap_line, link, menu_item};
@@ -4116,29 +4116,16 @@ fn task_ids_in(text: &str) -> Vec<TaskId> {
 }
 
 impl Desktop {
-    /// "2 running · 1 needs you · 3 done" for a project's header, from its
-    /// tasks; nothing when it has none.
+    /// "2 running · 1 in review · 1 needs you · 3 done" for a project's
+    /// header, from its tasks; nothing when it has none.
     fn work_summary(&self, space: &str, project: &str, cx: &App) -> Option<Div> {
-        let tasks = &self.state.project(space, project)?.tasks;
-        let mut counts = [0_usize; 4];
-        for summary in tasks {
-            let slot = match Status::task(status_label(
-                summary.task.status,
-                summary.task.waiting_reason.as_deref(),
-            )) {
-                Status::Running => 0,
-                Status::Waiting => 1,
-                Status::Failed => 2,
-                Status::Done => 3,
-                Status::Idle => continue,
-            };
-            counts[slot] += 1;
-        }
+        let counts = work_counts(&self.state.project(space, project)?.tasks);
         let parts: Vec<_> = [
-            (counts[0], "running", Status::Running),
-            (counts[1], "needs you", Status::Waiting),
-            (counts[2], "failed", Status::Failed),
-            (counts[3], "done", Status::Done),
+            (counts.running, "running", Status::Running),
+            (counts.in_review, "in review", Status::Running),
+            (counts.needs_you, "needs you", Status::Waiting),
+            (counts.failed, "failed", Status::Failed),
+            (counts.done, "done", Status::Done),
         ]
         .into_iter()
         .filter(|(count, ..)| *count > 0)

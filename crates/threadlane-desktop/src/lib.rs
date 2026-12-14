@@ -134,10 +134,10 @@ pub use tasks::{
     BoardCard, BoardMove, Changes, Column, FoldedMilestone, InProgress, LatestStep, Milestone,
     MilestoneKind, Moment, QUIET_AFTER, SpaceTaskFilter, SpaceTasksView, TaskDetails, TaskGroup,
     TaskHeader, TaskOutcomeBanner, TaskOutcomeTone, TaskTriageRow, TaskTriageSection, TaskUsage,
-    WorkRow, activity_runs, board_move, changes, chips, fold_repeats, merge_state,
+    WorkCounts, WorkRow, activity_runs, board_move, changes, chips, fold_repeats, merge_state,
     milestone_summary, milestones, running_elapsed, status_label, step_words, task_details,
-    task_goal, task_header, task_outcome_banner, task_usage, timeline, usage, work_elapsed,
-    work_started,
+    task_goal, task_header, task_outcome_banner, task_usage, timeline, usage, work_counts,
+    work_elapsed, work_started,
 };
 pub use timeline::{
     Spoken, TIMELINE_PAGE, TimelineEntry, TimelineLoad, is_quiet_update, load_timeline,

@@ -13373,3 +13373,34 @@ async fn a_task_lists_its_own_outputs_newest_three_first_and_each_once() {
     assert!(state.task("work", TaskId(2)).is_some());
     assert!(state.task_outputs("work", TaskId(2)).is_empty());
 }
+
+#[test]
+fn project_header_counts_only_tasks_that_wait_on_you_as_needing_you() {
+    // A task in review is an agent running checks; it must not read as
+    // needing you while the board's Waiting on you column is empty.
+    let tasks = [
+        task(1, TaskStatus::InReview, None),
+        task(2, TaskStatus::Running, None),
+        task(3, TaskStatus::WaitingOnYou, None),
+        task(4, TaskStatus::Proposed, None),
+        task(
+            5,
+            TaskStatus::Queued,
+            Some("blocked: every model account it can use is at its usage limit"),
+        ),
+        task(6, TaskStatus::Sleeping, None),
+        task(7, TaskStatus::Done, None),
+        task(8, TaskStatus::Failed, None),
+    ];
+    assert_eq!(
+        work_counts(&tasks),
+        WorkCounts {
+            running: 1,
+            in_review: 1,
+            needs_you: 2,
+            failed: 1,
+            done: 1,
+        }
+    );
+    assert_eq!(work_counts(&tasks[..1]).needs_you, 0);
+}
