@@ -271,6 +271,40 @@ pub struct SpaceTasksView {
     pub sections: Vec<TaskTriageSection>,
 }
 
+/// A project header's tally of its tasks: "2 running · 1 needs you · 3 done".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkCounts {
+    pub running: usize,
+    /// Tasks an agent is checking or reviewing before they finish. Agents
+    /// do that work, so it is not counted as needing you.
+    pub in_review: usize,
+    /// Tasks that stay put until you act: ones waiting on your decision,
+    /// and proposals waiting for you to accept or decline them. The same
+    /// tasks the board's Waiting on you and Proposed columns hold.
+    pub needs_you: usize,
+    pub failed: usize,
+    pub done: usize,
+}
+
+/// Count `tasks` the way a project header shows them. "Needs you" holds
+/// only tasks that wait on you, not every status the board tints amber.
+#[must_use]
+pub fn work_counts(tasks: &[TaskSummary]) -> WorkCounts {
+    let mut counts = WorkCounts::default();
+    for summary in tasks {
+        let slot = match summary.task.status {
+            TaskStatus::Running => &mut counts.running,
+            TaskStatus::InReview => &mut counts.in_review,
+            TaskStatus::WaitingOnYou | TaskStatus::Proposed => &mut counts.needs_you,
+            TaskStatus::Failed => &mut counts.failed,
+            TaskStatus::Done => &mut counts.done,
+            TaskStatus::Queued | TaskStatus::Sleeping | TaskStatus::Cancelled => continue,
+        };
+        *slot += 1;
+    }
+    counts
+}
+
 /// How the task screen names a status.
 #[must_use]
 pub fn status_label(status: TaskStatus, waiting_reason: Option<&str>) -> &'static str {
