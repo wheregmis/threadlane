@@ -5,18 +5,14 @@
 
 ### Bug Fixes
 
-* **desktop:** "needs you" counts only tasks that wait on you ([b43ea39](https://github.com/wheregmis/threadlane/commit/b43ea3968efce02964cedf9c5fa7a00843b272b5))
 * **desktop:** "needs you" counts only tasks that wait on you ([bf04142](https://github.com/wheregmis/threadlane/commit/bf041420f57779ecb386829ed6652c2367b7fa44))
-* **runner:** tool clutter no longer keeps an ended task's worktrees ([db807c5](https://github.com/wheregmis/threadlane/commit/db807c574973192acede405a4a2dd99d6cfb0527))
 * **runner:** tool clutter no longer keeps an ended task's worktrees ([9a7cfd4](https://github.com/wheregmis/threadlane/commit/9a7cfd411ad813060c81132625777def0d82315c))
-* **skills:** address [#935](https://github.com/wheregmis/threadlane/issues/935) review follow-ups for skill update/remove ([2357605](https://github.com/wheregmis/threadlane/commit/235760591eb5a009068367f2c2727c4f75aef2dc))
 * **skills:** address [#935](https://github.com/wheregmis/threadlane/issues/935) review follow-ups for skill update/remove ([464a9eb](https://github.com/wheregmis/threadlane/commit/464a9eb4c44f7b88dc12f331d57ca2d503c0b589))
 * **skills:** retry failed startup recovery; block changes for bare offline workers ([abc5d71](https://github.com/wheregmis/threadlane/commit/abc5d71d3aa55be3b9d7110349610b293c363c2e))
 
 
 ### Performance Improvements
 
-* **store:** seed routine usage with routine sessions only ([#942](https://github.com/wheregmis/threadlane/issues/942)) ([5b2edc1](https://github.com/wheregmis/threadlane/commit/5b2edc1b47d7f458f5c9dbde3d956f526d1970fa))
 * **store:** seed routine usage with routine sessions only ([#942](https://github.com/wheregmis/threadlane/issues/942)) ([9923eb7](https://github.com/wheregmis/threadlane/commit/9923eb7ba176c9260c8aa6ab7d99a984d37f6a33))
 
 ## [0.1.75](https://github.com/wheregmis/threadlane/compare/v0.1.74...v0.1.75) (2026-12-13)
