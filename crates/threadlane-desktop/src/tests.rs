@@ -839,6 +839,7 @@ impl HubApi for FakeHub {
                             .lock()
                             .unwrap()
                             .contains(&LaneTarget::Task { task }),
+                        retry_after: None,
                     }),
                 })
             }
@@ -2156,6 +2157,7 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
             ended_at: Some(Timestamp::from_millis(ended)),
         },
         machine: "linux-box".to_owned(),
+        kept_work: None,
     };
     let mut asked = decision(3, 200_000);
     asked.task_id = Some(TaskId(7));
@@ -2193,6 +2195,7 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
             images: Vec::new(),
             at: Timestamp::from_millis(350_000),
         }],
+        retry_after: None,
     };
     let when = When {
         now: Timestamp::from_millis(3_600_000),
@@ -2238,6 +2241,118 @@ fn a_task_s_timeline_has_its_runs_decisions_and_result() {
 }
 
 #[test]
+fn a_task_whose_host_keeps_going_away_shows_host_loss_and_what_was_kept() {
+    use threadlane_core::model::{FailureCategory, KeptCommit, KeptWork, RunFailureClass};
+
+    let summary = task(9, TaskStatus::Queued, None);
+    let lost = |id, kept_work| RunSummary {
+        steps: Vec::new(),
+        usage: None,
+        run: Run {
+            trace_id: String::new(),
+            failure: Some(RunFailureClass {
+                category: FailureCategory::HostLost,
+                retry_safe: true,
+            }),
+            id: RunId(id),
+            lane_id: LaneId(19),
+            session_id: SessionId(1),
+            machine_id: MachineId(2),
+            lease_epoch: id,
+            agent_id: Some(AgentId(2)),
+            backend: Some(BackendKind::Claude),
+            model: None,
+            status: RunStatus::Abandoned,
+            outcome: None,
+            rationale: None,
+            error: Some("lease ended: its host went offline or stopped reporting in".to_owned()),
+            started_at: Timestamp::from_millis(id * 60_000),
+            ended_at: Some(Timestamp::from_millis(id * 60_000 + 30_000)),
+        },
+        machine: "laptop".to_owned(),
+        kept_work,
+    };
+    let kept = KeptWork {
+        commits: vec![KeptCommit {
+            repository: "app".to_owned(),
+            commit: "0123456789abcdef".to_owned(),
+            files: 3,
+        }],
+        untracked: 1,
+        by_run: Some(RunId(2)),
+        reported_at: None,
+    };
+    let mut detail = TaskDetail {
+        summary,
+        branch: "threadlane/T-0009".to_owned(),
+        repositories: vec!["app".to_owned()],
+        reviews: Vec::new(),
+        runs: vec![lost(1, Some(kept)), lost(2, None)],
+        decisions: Vec::new(),
+        proposed_by: None,
+        stopped: false,
+        related: Vec::new(),
+        messages: Vec::new(),
+        retry_after: Some(Timestamp::from_millis(3_900_000)),
+    };
+    let when = When {
+        now: Timestamp::from_millis(3_600_000),
+        offset_minutes: 0,
+    };
+
+    assert_eq!(
+        chips(&detail, &when).last().unwrap(),
+        "Host lost 2 times in a row · retrying at 01:05"
+    );
+    let header = task_header(&detail, &when);
+    assert_eq!(header.status, "Host lost", "its own state, not a failure");
+    assert!(
+        header
+            .meta
+            .ends_with(" · host lost 2 times in a row · retrying at 01:05"),
+        "{}",
+        header.meta
+    );
+    let moments: Vec<_> = timeline(&detail, &when)
+        .into_iter()
+        .map(|moment| moment.text)
+        .collect();
+    assert_eq!(
+        moments[..2],
+        [
+            "Engineer on laptop with claude: worked for less than a minute, lost its host before it finished; \
+             any uncommitted work stays on laptop until the next run there commits it",
+            "Engineer on laptop with claude: worked for less than a minute, lost its host before it finished; \
+             kept 3 files in app@0123456 on the task branch; 1 untracked file left uncommitted \
+             in the worktree",
+        ]
+    );
+
+    // The task screen's waiting banner leads with it.
+    let (banner, label) = AppState::default()
+        .task_waiting_banner("work", &detail, &when)
+        .expect("a queued task waits");
+    assert_eq!(label, "Host lost");
+    assert!(
+        banner.starts_with("Host lost 2 times in a row · retrying at 01:05. "),
+        "{banner}"
+    );
+
+    // Once the wait is over it just says it is retrying; a run that starts
+    // or a stop replaces the state.
+    detail.retry_after = None;
+    assert_eq!(
+        chips(&detail, &when).last().unwrap(),
+        "Host lost 2 times in a row · retrying"
+    );
+    detail.stopped = true;
+    assert_eq!(task_header(&detail, &when).status, "Stopped");
+    detail.stopped = false;
+    detail.summary.task.status = TaskStatus::Running;
+    assert_ne!(task_header(&detail, &when).status, "Host lost");
+}
+
+#[test]
 fn a_task_s_timeline_orders_equal_timestamp_events_newest_first_with_created_last() {
     use threadlane_core::client::TaskReviewActivity;
     use threadlane_core::model::TaskReviewVerdict;
@@ -2276,6 +2391,7 @@ fn a_task_s_timeline_orders_equal_timestamp_events_newest_first_with_created_las
         stopped: false,
         related: Vec::new(),
         messages: Vec::new(),
+        retry_after: None,
     };
     let when = When {
         now: Timestamp::from_millis(3_600_000),
@@ -3285,6 +3401,7 @@ fn the_task_screen_shows_usage_and_whether_its_branch_is_published() {
             ended_at: ended.map(Timestamp::from_millis),
         },
         machine: "linux-box".to_owned(),
+        kept_work: None,
     };
     let mut detail = TaskDetail {
         summary: task(7, TaskStatus::Running, None),
@@ -3297,6 +3414,7 @@ fn the_task_screen_shows_usage_and_whether_its_branch_is_published() {
         messages: Vec::new(),
         proposed_by: None,
         stopped: false,
+        retry_after: None,
     };
     let usage_lines = usage(&detail, &when());
     assert_eq!(
@@ -4962,6 +5080,7 @@ async fn running_elapsed_advances_on_home_and_the_task_without_reloading() {
             started_at: started,
             ended_at: None,
         },
+        kept_work: None,
     }];
     let (_dir, core) = core(&[("work", &work)]);
     let mut state = AppState::default();
@@ -5091,6 +5210,7 @@ async fn stage_b_stops_running_lanes_and_sending_a_message_resumes_them() {
             ..stopped_run
         },
         machine: "hub".to_owned(),
+        kept_work: None,
     });
     state.apply_project(load_project(&core, "work", "api").await);
     state.apply_task(load_task(&core, "work", id).await);
@@ -6947,6 +7067,7 @@ async fn task_header_and_activity_use_journal_clock_and_finished_usage() {
             started_at,
             ended_at,
         },
+        kept_work: None,
     };
     let reported = RunUsage {
         input_tokens: Some(12),
@@ -7372,6 +7493,7 @@ async fn machine_detail_reads_capabilities_and_filters_active_and_recent_runs_by
         machine: "test".to_owned(),
         steps: vec![],
         usage: None,
+        kept_work: None,
     })
     .collect();
     *work.tasks.lock().unwrap() = vec![summary];
@@ -8884,6 +9006,7 @@ fn decision_card_and_changes_extract_diff_preview_without_leaking_into_details()
         decisions: Vec::new(),
         messages: Vec::new(),
         related: Vec::new(),
+        retry_after: None,
     };
     assert_eq!(changes(&detail).diffs, vec![preview]);
 }
@@ -10269,6 +10392,7 @@ async fn the_live_feed_keeps_files_commands_and_test_results_and_sums_them_up() 
             started_at: at(0),
             ended_at: None,
         },
+        kept_work: None,
     }];
     let (_dir, core) = core(&[("dev", &work)]);
     let mut state = AppState::default();
@@ -10447,6 +10571,7 @@ fn task_details_usage_goal_and_outcome_banners_cover_every_task_state() {
         machine: "hub".to_owned(),
         steps: Vec::new(),
         usage,
+        kept_work: None,
     };
 
     // 1. Queued unstarted task with distinct goal and parent.
@@ -10468,6 +10593,7 @@ fn task_details_usage_goal_and_outcome_banners_cover_every_task_state() {
         messages: Vec::new(),
         proposed_by: None,
         stopped: false,
+        retry_after: None,
     };
     let clock = when(); // now = 12 * 60_000
     let queued_details = task_details(&queued, &clock);
@@ -10662,6 +10788,7 @@ fn fast_forward_pull_request_updates_changes_state_and_standing_rule_copy() {
         messages: Vec::new(),
         proposed_by: None,
         stopped: false,
+        retry_after: None,
     };
     let mut ff = decision(9, 1_000);
     ff.tool = "fast_forward_pull_request".to_owned();

@@ -126,6 +126,12 @@ pub struct RunAssignment {
     /// (#860): the space turned it on, and pacing would not hold the reply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stream_reply: bool,
+    /// The lane's last run, which ended because its host was lost and whose
+    /// left-over work nobody has reported yet (#953). The runner commits
+    /// what that run left uncommitted in the task's worktrees before the
+    /// backend starts, and reports it with [`HubLink::kept_work`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_run: Option<RunId>,
 }
 
 /// The head a standalone review task inspects, including PRs from forks.
@@ -421,6 +427,19 @@ pub trait HubLink: Send + Sync + fmt::Debug {
         Err(LinkError::Rejected(
             "skill import is unsupported by this link".to_owned(),
         ))
+    }
+
+    /// Reports what `run_id`, the lane's current run, kept of the work that
+    /// `lost_run` (its assignment's [`RunAssignment::lost_run`]) left when
+    /// its host was lost (#953).
+    async fn kept_work(
+        &self,
+        _lease: &Lease,
+        _run_id: RunId,
+        _lost_run: RunId,
+        _kept: &crate::model::KeptWork,
+    ) -> Result<(), LinkError> {
+        Ok(())
     }
 
     /// Gives the lane back.

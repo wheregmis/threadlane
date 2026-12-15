@@ -411,6 +411,27 @@ impl HubLink for LocalLink {
         Ok(())
     }
 
+    async fn kept_work(
+        &self,
+        lease: &Lease,
+        run_id: RunId,
+        lost_run: RunId,
+        kept: &threadlane_core::model::KeptWork,
+    ) -> Result<(), LinkError> {
+        self.check_machine(lease)?;
+        let inner = &self.core.inner;
+        let recorded = inner
+            .db
+            .record_kept_work(lease, run_id, lost_run, kept, inner.clock.now())
+            .await
+            .map_err(link_error)?;
+        if recorded && !kept.commits.is_empty() {
+            // The lead may have been told; let the dispatcher see it.
+            inner.wake.wake(WakeTarget::Dispatcher);
+        }
+        Ok(())
+    }
+
     async fn release(&self, lease: &Lease) -> Result<(), LinkError> {
         self.check_machine(lease)?;
         let inner = &self.core.inner;

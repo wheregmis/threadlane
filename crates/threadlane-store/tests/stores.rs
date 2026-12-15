@@ -1795,6 +1795,315 @@ async fn consecutive_lease_endings_pause_the_task_with_one_warning() {
 }
 
 #[tokio::test]
+async fn repeated_host_losses_back_the_task_off_longer_each_time() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    hub.set_machine_status(a, MachineStatus::Online)
+        .await
+        .unwrap();
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "flapping", vec![]))
+        .await
+        .unwrap();
+    let lane = created.lane_id;
+    let ready = |now| {
+        let hub = &hub;
+        async move { hub.ready_lanes(now).await.unwrap().contains(&lane) }
+    };
+    let mut now = T0;
+
+    // One loss is retried at once.
+    run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    assert!(ready(now).await, "no wait after the first loss");
+
+    // From the second, the lane waits, and each further loss doubles it.
+    for wait in [30, 60, 120] {
+        run_pending(&hub, lane, a, now).await;
+        now = now + LEASE_TTL;
+        hub.expire_leases(now, LEASE_TTL).await.unwrap();
+        let wait = Duration::from_secs(wait);
+        assert!(!ready(now).await, "held back after a repeated loss");
+        assert!(
+            !ready(now + wait - Duration::from_secs(1)).await,
+            "held for {wait:?}"
+        );
+        assert!(ready(now + wait).await, "free after {wait:?}");
+        now = now + wait;
+    }
+    assert_eq!(task(&hub, created.id).await.status, TaskStatus::Queued);
+}
+
+#[tokio::test]
+async fn a_lost_runs_kept_work_is_recorded_and_told_to_the_lead_once_per_streak() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    hub.set_machine_status(a, MachineStatus::Online)
+        .await
+        .unwrap();
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "flapping", vec![]))
+        .await
+        .unwrap();
+    let lane = created.lane_id;
+    let kept = |commit: &str| KeptWork {
+        commits: vec![KeptCommit {
+            repository: "app".into(),
+            commit: commit.into(),
+            files: 2,
+        }],
+        untracked: 1,
+        ..KeptWork::default()
+    };
+    let told = |hub: &HubDb| {
+        let general = general.clone();
+        let hub = hub.clone();
+        async move {
+            task_results(&hub, &general)
+                .await
+                .into_iter()
+                .filter(|event| event.payload.get("host_lost_run").is_some())
+                .collect::<Vec<_>>()
+        }
+    };
+    let mut now = T0;
+
+    // A run that ended normally is never asked about.
+    let (first_lease, first) = run_pending(&hub, lane, a, now).await;
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "more")
+    })
+    .await
+    .unwrap();
+    hub.commit_run(&first_lease, first.id, RunOutcome::Silent, None, None, now)
+        .await
+        .unwrap();
+    hub.release_lease(&first_lease).await.unwrap();
+
+    let (_, lost) = run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    let (lease, next) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, lost.id).await.unwrap(),
+        None,
+        "the run before the lost one committed"
+    );
+    assert_eq!(
+        hub.unreported_lost_run(lane, next.id).await.unwrap(),
+        Some(lost.id)
+    );
+    assert!(
+        !hub.record_kept_work(&lease, next.id, first.id, &kept("abcdef0"), now)
+            .await
+            .unwrap(),
+        "only a host loss takes a report"
+    );
+    assert!(
+        hub.record_kept_work(&lease, next.id, lost.id, &kept("abcdef0123"), now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !hub.record_kept_work(&lease, next.id, lost.id, &kept("abcdef0123"), now)
+            .await
+            .unwrap(),
+        "reported once"
+    );
+    assert_eq!(hub.unreported_lost_run(lane, next.id).await.unwrap(), None);
+    let recorded = hub.lane_kept_work(lane).await.unwrap();
+    assert_eq!(recorded[&lost.id].by_run, Some(next.id));
+    assert_eq!(recorded[&lost.id].commits[0].commit, "abcdef0123");
+    let lead = told(&hub).await;
+    assert_eq!(lead.len(), 1, "{lead:?}");
+    let reason = lead[0].payload["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("kept 2 files in app@abcdef0 on the task branch")
+            && reason.contains("1 untracked file left uncommitted"),
+        "{reason}"
+    );
+
+    // The same streak goes on: kept again, but the lead is not told again.
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    let (lease, after) = run_pending(&hub, lane, a, now).await;
+    assert!(
+        hub.record_kept_work(&lease, after.id, next.id, &kept("1234567890"), now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(told(&hub).await.len(), 1, "once per streak");
+
+    // At the cap, the pause names what the streak kept.
+    for _ in 3..MAX_LEASE_ENDINGS {
+        now = now + LEASE_TTL;
+        hub.expire_leases(now, LEASE_TTL).await.unwrap();
+        run_pending(&hub, lane, a, now).await;
+    }
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    let paused = task(&hub, created.id).await;
+    assert_eq!(paused.status, TaskStatus::WaitingOnYou);
+    let reason = paused.waiting_reason.unwrap();
+    assert!(
+        reason.contains("Partial work kept on the task branch")
+            && reason.contains(&format!("run {}: kept 2 files in app@abcdef0", lost.id))
+            && reason.contains(&format!("run {}: kept 2 files in app@1234567", next.id)),
+        "{reason}"
+    );
+    let pause = task_results(&hub, &general)
+        .await
+        .into_iter()
+        .find(|event| event.payload.get("lease_endings").is_some())
+        .expect("the pause is told");
+    assert_eq!(pause.payload["kept_work"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_lost_run_waits_for_its_report_past_a_run_that_failed_but_not_past_a_commit() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "setup fails", vec![]))
+        .await
+        .unwrap();
+    let lane = created.lane_id;
+    let mut now = T0;
+    let (_, lost) = run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+
+    // The next run fails before it could keep anything, such as in setup.
+    let (lease, failed) = run_pending(&hub, lane, a, now).await;
+    hub.fail_run(&lease, failed.id, "could not set up", retry(true, 5), now)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    now = now + Duration::from_secs(60);
+    let (lease, next) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, next.id).await.unwrap(),
+        Some(lost.id),
+        "still asked about"
+    );
+    assert!(
+        hub.record_kept_work(&lease, next.id, lost.id, &KeptWork::default(), now)
+            .await
+            .unwrap()
+    );
+
+    // A committed run ends the wait: its own checkpoint kept the work.
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "more")
+    })
+    .await
+    .unwrap();
+    hub.commit_run(&lease, next.id, RunOutcome::Silent, None, None, now)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    let (_, unreported) = run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "again")
+    })
+    .await
+    .unwrap();
+    let (lease, after) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, after.id).await.unwrap(),
+        Some(unreported.id)
+    );
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "once more")
+    })
+    .await
+    .unwrap();
+    hub.commit_run(&lease, after.id, RunOutcome::Silent, None, None, now)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    let (_, last) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, last.id).await.unwrap(),
+        None,
+        "a commit after the loss ends it"
+    );
+}
+
+#[tokio::test]
+async fn taking_over_an_expired_lease_holds_to_the_host_loss_backoff() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "taken over", vec![]))
+        .await
+        .unwrap();
+    let lane = created.lane_id;
+    let mut now = T0;
+    run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    run_pending(&hub, lane, a, now).await;
+
+    // No sweep: the grant itself ends the second run, which backs off.
+    now = now + LEASE_TTL;
+    assert!(
+        hub.grant_lease(lane, a, now, LEASE_TTL)
+            .await
+            .unwrap()
+            .is_none(),
+        "the backoff holds"
+    );
+    assert!(hub.expire_leases(now, LEASE_TTL).await.unwrap().is_empty());
+    assert!(
+        hub.grant_lease(lane, a, now + Duration::from_secs(30), LEASE_TTL)
+            .await
+            .unwrap()
+            .is_some(),
+        "granted once it is over"
+    );
+}
+
+#[tokio::test]
+async fn a_pause_with_nothing_kept_says_what_a_lost_host_keeps() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "gone", vec![]))
+        .await
+        .unwrap();
+    let mut now = T0;
+    for _ in 0..MAX_LEASE_ENDINGS {
+        run_pending(&hub, created.lane_id, a, now).await;
+        now = now + LEASE_TTL;
+        hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    }
+    let reason = task(&hub, created.id).await.waiting_reason.unwrap();
+    assert!(
+        reason.contains("No partial work from these runs was kept yet")
+            && reason.contains("stays in the task's worktree on that host"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
 async fn a_lease_taken_over_at_the_cap_is_not_granted() {
     let hub = hub().await;
     let general = hub.general_project().await.unwrap();

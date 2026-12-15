@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use threadlane_core::ids::{DecisionId, LaneId, RunId, SessionId};
 use threadlane_core::link::{Begin, HubLink, HubMessage, LinkError, Perform, RunFailure};
-use threadlane_core::model::{BackendKind, Event, JournalEntry, Lease, MachineReport, RunOutcome};
+use threadlane_core::model::{
+    BackendKind, Event, JournalEntry, KeptWork, Lease, MachineReport, RunOutcome,
+};
 use threadlane_core::skill_import::ImportOutcome;
 use threadlane_core::time::Timestamp;
 use threadlane_core::tools::ToolError;
@@ -65,6 +67,12 @@ pub enum Call {
     /// The answer to a skill import, update or removal.
     SkillsImported {
         id: String,
+    },
+    /// What a run kept of a lost run's work (#953).
+    Kept {
+        run: RunId,
+        lost: RunId,
+        kept: KeptWork,
     },
 }
 
@@ -437,6 +445,21 @@ impl HubLink for FakeLink {
         let mut state = self.state();
         state.calls.push(Call::SkillsImported { id: id.to_owned() });
         state.imported.push((id.to_owned(), outcome));
+        Ok(())
+    }
+
+    async fn kept_work(
+        &self,
+        _lease: &Lease,
+        run: RunId,
+        lost: RunId,
+        kept: &KeptWork,
+    ) -> Result<(), LinkError> {
+        self.record(Call::Kept {
+            run,
+            lost,
+            kept: kept.clone(),
+        });
         Ok(())
     }
 

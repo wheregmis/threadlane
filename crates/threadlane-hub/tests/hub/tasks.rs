@@ -4331,6 +4331,8 @@ async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
         assert!(review.review.is_some(), "ending {ending}");
         hub.clock.advance(PAST_LEASE);
         hub.core.sweep_once().await.unwrap();
+        // Repeated host losses back the lane off (#953): wait it out.
+        hub.clock.advance(threadlane_store::HOST_LOSS_BACKOFF_MAX);
     }
 
     // The review stops retrying, keeps the submitted result, and says why once.
@@ -4364,6 +4366,90 @@ async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
         .complete(&lease, review.run_id, None)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_run_after_a_host_loss_keeps_its_work_and_the_task_view_shows_the_loss() {
+    use threadlane_core::client::{OverviewReply, OverviewRequest};
+    use threadlane_core::model::{FailureCategory, KeptCommit, KeptWork};
+
+    let (hub, created) = unattached_review_task().await;
+    let (_, lost) = begin_task_run(&hub, &created).await;
+    assert_eq!(lost.lost_run, None, "nothing was lost before it");
+    hub.clock.advance(PAST_LEASE);
+    hub.core.sweep_once().await.unwrap();
+
+    // The next run is asked to keep what the lost one left, and reports it.
+    let (lease, next) = begin_task_run(&hub, &created).await;
+    assert_eq!(next.lost_run, Some(lost.run_id));
+    let kept = KeptWork {
+        commits: vec![KeptCommit {
+            repository: "app".into(),
+            commit: "0123456789abcdef".into(),
+            files: 3,
+        }],
+        ..KeptWork::default()
+    };
+    hub.link
+        .kept_work(&lease, next.run_id, lost.run_id, &kept)
+        .await
+        .unwrap();
+    let told: Vec<_> = task_results(&hub)
+        .await
+        .into_iter()
+        .filter(|event| event.payload.get("host_lost_run").is_some())
+        .collect();
+    assert_eq!(told.len(), 1, "the lead is told what was kept");
+    assert!(
+        told[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("kept 3 files in app@0123456"),
+        "{told:?}"
+    );
+
+    // Its host is lost too: a second loss in a row backs the task off.
+    hub.clock.advance(PAST_LEASE);
+    hub.core.sweep_once().await.unwrap();
+    let reply = hub
+        .api
+        .overview(OverviewRequest::Task { task: created.id })
+        .await
+        .unwrap();
+    let OverviewReply::Task { task: detail } = reply else {
+        panic!("expected a task, got {reply:?}");
+    };
+    let summary = |id| {
+        detail
+            .runs
+            .iter()
+            .find(|run| run.run.id == id)
+            .expect("listed")
+    };
+    let lost_summary = summary(lost.run_id);
+    assert_eq!(
+        lost_summary.run.failure.map(|class| class.category),
+        Some(FailureCategory::HostLost)
+    );
+    let recorded = lost_summary.kept_work.as_ref().expect("its kept work");
+    assert_eq!(recorded.by_run, Some(next.run_id));
+    assert_eq!(recorded.commits, kept.commits);
+    assert_eq!(summary(next.run_id).kept_work, None, "not reported yet");
+    let retry_after = detail.retry_after.expect("held back");
+    assert!(retry_after > hub.clock.now(), "{retry_after:?}");
+    assert!(
+        !hub.db
+            .ready_lanes(hub.clock.now())
+            .await
+            .unwrap()
+            .contains(&created.lane_id),
+        "not retried at once"
+    );
+
+    // Once the wait is over it runs, asked about the second lost run.
+    hub.clock.advance(threadlane_store::HOST_LOSS_BACKOFF_MAX);
+    let (_, again) = begin_task_run(&hub, &created).await;
+    assert_eq!(again.lost_run, Some(next.run_id));
 }
 
 #[tokio::test]

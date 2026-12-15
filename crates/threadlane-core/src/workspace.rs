@@ -270,6 +270,29 @@ pub trait Workspaces: Send + Sync + fmt::Debug {
         message: &str,
     ) -> Result<(), WorkspaceError>;
 
+    /// Commits what a run whose host was lost left uncommitted in the
+    /// task's worktrees, changes to tracked files only, as
+    /// [`Self::checkpoint_tracked`] does, and returns what it kept: one
+    /// commit per repository that had changes, and how many untracked files
+    /// stay in the worktrees (#953). Called before the next run's backend
+    /// starts, on the host that has the worktrees.
+    async fn keep_lost_work(
+        &self,
+        task: TaskId,
+        repositories: &[Repository],
+        message: &str,
+    ) -> Result<crate::model::KeptWork, WorkspaceError> {
+        self.checkpoint_tracked(task, repositories, message).await?;
+        Ok(crate::model::KeptWork::default())
+    }
+
+    /// Forgets the commits [`Self::keep_lost_work`] returned, once the hub
+    /// has recorded them. Until then each call returns them again, so a
+    /// report that failed to arrive is sent with the next one.
+    async fn kept_work_reported(&self, task: TaskId, repositories: &[Repository]) {
+        let _ = (task, repositories);
+    }
+
     /// Returns what [`Self::checkpoint_tracked`] committed and left out for
     /// each repository, to tell the task's next run.
     async fn checkpoint_notes(&self, task: TaskId, repositories: &[Repository]) -> String;

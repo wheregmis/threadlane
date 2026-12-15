@@ -773,6 +773,7 @@ async fn task_detail(db: &HubDb, task: TaskId, full: bool) -> Result<OverviewRep
         .map(|repository| repository.name)
         .collect();
     let mut usage = db.lane_run_usage(task.lane_id).await.map_err(api_error)?;
+    let mut kept = db.lane_kept_work(task.lane_id).await.map_err(api_error)?;
     let mut runs = Vec::new();
     for run in db.lane_runs(task.lane_id).await.map_err(api_error)? {
         let active = run.status == RunStatus::Active;
@@ -787,6 +788,7 @@ async fn task_detail(db: &HubDb, task: TaskId, full: bool) -> Result<OverviewRep
         let usage = if active { None } else { usage.remove(&run.id) };
         runs.push(RunSummary {
             machine: names.machine(run.machine_id),
+            kept_work: kept.remove(&run.id),
             usage,
             steps,
             run,
@@ -819,6 +821,10 @@ async fn task_detail(db: &HubDb, task: TaskId, full: bool) -> Result<OverviewRep
         .await
         .map_err(api_error)?;
     let stopped = db.lane_stopped(task.lane_id).await.map_err(api_error)?;
+    let retry_after = db
+        .host_loss_retry_after(task.lane_id)
+        .await
+        .map_err(api_error)?;
     Ok(OverviewReply::Task {
         task: Box::new(TaskDetail {
             branch: task_branch(task.id),
@@ -831,6 +837,7 @@ async fn task_detail(db: &HubDb, task: TaskId, full: bool) -> Result<OverviewRep
             summary,
             stopped,
             proposed_by,
+            retry_after,
         }),
     })
 }

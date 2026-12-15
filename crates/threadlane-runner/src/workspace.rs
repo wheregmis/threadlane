@@ -27,7 +27,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use threadlane_core::codex_policy::{RULES_FILE, is_generated_rules};
 use threadlane_core::ids::{RepositoryId, TaskId};
-use threadlane_core::model::Repository;
+use threadlane_core::model::{KeptCommit, KeptWork, Repository};
 use threadlane_core::workspace::{
     DiffFileStat, DiffPreview, MAX_START_PATCH, MergeCheck, PublishPreview, ReviewCheckout,
     ReviewRevision, SavedRemoval, SetupFailure, StartPatch, WorkspaceCounts, WorkspaceError,
@@ -419,13 +419,17 @@ impl GitWorkspaces {
         Ok(files)
     }
 
+    /// Commits each set-up worktree's uncommitted work, and returns what it
+    /// committed: one commit per repository, and how many untracked files a
+    /// tracked-only checkpoint left.
     async fn checkpoint_all(
         &self,
         task: TaskId,
         repositories: &[Repository],
         message: &str,
         untracked: bool,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<KeptWork, WorkspaceError> {
+        let mut kept = KeptWork::default();
         for repository in repositories {
             check(repository)?;
             let _repo = self.lock_repository(repository.id).await;
@@ -445,6 +449,14 @@ impl GitWorkspaces {
                     return Err(error);
                 }
             };
+            if !committed.is_empty() {
+                let head = git(Some(&path), ["rev-parse", "HEAD"]).await?;
+                kept.commits.push(KeptCommit {
+                    repository: repository.name.clone(),
+                    commit: head.trim().to_owned(),
+                    files: u32::try_from(committed.len()).unwrap_or(u32::MAX),
+                });
+            }
             if untracked {
                 continue;
             }
@@ -454,6 +466,9 @@ impl GitWorkspaces {
                 .lines()
                 .filter(|file| !generated || *file != RULES_FILE)
                 .collect();
+            kept.untracked = kept
+                .untracked
+                .saturating_add(u32::try_from(left.len()).unwrap_or(u32::MAX));
             if committed.is_empty() && left.is_empty() {
                 continue;
             }
@@ -462,7 +477,14 @@ impl GitWorkspaces {
                 WorkspaceError(format!("could not save the checkpoint note: {error}"))
             })?;
         }
-        Ok(())
+        Ok(kept)
+    }
+
+    /// The commits kept of a lost run's work that the hub has not been told
+    /// of yet (#953).
+    fn kept_marker(&self, task: TaskId, repository: &Repository) -> PathBuf {
+        self.task_dir(task)
+            .join(format!(".{}.kept", repository.name))
     }
 
     /// What the last unfinished run's checkpoint did, for the next run.
@@ -1086,7 +1108,9 @@ impl Workspaces for GitWorkspaces {
         repositories: &[Repository],
         message: &str,
     ) -> Result<(), WorkspaceError> {
-        self.checkpoint_all(task, repositories, message, true).await
+        self.checkpoint_all(task, repositories, message, true)
+            .await
+            .map(drop)
     }
 
     async fn checkpoint_tracked(
@@ -1097,7 +1121,57 @@ impl Workspaces for GitWorkspaces {
     ) -> Result<(), WorkspaceError> {
         self.checkpoint_all(task, repositories, message, false)
             .await
+            .map(drop)
     }
+
+    async fn keep_lost_work(
+        &self,
+        task: TaskId,
+        repositories: &[Repository],
+        message: &str,
+    ) -> Result<KeptWork, WorkspaceError> {
+        // One repository at a time, so one that fails keeps the others'
+        // commits, and each commit stays on disk until the hub has it.
+        let mut kept = KeptWork::default();
+        for repository in repositories {
+            let marker = self.kept_marker(task, repository);
+            let mut pending: Vec<KeptCommit> = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            match self
+                .checkpoint_all(task, std::slice::from_ref(repository), message, false)
+                .await
+            {
+                Ok(one) => {
+                    kept.untracked = kept.untracked.saturating_add(one.untracked);
+                    if !one.commits.is_empty() {
+                        pending.extend(one.commits);
+                        let text = serde_json::to_string(&pending).map_err(|error| {
+                            WorkspaceError(format!("could not save the kept work: {error}"))
+                        })?;
+                        std::fs::write(&marker, text).map_err(|error| {
+                            WorkspaceError(format!("could not save the kept work: {error}"))
+                        })?;
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    repository = %repository.name,
+                    "could not keep a lost run's work"
+                ),
+            }
+            kept.commits.extend(pending);
+        }
+        Ok(kept)
+    }
+
+    async fn kept_work_reported(&self, task: TaskId, repositories: &[Repository]) {
+        for repository in repositories {
+            let _ = std::fs::remove_file(self.kept_marker(task, repository));
+        }
+    }
+
     async fn checkpoint_notes(&self, task: TaskId, repositories: &[Repository]) -> String {
         repositories
             .iter()
@@ -1478,7 +1552,7 @@ async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, Work
                     .iter()
                     .any(|repository| name == format!(".{repository}.{suffix}").as_str())
             };
-            if !is_dir && (marker("ready") || marker("checkpoint")) {
+            if !is_dir && (marker("ready") || marker("checkpoint") || marker("kept")) {
                 continue;
             }
             if index == 1 && name == ".reviews" && is_dir {

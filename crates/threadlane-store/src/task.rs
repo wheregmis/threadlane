@@ -736,7 +736,7 @@ async fn active_team_parent(conn: &Connection, task: &Task) -> StoreResult<Optio
 
 /// Inserts a result event in its coordinating parent or its project's lead lane,
 /// once per `source_event_id`.
-async fn tell_lead(
+pub(crate) async fn tell_lead(
     conn: &Connection,
     task: &Task,
     source_event_id: String,
@@ -1411,6 +1411,8 @@ pub(crate) async fn on_lane_reclaimed(
         if endings >= MAX_LEASE_ENDINGS && endings % MAX_LEASE_ENDINGS == 0 {
             return pause_for_lease_endings(conn, task, endings, error, now).await;
         }
+        // A host that keeps going away is not retried at once each time (#953).
+        crate::host_loss::back_off(conn, lane_id, endings, now).await?;
     }
     exec(
         conn,
@@ -1427,7 +1429,7 @@ pub(crate) async fn on_lane_reclaimed(
 
 /// How many of the lane's latest runs, newest first, were abandoned in a
 /// row because their lease ended (#792).
-async fn lease_endings(conn: &Connection, lane_id: LaneId) -> StoreResult<i64> {
+pub(crate) async fn lease_endings(conn: &Connection, lane_id: LaneId) -> StoreResult<i64> {
     query_one(
         conn,
         "SELECT COUNT(*) FROM runs WHERE lane_id = ?1 AND id > COALESCE((
@@ -1451,10 +1453,11 @@ async fn pause_for_lease_endings(
     now: Timestamp,
 ) -> StoreResult<()> {
     let last = error.strip_prefix("lease ended: ").unwrap_or(error);
+    let (kept, kept_work) = crate::host_loss::streak_summary(conn, task.lane_id).await?;
     let reason = format!(
         "{LEASE_PAUSE_REASON}{endings} runs in a row ended because their lease ended before \
-         they finished; the last one's {last}. Check the host and any long-running step, then \
-         send the task a message to resume it, or cancel it"
+         they finished; the last one's {last}. {kept}. Check the host and any long-running \
+         step, then send the task a message to resume it, or cancel it"
     );
     let run: i64 = query_one(
         conn,
@@ -1464,7 +1467,19 @@ async fn pause_for_lease_endings(
     )
     .await?;
     let key = format!("lease-pause:{}:{run}", task.id.get());
-    let extra = json!({"lease_endings": endings, "lease_end_reason": error});
+    // The pause holds the task now; a resume should not wait out a backoff
+    // left by an earlier host loss (#953).
+    exec(
+        conn,
+        "UPDATE lanes SET backoff_until = NULL WHERE id = ?1",
+        params![task.lane_id.get()],
+    )
+    .await?;
+    let extra = json!({
+        "lease_endings": endings,
+        "lease_end_reason": error,
+        "kept_work": kept_work,
+    });
     if task.status == TaskStatus::Running {
         return pause_for_owner(conn, task, &reason, key, extra, now).await;
     }

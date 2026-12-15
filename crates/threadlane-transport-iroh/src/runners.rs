@@ -7,7 +7,9 @@ use serde_json::Value;
 use threadlane_core::{
     ids::{DecisionId, EventId, RunId, SessionId},
     link::{Begin, HubLink, HubMessage, LinkError, Perform, RunFailure},
-    model::{BackendKind, Event, JournalEntry, Lease, MachineReport, RunOutcome, Urgency},
+    model::{
+        BackendKind, Event, JournalEntry, KeptWork, Lease, MachineReport, RunOutcome, Urgency,
+    },
     skill_import::ImportOutcome,
     time::Timestamp,
     tools::ToolError,
@@ -88,6 +90,7 @@ wire! {
     Fail => fail(lease: Lease => ref, run: RunId, failure: RunFailure => ref) -> ();
     Release => release(lease: Lease => ref) -> ();
     Imported => skills_imported(id: String => ref, outcome: ImportOutcome => ref) -> ();
+    Kept => kept_work(lease: Lease => ref, run: RunId, lost: RunId, kept: KeptWork => ref) -> ();
 }
 
 impl Request {
@@ -443,6 +446,21 @@ impl HubLink for RemoteRunnerLink {
         self.call(Request::Imported {
             id: id.into(),
             outcome: outcome.clone(),
+        })
+        .await?
+    }
+    async fn kept_work(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        lost: RunId,
+        kept: &KeptWork,
+    ) -> Result<(), LinkError> {
+        self.call(Request::Kept {
+            lease: *lease,
+            run,
+            lost,
+            kept: kept.clone(),
         })
         .await?
     }
