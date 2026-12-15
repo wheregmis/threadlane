@@ -57,6 +57,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0049_version_retention.sql"),
     include_str!("../migrations/0050_run_failure_category.sql"),
     include_str!("../migrations/0051_memory_file_publisher.sql"),
+    include_str!("../migrations/0052_run_kept_work.sql"),
 ];
 
 /// The schema version this build expects.

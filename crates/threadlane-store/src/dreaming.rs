@@ -721,13 +721,19 @@ impl HubDb {
         task: i64,
     ) -> StoreResult<Vec<Json>> {
         query_all(&self.db.reader()?, &format!("SELECT r.id,r.status,r.error,r.ended_at,
-            (SELECT name FROM agents WHERE id=r.agent_id),r.failure_category,r.retry_safe FROM runs r JOIN tasks t ON t.lane_id=r.lane_id
+            (SELECT name FROM agents WHERE id=r.agent_id),r.failure_category,r.retry_safe,r.kept_work FROM runs r JOIN tasks t ON t.lane_id=r.lane_id
             WHERE t.project_id=?1 AND t.id=?2 AND {UNFINISHED} ORDER BY r.id DESC"),
             params![project.get(),task], |row|{
                 let c=Cols(row);
                 let status = c.text(1)?;
                 let mut run = json!({"run_id":c.i64(0)?,"status":status,"agent":c.opt_text(4)?,"ended_at":c.opt_ts(3)?});
                 put_end_reason(&mut run, &status, c.opt_text(2)?.as_deref(), (c.opt_text(5)?, c.opt_i64(6)?));
+                // What the next run on the lost host kept of it (#953).
+                if let Some(kept) = c.opt_text(7)?.and_then(|text| {
+                    serde_json::from_str::<threadlane_core::model::KeptWork>(&text).ok()
+                }) {
+                    run["kept_work"] = json!(kept.describe());
+                }
                 Ok(run)
             }).await
     }

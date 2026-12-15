@@ -69,6 +69,7 @@ pub fn assignment(run: i64) -> RunAssignment {
         review: None,
         pr_review: None,
         start_patches: Vec::new(),
+        lost_run: None,
         events: vec![EventId(1000 + run)],
         perform: Vec::new(),
         backend: BackendKind::Claude,

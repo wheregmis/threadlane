@@ -27,7 +27,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use threadlane_core::codex_policy::{RULES_FILE, is_generated_rules};
 use threadlane_core::ids::{RepositoryId, TaskId};
-use threadlane_core::model::Repository;
+use threadlane_core::model::{KeptCommit, KeptWork, Repository};
 use threadlane_core::workspace::{
     DiffFileStat, DiffPreview, MAX_START_PATCH, MergeCheck, PublishPreview, ReviewCheckout,
     ReviewRevision, SavedRemoval, SetupFailure, StartPatch, WorkspaceCounts, WorkspaceError,
@@ -419,13 +419,17 @@ impl GitWorkspaces {
         Ok(files)
     }
 
+    /// Commits each set-up worktree's uncommitted work, and returns what it
+    /// committed: one commit per repository, and how many untracked files a
+    /// tracked-only checkpoint left.
     async fn checkpoint_all(
         &self,
         task: TaskId,
         repositories: &[Repository],
         message: &str,
         untracked: bool,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<KeptWork, WorkspaceError> {
+        let mut kept = KeptWork::default();
         for repository in repositories {
             check(repository)?;
             let _repo = self.lock_repository(repository.id).await;
@@ -445,6 +449,14 @@ impl GitWorkspaces {
                     return Err(error);
                 }
             };
+            if !committed.is_empty() {
+                let head = git(Some(&path), ["rev-parse", "HEAD"]).await?;
+                kept.commits.push(KeptCommit {
+                    repository: repository.name.clone(),
+                    commit: head.trim().to_owned(),
+                    files: u32::try_from(committed.len()).unwrap_or(u32::MAX),
+                });
+            }
             if untracked {
                 continue;
             }
@@ -454,6 +466,9 @@ impl GitWorkspaces {
                 .lines()
                 .filter(|file| !generated || *file != RULES_FILE)
                 .collect();
+            kept.untracked = kept
+                .untracked
+                .saturating_add(u32::try_from(left.len()).unwrap_or(u32::MAX));
             if committed.is_empty() && left.is_empty() {
                 continue;
             }
@@ -462,7 +477,7 @@ impl GitWorkspaces {
                 WorkspaceError(format!("could not save the checkpoint note: {error}"))
             })?;
         }
-        Ok(())
+        Ok(kept)
     }
 
     /// What the last unfinished run's checkpoint did, for the next run.
@@ -1086,7 +1101,9 @@ impl Workspaces for GitWorkspaces {
         repositories: &[Repository],
         message: &str,
     ) -> Result<(), WorkspaceError> {
-        self.checkpoint_all(task, repositories, message, true).await
+        self.checkpoint_all(task, repositories, message, true)
+            .await
+            .map(drop)
     }
 
     async fn checkpoint_tracked(
@@ -1095,6 +1112,17 @@ impl Workspaces for GitWorkspaces {
         repositories: &[Repository],
         message: &str,
     ) -> Result<(), WorkspaceError> {
+        self.checkpoint_all(task, repositories, message, false)
+            .await
+            .map(drop)
+    }
+
+    async fn keep_lost_work(
+        &self,
+        task: TaskId,
+        repositories: &[Repository],
+        message: &str,
+    ) -> Result<KeptWork, WorkspaceError> {
         self.checkpoint_all(task, repositories, message, false)
             .await
     }

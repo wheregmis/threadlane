@@ -6,7 +6,8 @@ use threadlane_core::client::{ConversationEntry, RunStep, TaskDetail, TaskSummar
 use threadlane_core::ids::{DecisionId, TaskId};
 use threadlane_core::link::MERGE_CHECKS;
 use threadlane_core::model::{
-    DecisionKind, DecisionStatus, RunOutcome, RunStatus, Task, TaskOrigin, TaskStatus,
+    DecisionKind, DecisionStatus, FailureCategory, RunOutcome, RunStatus, Task, TaskOrigin,
+    TaskStatus,
 };
 use threadlane_core::time::Timestamp;
 use threadlane_core::workspace::{DiffPreview, MergeCheck};
@@ -876,9 +877,13 @@ pub fn task_header(detail: &TaskDetail, when: &When) -> TaskHeader {
     } else {
         detail.runs.last()
     };
+    let host_lost = (!detail.stopped)
+        .then(|| host_loss_status(detail, when))
+        .flatten();
     let status = match (detail.stopped, running) {
         (true, true) => "Stopping",
         (true, false) => "Stopped",
+        _ if host_lost.is_some() => "Host lost",
         _ => status_label(summary.task.status, summary.task.waiting_reason.as_deref()),
     };
     let machine = run
@@ -915,6 +920,9 @@ pub fn task_header(detail: &TaskDetail, when: &When) -> TaskHeader {
                 duration(end.saturating_since(start))
             ));
         }
+    }
+    if let Some(host_lost) = &host_lost {
+        meta.push_str(&format!(" · host {host_lost}"));
     }
     let latest = running.then(|| {
         let step = summary.latest_step.as_ref();
@@ -1486,12 +1494,16 @@ pub fn chips(detail: &TaskDetail, when: &When) -> Vec<String> {
     chips.extend(detail.repositories.iter().cloned());
     chips.push(detail.branch.clone());
     chips.push(origin(detail));
+    let host_lost = host_loss_status(detail, when);
     let status = if detail.stopped {
         if task.status == TaskStatus::Running {
             "Stopping"
         } else {
             "Stopped"
         }
+    } else if let Some(host_lost) = &host_lost {
+        chips.push(format!("Host {host_lost}"));
+        return chips;
     } else {
         status_label(task.status, task.waiting_reason.as_deref())
     };
@@ -1500,6 +1512,40 @@ pub fn chips(detail: &TaskDetail, when: &When) -> Vec<String> {
         |elapsed| format!("{status} · {elapsed}"),
     ));
     chips
+}
+
+/// Why a task waits to run again when its last run's host was lost
+/// (#953), such as "lost 3 times in a row · retrying at 14:05", to follow
+/// "Host" or "host"; `None` otherwise, including while a run is active.
+#[must_use]
+pub fn host_loss_status(detail: &TaskDetail, when: &When) -> Option<String> {
+    let task = &detail.summary.task;
+    let waiting = task.status == TaskStatus::Queued
+        || (task.status == TaskStatus::InReview && detail.summary.running_since.is_none());
+    if !waiting {
+        return None;
+    }
+    let lost = |row: &threadlane_core::client::RunSummary| {
+        row.run.status == RunStatus::Abandoned
+            && row
+                .run
+                .failure
+                .is_some_and(|class| class.category == FailureCategory::HostLost)
+    };
+    let streak = detail.runs.iter().rev().take_while(|row| lost(row)).count();
+    if streak == 0 {
+        return None;
+    }
+    let mut text = if streak == 1 {
+        "lost".to_owned()
+    } else {
+        format!("lost {streak} times in a row")
+    };
+    match detail.retry_after {
+        Some(at) if at > when.now => text.push_str(&format!(" · retrying at {}", when.time(at))),
+        _ => text.push_str(" · retrying"),
+    }
+    Some(text)
 }
 
 fn origin(detail: &TaskDetail) -> String {
@@ -1807,6 +1853,25 @@ fn task_moments(
                             "failed{cause}: {}",
                             run_summary.error.as_deref().unwrap_or("no reason given")
                         )
+                    }
+                    // Its host went away, not the work (#953): say what
+                    // was kept, or where the work waits.
+                    (RunStatus::Abandoned, _)
+                        if run_summary
+                            .failure
+                            .is_none_or(|class| class.category == FailureCategory::HostLost) =>
+                    {
+                        let kept = run.kept_work.as_ref().map_or_else(
+                            || {
+                                format!(
+                                    "any uncommitted work stays on {} until the next run there \
+                                     commits it",
+                                    run.machine
+                                )
+                            },
+                            threadlane_core::model::KeptWork::describe,
+                        );
+                        format!("lost its host before it finished; {kept}")
                     }
                     _ => "was abandoned when its machine was lost".to_owned(),
                 };

@@ -9,7 +9,7 @@ use threadlane_core::codex_policy::{RULE_SUFFIX, RULES_FILE};
 use threadlane_core::forge::{ApprovedBranch, Forge};
 use threadlane_core::ids::{ProjectId, RepositoryId, RunId, TaskId};
 use threadlane_core::link::{PROGRESS_WRITTEN, PullRequestReview, RunFailure, RunReview};
-use threadlane_core::model::{LaneKind, Repository};
+use threadlane_core::model::{KeptCommit, KeptWork, LaneKind, Repository};
 use threadlane_core::workspace::{
     ReviewCheckout, ReviewRevision, SavedRemoval, WorkspaceRemoval, Workspaces, task_branch,
 };
@@ -281,6 +281,135 @@ async fn an_unfinished_run_commits_tracked_changes_and_leaves_scratch_files_out(
         git(&path, &["status", "--porcelain"]),
         "?? scratch.sh\n",
         "the scratch file stays in the worktree, uncommitted"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_runs_tracked_work_is_kept_with_its_commit_and_scratch_left_counted() {
+    let s = setup();
+    let repositories = std::slice::from_ref(&s.repository);
+    let path = s.prepare(T1).await;
+    let clean = s
+        .workspaces
+        .keep_lost_work(T1, repositories, "Nothing")
+        .await
+        .expect("keep");
+    assert_eq!(clean, KeptWork::default(), "a clean worktree keeps nothing");
+
+    std::fs::write(path.join("README.md"), "# app, half done\n").unwrap();
+    std::fs::write(path.join("scratch.sh"), "sleep 600").unwrap();
+    let kept = s
+        .workspaces
+        .keep_lost_work(T1, repositories, "Kept from run 7")
+        .await
+        .expect("keep");
+    let head = git(&path, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_eq!(
+        kept.commits,
+        vec![KeptCommit {
+            repository: "app".into(),
+            commit: head,
+            files: 1,
+        }]
+    );
+    assert_eq!(kept.untracked, 1);
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%s"]).trim(),
+        "Kept from run 7"
+    );
+    assert_eq!(git(&path, &["status", "--porcelain"]), "?? scratch.sh\n");
+    assert!(
+        s.workspaces
+            .checkpoint_notes(T1, repositories)
+            .await
+            .contains("committed changes to tracked files: README.md"),
+        "the next session is told, as after any unfinished run"
+    );
+}
+
+#[tokio::test]
+async fn a_run_after_a_host_loss_commits_the_lost_work_before_it_starts_and_reports_it() {
+    let h = Harness::new();
+    let s = setup();
+    let root = h.config.lanes_dir.parent().unwrap().join("workspaces");
+    let workspaces = GitWorkspaces::new(root);
+    let repositories = std::slice::from_ref(&s.repository);
+    let path = workspaces.prepare(T1, repositories).await.expect("prepare")[0].clone();
+    // The lost run's host went away mid-edit: nothing was committed.
+    std::fs::write(path.join("README.md"), "# app, half done\n").unwrap();
+
+    let mut assignment = assignment(12);
+    assignment.lane_kind = LaneKind::Task;
+    assignment.task_id = Some(T1);
+    assignment.repositories = vec![s.repository.clone()];
+    assignment.lost_run = Some(RunId(11));
+    h.link.grant(lease(LANE));
+    h.link.push_begin(Ok(run(assignment)));
+    h.link.push_tool(Ok(json!({PROGRESS_WRITTEN: true})));
+    h.backend.scripted.push(
+        Script::new()
+            .call("progress", "memory_create", json!({}))
+            .finish("Resumed"),
+    );
+    h.runner.work_once().await.unwrap();
+
+    let message = "Threadlane: work of T-0001 kept from run 11, whose host was lost";
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%s"]).trim(),
+        message,
+        "committed on the task branch before the backend ran"
+    );
+    let kept: Vec<_> = h
+        .link
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Kept { run, lost, kept } => Some((run, lost, kept)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "reported once");
+    let (run_id, lost, kept) = &kept[0];
+    assert_eq!((*run_id, *lost), (RunId(12), RunId(11)));
+    assert_eq!(kept.commits.len(), 1);
+    assert_eq!(kept.commits[0].repository, "app");
+    assert_eq!(kept.commits[0].files, 1);
+    let prompt = &h.backend.scripted.received()[0].prompt;
+    assert!(
+        prompt.contains("committed changes to tracked files: README.md"),
+        "the session is told what was kept: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_with_no_lost_run_reports_nothing() {
+    let h = Harness::new();
+    let s = setup();
+    let root = h.config.lanes_dir.parent().unwrap().join("workspaces");
+    let workspaces = GitWorkspaces::new(root);
+    workspaces
+        .prepare(T1, std::slice::from_ref(&s.repository))
+        .await
+        .expect("prepare");
+    let mut assignment = assignment(12);
+    assignment.lane_kind = LaneKind::Task;
+    assignment.task_id = Some(T1);
+    assignment.repositories = vec![s.repository.clone()];
+    h.link.grant(lease(LANE));
+    h.link.push_begin(Ok(run(assignment)));
+    h.link.push_tool(Ok(json!({PROGRESS_WRITTEN: true})));
+    h.backend.scripted.push(
+        Script::new()
+            .call("progress", "memory_create", json!({}))
+            .finish("Done"),
+    );
+    h.runner.work_once().await.unwrap();
+    assert!(
+        !h.link
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Kept { .. })),
+        "only a run after a host loss reports"
     );
 }
 

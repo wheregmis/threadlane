@@ -743,6 +743,71 @@ pub struct JournalEntry {
     pub entry: Json,
 }
 
+/// What became of the uncommitted work of a run whose host was lost
+/// (#953). Its host may have been unreachable when the run ended, so the
+/// hub can save nothing then: the work stays in the task's worktree on that
+/// host, and the next run there commits it on the task branch before its
+/// backend starts. Only commit ids, repository names and counts, never file
+/// names or contents, so it can be shown to any agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KeptWork {
+    /// One checkpoint commit per repository that had uncommitted changes to
+    /// tracked files. Empty when the lost run left nothing to commit.
+    #[serde(default)]
+    pub commits: Vec<KeptCommit>,
+    /// Untracked files left in the worktrees, uncommitted: they may be
+    /// scratch, so they stay where they are for the task's next run.
+    #[serde(default)]
+    pub untracked: u32,
+    /// The run that committed it; set by the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_run: Option<RunId>,
+    /// When the hub was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<Timestamp>,
+}
+
+/// One checkpoint commit of [`KeptWork`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptCommit {
+    /// The repository's name.
+    pub repository: String,
+    /// The full commit id on the task branch.
+    pub commit: String,
+    /// How many files it changed.
+    pub files: u32,
+}
+
+impl KeptWork {
+    /// One line for people and agents, such as
+    /// "kept 3 files in threadlane@1a2b3c4 on the task branch".
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut text = if self.commits.is_empty() {
+            "no uncommitted changes to tracked files were left to keep".to_owned()
+        } else {
+            let commits: Vec<String> = self
+                .commits
+                .iter()
+                .map(|commit| {
+                    let short = commit.commit.get(..7).unwrap_or(&commit.commit);
+                    let files = if commit.files == 1 { "file" } else { "files" };
+                    format!("{} {files} in {}@{short}", commit.files, commit.repository)
+                })
+                .collect();
+            format!("kept {} on the task branch", commits.join(", "))
+        };
+        if self.untracked > 0 {
+            let files = if self.untracked == 1 { "file" } else { "files" };
+            text.push_str(&format!(
+                "; {} untracked {files} left uncommitted in the worktree",
+                self.untracked
+            ));
+        }
+        text
+    }
+}
+
 /// One run record (Plan.md §14.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {

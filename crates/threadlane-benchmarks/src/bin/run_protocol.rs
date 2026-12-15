@@ -43,6 +43,7 @@ fn main() {
         review: None,
         pr_review: None,
         start_patches: Vec::new(),
+        lost_run: None,
         events: (1..=32).map(EventId).collect(),
         perform: vec![],
         backend: BackendKind::Codex,

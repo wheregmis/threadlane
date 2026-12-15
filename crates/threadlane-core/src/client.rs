@@ -834,6 +834,10 @@ pub struct RunSummary {
     /// The finished run's reported usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RunUsage>,
+    /// For a run that ended because its host was lost: what the next run on
+    /// that host kept of its uncommitted work (#953). `None` until reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_work: Option<crate::model::KeptWork>,
 }
 
 /// Everything the task screen shows (Plan.md §11.1 "Task").
@@ -863,6 +867,10 @@ pub struct TaskDetail {
     /// Whether the task lane needs a new message or a resume before it can run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// When the task may run again after its host was lost several times in
+    /// a row (#953); `None` when no such backoff holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<Timestamp>,
 }
 
 /// A submitted revision and its committed review outcome, if available.

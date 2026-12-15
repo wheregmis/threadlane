@@ -474,6 +474,7 @@ impl Inner {
         }
         lane.check()?;
         self.link.check_running(&lane.lease()).await?;
+        self.keep_lost_work(lane, assignment).await;
         if assignment.review.is_some() && !assignment.perform.is_empty() {
             let message = "review runs cannot perform approved repository actions".to_owned();
             return self.fail(lane, run_id, RunFailure::Error { message }).await;
@@ -1355,6 +1356,40 @@ impl Inner {
             max_turns: assignment.max_turns,
             single_use: assignment.review.is_some(),
             stream_text: assignment.stream_reply,
+        }
+    }
+
+    /// Commits what the lane's last run left uncommitted when its host was
+    /// lost, on the task branch, and tells the hub what was kept (#953).
+    /// The lost run's host may have been unreachable when it ended, so its
+    /// work could only stay in the worktree here: this is the first moment
+    /// anything can save it. A failure only costs the report: the hub asks
+    /// again on the next run, and the session is told by the checkpoint note.
+    async fn keep_lost_work(&self, lane: &LaneState, assignment: &RunAssignment) {
+        let (Some(lost), Some(task), None) =
+            (assignment.lost_run, assignment.task_id, &assignment.review)
+        else {
+            return;
+        };
+        let message =
+            format!("Threadlane: work of {task} kept from run {lost}, whose host was lost");
+        let kept = match self
+            .workspaces
+            .keep_lost_work(task, &assignment.repositories, &message)
+            .await
+        {
+            Ok(kept) => kept,
+            Err(error) => {
+                warn!(run = %assignment.run_id, %lost, %error, "could not keep the lost run's work");
+                return;
+            }
+        };
+        if let Err(error) = self
+            .link
+            .kept_work(&lane.lease(), assignment.run_id, lost, &kept)
+            .await
+        {
+            warn!(run = %assignment.run_id, %lost, %error, "could not report the lost run's kept work");
         }
     }
 

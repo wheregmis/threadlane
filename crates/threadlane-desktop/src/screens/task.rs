@@ -2641,6 +2641,7 @@ mod tests {
             messages: Vec::new(),
             proposed_by: None,
             stopped: false,
+            retry_after: None,
         }
     }
 
@@ -2854,6 +2855,7 @@ mod tests {
                     output_tokens: Some(3_800),
                     cost_usd: Some(0.18),
                 }),
+                kept_work: None,
             });
         }
 

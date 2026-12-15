@@ -600,6 +600,15 @@ impl LocalLink {
         } else {
             None
         };
+        // The lane's last run lost its host: this run's runner commits what
+        // it left before the backend starts, and reports it (#953).
+        let lost_run = match &task {
+            Some(_) if review.is_none() && pr_review.is_none() => db
+                .unreported_lost_run(lane.id, run.id)
+                .await
+                .map_err(link_error)?,
+            _ => None,
+        };
         let start_patches = match &task {
             Some(task) if review.is_none() && pr_review.is_none() => {
                 db.start_patches(task.id).await.map_err(link_error)?
@@ -658,6 +667,7 @@ impl LocalLink {
                 revisions: review.revisions.clone(),
             }),
             start_patches,
+            lost_run,
             events: events.iter().map(|event| event.id).collect(),
             perform,
             backend,
