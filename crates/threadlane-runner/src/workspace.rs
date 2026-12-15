@@ -480,6 +480,13 @@ impl GitWorkspaces {
         Ok(kept)
     }
 
+    /// The commits kept of a lost run's work that the hub has not been told
+    /// of yet (#953).
+    fn kept_marker(&self, task: TaskId, repository: &Repository) -> PathBuf {
+        self.task_dir(task)
+            .join(format!(".{}.kept", repository.name))
+    }
+
     /// What the last unfinished run's checkpoint did, for the next run.
     fn checkpoint_marker(&self, task: TaskId, repository: &Repository) -> PathBuf {
         self.task_dir(task)
@@ -1123,9 +1130,48 @@ impl Workspaces for GitWorkspaces {
         repositories: &[Repository],
         message: &str,
     ) -> Result<KeptWork, WorkspaceError> {
-        self.checkpoint_all(task, repositories, message, false)
-            .await
+        // One repository at a time, so one that fails keeps the others'
+        // commits, and each commit stays on disk until the hub has it.
+        let mut kept = KeptWork::default();
+        for repository in repositories {
+            let marker = self.kept_marker(task, repository);
+            let mut pending: Vec<KeptCommit> = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            match self
+                .checkpoint_all(task, std::slice::from_ref(repository), message, false)
+                .await
+            {
+                Ok(one) => {
+                    kept.untracked = kept.untracked.saturating_add(one.untracked);
+                    if !one.commits.is_empty() {
+                        pending.extend(one.commits);
+                        let text = serde_json::to_string(&pending).map_err(|error| {
+                            WorkspaceError(format!("could not save the kept work: {error}"))
+                        })?;
+                        std::fs::write(&marker, text).map_err(|error| {
+                            WorkspaceError(format!("could not save the kept work: {error}"))
+                        })?;
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    repository = %repository.name,
+                    "could not keep a lost run's work"
+                ),
+            }
+            kept.commits.extend(pending);
+        }
+        Ok(kept)
     }
+
+    async fn kept_work_reported(&self, task: TaskId, repositories: &[Repository]) {
+        for repository in repositories {
+            let _ = std::fs::remove_file(self.kept_marker(task, repository));
+        }
+    }
+
     async fn checkpoint_notes(&self, task: TaskId, repositories: &[Repository]) -> String {
         repositories
             .iter()
@@ -1506,7 +1552,7 @@ async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, Work
                     .iter()
                     .any(|repository| name == format!(".{repository}.{suffix}").as_str())
             };
-            if !is_dir && (marker("ready") || marker("checkpoint")) {
+            if !is_dir && (marker("ready") || marker("checkpoint") || marker("kept")) {
                 continue;
             }
             if index == 1 && name == ".reviews" && is_dir {

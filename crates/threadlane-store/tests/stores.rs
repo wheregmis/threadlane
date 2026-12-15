@@ -1966,6 +1966,120 @@ async fn a_lost_runs_kept_work_is_recorded_and_told_to_the_lead_once_per_streak(
 }
 
 #[tokio::test]
+async fn a_lost_run_waits_for_its_report_past_a_run_that_failed_but_not_past_a_commit() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "setup fails", vec![]))
+        .await
+        .unwrap();
+    let lane = created.lane_id;
+    let mut now = T0;
+    let (_, lost) = run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+
+    // The next run fails before it could keep anything, such as in setup.
+    let (lease, failed) = run_pending(&hub, lane, a, now).await;
+    hub.fail_run(&lease, failed.id, "could not set up", retry(true, 5), now)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    now = now + Duration::from_secs(60);
+    let (lease, next) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, next.id).await.unwrap(),
+        Some(lost.id),
+        "still asked about"
+    );
+    assert!(
+        hub.record_kept_work(&lease, next.id, lost.id, &KeptWork::default(), now)
+            .await
+            .unwrap()
+    );
+
+    // A committed run ends the wait: its own checkpoint kept the work.
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "more")
+    })
+    .await
+    .unwrap();
+    hub.commit_run(&lease, next.id, RunOutcome::Silent, None, None, now)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    let (_, unreported) = run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "again")
+    })
+    .await
+    .unwrap();
+    let (lease, after) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, after.id).await.unwrap(),
+        Some(unreported.id)
+    );
+    hub.insert_event(&NewEvent {
+        lane_id: lane,
+        ..message(&general, "once more")
+    })
+    .await
+    .unwrap();
+    hub.commit_run(&lease, after.id, RunOutcome::Silent, None, None, now)
+        .await
+        .unwrap();
+    hub.release_lease(&lease).await.unwrap();
+    let (_, last) = run_pending(&hub, lane, a, now).await;
+    assert_eq!(
+        hub.unreported_lost_run(lane, last.id).await.unwrap(),
+        None,
+        "a commit after the loss ends it"
+    );
+}
+
+#[tokio::test]
+async fn taking_over_an_expired_lease_holds_to_the_host_loss_backoff() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let agent = engineer(&hub, &general, 2).await;
+    let a = machine(&hub, "a").await;
+    let created = hub
+        .create_task(None, &new_task(&general, agent, "taken over", vec![]))
+        .await
+        .unwrap();
+    let lane = created.lane_id;
+    let mut now = T0;
+    run_pending(&hub, lane, a, now).await;
+    now = now + LEASE_TTL;
+    hub.expire_leases(now, LEASE_TTL).await.unwrap();
+    run_pending(&hub, lane, a, now).await;
+
+    // No sweep: the grant itself ends the second run, which backs off.
+    now = now + LEASE_TTL;
+    assert!(
+        hub.grant_lease(lane, a, now, LEASE_TTL)
+            .await
+            .unwrap()
+            .is_none(),
+        "the backoff holds"
+    );
+    assert!(hub.expire_leases(now, LEASE_TTL).await.unwrap().is_empty());
+    assert!(
+        hub.grant_lease(lane, a, now + Duration::from_secs(30), LEASE_TTL)
+            .await
+            .unwrap()
+            .is_some(),
+        "granted once it is over"
+    );
+}
+
+#[tokio::test]
 async fn a_pause_with_nothing_kept_says_what_a_lost_host_keeps() {
     let hub = hub().await;
     let general = hub.general_project().await.unwrap();

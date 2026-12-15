@@ -2328,6 +2328,16 @@ fn a_task_whose_host_keeps_going_away_shows_host_loss_and_what_was_kept() {
         ]
     );
 
+    // The task screen's waiting banner leads with it.
+    let (banner, label) = AppState::default()
+        .task_waiting_banner("work", &detail, &when)
+        .expect("a queued task waits");
+    assert_eq!(label, "Host lost");
+    assert!(
+        banner.starts_with("Host lost 2 times in a row · retrying at 01:05. "),
+        "{banner}"
+    );
+
     // Once the wait is over it just says it is retrying; a run that starts
     // or a stop replaces the state.
     detail.retry_after = None;

@@ -159,6 +159,29 @@ fn sanitized(kept: &KeptWork, by_run: RunId, now: Timestamp) -> KeptWork {
     }
 }
 
+/// The lane's latest run before `before` (or exactly `only`, when given)
+/// that ended because its host was lost, has no report yet, and no run has
+/// committed since. Runs that failed in between, such as one whose workspace
+/// could not be set up, leave it waiting for its report (#953).
+async fn lost_since_commit(
+    conn: &Connection,
+    lane_id: LaneId,
+    before: RunId,
+    only: Option<RunId>,
+) -> StoreResult<Option<RunId>> {
+    query_opt(
+        conn,
+        "SELECT id FROM runs WHERE lane_id = ?1 AND id < ?2 AND (?3 IS NULL OR id = ?3)
+             AND status = 'abandoned' AND error LIKE 'lease ended%' AND kept_work IS NULL
+             AND id > COALESCE((SELECT MAX(id) FROM runs
+                 WHERE lane_id = ?1 AND id < ?2 AND status = 'committed'), 0)
+         ORDER BY id DESC LIMIT 1",
+        params![lane_id.get(), before.get(), only.map(RunId::get)],
+        |row| Cols(row).id::<RunId>(0),
+    )
+    .await
+}
+
 impl HubDb {
     /// The lane's run before `before` when it ended because its host was
     /// lost and nobody has reported what it left: the run a new assignment
@@ -168,19 +191,7 @@ impl HubDb {
         lane_id: LaneId,
         before: RunId,
     ) -> StoreResult<Option<RunId>> {
-        let previous = query_opt(
-            &self.db.reader()?,
-            "SELECT id, status = 'abandoned' AND COALESCE(error LIKE 'lease ended%', 0)
-                 AND kept_work IS NULL
-             FROM runs WHERE lane_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1",
-            params![lane_id.get(), before.get()],
-            |row| {
-                let c = Cols(row);
-                Ok((c.id::<RunId>(0)?, c.bool(1)?))
-            },
-        )
-        .await?;
-        Ok(previous.and_then(|(run, lost)| lost.then_some(run)))
+        lost_since_commit(&self.db.reader()?, lane_id, before, None).await
     }
 
     /// Records what `run`, active on the lease, kept of the work `lost_run`
@@ -212,11 +223,15 @@ impl HubDb {
                 lease.lane_id
             )));
         }
-        let streak = streak(conn, lease.lane_id, Some(run)).await?;
-        let Some((_, None)) = streak.iter().find(|(id, _)| *id == lost_run) else {
+        if lost_since_commit(conn, lease.lane_id, run, Some(lost_run))
+            .await?
+            .is_none()
+        {
             tx.rollback().await?;
             return Ok(false);
-        };
+        }
+        // The streak of host losses that ends with the lost run.
+        let streak = streak(conn, lease.lane_id, Some(RunId::from(lost_run.get() + 1))).await?;
         let kept = sanitized(kept, run, now);
         let text = serde_json::to_string(&kept)
             .map_err(|error| StoreError::Invalid(format!("kept work: {error}")))?;

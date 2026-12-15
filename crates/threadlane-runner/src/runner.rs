@@ -1363,8 +1363,9 @@ impl Inner {
     /// lost, on the task branch, and tells the hub what was kept (#953).
     /// The lost run's host may have been unreachable when it ended, so its
     /// work could only stay in the worktree here: this is the first moment
-    /// anything can save it. A failure only costs the report: the hub asks
-    /// again on the next run, and the session is told by the checkpoint note.
+    /// anything can save it. A report that does not arrive loses nothing:
+    /// its commits stay saved until the hub has them, and it asks again on
+    /// the next run.
     async fn keep_lost_work(&self, lane: &LaneState, assignment: &RunAssignment) {
         let (Some(lost), Some(task), None) =
             (assignment.lost_run, assignment.task_id, &assignment.review)
@@ -1384,12 +1385,20 @@ impl Inner {
                 return;
             }
         };
-        if let Err(error) = self
+        match self
             .link
             .kept_work(&lane.lease(), assignment.run_id, lost, &kept)
             .await
         {
-            warn!(run = %assignment.run_id, %lost, %error, "could not report the lost run's kept work");
+            Ok(()) => {
+                self.workspaces
+                    .kept_work_reported(task, &assignment.repositories)
+                    .await;
+            }
+            // Its commits stay saved: the hub asks again on the next run.
+            Err(error) => {
+                warn!(run = %assignment.run_id, %lost, %error, "could not report the lost run's kept work");
+            }
         }
     }
 

@@ -1045,9 +1045,17 @@ impl HubDb {
         if lane.lease_owner.is_some() {
             // Taking over an expired lease ends the previous holder's run.
             reclaim_lane(tx.conn(), lane_id, LeaseEnd::Expired { ttl }, now).await?;
-            // Ending that run can pause the task for the owner (#792). The
-            // pause must hold, so no new lease is granted with it.
-            if paused_after_reclaim(tx.conn(), lane_id).await? {
+            // Ending that run can pause the task for the owner (#792), or
+            // back its lane off after repeated host losses (#953). Either
+            // must hold, so no new lease is granted with it.
+            let backed_off = query_one(
+                tx.conn(),
+                "SELECT COALESCE(backoff_until > ?2, 0) FROM lanes WHERE id = ?1",
+                params![lane_id.get(), now.as_millis()],
+                |row| Cols(row).bool(0),
+            )
+            .await?;
+            if backed_off || paused_after_reclaim(tx.conn(), lane_id).await? {
                 exec(
                     tx.conn(),
                     "UPDATE lanes SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?1",

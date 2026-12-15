@@ -328,6 +328,43 @@ async fn a_lost_runs_tracked_work_is_kept_with_its_commit_and_scratch_left_count
 }
 
 #[tokio::test]
+async fn kept_work_is_given_again_until_reported_and_one_failing_repository_keeps_the_others() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    let broken = Repository {
+        id: RepositoryId(5),
+        name: "broken".into(),
+        default_branch: "no..such".into(),
+        ..s.repository.clone()
+    };
+    let repositories = [broken, s.repository.clone()];
+    std::fs::write(path.join("README.md"), "# app, half done\n").unwrap();
+    let kept = s
+        .workspaces
+        .keep_lost_work(T1, &repositories, "Kept")
+        .await
+        .expect("the failing repository does not fail the rest");
+    assert_eq!(kept.commits.len(), 1, "{kept:?}");
+    assert_eq!(kept.commits[0].repository, "app");
+
+    // The report did not arrive: the next run gives the same commit again,
+    // though the worktree is clean now.
+    let again = s
+        .workspaces
+        .keep_lost_work(T1, &repositories, "Kept")
+        .await
+        .unwrap();
+    assert_eq!(again.commits, kept.commits);
+    s.workspaces.kept_work_reported(T1, &repositories).await;
+    let reported = s
+        .workspaces
+        .keep_lost_work(T1, &repositories, "Kept")
+        .await
+        .unwrap();
+    assert!(reported.commits.is_empty(), "{reported:?}");
+}
+
+#[tokio::test]
 async fn a_run_after_a_host_loss_commits_the_lost_work_before_it_starts_and_reports_it() {
     let h = Harness::new();
     let s = setup();

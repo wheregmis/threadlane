@@ -286,6 +286,13 @@ pub trait Workspaces: Send + Sync + fmt::Debug {
         Ok(crate::model::KeptWork::default())
     }
 
+    /// Forgets the commits [`Self::keep_lost_work`] returned, once the hub
+    /// has recorded them. Until then each call returns them again, so a
+    /// report that failed to arrive is sent with the next one.
+    async fn kept_work_reported(&self, task: TaskId, repositories: &[Repository]) {
+        let _ = (task, repositories);
+    }
+
     /// Returns what [`Self::checkpoint_tracked`] committed and left out for
     /// each repository, to tell the task's next run.
     async fn checkpoint_notes(&self, task: TaskId, repositories: &[Repository]) -> String;

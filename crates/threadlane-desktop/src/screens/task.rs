@@ -1280,13 +1280,14 @@ impl Desktop {
             });
         }
 
-        if let Some(why) = self.state.waiting_task(space, summary).filter(|_| {
-            pending_decisions.is_empty() || summary.task.status != TaskStatus::WaitingOnYou
-        }) {
-            let status = Status::task(status_label(
-                summary.task.status,
-                summary.task.waiting_reason.as_deref(),
-            ));
+        if let Some((why, label)) =
+            self.state
+                .task_waiting_banner(space, detail, when)
+                .filter(|_| {
+                    pending_decisions.is_empty() || summary.task.status != TaskStatus::WaitingOnYou
+                })
+        {
+            let status = Status::task(label);
             keys.push(TaskRowKey::WaitingBanner(why.clone()));
             rows.push(TaskRow::WaitingBanner(why, status));
         }

@@ -574,6 +574,30 @@ impl AppState {
         }
     }
 
+    /// The task screen's waiting banner: why the task waits, led by its
+    /// host loss (#953) when its last runs lost their host, and the badge
+    /// label to show with it.
+    #[must_use]
+    pub fn task_waiting_banner(
+        &self,
+        space: &str,
+        detail: &TaskDetail,
+        when: &When,
+    ) -> Option<(String, &'static str)> {
+        let summary = &detail.summary;
+        let why = self.waiting_task(space, summary)?;
+        let host_lost = (!detail.stopped)
+            .then(|| host_loss_status(detail, when))
+            .flatten();
+        Some(match host_lost {
+            Some(lost) => (format!("Host {lost}. {why}"), "Host lost"),
+            None => (
+                why,
+                status_label(summary.task.status, summary.task.waiting_reason.as_deref()),
+            ),
+        })
+    }
+
     /// The same waiting reason on the board and task page.
     #[must_use]
     pub fn waiting_task(&self, space: &str, summary: &TaskSummary) -> Option<String> {
