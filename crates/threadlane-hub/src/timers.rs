@@ -948,39 +948,42 @@ impl HubCore {
             let watch = match (&timer.watch_pr, next, inner.github.as_deref()) {
                 (Some(watch), Some(next), Some(github)) => {
                     let read = crate::pr_watch::read(github, watch).await;
-                    if let Ok(snapshot) = &read
-                        && inner.db.handled_pr_snapshot(timer.id).await?.as_ref() == Some(snapshot)
-                    {
+                    let note = crate::pr_watch::note(watch, &read);
+                    if read.is_ok() {
                         match inner
                             .db
-                            .skip_unchanged_routine(
-                                timer.id,
-                                timer.due_at,
-                                next,
-                                now,
-                                crate::pr_watch::note(watch, &read),
-                            )
+                            .skip_unchanged_routine(timer.id, timer.due_at, next, now, watch, &note)
                             .await
                         {
-                            Ok(())
+                            Ok(false) => {}
+                            Ok(true)
                             | Err(
                                 StoreError::Conflict(_)
                                 | StoreError::NotFound { kind: "timer", .. },
-                            ) => {}
+                            ) => {
+                                inner.hook.reach(scheduler::AFTER_FIRE)?;
+                                continue;
+                            }
                             Err(error) => return Err(error.into()),
                         }
-                        inner.hook.reach(scheduler::AFTER_FIRE)?;
-                        continue;
                     }
-                    Some(crate::pr_watch::note(watch, &read))
+                    Some(note)
                 }
                 _ => None,
             };
-            match inner.db.fire(timer.id, timer.due_at, next, now).await {
-                Ok(Inserted::New(event)) => {
-                    if let Some(watch) = &watch {
-                        inner.db.note_pr_watch(event, watch).await?;
-                    }
+            match inner
+                .db
+                .fire_checked(
+                    timer.id,
+                    timer.due_at,
+                    next,
+                    now,
+                    timer.watch_pr.as_deref(),
+                    watch.as_ref(),
+                )
+                .await
+            {
+                Ok(Inserted::New(_)) => {
                     lanes.insert(timer.lane_id);
                 }
                 Ok(Inserted::Duplicate(_)) => {}

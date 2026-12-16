@@ -10,6 +10,7 @@ use serde_json::{Value as Json, json};
 use threadlane_core::client::{
     ApiError, DecisionRequest, OverviewReply, OverviewRequest, TimerReply, TimerRequest,
 };
+use threadlane_core::github::GithubSource;
 use threadlane_core::ids::{AgentId, DecisionId};
 use threadlane_core::link::{Begin, HubLink, Perform, RunAssignment};
 use threadlane_core::model::{
@@ -1642,6 +1643,137 @@ fn pull(head: &str, checks: &[(&str, Option<&str>)]) -> threadlane_core::github:
     }
 }
 
+#[derive(Debug, Default)]
+struct PausedWatchGithub {
+    fake: threadlane_testkit::fakes::FakeGithub,
+    pause_next_read: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl GithubSource for PausedWatchGithub {
+    async fn notifications(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<threadlane_core::github::Feed, threadlane_core::github::GithubError> {
+        self.fake.notifications(cursor).await
+    }
+
+    async fn pull_request(
+        &self,
+        target: &threadlane_core::github::PullTarget,
+        since: Option<&str>,
+    ) -> Result<Vec<threadlane_core::github::GithubItem>, threadlane_core::github::GithubError>
+    {
+        self.fake.pull_request(target, since).await
+    }
+
+    async fn pull_request_state(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> Result<threadlane_core::github::PullRequestState, threadlane_core::github::GithubError>
+    {
+        self.fake.pull_request_state(repository, number).await
+    }
+
+    async fn read(&self, path: &str) -> Result<Option<Json>, threadlane_core::github::GithubError> {
+        if self
+            .pause_next_read
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        self.fake.read(path).await
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_pull_request_read_cannot_skip_or_label_a_retargeted_occurrence() {
+    for remove_watch in [false, true] {
+        let github = Arc::new(PausedWatchGithub::default());
+        let plain = TestHub::start().await;
+        let core = plain.core.clone().with_github(github.clone());
+        let hub = TestHub::around(core, plain.clock.clone()).await;
+        hub.hello().await;
+        hub.dreaming_off(None).await;
+        let routine = your_routine(
+            &hub,
+            Recurrence {
+                rule: Rule::Interval { minutes: 15 },
+                zone: "UTC".into(),
+            },
+        )
+        .await;
+        let old_watch = "acme/api#7".parse().unwrap();
+        let new_watch = (!remove_watch).then(|| "other/api#8".parse().unwrap());
+        hub.db
+            .set_routine_pr_watch(routine.id, Some(&old_watch))
+            .await
+            .unwrap();
+        for (repo, number) in [("acme/api", 7), ("other/api", 8)] {
+            github
+                .fake
+                .set_pull_request(repo, number, Ok(pull("same-head", &[])));
+            github.fake.set_read(
+                &format!("repos/{repo}/pulls/{number}/reviews?per_page=100"),
+                json!([]),
+            );
+        }
+        hub.clock.set(routine.due_at);
+        assert_eq!(hub.core.schedule_once().await.unwrap(), 1);
+        let (lease, run) = begin(&*hub.link).await;
+        hub.link.complete(&lease, run.run_id, None).await.unwrap();
+        hub.link.release(&lease).await.unwrap();
+
+        if remove_watch {
+            // Exercise the fire path as well as the unchanged-skip path.
+            github
+                .fake
+                .set_pull_request("acme/api", 7, Ok(pull("new-head", &[])));
+        }
+        let interval = Duration::from_secs(15 * 60);
+        let due = routine.due_at + interval;
+        hub.clock.set(due);
+        github
+            .pause_next_read
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let core = hub.core.clone();
+        let delayed = tokio::spawn(async move { core.schedule_once().await });
+        tokio::time::timeout(Duration::from_secs(5), github.entered.notified())
+            .await
+            .expect("scheduler reached the paused GitHub read");
+        hub.db
+            .set_routine_pr_watch(routine.id, new_watch.as_ref())
+            .await
+            .unwrap();
+        github.resume.notify_one();
+        assert_eq!(delayed.await.unwrap().unwrap(), 0);
+        assert_eq!(hub.db.timer(routine.id).await.unwrap().unwrap().due_at, due);
+        assert_eq!(timer_events(&hub).await.len(), 1);
+
+        assert_eq!(hub.core.schedule_once().await.unwrap(), 1);
+        let pending = hub.db.pending_events(routine.lane_id).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        if remove_watch {
+            assert!(pending[0].payload.get("pr_watch").is_none());
+        } else {
+            assert_eq!(pending[0].payload["pr_watch"]["repository"], "other/api");
+            assert_eq!(pending[0].payload["pr_watch"]["number"], 8);
+            let (lease, run) = begin(&*hub.link).await;
+            hub.link.complete(&lease, run.run_id, None).await.unwrap();
+            hub.link.release(&lease).await.unwrap();
+            hub.clock.set(due + interval);
+            assert_eq!(hub.core.schedule_once().await.unwrap(), 0);
+            let receipt = timer_events(&hub).await.pop().unwrap();
+            assert_eq!(receipt.status, EventStatus::Skipped);
+            assert_eq!(receipt.payload["pr_watch"]["repository"], "other/api");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_watched_pull_request_that_did_not_change_since_a_handled_run_wakes_nothing() {
     let github = threadlane_testkit::fakes::FakeGithub::default();
@@ -1696,14 +1828,6 @@ async fn a_watched_pull_request_that_did_not_change_since_a_handled_run_wakes_no
     // Not handled yet: the same pull request wakes again.
     assert_eq!(occur(&hub).await, 1, "an unhandled check is not unchanged");
     handle(&hub).await;
-    assert!(
-        hub.db
-            .handled_pr_snapshot(routine.id)
-            .await
-            .unwrap()
-            .is_some()
-    );
-
     // Handled and unchanged: logged, no run, nothing pending.
     assert_eq!(
         occur(&hub).await,
