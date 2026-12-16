@@ -1469,8 +1469,8 @@ async fn an_ended_tasks_worktrees_go_only_once_nothing_in_them_would_be_lost() {
     }
 }
 
-/// Dependencies, caches and tool state left in an ended task's checkouts do
-/// not keep its worktrees on disk, while real work beside them still does.
+/// Git-ignored caches and verified Finder metadata don't keep an ended
+/// task's checkouts on disk, but user files inside or beside them do.
 #[tokio::test]
 async fn tool_clutter_does_not_keep_an_ended_tasks_worktrees() {
     let s = setup();
@@ -1479,6 +1479,11 @@ async fn tool_clutter_does_not_keep_an_ended_tasks_worktrees() {
     let task_dir = path.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(path.join("web")).unwrap();
     std::fs::write(path.join("web/index.js"), "finished").unwrap();
+    std::fs::write(
+        path.join(".gitignore"),
+        "node_modules/\n.tokensave/\n/target/*\n!/target/notes.md\n",
+    )
+    .unwrap();
     s.push(&path, T1);
     let commit = git(&path, &["rev-parse", "HEAD"]).trim().to_owned();
     let review = s
@@ -1502,7 +1507,54 @@ async fn tool_clutter_does_not_keep_an_ended_tasks_worktrees() {
         std::fs::write(dir.join(".tokensave/state.json"), "{}").unwrap();
         std::fs::create_dir_all(dir.join("web/node_modules")).unwrap();
         std::fs::write(dir.join("web/node_modules/a.js"), "x").unwrap();
-        std::fs::write(dir.join(".DS_Store"), "x").unwrap();
+        std::fs::write(dir.join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+    }
+
+    for dir in [&path, &review] {
+        for name in ["target", "venv"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "unsaved notes").unwrap();
+            let reason = s
+                .workspaces
+                .remove_finished(T1, repositories)
+                .await
+                .unwrap()
+                .expect("a cache-named regular file keeps both worktrees");
+            assert!(reason.contains("uncommitted"), "{reason}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "unsaved notes");
+            assert!(path.exists() && review.exists());
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        let target = dir.join("target");
+        std::fs::create_dir_all(target.join("generated")).unwrap();
+        std::fs::write(target.join("generated/object"), "cached").unwrap();
+        let note = target.join("notes.md");
+        std::fs::write(&note, "keep this").unwrap();
+        assert!(
+            s.workspaces
+                .remove_finished(T1, repositories)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep this");
+        std::fs::remove_file(&note).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("venv");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                s.workspaces
+                    .remove_finished(T1, repositories)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+            std::fs::remove_file(&link).unwrap();
+        }
     }
 
     std::fs::write(review.join("notes.txt"), "a reviewer's note").unwrap();
