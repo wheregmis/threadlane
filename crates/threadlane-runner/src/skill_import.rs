@@ -1164,7 +1164,7 @@ mod tests {
         );
         assert_eq!(read(base, "old/SKILL.md"), "old");
         assert!(!base.join("skills/new").exists());
-        assert_eq!(inventory(base).unwrap(), [shown.clone()]);
+        assert_eq!(inventory(base).unwrap(), std::slice::from_ref(&shown));
 
         sync_pin(base, Some(&shown), &pin, &taken, &[]).unwrap();
         assert!(!base.join("skills/old").exists());
