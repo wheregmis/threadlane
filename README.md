@@ -370,6 +370,8 @@ The same pane lists, under **Installed by Threadlane**, each bundle imported on 
 
 Both need the worker online and on a version that supports them; an offline or older worker shows what it last reported, with the buttons turned off. If the worker's import changed since the review, or the hub restarted and no longer holds the review, the change fails and says so, and nothing is changed. Review again after refreshing the list.
 
+For a shared rollout, preview a bundle and choose **Pin for this space**. The hub retains that exact reviewed revision across restarts, independently of the GitHub branch and other spaces. Under **Space skill rollout**, compare the pinned commit with each worker's last report and click **Sync pin** or **Replace with pin** on the workers you want to change. A worker that already reports all pinned skills also shows any providers that listed them. Offline, out-of-date, conflicting and unknown inventories are shown separately. Preview and pin another revision to change the target, or **Unpin** to stop tracking it without uninstalling anything. Pins do not install automatically, change scheduling, or enable hooks and MCP servers.
+
 Explicit bindings require native tools, so lead runs get no skills and run as if the profile had none. Removing a binding affects future requests. Previously loaded instructions may persist in a resumed provider session.
 
 An agent set to `off` never runs in that project, and `send` to a project

@@ -19,6 +19,7 @@ use crate::{AppState, count_form};
 pub enum ImportBusy {
     Reading,
     Installing,
+    RollingOut,
     /// Reading an import again for an update's review (#907).
     ReviewingUpdate,
     Updating,
@@ -464,6 +465,32 @@ impl AppState {
                 }
                 Err(format!("Could not import {bundle} on {worker}: {why}"))
             }
+        }
+    }
+
+    /// Locks the pane while an explicit pin or worker sync is underway.
+    pub fn begin_skill_rollout(&mut self, space: &str) -> Option<u64> {
+        let view = self.skills.get_mut(space)?.import.as_mut()?;
+        if view.busy.is_some() {
+            return None;
+        }
+        view.busy = Some(ImportBusy::RollingOut);
+        view.error = None;
+        view.outcome = None;
+        Some(view.token)
+    }
+
+    pub fn finish_skill_rollout(
+        &mut self,
+        space: &str,
+        token: u64,
+        outcome: Option<(String, Vec<SkillOutcome>)>,
+        error: Option<String>,
+    ) {
+        if let Some(view) = self.import_mut(space, token) {
+            view.busy = None;
+            view.outcome = outcome;
+            view.error = error;
         }
     }
 

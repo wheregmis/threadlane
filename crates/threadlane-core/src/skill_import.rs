@@ -447,6 +447,45 @@ pub fn bound_to<'a>(bound: &'a [BoundAgent], skills: &[String]) -> Vec<(&'a str,
 pub struct ImportedSkills {
     pub workers: Vec<WorkerImports>,
     pub bound: Vec<BoundAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollouts: Vec<SkillRollout>,
+}
+
+/// The exact reviewed bundle revision selected for a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillPin {
+    pub review: String,
+    pub name: String,
+    pub source: BundleSource,
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRollout {
+    pub pin: SkillPin,
+    pub workers: Vec<RolloutWorker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutWorker {
+    pub machine: MachineId,
+    pub name: String,
+    pub state: RolloutState,
+    /// Providers that last listed all the required names on a current worker.
+    pub listed_by: Vec<BackendKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RolloutState {
+    Current,
+    Missing,
+    Behind { commit: String },
+    Incomplete,
+    Conflicting,
+    Offline,
+    Outdated,
+    Unknown,
 }
 
 /// What the owner reviews before updating an import (#907): the revision

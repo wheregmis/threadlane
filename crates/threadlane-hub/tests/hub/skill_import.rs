@@ -660,3 +660,228 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
             .all(|w| w.bundles.is_empty())
     );
 }
+
+fn pin_request(review: &str, expected: Option<&str>) -> OrgRequest {
+    OrgRequest::PinSkillBundle {
+        review: review.to_owned(),
+        expected: expected.map(str::to_owned),
+    }
+}
+
+fn sync_request(review: &str, machine: MachineId) -> OrgRequest {
+    OrgRequest::SyncPinnedSkillBundle {
+        review: review.to_owned(),
+        machine,
+    }
+}
+
+#[tokio::test]
+async fn a_space_pin_survives_restart_and_syncs_only_the_selected_worker() {
+    use threadlane_core::model::BackendKind;
+    use threadlane_core::runtime::NoHooks;
+    use threadlane_core::skill_import::{RolloutState, SkillChange};
+
+    let (hub, github) = hub().await;
+    publish_junit(&github, 'b', "reviewed bytes");
+    let reviewed = preview(&hub).await.unwrap();
+    assert!(matches!(
+        org(&hub, pin_request(&reviewed.review, None))
+            .await
+            .unwrap(),
+        OrgReply::SkillPinChanged
+    ));
+    assert!(
+        received(&hub.link).await.is_none(),
+        "pinning never installs"
+    );
+
+    publish_junit(&github, 'c', "new branch head");
+    let newer = preview(&hub).await.unwrap();
+    assert!(org(&hub, pin_request(&newer.review, None)).await.is_err());
+
+    // No GitHub reader or in-memory preview cache on the restarted hub.
+    let hub = hub.restart(Arc::new(NoHooks)).await;
+    hub.link.hello(&changing(&[])).await.unwrap();
+    let (laptop, laptop_link) = hub.other_machine("laptop").await;
+    laptop_link
+        .hello(&changing(&[("testing", 'a', &["junit"])]))
+        .await
+        .unwrap();
+    let (old, _old_link) = hub.other_machine("old").await;
+    let rollout = imported(&hub).await.rollouts.pop().unwrap();
+    assert_eq!(rollout.pin.review, reviewed.review);
+    let status = |id| {
+        rollout
+            .workers
+            .iter()
+            .find(|row| row.machine == id)
+            .unwrap()
+    };
+    assert_eq!(status(hub.machine).state, RolloutState::Missing);
+    assert_eq!(
+        status(laptop).state,
+        RolloutState::Behind {
+            commit: commit('a')
+        }
+    );
+    assert_eq!(status(old).state, RolloutState::Outdated);
+    assert!(
+        changed(&hub, sync_request(&reviewed.review, old))
+            .await
+            .is_err()
+    );
+
+    let receiver = async {
+        let (id, change) = change_received(&laptop_link).await.unwrap();
+        let SkillChange::Update {
+            name,
+            commit: old,
+            bundle,
+        } = change
+        else {
+            panic!("expected an update");
+        };
+        assert_eq!((name.as_str(), old), ("testing", commit('a')));
+        assert_eq!(bundle.source.commit, commit('b'));
+        assert_eq!(
+            &*bundle.skills[0]
+                .files
+                .iter()
+                .find(|file| file.path == "notes.md")
+                .unwrap()
+                .data,
+            b"reviewed bytes"
+        );
+        let mut report = changing(&[("testing", 'b', &["junit"])]);
+        report.capabilities["skills"] = json!({"codex": ["junit"]});
+        laptop_link.hello(&report).await.unwrap();
+        laptop_link
+            .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Updated)]))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        changed(&hub, sync_request(&reviewed.review, laptop)),
+        receiver
+    );
+    assert_eq!(result.unwrap()[0].result, SkillResult::Updated);
+    assert!(
+        received(&hub.link).await.is_none(),
+        "another worker was not contacted"
+    );
+
+    let rollout = imported(&hub).await.rollouts.pop().unwrap();
+    let row = rollout
+        .workers
+        .iter()
+        .find(|row| row.machine == laptop)
+        .unwrap();
+    assert_eq!(row.state, RolloutState::Current);
+    assert_eq!(row.listed_by, vec![BackendKind::Codex]);
+    assert!(
+        changed(&hub, sync_request(&reviewed.review, laptop))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let install_on_empty_worker = async {
+        let (id, bundle) = received(&hub.link).await.unwrap();
+        assert_eq!(bundle.source.commit, commit('b'));
+        hub.link
+            .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Installed)]))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        changed(&hub, sync_request(&reviewed.review, hub.machine)),
+        install_on_empty_worker,
+    );
+    assert_eq!(result.unwrap()[0].result, SkillResult::Installed);
+
+    let other_space = TestHub::start().await;
+    assert!(imported(&other_space).await.rollouts.is_empty());
+    assert!(
+        changed(
+            &other_space,
+            sync_request(&reviewed.review, other_space.machine)
+        )
+        .await
+        .is_err()
+    );
+    assert!(matches!(
+        org(
+            &hub,
+            OrgRequest::UnpinSkillBundle {
+                review: reviewed.review.clone()
+            }
+        )
+        .await
+        .unwrap(),
+        OrgReply::SkillPinChanged
+    ));
+    let listing = imported(&hub).await;
+    assert!(listing.rollouts.is_empty());
+    assert!(
+        listing
+            .workers
+            .iter()
+            .find(|row| row.machine == laptop)
+            .unwrap()
+            .bundles[0]
+            .is("testing", &commit('b'))
+    );
+    assert!(
+        changed(&hub, sync_request(&reviewed.review, laptop))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_pin_rejects_stale_actions_and_never_overwrites_an_ambiguous_import() {
+    use threadlane_core::skill_import::RolloutState;
+    let (hub, github) = hub().await;
+    publish_junit(&github, 'a', "first");
+    let first = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&first.review, None)).await.unwrap();
+    publish_junit(&github, 'b', "second");
+    let second = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&second.review, Some(&first.review)))
+        .await
+        .unwrap();
+    assert!(
+        org(
+            &hub,
+            OrgRequest::UnpinSkillBundle {
+                review: first.review.clone()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        changed(&hub, sync_request(&first.review, hub.machine))
+            .await
+            .is_err()
+    );
+
+    hub.link
+        .hello(&changing(&[
+            ("testing", 'a', &["other"]),
+            ("testing", 'c', &["junit"]),
+        ]))
+        .await
+        .unwrap();
+    let listed = imported(&hub).await;
+    assert_eq!(
+        listed.rollouts[0].workers[0].state,
+        RolloutState::Conflicting
+    );
+    assert!(
+        changed(&hub, sync_request(&second.review, hub.machine))
+            .await
+            .is_err()
+    );
+    assert!(change_received(&hub.link).await.is_none());
+}

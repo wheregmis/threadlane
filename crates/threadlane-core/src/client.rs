@@ -248,6 +248,16 @@ pub enum OrgRequest {
     /// What Threadlane imported on each worker of the space, and the agents
     /// that bind those skills (#907). Older hubs reject it.
     ImportedSkills,
+    /// Pin the reviewed bytes without installing anything. Replacing a pin
+    /// requires the review ID that the owner last saw for this source.
+    PinSkillBundle {
+        review: String,
+        expected: Option<String>,
+    },
+    /// Stop tracking a pin without removing any skills from workers.
+    UnpinSkillBundle { review: String },
+    /// On one worker, use the exact bytes of the still-current pin.
+    SyncPinnedSkillBundle { review: String, machine: MachineId },
     /// Reads the import `name` at `commit` on `machine` again from its
     /// repository folder, for review before an update (#907).
     PreviewSkillUpdate {
@@ -566,6 +576,7 @@ pub enum OrgReply {
     ImportedSkills {
         imported: crate::skill_import::ImportedSkills,
     },
+    SkillPinChanged,
     SkillUpdate {
         update: Box<crate::skill_import::SkillUpdate>,
     },

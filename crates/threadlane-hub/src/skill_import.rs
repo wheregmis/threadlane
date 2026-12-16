@@ -16,12 +16,13 @@ use threadlane_core::client::ApiError;
 use threadlane_core::github::GithubSource;
 use threadlane_core::ids::MachineId;
 use threadlane_core::link::HubMessage;
-use threadlane_core::model::{Machine, MachineStatus};
+use threadlane_core::model::{BackendKind, Machine, MachineStatus};
 use threadlane_core::skill_import::{
     BoundAgent, BundlePreview, BundleSkill, BundleSource, ImportOutcome, ImportState, ImportWorker,
     ImportedSkills, InstalledBundle, LeftOut, MAX_BYTES, MAX_FILES, PreviewFile, PreviewSkill,
-    SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome, SkillUpdate, WorkerImports,
-    installed, safe_path, too_large, valid_bundle_name, valid_skill_name,
+    RolloutState, RolloutWorker, SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome,
+    SkillPin, SkillRollout, SkillUpdate, WorkerImports, installed, safe_path, too_large,
+    valid_bundle_name, valid_skill_name,
 };
 use threadlane_core::store::MachineStore as _;
 use threadlane_core::store::OrgStore as _;
@@ -202,9 +203,23 @@ impl HubCore {
     /// What Threadlane imported on each worker of the space, and the agents
     /// that bind skill names (#907).
     pub(crate) async fn imported_skills(&self) -> Result<ImportedSkills, ApiError> {
-        let workers = self
-            .workers()
-            .await?
+        let machines = self.workers().await?;
+        let rollouts = self
+            .inner
+            .db
+            .skill_pins()
+            .await
+            .map_err(api_error)?
+            .into_iter()
+            .map(|pin| {
+                let workers = machines
+                    .iter()
+                    .map(|machine| self.rollout_worker(&pin, machine))
+                    .collect();
+                SkillRollout { pin, workers }
+            })
+            .collect();
+        let workers = machines
             .into_iter()
             .map(|machine| WorkerImports {
                 state: change_state(&machine),
@@ -216,8 +231,107 @@ impl HubCore {
             .collect();
         Ok(ImportedSkills {
             workers,
+            rollouts,
             bound: self.bound().await?,
         })
+    }
+
+    pub(crate) async fn pin_skill_bundle(
+        &self,
+        review: &str,
+        expected: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let bundle = self.inner.skill_imports.reviewed(review).ok_or_else(|| {
+            ApiError::NotFound("that review is no longer kept; preview the bundle again".to_owned())
+        })?;
+        self.inner
+            .db
+            .pin_skill_bundle(&pin_of(review, &bundle), expected, &bundle)
+            .await
+            .map_err(api_error)
+    }
+
+    pub(crate) async fn sync_pinned_skill_bundle(
+        &self,
+        review: &str,
+        machine: MachineId,
+    ) -> Result<Vec<SkillOutcome>, ApiError> {
+        let worker = self.worker(machine).await?;
+        let bundle = self
+            .inner
+            .db
+            .pinned_skill_bundle(review)
+            .await
+            .map_err(api_error)?;
+        let pin = pin_of(review, &bundle);
+        match self.rollout_worker(&pin, &worker).state {
+            RolloutState::Missing | RolloutState::Incomplete => {
+                self.ask(&worker, "install", |id| HubMessage::ImportSkills {
+                    id,
+                    bundle: Box::new(bundle),
+                })
+                .await
+            }
+            RolloutState::Behind { commit } => {
+                // The worker also checks its current inventory before replacing anything.
+                self.ask(&worker, "update", |id| HubMessage::ChangeSkills {
+                    id,
+                    change: SkillChange::Update {
+                        name: pin.name,
+                        commit,
+                        bundle: Box::new(bundle),
+                    },
+                })
+                .await
+            }
+            RolloutState::Current => Ok(Vec::new()),
+            RolloutState::Offline => Err(offline(&worker)),
+            RolloutState::Outdated => Err(ApiError::Invalid(format!(
+                "update {} before syncing skills",
+                worker.name
+            ))),
+            RolloutState::Conflicting => Err(ApiError::Invalid(format!(
+                "{} has ambiguous or conflicting imports; inspect them before syncing",
+                worker.name
+            ))),
+            RolloutState::Unknown => Err(ApiError::Invalid(format!(
+                "{} has not reported a fresh import inventory; refresh before syncing",
+                worker.name
+            ))),
+        }
+    }
+
+    fn rollout_worker(&self, pin: &SkillPin, machine: &Machine) -> RolloutWorker {
+        let now = self.inner.clock.now();
+        let fresh = machine.last_seen.is_some_and(|seen| {
+            now.saturating_since(seen) <= threadlane_core::worker_skills::STALE_AFTER
+        });
+        let state = match (state(machine), change_state(machine), fresh) {
+            (ImportState::Offline, _, _) => RolloutState::Offline,
+            (ImportState::Outdated, _, _) | (_, ImportState::Outdated, _) => RolloutState::Outdated,
+            (_, _, false) => RolloutState::Unknown,
+            _ => installed(&machine.capabilities).map_or(RolloutState::Unknown, |bundles| {
+                rollout_state(pin, &bundles)
+            }),
+        };
+        let listed_by = if state == RolloutState::Current {
+            BackendKind::ALL
+                .iter()
+                .copied()
+                .filter(|kind| {
+                    threadlane_core::worker_skills::reported(&machine.capabilities, *kind)
+                        .is_some_and(|names| pin.skills.iter().all(|name| names.contains(name)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        RolloutWorker {
+            machine: machine.id,
+            name: machine.name.clone(),
+            state,
+            listed_by,
+        }
     }
 
     async fn bound(&self) -> Result<Vec<BoundAgent>, ApiError> {
@@ -398,6 +512,50 @@ impl HubCore {
                 )))
             }
         }
+    }
+}
+
+fn pin_of(review: &str, bundle: &SkillBundle) -> SkillPin {
+    SkillPin {
+        review: review.to_owned(),
+        name: bundle.name.clone(),
+        source: bundle.source.clone(),
+        skills: bundle
+            .skills
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect(),
+    }
+}
+
+fn rollout_state(pin: &SkillPin, bundles: &[InstalledBundle]) -> RolloutState {
+    let (same_source, other): (Vec<_>, Vec<_>) = bundles.iter().partition(|installed| {
+        installed
+            .source
+            .repository
+            .eq_ignore_ascii_case(&pin.source.repository)
+            && installed.source.path == pin.source.path
+    });
+    if other.iter().any(|entry| {
+        entry.is(&pin.name, &pin.source.commit)
+            || entry.skills.iter().any(|name| pin.skills.contains(name))
+    }) {
+        return RolloutState::Conflicting;
+    }
+    match same_source.as_slice() {
+        [] => RolloutState::Missing,
+        [entry] if entry.name == pin.name && entry.source.repository == pin.source.repository => {
+            if entry.source.commit != pin.source.commit {
+                RolloutState::Behind {
+                    commit: entry.source.commit.clone(),
+                }
+            } else if pin.skills.iter().all(|name| entry.skills.contains(name)) {
+                RolloutState::Current
+            } else {
+                RolloutState::Incomplete
+            }
+        }
+        _ => RolloutState::Conflicting,
     }
 }
 
