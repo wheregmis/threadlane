@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # The Forge release scripts/install-forge.sh installs. It is part of the
+  # store's cache key: another release can hold units this one never reuses.
+  FORGE_VERSION: v0.2.2
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -50,27 +55,37 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install Forge
         run: scripts/install-forge.sh
-      # Compiled crates, shared by every build that needs the same unit.
-      # Pull requests read main's store; only pushes to main write it.
+      # Compiled crates, shared by every build that needs the same unit, and
+      # the C/C++ objects that build scripts (ring, aws-lc-sys, libsqlite3-sys)
+      # compile. Every run restores; only pushes to main write a new entry, so
+      # a pull request never writes a store that a later run trusts.
       - name: Restore Forge store
+        id: forge-store
         uses: actions/cache/restore@v6
         with:
-          path: ~/.forge/store
-          key: forge-store-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          path: |
+            ~/.forge/store
+            ~/.forge/native-cache
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            forge-store-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            forge-store-${{ runner.os }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - run: scripts/forge.sh fmt --all -- --check
-      - run: scripts/forge.sh clippy --workspace --all-targets -- -D warnings
+      - run: scripts/forge.sh clippy --workspace --all-targets --locked -- -D warnings
       # Plain `forge test`, not --fast: one process per test ran the suite
       # about 1.3 minutes slower here (PR 865), and --fast skips doctests.
-      - run: scripts/forge.sh test --workspace
-      - name: Prune and save Forge store
+      - run: scripts/forge.sh test --workspace --locked
+      # gc caps the store and the C/C++ object cache separately, each at 6G,
+      # within the repository's 10 GB Actions cache.
+      - name: Trim Forge store
         if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           if command -v forge >/dev/null; then forge store gc --max-size 6G; fi
-      - if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Save Forge store
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v6
         with:
-          path: ~/.forge/store
-          key: forge-store-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          path: |
+            ~/.forge/store
+            ~/.forge/native-cache
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}

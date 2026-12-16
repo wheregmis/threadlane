@@ -116,7 +116,8 @@ Then open Threadlane from `~/Applications` (macOS) or run `threadlane-desktop`. 
 Builds, checks, tests and releases use [Forge](https://forge.prismsdk.dev),
 which wraps Cargo with its own code generator and a shared build store.
 Install it once with `scripts/install-forge.sh` (it also installs Rust
-1.100.1, the toolchain Forge's backend links against) and type `forge`
+1.100.1, the toolchain Forge's backend links against, which
+`rust-toolchain.toml` pins for the repository) and type `forge`
 wherever you would type `cargo`:
 
 ```sh

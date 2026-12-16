@@ -1,0 +1,6 @@
+# Forge's prebuilt backend matches this exact rustc, so CI, releases and local
+# builds all use it. A different toolchain misses every unit in the Forge store.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

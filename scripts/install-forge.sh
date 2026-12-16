@@ -4,10 +4,10 @@
 # then runs cargo instead, so CI and releases never depend on Forge being up.
 #
 #   scripts/install-forge.sh             # FORGE_VERSION, default below
-#   FORGE_VERSION=v0.1.9 scripts/install-forge.sh
+#   FORGE_VERSION=v0.2.3 scripts/install-forge.sh
 set -u
 
-version="${FORGE_VERSION:-v0.1.8}"
+version="${FORGE_VERSION:-v0.2.2}"
 home="${FORGE_HOME:-$HOME/.forge}"
 installer="https://raw.githubusercontent.com/0xtlt/forge/$version/install.sh"
 
