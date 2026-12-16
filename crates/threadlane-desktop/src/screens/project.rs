@@ -4928,6 +4928,174 @@ mod lead_presence_ui_tests {
     }
 
     #[gpui_kit::test]
+    fn composer_ime_candidate_keys_preserve_lead_drafts(cx: &mut TestAppContext) {
+        assert_composer_ime(cx, false);
+    }
+
+    #[gpui_kit::test]
+    fn composer_ime_candidate_keys_preserve_task_drafts(cx: &mut TestAppContext) {
+        assert_composer_ime(cx, true);
+    }
+
+    fn assert_composer_ime(cx: &mut TestAppContext, task: bool) {
+        use gpui_kit::{Bounds, ElementInputHandler, Focusable as _, InputHandler as _};
+        use threadlane_core::client::ProjectSummary;
+        use threadlane_core::ids::{ProjectId, TaskId};
+        use threadlane_desktop::{Destination, ReplyQuote, TaskLoad};
+
+        let mut state = AppState::paired(["work"]);
+        // The test client has no hub. Never advance the send hold or send real messages.
+        state.set_hold_messages(true).unwrap();
+        state.project_created(
+            "work",
+            ProjectSummary {
+                id: ProjectId(1),
+                name: "General".into(),
+                is_general: true,
+                paused: false,
+                mode_ceiling: None,
+                archived: false,
+                reference_links: Vec::new(),
+            },
+        );
+        let (screen, dest) = if task {
+            let id = TaskId(42);
+            state.apply_task(TaskLoad::loaded(
+                "work".into(),
+                super::super::task::composer_test_task(false),
+                Vec::new(),
+            ));
+            (
+                crate::Screen::Task {
+                    space: "work".into(),
+                    task: id,
+                },
+                Destination::Task("work".into(), id),
+            )
+        } else {
+            (
+                crate::Screen::Project {
+                    space: "work".into(),
+                    project: "General".into(),
+                    tab: crate::Tab::Conversation,
+                },
+                Destination::Lead("work".into(), "General".into()),
+            )
+        };
+        state.reply_to_message(&dest, ReplyQuote::new("Lead", "", "Quoted text"));
+        let (_dir, _rt, window, view) = test_desktop(cx, state, screen);
+        let compose = cx.update(|cx| {
+            let desktop = view.read(cx);
+            if task {
+                desktop.task_composer.clone()
+            } else {
+                desktop.composer.clone()
+            }
+        });
+        let mut ime = ElementInputHandler::new(Bounds::default(), compose.clone());
+        let draw = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+        };
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            compose.focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+            window.input("draft #", cx);
+        })
+        .unwrap();
+        draw(cx);
+        // Simulate the platform marking preedit. The following window key
+        // events deliberately bypass native IME translation.
+        cx.update_window(window.into(), |_, window, cx| {
+            ime.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+        })
+        .unwrap();
+        draw(cx);
+        for key in ["enter", "escape"] {
+            cx.update_window(window.into(), |_, window, cx| {
+                assert!(ime.marked_text_range(window, cx).is_some());
+                assert!(window.find("mention-popover").visible());
+                window.press(key, cx);
+            })
+            .unwrap();
+            draw(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                let desktop = view.read(cx);
+                assert_eq!(
+                    compose.read(cx).value().as_str(),
+                    "draft #ni",
+                    "{task} {key}"
+                );
+                assert_eq!(desktop.state.held_seconds(&dest), None, "{task} {key}");
+                assert!(!desktop.state.is_sending(&dest), "{task} {key}");
+                assert!(desktop.state.draft_reply(&dest).is_some(), "{task} {key}");
+                assert!(window.find("mention-popover").visible(), "{task} {key}");
+            })
+            .unwrap();
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            ime.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert!(ime.marked_text_range(window, cx).is_none());
+            window.press("escape", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.try_find("mention-popover").is_none());
+            assert!(view.read(cx).state.draft_reply(&dest).is_some());
+            // Separate the new preedit from the picker token.
+            window.input(" new ", cx);
+            ime.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.try_find("mention-popover").is_none());
+            window.press("enter", cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(view.read(cx).state.draft_reply(&dest).is_some());
+            assert_eq!(view.read(cx).state.held_seconds(&dest), None);
+            assert!(!view.read(cx).state.is_sending(&dest));
+            ime.replace_and_mark_text_in_range(None, "", None, window, cx);
+            window.press("escape", cx);
+            ime.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            ime.replace_text_in_range(None, "日", window, cx);
+            assert!(ime.marked_text_range(window, cx).is_none());
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(view.read(cx).state.draft_reply(&dest).is_none());
+            window.press("shift-enter", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(compose.read(cx).value().ends_with('\n'));
+            assert_eq!(view.read(cx).state.held_seconds(&dest), None);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(
+                view.read(cx).state.held_seconds(&dest),
+                Some(threadlane_desktop::SEND_HOLD_SECONDS)
+            );
+            window.remove_window();
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn project_conversation_reply_chip_context_menu_keyboard_and_escape_flow(
         cx: &mut TestAppContext,
     ) {

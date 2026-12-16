@@ -2640,6 +2640,9 @@ fn inspector_kv_row(label: &'static str, value: String, muted: bool, mono: bool,
 }
 
 #[cfg(test)]
+pub(super) use tests::long_task_detail as composer_test_task;
+
+#[cfg(test)]
 mod tests {
     use gpui_kit::px;
     use threadlane_core::client::{TaskDetail, TaskSummary};
@@ -2818,7 +2821,7 @@ mod tests {
         );
     }
 
-    fn long_task_detail(running: bool) -> TaskDetail {
+    pub(crate) fn long_task_detail(running: bool) -> TaskDetail {
         use threadlane_core::client::{
             ConversationEntry, RunStep, RunSummary, RunUsage, TaskReviewActivity,
         };
