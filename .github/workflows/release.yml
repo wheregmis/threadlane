@@ -34,7 +34,7 @@ env:
   # to have forge generate code with LLVM instead (same binaries as cargo).
   FORGE_CODEGEN: ""
   # The Forge release scripts/install-forge.sh installs.
-  FORGE_VERSION: v0.1.8
+  FORGE_VERSION: v0.2.2
 
 jobs:
   build:

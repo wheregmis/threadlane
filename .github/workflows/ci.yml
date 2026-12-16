@@ -12,7 +12,7 @@ permissions:
 env:
   # The Forge release scripts/install-forge.sh installs. It is part of the
   # store's cache key: another release can hold units this one never reuses.
-  FORGE_VERSION: v0.1.8
+  FORGE_VERSION: v0.2.2
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
