@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.77](https://github.com/wheregmis/threadlane/compare/v0.1.76...v0.1.77) (2026-12-16)
+
+
+### Features
+
+* keep a lost run's work, show host loss, back off repeated losses ([#953](https://github.com/wheregmis/threadlane/issues/953)) ([c7f92ba](https://github.com/wheregmis/threadlane/commit/c7f92ba80f3ce3e7d5ff5a8e9a30f5bccde5d0bd))
+
+
+### Bug Fixes
+
+* address review of host-loss recovery ([#953](https://github.com/wheregmis/threadlane/issues/953)) ([4dbebc9](https://github.com/wheregmis/threadlane/commit/4dbebc96a6ff6e849ec37fa9941422446044c430))
+* **runner:** preserve ambiguous untracked work during cleanup ([a9bee88](https://github.com/wheregmis/threadlane/commit/a9bee88c627cc036caddf6abe9aeec5be4d4833b))
+
+
+### Build System
+
+* **deps:** bump dtolnay/rust-toolchain ([168039a](https://github.com/wheregmis/threadlane/commit/168039a046d54948222b4fbb56a935bafc0af45e))
+* **deps:** bump dtolnay/rust-toolchain from df2a88e9fe4098bad09cb42c3dec7187f15861fc to d915a31d3cb64096b97269d1c7dd6373c82e7d31 ([d8f9c1f](https://github.com/wheregmis/threadlane/commit/d8f9c1f6dd3169701544026dac7e486ec1bce0e3))
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.2 ([12cd626](https://github.com/wheregmis/threadlane/commit/12cd62603c51fe9b5701ee79c8ac35451104d65c))
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.2 ([e293e7b](https://github.com/wheregmis/threadlane/commit/e293e7b01c915eb503207ad3dc5d4fbbd5384644))
+* **deps:** bump jiff from 1.1.0 to 1.1.1 ([1370e56](https://github.com/wheregmis/threadlane/commit/1370e56bf3710412ee26a2b48819ce51f0d171db))
+* **deps:** bump jiff from 1.1.0 to 1.1.1 ([0739dd9](https://github.com/wheregmis/threadlane/commit/0739dd93b09059120946eb38fbace8e84242d44c))
+* **deps:** bump minisign-verify from 0.3.0 to 0.3.2 ([96c7570](https://github.com/wheregmis/threadlane/commit/96c757015b49839e0f413745e3894060cd95801c))
+* **deps:** bump minisign-verify from 0.3.0 to 0.3.2 ([3eb266d](https://github.com/wheregmis/threadlane/commit/3eb266de355c7d6a5c82fd13168268213cb45044))
+* **deps:** bump serde from 1.0.229 to 1.0.230 ([d75ab66](https://github.com/wheregmis/threadlane/commit/d75ab66b3d866039b1ffa9fd3e744e687727437d))
+* **deps:** bump serde from 1.0.229 to 1.0.230 ([b2669f8](https://github.com/wheregmis/threadlane/commit/b2669f82979ecfdfe0ba23a8fc47219c1ed45f88))
+* **deps:** bump serde_json from 1.0.154 to 1.0.157 ([16a2dfe](https://github.com/wheregmis/threadlane/commit/16a2dfee2e581bfe801d9326c53ff46d169924a1))
+* **deps:** bump serde_json from 1.0.154 to 1.0.157 ([b11b459](https://github.com/wheregmis/threadlane/commit/b11b45932399f0ba98f6eae31f8f825417b2ace6))
+* **deps:** bump tokio from 1.54.1 to 1.54.2 ([cc72233](https://github.com/wheregmis/threadlane/commit/cc72233a71275316447b54a7547e349633fa1567))
+* **deps:** bump tokio from 1.54.1 to 1.54.2 ([1033af1](https://github.com/wheregmis/threadlane/commit/1033af1837e87daed1a10ea2abf9784092e23802))
+
 ## [0.1.76](https://github.com/wheregmis/threadlane/compare/v0.1.75...v0.1.76) (2026-12-14)
 
 
