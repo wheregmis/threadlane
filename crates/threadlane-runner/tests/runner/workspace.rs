@@ -191,6 +191,40 @@ async fn runtime_rules_never_enter_a_publication_diff_or_change_its_approved_sha
 }
 
 #[tokio::test]
+async fn ignored_runtime_rules_do_not_block_fast_forward_preview() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let exclude = path.join(git(&path, &["rev-parse", "--git-path", "info/exclude"]).trim());
+    std::fs::write(&exclude, format!("/{RULES_FILE}\n")).unwrap();
+    write_rule(&path, &generated_rule());
+    std::fs::write(path.join(".codex/rules/project.rules"), "# real work\n").unwrap();
+    std::fs::write(path.join("work.txt"), "update the PR\n").unwrap();
+
+    s.checkpoint(T1).await;
+    let approved = s
+        .workspaces
+        .preview_publish(T1, &s.repository, Some(head.trim()), "")
+        .await
+        .unwrap();
+    assert_ne!(approved.revision, head.trim());
+    assert_eq!(
+        approved
+            .diff
+            .unwrap()
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        [".codex/rules/project.rules", "work.txt"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join(RULES_FILE)).unwrap(),
+        generated_rule()
+    );
+}
+
+#[tokio::test]
 async fn checkpoints_keep_an_ordinary_repo_file_at_the_rules_path() {
     let s = setup();
     let path = s.prepare(T1).await;
