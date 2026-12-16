@@ -257,7 +257,11 @@ pub enum OrgRequest {
     /// Stop tracking a pin without removing any skills from workers.
     UnpinSkillBundle { review: String },
     /// On one worker, use the exact bytes of the still-current pin.
-    SyncPinnedSkillBundle { review: String, machine: MachineId },
+    SyncReviewedSkillBundle {
+        review: String,
+        machine: MachineId,
+        expected: Option<crate::skill_import::InstalledBundle>,
+    },
     /// Reads the import `name` at `commit` on `machine` again from its
     /// repository folder, for review before an update (#907).
     PreviewSkillUpdate {

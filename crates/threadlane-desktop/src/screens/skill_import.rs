@@ -12,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use threadlane_core::ids::MachineId;
 use threadlane_core::skill_import::{
-    BundlePreview, ImportState, RolloutState, SkillResult, SkillUpdate,
+    BundlePreview, ImportState, InstalledBundle, RolloutState, SkillResult, SkillUpdate,
 };
 use threadlane_desktop::{
     Activity, ImportBusy, PendingChange, SkillImportView, bound_warning, count_form, describe,
@@ -34,6 +34,8 @@ enum RolloutAction {
         review: String,
         machine: MachineId,
         worker: String,
+        expected: Option<InstalledBundle>,
+        revision: String,
     },
 }
 
@@ -55,28 +57,30 @@ impl Desktop {
                     RolloutAction::Pin { review, expected } => client
                         .pin_skill_bundle(Some(&space), review, expected)
                         .await
-                        .map(|()| (None, "Skill revision pinned for this space.")),
+                        .map(|()| (None, "Skill revision pinned for this space.".to_owned())),
                     RolloutAction::Unpin(review) => client
                         .unpin_skill_bundle(Some(&space), review)
                         .await
-                        .map(|()| (None, "Pin removed. Worker files were not changed.")),
+                        .map(|()| (None, "Pin removed. Worker files were not changed.".to_owned())),
                     RolloutAction::Sync {
                         review,
                         machine,
                         worker,
+                        expected,
+                        revision,
                     } => client
-                        .sync_pinned_skill_bundle(Some(&space), review, machine)
+                        .sync_pinned_skill_bundle(Some(&space), review, machine, expected)
                         .await
                         .map(|skills| {
                             let note = if skills.is_empty() {
-                                "Worker already reports this pinned revision."
+                                format!("{worker} already reports revision {revision}.")
                             } else if skills
                                 .iter()
                                 .any(|skill| matches!(skill.result, SkillResult::Kept { .. }))
                             {
-                                "Some skills were kept as-is. Check the worker result."
+                                format!("Some skills stayed unchanged while syncing {revision} on {worker}. Check the result.")
                             } else {
-                                "Worker applied the pinned revision."
+                                format!("{worker} applied reviewed revision {revision}.")
                             };
                             (Some((worker, skills)), note)
                         }),
@@ -86,13 +90,17 @@ impl Desktop {
             },
             move |this, (space, result), cx| {
                 let (outcome, error, report) = match result {
-                    Ok((outcome, note)) => (outcome, None, Activity::Done(note.to_owned())),
+                    Ok((outcome, note)) => (outcome, None, Activity::Done(note)),
                     Err(why) => (None, Some(why.clone()), Activity::Failed(why)),
                 };
-                this.state
+                let applied = this
+                    .state
                     .finish_skill_rollout(&space, token, outcome, error);
+                // Even a stale completion might have changed worker inventory.
                 this.load_imported_skills(space, cx);
-                this.state.report(report);
+                if applied {
+                    this.state.report(report);
+                }
             },
             cx,
         );
@@ -115,7 +123,7 @@ impl Desktop {
         let busy = view.busy.is_some() || view.listing || view.listing_error.is_some();
         pane = pane.child(section("Space skill rollout")).child(
             meta(
-                "A pin selects one reviewed revision. Each worker changes only when you sync it.",
+                "A pin selects one reviewed revision. Each worker changes only when you sync it. Changing a pin does not cancel a sync already queued.",
                 cx,
             )
             .whitespace_normal(),
@@ -174,7 +182,9 @@ impl Desktop {
                     }
                     RolloutState::Offline => "Offline".to_owned(),
                     RolloutState::Outdated => "Update Threadlane on this worker".to_owned(),
-                    RolloutState::Unknown => "Waiting for a fresh inventory".to_owned(),
+                    RolloutState::Unknown => {
+                        "Inventory unavailable; refresh or check the worker logs".to_owned()
+                    }
                 };
                 let mut line = h_flex()
                     .gap(SM)
@@ -189,6 +199,8 @@ impl Desktop {
                     let review = id.clone();
                     let name = worker.name.clone();
                     let machine = worker.machine;
+                    let expected = worker.expected.clone();
+                    let revision = short_commit(&pin.source.commit);
                     line = line.child(
                         button(SharedString::from(format!("skill-sync-{id}-{machine}")))
                             .small()
@@ -207,6 +219,8 @@ impl Desktop {
                                         review: review.clone(),
                                         machine,
                                         worker: name.clone(),
+                                        expected: expected.clone(),
+                                        revision: revision.clone(),
                                     },
                                     cx,
                                 );
@@ -214,17 +228,10 @@ impl Desktop {
                     );
                 }
                 rows = rows.child(line);
-                if let RolloutState::Behind { commit } = &worker.state {
-                    let dropped: Vec<_> = imported
-                        .workers
+                if matches!(worker.state, RolloutState::Behind { .. }) {
+                    let dropped: Vec<_> = worker
+                        .expected
                         .iter()
-                        .filter(|row| row.machine == worker.machine)
-                        .flat_map(|row| &row.bundles)
-                        .filter(|bundle| {
-                            bundle.is(&pin.name, commit)
-                                && bundle.source.repository == pin.source.repository
-                                && bundle.source.path == pin.source.path
-                        })
                         .flat_map(|bundle| &bundle.skills)
                         .filter(|name| !pin.skills.contains(name))
                         .map(String::as_str)

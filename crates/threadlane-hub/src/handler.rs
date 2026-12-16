@@ -744,16 +744,18 @@ impl HubApi for ClientApi {
                 Ok(OrgReply::SkillPinChanged)
             }
             OrgRequest::UnpinSkillBundle { review } => {
-                self.core
-                    .inner
-                    .db
-                    .unpin_skill_bundle(&review)
-                    .await
-                    .map_err(api_error)?;
+                self.core.unpin_skill_bundle(&review).await?;
                 Ok(OrgReply::SkillPinChanged)
             }
-            OrgRequest::SyncPinnedSkillBundle { review, machine } => Ok(OrgReply::SkillsImported {
-                skills: self.core.sync_pinned_skill_bundle(&review, machine).await?,
+            OrgRequest::SyncReviewedSkillBundle {
+                review,
+                machine,
+                expected,
+            } => Ok(OrgReply::SkillsImported {
+                skills: self
+                    .core
+                    .sync_pinned_skill_bundle(&review, machine, expected.as_ref())
+                    .await?,
             }),
             OrgRequest::ImportedSkills => Ok(OrgReply::ImportedSkills {
                 imported: self.core.imported_skills().await?,

@@ -27,6 +27,9 @@ pub const CAPABILITY: &str = "skill_import";
 /// skills it imported (#907).
 pub const CHANGE_CAPABILITY: &str = "skill_change";
 
+/// A worker that enforces a pinned rollout's displayed inventory at write time.
+pub const ROLLOUT_CAPABILITY: &str = "skill_rollout_guard";
+
 /// The field of a [`MachineReport`](crate::model::MachineReport)'s
 /// `capabilities` that lists the bundles a runner imported, as
 /// [`InstalledBundle`]s (#907).
@@ -144,6 +147,12 @@ pub struct BundleSource {
 }
 
 impl BundleSource {
+    /// GitHub repository names are case-insensitive, folder paths are not.
+    #[must_use]
+    pub fn same_folder(&self, other: &Self) -> bool {
+        self.repository.eq_ignore_ascii_case(&other.repository) && self.path == other.path
+    }
+
     /// The bundle's page at the commit it was read at.
     #[must_use]
     pub fn url(&self) -> String {
@@ -471,6 +480,9 @@ pub struct RolloutWorker {
     pub machine: MachineId,
     pub name: String,
     pub state: RolloutState,
+    /// Exact import that the owner sees when choosing a worker sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<InstalledBundle>,
     /// Providers that last listed all the required names on a current worker.
     pub listed_by: Vec<BackendKind>,
 }
@@ -486,6 +498,41 @@ pub enum RolloutState {
     Offline,
     Outdated,
     Unknown,
+}
+
+/// Finds the sole source-folder import that a pin may sync.
+///
+/// # Errors
+/// A different import owns a target name, or the source has multiple revisions.
+pub fn rollout_entry<'a>(
+    name: &str,
+    source: &BundleSource,
+    names: &[String],
+    installed: &'a [InstalledBundle],
+) -> Result<Option<&'a InstalledBundle>, String> {
+    let mut matching = None;
+    for entry in installed {
+        if entry.source.same_folder(source) {
+            if matching.replace(entry).is_some()
+                || (entry.source.commit == source.commit && entry.name != name)
+            {
+                return Err("ambiguous or conflicting imports".to_owned());
+            }
+        } else if entry.is(name, &source.commit)
+            || entry.skills.iter().any(|skill| names.contains(skill))
+        {
+            return Err("ambiguous or conflicting imports".to_owned());
+        }
+    }
+    if let Some(old) = matching
+        && installed.iter().any(|other| {
+            !old.source.same_folder(&other.source)
+                && other.skills.iter().any(|skill| old.skills.contains(skill))
+        })
+    {
+        return Err("ambiguous or conflicting imports".to_owned());
+    }
+    Ok(matching)
 }
 
 /// What the owner reviews before updating an import (#907): the revision
@@ -534,6 +581,11 @@ pub enum SkillChange {
     },
     /// Delete the skills of that import.
     Remove { name: String, commit: String },
+    /// Install or replace only the exact source inventory shown to the owner.
+    SyncPinned {
+        expected: Option<InstalledBundle>,
+        bundle: Box<SkillBundle>,
+    },
 }
 
 #[cfg(test)]

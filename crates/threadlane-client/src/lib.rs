@@ -1065,9 +1065,17 @@ impl ClientCore {
         space: Option<&str>,
         review: String,
         machine: threadlane_core::ids::MachineId,
+        expected: Option<threadlane_core::skill_import::InstalledBundle>,
     ) -> Result<Vec<threadlane_core::skill_import::SkillOutcome>, ClientError> {
         match self
-            .org(space, OrgRequest::SyncPinnedSkillBundle { review, machine })
+            .org(
+                space,
+                OrgRequest::SyncReviewedSkillBundle {
+                    review,
+                    machine,
+                    expected,
+                },
+            )
             .await?
         {
             (_, OrgReply::SkillsImported { skills }) => Ok(skills),

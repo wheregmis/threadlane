@@ -180,6 +180,10 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
         .report_before_answer("one")
         .expect("a report before the answer");
     assert_eq!(report.capabilities["skill_change"], serde_json::json!(true));
+    assert_eq!(
+        report.capabilities["skill_rollout_guard"],
+        serde_json::json!(true)
+    );
     let listed = installed(&report.capabilities).expect("listed");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].skills, ["fresh"], "only what it wrote");
@@ -226,6 +230,29 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     let listed = installed(&report.capabilities).expect("listed");
     assert_eq!(listed[0].source.commit, "b".repeat(40));
 
+    // The hub originally saw no install; by dispatch there is a disjoint
+    // import from the same folder. The worker, not just the hub, must refuse.
+    h.link.push(HubMessage::ChangeSkills {
+        id: "stale-pin".into(),
+        change: SkillChange::SyncPinned {
+            expected: None,
+            bundle: Box::new(SkillBundle {
+                name: "testing".into(),
+                source: BundleSource {
+                    commit: "c".repeat(40),
+                    ..listed[0].source.clone()
+                },
+                license: None,
+                license_text: None,
+                skills: vec![skill("late")],
+            }),
+        },
+    });
+    eventually("the stale pin's report", || h.link.imported().len() == 3).await;
+    let (_, outcome) = h.link.imported().remove(2);
+    assert!(outcome.unwrap_err().contains("import changed"));
+    assert!(!base.join("skills/late").exists());
+
     // A removal naming the replaced revision is stale and changes nothing.
     let remove = |id: &str, digit: char| HubMessage::ChangeSkills {
         id: id.into(),
@@ -236,15 +263,15 @@ async fn an_import_is_written_for_this_space_and_reported_skill_by_skill() {
     };
     h.link.push(remove("three", 'a'));
     eventually("the stale removal's report", || {
-        h.link.imported().len() == 3
+        h.link.imported().len() == 4
     })
     .await;
-    let (_, outcome) = h.link.imported().remove(2);
+    let (_, outcome) = h.link.imported().remove(3);
     assert!(outcome.unwrap_err().contains("no longer installed"));
     assert!(base.join("skills/fresh").exists());
     h.link.push(remove("four", 'b'));
-    eventually("the removal's report", || h.link.imported().len() == 4).await;
-    let (_, outcome) = h.link.imported().remove(3);
+    eventually("the removal's report", || h.link.imported().len() == 5).await;
+    let (_, outcome) = h.link.imported().remove(4);
     assert_eq!(outcome.expect("removed")[0].result, SkillResult::Removed);
     assert!(!base.join("skills/fresh").exists());
     assert!(base.join("skills/junit").exists());

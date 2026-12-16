@@ -13701,21 +13701,26 @@ fn rollout_completion_does_not_mutate_a_reopened_or_other_space_pane() {
     state.close_skill_import("work");
     state.open_skill_import("work");
     let current = state.begin_skill_rollout("work").unwrap();
-    state.finish_skill_rollout("work", old, None, Some("stale error".into()));
+    assert!(!state.finish_skill_rollout("work", old, None, Some("stale error".into())));
     assert_eq!(
         state.skill_import("work").unwrap().busy,
         Some(ImportBusy::RollingOut)
     );
     assert!(state.skill_import("work").unwrap().error.is_none());
 
-    state.finish_skill_rollout("work", current, None, Some("pin changed".into()));
+    assert!(state.finish_skill_rollout("work", current, None, Some("pin changed".into())));
+    assert!(!state.finish_skill_rollout("work", old, None, Some("stale error".into())));
+    assert!(!state.finish_skill_rollout("work", current, None, None));
     let work = state.skill_import("work").unwrap();
     assert!(work.busy.is_none());
     assert_eq!(work.error.as_deref(), Some("pin changed"));
+    let next = state.begin_skill_rollout("work").unwrap();
+    assert!(!state.finish_skill_rollout("work", current, None, Some("late duplicate".into())));
+    assert!(state.finish_skill_rollout("work", next, None, None));
     assert_eq!(
         state.skill_import("home").unwrap().busy,
         Some(ImportBusy::RollingOut)
     );
-    state.finish_skill_rollout("home", home, None, None);
+    assert!(state.finish_skill_rollout("home", home, None, None));
     assert!(state.skill_import("home").unwrap().busy.is_none());
 }
