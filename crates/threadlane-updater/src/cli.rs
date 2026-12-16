@@ -146,15 +146,40 @@ pub fn register(home: &Path, dir: &Path) -> Result<()> {
 /// installer recorded `target` and it is older. A CLI no installer
 /// recorded is left alone, and the installed CLI is never run.
 pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
+    sync_inner(source, target, None)
+}
+
+pub(super) struct DesktopUpdate<'a> {
+    pub(super) staged: &'a Path,
+    pub(super) target: &'a Path,
+    pub(super) commit: &'a dyn Fn() -> Result<()>,
+}
+
+/// Update both installed release files under the same lock. If the CLI is
+/// not managed (or does not need replacing), update just the desktop.
+pub(super) fn sync_pair(source: &Path, target: &Path, desktop: DesktopUpdate<'_>) -> Result<()> {
+    recover_pair(desktop.target)?;
+    sync_inner(source, target, Some(&desktop)).map(|_| ())
+}
+
+fn sync_inner(source: &Path, target: &Path, desktop: Option<&DesktopUpdate<'_>>) -> Result<Sync> {
+    let finish = |result| {
+        if let Some(desktop) = desktop
+            && !matches!(result, Sync::Updated { .. })
+        {
+            (desktop.commit)()?;
+        }
+        Ok(result)
+    };
     // Checked before the lock, so no lock file is ever made in a folder no
     // Threadlane installer recorded a CLI in.
     if let Some(skip) = not_ours(target)? {
-        return Ok(skip);
+        return finish(skip);
     }
     let record = record_path(target)?;
     match fs::symlink_metadata(&record) {
         Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(unrecorded(target)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return finish(unrecorded(target)),
         Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     }
     let dir = target.parent().context("The CLI has no folder")?;
@@ -162,7 +187,9 @@ pub fn sync(source: &Path, target: &Path) -> Result<Sync> {
     // every app process syncing this folder, so no sync acts on a record
     // another one is changing.
     let _lock = lock(dir)?;
-    locked_sync(source, target, dir, &record)
+    let desktop_path = dir.join("threadlane-desktop");
+    recover_locked(&desktop_path, dir)?;
+    finish(locked_sync(source, target, dir, &record, desktop)?)
 }
 
 /// Whether [sync] would consider replacing the CLI at `target` with a
@@ -247,7 +274,13 @@ fn hub_beside(target: &Path) -> bool {
 }
 
 /// [sync], with the install folder's [LOCK] held.
-fn locked_sync(source: &Path, target: &Path, dir: &Path, record: &Path) -> Result<Sync> {
+fn locked_sync(
+    source: &Path,
+    target: &Path,
+    dir: &Path,
+    record: &Path,
+    desktop: Option<&DesktopUpdate<'_>>,
+) -> Result<Sync> {
     // Read afresh: another process may have changed it while this one
     // waited for the lock.
     if let Some(skip) = not_ours(target)? {
@@ -258,7 +291,7 @@ fn locked_sync(source: &Path, target: &Path, dir: &Path, record: &Path) -> Resul
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(unrecorded(target)),
         Err(error) => return Err(error).context("Cannot read the threadlane CLI's record"),
     };
-    recorded_sync(source, target, dir, record, &recorded)
+    recorded_sync(source, target, dir, record, &recorded, desktop)
 }
 
 /// [locked_sync] for a CLI whose folder's record reads `recorded`.
@@ -268,6 +301,7 @@ fn recorded_sync(
     dir: &Path,
     record: &Path,
     recorded: &str,
+    desktop: Option<&DesktopUpdate<'_>>,
 ) -> Result<Sync> {
     let Some(installed) = print(target)? else {
         return Ok(Sync::NotOurs("it changed while it was being read"));
@@ -284,7 +318,7 @@ fn recorded_sync(
     let Ok(from) = Version::parse(entry) else {
         return Ok(Sync::UnknownVersion);
     };
-    replace(source, target, dir, record, &installed, from)
+    replace(source, target, dir, record, &installed, from, desktop)
 }
 
 /// Replaces the CLI at `target`, the file `installed` on version `from`,
@@ -296,13 +330,20 @@ fn replace(
     record: &Path,
     installed: &Print,
     from: Version,
+    desktop: Option<&DesktopUpdate<'_>>,
 ) -> Result<Sync> {
     // A first look at the bundled CLI, so an app already on the installed
     // build copies nothing. It decides only to leave the CLI alone: what is
     // installed is decided by the staged copy below. A source that cannot
     // run where it is (a package unpacked in a temporary folder mounted
     // without execution) is asked only once staged beside the CLI.
-    if version(source).is_some_and(|bundled| from >= bundled) {
+    if let Some(bundled) = version(source)
+        && from >= bundled
+    {
+        ensure!(
+            desktop.is_none() || from == bundled,
+            "A newer managed CLI is already installed"
+        );
         return Ok(Sync::Current);
     }
 
@@ -320,10 +361,15 @@ fn replace(
         "The staged threadlane CLI changed"
     );
     if from >= to {
+        ensure!(
+            desktop.is_none() || from == to,
+            "A newer managed CLI is already installed"
+        );
         return Ok(Sync::Current);
     }
     let mode = fs::symlink_metadata(target)?.permissions().mode() & 0o777;
     fs::set_permissions(&staged.0, Permissions::from_mode(mode))?;
+    File::open(&staged.0)?.sync_all()?;
     if !still_ours(target, installed)? {
         return Ok(Sync::NotOurs("it changed while it was being updated"));
     }
@@ -342,11 +388,108 @@ fn replace(
     if !still_ours(target, installed)? {
         return Ok(Sync::NotOurs("it changed while it was being updated"));
     }
-    // Renamed into place: a `threadlane` still running keeps its old file.
-    fs::rename(&staged.0, target).context("Cannot replace the threadlane CLI")?;
-    sync_dir(dir)?;
+    if let Some(desktop) = desktop {
+        stage_pair(dir, target, &staged.0, desktop.staged)?;
+        if !still_ours(target, installed)? {
+            recover_locked(desktop.target, dir)?;
+            return Ok(Sync::NotOurs("it changed while it was being updated"));
+        }
+    }
+    let swap = || {
+        // A running CLI keeps its old file after the rename.
+        fs::rename(&staged.0, target).context("Cannot replace the threadlane CLI")?;
+        sync_dir(dir)?;
+        if let Some(desktop) = desktop {
+            (desktop.commit)()?;
+        }
+        Ok(())
+    };
+    let result: Result<()> = swap();
+    if let Some(desktop) = desktop
+        && let Err(recovery) = recover_locked(desktop.target, dir)
+    {
+        return match result {
+            Ok(()) => Err(recovery),
+            Err(error) => {
+                Err(error.context(format!("Cannot recover the update pair: {recovery:#}")))
+            }
+        };
+    }
+    result?;
     write_record(dir, record, &[(&written, &to)])?;
     Ok(Sync::Updated { from, to })
+}
+
+// Hard links keep the exact old CLI and record identities through interruption.
+// The new desktop's identity is the commit marker; no separate flag can get
+// ahead of the final rename. The journal itself appears/disappears atomically.
+const PAIR: &str = ".threadlane-update-pair";
+const OLD_CLI: &str = "old-cli";
+const NEW_CLI: &str = "new-cli";
+const NEW_DESKTOP: &str = "new-desktop";
+
+fn stage_pair(dir: &Path, old_cli: &Path, new_cli: &Path, desktop: &Path) -> Result<()> {
+    let staged = tempfile::tempdir_in(dir)?;
+    fs::hard_link(old_cli, staged.path().join(OLD_CLI))?;
+    fs::hard_link(new_cli, staged.path().join(NEW_CLI))?;
+    fs::hard_link(desktop, staged.path().join(NEW_DESKTOP))?;
+    sync_dir(staged.path())?;
+    fs::rename(staged.path(), dir.join(PAIR))
+        .context("Cannot journal the desktop and CLI update")?;
+    sync_dir(dir)
+}
+
+/// Recover a managed Linux pair before startup CLI reconciliation. Ordinary
+/// installations do not get a lock file merely because the app starts.
+pub(super) fn recover_pair(desktop: &Path) -> Result<()> {
+    let dir = desktop.parent().context("The desktop has no folder")?;
+    match fs::symlink_metadata(dir.join(PAIR)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let _lock = lock(dir)?;
+    recover_locked(desktop, dir)
+}
+
+fn recover_locked(desktop: &Path, dir: &Path) -> Result<()> {
+    let pair = dir.join(PAIR);
+    match fs::symlink_metadata(&pair) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => ensure!(metadata.is_dir(), "Invalid Threadlane update journal"),
+    }
+    // If the desktop rename landed, keep the new CLI. Otherwise restore
+    // the original only if the CLI in place is exactly the one we swapped in.
+    let new_desktop = fs::symlink_metadata(pair.join(NEW_DESKTOP))?;
+    let committed = fs::symlink_metadata(desktop)
+        .is_ok_and(|metadata| metadata.is_file() && Id::of(&metadata) == Id::of(&new_desktop));
+    if !committed {
+        let new = print(&pair.join(NEW_CLI))?.context("Missing staged CLI in update journal")?;
+        let target = dir.join(CLI);
+        if still_ours(&target, &new)? {
+            let old =
+                print(&pair.join(OLD_CLI))?.context("Missing previous CLI in update journal")?;
+            let recorded = fs::read_to_string(dir.join(RECORD))?;
+            ensure!(
+                recorded.lines().any(|line| entry(line, &old).is_some())
+                    && recorded.lines().any(|line| entry(line, &new).is_some()),
+                "The managed CLI record changed during the interrupted update"
+            );
+            // Keep the journal intact until the rollback rename is durable.
+            let restored = tempfile::tempdir_in(dir)?;
+            let previous = restored.path().join(CLI);
+            fs::hard_link(pair.join(OLD_CLI), &previous)?;
+            if still_ours(&target, &new)? {
+                fs::rename(previous, target)
+                    .context("Cannot restore the previous Threadlane CLI")?;
+            }
+        }
+    }
+    sync_dir(dir)?;
+    let cleared = tempfile::tempdir_in(dir)?;
+    fs::rename(pair, cleared.path().join(PAIR))?;
+    sync_dir(dir)
 }
 
 /// The most releases [repair] checks a CLI against.
@@ -391,14 +534,14 @@ pub fn repair(
     // Read afresh under the lock: an installer may have recorded it, or
     // something else replaced it, while the releases were checked.
     if recorded(target) {
-        return locked_sync(source, target, dir, &record);
+        return locked_sync(source, target, dir, &record, None);
     }
     if !unrecorded_layout(target) || !still_ours(target, &earlier.print)? {
         return Ok(Sync::NotOurs(CHANGED_SINCE_ASKED));
     }
     // Adopted: from here on it is as recorded as one install.sh wrote.
     write_record(dir, &record, &[(&earlier.print, &from)])?;
-    replace(source, target, dir, &record, &earlier.print, from)
+    replace(source, target, dir, &record, &earlier.print, from, None)
 }
 
 /// Why [repair] left a CLI that is no longer the file the user asked about.
@@ -1483,7 +1626,7 @@ mod tests {
             let _lock = lock(dir).unwrap();
             fs::write(ready, "").unwrap();
             wait_for(go);
-            locked_sync(source, target, dir, &dir.join(RECORD)).unwrap();
+            locked_sync(source, target, dir, &dir.join(RECORD), None).unwrap();
         } else {
             sync(source, target).unwrap();
         }
