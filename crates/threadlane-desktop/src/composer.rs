@@ -1,5 +1,7 @@
 //! Drafts and the delivery lifecycle for the desktop composer.
 
+mod draft_store;
+
 use std::collections::HashMap;
 
 use threadlane_client::{ClientCore, ClientError, NewTaskSpec, Sent};
@@ -372,6 +374,7 @@ pub struct Outgoing {
     pub id: u64,
     message_id: String,
     draft_revision: u64,
+    pairing: Option<String>,
     /// The selected recipient.
     pub destination: Destination,
     /// The message text delivered to the hub, with any reply quote prefixed.
@@ -394,12 +397,32 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
+    fn check_pairing(&self, core: &ClientCore) -> Result<(), ClientError> {
+        let Some(expected) = &self.pairing else {
+            return Ok(());
+        };
+        let space = self.destination.space();
+        if core
+            .hubs()
+            .iter()
+            .any(|hub| hub.name == space && draft_store::identity(hub) == *expected)
+        {
+            return Ok(());
+        }
+        Err(ClientError::Unreachable {
+            space: space.to_owned(),
+            reason: "The space was disconnected or paired again after this draft was submitted."
+                .to_owned(),
+        })
+    }
+
     /// Delivers the snapshot to its original recipient.
     ///
     /// # Errors
     ///
     /// Returns any failure reported by the client or hub.
     pub async fn deliver(&self, core: &ClientCore) -> Result<Sent, ClientError> {
+        self.check_pairing(core)?;
         let (space, project, task) = match &self.destination {
             Destination::Lead(space, project) => (space, Some(project.clone()), None),
             Destination::Task(space, task) => (space, None, Some(*task)),
@@ -428,6 +451,9 @@ impl Outgoing {
     /// It stops at the first failure and returns it with the tasks started
     /// before it, which stay started.
     pub async fn dispatch(&self, core: &ClientCore) -> (Vec<Task>, Result<(), ClientError>) {
+        if let Err(error) = self.check_pairing(core) {
+            return (Vec::new(), Err(error));
+        }
         let space = match &self.destination {
             Destination::Lead(space, _) | Destination::Task(space, _) => space,
         };
@@ -456,6 +482,7 @@ pub struct SendRequest {
 #[derive(Debug, Default)]
 struct DraftState {
     text: String,
+    restored: bool,
     images: Vec<ImageAttachment>,
     loading_images: usize,
     error: Option<String>,
@@ -508,6 +535,7 @@ impl DraftState {
 #[derive(Debug, Default)]
 pub(crate) struct Composer {
     drafts: HashMap<Destination, DraftState>,
+    disk: draft_store::DraftStore,
     held: Option<(Outgoing, u8)>,
     sending: Vec<Outgoing>,
     next_id: u64,
@@ -657,6 +685,8 @@ impl AppState {
         if from == to {
             return;
         }
+        self.restore_local_draft(from);
+        self.restore_local_draft(to);
         let Some(draft) = self.composer.drafts.get_mut(from) else {
             return;
         };
@@ -719,6 +749,7 @@ impl AppState {
 
     /// Adds a reference to the end of the draft, on its own paragraph.
     pub fn quote_into_draft(&mut self, destination: &Destination, reference: &str) {
+        self.restore_local_draft(destination);
         let draft = self.draft(destination).trim_end();
         let draft = if draft.is_empty() {
             reference.to_owned()
@@ -788,6 +819,7 @@ impl AppState {
         let picks = draft.picks.clone();
         let reply = draft.reply.clone();
         let reply_generation = draft.reply_generation;
+        let pairing = self.composer.disk.pairing(&destination).cloned();
         let text = reply.as_ref().map_or_else(
             || draft_text.clone(),
             |quote| quote.format_message(&draft_text),
@@ -836,6 +868,7 @@ impl AppState {
             id: self.composer.next_id,
             message_id,
             draft_revision,
+            pairing,
             destination,
             text,
             images,
@@ -996,6 +1029,9 @@ impl AppState {
             .sending
             .retain(|pending| pending.id != send.id);
         let destination = &send.destination;
+        if send.pairing.as_ref() != self.composer.disk.pairing(destination) {
+            return;
+        }
         let done: Vec<&str> = send
             .dispatch
             .iter()
@@ -1017,7 +1053,10 @@ impl AppState {
         });
         match result {
             Ok(()) => {
-                if !same_draft_has_newer_send && draft.matches_submission(&send) {
+                if !same_draft_has_newer_send
+                    && draft.revision == send.draft_revision
+                    && draft.matches_submission(&send)
+                {
                     draft.replace("");
                     draft.reply = None;
                 }
@@ -1025,8 +1064,8 @@ impl AppState {
             }
             Err(error) => {
                 let (rest, picks) = drop_picks(&send.draft_text, &send.picks, started_pick);
-                if draft.matches_submission(&send) {
-                    draft.text = rest;
+                if draft.revision == send.draft_revision && draft.matches_submission(&send) {
+                    draft.replace(&rest);
                     draft.picks = picks;
                 } else {
                     self.preserve_draft(destination, &rest, picks);
@@ -1069,6 +1108,9 @@ impl AppState {
             .sending
             .retain(|pending| pending.id != send.id);
         let destination = &send.destination;
+        if send.pairing.as_ref() != self.composer.disk.pairing(destination) {
+            return;
+        }
         let label = send.destination.label();
         match result {
             Ok(sent) => {
