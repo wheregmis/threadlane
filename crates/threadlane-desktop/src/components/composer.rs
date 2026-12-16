@@ -470,6 +470,15 @@ impl Desktop {
         }
     }
 
+    /// Native IMEs get first refusal. If a candidate key still reaches the
+    /// app while preedit is marked, it is not a composer shortcut.
+    fn composing(&self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.draft_focus(draft).is_focused(window)
+            && self.draft_input(draft).update(cx, |field, cx| {
+                EntityInputHandler::marked_text_range(field, window, cx).is_some()
+            })
+    }
+
     fn draft_focus(&self, draft: Draft) -> &FocusHandle {
         match draft {
             Draft::Lead => &self.composer_focus,
@@ -846,27 +855,36 @@ impl Desktop {
         container
             .relative()
             .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
-                if this.mention_key(draft, MentionKey::Up, window, cx) {
+                if this.composing(draft, window, cx)
+                    || this.mention_key(draft, MentionKey::Up, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
-                if this.mention_key(draft, MentionKey::Down, window, cx) {
+                if this.composing(draft, window, cx)
+                    || this.mention_key(draft, MentionKey::Down, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(move |this, enter: &Enter, window, cx| {
-                if !enter.shift && this.mention_key(draft, MentionKey::Pick, window, cx) {
+                if this.composing(draft, window, cx)
+                    || (!enter.shift && this.mention_key(draft, MentionKey::Pick, window, cx))
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(move |this, _: &IndentInline, window, cx| {
-                if this.mention_key(draft, MentionKey::Pick, window, cx) {
+                if this.composing(draft, window, cx)
+                    || this.mention_key(draft, MentionKey::Pick, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
-                if this.mention_key(draft, MentionKey::Close, window, cx)
+                if this.composing(draft, window, cx)
+                    || this.mention_key(draft, MentionKey::Close, window, cx)
                     || this.cancel_reply(draft, window, cx)
                 {
                     cx.stop_propagation();
@@ -874,7 +892,7 @@ impl Desktop {
             }))
             .capture_action(
                 cx.listener(move |this, _: &crate::menus::Dismiss, window, cx| {
-                    if this.cancel_reply(draft, window, cx) {
+                    if this.composing(draft, window, cx) || this.cancel_reply(draft, window, cx) {
                         cx.stop_propagation();
                     }
                 }),
