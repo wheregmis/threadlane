@@ -532,6 +532,12 @@ async fn an_accepted_message_can_be_retried_after_the_task_ends_without_a_second
     let retry = hub.api.send_message(&message).await.unwrap();
     assert!(retry.duplicate);
     assert_eq!(retry.event_id, accepted.event_id);
+    let mut edited = message.clone();
+    edited.text = "A different instruction".to_owned();
+    assert!(matches!(
+        hub.api.send_message(&edited).await,
+        Err(ApiError::Invalid(_))
+    ));
     message.client_message_id = "new-send".to_owned();
     assert!(matches!(
         hub.api.send_message(&message).await,
