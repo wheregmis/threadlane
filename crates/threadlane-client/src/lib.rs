@@ -2020,14 +2020,29 @@ impl ClientCore {
         text: &str,
         images: Vec<threadlane_core::attachment::ImageAttachment>,
     ) -> Result<Sent, ClientError> {
+        self.send_user_message(
+            space,
+            UserMessage {
+                project: project.map(str::to_owned),
+                text: text.to_owned(),
+                images,
+                client_message_id: Self::request_id(),
+                task: None,
+            },
+        )
+        .await
+    }
+
+    /// Sends an already prepared message, preserving its ID on retry.
+    ///
+    /// # Errors
+    /// The target hub could not be reached or rejected the message.
+    pub async fn send_user_message(
+        &self,
+        space: Option<&str>,
+        message: UserMessage,
+    ) -> Result<Sent, ClientError> {
         let (space, api) = self.target(space)?;
-        let message = UserMessage {
-            project: project.map(str::to_owned),
-            text: text.to_owned(),
-            images,
-            client_message_id: uuid::Uuid::new_v4().to_string(),
-            task: None,
-        };
         let accepted = api
             .send_message(&message)
             .await
@@ -2055,30 +2070,24 @@ impl ClientCore {
         task: &str,
         text: &str,
     ) -> Result<Sent, ClientError> {
-        let (space, api) = self.target(space)?;
+        let (space, _) = self.target(space)?;
         let id = TaskId::parse(task).ok_or_else(|| {
             api_error(
                 &space,
                 ApiError::Invalid(format!("{task:?} is not a task id like T-0142")),
             )
         })?;
-        let message = UserMessage {
-            project: None,
-            text: text.to_owned(),
-            images: Vec::new(),
-            client_message_id: uuid::Uuid::new_v4().to_string(),
-            task: Some(id),
-        };
-        let accepted = api
-            .send_message(&message)
-            .await
-            .map_err(|e| api_error(&space, e))?;
-        Ok(Sent {
-            space,
-            project: None,
-            client_message_id: message.client_message_id,
-            accepted,
-        })
+        self.send_user_message(
+            Some(&space),
+            UserMessage {
+                project: None,
+                text: text.to_owned(),
+                images: Vec::new(),
+                client_message_id: Self::request_id(),
+                task: Some(id),
+            },
+        )
+        .await
     }
 
     /// Reads a project's memory in one space, or changes it as you

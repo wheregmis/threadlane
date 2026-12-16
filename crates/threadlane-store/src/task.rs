@@ -2594,9 +2594,20 @@ impl TaskStore for HubDb {
         playbooks: &[String],
     ) -> StoreResult<Inserted> {
         let tx = self.db.begin().await?;
+        let task = existing_task(tx.conn(), task_id).await?;
         let inserted = insert_event_in(tx.conn(), event).await?;
-        if matches!(inserted, Inserted::New(_)) && !playbooks.is_empty() {
-            add_playbooks_in(tx.conn(), task_id, playbooks).await?;
+        if matches!(inserted, Inserted::New(_)) {
+            // A receipt for an earlier send is still valid after completion.
+            // Roll back a genuinely new message (including any lane effects).
+            if task.status.is_terminal() {
+                return Err(StoreError::Invalid(format!(
+                    "task {} has ended ({}); tell the lead instead",
+                    task.id, task.status
+                )));
+            }
+            if !playbooks.is_empty() {
+                add_playbooks_in(tx.conn(), task_id, playbooks).await?;
+            }
         }
         tx.commit().await?;
         Ok(inserted)
