@@ -421,12 +421,6 @@ impl HubApi for ClientApi {
                 if let Some(project) = inner.db.project(task.project_id).await.map_err(api_error)? {
                     active_project(&project)?;
                 }
-                if task.status.is_terminal() {
-                    return Err(ApiError::Invalid(format!(
-                        "task {} has ended ({}); tell the lead instead",
-                        task.id, task.status
-                    )));
-                }
                 (task.project_id, task.lane_id, Some(task.id))
             }
             None => {

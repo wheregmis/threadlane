@@ -68,6 +68,8 @@ struct FakeHub {
     task_runs: Mutex<Vec<RunSummary>>,
     now: AtomicI64,
     sent_count: AtomicI64,
+    drop_next_send_ack: AtomicBool,
+    send_receipts: Mutex<BTreeMap<String, EventId>>,
     sent_messages: Mutex<Vec<UserMessage>>,
     decisions: Mutex<Vec<Decision>>,
     traced_decisions: Mutex<Vec<Decision>>,
@@ -202,6 +204,15 @@ impl HubApi for FakeHub {
 
     async fn send_message(&self, message: &UserMessage) -> Result<Accepted, ApiError> {
         self.up()?;
+        let mut receipts = self.send_receipts.lock().unwrap();
+        let project_id = project_id(message.project.as_deref());
+        if let Some(event_id) = receipts.get(&message.client_message_id) {
+            return Ok(Accepted {
+                event_id: *event_id,
+                project_id,
+                duplicate: true,
+            });
+        }
         let target = message.task.map_or_else(
             || LaneTarget::Lead {
                 project: message.project.clone(),
@@ -213,9 +224,14 @@ impl HubApi for FakeHub {
             .unwrap()
             .retain(|stopped| *stopped != target);
         self.sent_messages.lock().unwrap().push(message.clone());
+        let event_id = EventId(99 + self.sent_count.fetch_add(1, Ordering::SeqCst));
+        receipts.insert(message.client_message_id.clone(), event_id);
+        if self.drop_next_send_ack.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::Unreachable("acknowledgement lost".into()));
+        }
         Ok(Accepted {
-            event_id: EventId(99 + self.sent_count.fetch_add(1, Ordering::SeqCst)),
-            project_id: project_id(message.project.as_deref()),
+            event_id,
+            project_id,
             duplicate: false,
         })
     }
@@ -6420,6 +6436,97 @@ async fn stage_three_hold_undo_flush_and_confirmation_use_the_original_recipient
     );
     assert_eq!(state.draft(&to), "");
     assert!(!state.is_sending(&to));
+}
+
+#[tokio::test]
+async fn lost_send_acknowledgement_retries_the_same_lead_and_task_message() {
+    let (work, _dir, core, mut state, lead) = mention_space().await;
+    let task_id = TaskId(1);
+    work.tasks
+        .lock()
+        .unwrap()
+        .push(task(1, TaskStatus::Running, None));
+    state.apply_task(load_task(&core, "work", task_id).await);
+    let task_destination = Destination::Task("work".into(), task_id);
+    let text = "Confirm the result";
+    let at = Timestamp::from_millis(5_000);
+
+    for (index, destination) in [lead, task_destination].into_iter().enumerate() {
+        let prior = (index * 2) as i64;
+        state.edit_draft(&destination, text);
+        let first = state
+            .request_send(destination.clone(), at)
+            .immediate
+            .unwrap();
+        work.drop_next_send_ack.store(true, Ordering::SeqCst);
+        let failure = first.deliver(&core).await;
+        assert!(matches!(failure, Err(ClientError::Unreachable { .. })));
+        state.finish_send(first, failure);
+        assert_eq!(work.sent_count.load(Ordering::SeqCst), prior + 1);
+        assert_eq!(state.draft(&destination), text);
+        assert!(state.send_error(&destination).is_some());
+
+        let retry = state
+            .request_send(destination.clone(), at)
+            .immediate
+            .unwrap();
+        let result = retry.deliver(&core).await;
+        let receipt = &result.as_ref().unwrap().accepted;
+        assert!(receipt.duplicate);
+        assert_eq!(receipt.event_id, EventId(99 + prior));
+        state.finish_send(retry, result);
+        assert_eq!(work.sent_count.load(Ordering::SeqCst), prior + 1);
+        assert_eq!(state.draft(&destination), "");
+        assert!(state.send_error(&destination).is_none());
+        assert!(!state.is_sending(&destination));
+        match destination {
+            Destination::Lead(..) => assert_eq!(
+                said(&state.conversation("work", "api", &when())),
+                ["-- Today", "you: Confirm the result"]
+            ),
+            Destination::Task(..) => assert_eq!(
+                state.tasks[&("work".into(), task_id)]
+                    .messages.iter()
+                    .filter(|entry| matches!(entry, ConversationEntry::You { text: body, .. } if body == text))
+                    .count(),
+                1
+            ),
+        }
+
+        state.edit_draft(&destination, text);
+        let fresh = state
+            .request_send(destination.clone(), at)
+            .immediate
+            .unwrap();
+        let result = fresh.deliver(&core).await;
+        assert!(!result.as_ref().unwrap().accepted.duplicate);
+        state.finish_send(fresh, result);
+        assert_eq!(work.sent_count.load(Ordering::SeqCst), prior + 2);
+    }
+}
+
+#[tokio::test]
+async fn editing_a_failed_submission_and_retyping_the_same_text_is_a_new_send() {
+    let (work, _dir, core, mut state, destination) = mention_space().await;
+    state.edit_draft(&destination, "Original");
+    let at = Timestamp::from_millis(5_000);
+    let first = state
+        .request_send(destination.clone(), at)
+        .immediate
+        .unwrap();
+    work.drop_next_send_ack.store(true, Ordering::SeqCst);
+    let result = first.deliver(&core).await;
+    assert!(result.is_err());
+    state.finish_send(first, result);
+
+    state.edit_draft(&destination, "");
+    state.edit_draft(&destination, "Original");
+    let second = state
+        .request_send(destination.clone(), at)
+        .immediate
+        .unwrap();
+    assert!(!second.deliver(&core).await.unwrap().accepted.duplicate);
+    assert_eq!(work.sent_count.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

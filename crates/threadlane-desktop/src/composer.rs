@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use threadlane_client::{ClientCore, ClientError, NewTaskSpec, Sent};
 use threadlane_core::attachment::{ImageAttachment, check_image_budget};
+use threadlane_core::client::UserMessage;
 use threadlane_core::model::Task;
 use threadlane_core::{ids::TaskId, time::Timestamp};
 
@@ -369,6 +370,8 @@ pub fn sends_on_enter(command: bool, shift: bool) -> bool {
 pub struct Outgoing {
     /// Local identity until the hub supplies an event ID.
     pub id: u64,
+    message_id: String,
+    draft_revision: u64,
     /// The selected recipient.
     pub destination: Destination,
     /// The message text delivered to the hub, with any reply quote prefixed.
@@ -397,16 +400,25 @@ impl Outgoing {
     ///
     /// Returns any failure reported by the client or hub.
     pub async fn deliver(&self, core: &ClientCore) -> Result<Sent, ClientError> {
-        match &self.destination {
-            Destination::Lead(space, project) => {
-                core.send_with_images(Some(space), Some(project), &self.text, self.images.clone())
-                    .await
-            }
-            Destination::Task(space, task) => {
-                core.send_to_task(Some(space), &task.to_string(), &self.text)
-                    .await
-            }
-        }
+        let (space, project, task) = match &self.destination {
+            Destination::Lead(space, project) => (space, Some(project.clone()), None),
+            Destination::Task(space, task) => (space, None, Some(*task)),
+        };
+        core.send_user_message(
+            Some(space),
+            UserMessage {
+                project,
+                task,
+                text: self.text.clone(),
+                images: if task.is_some() {
+                    Vec::new()
+                } else {
+                    self.images.clone()
+                },
+                client_message_id: self.message_id.clone(),
+            },
+        )
+        .await
     }
 }
 
@@ -453,17 +465,28 @@ struct DraftState {
     reply: Option<ReplyQuote>,
     /// Monotonic identity incremented whenever `reply` is attached or cleared.
     reply_generation: u64,
+    revision: u64,
+    retry: Option<(String, Timestamp)>,
 }
 
 impl DraftState {
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.retry = None;
+    }
+
     /// Sets the text, keeping the picks whose chip the edit left whole.
     fn replace(&mut self, text: &str) {
+        if self.text != text {
+            self.changed();
+        }
         remap_picks(&self.text, text, &mut self.picks);
         text.clone_into(&mut self.text);
     }
 
     fn add_pick(&mut self, pick: Pick) {
         if is_chip(&self.text, &pick) {
+            self.changed();
             self.picks.retain(|other| other.at != pick.at);
             self.picks.push(pick);
         }
@@ -566,7 +589,10 @@ impl AppState {
             Ok(combined)
         }) {
             Ok(images) => {
-                draft.images = images;
+                if draft.images != images {
+                    draft.changed();
+                    draft.images = images;
+                }
                 None
             }
             Err(error) => Some(error),
@@ -576,7 +602,11 @@ impl AppState {
     /// Removes a selected image from this destination's draft.
     pub fn remove_image(&mut self, destination: &Destination, image: &ImageAttachment) {
         if let Some(draft) = self.composer.drafts.get_mut(destination) {
+            let before = draft.images.len();
             draft.images.retain(|selected| selected != image);
+            if draft.images.len() != before {
+                draft.changed();
+            }
             draft.error = None;
         }
     }
@@ -630,6 +660,7 @@ impl AppState {
         let Some(draft) = self.composer.drafts.get_mut(from) else {
             return;
         };
+        draft.changed();
         let text = std::mem::take(&mut draft.text);
         let images = std::mem::take(&mut draft.images);
         let picks = std::mem::take(&mut draft.picks);
@@ -657,6 +688,7 @@ impl AppState {
     pub fn reply_to_message(&mut self, destination: &Destination, reply: ReplyQuote) {
         let generation = self.composer.next_reply_generation();
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
+        draft.changed();
         draft.reply = Some(reply);
         draft.reply_generation = generation;
         draft.rotate_pick_keys();
@@ -676,6 +708,7 @@ impl AppState {
         }
         let generation = self.composer.next_reply_generation();
         if let Some(draft) = self.composer.drafts.get_mut(destination) {
+            draft.changed();
             draft.reply = None;
             draft.reply_generation = generation;
             draft.rotate_pick_keys();
@@ -748,6 +781,8 @@ impl AppState {
         }
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
         draft.error = None;
+        let draft_revision = draft.revision;
+        let retry = draft.retry.clone();
         let draft_text = draft.text.clone();
         let images = draft.images.clone();
         let picks = draft.picks.clone();
@@ -782,6 +817,7 @@ impl AppState {
         // A second Enter on the same draft expedites it. Edited text or reply starts a new hold.
         if request.flushed.as_ref().is_some_and(|send| {
             send.destination == destination
+                && send.draft_revision == draft_revision
                 && send.draft_text == draft_text
                 && send.reply == reply
                 && send.reply_generation == reply_generation
@@ -795,8 +831,11 @@ impl AppState {
             return request;
         }
         self.composer.next_id += 1;
+        let (message_id, at) = retry.unwrap_or_else(|| (ClientCore::request_id(), at));
         let send = Outgoing {
             id: self.composer.next_id,
+            message_id,
+            draft_revision,
             destination,
             text,
             images,
@@ -851,6 +890,7 @@ impl AppState {
     fn restore_reply(&mut self, destination: &Destination, reply: ReplyQuote, generation: u64) {
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
         if draft.reply.is_none() {
+            draft.changed();
             draft.reply = Some(reply);
             draft.reply_generation = generation;
         }
@@ -858,6 +898,10 @@ impl AppState {
 
     fn restore_images(&mut self, destination: &Destination, images: Vec<ImageAttachment>) {
         let draft = self.composer.drafts.entry(destination.clone()).or_default();
+        if draft.images == images {
+            return;
+        }
+        draft.changed();
         let mut restored = images;
         for image in std::mem::take(&mut draft.images) {
             if !restored.contains(&image) {
@@ -873,11 +917,12 @@ impl AppState {
         let kept_same_text = !draft.text.trim().is_empty() && draft.text == text;
         if draft.text.trim().is_empty() {
             draft.picks.clear();
-            text.clone_into(&mut draft.text);
+            draft.replace(text);
         } else if draft.text != text {
             for pick in &mut draft.picks {
                 pick.at += text.len() + 2;
             }
+            draft.changed();
             draft.text = format!("{text}\n\n{}", draft.text);
         }
         for pick in picks {
@@ -1031,18 +1076,15 @@ impl AppState {
                 if !same_draft_has_newer_send
                     && let Some(draft) = self.composer.drafts.get_mut(destination)
                 {
-                    if draft.matches_submission(&send) {
+                    if draft.revision == send.draft_revision && draft.matches_submission(&send) {
+                        draft.changed();
                         draft.replace("");
                         draft.reply = None;
                     }
-                    for image in &send.images {
-                        if let Some(index) = draft
-                            .images
-                            .iter()
-                            .position(|draft_image| draft_image == image)
-                        {
-                            draft.images.remove(index);
-                        }
+                    let image_count = draft.images.len();
+                    draft.images.retain(|image| !send.images.contains(image));
+                    if draft.images.len() != image_count {
+                        draft.changed();
                     }
                 }
                 match send.destination {
@@ -1070,6 +1112,23 @@ impl AppState {
             }
             Err(error) => {
                 let why = describe(&error);
+                let unchanged = !self.composer.has_newer_send(destination, send.id)
+                    && self.composer.drafts.get(destination).is_some_and(|draft| {
+                        draft.revision == send.draft_revision
+                            && draft.matches_submission(&send)
+                            && draft.images == send.images
+                    });
+                if unchanged {
+                    // Do not infer delivery from a transport error. An explicit
+                    // resend of this draft carries the original hub receipt key.
+                    self.composer
+                        .drafts
+                        .entry(destination.clone())
+                        .or_default()
+                        .retry = Some((send.message_id, send.at));
+                    self.fail_send(destination, why);
+                    return;
+                }
                 self.preserve_draft(destination, &send.draft_text, send.picks);
                 self.restore_images(destination, send.images);
                 if let Some(reply) = send.reply {

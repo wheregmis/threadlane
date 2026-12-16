@@ -506,6 +506,55 @@ async fn a_message_to_a_task_that_is_unknown_or_has_ended_is_refused() {
 }
 
 #[tokio::test]
+async fn an_accepted_message_can_be_retried_after_the_task_ends_without_a_second_event() {
+    let hub = asked().await;
+    let mut message = UserMessage {
+        project: None,
+        text: "Keep the existing result".to_owned(),
+        images: Vec::new(),
+        client_message_id: "lost-ack".to_owned(),
+        task: Some(TaskId(1)),
+    };
+    let accepted = hub.api.send_message(&message).await.unwrap();
+    assert!(!accepted.duplicate);
+    hub.db
+        .cancel_task(None, TaskId(1), hub.clock.now())
+        .await
+        .unwrap();
+
+    let task_before = task(&hub).await;
+    let pending = hub
+        .db
+        .pending_events(task_before.lane_id)
+        .await
+        .unwrap()
+        .len();
+    let retry = hub.api.send_message(&message).await.unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.event_id, accepted.event_id);
+    let mut edited = message.clone();
+    edited.text = "A different instruction".to_owned();
+    assert!(matches!(
+        hub.api.send_message(&edited).await,
+        Err(ApiError::Invalid(_))
+    ));
+    message.client_message_id = "new-send".to_owned();
+    assert!(matches!(
+        hub.api.send_message(&message).await,
+        Err(ApiError::Invalid(_))
+    ));
+    assert_eq!(task(&hub).await.status, TaskStatus::Cancelled);
+    assert_eq!(
+        hub.db
+            .pending_events(task_before.lane_id)
+            .await
+            .unwrap()
+            .len(),
+        pending
+    );
+}
+
+#[tokio::test]
 async fn a_stored_call_that_no_longer_hashes_to_what_you_approved_is_not_handed_over() {
     let (hub, lease, run) = task_run().await;
     let lane = run_lane(&hub).await;
