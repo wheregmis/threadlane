@@ -27,6 +27,7 @@ mod outbox;
 mod pruning;
 mod row;
 mod session;
+mod skill_pins;
 #[cfg(test)]
 mod smoke_tests;
 mod task;

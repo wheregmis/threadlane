@@ -19,6 +19,7 @@ use crate::{AppState, count_form};
 pub enum ImportBusy {
     Reading,
     Installing,
+    RollingOut,
     /// Reading an import again for an update's review (#907).
     ReviewingUpdate,
     Updating,
@@ -63,8 +64,7 @@ impl PendingChange {
 /// The open import pane of one space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillImportView {
-    /// Names this opening of the pane, so a late answer to an earlier one
-    /// is dropped.
+    /// Names the current action, so an answer to an earlier one is dropped.
     token: u64,
     pub busy: Option<ImportBusy>,
     pub error: Option<String>,
@@ -89,9 +89,13 @@ pub struct SkillImportView {
 }
 
 impl SkillImportView {
-    fn open() -> Self {
+    fn next_token() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let token = NEXT.fetch_add(1, Ordering::Relaxed);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn open() -> Self {
+        let token = Self::next_token();
         Self {
             token,
             busy: None,
@@ -465,6 +469,40 @@ impl AppState {
                 Err(format!("Could not import {bundle} on {worker}: {why}"))
             }
         }
+    }
+
+    /// Locks the pane while an explicit pin or worker sync is underway.
+    pub fn begin_skill_rollout(&mut self, space: &str) -> Option<u64> {
+        let view = self.skills.get_mut(space)?.import.as_mut()?;
+        if view.busy.is_some() {
+            return None;
+        }
+        view.token = SkillImportView::next_token();
+        view.busy = Some(ImportBusy::RollingOut);
+        view.error = None;
+        view.outcome = None;
+        Some(view.token)
+    }
+
+    /// Applies the result only if the original rollout still owns the pane.
+    /// A stale result must not publish a new activity message.
+    pub fn finish_skill_rollout(
+        &mut self,
+        space: &str,
+        token: u64,
+        outcome: Option<(String, Vec<SkillOutcome>)>,
+        error: Option<String>,
+    ) -> bool {
+        let Some(view) = self.import_mut(space, token) else {
+            return false;
+        };
+        if view.busy != Some(ImportBusy::RollingOut) {
+            return false;
+        }
+        view.busy = None;
+        view.outcome = outcome;
+        view.error = error;
+        true
     }
 
     /// Starts reading what Threadlane imported on the space's workers.

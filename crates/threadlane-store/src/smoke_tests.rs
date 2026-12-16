@@ -38,6 +38,7 @@ const TABLES: &[&str] = &[
     "run_events",
     "runs",
     "sessions",
+    "skill_pins",
     "source_cursors",
     "space",
     "standing_rules",

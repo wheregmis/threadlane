@@ -11,7 +11,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use threadlane_core::ids::MachineId;
-use threadlane_core::skill_import::{BundlePreview, ImportState, SkillResult, SkillUpdate};
+use threadlane_core::skill_import::{
+    BundlePreview, ImportState, InstalledBundle, RolloutState, SkillResult, SkillUpdate,
+};
 use threadlane_desktop::{
     Activity, ImportBusy, PendingChange, SkillImportView, bound_warning, count_form, describe,
     import_worker_label, installed_line, license_line, short_commit, skill_outcome_line,
@@ -22,7 +24,238 @@ use crate::components::{button, field, meta, section};
 use crate::icons::AppIcon;
 use crate::tokens::{SCROLLBAR_GUTTER, SM, Status, TYPE_BODY, XS};
 
+enum RolloutAction {
+    Pin {
+        review: String,
+        expected: Option<String>,
+    },
+    Unpin(String),
+    Sync {
+        review: String,
+        machine: MachineId,
+        worker: String,
+        expected: Option<InstalledBundle>,
+        revision: String,
+    },
+}
+
 impl Desktop {
+    fn change_skill_rollout(
+        &mut self,
+        space: String,
+        action: RolloutAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(token) = self.state.begin_skill_rollout(&space) else {
+            return;
+        };
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let client = core.read().await;
+                let result = match action {
+                    RolloutAction::Pin { review, expected } => client
+                        .pin_skill_bundle(Some(&space), review, expected)
+                        .await
+                        .map(|()| (None, "Skill revision pinned for this space.".to_owned())),
+                    RolloutAction::Unpin(review) => client
+                        .unpin_skill_bundle(Some(&space), review)
+                        .await
+                        .map(|()| (None, "Pin removed. Worker files were not changed.".to_owned())),
+                    RolloutAction::Sync {
+                        review,
+                        machine,
+                        worker,
+                        expected,
+                        revision,
+                    } => client
+                        .sync_pinned_skill_bundle(Some(&space), review, machine, expected)
+                        .await
+                        .map(|skills| {
+                            let note = if skills.is_empty() {
+                                format!("{worker} already reports revision {revision}.")
+                            } else if skills
+                                .iter()
+                                .any(|skill| matches!(skill.result, SkillResult::Kept { .. }))
+                            {
+                                format!("Some skills stayed unchanged while syncing {revision} on {worker}. Check the result.")
+                            } else {
+                                format!("{worker} applied reviewed revision {revision}.")
+                            };
+                            (Some((worker, skills)), note)
+                        }),
+                }
+                .map_err(|error| describe(&error));
+                (space, result)
+            },
+            move |this, (space, result), cx| {
+                let (outcome, error, report) = match result {
+                    Ok((outcome, note)) => (outcome, None, Activity::Done(note)),
+                    Err(why) => (None, Some(why.clone()), Activity::Failed(why)),
+                };
+                let applied = this
+                    .state
+                    .finish_skill_rollout(&space, token, outcome, error);
+                // Even a stale completion might have changed worker inventory.
+                this.load_imported_skills(space, cx);
+                if applied {
+                    this.state.report(report);
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn skill_rollout_list<E: ParentElement>(
+        &self,
+        mut pane: E,
+        space: &str,
+        view: &SkillImportView,
+        cx: &mut Context<Self>,
+    ) -> E {
+        let Some(imported) = &view.imported else {
+            return pane;
+        };
+        if imported.rollouts.is_empty() {
+            return pane;
+        }
+        let busy = view.busy.is_some() || view.listing || view.listing_error.is_some();
+        pane = pane.child(section("Space skill rollout")).child(
+            meta(
+                "A pin selects one reviewed revision. Each worker changes only when you sync it. Changing a pin does not cancel a sync already queued.",
+                cx,
+            )
+            .whitespace_normal(),
+        );
+        for rollout in &imported.rollouts {
+            let pin = &rollout.pin;
+            let id = &pin.review;
+            let (unpin_space, unpin_review) = (space.to_owned(), id.clone());
+            let mut rows = v_flex()
+                .gap(XS)
+                .child(
+                    section(format!(
+                        "{} · {}",
+                        pin.name,
+                        short_commit(&pin.source.commit)
+                    ))
+                    .child(
+                        button(SharedString::from(format!("skill-unpin-{id}")))
+                            .small()
+                            .ghost()
+                            .label("Unpin")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.change_skill_rollout(
+                                    unpin_space.clone(),
+                                    RolloutAction::Unpin(unpin_review.clone()),
+                                    cx,
+                                );
+                            })),
+                    ),
+                )
+                .child(
+                    meta(
+                        format!("{} / {}", pin.source.repository, pin.source.path),
+                        cx,
+                    )
+                    .whitespace_normal(),
+                );
+            for worker in &rollout.workers {
+                let status = match &worker.state {
+                    RolloutState::Current if worker.listed_by.is_empty() => {
+                        "Pinned revision installed; provider readiness unconfirmed".to_owned()
+                    }
+                    RolloutState::Current => {
+                        let names: Vec<_> =
+                            worker.listed_by.iter().map(|kind| kind.as_str()).collect();
+                        format!("Pinned revision installed · listed by {}", names.join(", "))
+                    }
+                    RolloutState::Missing => "Not installed".to_owned(),
+                    RolloutState::Behind { commit } => {
+                        format!("Different revision · {}", short_commit(commit))
+                    }
+                    RolloutState::Incomplete => "Pinned revision partially installed".to_owned(),
+                    RolloutState::Conflicting => {
+                        "Conflicting imports; inspect installed skills below".to_owned()
+                    }
+                    RolloutState::Offline => "Offline".to_owned(),
+                    RolloutState::Outdated => "Update Threadlane on this worker".to_owned(),
+                    RolloutState::Unknown => {
+                        "Inventory unavailable; refresh or check the worker logs".to_owned()
+                    }
+                };
+                let mut line = h_flex()
+                    .gap(SM)
+                    .flex_wrap()
+                    .items_center()
+                    .child(meta(format!("{}: {status}", worker.name), cx).whitespace_normal());
+                if matches!(
+                    worker.state,
+                    RolloutState::Missing | RolloutState::Behind { .. } | RolloutState::Incomplete
+                ) {
+                    let sync_space = space.to_owned();
+                    let review = id.clone();
+                    let name = worker.name.clone();
+                    let machine = worker.machine;
+                    let expected = worker.expected.clone();
+                    let revision = short_commit(&pin.source.commit);
+                    line = line.child(
+                        button(SharedString::from(format!("skill-sync-{id}-{machine}")))
+                            .small()
+                            .outline()
+                            .label(if matches!(worker.state, RolloutState::Behind { .. }) {
+                                "Replace with pin"
+                            } else {
+                                "Sync pin"
+                            })
+                            .accessibility_label(format!("Sync pinned {} on {name}", pin.name))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.change_skill_rollout(
+                                    sync_space.clone(),
+                                    RolloutAction::Sync {
+                                        review: review.clone(),
+                                        machine,
+                                        worker: name.clone(),
+                                        expected: expected.clone(),
+                                        revision: revision.clone(),
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                rows = rows.child(line);
+                if matches!(worker.state, RolloutState::Behind { .. }) {
+                    let dropped: Vec<_> = worker
+                        .expected
+                        .iter()
+                        .flat_map(|bundle| &bundle.skills)
+                        .filter(|name| !pin.skills.contains(name))
+                        .map(String::as_str)
+                        .collect();
+                    if !dropped.is_empty() {
+                        rows = rows.child(
+                            meta(
+                                format!(
+                                    "Replacing this revision removes {} on this worker.",
+                                    dropped.join(", ")
+                                ),
+                                cx,
+                            )
+                            .whitespace_normal()
+                            .text_color(Status::Waiting.text(cx.theme())),
+                        );
+                    }
+                }
+            }
+            pane = pane.child(rows);
+        }
+        pane
+    }
+
     fn preview_skill_bundle(&mut self, space: String, cx: &mut Context<Self>) {
         let source = self.skill_source.read(cx).value().trim().to_owned();
         if source.is_empty() {
@@ -548,6 +781,7 @@ impl Desktop {
                             })),
                     ),
             );
+        pane = self.skill_rollout_list(pane, space, view, cx);
         pane = self.imported_list(pane, space, view, cx);
         if let Some(preview) = &view.preview {
             pane = self.bundle_review(pane, preview, cx);
@@ -713,6 +947,30 @@ impl Desktop {
             (_, Some(worker)) => format!("Install on {}", worker.name),
             (_, None) => "Pick a worker to install".to_owned(),
         };
+        let expected = view.imported.as_ref().and_then(|imported| {
+            imported
+                .rollouts
+                .iter()
+                .find(|rollout| {
+                    rollout
+                        .pin
+                        .source
+                        .repository
+                        .eq_ignore_ascii_case(&preview.source.repository)
+                        && rollout.pin.source.path == preview.source.path
+                })
+                .map(|rollout| rollout.pin.review.clone())
+        });
+        let pin_current = expected.as_ref() == Some(&preview.review);
+        let pin_label = if pin_current {
+            "Pinned for this space"
+        } else if expected.is_some() {
+            "Replace space pin"
+        } else {
+            "Pin for this space"
+        };
+        let pin_space = space.to_owned();
+        let review = preview.review.clone();
         pane.child(section("Worker"))
             .child(
                 meta(
@@ -731,7 +989,16 @@ impl Desktop {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.install_skill_bundle(install.clone(), cx);
                         })),
-                ),
+                )
+                .gap(XS).flex_wrap()
+                .child(button("space-skill-pin")
+                    .outline().label(pin_label)
+                    .disabled(busy || pin_current || view.listing || view.imported.is_none() || view.listing_error.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_skill_rollout(pin_space.clone(), RolloutAction::Pin {
+                            review: review.clone(), expected: expected.clone(),
+                        }, cx);
+                    }))),
             )
     }
 }

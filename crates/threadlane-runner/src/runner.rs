@@ -1955,9 +1955,12 @@ impl Inner {
         if self.recovery_pending.load(Ordering::Acquire) {
             self.recover_locked().await;
         }
-        let updating = matches!(change, SkillChange::Update { .. });
+        let updating = matches!(
+            change,
+            SkillChange::Update { .. } | SkillChange::SyncPinned { .. }
+        );
         let (taken, unlisted) = match &change {
-            SkillChange::Update { bundle, .. } => {
+            SkillChange::Update { bundle, .. } | SkillChange::SyncPinned { bundle, .. } => {
                 self.refresh_skills().await;
                 let taken = bundle
                     .skills
@@ -1983,6 +1986,9 @@ impl Inner {
             SkillChange::Remove { name, commit } => {
                 crate::skill_import::uninstall(&base, &name, &commit)
             }
+            SkillChange::SyncPinned { expected, bundle } => {
+                crate::skill_import::sync_pin(&base, expected.as_ref(), &bundle, &taken, &unlisted)
+            }
         })
         .await
         .map_err(|error| format!("the change stopped: {error}"));
@@ -1990,7 +1996,10 @@ impl Inner {
         let mut outcome = changed??;
         if updating {
             for skill in &mut outcome {
-                if skill.result != SkillResult::Removed {
+                if !matches!(
+                    skill.result,
+                    SkillResult::Removed | SkillResult::Kept { .. }
+                ) {
                     skill.found_by = self.listed_by(&skill.name);
                     skill.readiness = self.readiness(&skill.name).await;
                 }
@@ -2035,6 +2044,8 @@ impl Inner {
         capabilities[threadlane_core::skill_import::CAPABILITY] =
             self.config.imported_skills.is_some().into();
         capabilities[threadlane_core::skill_import::CHANGE_CAPABILITY] =
+            self.config.imported_skills.is_some().into();
+        capabilities[threadlane_core::skill_import::ROLLOUT_CAPABILITY] =
             self.config.imported_skills.is_some().into();
         if let Some(imported) = self
             .imported

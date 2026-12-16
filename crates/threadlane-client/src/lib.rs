@@ -1026,6 +1026,70 @@ impl ClientCore {
         }
     }
 
+    /// Saves reviewed content as the desired revision in this space.
+    ///
+    /// # Errors
+    /// A stale review, changed pin, or a connection or hub error.
+    pub async fn pin_skill_bundle(
+        &self,
+        space: Option<&str>,
+        review: String,
+        expected: Option<String>,
+    ) -> Result<(), ClientError> {
+        match self
+            .org(space, OrgRequest::PinSkillBundle { review, expected })
+            .await?
+        {
+            (_, OrgReply::SkillPinChanged) => Ok(()),
+            (space, _) => Err(wrong_reply(&space, "a saved skill pin")),
+        }
+    }
+
+    /// Stops tracking this pin; worker files are not changed.
+    ///
+    /// # Errors
+    /// A changed pin or a connection or hub error.
+    pub async fn unpin_skill_bundle(
+        &self,
+        space: Option<&str>,
+        review: String,
+    ) -> Result<(), ClientError> {
+        match self
+            .org(space, OrgRequest::UnpinSkillBundle { review })
+            .await?
+        {
+            (_, OrgReply::SkillPinChanged) => Ok(()),
+            (space, _) => Err(wrong_reply(&space, "a removed skill pin")),
+        }
+    }
+
+    /// Sends an exact pin to one worker.
+    ///
+    /// # Errors
+    /// A changed pin, a worker unable to apply it, or a connection or hub error.
+    pub async fn sync_pinned_skill_bundle(
+        &self,
+        space: Option<&str>,
+        review: String,
+        machine: threadlane_core::ids::MachineId,
+        expected: Option<threadlane_core::skill_import::InstalledBundle>,
+    ) -> Result<Vec<threadlane_core::skill_import::SkillOutcome>, ClientError> {
+        match self
+            .org(
+                space,
+                OrgRequest::SyncReviewedSkillBundle {
+                    review,
+                    machine,
+                    expected,
+                },
+            )
+            .await?
+        {
+            (_, OrgReply::SkillsImported { skills }) => Ok(skills),
+            (space, _) => Err(wrong_reply(&space, "synced skills")),
+        }
+    }
+
     /// What Threadlane imported on each worker of the space, and the agents
     /// that bind those skills (#907). Older hubs refuse it.
     ///

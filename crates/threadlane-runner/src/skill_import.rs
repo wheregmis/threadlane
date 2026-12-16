@@ -17,7 +17,7 @@ use std::time::Duration;
 use threadlane_core::model::BackendKind;
 use threadlane_core::skill_import::{
     BundleSkill, ImportOutcome, InstalledBundle, SkillBundle, SkillOutcome, SkillResult,
-    skills_root,
+    rollout_entry, skills_root,
 };
 
 /// Which import wrote which skill.
@@ -92,8 +92,7 @@ pub(crate) fn install(
 
 /// Whether `entry` was imported from the folder `bundle` comes from.
 fn from_same(entry: &InstalledBundle, bundle: &SkillBundle) -> bool {
-    (&entry.source.repository, &entry.source.path)
-        == (&bundle.source.repository, &bundle.source.path)
+    entry.source.same_folder(&bundle.source)
 }
 
 fn short(commit: &str) -> String {
@@ -154,9 +153,7 @@ pub(crate) fn update(
         .position(|entry| entry.is(name, commit))
         .ok_or_else(|| stale(name, commit))?;
     let old = kept[at].clone();
-    if (&bundle.source.repository, &bundle.source.path)
-        != (&old.source.repository, &old.source.path)
-    {
+    if !from_same(&old, bundle) {
         return Err(format!(
             "the reviewed revision comes from {}, not from where {name} was imported ({}). \
              Nothing was changed",
@@ -272,6 +269,42 @@ pub(crate) fn update(
         let _ = remove(&record_dir(base, name, commit));
     }
     Ok(outcome)
+}
+
+/// Syncs only if the worker still has the import shown to the owner.
+///
+/// Call with the runner's import lock held for the entire comparison and write.
+pub(crate) fn sync_pin(
+    base: &Path,
+    expected: Option<&InstalledBundle>,
+    bundle: &SkillBundle,
+    taken: &BTreeMap<String, Vec<BackendKind>>,
+    unlisted: &[(BackendKind, String)],
+) -> ImportOutcome {
+    bundle.check()?;
+    let unavailable = |error: io::Error| format!("cannot verify imported skills: {error}");
+    recover(base).map_err(unavailable)?;
+    let installed = inventory(base).map_err(unavailable)?;
+    let names: Vec<_> = bundle
+        .skills
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    let current = rollout_entry(&bundle.name, &bundle.source, &names, &installed)?;
+    if current != expected {
+        return Err("the worker's import changed; refresh the rollout before syncing".to_owned());
+    }
+    match current {
+        Some(entry) if entry.source.commit != bundle.source.commit => update(
+            base,
+            &entry.name,
+            &entry.source.commit,
+            bundle,
+            taken,
+            unlisted,
+        ),
+        _ => install(base, bundle, taken),
+    }
 }
 
 /// Deletes the skills `name` at `commit` wrote under `base` (#907), and only
@@ -428,6 +461,27 @@ pub(crate) fn inventory(base: &Path) -> io::Result<Vec<InstalledBundle>> {
 }
 
 fn inventory_within(base: &Path, window: Duration) -> io::Result<Vec<InstalledBundle>> {
+    // The live directories may reach the new revision before installed.json.
+    // Recovery preserves both sets when it cannot tell which one committed.
+    // Keep inventory (and therefore further writes) unavailable until the
+    // owner reconciles the live files and moves the recovery archive aside.
+    match fs::read_dir(base) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == "replaced" || name.starts_with("replaced.interrupted-") {
+                    return Err(io::Error::other(format!(
+                        "skill replacement is unfinished or needs reconciliation: {}",
+                        entry.path().display()
+                    )));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let mut kept: Vec<InstalledBundle> = match fs::read(base.join(INVENTORY)) {
         Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => from_records(base, window)?,
@@ -508,7 +562,10 @@ fn recorded_skills(base: &Path, bundle: &SkillBundle) -> Vec<String> {
     fs::read(record_dir(base, &bundle.name, &bundle.source.commit).join("source.json"))
         .ok()
         .and_then(|data| serde_json::from_slice::<InstalledBundle>(&data).ok())
-        .filter(|record| record.source == bundle.source)
+        .filter(|record| {
+            record.source.same_folder(&bundle.source)
+                && record.source.commit == bundle.source.commit
+        })
         .map(|record| record.skills)
         .unwrap_or_default()
 }
@@ -1062,7 +1119,7 @@ mod tests {
         fs::rename(base.join("skills/junit"), base.join("replaced/junit")).unwrap();
         // Reading the inventory for a report, perhaps while a change runs,
         // moves nothing back.
-        inventory(base).unwrap();
+        assert!(inventory(base).is_err());
         assert!(base.join("replaced/junit").exists());
         assert!(!base.join("skills/junit").exists());
         // The next change, or the runner starting, puts it back first.
@@ -1085,6 +1142,106 @@ mod tests {
                     .starts_with("removing.interrupted-")
             });
         assert!(kept_aside);
+    }
+
+    #[test]
+    fn a_pin_for_an_empty_worker_refuses_a_late_disjoint_import_and_allows_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let taken = BTreeMap::new();
+        let mut older = at('a', vec![skill("old", &[("SKILL.md", "old", false)])]);
+        older.source.repository = "ACME/Plugins".into();
+        let mut pin = at('b', vec![skill("new", &[("SKILL.md", "new", false)])]);
+        pin.source.repository = "acme/plugins".into();
+        pin.name = "renamed".into();
+
+        install(base, &older, &taken).unwrap();
+        let shown = inventory(base).unwrap().pop().unwrap();
+        assert!(
+            sync_pin(base, None, &pin, &taken, &[])
+                .unwrap_err()
+                .contains("import changed")
+        );
+        assert_eq!(read(base, "old/SKILL.md"), "old");
+        assert!(!base.join("skills/new").exists());
+        assert_eq!(inventory(base).unwrap(), std::slice::from_ref(&shown));
+
+        sync_pin(base, Some(&shown), &pin, &taken, &[]).unwrap();
+        assert!(!base.join("skills/old").exists());
+        assert_eq!(read(base, "new/SKILL.md"), "new");
+        assert_eq!(inventory(base).unwrap()[0].name, "renamed");
+    }
+
+    #[test]
+    fn a_pin_refuses_a_stale_removal_warning_even_at_the_same_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let taken = BTreeMap::new();
+        let shared = skill("junit", &[("SKILL.md", "shared", false)]);
+        let late = skill("pytest", &[("SKILL.md", "late", false)]);
+        let original = at('a', vec![shared.clone(), late]);
+        let existing = BTreeMap::from([("pytest".to_owned(), vec![BackendKind::Claude])]);
+        let partial = install(base, &original, &existing).unwrap();
+        assert!(matches!(partial[1].result, SkillResult::Kept { .. }));
+        let warning = inventory(base).unwrap().pop().unwrap();
+
+        // An ordinary retry at the same commit can finish an earlier partial import.
+        install(base, &original, &taken).unwrap();
+        let pin = at('b', vec![shared]);
+        assert!(
+            sync_pin(base, Some(&warning), &pin, &taken, &[])
+                .unwrap_err()
+                .contains("import changed")
+        );
+        assert_eq!(read(base, "pytest/SKILL.md"), "late");
+        assert_eq!(
+            inventory(base).unwrap()[0].source.commit,
+            original.source.commit
+        );
+    }
+
+    #[test]
+    fn interrupted_replacement_cannot_report_the_old_revision_as_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let old = at('a', vec![skill("junit", &[("SKILL.md", "old", false)])]);
+        install(base, &old, &BTreeMap::new()).unwrap();
+        let recorded_before = fs::read(base.join(INVENTORY)).unwrap();
+
+        // The replacement moved its new files into place, then stopped
+        // before the atomic inventory write.
+        fs::create_dir(base.join("replaced")).unwrap();
+        fs::rename(base.join("skills/junit"), base.join("replaced/junit")).unwrap();
+        fs::create_dir(base.join("skills/junit")).unwrap();
+        fs::write(base.join("skills/junit/SKILL.md"), "new").unwrap();
+        assert!(inventory(base).is_err());
+        recover(base).unwrap();
+        recover(base).unwrap();
+        let archived = fs::read_dir(base)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("replaced.interrupted-")
+            })
+            .expect("old revision is preserved");
+        assert_eq!(
+            fs::read_to_string(archived.path().join("junit/SKILL.md")).unwrap(),
+            "old"
+        );
+        assert_eq!(read(base, "junit/SKILL.md"), "new");
+        assert_eq!(fs::read(base.join(INVENTORY)).unwrap(), recorded_before);
+        assert!(
+            inventory(base)
+                .unwrap_err()
+                .to_string()
+                .contains("needs reconciliation")
+        );
+        assert!(install(base, &old, &BTreeMap::new()).is_err());
+        assert!(uninstall(base, &old.name, &old.source.commit).is_err());
+        assert_eq!(read(base, "junit/SKILL.md"), "new");
     }
 
     #[cfg(unix)]

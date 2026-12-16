@@ -16,16 +16,17 @@ use threadlane_core::client::ApiError;
 use threadlane_core::github::GithubSource;
 use threadlane_core::ids::MachineId;
 use threadlane_core::link::HubMessage;
-use threadlane_core::model::{Machine, MachineStatus};
+use threadlane_core::model::{BackendKind, Machine, MachineStatus};
 use threadlane_core::skill_import::{
     BoundAgent, BundlePreview, BundleSkill, BundleSource, ImportOutcome, ImportState, ImportWorker,
     ImportedSkills, InstalledBundle, LeftOut, MAX_BYTES, MAX_FILES, PreviewFile, PreviewSkill,
-    SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome, SkillUpdate, WorkerImports,
-    installed, safe_path, too_large, valid_bundle_name, valid_skill_name,
+    RolloutState, RolloutWorker, SKILL_FILE, SkillBundle, SkillChange, SkillFile, SkillOutcome,
+    SkillPin, SkillRollout, SkillUpdate, WorkerImports, installed, rollout_entry, safe_path,
+    too_large, valid_bundle_name, valid_skill_name,
 };
 use threadlane_core::store::MachineStore as _;
 use threadlane_core::store::OrgStore as _;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinSet;
 
 use crate::core::HubCore;
@@ -46,6 +47,7 @@ const MAX_REF_PARTS: usize = 5;
 /// Reviews waiting to be installed, and installs waiting for their worker.
 #[derive(Debug, Default)]
 pub(crate) struct Imports {
+    pin_dispatch: AsyncMutex<()>,
     reviews: Mutex<VecDeque<(String, SkillBundle)>>,
     waiting: Mutex<HashMap<String, (MachineId, oneshot::Sender<ImportOutcome>)>>,
 }
@@ -91,6 +93,32 @@ impl Imports {
             .lock()
             .expect("imports lock poisoned")
             .remove(id);
+    }
+}
+
+struct PendingImport<'a> {
+    imports: &'a Imports,
+    id: String,
+    answer: oneshot::Receiver<ImportOutcome>,
+}
+
+impl Drop for PendingImport<'_> {
+    fn drop(&mut self) {
+        self.imports.forget(&self.id);
+    }
+}
+
+impl PendingImport<'_> {
+    async fn wait(mut self, worker: &Machine, what: &str) -> Result<Vec<SkillOutcome>, ApiError> {
+        match tokio::time::timeout(INSTALL_TIMEOUT, &mut self.answer).await {
+            Ok(Ok(outcome)) => {
+                outcome.map_err(|why| ApiError::Invalid(format!("{} refused: {why}", worker.name)))
+            }
+            _ => Err(ApiError::Internal(format!(
+                "{} has not answered and may still finish the {what}; refresh to check",
+                worker.name
+            ))),
+        }
     }
 }
 
@@ -202,13 +230,37 @@ impl HubCore {
     /// What Threadlane imported on each worker of the space, and the agents
     /// that bind skill names (#907).
     pub(crate) async fn imported_skills(&self) -> Result<ImportedSkills, ApiError> {
-        let workers = self
+        let machines: Vec<_> = self
             .workers()
             .await?
             .into_iter()
-            .map(|machine| WorkerImports {
+            .map(|machine| {
+                let bundles = installed(&machine.capabilities);
+                (machine, bundles)
+            })
+            .collect();
+        let rollouts = self
+            .inner
+            .db
+            .skill_pins()
+            .await
+            .map_err(api_error)?
+            .into_iter()
+            .map(|pin| {
+                let workers = machines
+                    .iter()
+                    .map(|(machine, bundles)| {
+                        self.rollout_worker(&pin, machine, bundles.as_deref())
+                    })
+                    .collect();
+                SkillRollout { pin, workers }
+            })
+            .collect();
+        let workers = machines
+            .into_iter()
+            .map(|(machine, bundles)| WorkerImports {
                 state: change_state(&machine),
-                bundles: installed(&machine.capabilities).unwrap_or_default(),
+                bundles: bundles.unwrap_or_default(),
                 machine: machine.id,
                 name: machine.name,
                 is_hub: machine.is_hub,
@@ -216,8 +268,156 @@ impl HubCore {
             .collect();
         Ok(ImportedSkills {
             workers,
+            rollouts,
             bound: self.bound().await?,
         })
+    }
+
+    pub(crate) async fn pin_skill_bundle(
+        &self,
+        review: &str,
+        expected: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let bundle = self.inner.skill_imports.reviewed(review).ok_or_else(|| {
+            ApiError::NotFound("that review is no longer kept; preview the bundle again".to_owned())
+        })?;
+        let _dispatch = self.inner.skill_imports.pin_dispatch.lock().await;
+        self.inner
+            .db
+            .pin_skill_bundle(&pin_of(review, &bundle), expected, &bundle)
+            .await
+            .map_err(api_error)
+    }
+
+    pub(crate) async fn unpin_skill_bundle(&self, review: &str) -> Result<(), ApiError> {
+        let _dispatch = self.inner.skill_imports.pin_dispatch.lock().await;
+        self.inner
+            .db
+            .unpin_skill_bundle(review)
+            .await
+            .map_err(api_error)
+    }
+
+    pub(crate) async fn sync_pinned_skill_bundle(
+        &self,
+        review: &str,
+        machine: MachineId,
+        expected: Option<&InstalledBundle>,
+    ) -> Result<Vec<SkillOutcome>, ApiError> {
+        let dispatch = self.inner.skill_imports.pin_dispatch.lock().await;
+        let worker = self.worker(machine).await?;
+        let bundle = self
+            .inner
+            .db
+            .pinned_skill_bundle(review)
+            .await
+            .map_err(api_error)?;
+        let pin = pin_of(review, &bundle);
+        let bundles = installed(&worker.capabilities);
+        let row = self.rollout_worker(&pin, &worker, bundles.as_deref());
+        match row.state {
+            RolloutState::Missing
+            | RolloutState::Incomplete
+            | RolloutState::Behind { .. }
+            | RolloutState::Current => {
+                if row.expected.as_ref() != expected {
+                    return Err(ApiError::Invalid(format!(
+                        "{}'s imported skills changed; refresh and review before syncing",
+                        worker.name
+                    )));
+                }
+                if row.state == RolloutState::Current {
+                    return Ok(Vec::new());
+                }
+            }
+            RolloutState::Offline => return Err(offline(&worker)),
+            RolloutState::Outdated => {
+                return Err(ApiError::Invalid(format!(
+                    "update {} before syncing skills",
+                    worker.name
+                )));
+            }
+            RolloutState::Conflicting => {
+                return Err(ApiError::Invalid(format!(
+                    "{} has ambiguous or conflicting imports; inspect them before syncing",
+                    worker.name
+                )));
+            }
+            RolloutState::Unknown => {
+                return Err(ApiError::Invalid(format!(
+                    "{} has not reported a usable import inventory; refresh and check worker logs before syncing",
+                    worker.name
+                )));
+            }
+        }
+        let pending = self.enqueue_import(&worker, |id| HubMessage::ChangeSkills {
+            id,
+            change: SkillChange::SyncPinned {
+                expected: expected.cloned(),
+                bundle: Box::new(bundle),
+            },
+        })?;
+        // Changing a pin after enqueue does not cancel this reviewed command.
+        drop(dispatch);
+        pending.wait(&worker, "sync").await
+    }
+
+    fn rollout_worker(
+        &self,
+        pin: &SkillPin,
+        machine: &Machine,
+        bundles: Option<&[InstalledBundle]>,
+    ) -> RolloutWorker {
+        let now = self.inner.clock.now();
+        let fresh = machine.last_seen.is_some_and(|seen| {
+            now.saturating_since(seen) <= threadlane_core::worker_skills::STALE_AFTER
+        });
+        let capable = machine
+            .capabilities
+            .get(threadlane_core::skill_import::ROLLOUT_CAPABILITY)
+            == Some(&Json::Bool(true));
+        let (state, expected) = match (change_state(machine), capable, fresh, bundles) {
+            (ImportState::Offline, _, _, _) => (RolloutState::Offline, None),
+            (ImportState::Outdated, _, _, _) | (_, false, _, _) => (RolloutState::Outdated, None),
+            (_, _, false, _) | (_, _, _, None) => (RolloutState::Unknown, None),
+            (_, _, true, Some(bundles)) => {
+                match rollout_entry(&pin.name, &pin.source, &pin.skills, bundles) {
+                    Ok(None) => (RolloutState::Missing, None),
+                    Ok(Some(old)) => {
+                        let state = if old.source.commit != pin.source.commit {
+                            RolloutState::Behind {
+                                commit: old.source.commit.clone(),
+                            }
+                        } else if pin.skills.iter().all(|name| old.skills.contains(name)) {
+                            RolloutState::Current
+                        } else {
+                            RolloutState::Incomplete
+                        };
+                        (state, Some(old.clone()))
+                    }
+                    Err(_) => (RolloutState::Conflicting, None),
+                }
+            }
+        };
+        let listed_by = if state == RolloutState::Current {
+            BackendKind::ALL
+                .iter()
+                .copied()
+                .filter(|kind| {
+                    threadlane_core::worker_skills::reported(&machine.capabilities, *kind)
+                        .is_some_and(|names| pin.skills.iter().all(|name| names.contains(name)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        RolloutWorker {
+            machine: machine.id,
+            name: machine.name.clone(),
+            state,
+            expected,
+            listed_by,
+        }
     }
 
     async fn bound(&self) -> Result<Vec<BoundAgent>, ApiError> {
@@ -329,9 +529,7 @@ impl HubCore {
             ApiError::NotFound("that review is no longer kept; review the update again".to_owned())
         })?;
         let (worker, installed) = self.changeable(machine, name, commit).await?;
-        if (&bundle.source.repository, &bundle.source.path)
-            != (&installed.source.repository, &installed.source.path)
-        {
+        if !bundle.source.same_folder(&installed.source) {
             return Err(ApiError::Invalid(format!(
                 "that review is not of the folder {name} was imported from; review the update again"
             )));
@@ -374,6 +572,16 @@ impl HubCore {
         what: &str,
         message: impl FnOnce(String) -> HubMessage,
     ) -> Result<Vec<SkillOutcome>, ApiError> {
+        self.enqueue_import(worker, message)?
+            .wait(worker, what)
+            .await
+    }
+
+    fn enqueue_import(
+        &self,
+        worker: &Machine,
+        message: impl FnOnce(String) -> HubMessage,
+    ) -> Result<PendingImport<'_>, ApiError> {
         let imports = &self.inner.skill_imports;
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, answer) = oneshot::channel();
@@ -382,22 +590,28 @@ impl HubCore {
             .lock()
             .expect("imports lock poisoned")
             .insert(id.clone(), (worker.id, sender));
-        if !self.inner.wake.push_to(worker.id, &message(id.clone())) {
-            imports.forget(&id);
+        let pending = PendingImport {
+            imports,
+            id: id.clone(),
+            answer,
+        };
+        if !self.inner.wake.push_to(worker.id, &message(id)) {
             return Err(offline(worker));
         }
-        match tokio::time::timeout(INSTALL_TIMEOUT, answer).await {
-            Ok(Ok(outcome)) => {
-                outcome.map_err(|why| ApiError::Invalid(format!("{} refused: {why}", worker.name)))
-            }
-            _ => {
-                imports.forget(&id);
-                Err(ApiError::Internal(format!(
-                    "{} has not answered and may still finish the {what}; refresh to check",
-                    worker.name
-                )))
-            }
-        }
+        Ok(pending)
+    }
+}
+
+fn pin_of(review: &str, bundle: &SkillBundle) -> SkillPin {
+    SkillPin {
+        review: review.to_owned(),
+        name: bundle.name.clone(),
+        source: bundle.source.clone(),
+        skills: bundle
+            .skills
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect(),
     }
 }
 

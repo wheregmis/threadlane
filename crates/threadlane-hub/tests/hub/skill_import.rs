@@ -10,7 +10,7 @@ use threadlane_core::ids::MachineId;
 use threadlane_core::link::{HubLink, HubMessage, LinkError};
 use threadlane_core::model::{MachineReport, MachineStatus};
 use threadlane_core::skill_import::{
-    BundlePreview, ImportState, SkillBundle, SkillOutcome, SkillResult,
+    BundlePreview, ImportState, InstalledBundle, SkillBundle, SkillOutcome, SkillResult,
 };
 use threadlane_core::store::MachineStore;
 use threadlane_testkit::fakes::FakeGithub;
@@ -328,7 +328,7 @@ fn changing(bundles: &[(&str, char, &[&str])]) -> MachineReport {
                 "commit": commit(*digit), "reference": "main"}})
         })
         .collect();
-    report.capabilities = json!({"skill_import": true, "skill_change": true,
+    report.capabilities = json!({"skill_import": true, "skill_change": true, "skill_rollout_guard": true,
         "imported_skills": bundles});
     report
 }
@@ -659,4 +659,364 @@ async fn stale_offline_and_refused_changes_fail_clearly() {
             .iter()
             .all(|w| w.bundles.is_empty())
     );
+}
+
+fn pin_request(review: &str, expected: Option<&str>) -> OrgRequest {
+    OrgRequest::PinSkillBundle {
+        review: review.to_owned(),
+        expected: expected.map(str::to_owned),
+    }
+}
+
+fn sync_request(review: &str, machine: MachineId) -> OrgRequest {
+    sync_from(review, machine, None)
+}
+
+fn sync_from(review: &str, machine: MachineId, expected: Option<InstalledBundle>) -> OrgRequest {
+    OrgRequest::SyncReviewedSkillBundle {
+        review: review.to_owned(),
+        machine,
+        expected,
+    }
+}
+
+async fn assert_no_skill_write(link: &Arc<dyn HubLink>) {
+    let next = async {
+        while let Some(message) = link.next_message().await {
+            assert!(
+                !matches!(
+                    message,
+                    HubMessage::ImportSkills { .. } | HubMessage::ChangeSkills { .. }
+                ),
+                "unexpected dispatch: {message:?}"
+            );
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(300), next).await;
+}
+
+#[tokio::test]
+async fn a_space_pin_survives_restart_and_syncs_only_the_selected_worker() {
+    use threadlane_core::model::BackendKind;
+    use threadlane_core::runtime::NoHooks;
+    use threadlane_core::skill_import::{RolloutState, SkillChange};
+
+    let (hub, github) = hub().await;
+    publish_junit(&github, 'b', "reviewed bytes");
+    let reviewed = preview(&hub).await.unwrap();
+    assert!(matches!(
+        org(&hub, pin_request(&reviewed.review, None))
+            .await
+            .unwrap(),
+        OrgReply::SkillPinChanged
+    ));
+    assert!(
+        received(&hub.link).await.is_none(),
+        "pinning never installs"
+    );
+
+    publish_junit(&github, 'c', "new branch head");
+    let newer = preview(&hub).await.unwrap();
+    assert!(org(&hub, pin_request(&newer.review, None)).await.is_err());
+
+    // No GitHub reader or in-memory preview cache on the restarted hub.
+    let hub = hub.restart(Arc::new(NoHooks)).await;
+    hub.link.hello(&changing(&[])).await.unwrap();
+    let (laptop, laptop_link) = hub.other_machine("laptop").await;
+    laptop_link
+        .hello(&changing(&[("testing", 'a', &["junit"])]))
+        .await
+        .unwrap();
+    let (old, _old_link) = hub.other_machine("old").await;
+    let rollout = imported(&hub).await.rollouts.pop().unwrap();
+    assert_eq!(rollout.pin.review, reviewed.review);
+    let status = |id| {
+        rollout
+            .workers
+            .iter()
+            .find(|row| row.machine == id)
+            .unwrap()
+    };
+    assert_eq!(status(hub.machine).state, RolloutState::Missing);
+    assert_eq!(
+        status(laptop).state,
+        RolloutState::Behind {
+            commit: commit('a')
+        }
+    );
+    assert_eq!(status(old).state, RolloutState::Outdated);
+    assert!(
+        changed(&hub, sync_request(&reviewed.review, old))
+            .await
+            .is_err()
+    );
+
+    let receiver = async {
+        let (id, change) = change_received(&laptop_link).await.unwrap();
+        let SkillChange::SyncPinned {
+            expected: Some(old),
+            bundle,
+        } = change
+        else {
+            panic!("expected a guarded update");
+        };
+        assert!(old.is("testing", &commit('a')));
+        assert_eq!(bundle.source.commit, commit('b'));
+        assert_eq!(
+            &*bundle.skills[0]
+                .files
+                .iter()
+                .find(|file| file.path == "notes.md")
+                .unwrap()
+                .data,
+            b"reviewed bytes"
+        );
+        let mut report = changing(&[("testing", 'b', &["junit"])]);
+        report.capabilities["skills"] = json!({"codex": ["junit"]});
+        laptop_link.hello(&report).await.unwrap();
+        laptop_link
+            .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Updated)]))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        changed(
+            &hub,
+            sync_from(&reviewed.review, laptop, status(laptop).expected.clone())
+        ),
+        receiver
+    );
+    assert_eq!(result.unwrap()[0].result, SkillResult::Updated);
+    assert!(
+        received(&hub.link).await.is_none(),
+        "another worker was not contacted"
+    );
+
+    let rollout = imported(&hub).await.rollouts.pop().unwrap();
+    let row = rollout
+        .workers
+        .iter()
+        .find(|row| row.machine == laptop)
+        .unwrap();
+    assert_eq!(row.state, RolloutState::Current);
+    assert_eq!(row.listed_by, vec![BackendKind::Codex]);
+    assert!(
+        changed(
+            &hub,
+            sync_from(&reviewed.review, laptop, row.expected.clone())
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    let install_on_empty_worker = async {
+        let (id, change) = change_received(&hub.link).await.unwrap();
+        let SkillChange::SyncPinned {
+            expected: None,
+            bundle,
+        } = change
+        else {
+            panic!("expected a guarded first install");
+        };
+        assert_eq!(bundle.source.commit, commit('b'));
+        hub.link
+            .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Installed)]))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        changed(&hub, sync_request(&reviewed.review, hub.machine)),
+        install_on_empty_worker,
+    );
+    assert_eq!(result.unwrap()[0].result, SkillResult::Installed);
+
+    let other_space = TestHub::start().await;
+    assert!(imported(&other_space).await.rollouts.is_empty());
+    assert!(
+        changed(
+            &other_space,
+            sync_request(&reviewed.review, other_space.machine)
+        )
+        .await
+        .is_err()
+    );
+    assert!(matches!(
+        org(
+            &hub,
+            OrgRequest::UnpinSkillBundle {
+                review: reviewed.review.clone()
+            }
+        )
+        .await
+        .unwrap(),
+        OrgReply::SkillPinChanged
+    ));
+    let listing = imported(&hub).await;
+    assert!(listing.rollouts.is_empty());
+    assert!(
+        listing
+            .workers
+            .iter()
+            .find(|row| row.machine == laptop)
+            .unwrap()
+            .bundles[0]
+            .is("testing", &commit('b'))
+    );
+    assert!(
+        changed(&hub, sync_request(&reviewed.review, laptop))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_pin_rejects_stale_actions_and_never_overwrites_an_ambiguous_import() {
+    use threadlane_core::skill_import::RolloutState;
+    let (hub, github) = hub().await;
+    publish_junit(&github, 'a', "first");
+    let first = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&first.review, None)).await.unwrap();
+    publish_junit(&github, 'b', "second");
+    let second = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&second.review, Some(&first.review)))
+        .await
+        .unwrap();
+    assert!(
+        org(
+            &hub,
+            OrgRequest::UnpinSkillBundle {
+                review: first.review.clone()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        changed(&hub, sync_request(&first.review, hub.machine))
+            .await
+            .is_err()
+    );
+
+    hub.link
+        .hello(&changing(&[
+            ("testing", 'a', &["other"]),
+            ("testing", 'c', &["junit"]),
+        ]))
+        .await
+        .unwrap();
+    let listed = imported(&hub).await;
+    assert_eq!(
+        listed.rollouts[0].workers[0].state,
+        RolloutState::Conflicting
+    );
+    let (result, ()) = tokio::join!(
+        changed(&hub, sync_request(&second.review, hub.machine)),
+        assert_no_skill_write(&hub.link),
+    );
+    assert!(
+        matches!(result, Err(ApiError::Invalid(message)) if message.contains("ambiguous or conflicting imports"))
+    );
+}
+
+#[tokio::test]
+async fn a_click_with_stale_worker_inventory_cannot_remove_unreviewed_skills() {
+    let (hub, github) = hub().await;
+    publish_junit(&github, 'b', "target");
+    let pin = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&pin.review, None)).await.unwrap();
+    hub.link
+        .hello(&changing(&[("testing", 'a', &["junit"])]))
+        .await
+        .unwrap();
+    let rendered = imported(&hub).await.rollouts[0].workers[0].expected.clone();
+    assert!(rendered.is_some());
+    hub.link
+        .hello(&changing(&[("testing", 'c', &["junit", "pytest"])]))
+        .await
+        .unwrap();
+    let (result, ()) = tokio::join!(
+        changed(&hub, sync_from(&pin.review, hub.machine, rendered)),
+        assert_no_skill_write(&hub.link),
+    );
+    assert!(
+        matches!(result, Err(ApiError::Invalid(message)) if message.contains("imported skills changed"))
+    );
+}
+
+#[tokio::test]
+async fn changing_a_pin_while_a_worker_is_busy_keeps_the_actual_installed_revision_visible() {
+    use threadlane_core::skill_import::{RolloutState, SkillChange};
+    let (hub, github) = hub().await;
+    hub.link.hello(&changing(&[])).await.unwrap();
+    publish_junit(&github, 'a', "first");
+    let first = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&first.review, None)).await.unwrap();
+    publish_junit(&github, 'b', "second");
+    let second = preview(&hub).await.unwrap();
+
+    let receiver = async {
+        let (id, change) = change_received(&hub.link).await.unwrap();
+        let SkillChange::SyncPinned {
+            expected: None,
+            bundle,
+        } = change
+        else {
+            panic!("expected the first pin");
+        };
+        assert_eq!(bundle.source.commit, commit('a'));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            org(&hub, pin_request(&second.review, Some(&first.review))),
+        )
+        .await
+        .expect("changing a pin must not wait for worker acknowledgement")
+        .unwrap();
+        hub.link
+            .hello(&changing(&[("testing", 'a', &["junit"])]))
+            .await
+            .unwrap();
+        hub.link
+            .skills_imported(&id, &Ok(vec![outcome("junit", SkillResult::Installed)]))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        changed(&hub, sync_request(&first.review, hub.machine)),
+        receiver
+    );
+    result.unwrap();
+    let listing = imported(&hub).await;
+    assert_eq!(listing.rollouts[0].pin.source.commit, commit('b'));
+    assert_eq!(
+        listing.rollouts[0].workers[0].state,
+        RolloutState::Behind {
+            commit: commit('a')
+        }
+    );
+    assert!(
+        changed(&hub, sync_request(&first.review, hub.machine))
+            .await
+            .is_err()
+    );
+    assert_no_skill_write(&hub.link).await;
+}
+
+#[tokio::test]
+async fn cancelled_sync_does_not_leave_a_pending_worker_request() {
+    let (hub, github) = hub().await;
+    hub.link.hello(&changing(&[])).await.unwrap();
+    publish_junit(&github, 'b', "target");
+    let pin = preview(&hub).await.unwrap();
+    org(&hub, pin_request(&pin.review, None)).await.unwrap();
+    let api = hub.api.clone();
+    let request = sync_request(&pin.review, hub.machine);
+    let pending = tokio::spawn(async move { api.org(request).await });
+    let (id, _) = change_received(&hub.link).await.unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert!(matches!(
+        hub.link.skills_imported(&id, &Ok(Vec::new())).await,
+        Err(LinkError::Rejected(_))
+    ));
 }
