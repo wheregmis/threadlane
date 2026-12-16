@@ -19,6 +19,7 @@ image = { workspace = true, features = ["bmp", "tiff"] }
 gpui-kit.workspace = true
 semver = "1"
 serde_json.workspace = true
+tempfile.workspace = true
 threadlane-client.workspace = true
 threadlane-core.workspace = true
 threadlane-updater.workspace = true
@@ -27,7 +28,6 @@ tokio.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 threadlane-testkit.workspace = true
 
 [lints]

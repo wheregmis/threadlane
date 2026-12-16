@@ -493,6 +493,9 @@ impl Desktop {
 
     pub(crate) fn sync_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let destination = self.composer_destination();
+        if let Some(destination) = &destination {
+            self.state.restore_local_draft(destination);
+        }
         let switched = self.composer_shown != destination;
         for draft in [Draft::Lead, Draft::Task] {
             let input = self.draft_input(draft);

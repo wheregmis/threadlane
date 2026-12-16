@@ -104,6 +104,7 @@ fn main() -> ExitCode {
     // The paired hubs are known without asking them: the first frame lists them.
     let mut state = AppState::paired(core.hubs().iter().map(|hub| hub.name.as_str()));
     state.set_client_dir(client_dir);
+    state.load_local_drafts(core.hubs());
     let appearance = state.appearance();
     let (shown, feed) = mpsc::unbounded_channel();
     // With no hub paired there is no feed; Home says so.
@@ -782,6 +783,11 @@ impl Desktop {
                 }
             }
         });
+        subscriptions.push(cx.on_app_quit(|this, _| {
+            this.state.flush_local_drafts();
+            std::future::ready(())
+        }));
+        subscriptions.push(cx.on_release(|this, _| this.state.flush_local_drafts()));
         let clock = cx.spawn(async move |this, cx| {
             let mut last_minute = None;
             let mut last_task_signature = None;
@@ -790,6 +796,7 @@ impl Desktop {
                 cx.background_executor().timer(CLOCK_EVERY).await;
                 if this
                     .update(cx, |this, cx| {
+                        this.state.tick_local_drafts();
                         let now = SystemClock.now();
                         let minute = now.as_millis().div_euclid(60_000);
                         let minute_changed = last_minute.replace(minute) != Some(minute);
@@ -1378,10 +1385,7 @@ impl Desktop {
                 send.send(part).is_ok()
             })
             .await;
-            core.hubs()
-                .iter()
-                .map(|hub| hub.name.clone())
-                .collect::<Vec<_>>()
+            core.hubs().to_vec()
         });
         cx.spawn(async move |this, cx| {
             while let Some(part) = receive.recv().await {
@@ -1403,7 +1407,9 @@ impl Desktop {
                 let (current, again) = this.refresh_gate.finish(pairing_revision);
                 this.state.finish_checking_connections();
                 if current && let Ok(roster) = roster {
-                    this.state.retain_paired_spaces(&roster);
+                    this.state.set_draft_pairings(&roster);
+                    let names: Vec<_> = roster.into_iter().map(|hub| hub.name).collect();
+                    this.state.retain_paired_spaces(&names);
                     // These unscoped screens fetch auxiliary data across all hubs.
                     // Load once, rather than re-querying every hub on each result.
                     if this.screen.loads_after_refresh_pass() {
@@ -2621,6 +2627,7 @@ impl Desktop {
                 Ok(()) => {
                     this.refresh_gate.pairing_changed();
                     this.nav_history.prune_space(&name);
+                    this.state.forget_local_drafts(&name);
                     this.state.space_removed(&name);
                     // Drop its live follower now, so a hub paired again under
                     // the same name never gets this one's late answers (#859).

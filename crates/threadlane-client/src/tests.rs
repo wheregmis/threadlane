@@ -555,12 +555,14 @@ async fn pairing_and_unpairing_persist() {
         [
             PairedHub {
                 name: "work".to_owned(),
+                pairing_id: core.hubs()[0].pairing_id.clone(),
                 reach: Reach::Socket {
                     socket: data_dir.join(SOCKET_FILE),
                 },
             },
             PairedHub {
                 name: "home".to_owned(),
+                pairing_id: core.hubs()[1].pairing_id.clone(),
                 reach: Reach::Socket {
                     socket: PathBuf::from("/srv/home/hub.sock"),
                 },

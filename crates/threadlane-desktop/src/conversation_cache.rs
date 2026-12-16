@@ -75,6 +75,16 @@ impl ConversationState {
         self.state.edit_draft(destination, text);
     }
 
+    /// Persist on the desktop clock without invalidating any rendered rows.
+    pub fn tick_local_drafts(&mut self) {
+        self.state.tick_local_drafts();
+    }
+
+    /// Flush pending text on close or app quit.
+    pub fn flush_local_drafts(&mut self) {
+        self.state.flush_local_drafts();
+    }
+
     /// Remembered window dimensions are persisted UI preferences that do not
     /// affect conversation rows or task views; keep projections and `revision`
     /// intact even though `Desktop::render` calls this every frame.

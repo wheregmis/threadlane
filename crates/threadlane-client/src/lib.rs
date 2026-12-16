@@ -137,6 +137,9 @@ impl ClientDirs {
 pub struct PairedHub {
     /// The name the hub was paired under; it labels everything from this hub.
     pub name: String,
+    /// A new identity each time this space is paired. Older entries have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
     /// How to reach it.
     #[serde(flatten)]
     pub reach: Reach,
@@ -536,6 +539,7 @@ impl ClientCore {
         if !self.hubs.iter().any(|hub| hub.name == name) {
             self.hubs.push(PairedHub {
                 name: name.to_owned(),
+                pairing_id: None,
                 reach: Reach::Socket {
                     socket: PathBuf::new(),
                 },
@@ -615,6 +619,7 @@ impl ClientCore {
         };
         let paired = self.add_hub(PairedHub {
             name: name.to_owned(),
+            pairing_id: Some(Self::request_id()),
             reach: Reach::Socket { socket },
         });
         if created && paired.is_err() {
@@ -645,6 +650,7 @@ impl ClientCore {
         };
         self.add_hub(PairedHub {
             name: name.to_owned(),
+            pairing_id: Some(Self::request_id()),
             reach: Reach::Socket { socket },
         })
     }
@@ -687,6 +693,7 @@ impl ClientCore {
         }
         let added = self.add_hub(PairedHub {
             name: name.to_owned(),
+            pairing_id: Some(Self::request_id()),
             reach: Reach::Iroh {
                 hub: code.hub.id,
                 addrs: code.hub.ip_addrs().copied().collect(),
