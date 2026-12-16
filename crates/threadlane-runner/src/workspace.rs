@@ -695,7 +695,10 @@ async fn stage_checkpoint(path: &Path, untracked: bool) -> Result<(), WorkspaceE
             Err(error) => return Err(io_error("checking Codex rules in", &file, &error)),
         };
         if exclude {
-            let runtime = format!(":(top,literal,exclude){RULES_FILE}");
+            // Git can reject a literal ignored path even when it is an
+            // exclusion. A one-character glob still matches exactly that path.
+            let rule_pattern = RULES_FILE.replacen('.', "[.]", 1);
+            let runtime = format!(":(top,glob,exclude){rule_pattern}");
             git(Some(path), ["add", mode, "--", ".", &runtime]).await?;
             return Ok(());
         }
