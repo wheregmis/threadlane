@@ -183,6 +183,7 @@ impl AppState {
 )]
 pub enum Consequence {
     CancelTask(String, TaskId),
+    RemoveTaskDependency(String, TaskId, TaskId),
     CancelRoutine(String, String, TimerId),
     RevokeRule(String, StandingRuleId),
     Unpair(String),
@@ -224,6 +225,11 @@ impl AppState {
                 };
                 (format!("Cancel {id}?"), format!("The hub will permanently cancel {affected} and tell the lead."), "Cancel task")
             }
+            Consequence::RemoveTaskDependency(_, task, prerequisite) => (
+                format!("Remove {prerequisite} from {task}?"),
+                format!("{task} may start without this prerequisite. Its other prerequisites still apply."),
+                "Remove prerequisite",
+            ),
             Consequence::CancelRoutine(_, _, id) => (format!("Cancel routine {id}?"),
                 "This permanently stops the routine and its future occurrences.".to_owned(), "Cancel routine"),
             Consequence::RevokeRule(_, id) => (format!("Revoke {id}?"),

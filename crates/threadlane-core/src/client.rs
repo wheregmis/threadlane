@@ -1652,6 +1652,8 @@ pub enum TaskRequest {
     /// last error and asking the agent to continue from the work already
     /// on the task branch. Only a failed task can be retried.
     Retry { task: TaskId },
+    /// Removes one ended prerequisite from a task that has not started.
+    RemoveDependency { task: TaskId, dependency: TaskId },
     /// Gives a queued task that has never run to another agent, which
     /// must be bound in its project and not Off.
     Reassign { task: TaskId, agent: String },

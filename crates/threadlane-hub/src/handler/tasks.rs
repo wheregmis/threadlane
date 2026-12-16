@@ -163,6 +163,36 @@ pub(super) async fn handle(api: &ClientApi, request: TaskRequest) -> Result<Task
             inner.wake.wake(WakeTarget::Lane(retried.lane_id));
             Ok(TaskReply::Task { task: retried })
         }
+        TaskRequest::RemoveDependency {
+            task: id,
+            dependency,
+        } => {
+            let _removal = inner.project_removal.lock().await;
+            let task = db
+                .task(id)
+                .await
+                .map_err(api_error)?
+                .ok_or_else(|| ApiError::NotFound(format!("task {id}")))?;
+            let project = db
+                .project(task.project_id)
+                .await
+                .map_err(api_error)?
+                .ok_or_else(|| ApiError::NotFound(format!("task {id}'s project")))?;
+            active_project(&project)?;
+            let updated = db
+                .update_task(
+                    None,
+                    id,
+                    TaskUpdate {
+                        remove_dependency: Some(dependency),
+                        ..TaskUpdate::default()
+                    },
+                )
+                .await
+                .map_err(api_error)?;
+            inner.wake.wake(WakeTarget::Lane(updated.lane_id));
+            Ok(TaskReply::Task { task: updated })
+        }
         TaskRequest::SetArchived { task: id, archived } => {
             let task = db
                 .task(id)

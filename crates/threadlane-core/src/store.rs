@@ -376,6 +376,8 @@ pub struct TaskUpdate<'a> {
     /// The whole set of tasks it waits for, replacing the old one; only for
     /// a task that has not started.
     pub depends_on: Option<&'a [TaskId]>,
+    /// Remove a single ended prerequisite using the current set in the transaction.
+    pub remove_dependency: Option<TaskId>,
     pub wake: Option<TaskWake<'a>>,
 }
 

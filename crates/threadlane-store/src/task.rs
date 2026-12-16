@@ -304,7 +304,9 @@ async fn set_dependencies(
                 task.project_id
             )));
         };
-        if matches!(status.as_str(), "failed" | "cancelled") {
+        // An existing failed edge may be retained while editing a different
+        // prerequisite. Never introduce a new edge to an ended failure.
+        if matches!(status.as_str(), "failed" | "cancelled") && !task.depends_on.contains(&other) {
             return Err(StoreError::Invalid(format!(
                 "task {other} has ended ({status}); it cannot be waited for"
             )));
@@ -338,21 +340,7 @@ async fn set_dependencies(
         .as_deref()
         .is_some_and(is_dependency_reason)
     {
-        let mut open = Vec::new();
-        for other in wanted {
-            let status = query_one(
-                conn,
-                "SELECT status FROM tasks WHERE id = ?1",
-                params![other.get()],
-                |row| Cols(row).text(0),
-            )
-            .await?;
-            if status != TaskStatus::Done.as_str() {
-                open.push(other.to_string());
-            }
-        }
-        let reason =
-            (!open.is_empty()).then(|| format!("waiting for {} to be done", open.join(", ")));
+        let reason = dependency_wait_reason(conn, task.id).await?;
         exec(
             conn,
             "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2",
@@ -367,7 +355,8 @@ async fn set_dependencies(
 /// dependencies.
 fn is_dependency_reason(reason: &str) -> bool {
     (reason.starts_with("waiting for ") && reason.ends_with(" to be done"))
-        || (reason.starts_with("blocked: ") && reason.contains("refused its agent's setup"))
+        || (reason.starts_with("blocked: ")
+            && (reason.contains("refused its agent's setup") || reason.contains("prerequisite")))
 }
 
 /// Whether `from` waits, directly or not, for `target`: through what it
@@ -793,19 +782,36 @@ async fn cancel_dependents(
         |row| Cols(row).id(0),
     )
     .await?;
-    let reason = dependency_ended(task.id, status);
     for id in dependents {
         let dependent = existing_task(conn, id).await?;
-        Box::pin(end_task(
-            conn,
-            &dependent,
-            TaskStatus::Cancelled,
-            Some(&reason),
-            now,
-        ))
-        .await?;
+        Box::pin(cancel_for_dependency(conn, dependent, task.id, status, now)).await?;
     }
     Ok(())
+}
+
+async fn cancel_for_dependency(
+    conn: &Connection,
+    mut task: Task,
+    dependency: TaskId,
+    status: TaskStatus,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let reason = dependency_ended(dependency, status);
+    let mut result = task
+        .result
+        .take()
+        .and_then(|result| result.as_object().cloned())
+        .unwrap_or_default();
+    result.insert("cancelled_by_dependency".to_owned(), json!(dependency));
+    result.insert("dependency_status".to_owned(), json!(status));
+    task.result = Some(Json::Object(result));
+    exec(
+        conn,
+        "UPDATE tasks SET result = ?2, waiting_reason = NULL WHERE id = ?1",
+        params![task.id.get(), json_text(&task.result)?],
+    )
+    .await?;
+    end_task(conn, &task, TaskStatus::Cancelled, Some(&reason), now).await
 }
 
 /// A lead's retry: its run's lease, the agent it names, if another, and
@@ -1542,6 +1548,45 @@ pub(crate) async fn on_event_inserted(conn: &Connection, lane_id: LaneId) -> Sto
     Ok(())
 }
 
+async fn dependency_wait_reason(conn: &Connection, id: TaskId) -> StoreResult<Option<String>> {
+    let waiting_for: Vec<(TaskId, String)> = query_all(
+        conn,
+        "SELECT t.id, t.status FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on
+         WHERE d.task_id = ?1 AND t.status != ?2 ORDER BY t.id",
+        params![id.get(), TaskStatus::Done.as_str()],
+        |row| Ok((Cols(row).id(0)?, Cols(row).text(1)?)),
+    )
+    .await?;
+    let mut blocked = Vec::new();
+    let mut pending = Vec::new();
+    for (id, status) in waiting_for {
+        match status.as_str() {
+            "failed" if is_configuration_failure(&existing_task(conn, id).await?) => {
+                blocked.push(format!(
+                    "{id} failed because the backend refused its agent's setup"
+                ));
+            }
+            "failed" => blocked.push(format!("prerequisite {id} failed")),
+            "cancelled" => blocked.push(format!("prerequisite {id} was cancelled")),
+            _ => pending.push(id.to_string()),
+        }
+    }
+    if !blocked.is_empty() {
+        let mut reason = format!(
+            "blocked: {}. Open Related to review your prerequisites",
+            blocked.join("; ")
+        );
+        if !pending.is_empty() {
+            reason.push_str(&format!(
+                "; also waiting for {} to be done",
+                pending.join(", ")
+            ));
+        }
+        return Ok(Some(reason));
+    }
+    Ok((!pending.is_empty()).then(|| format!("waiting for {} to be done", pending.join(", "))))
+}
+
 /// Why the lane's task may not start now (Plan.md §5.2, §5.4 items 1 and 2;
 /// a repository it names that its project does not register, #793), or
 /// `None` if it may, or if the lane has no task. A limit of 0 is no
@@ -1567,30 +1612,8 @@ async fn waiting_reason(
     if let Some(decision) = pending_decision(conn, task.lane_id).await? {
         return Ok(Some(waiting_on(decision)));
     }
-    let waiting_for: Vec<TaskId> = query_all(
-        conn,
-        "SELECT t.id FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on
-         WHERE d.task_id = ?1 AND t.status != ?2 ORDER BY t.id",
-        params![task.id.get(), TaskStatus::Done.as_str()],
-        |row| Cols(row).id(0),
-    )
-    .await?;
-    if !waiting_for.is_empty() {
-        let mut blocked = Vec::new();
-        for id in &waiting_for {
-            if is_configuration_failure(&existing_task(conn, *id).await?) {
-                blocked.push(id.to_string());
-            }
-        }
-        if !blocked.is_empty() {
-            return Ok(Some(format!(
-                "blocked: {} failed because the backend refused its agent's setup; \
-                 retry it after fixing the agent, or reassign it to another agent",
-                blocked.join(", ")
-            )));
-        }
-        let names: Vec<String> = waiting_for.iter().map(ToString::to_string).collect();
-        return Ok(Some(format!("waiting for {} to be done", names.join(", "))));
+    if let Some(reason) = dependency_wait_reason(conn, task.id).await? {
+        return Ok(Some(reason));
     }
     let registered: Vec<RepositoryId> = query_all(
         conn,
@@ -2131,15 +2154,7 @@ pub(crate) async fn insert_task_in(
     }
     if let Some((dependency, status)) = ended_badly {
         // It could never start: cancel it as if it had been waiting.
-        let reason = dependency_ended(dependency, status);
-        end_task(
-            conn,
-            &created,
-            TaskStatus::Cancelled,
-            Some(&reason),
-            task.created_at,
-        )
-        .await?;
+        cancel_for_dependency(conn, created, dependency, status, task.created_at).await?;
     } else if created.status == TaskStatus::Queued {
         insert_start_event(conn, &created).await?;
     }
@@ -2468,14 +2483,40 @@ impl TaskStore for HubDb {
                 .repositories
                 .iter()
                 .any(|repository| !task.repositories.contains(repository));
-            if attaches || update.wake.is_some() || update.depends_on.is_some() {
+            if attaches
+                || update.wake.is_some()
+                || update.depends_on.is_some()
+                || update.remove_dependency.is_some()
+            {
                 return Err(StoreError::Conflict(format!(
                     "task {id} is {}; only its title, goal and priority can change",
                     task.status
                 )));
             }
         }
-        if let Some(depends_on) = update.depends_on {
+        if let Some(dependency) = update.remove_dependency {
+            if update.depends_on.is_some() || !task.depends_on.contains(&dependency) {
+                return Err(StoreError::Conflict(format!(
+                    "task {id} no longer waits for {dependency}"
+                )));
+            }
+            let prerequisite = existing_task(conn, dependency).await?;
+            if !matches!(
+                prerequisite.status,
+                TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return Err(StoreError::Conflict(format!(
+                    "prerequisite {dependency} is no longer blocked"
+                )));
+            }
+            let remaining: Vec<_> = task
+                .depends_on
+                .iter()
+                .copied()
+                .filter(|&other| other != dependency)
+                .collect();
+            set_dependencies(conn, &task, &remaining).await?;
+        } else if let Some(depends_on) = update.depends_on {
             set_dependencies(conn, &task, depends_on).await?;
         }
         // The same call, repeated after the task finished again, reopens nothing.
