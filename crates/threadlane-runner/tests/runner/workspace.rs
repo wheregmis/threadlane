@@ -781,6 +781,63 @@ async fn the_merge_check_marks_a_task_branch_with_no_changes_unchanged() {
 }
 
 #[tokio::test]
+async fn finishing_from_a_fetched_pr_checkout_does_not_submit_its_commits() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    let task_tip = git(&path, &["rev-parse", "HEAD"]);
+
+    let seed = s.dir.path().join("remotes/app-seed");
+    git(&seed, &["switch", "--quiet", "-c", "existing-pr"]);
+    std::fs::write(seed.join("README.md"), "# existing PR\n").unwrap();
+    git(&seed, &["commit", "--quiet", "-am", "Change README"]);
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            &s.repository.remote_url,
+            "HEAD:refs/pull/42/head",
+        ],
+    );
+    git(
+        &path,
+        &[
+            "fetch",
+            "--quiet",
+            &s.repository.remote_url,
+            "refs/pull/42/head",
+        ],
+    );
+    git(&path, &["switch", "--quiet", "--detach", "FETCH_HEAD"]);
+
+    let new_base = s.land_on_main("README.md", "# existing PR, edited before landing\n");
+    s.checkpoint(T1).await;
+    assert_eq!(branch(&path), "threadlane/T-0001");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), task_tip);
+    let check = s.check_merge(T1).await;
+    assert_eq!(check.base, new_base);
+    assert!(check.clean() && check.unchanged, "{check:?}");
+}
+
+#[tokio::test]
+async fn finishing_preserves_a_new_commit_made_while_detached() {
+    let s = setup();
+    let path = s.prepare(T1).await;
+    git(&path, &["fetch", "--quiet", "origin", "main"]);
+    git(&path, &["switch", "--quiet", "--detach", "FETCH_HEAD"]);
+    std::fs::write(path.join("my-work.txt"), "keep this commit").unwrap();
+    git(&path, &["add", "my-work.txt"]);
+    git(&path, &["commit", "--quiet", "-m", "Detached task work"]);
+    let revision = git(&path, &["rev-parse", "HEAD"]);
+
+    s.checkpoint(T1).await;
+    assert_eq!(branch(&path), "threadlane/T-0001");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), revision);
+    let check = s.check_merge(T1).await;
+    assert!(check.clean() && !check.unchanged, "{check:?}");
+}
+
+#[tokio::test]
 async fn a_change_to_a_file_named_with_a_space_is_not_unchanged() {
     let s = setup();
     let path = s.prepare(T1).await;
