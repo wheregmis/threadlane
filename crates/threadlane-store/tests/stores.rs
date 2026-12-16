@@ -3588,7 +3588,14 @@ async fn a_failed_task_cancels_what_waits_for_it_transitively_with_one_result_ea
         .unwrap();
     assert_eq!(task(&hub, schema.id).await.status, TaskStatus::Failed);
     assert_eq!(task(&hub, migration.id).await.status, TaskStatus::Cancelled);
-    assert_eq!(task(&hub, rollout.id).await.status, TaskStatus::Cancelled);
+    let rollout = task(&hub, rollout.id).await;
+    assert_eq!(rollout.status, TaskStatus::Cancelled);
+    assert_eq!(
+        rollout.result.unwrap()["cancelled_by_dependency"],
+        json!(migration.id)
+    );
+    let migration = task(&hub, migration.id).await;
+    assert_eq!(migration.result.unwrap()["dependency_status"], "failed");
     assert_eq!(task(&hub, unrelated.id).await.status, TaskStatus::Queued);
     let results = task_results(&hub, &general).await;
     let told: Vec<_> = results
@@ -3624,6 +3631,10 @@ async fn a_failed_task_cancels_what_waits_for_it_transitively_with_one_result_ea
         .await
         .unwrap();
     assert_eq!(late.status, TaskStatus::Cancelled);
+    assert_eq!(
+        late.result.unwrap()["cancelled_by_dependency"],
+        json!(schema.id)
+    );
     assert!(hub.pending_events(late.lane_id).await.unwrap().is_empty());
     assert_eq!(task_results(&hub, &general).await.len(), 4);
 }
@@ -3774,6 +3785,67 @@ async fn a_configuration_failure_records_its_setup_and_blocks_what_waits_for_it(
     assert!(
         reason.starts_with("blocked: T-0001 failed because the backend refused"),
         "{reason}"
+    );
+
+    // Removing one failed edge must keep other dependencies, even if the
+    // details page changed after opening its confirmation dialog.
+    let pending = hub
+        .create_task(None, &new_task(&general, agent, "pending", vec![]))
+        .await
+        .unwrap();
+    let multiple = hub
+        .create_task(
+            None,
+            &new_task(&general, agent, "multiple", vec![schema.id, pending.id]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.grant_lease(multiple.lane_id, a, T0, LEASE_TTL)
+            .await
+            .unwrap(),
+        None
+    );
+    let why = task(&hub, multiple.id).await.waiting_reason.unwrap();
+    assert!(why.contains(&format!("{} failed", schema.id)), "{why}");
+    assert!(
+        why.contains(&format!("waiting for {}", pending.id)),
+        "{why}"
+    );
+    assert!(
+        hub.update_task(
+            None,
+            multiple.id,
+            TaskUpdate {
+                remove_dependency: Some(pending.id),
+                ..TaskUpdate::default()
+            }
+        )
+        .await
+        .is_err(),
+        "a stale action cannot remove a pending prerequisite"
+    );
+    let edited = hub
+        .update_task(
+            None,
+            multiple.id,
+            TaskUpdate {
+                remove_dependency: Some(schema.id),
+                ..TaskUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.depends_on, [pending.id]);
+    assert_eq!(
+        edited.waiting_reason.unwrap(),
+        format!("waiting for {} to be done", pending.id)
+    );
+    assert_eq!(
+        hub.grant_lease(multiple.lane_id, a, T0, LEASE_TTL)
+            .await
+            .unwrap(),
+        None
     );
 
     // The lead retries it on another agent; a failure of any other kind it may not retry.

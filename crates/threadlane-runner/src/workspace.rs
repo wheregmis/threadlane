@@ -612,6 +612,28 @@ async fn return_to_branch(
         head
     };
     tracing::warn!(worktree = %path.display(), at, "the worktree left its task branch; switching back");
+    // A checkout of a fetched PR tip is inspection, not new task work.
+    // Do not promote it to the task branch after a squash merge.
+    if head.is_empty()
+        && let Ok(fetched) = git(Some(path), ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).await
+        && fetched.trim()
+            == git(Some(path), ["rev-parse", "--verify", "HEAD"])
+                .await?
+                .trim()
+        && git(
+            Some(path),
+            ["status", "--porcelain", "--untracked-files=normal"],
+        )
+        .await?
+        .is_empty()
+    {
+        git(
+            Some(path),
+            ["switch", "--quiet", "--no-overwrite-ignore", branch],
+        )
+        .await?;
+        return Ok(());
+    }
     if git(Some(path), ["merge-base", "--is-ancestor", branch, "HEAD"])
         .await
         .is_ok()
@@ -695,7 +717,10 @@ async fn stage_checkpoint(path: &Path, untracked: bool) -> Result<(), WorkspaceE
             Err(error) => return Err(io_error("checking Codex rules in", &file, &error)),
         };
         if exclude {
-            let runtime = format!(":(top,literal,exclude){RULES_FILE}");
+            // Git can reject a literal ignored path even when it is an
+            // exclusion. A one-character glob still matches exactly that path.
+            let rule_pattern = RULES_FILE.replacen('.', "[.]", 1);
+            let runtime = format!(":(top,glob,exclude){rule_pattern}");
             git(Some(path), ["add", mode, "--", ".", &runtime]).await?;
             return Ok(());
         }
@@ -1588,7 +1613,7 @@ async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, Work
                 ],
             )
             .await?;
-            if has_real_changes(&status) {
+            if has_real_changes(&path, &status).await {
                 return Ok(Some(format!("{} has uncommitted changes", path.display())));
             }
             if !git(
@@ -1609,60 +1634,44 @@ async fn unsaved_work(dir: &Path, names: &[&str]) -> Result<Option<String>, Work
     Ok(None)
 }
 
-/// Untracked directories and files that tools write into a checkout for
-/// themselves: installed dependencies, caches and tool state. No one's work
-/// lives in them, and they can always be installed or built again, so
-/// leaving them behind does not keep an ended task's worktrees on disk.
-/// Matched against each component of an untracked path, so
-/// `web/node_modules/` counts too. Real work beside them still counts.
-const TOOL_CLUTTER: &[&str] = &[
-    // Dependencies.
-    "node_modules",
-    ".pnpm-store",
-    "bower_components",
-    ".venv",
-    "venv",
-    // Build and tool caches.
-    "target",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    ".nox",
-    ".cache",
-    ".gradle",
-    ".dart_tool",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".turbo",
-    ".parcel-cache",
-    ".eslintcache",
-    ".nyc_output",
-    // Tool and editor state.
-    ".tokensave",
-    ".DS_Store",
-    "Thumbs.db",
-];
-
-/// Whether `git status --porcelain=v1 -z` output lists anything that would
-/// be lost: a tracked change, or an untracked path that is not
-/// [`TOOL_CLUTTER`]. Ignored files are never listed.
-fn has_real_changes(status: &str) -> bool {
+/// Treat a collapsed untracked directory as unsaved work. Its name cannot
+/// tell us whether every child is generated, and expanding all untracked
+/// directories would make this cleanup unbounded for large dependency trees.
+/// Project Git ignore rules still exclude known disposable tool output.
+async fn has_real_changes(worktree: &Path, status: &str) -> bool {
     for entry in status.split('\0').filter(|entry| !entry.is_empty()) {
-        let Some((code, path)) = entry.split_at_checked(3) else {
+        let Some(path) = entry.strip_prefix("?? ") else {
             return true;
         };
-        let clutter = code == "?? "
-            && path
-                .split('/')
-                .any(|component| TOOL_CLUTTER.contains(&component));
-        if !clutter {
+        let relative = Path::new(path);
+        if path.ends_with('/')
+            || path.contains('\u{fffd}') // Git output is decoded lossily.
+            || relative.file_name().and_then(|name| name.to_str()) != Some(".DS_Store")
+            || !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            || !is_finder_metadata(&worktree.join(relative)).await
+        {
             return true;
         }
     }
     false
+}
+
+async fn is_finder_metadata(path: &Path) -> bool {
+    use tokio::io::AsyncReadExt;
+
+    if !tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return false;
+    }
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut header = [0_u8; 8];
+    file.read_exact(&mut header).await.is_ok() && &header == b"\0\0\0\x01Bud1"
 }
 
 async fn remove_task_dir(
@@ -2246,24 +2255,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tool_clutter_is_not_uncommitted_work() {
-        assert!(!has_real_changes(""));
-        assert!(!has_real_changes(
-            "?? node_modules/\0?? .tokensave/\0?? web/node_modules/\0?? .DS_Store\0"
-        ));
-        assert!(has_real_changes("?? notes.txt\0"));
-        assert!(has_real_changes("?? node_modules/\0?? src/new.rs\0"));
-        assert!(
-            has_real_changes("?? scratch/\0"),
-            "a whole untracked directory"
-        );
-        assert!(
-            has_real_changes(" M node_modules/patched.js\0"),
-            "a tracked change"
-        );
-        assert!(has_real_changes("R  new.rs\0old.rs\0"));
-        assert!(has_real_changes("?? not-node_modules/\0"));
+    #[tokio::test]
+    async fn only_recognized_finder_metadata_is_disposable_untracked_content() {
+        let worktree = tempfile::tempdir().unwrap();
+        let worktree = worktree.path();
+        assert!(!has_real_changes(worktree, "").await);
+        assert!(has_real_changes(worktree, "?? .DS_Store\0").await);
+        std::fs::write(worktree.join(".DS_Store"), "my notes").unwrap();
+        assert!(has_real_changes(worktree, "?? .DS_Store\0").await);
+        std::fs::write(worktree.join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+        assert!(!has_real_changes(worktree, "?? .DS_Store\0").await);
+
+        for entry in [
+            "?? .DS_Store/\0",
+            "?? target\0",
+            "?? venv\0",
+            "?? target/\0",
+            "?? target/notes.md\0",
+            "?? web/node_modules/\0",
+            " M .DS_Store\0",
+            "R  new.rs\0old.rs\0",
+        ] {
+            assert!(has_real_changes(worktree, entry).await, "{entry:?}");
+        }
     }
 
     #[test]

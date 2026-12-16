@@ -79,6 +79,7 @@ impl Desktop {
         let destructive = matches!(
             action,
             Consequence::CancelTask(..)
+                | Consequence::RemoveTaskDependency(..)
                 | Consequence::CancelRoutine(..)
                 | Consequence::RevokeRule(..)
                 | Consequence::Unpair(..)
@@ -112,6 +113,9 @@ impl Desktop {
     fn perform_consequence(&mut self, action: Consequence, cx: &mut Context<Self>) {
         match action {
             Consequence::CancelTask(space, task) => self.cancel_task(space, task, cx),
+            Consequence::RemoveTaskDependency(space, task, prerequisite) => {
+                self.remove_task_dependency(space, task, prerequisite, cx);
+            }
             Consequence::CancelRoutine(space, project, timer) => {
                 self.change_timer(space, project, timer, crate::TimerChange::Cancel, cx)
             }

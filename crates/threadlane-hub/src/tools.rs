@@ -599,6 +599,7 @@ impl HubTools {
                     priority: priority_field(object)?,
                     repositories: &repositories,
                     depends_on: depends_on.as_deref(),
+                    remove_dependency: None,
                     wake,
                 },
             )

@@ -10880,6 +10880,20 @@ fn task_details_usage_goal_and_outcome_banners_cover_every_task_state() {
             body: "Superseded by T-0014.".to_owned(),
         })
     );
+    for (status, ending) in [("failed", "failed"), ("cancelled", "was cancelled")] {
+        cancelled.summary.task.result = Some(json!({
+            "cancelled_by_dependency": TaskId(14),
+            "dependency_status": status,
+        }));
+        let banner = task_outcome_banner(&cancelled).unwrap();
+        assert_eq!(banner.tone, TaskOutcomeTone::Cancelled);
+        assert!(
+            banner
+                .body
+                .starts_with(&format!("Prerequisite T-0014 {ending}."))
+        );
+        assert!(banner.body.contains("does not reopen"));
+    }
 }
 
 #[test]
