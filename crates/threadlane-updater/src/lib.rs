@@ -133,31 +133,46 @@ impl Component {
     }
 }
 
-/// Replaces the executable `target` with its namesake in the unpacked
-/// package. With `with_cli`, the package's CLI beside `target`, where
-/// `install.sh` put it, is brought to the package's build first: should
-/// that fail, `target` stays on its old build, so the same release is
-/// offered again and the CLI is never stranded on the old one.
+/// Stages the executable before replacing any installed file.
 fn replace_executable(unpacked: &Path, target: &Path, with_cli: bool) -> Result<()> {
+    replace_executable_with(unpacked, target, with_cli, &|binary, target| {
+        fs::rename(binary, target).context("Cannot replace the installed executable")
+    })
+}
+
+fn replace_executable_with(
+    unpacked: &Path,
+    target: &Path,
+    with_cli: bool,
+    commit: &dyn Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let binary = unpacked.join(target.file_name().context("Missing executable name")?);
     let metadata = fs::symlink_metadata(&binary)?;
     ensure!(
         metadata.is_file() && metadata.len() > 0,
         "The release executable is missing"
     );
-    if with_cli {
-        let cli = unpacked.join(cli::CLI);
-        cli::packaged(&cli)?;
-        cli::sync(&cli, &target.with_file_name(cli::CLI))
-            .context("Cannot update the threadlane CLI beside the app")?;
-    }
     fs::set_permissions(
         &binary,
         Permissions::from_mode(fs::metadata(target)?.permissions().mode() & 0o777),
     )?;
     File::open(&binary)?.sync_all()?;
-    fs::rename(binary, target).context("Cannot replace the installed executable")?;
-    Ok(())
+    if with_cli {
+        let source = unpacked.join(cli::CLI);
+        cli::packaged(&source)?;
+        cli::sync_pair(
+            &source,
+            &target.with_file_name(cli::CLI),
+            cli::DesktopUpdate {
+                staged: &binary,
+                target,
+                commit: &|| commit(&binary, target),
+            },
+        )
+        .context("Cannot update the desktop and its managed CLI")
+    } else {
+        commit(&binary, target)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -254,6 +269,7 @@ pub fn match_cli_beside_desktop() -> Result<Option<(PathBuf, cli::Sync)>> {
     let Ok(desktop) = Component::Desktop.target() else {
         return Ok(None);
     };
+    cli::recover_pair(&desktop)?;
     let target = desktop.with_file_name(cli::CLI);
     let current = Version::parse(CURRENT)?;
     Ok(reconcile_cli(&target, &current, &release_package)?.map(|synced| (target, synced)))
@@ -533,6 +549,95 @@ mod tests {
                 "desktop 0.1.58"
             );
             assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), packaged);
+        }
+
+        #[test]
+        fn desktop_replace_failure_rolls_back_the_already_swapped_cli() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed(&bin, "0.1.57");
+            let target = bin.join("threadlane-desktop");
+            let cli_target = bin.join(cli::CLI);
+            let before = fs::read(&cli_target).unwrap();
+            let identity = cli::record_line(&cli_target, "0.1.57");
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let new_cli = fs::read(unpacked.join(cli::CLI)).unwrap();
+            let result = replace_executable_with(&unpacked, &target, true, &|_, _| {
+                assert_eq!(fs::read(&cli_target).unwrap(), new_cli);
+                bail!("injected desktop rename failure")
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cannot update the desktop")
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
+            assert_eq!(fs::read(&cli_target).unwrap(), before);
+            assert_eq!(cli::record_line(&cli_target, "0.1.57"), identity);
+            replace_executable(&unpacked, &target, true).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
+            assert_eq!(fs::read(&cli_target).unwrap(), new_cli);
+        }
+
+        #[test]
+        fn recovery_after_an_interrupted_pair_keeps_only_a_matched_install() {
+            for desktop_renamed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let bin = dir.path().join("bin");
+                installed(&bin, "0.1.57");
+                let target = bin.join("threadlane-desktop");
+                let cli_target = bin.join(cli::CLI);
+                let old_cli = fs::read(&cli_target).unwrap();
+                let unpacked = dir.path().join("unpacked");
+                package(&unpacked, "0.1.58");
+                let new_cli = fs::read(unpacked.join(cli::CLI)).unwrap();
+                let interrupted = std::panic::catch_unwind(|| {
+                    let _ = replace_executable_with(&unpacked, &target, true, &|staged, target| {
+                        assert_eq!(fs::read(&cli_target).unwrap(), new_cli);
+                        if desktop_renamed {
+                            fs::rename(staged, target).unwrap();
+                        }
+                        panic!("interrupted between the update and cleanup");
+                    });
+                });
+                assert!(interrupted.is_err());
+
+                cli::recover_pair(&target).unwrap();
+                cli::recover_pair(&target).unwrap(); // No remaining transaction.
+                if desktop_renamed {
+                    assert_eq!(fs::read(&cli_target).unwrap(), new_cli);
+                    assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.58");
+                } else {
+                    assert_eq!(fs::read(&cli_target).unwrap(), old_cli);
+                    assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
+                }
+            }
+        }
+
+        #[test]
+        fn recovery_does_not_replace_an_externally_managed_cli() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            installed(&bin, "0.1.57");
+            let target = bin.join("threadlane-desktop");
+            let cli_target = bin.join(cli::CLI);
+            let unpacked = dir.path().join("unpacked");
+            package(&unpacked, "0.1.58");
+            let interrupted = std::panic::catch_unwind(|| {
+                let _ = replace_executable_with(&unpacked, &target, true, &|_, _| {
+                    let external = bin.join("external-cli");
+                    cli(&external, "0.1.58"); // Same bytes as the signed package's CLI.
+                    fs::rename(external, &cli_target).unwrap();
+                    panic!("interrupted after another installer replaced the CLI");
+                });
+            });
+            assert!(interrupted.is_err());
+            let identity = cli::record_line(&cli_target, "0.1.58");
+            cli::recover_pair(&target).unwrap();
+            assert_eq!(cli::record_line(&cli_target, "0.1.58"), identity);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "desktop 0.1.57");
         }
 
         #[test]
