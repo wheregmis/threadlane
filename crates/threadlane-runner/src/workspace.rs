@@ -612,6 +612,28 @@ async fn return_to_branch(
         head
     };
     tracing::warn!(worktree = %path.display(), at, "the worktree left its task branch; switching back");
+    // A checkout of a fetched PR tip is inspection, not new task work.
+    // Do not promote it to the task branch after a squash merge.
+    if head.is_empty()
+        && let Ok(fetched) = git(Some(path), ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).await
+        && fetched.trim()
+            == git(Some(path), ["rev-parse", "--verify", "HEAD"])
+                .await?
+                .trim()
+        && git(
+            Some(path),
+            ["status", "--porcelain", "--untracked-files=normal"],
+        )
+        .await?
+        .is_empty()
+    {
+        git(
+            Some(path),
+            ["switch", "--quiet", "--no-overwrite-ignore", branch],
+        )
+        .await?;
+        return Ok(());
+    }
     if git(Some(path), ["merge-base", "--is-ancestor", branch, "HEAD"])
         .await
         .is_ok()
