@@ -4765,6 +4765,7 @@ async fn project_team_review_followup(child_ends_first: bool) {
                 priority: None,
                 repositories: &[],
                 depends_on: None,
+                remove_dependency: None,
                 wake: Some(TaskWake {
                     call_key: "new-review-finding".into(),
                     instruction: "Recheck the final report",

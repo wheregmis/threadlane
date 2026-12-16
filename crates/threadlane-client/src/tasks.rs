@@ -113,6 +113,21 @@ impl ClientCore {
         self.one_task(space, TaskRequest::Retry { task: id }).await
     }
 
+    /// Removes one ended prerequisite from a task that has not started.
+    ///
+    /// # Errors
+    ///
+    /// No matching hub, or the hub refuses because the task or prerequisite changed.
+    pub async fn remove_task_dependency(
+        &self,
+        space: Option<&str>,
+        task: TaskId,
+        dependency: TaskId,
+    ) -> Result<Task, ClientError> {
+        self.one_task(space, TaskRequest::RemoveDependency { task, dependency })
+            .await
+    }
+
     /// Archives finished task `task` (`T-0142`) of one space, or unarchives
     /// it with `archived: false`. `None` means the only paired hub.
     ///

@@ -2426,73 +2426,130 @@ impl Desktop {
                     task: other.task.id,
                 };
                 let status = status_label(other.task.status, other.task.waiting_reason.as_deref());
-                let elapsed = threadlane_desktop::work_elapsed(other, when);
-                list = list.child(
-                    button(SharedString::from(format!("related-{}", other.task.id)))
-                        .ghost()
-                        .w_full()
-                        .h_auto()
-                        .px_2()
-                        .py_2()
-                        .bg(cx.theme().muted.opacity(0.25))
-                        .rounded(cx.theme().radius)
-                        .tab_stop(true)
-                        .accessibility_label(format!(
-                            "{} {}, {status}. {relation}.",
-                            other.task.id, other.task.title
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if in_sheet {
-                                window.close_sheet(cx);
-                            }
-                            this.go(screen.clone(), cx);
-                        }))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_start()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(TYPE_META)
-                                                .font_family(mono.clone())
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(other.task.id.to_string()),
-                                        )
-                                        .child(status_badge(status, Status::task(status), cx)),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_left()
-                                        .text_size(TYPE_META)
-                                        .text_color(cx.theme().foreground)
-                                        .whitespace_normal()
-                                        .child(other.task.title.clone()),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(meta(relation, cx))
-                                        .children(elapsed.map(|value| {
-                                            meta(value, cx).font_features(TABULAR.clone())
-                                        })),
-                                ),
-                        ),
+                let prerequisite = other.task.id;
+                let is_prerequisite = detail.summary.task.depends_on.contains(&prerequisite);
+                let is_ended = matches!(
+                    other.task.status,
+                    TaskStatus::Failed | TaskStatus::Cancelled
                 );
+                let editable = !archived
+                    && !detail.summary.task.is_archived()
+                    && matches!(
+                        detail.summary.task.status,
+                        TaskStatus::Queued | TaskStatus::Proposed
+                    );
+                let recovery_space = space.to_owned();
+                let remove = (is_prerequisite && is_ended && editable).then(|| {
+                    button(SharedString::from(format!(
+                        "remove-prerequisite-{prerequisite}"
+                    )))
+                    .small()
+                    .outline()
+                    .self_start()
+                    .tab_stop(true)
+                    .label("Remove prerequisite")
+                    .accessibility_label(format!("Remove prerequisite {prerequisite} from {task}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_action(
+                            Consequence::RemoveTaskDependency(
+                                recovery_space.clone(),
+                                task,
+                                prerequisite,
+                            ),
+                            window,
+                            cx,
+                        );
+                    }))
+                });
+                let retry_space = space.to_owned();
+                let retry = (is_prerequisite
+                    && !archived
+                    && !other.task.is_archived()
+                    && other.task.status == TaskStatus::Failed)
+                    .then(|| {
+                        button(SharedString::from(format!(
+                            "retry-prerequisite-{prerequisite}"
+                        )))
+                        .small()
+                        .outline()
+                        .self_start()
+                        .tab_stop(true)
+                        .label("Retry prerequisite")
+                        .accessibility_label(format!("Retry prerequisite {prerequisite}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retry_task(retry_space.clone(), prerequisite, cx);
+                        }))
+                    });
+                let elapsed = threadlane_desktop::work_elapsed(other, when);
+                list = list
+                    .child(
+                        button(SharedString::from(format!("related-{}", other.task.id)))
+                            .ghost()
+                            .w_full()
+                            .h_auto()
+                            .px_2()
+                            .py_2()
+                            .bg(cx.theme().muted.opacity(0.25))
+                            .rounded(cx.theme().radius)
+                            .tab_stop(true)
+                            .accessibility_label(format!(
+                                "{} {}, {status}. {relation}.",
+                                other.task.id, other.task.title
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if in_sheet {
+                                    window.close_sheet(cx);
+                                }
+                                this.go(screen.clone(), cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_start()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(TYPE_META)
+                                                    .font_family(mono.clone())
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(other.task.id.to_string()),
+                                            )
+                                            .child(status_badge(status, Status::task(status), cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_left()
+                                            .text_size(TYPE_META)
+                                            .text_color(cx.theme().foreground)
+                                            .whitespace_normal()
+                                            .child(other.task.title.clone()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(meta(relation, cx))
+                                            .children(elapsed.map(|value| {
+                                                meta(value, cx).font_features(TABULAR.clone())
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .children(retry)
+                    .children(remove);
             }
             related_section = related_section.child(list);
         }

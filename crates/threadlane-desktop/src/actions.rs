@@ -435,6 +435,38 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(crate) fn remove_task_dependency(
+        &mut self,
+        space: String,
+        task: TaskId,
+        prerequisite: TaskId,
+        cx: &mut Context<Self>,
+    ) {
+        let core = Arc::clone(&self.core);
+        self.state.report(Activity::Working(format!(
+            "Removing prerequisite {prerequisite}…"
+        )));
+        self.run(
+            async move {
+                core.read()
+                    .await
+                    .remove_task_dependency(Some(&space), task, prerequisite)
+                    .await
+            },
+            move |this, result, cx| match result {
+                Ok(_) => {
+                    this.state.report(Activity::Done(format!(
+                        "Removed {prerequisite} from {task}."
+                    )));
+                    this.load_screen(cx);
+                }
+                Err(error) => this.state.report(Activity::Failed(describe(&error))),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Queues failed task `task` of `space` again.
     pub(crate) fn retry_task(&mut self, space: String, task: TaskId, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);

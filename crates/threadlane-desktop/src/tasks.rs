@@ -1155,11 +1155,22 @@ pub fn task_outcome_banner(detail: &TaskDetail) -> Option<TaskOutcomeBanner> {
                 body,
             })
         }
-        TaskStatus::Cancelled => result_text("summary").map(|body| TaskOutcomeBanner {
-            tone: TaskOutcomeTone::Cancelled,
-            heading: "Cancelled",
-            body,
-        }),
+        TaskStatus::Cancelled => {
+            let dependency = task.result.as_ref().and_then(|result| {
+                serde_json::from_value::<TaskId>(result.get("cancelled_by_dependency")?.clone())
+                    .ok()
+            });
+            let body = dependency.map(|id| {
+                let failed = result_text("dependency_status").as_deref() == Some("failed");
+                let ending = if failed { "failed" } else { "was cancelled" };
+                format!("Prerequisite {id} {ending}. Open it in Related. Retrying a prerequisite does not reopen this cancelled task.")
+            }).or_else(|| result_text("summary"));
+            body.map(|body| TaskOutcomeBanner {
+                tone: TaskOutcomeTone::Cancelled,
+                heading: "Cancelled",
+                body,
+            })
+        }
         _ => None,
     }
 }
