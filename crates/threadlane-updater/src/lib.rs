@@ -43,12 +43,17 @@ struct Manifest {
 impl Component {
     fn target(self) -> Result<PathBuf> {
         let executable = std::env::current_exe()?;
-        let name = match self {
-            Self::Desktop => "threadlane-desktop",
-            Self::Hub => "threadlane-hub",
+        // The service runs as `threadlane hub run`, or as the old
+        // `threadlane-hub` command (docs/one-hub-per-machine.md §7).
+        let names: &[&str] = match self {
+            Self::Desktop => &["threadlane-desktop"],
+            Self::Hub => &["threadlane-hub", cli::CLI],
         };
         ensure!(
-            executable.file_name().is_some_and(|file| file == name) && executable.is_file(),
+            executable
+                .file_name()
+                .is_some_and(|file| names.iter().any(|name| file == *name))
+                && executable.is_file(),
             "Install the official Threadlane package to enable updates."
         );
         #[cfg(target_os = "macos")]
@@ -129,8 +134,31 @@ impl Component {
             return Ok(target);
         }
         replace_executable(&unpacked, &target, self == Self::Desktop)?;
+        if self == Self::Hub {
+            replace_hub_sibling(&unpacked, &target)?;
+        }
         Ok(target)
     }
+}
+
+/// After the service's own program is replaced, also replaces the other of
+/// `threadlane` and `threadlane-hub` where both are installed side by side,
+/// so the two never run different builds.
+fn replace_hub_sibling(unpacked: &Path, target: &Path) -> Result<()> {
+    let Some(name) = target.file_name() else {
+        return Ok(());
+    };
+    let other = if name == cli::CLI {
+        "threadlane-hub"
+    } else {
+        cli::CLI
+    };
+    let sibling = target.with_file_name(other);
+    if !sibling.is_file() || !unpacked.join(other).is_file() {
+        return Ok(());
+    }
+    replace_executable(unpacked, &sibling, false)
+        .with_context(|| format!("Cannot update {}", sibling.display()))
 }
 
 /// Stages the executable before replacing any installed file.
@@ -721,6 +749,29 @@ mod tests {
             fs::write(unpacked.join("threadlane-hub"), "hub 0.1.58").unwrap();
             replace_executable(&unpacked, &bin.join("threadlane-hub"), false).unwrap();
             assert_eq!(fs::read(bin.join(cli::CLI)).unwrap(), before);
+        }
+
+        #[test]
+        fn a_service_update_brings_the_old_hub_command_along() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            for (name, text) in [(cli::CLI, "cli 0.1.57"), ("threadlane-hub", "hub 0.1.57")] {
+                fs::write(bin.join(name), text).unwrap();
+                fs::set_permissions(bin.join(name), Permissions::from_mode(0o755)).unwrap();
+            }
+            let unpacked = dir.path().join("unpacked");
+            fs::create_dir_all(&unpacked).unwrap();
+            fs::write(unpacked.join(cli::CLI), "cli 0.1.58").unwrap();
+            fs::write(unpacked.join("threadlane-hub"), "hub 0.1.58").unwrap();
+            let target = bin.join(cli::CLI);
+            replace_executable(&unpacked, &target, false).unwrap();
+            replace_hub_sibling(&unpacked, &target).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "cli 0.1.58");
+            assert_eq!(
+                fs::read_to_string(bin.join("threadlane-hub")).unwrap(),
+                "hub 0.1.58"
+            );
         }
 
         /// An install folder as an installer from before the CLI record

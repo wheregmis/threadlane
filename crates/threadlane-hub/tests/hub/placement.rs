@@ -407,7 +407,12 @@ async fn lead_work_grants_lead_lanes_only() {
         "only a task is ready"
     );
     hub.send("m-1", "hello").await;
-    let lead = hub.link.request_lead_work().await.unwrap().expect("the lead");
+    let lead = hub
+        .link
+        .request_lead_work()
+        .await
+        .unwrap()
+        .expect("the lead");
     assert_eq!(lead.lane_id, hub.general().await.lead_lane_id);
     assert_eq!(hub.link.request_lead_work().await.unwrap(), None);
     let granted = hub.link.request_work().await.unwrap().expect("the task");

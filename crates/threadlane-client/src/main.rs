@@ -3,7 +3,7 @@
 //! A thin layer over [`ClientCore`]: parse, call the core, print.
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -16,6 +16,10 @@ use threadlane_core::model::{
     PrWatch, Recurrence, Rule, Timer, TimerCreator, TimerStatus, Weekday,
 };
 use threadlane_core::time::{Clock as _, SystemClock};
+use threadlane_hub::cli;
+use threadlane_hub::service::{
+    Home, Registry, adopt_space, new_space, remove_space, running_service,
+};
 
 /// Talk to your Threadlane hubs.
 #[derive(Debug, Parser)]
@@ -27,10 +31,20 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Pair, list, and forget hubs.
+    /// Run Threadlane on this computer: the service that hosts your spaces.
     Hub {
         #[command(subcommand)]
         command: HubCommand,
+    },
+    /// Make, list, adopt, invite to and join spaces.
+    Space {
+        #[command(subcommand)]
+        command: SpaceCommand,
+    },
+    /// The workers of each space.
+    Worker {
+        #[command(subcommand)]
+        command: WorkerCommand,
     },
     /// Show each paired hub: space, ceiling, reachable or not.
     Status,
@@ -147,18 +161,21 @@ enum Command {
         option: String,
     },
     /// Ask a hub for a new one-time join code, for pairing another client.
+    #[command(hide = true)]
     PairCode {
         /// The space (paired hub name); may be left out if only one is paired.
         #[arg(short, long)]
         space: Option<String>,
     },
     /// List the clients a hub has admitted.
+    #[command(hide = true)]
     Clients {
         /// The space (paired hub name); may be left out if only one is paired.
         #[arg(short, long)]
         space: Option<String>,
     },
     /// Revoke a client at a hub; its connections close at once.
+    #[command(hide = true)]
     Revoke {
         /// The space (paired hub name); may be left out if only one is paired.
         #[arg(short, long)]
@@ -240,6 +257,7 @@ enum Command {
     },
     /// Pause new tasks on a paired worker in one space. Its current run
     /// finishes, and it stays paired.
+    #[command(hide = true)]
     PauseWorker {
         #[arg(short, long)]
         space: Option<String>,
@@ -247,6 +265,7 @@ enum Command {
         machine: i64,
     },
     /// Let a paused worker take new tasks again.
+    #[command(hide = true)]
     ResumeWorker {
         #[arg(short, long)]
         space: Option<String>,
@@ -573,7 +592,35 @@ enum AgentCommand {
 
 #[derive(Debug, Subcommand)]
 enum HubCommand {
+    /// Start Threadlane on this computer in the background, if it isn't
+    /// running. It hosts every space made or adopted here.
+    Start,
+    /// Run Threadlane on this computer in the foreground, for launchd,
+    /// systemd and tests.
+    Run,
+    /// Stop Threadlane on this computer. Every space releases its runs.
+    Stop,
+    /// Whether Threadlane runs on this computer, and its spaces.
+    Status,
+    /// Check the database of every space here, or of one, while stopped.
+    Check {
+        /// Only this space.
+        #[arg(short, long)]
+        space: Option<String>,
+    },
+    /// Keep Threadlane running in the background, and start it after a
+    /// reboot (a launchd agent on macOS, a systemd user unit elsewhere).
+    Install,
+    /// Undo `threadlane hub install`; Threadlane stops.
+    Uninstall,
+    /// Run an old `threadlane-hub` command line.
+    #[command(hide = true)]
+    Legacy {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Pair a hub by its data directory (meaning <dir>/hub.sock) or socket.
+    #[command(hide = true)]
     Add {
         /// The name to show its space under.
         name: String,
@@ -581,6 +628,7 @@ enum HubCommand {
         path: PathBuf,
     },
     /// Pair a hub over iroh with a join code it gave.
+    #[command(hide = true)]
     Join {
         /// The name to show its space under.
         name: String,
@@ -588,11 +636,103 @@ enum HubCommand {
         code: String,
     },
     /// List the paired hubs.
+    #[command(hide = true)]
     List,
     /// Forget a hub.
+    #[command(hide = true)]
     Remove {
         /// The hub's name.
         name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SpaceCommand {
+    /// Make a space on this computer. A running service starts it at once.
+    New {
+        /// Its name, for example work.
+        name: String,
+    },
+    /// List the spaces of this computer and the ones paired from elsewhere.
+    List,
+    /// Host an existing hub data directory here, where it is. Stop the hub
+    /// running in it first.
+    Adopt {
+        /// The hub's data directory.
+        dir: PathBuf,
+        /// The space's name; its own name if left out.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// A one-time code for an app on another computer to join a space.
+    Invite {
+        /// The space; may be left out if there is only one.
+        #[arg(short, long)]
+        space: Option<String>,
+    },
+    /// Join a space with a code from `threadlane space invite`.
+    Join {
+        /// The join code.
+        code: String,
+        /// The name to show it under here; the space's own name if left out.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Forget a space paired from elsewhere. The space itself is untouched.
+    Forget {
+        /// The space.
+        space: String,
+    },
+    /// Delete a space of this computer, with its tasks and history. You are
+    /// asked to type its name.
+    Delete {
+        /// The space.
+        space: String,
+    },
+    /// List the apps a space has admitted.
+    Clients {
+        /// The space; may be left out if there is only one.
+        #[arg(short, long)]
+        space: Option<String>,
+    },
+    /// Revoke an app; its connections close at once.
+    Revoke {
+        /// The space; may be left out if there is only one.
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The app's name, as `threadlane space clients` lists it.
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerCommand {
+    /// List the workers of each space, or of one.
+    List {
+        /// Only this space.
+        #[arg(short, long)]
+        space: Option<String>,
+    },
+    /// Pause new tasks on a worker in one space. Its current run finishes.
+    Pause {
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The machine's number, as `threadlane worker list` shows it.
+        machine: i64,
+    },
+    /// Let a paused worker take new tasks again.
+    Resume {
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The machine's number, as `threadlane worker list` shows it.
+        machine: i64,
+    },
+    /// Remove a worker from one space. Its worktrees stay where they are.
+    Remove {
+        #[arg(short, long)]
+        space: Option<String>,
+        /// The machine's number, as `threadlane worker list` shows it.
+        machine: i64,
     },
 }
 
@@ -674,10 +814,30 @@ enum RoutineCommand {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli.command).await {
+    // The service runs many tasks; everything else is one request at a time.
+    let service = matches!(
+        cli.command,
+        Command::Hub {
+            command: HubCommand::Run | HubCommand::Legacy { .. }
+        }
+    );
+    let runtime = if service {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    }
+    .enable_all()
+    .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("threadlane: cannot start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli.command)) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("threadlane: {error:#}");
@@ -686,15 +846,138 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Tells once that an old command has a new name; it still works.
+fn moved(old: &str, new: &str) {
+    eprintln!("threadlane: `threadlane {old}` is now `threadlane {new}`");
+}
+
+/// This computer's service home.
+fn home() -> anyhow::Result<Home> {
+    Home::from_env()
+}
+
+/// The spaces of this computer's service, by name and socket, so the CLI
+/// reaches them with no pairing. A registry that can't be read is skipped
+/// with a warning: paired spaces still work.
+fn local_spaces() -> Vec<(String, PathBuf)> {
+    let Ok(home) = home() else {
+        return Vec::new();
+    };
+    match Registry::load(&home) {
+        Ok(registry) => registry
+            .spaces
+            .iter()
+            .map(|space| (space.name.clone(), home.space_dir(space).socket()))
+            .collect(),
+        Err(error) => {
+            eprintln!("threadlane: warning: {error:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// `threadlane hub …` on this computer. Gives back an old pairing command,
+/// which needs the client.
+async fn machine_hub(command: HubCommand) -> anyhow::Result<Result<ExitCode, HubCommand>> {
+    match command {
+        HubCommand::Legacy { args } => cli::run_legacy(args).await?,
+        HubCommand::Run => cli::run_service(&home()?).await?,
+        HubCommand::Start => {
+            let home = home()?;
+            let program = std::env::current_exe().context("finding this program")?;
+            match cli::start_service(&home, &program, &["hub", "run"])? {
+                cli::Started::AlreadyRunning(pid) => {
+                    println!("Threadlane is already running here ({pid}).");
+                }
+                cli::Started::Started(pid) => {
+                    println!("Threadlane is running here ({pid}).");
+                    if Registry::load(&home)?.spaces.is_empty() {
+                        println!("Make a space with: threadlane space new work");
+                    }
+                }
+            }
+        }
+        HubCommand::Stop => match cli::stop_service(&home()?)? {
+            Some(pid) => println!("Stopped Threadlane ({pid})."),
+            None => println!("Threadlane isn't running here."),
+        },
+        HubCommand::Status => return Ok(Ok(hub_status(&home()?)?)),
+        HubCommand::Check { space } => {
+            for name in cli::check_spaces(&home()?, space.as_deref()).await? {
+                println!("{name}: ok");
+            }
+        }
+        HubCommand::Install => {
+            let program = std::env::current_exe().context("finding this program")?;
+            let user_home = std::env::var_os("HOME").context("HOME is not set")?;
+            let unit = cli::install_service(&home()?, &program, Path::new(&user_home))?;
+            println!(
+                "Threadlane now runs in the background and after every restart ({}).",
+                unit.display()
+            );
+        }
+        HubCommand::Uninstall => {
+            let user_home = std::env::var_os("HOME").context("HOME is not set")?;
+            match cli::uninstall_service(Path::new(&user_home))? {
+                Some(unit) => println!("Removed {}; Threadlane has stopped.", unit.display()),
+                None => println!("Threadlane wasn't installed to run in the background."),
+            }
+        }
+        alias => return Ok(Err(alias)),
+    }
+    Ok(Ok(ExitCode::SUCCESS))
+}
+
+fn hub_status(home: &Home) -> anyhow::Result<ExitCode> {
+    let running = running_service(home)?;
+    match running {
+        Some(pid) => println!(
+            "Threadlane is running here ({pid}), from {}.",
+            home.root().display()
+        ),
+        None => println!("Threadlane isn't running here ({}).", home.root().display()),
+    }
+    let registry = Registry::load(home)?;
+    if registry.spaces.is_empty() {
+        println!("No spaces yet. Make one with: threadlane space new work");
+    }
+    for space in &registry.spaces {
+        let dir = home.space_dir(space);
+        let state = if threadlane_hub::service::space_in_use(&dir) {
+            "running"
+        } else {
+            "stopped"
+        };
+        println!("{}  {state}  {}", space.name, dir.root().display());
+    }
+    Ok(if running.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 async fn run(command: Command) -> anyhow::Result<ExitCode> {
     // Local discovery finds hubs whose address changed; THREADLANE_LOCAL_DISCOVERY=off turns it off.
     let local_discovery = std::env::var("THREADLANE_LOCAL_DISCOVERY").map_or(true, |value| {
         !matches!(value.as_str(), "off" | "0" | "false")
     });
-    let mut core = ClientCore::load(ClientDirs::from_env()?)?.with_local_discovery(local_discovery);
+    let command = match command {
+        Command::Hub { command } => match machine_hub(command).await? {
+            Ok(code) => return Ok(code),
+            Err(alias) => Command::Hub { command: alias },
+        },
+        command => command,
+    };
+    let mut core = ClientCore::load(ClientDirs::from_env()?)?
+        .with_local_discovery(local_discovery)
+        .with_local_spaces(local_spaces());
     match command {
         Command::Hub { command } => hub(&mut core, command).await?,
+        Command::Space { command } => return space(&mut core, command).await,
+        Command::Worker { command } => worker(&core, command).await?,
         Command::PairCode { space } => {
+            moved("pair-code", "space invite");
             let issued = core.pair_code(space.as_deref()).await?;
             let minutes = issued
                 .expires_at
@@ -707,12 +990,14 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
             );
         }
         Command::Clients { space } => {
+            moved("clients", "space clients");
             for client in core.clients(space.as_deref()).await? {
                 let revoked = if client.is_active() { "" } else { " (revoked)" };
                 println!("{} ({}){revoked}", client.name, client.role);
             }
         }
         Command::Revoke { space, name } => {
+            moved("revoke", "space revoke");
             let client = core.revoke(space.as_deref(), &name).await?;
             println!("revoked {}", client.name);
         }
@@ -1247,6 +1532,7 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
             println!("Machine {machine} has {slots} run slots");
         }
         Command::PauseWorker { space, machine } => {
+            moved("pause-worker", "worker pause");
             use threadlane_core::model::WorkerPause;
             let pause = core
                 .set_worker_paused(space.as_deref(), machine.into(), true)
@@ -1260,6 +1546,7 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
             );
         }
         Command::ResumeWorker { space, machine } => {
+            moved("resume-worker", "worker resume");
             core.set_worker_paused(space.as_deref(), machine.into(), false)
                 .await?;
             println!("Machine {machine} takes new tasks again");
@@ -1524,18 +1811,21 @@ fn local_zone() -> Option<String> {
 async fn hub(core: &mut ClientCore, command: HubCommand) -> anyhow::Result<()> {
     match command {
         HubCommand::Add { name, path } => {
+            moved("hub add", "space adopt (to host it here)");
             core.pair(&name, path)?;
             if let Some(hub) = core.hubs().iter().find(|hub| hub.name == name) {
                 println!("paired {}: {}", hub.name, hub.reach);
             }
         }
         HubCommand::Join { name, code } => {
+            moved("hub join NAME CODE", "space join CODE --name NAME");
             core.join(&name, &code).await?;
             if let Some(hub) = core.hubs().iter().find(|hub| hub.name == name) {
                 println!("paired {}: {}", hub.name, hub.reach);
             }
         }
         HubCommand::List => {
+            moved("hub list", "space list");
             if core.hubs().is_empty() {
                 println!("no hubs paired");
             }
@@ -1544,8 +1834,237 @@ async fn hub(core: &mut ClientCore, command: HubCommand) -> anyhow::Result<()> {
             }
         }
         HubCommand::Remove { name } => {
+            moved("hub remove", "space forget");
             core.unpair(&name)?;
             println!("removed {name}");
+        }
+        HubCommand::Start
+        | HubCommand::Run
+        | HubCommand::Stop
+        | HubCommand::Status
+        | HubCommand::Check { .. }
+        | HubCommand::Install
+        | HubCommand::Uninstall
+        | HubCommand::Legacy { .. } => unreachable!("run by machine_hub"),
+    }
+    Ok(())
+}
+
+async fn space(core: &mut ClientCore, command: SpaceCommand) -> anyhow::Result<ExitCode> {
+    match command {
+        SpaceCommand::New { name } => {
+            let home = home()?;
+            let space = new_space(&home, &name)?;
+            let dir = home.space_dir(&space);
+            if running_service(&home)?.is_some() {
+                println!(
+                    "Made the space {name}; Threadlane starts it now ({}).",
+                    dir.root().display()
+                );
+            } else {
+                println!(
+                    "Made the space {name} ({}). Start it with: threadlane hub start",
+                    dir.root().display()
+                );
+            }
+        }
+        SpaceCommand::List => {
+            if core.hubs().is_empty() {
+                println!("no spaces yet; make one with: threadlane space new work");
+            }
+            for hub in core.hubs() {
+                if core.is_local_space(&hub.name) {
+                    println!("{}  on this computer", hub.name);
+                } else {
+                    println!("{}  {}", hub.name, hub.reach);
+                }
+            }
+        }
+        SpaceCommand::Adopt { dir, name } => {
+            let home = home()?;
+            let adopted = adopt_space(&home, &dir, name.as_deref())?;
+            println!(
+                "{} is now the space {} on this computer.",
+                adopted.space.path.display(),
+                adopted.space.name
+            );
+            for table in adopted.overridden {
+                println!(
+                    "Its [{table}] settings differ from {}, so it now uses this computer's.",
+                    home.machine_config().display()
+                );
+            }
+            if running_service(&home)?.is_none() {
+                println!("Start it with: threadlane hub start");
+            }
+        }
+        SpaceCommand::Invite { space } => {
+            let issued = core.pair_code(space.as_deref()).await?;
+            let minutes = issued
+                .expires_at
+                .saturating_since(SystemClock.now())
+                .as_secs()
+                .div_ceil(60);
+            println!(
+                "[{}] join code, for one use within {minutes} minutes. On the other computer run:\nthreadlane space join {}",
+                issued.space, issued.code
+            );
+        }
+        SpaceCommand::Join { code, name } => {
+            let name = join_space(core, &code, name).await?;
+            if let Some(hub) = core.hubs().iter().find(|hub| hub.name == name) {
+                println!("joined {}: {}", hub.name, hub.reach);
+            }
+        }
+        SpaceCommand::Forget { space } => {
+            if core.is_local_space(&space) {
+                anyhow::bail!(
+                    "{space} is a space of this computer; delete it with `threadlane space delete {space}`"
+                );
+            }
+            core.unpair(&space)?;
+            println!("forgot {space}");
+        }
+        SpaceCommand::Delete { space } => {
+            let home = home()?;
+            anyhow::ensure!(
+                Registry::load(&home)?.find(&space).is_some(),
+                "{space} isn't a space of this computer; to stop using a space from elsewhere, run `threadlane space forget {space}`"
+            );
+            print!("This deletes {space} with all its tasks and history. Type its name to go on: ");
+            io::stdout().flush()?;
+            let mut typed = String::new();
+            io::stdin().lock().read_line(&mut typed)?;
+            if typed.trim() != space {
+                println!("Kept {space}.");
+                return Ok(ExitCode::FAILURE);
+            }
+            let removed = remove_space(&home, &space)?;
+            if let Some(dir) = removed.deleted {
+                println!("Deleted {space} ({}).", dir.display());
+            }
+            if let Some(dir) = removed.kept {
+                println!(
+                    "Removed {space} from this computer; its folder stays at {} because it was adopted.",
+                    dir.display()
+                );
+            }
+        }
+        SpaceCommand::Clients { space } => {
+            for client in core.clients(space.as_deref()).await? {
+                let revoked = if client.is_active() { "" } else { " (revoked)" };
+                println!("{} ({}){revoked}", client.name, client.role);
+            }
+        }
+        SpaceCommand::Revoke { space, name } => {
+            let client = core.revoke(space.as_deref(), &name).await?;
+            println!("revoked {}", client.name);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Joins with `code` under `name`, or under the space's own name when
+/// none is given. Returns the name used.
+async fn join_space(
+    core: &mut ClientCore,
+    code: &str,
+    name: Option<String>,
+) -> anyhow::Result<String> {
+    if let Some(name) = name {
+        core.join(&name, code).await?;
+        return Ok(name);
+    }
+    let pending = format!(
+        "joining-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    core.join(&pending, code).await?;
+    let hub = core
+        .hubs()
+        .iter()
+        .find(|hub| hub.name == pending)
+        .cloned()
+        .context("the new pairing is missing")?;
+    let named = match core.status_for(&hub).await.info {
+        Ok(info) => {
+            let wanted = info.space.to_lowercase().replace(' ', "-");
+            core.rename_pairing(&pending, &wanted)
+                .map(|()| wanted)
+                .map_err(anyhow::Error::from)
+        }
+        Err(error) => Err(anyhow::anyhow!(error)),
+    };
+    match named {
+        Ok(name) => Ok(name),
+        Err(error) => {
+            eprintln!(
+                "threadlane: joined, but kept the name {pending} ({error}); rename it with --name next time"
+            );
+            Ok(pending)
+        }
+    }
+}
+
+async fn worker(core: &ClientCore, command: WorkerCommand) -> anyhow::Result<()> {
+    match command {
+        WorkerCommand::List { space } => {
+            let mut none = true;
+            for listing in core.machines(space.as_deref()).await? {
+                let machines = match listing.listed {
+                    Ok(listed) => listed.machines,
+                    Err(error) => {
+                        println!("[{}] could not list workers: {error}", listing.space);
+                        continue;
+                    }
+                };
+                for machine in machines.iter().filter(|machine| !machine.is_hub) {
+                    none = false;
+                    let paused = if machine.pause.is_some() {
+                        ", paused"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "[{}] {} {}  {}, {}, {} slots{paused}",
+                        listing.space,
+                        machine.id,
+                        machine.name,
+                        machine.status,
+                        machine.trust,
+                        machine.max_parallel
+                    );
+                }
+            }
+            if none {
+                println!("no workers");
+            }
+        }
+        WorkerCommand::Pause { space, machine } => {
+            use threadlane_core::model::WorkerPause;
+            let pause = core
+                .set_worker_paused(space.as_deref(), machine.into(), true)
+                .await?;
+            println!(
+                "Machine {machine} is {}",
+                match pause {
+                    Some(WorkerPause::Draining) => "draining: its current run finishes first",
+                    _ => "paused",
+                }
+            );
+        }
+        WorkerCommand::Resume { space, machine } => {
+            core.set_worker_paused(space.as_deref(), machine.into(), false)
+                .await?;
+            println!("Machine {machine} takes new tasks again");
+        }
+        WorkerCommand::Remove { space, machine } => {
+            let space = match space {
+                Some(space) => space,
+                None => core.space_name(None)?,
+            };
+            core.revoke_worker(&space, machine.into()).await?;
+            println!("Removed machine {machine} from {space}");
         }
     }
     Ok(())

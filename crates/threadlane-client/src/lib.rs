@@ -756,6 +756,86 @@ impl ClientCore {
         Ok(())
     }
 
+    /// Renames the pairing `old` to `new`, keeping its key and feed
+    /// position.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::UnknownHub`], an invalid or taken `new`, or an error
+    /// writing the files.
+    pub fn rename_pairing(&mut self, old: &str, new: &str) -> Result<(), ClientError> {
+        let Some(index) = self.hubs.iter().position(|hub| hub.name == old) else {
+            return Err(self.unknown(old));
+        };
+        if old == new {
+            return Ok(());
+        }
+        self.check_new_name(new)?;
+        let old_key = self.dirs.key_file(old);
+        let new_key = self.dirs.key_file(new);
+        if old_key.exists() {
+            fs::rename(&old_key, &new_key).map_err(|source| ClientError::Write {
+                path: new_key.clone(),
+                source,
+            })?;
+        }
+        let mut hubs = self.hubs.clone();
+        new.clone_into(&mut hubs[index].name);
+        if let Err(error) = self.save_hubs(&hubs) {
+            let _ignored = fs::rename(&new_key, &old_key);
+            return Err(error);
+        }
+        self.hubs = hubs;
+        self.iroh.lock().expect("iroh clients lock").remove(old);
+        if let Some(seq) = self.saved.get(old).copied() {
+            self.write_cursors(BTreeMap::from([
+                (old.to_owned(), None),
+                (new.to_owned(), Some(seq)),
+            ]))?;
+        }
+        if let Some(position) = self.position.remove(old) {
+            self.position.insert(new.to_owned(), position);
+        }
+        if self.unsaved.remove(old) {
+            self.unsaved.insert(new.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Adds the spaces of this computer's service for this process only, so
+    /// the primary needs no pairing: each `(name, socket)` not already
+    /// paired, by name or by socket, is reached on its socket. Never written
+    /// to the list of pairings.
+    #[must_use]
+    pub fn with_local_spaces(
+        mut self,
+        spaces: impl IntoIterator<Item = (String, PathBuf)>,
+    ) -> Self {
+        for (name, socket) in spaces {
+            let taken = self.hubs.iter().any(|hub| {
+                hub.name == name
+                    || matches!(&hub.reach, Reach::Socket { socket: paired } if *paired == socket)
+            });
+            if taken || validate_name(&name).is_err() {
+                continue;
+            }
+            self.hubs.push(PairedHub {
+                name: name.clone(),
+                pairing_id: None,
+                reach: Reach::Socket { socket },
+            });
+            self.transient.insert(name);
+        }
+        self
+    }
+
+    /// Whether `name` is a space of this computer's service, added by
+    /// [`Self::with_local_spaces`] rather than paired.
+    #[must_use]
+    pub fn is_local_space(&self, name: &str) -> bool {
+        self.transient.contains(name) && !self.injected.contains_key(name)
+    }
+
     /// The paired hubs, in the order they were paired.
     #[must_use]
     pub fn hubs(&self) -> &[PairedHub] {
@@ -2428,6 +2508,15 @@ impl ClientCore {
     }
 
     /// The hub a request goes to: the named one, or the only one.
+    /// The space `space` names, or the only one when `None`.
+    ///
+    /// # Errors
+    ///
+    /// No such space, or several and none named.
+    pub fn space_name(&self, space: Option<&str>) -> Result<String, ClientError> {
+        self.target(space).map(|(name, _)| name)
+    }
+
     fn target(&self, space: Option<&str>) -> Result<(String, Arc<dyn HubApi>), ClientError> {
         let hub = match (space, self.hubs.as_slice()) {
             (Some(name), hubs) => hubs

@@ -9,6 +9,7 @@
 
 mod accounts;
 mod begin_run;
+pub mod cli;
 pub mod config;
 mod context;
 mod core;

@@ -368,12 +368,25 @@ enum ConfigSource {
 /// One space the service runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpaceSpec {
+    /// The registry uid, or the directory for a single hub directory.
+    key: String,
     name: String,
     dir: DataDir,
     config: ConfigSource,
 }
 
 impl SpaceSpec {
+    fn registered(home: &Home, space: &RegisteredSpace) -> Self {
+        Self {
+            key: space.uid.clone(),
+            name: space.name.clone(),
+            dir: home.space_dir(space),
+            config: ConfigSource::Layered {
+                machine_file: home.machine_config(),
+            },
+        }
+    }
+
     fn config(&self) -> anyhow::Result<HubConfig> {
         match &self.config {
             ConfigSource::Fixed(config) => Ok((**config).clone()),
@@ -407,8 +420,109 @@ impl ServiceLock {
                 home.root().display()
             )
         })?;
+        // The pid tells `threadlane hub stop` whom to signal.
+        let mut writer = &file;
+        file.set_len(0)
+            .and_then(|()| {
+                std::io::Write::write_all(&mut writer, std::process::id().to_string().as_bytes())
+            })
+            .with_context(|| format!("writing {}", path.display()))?;
         Ok(Self { file })
     }
+}
+
+/// Whether a service is running from `home`, and its process id if so.
+///
+/// # Errors
+///
+/// Fails if the lock file exists but cannot be opened.
+pub fn running_service(home: &Home) -> anyhow::Result<Option<u32>> {
+    let path = home.lock();
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+    };
+    if file.try_lock().is_ok() {
+        let _ = file.unlock();
+        return Ok(None);
+    }
+    let pid = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
+    Ok(Some(pid.unwrap_or(0)))
+}
+
+/// Whether some process has the hub directory `dir` open.
+#[must_use]
+pub fn space_in_use(dir: &DataDir) -> bool {
+    match OpenOptions::new().read(true).write(true).open(dir.lock()) {
+        Ok(file) => {
+            if file.try_lock().is_ok() {
+                let _ = file.unlock();
+                false
+            } else {
+                true
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// What [`remove_space`] did with the space's directory.
+#[derive(Debug)]
+pub struct Removed {
+    pub space: RegisteredSpace,
+    /// The directory, deleted when the service had made it under its home.
+    pub deleted: Option<PathBuf>,
+    /// The directory, left in place because it was adopted from elsewhere.
+    pub kept: Option<PathBuf>,
+}
+
+/// Takes the space `name` out of the registry. A running service stops it
+/// within a few seconds. A directory the service made under its home is
+/// then deleted with everything in it; an adopted directory is left where
+/// it is, still a valid hub directory.
+///
+/// # Errors
+///
+/// Fails if there is no such space, the registry can't be written, or the
+/// directory stays in use or can't be deleted.
+pub fn remove_space(home: &Home, name: &str) -> anyhow::Result<Removed> {
+    let mut registry = Registry::load(home)?;
+    let index = registry
+        .spaces
+        .iter()
+        .position(|space| space.name == name)
+        .with_context(|| format!("no space is called {name:?}"))?;
+    let space = registry.spaces.remove(index);
+    registry.save(home)?;
+    let dir = home.space_dir(&space);
+    let made_here = space.path.is_relative() && space.path.starts_with(SPACES_DIR);
+    if !made_here {
+        return Ok(Removed {
+            space,
+            deleted: None,
+            kept: Some(dir.root().to_owned()),
+        });
+    }
+    // The service rereads the registry every few seconds and stops it.
+    let deadline = std::time::Instant::now() + REGISTRY_POLL * 15;
+    while space_in_use(&dir) {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "{} is still in use; it is no longer registered, so delete it once the service has stopped it",
+            dir.root().display()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::fs::remove_dir_all(dir.root())
+        .with_context(|| format!("deleting {}", dir.root().display()))?;
+    Ok(Removed {
+        space,
+        deleted: Some(dir.root().to_owned()),
+        kept: None,
+    })
 }
 
 impl Drop for ServiceLock {
@@ -427,6 +541,9 @@ pub struct Service {
     /// Task slots shared by every space's runner, when there are several.
     slots: Option<SlotPool>,
     restart_failed: bool,
+    /// The home whose registry is watched for spaces added or removed while
+    /// the service runs.
+    home: Option<Home>,
     _lock: Option<ServiceLock>,
 }
 
@@ -440,12 +557,14 @@ impl Service {
         Self {
             keep_awake: config.power.keep_awake,
             spaces: vec![SpaceSpec {
+                key: data_dir.root().display().to_string(),
                 name,
                 dir: data_dir,
                 config: ConfigSource::Fixed(Box::new(config)),
             }],
             slots: None,
             restart_failed: false,
+            home: None,
             _lock: None,
         }
     }
@@ -465,13 +584,7 @@ impl Service {
         let spaces = registry
             .spaces
             .iter()
-            .map(|space| SpaceSpec {
-                name: space.name.clone(),
-                dir: home.space_dir(space),
-                config: ConfigSource::Layered {
-                    machine_file: home.machine_config(),
-                },
-            })
+            .map(|space| SpaceSpec::registered(home, space))
             .collect();
         let slots = usize::try_from(machine.runner.max_parallel).unwrap_or(usize::MAX);
         Ok(Self {
@@ -479,6 +592,7 @@ impl Service {
             slots: Some(SlotPool::new(slots)),
             keep_awake: machine.power.keep_awake,
             restart_failed: true,
+            home: Some(home.clone()),
             _lock: Some(lock),
         })
     }
@@ -541,43 +655,120 @@ impl Service {
         if self.spaces.is_empty() {
             tracing::warn!("the service has no spaces yet");
         }
-        let (stop, stopped) = watch::channel(false);
-        let mut spaces = JoinSet::new();
+        let mut running = Running {
+            tasks: JoinSet::new(),
+            stops: std::collections::HashMap::new(),
+            updates,
+            slots: self.slots.clone(),
+            restart: self.restart_failed,
+        };
         for space in self.spaces {
-            let span = tracing::info_span!("space", name = %space.name);
-            spaces.spawn(
-                run_space(
-                    space,
-                    updates.clone(),
-                    self.slots.clone(),
-                    stopped.clone(),
-                    self.restart_failed,
-                )
-                .instrument(span),
-            );
+            running.start(space);
         }
         tokio::pin!(shutdown);
+        let mut poll = tokio::time::interval(REGISTRY_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut outcome = Ok(());
-        tokio::select! {
-            () = &mut shutdown => {}
-            Some(ended) = spaces.join_next() => outcome = space_ended(ended),
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                _ = poll.tick(), if self.home.is_some() => {
+                    if let Some(home) = &self.home {
+                        running.follow_registry(home);
+                    }
+                }
+                Some(ended) = running.tasks.join_next() => {
+                    let (key, result) = flatten_ended(ended);
+                    running.stops.remove(&key);
+                    if self.restart_failed {
+                        // Only a space taken out of the registry ends here.
+                        if let Err(error) = result {
+                            tracing::error!(error = format!("{error:#}"), "a removed space stopped with an error");
+                        }
+                    } else {
+                        outcome = result;
+                        break;
+                    }
+                }
+            }
         }
         tracing::info!("service stopping");
-        // A space that ended has dropped its receiver; the rest still listen.
-        let _ = stop.send(true);
-        while let Some(ended) = spaces.join_next().await {
-            outcome = outcome.and(space_ended(ended));
+        for stop in running.stops.values() {
+            // A space that ended has dropped its receiver; the rest still listen.
+            let _ = stop.send(true);
+        }
+        while let Some(ended) = running.tasks.join_next().await {
+            outcome = outcome.and(flatten_ended(ended).1);
         }
         outcome
     }
 }
 
-/// A space task's result: a panic is re-raised.
-fn space_ended(ended: Result<anyhow::Result<()>, tokio::task::JoinError>) -> anyhow::Result<()> {
+/// How often a running service rereads its registry for spaces added or
+/// removed by `threadlane space new`, `adopt` or `delete`.
+const REGISTRY_POLL: Duration = Duration::from_secs(2);
+
+/// The spaces a service is running.
+struct Running {
+    tasks: JoinSet<(String, anyhow::Result<()>)>,
+    stops: std::collections::HashMap<String, watch::Sender<bool>>,
+    updates: Option<Arc<HubUpdates>>,
+    slots: Option<SlotPool>,
+    restart: bool,
+}
+
+impl Running {
+    fn start(&mut self, space: SpaceSpec) {
+        let (stop, stopped) = watch::channel(false);
+        let key = space.key.clone();
+        self.stops.insert(key.clone(), stop);
+        let span = tracing::info_span!("space", name = %space.name);
+        let task = run_space(
+            space,
+            self.updates.clone(),
+            self.slots.clone(),
+            stopped,
+            self.restart,
+        )
+        .instrument(span);
+        self.tasks.spawn(async move { (key, task.await) });
+    }
+
+    /// Starts the spaces the registry gained and stops the ones it lost.
+    fn follow_registry(&mut self, home: &Home) {
+        let registry = match Registry::load(home) {
+            Ok(registry) => registry,
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "cannot reread the registry");
+                return;
+            }
+        };
+        for (key, stop) in &self.stops {
+            if !registry.spaces.iter().any(|space| &space.uid == key) && !*stop.borrow() {
+                tracing::info!(uid = %key, "space removed from the registry; stopping it");
+                let _ = stop.send(true);
+            }
+        }
+        for space in &registry.spaces {
+            if !self.stops.contains_key(&space.uid) {
+                tracing::info!(name = %space.name, "space added to the registry; starting it");
+                self.start(SpaceSpec::registered(home, space));
+            }
+        }
+    }
+}
+
+/// A space task's key and result: a panic is re-raised.
+fn flatten_ended(
+    ended: Result<(String, anyhow::Result<()>), tokio::task::JoinError>,
+) -> (String, anyhow::Result<()>) {
     match ended {
-        Ok(result) => result,
+        Ok(ended) => ended,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(error).context("a space's task was cancelled"),
+        Err(error) => (
+            String::new(),
+            Err(error).context("a space's task was cancelled"),
+        ),
     }
 }
 
