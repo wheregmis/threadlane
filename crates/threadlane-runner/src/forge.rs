@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value as Json;
 use threadlane_core::forge::{
-    ApprovedBranch, BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CommentTarget, Forge, ForgeError,
-    MergeMethod, PullRequestImage, PullRequestUpdate, RepositoryAction,
+    ApprovedBranch, BATCH_MARKED_READY, BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CommentTarget,
+    Forge, ForgeError, MergeMethod, PullRequestImage, PullRequestUpdate, RepositoryAction,
 };
 use threadlane_core::github::{REVIEW_MARKER_PREFIX, normalize_remote};
 use threadlane_core::model::Repository;
@@ -575,7 +575,11 @@ impl GitForge {
         method: MergeMethod,
         batch: bool,
     ) -> Result<Merge, ForgeError> {
-        if !self.ready_if_draft(repo, number, head).await? {
+        if !self
+            .ready_if_draft(repo, number, head)
+            .await
+            .map_err(|(error, _)| error)?
+        {
             return self.merge_at_head(repo, number, head, method, batch).await;
         }
         let readied = format!("Marked draft PR #{number} ready for review");
@@ -598,13 +602,14 @@ impl GitForge {
     /// head pin, so a draft whose head moved is left a draft for the merge to
     /// refuse on its own pin: the approval covered publishing the reviewed
     /// head only. A draft state that cannot be read is left to the merge too,
-    /// which GitHub refuses for a draft anyway.
+    /// which GitHub refuses for a draft anyway. A failure says whether the
+    /// ready request timed out, so GitHub may have marked it ready.
     async fn ready_if_draft(
         &self,
         repo: &str,
         number: std::num::NonZeroU64,
         head: &str,
-    ) -> Result<bool, ForgeError> {
+    ) -> Result<bool, (ForgeError, bool)> {
         let repo_flag = format!("--repo={repo}");
         let draft = self
             .gh(
@@ -624,18 +629,20 @@ impl GitForge {
         if (draft.next(), draft.next()) != (Some("true"), Some(head)) {
             return Ok(false);
         }
-        self.gh(
-            Path::new("."),
-            args(&["pr", "ready", &number.to_string(), &repo_flag]),
-        )
-        .await
-        .map_err(|error| {
-            ForgeError(format!(
-                "PR #{number} is a draft and could not be marked ready for review, so it was \
-                 not merged: {}",
-                error.0
-            ))
-        })?;
+        let ready = args(&["pr", "ready", &number.to_string(), &repo_flag]);
+        self.gh(Path::new("."), ready.clone())
+            .await
+            .map_err(|error| {
+                let timed_out = self.timed_out(&error, &ready);
+                (
+                    ForgeError(format!(
+                        "PR #{number} is a draft and could not be marked ready for review, so \
+                         it was not merged: {}",
+                        error.0
+                    )),
+                    timed_out,
+                )
+            })?;
         Ok(true)
     }
 
@@ -843,14 +850,21 @@ impl GitForge {
         // The drafts marked ready for review before their merge (#978).
         let mut readied = Vec::new();
         for (number, head) in pulls {
+            // Whether this PR was, or may have been, marked ready, so a
+            // refused merge still changed it.
+            let mut marked_ready = false;
             let merge = match self.ready_if_draft(repo, *number, head).await {
                 Ok(was_draft) => {
                     if was_draft {
                         readied.push(format!("#{number}"));
+                        marked_ready = true;
                     }
                     self.merge_at_head(repo, *number, head, method, true).await
                 }
-                Err(error) => Err(error),
+                Err((error, timed_out)) => {
+                    marked_ready = timed_out;
+                    Err(error)
+                }
             };
             // With a merge queue or auto-merge, `gh pr merge` succeeds having only queued the PR.
             // Whether a failure may still have merged, or queued, this PR.
@@ -896,6 +910,8 @@ impl GitForge {
                 // The hub links the stopped PR to the task only when this marker says it may have changed.
                 let changed = if uncertain {
                     BATCH_MAY_HAVE_CHANGED
+                } else if marked_ready {
+                    BATCH_MARKED_READY
                 } else {
                     ""
                 };

@@ -33,6 +33,9 @@ pub const MERGE: &str = "merge";
 /// Marks a batch merge error whose stopped pull request was requested to
 /// merge, so it may have merged or been queued.
 pub const BATCH_MAY_HAVE_CHANGED: &str = "; this PR may have merged";
+/// Marks a batch merge error whose stopped draft was marked ready for review
+/// before its merge failed, or whose ready request timed out (#978).
+pub const BATCH_MARKED_READY: &str = "; this PR was or may have been marked ready";
 /// Marks a batch mark-ready error whose stopped pull request's request timed
 /// out, so GitHub may have marked it ready.
 pub const BATCH_MAY_BE_READY: &str = "timed out; this PR may be marked ready";

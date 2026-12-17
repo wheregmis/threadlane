@@ -2169,8 +2169,9 @@ async fn a_batch_stopped_at_a_readied_draft_keeps_its_prefix() {
         .unwrap_err();
     assert!(
         error.0.starts_with(&format!(
-            "batch stopped at #14 (expected head {head}), merged #12 (marked draft #14 ready \
-             for review first), the rest not attempted: "
+            "batch stopped at #14 (expected head {head}{}), merged #12 (marked draft #14 \
+             ready for review first), the rest not attempted: ",
+            threadlane_core::forge::BATCH_MARKED_READY
         )),
         "{error}"
     );

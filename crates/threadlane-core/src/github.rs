@@ -221,10 +221,11 @@ impl PullRequestState {
     /// or skipped. A repository without checks is never green, and neither
     /// is a draft with a skipped check: CI often skips drafts, so its head
     /// has not been checked, and a merge readies it then merges at once
-    /// (#978).
+    /// (#978). GitHub may report a draft's `mergeable_state` as `draft`,
+    /// which counts as clean, since the merge marks it ready first.
     #[must_use]
     pub fn green(&self) -> bool {
-        self.mergeable_state == "clean"
+        (self.mergeable_state == "clean" || (self.draft && self.mergeable_state == "draft"))
             && !self.checks.is_empty()
             && self
                 .checks
@@ -485,6 +486,30 @@ mod tests {
             ..green.clone()
         };
         assert!(ran.green());
+        assert!(
+            PullRequestState {
+                mergeable_state: "draft".into(),
+                ..ran.clone()
+            }
+            .green(),
+            "GitHub's draft state is clean once checks ran"
+        );
+        for not_green in [
+            PullRequestState {
+                mergeable_state: "draft".into(),
+                draft: false,
+                ..ran.clone()
+            },
+            PullRequestState {
+                mergeable_state: "draft".into(),
+                ..PullRequestState {
+                    draft: true,
+                    ..green.clone()
+                }
+            },
+        ] {
+            assert!(!not_green.green(), "{not_green:?}");
+        }
         for (state, checks) in [
             ("unstable", vec![Some("success")]),
             ("dirty", vec![Some("success")]),

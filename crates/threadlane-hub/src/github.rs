@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use threadlane_core::client::{ApiError, PullRequestFiles, TaskCheckRun, TaskPullRequest};
 use threadlane_core::forge::{
-    BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CLOSE_PULL_REQUEST, COMMENT, EDIT_PULL_REQUEST,
-    MARK_READY, MERGE, REQUEST_REVIEW, RESOLVE_REVIEW_THREAD,
+    BATCH_MARKED_READY, BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CLOSE_PULL_REQUEST, COMMENT,
+    EDIT_PULL_REQUEST, MARK_READY, MERGE, REQUEST_REVIEW, RESOLVE_REVIEW_THREAD,
 };
 use threadlane_core::github::{
     DEFAULT_POLL_INTERVAL, Feed, GITHUB_SOURCE, GithubItem, GithubKind, GithubSource,
@@ -167,7 +167,8 @@ fn needs_attention(item: &GithubItem) -> bool {
 /// stopped one counts too when the error flags it
 /// ([`BATCH_MAY_HAVE_CHANGED`]): it may have merged before its state read
 /// failed or timed out, and the task page's status read shows which; a
-/// timed-out mark ready flags it with [`BATCH_MAY_BE_READY`]. Empty for any other
+/// draft the merge marked ready first flags it with [`BATCH_MARKED_READY`],
+/// and a timed-out mark ready with [`BATCH_MAY_BE_READY`]. Empty for any other
 /// call.
 fn batch_handled(
     tool: &str,
@@ -214,9 +215,11 @@ fn batch_handled(
                 MERGE => arguments["pulls"][at]["expected_head"]
                     .as_str()
                     .is_some_and(|head| {
-                        after.starts_with(&format!(
-                            " (expected head {head}{BATCH_MAY_HAVE_CHANGED})"
-                        ))
+                        [BATCH_MAY_HAVE_CHANGED, BATCH_MARKED_READY]
+                            .iter()
+                            .any(|marker| {
+                                after.starts_with(&format!(" (expected head {head}{marker})"))
+                            })
                     }),
                 _ => after.starts_with(&format!(" ({BATCH_MAY_BE_READY})")),
             };
