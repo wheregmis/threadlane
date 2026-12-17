@@ -78,7 +78,7 @@ Three nouns for users, one internal one:
 | **Worker** | Any other computer you add. It connects to the primary and runs tasks for the spaces you let it. |
 | **Space** | Work, Personal, a client. The isolation boundary, as today: its own database, key and directory, on the primary. |
 | **Project** | Inside a space, unchanged. |
-| Hub (internal) | The process on the primary that hosts the spaces, runs the primary's own runner and serves clients and workers. Shown to users only as "Threadlane on this computer" and in `threadlane hub start|stop|status`. |
+| Hub (internal) | The process on the primary that hosts the spaces, runs the primary's own runner and serves clients and workers. Shown to users only as "Threadlane on this computer" and in `threadlane hub start`, `stop` and `status`. |
 
 `Plan.md` §1.3 changes **Space** from "one hub and everything it holds" to
 "one database, key and data directory on the primary", and **Hub** from "the
@@ -352,8 +352,10 @@ version N is newer than this build"), and the uid and worker-trust columns
 come in a new migration (`0054_primary_service.sql`). So an older release
 does not open a space once the service has run it: going back means
 restoring a backup of `hub.db` taken before the upgrade, or staying on this
-release. A move (§4.2) is not undone by a downgrade; the space stays on the
-primary.
+release. An older release also reads only `hub.toml`, so for a space that
+was adopted, rename `hub.toml.adopted` back to `hub.toml` as part of the
+downgrade; otherwise the old hub starts without that space's settings. A
+move (§4.2) is not undone by a downgrade; the space stays on the primary.
 
 ## 5. Pairing and iroh
 
@@ -541,9 +543,15 @@ Known costs, accepted:
 - **Adopting a running hub.** Refused while `hub.lock` is held, so the
   database is never opened twice.
 - **Moving a space.** The export archive holds the space's key; it is
-  written private and the command says to delete it after import. An
-  interrupted move leaves the old hub stopped with its data intact, so
-  starting it again undoes the move.
+  written private and the command says to delete it after import. Export
+  leaves the old folder in place, stopped and unregistered. To undo a move,
+  first take the primary's copy away with `threadlane space remove work` on
+  the primary, which stops it and deletes its folder, and only then run
+  `threadlane space adopt DIR` on the old folder. The two copies share one
+  key, so they must never run at the same time: each would answer as the
+  same space with its own diverging database. Any work done on the
+  primary's copy in between is lost by that step; export it again instead
+  if it matters.
 
 ## 11. What was built, and how it differs
 
