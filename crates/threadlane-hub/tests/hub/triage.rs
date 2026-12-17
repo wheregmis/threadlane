@@ -63,16 +63,22 @@ async fn set_triage(hub: &TestHub, triage: Option<Triage>) -> TriageSetting {
 
 /// A routine of yours in General, every 15 minutes.
 async fn routine(hub: &TestHub) -> Timer {
+    named_routine(hub, "Scan open pull requests.").await
+}
+
+/// A routine of yours in General with its own instruction, so the
+/// unchanged-input gate (T-0853) never skips its first occurrence.
+async fn named_routine(hub: &TestHub, instruction: &str) -> Timer {
     match hub
         .api
         .timers(TimerRequest::CreateRoutine {
             project: None,
-            instruction: "Scan open pull requests.".into(),
+            instruction: instruction.into(),
             recurrence: Recurrence {
                 rule: Rule::Interval { minutes: 15 },
                 zone: "UTC".into(),
             },
-            client_request_id: "triage-routine".into(),
+            client_request_id: instruction.into(),
         })
         .await
         .unwrap()
@@ -198,13 +204,16 @@ async fn an_escalate_answer_wakes_the_lead() {
 async fn an_error_or_an_unclear_answer_wakes_the_lead() {
     let (hub, backend) = hub().await;
     set_triage(&hub, Some(triage(&[(ROUTINE, "cheap-model")]))).await;
-    let timer = routine(&hub).await;
-    for answer in [
+    for (index, answer) in [
         Err(BackendError::Failed("model unavailable".into())),
         Ok(json!({"verdict":"maybe","reason":"Not sure"})),
         Ok(json!({"verdict":"stay_silent"})),
         Ok(json!("stay silent")),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let timer = named_routine(&hub, &format!("Scan {index}.")).await;
         fire(&hub, &timer).await;
         backend.push_answer(answer.clone());
         assert!(wakes(&hub).await, "{answer:?} fails open");
@@ -309,8 +318,10 @@ async fn the_hub_default_applies_until_the_project_sets_its_own() {
     fire(&hub, &timer).await;
     assert!(wakes(&hub).await);
 
-    // Following the hub again.
+    // Following the hub again; a new routine, as the unchanged-input gate
+    // would skip this one's next occurrence after a handled run.
     assert_eq!(set_triage(&hub, None).await.project, None);
+    let timer = named_routine(&hub, "Scan again.").await;
     fire(&hub, &timer).await;
     backend.push_answer(Ok(
         json!({"verdict":"escalate","reason":"Something changed"}),
