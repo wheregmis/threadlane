@@ -37,7 +37,7 @@ pub const TIMER_SOURCE: &str = "timer";
 pub(crate) const TIMER_FIELDS: &str =
     "id, project_id, lane_id, agent_id, task_ref, category, due_at,
     recurrence, instruction, status, created_by, created_by_call, last_fired_at, fire_count,
-    requested, missed_grace_minutes, watch_pr";
+    requested, missed_grace_minutes, watch_pr, triage_model";
 
 pub(crate) fn decode_timer(row: &Row) -> StoreResult<Timer> {
     let c = Cols(row);
@@ -63,6 +63,7 @@ pub(crate) fn decode_timer(row: &Row) -> StoreResult<Timer> {
             .transpose()
             .map_err(|_| StoreError::Corrupt("invalid stored missed-run grace".into()))?,
         watch_pr: c.opt_de(16)?,
+        triage_model: c.opt_text(17)?,
     })
 }
 
@@ -369,6 +370,45 @@ impl HubDb {
             "UPDATE timers SET watch_pr = ?1 WHERE id = ?2",
             params![
                 stored.map_or(turso::Value::Null, turso::Value::Text),
+                id.get()
+            ],
+        )
+        .await?;
+        let saved = timer_in(conn, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("timer", id))?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    /// Names an owner routine's own triage model, or with `None` lets it
+    /// follow the project's setting for routines. `model` is already checked.
+    pub async fn set_routine_triage_model(
+        &self,
+        id: TimerId,
+        model: Option<&str>,
+    ) -> StoreResult<Timer> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let timer = timer_in(conn, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("timer", id))?;
+        if timer.category != TimerCategory::Schedule
+            || timer.created_by != TimerCreator::User
+            || timer.recurrence.is_none()
+            || !matches!(timer.status, TimerStatus::Active | TimerStatus::Paused)
+        {
+            return Err(StoreError::Invalid(
+                "Only an active or paused routine of yours can have a triage model.".into(),
+            ));
+        }
+        exec(
+            conn,
+            "UPDATE timers SET triage_model = ?1 WHERE id = ?2",
+            params![
+                model.map_or(turso::Value::Null, |model| turso::Value::Text(
+                    model.to_owned()
+                )),
                 id.get()
             ],
         )

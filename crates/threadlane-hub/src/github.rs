@@ -81,7 +81,7 @@ struct Work {
 
 /// Where items go in this hub, as its stores say now.
 #[derive(Debug, Default)]
-struct Routes {
+pub(crate) struct Routes {
     registered: Vec<Registered>,
     work: Vec<Work>,
     /// The work of tasks that have ended, routed to their project's lead
@@ -377,6 +377,20 @@ impl Routes {
             }
         }
         Ok(routes)
+    }
+
+    /// Whether `item` is about a task's branch or pull request, active or
+    /// ended, rather than only the project's repository.
+    pub(crate) async fn about_task_work(db: &HubDb, item: &GithubItem) -> Result<bool, StoreError> {
+        let Some(key) = github_key(&item.repository) else {
+            return Ok(false);
+        };
+        let routes = Self::read(db).await?;
+        Ok(routes
+            .work
+            .iter()
+            .chain(&routes.ended)
+            .any(|work| work.is_about(item, &key)))
     }
 
     /// The work of one task, read from its own lane and project only.

@@ -10,6 +10,7 @@ use threadlane_core::model::{
 use threadlane_core::reference::ReferenceLink;
 use threadlane_core::store::{OrgStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
+use threadlane_core::triage::Triage;
 use turso::{Connection, Row};
 
 use crate::HubDb;
@@ -347,6 +348,35 @@ impl OrgStore for HubDb {
             reference_links: links.to_vec(),
             ..project
         })
+    }
+
+    async fn project_triage(&self, id: ProjectId) -> StoreResult<Option<Triage>> {
+        query_opt(
+            &self.db.reader()?,
+            "SELECT triage FROM projects WHERE id = ?1",
+            params![id.get()],
+            |row| Cols(row).opt_de(0),
+        )
+        .await?
+        .ok_or_else(|| StoreError::not_found("project", id))
+    }
+
+    async fn set_project_triage(&self, id: ProjectId, triage: Option<&Triage>) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let stored = triage.map(json_text).transpose()?;
+        let changed = exec(
+            tx.conn(),
+            "UPDATE projects SET triage = ?2 WHERE id = ?1",
+            params![
+                id.get(),
+                stored.map_or(turso::Value::Null, turso::Value::Text)
+            ],
+        )
+        .await?;
+        if changed != 1 {
+            return Err(StoreError::not_found("project", id));
+        }
+        tx.commit().await
     }
 
     async fn set_project_archived(&self, id: ProjectId, archived: bool) -> StoreResult<Project> {

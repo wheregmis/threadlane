@@ -203,6 +203,10 @@ struct State {
     routes: Vec<(String, Script)>,
     default_script: Option<Script>,
     questions: Vec<String>,
+    /// The model each one-shot question asked for, in order.
+    question_models: Vec<Option<String>>,
+    /// How long each one-shot question waits before it answers.
+    ask_delay: Option<Duration>,
     answers: VecDeque<Result<Json, BackendError>>,
     received: Vec<ReceivedRun>,
     /// Native session ids this backend knows, in the order they were created.
@@ -265,6 +269,8 @@ impl ScriptedBackend {
                 default_script: None,
                 answers: VecDeque::new(),
                 questions: Vec::new(),
+                question_models: Vec::new(),
+                ask_delay: None,
                 received: Vec::new(),
                 sessions: Vec::new(),
                 skills: Ok(Vec::new()),
@@ -310,6 +316,17 @@ impl ScriptedBackend {
     /// The one-shot questions received in order.
     pub fn questions(&self) -> Vec<String> {
         self.state().questions.clone()
+    }
+
+    /// Makes each one-shot question wait `delay` (on the tokio clock)
+    /// before it answers, as a slow model would; `None` answers at once.
+    pub fn set_ask_delay(&self, delay: Option<Duration>) {
+        self.state().ask_delay = delay;
+    }
+
+    /// The model each one-shot question asked for, in order.
+    pub fn question_models(&self) -> Vec<Option<String>> {
+        self.state().question_models.clone()
     }
 
     /// Queues the answer for the next one-shot question.
@@ -472,8 +489,16 @@ impl AgentBackend for ScriptedBackend {
     }
 
     async fn ask(&self, request: AskRequest) -> Result<Json, BackendError> {
+        let delay = {
+            let mut state = self.state();
+            state.questions.push(request.question);
+            state.question_models.push(request.model);
+            state.ask_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.state();
-        state.questions.push(request.question);
         state.answers.pop_front().unwrap_or_else(|| {
             Err(BackendError::Failed(
                 "scripted backend: no answer queued".into(),

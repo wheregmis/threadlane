@@ -64,12 +64,28 @@ impl HubCore {
         kind: Question,
         data: &Json,
     ) -> StoreResult<Json> {
-        let db = &self.inner.db;
         let (instructions, choices, fallback): (_, &[&str], _) = match kind {
             Question::Screen => (SCREEN, &["clean", "tainted", "drop"], "tainted"),
             Question::Review => (REVIEW, &["allow", "block", "ask"], "ask"),
             Question::LimitationReview => (LIMITATION_REVIEW, &["allow", "block", "ask"], "ask"),
         };
+        self.ask_once(lease, key, (instructions, choices, fallback), data, None)
+            .await
+    }
+
+    /// Asks a backend on the hub machine one durable question with a fixed
+    /// set of verdicts. The fallback is recorded before anything is sent, so
+    /// an interrupted, failed, late or unclear answer gives the fallback.
+    /// `model` replaces the backend's default model.
+    pub(crate) async fn ask_once(
+        &self,
+        lease: &Lease,
+        key: &str,
+        (instructions, choices, fallback): (&str, &[&str], &str),
+        data: &Json,
+        model: Option<String>,
+    ) -> StoreResult<Json> {
+        let db = &self.inner.db;
         let failed = json!({"verdict":fallback,"reason":"No valid backend answer was available."});
         if let Some(answer) = db.claim_question(lease, key, &failed).await? {
             return Ok(answer);
@@ -86,12 +102,13 @@ impl HubCore {
         let answer = match backend {
             Some(backend) => {
                 let mut question = request(instructions, choices, data);
-                question.model = self
-                    .inner
-                    .settings
-                    .default_models
-                    .get(&backend.kind())
-                    .cloned();
+                question.model = model.or_else(|| {
+                    self.inner
+                        .settings
+                        .default_models
+                        .get(&backend.kind())
+                        .cloned()
+                });
                 tokio::time::timeout(question.timeout, backend.ask(question))
                     .await
                     .ok()

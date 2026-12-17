@@ -1209,6 +1209,11 @@ pub struct Timer {
     /// logged as checked with no change, without a model run (#910).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_pr: Option<Box<PrWatch>>,
+    /// An owner routine's own triage model: its occurrences are triaged by
+    /// it before the lead wakes (see [`crate::triage`]). `None` follows the
+    /// project's setting for routines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_model: Option<String>,
     pub instruction: String,
     pub status: TimerStatus,
     pub created_by: TimerCreator,

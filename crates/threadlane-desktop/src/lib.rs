@@ -55,6 +55,7 @@ mod skill_import;
 mod skills;
 mod tasks;
 mod timeline;
+mod triage;
 
 pub use agent_edit::{
     AgentBinding, AgentEdit, AgentFields, ProjectWorkers, WorkerLine, backend_summary,
@@ -142,6 +143,7 @@ pub use tasks::{
 pub use timeline::{
     Spoken, TIMELINE_PAGE, TimelineEntry, TimelineLoad, is_quiet_update, load_timeline,
 };
+pub use triage::{TriageView, parse_triage, triage_view};
 
 /// How many of the newest delivered items Home asks each hub for.
 const RECENT: u32 = 50;
@@ -1594,6 +1596,10 @@ pub struct AppState {
     reply_streaming: HashMap<String, Result<bool, String>>,
     pacing_edit: Option<String>,
     pacing_saving: bool,
+    /// Each project's lead wake triage, for Setup → Team.
+    triage: HashMap<InSpace<String>, Result<threadlane_core::triage::TriageSetting, String>>,
+    triage_edit: Option<InSpace<String>>,
+    triage_saving: bool,
     stopping: Vec<InSpace<LaneTarget>>,
     codes: HashMap<String, IssuedCode>,
     /// Each project's memory, for the Memory tab.

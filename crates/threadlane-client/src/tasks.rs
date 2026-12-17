@@ -259,6 +259,48 @@ impl ClientCore {
         }
     }
 
+    /// Reads which cheap model triages each kind of a project's lead wakes,
+    /// with the hub's default. `None` for the project means General.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn triage(
+        &self,
+        space: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<threadlane_core::triage::TriageSetting, ClientError> {
+        let request = OrgRequest::Triage {
+            project: project.map(str::to_owned),
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::Triage { setting }) => Ok(setting),
+            (space, _) => Err(wrong_reply(&space, "triage")),
+        }
+    }
+
+    /// Sets a project's triage of lead wakes, or with `None` follows the
+    /// hub's configuration. An empty setting turns it off.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn set_triage(
+        &self,
+        space: Option<&str>,
+        project: Option<&str>,
+        triage: Option<threadlane_core::triage::Triage>,
+    ) -> Result<threadlane_core::triage::TriageSetting, ClientError> {
+        let request = OrgRequest::SetTriage {
+            project: project.map(str::to_owned),
+            triage,
+        };
+        match self.org(space, request).await? {
+            (_, OrgReply::Triage { setting }) => Ok(setting),
+            (space, _) => Err(wrong_reply(&space, "triage")),
+        }
+    }
+
     /// Archives or restores a project in the selected space.
     ///
     /// # Errors
