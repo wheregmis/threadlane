@@ -666,11 +666,27 @@ enum SpaceCommand {
     },
     /// A one-time code for an app on another computer to join a space.
     Invite {
-        /// The space; may be left out if there is only one.
+        /// The space; may be left out if there is only one. Give it more
+        /// than once for one code that joins several spaces.
         #[arg(short, long)]
-        space: Option<String>,
+        space: Vec<String>,
     },
-    /// Join a space with a code from `threadlane space invite`.
+    /// Move a space of this computer to the primary: writes it to an archive
+    /// and stops running it here. Stop Threadlane first.
+    Export {
+        space: String,
+        /// The archive to write; `SPACE.tlspace` here if left out.
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+    /// On the primary: add the space in an archive from `threadlane space export`.
+    Import {
+        file: PathBuf,
+        /// The name to give it here; its own name if left out.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Join a space, or several, with a code from `threadlane space invite`.
     Join {
         /// The join code.
         code: String,
@@ -707,6 +723,34 @@ enum SpaceCommand {
 
 #[derive(Debug, Subcommand)]
 enum WorkerCommand {
+    /// Make a one-time code that lets another computer work for a space.
+    Invite {
+        /// The space; may be left out if there is only one. Give it more
+        /// than once for one code that joins several spaces.
+        #[arg(short, long)]
+        space: Vec<String>,
+        /// Only this project; left out, the worker takes any project that
+        /// isn't pinned to another worker.
+        #[arg(short, long)]
+        project: Option<String>,
+        /// Someone else's computer: it may only work on the one project.
+        #[arg(long, requires = "project")]
+        guest: bool,
+    },
+    /// On a worker computer: join a primary with the code it gave you. The
+    /// service on this computer then runs the tasks of each space in it.
+    Join {
+        /// The code from `threadlane worker invite`.
+        code: String,
+    },
+    /// On a worker computer: let the service run a worker that an older
+    /// `threadlane-hub worker join` set up in DIR.
+    Adopt { dir: PathBuf },
+    /// On a worker computer: stop working for a space. The worktrees stay.
+    Leave {
+        /// The membership, as `threadlane hub status` shows it.
+        id: String,
+    },
     /// List the workers of each space, or of one.
     List {
         /// Only this space.
@@ -928,6 +972,11 @@ async fn machine_hub(command: HubCommand) -> anyhow::Result<Result<ExitCode, Hub
     Ok(Ok(ExitCode::SUCCESS))
 }
 
+/// The first characters of a membership's id, enough to name it.
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 fn hub_status(home: &Home) -> anyhow::Result<ExitCode> {
     let running = running_service(home)?;
     match running {
@@ -938,7 +987,7 @@ fn hub_status(home: &Home) -> anyhow::Result<ExitCode> {
         None => println!("Threadlane isn't running here ({}).", home.root().display()),
     }
     let registry = Registry::load(home)?;
-    if registry.spaces.is_empty() {
+    if registry.spaces.is_empty() && registry.memberships.is_empty() {
         println!("No spaces yet. Make one with: threadlane space new work");
     }
     for space in &registry.spaces {
@@ -949,6 +998,16 @@ fn hub_status(home: &Home) -> anyhow::Result<ExitCode> {
             "stopped"
         };
         println!("{}  {state}  {}", space.name, dir.root().display());
+    }
+    for membership in &registry.memberships {
+        let dir = home.membership_dir(membership);
+        let hub = threadlane_hub::remote_runner::enrolled_hub(&dir)
+            .unwrap_or_else(|| "a primary".to_owned());
+        println!(
+            "worker {}  for {hub}  {}",
+            short_id(&membership.id),
+            dir.root().display()
+        );
     }
     Ok(if running.is_some() {
         ExitCode::SUCCESS
@@ -1899,21 +1958,46 @@ async fn space(core: &mut ClientCore, command: SpaceCommand) -> anyhow::Result<E
             }
         }
         SpaceCommand::Invite { space } => {
-            let issued = core.pair_code(space.as_deref()).await?;
-            let minutes = issued
-                .expires_at
-                .saturating_since(SystemClock.now())
-                .as_secs()
+            let spaces = if space.is_empty() {
+                vec![None]
+            } else {
+                space.into_iter().map(Some).collect()
+            };
+            let mut names = Vec::new();
+            let mut codes = Vec::new();
+            let mut expires_at = None;
+            for space in spaces {
+                let issued = core.pair_code(space.as_deref()).await?;
+                names.push(issued.space);
+                codes.push(issued.code);
+                expires_at = expires_at
+                    .min(Some(issued.expires_at))
+                    .or(Some(issued.expires_at));
+            }
+            let code =
+                threadlane_transport_iroh::bundle_codes(&codes).map_err(anyhow::Error::msg)?;
+            let minutes = expires_at
+                .map_or(0, |expires| {
+                    expires.saturating_since(SystemClock.now()).as_secs()
+                })
                 .div_ceil(60);
             println!(
-                "[{}] join code, for one use within {minutes} minutes. On the other computer run:\nthreadlane space join {}",
-                issued.space, issued.code
+                "[{}] join code, for one use within {minutes} minutes. On the other computer run:\nthreadlane space join {code}",
+                names.join(", ")
             );
         }
         SpaceCommand::Join { code, name } => {
-            let name = join_space(core, &code, name).await?;
-            if let Some(hub) = core.hubs().iter().find(|hub| hub.name == name) {
-                println!("joined {}: {}", hub.name, hub.reach);
+            let codes = threadlane_transport_iroh::unbundle_codes(&code);
+            anyhow::ensure!(
+                codes.len() == 1 || name.is_none(),
+                "this code joins {} spaces, each under its own name; leave out --name",
+                codes.len()
+            );
+            for code in codes {
+                let name = join_space(core, &code, name.clone()).await?;
+                if let Some(hub) = core.hubs().iter().find(|hub| hub.name == name) {
+                    println!("joined {}: {}", hub.name, hub.reach);
+                }
             }
         }
         SpaceCommand::Forget { space } => {
@@ -1948,6 +2032,43 @@ async fn space(core: &mut ClientCore, command: SpaceCommand) -> anyhow::Result<E
                     "Removed {space} from this computer; its folder stays at {} because it was adopted.",
                     dir.display()
                 );
+            }
+        }
+        SpaceCommand::Export { space, to } => {
+            let home = home()?;
+            let to = to.unwrap_or_else(|| PathBuf::from(format!("{space}.tlspace")));
+            let exported = threadlane_hub::service::export_space(&home, &space, &to)?;
+            println!(
+                "Wrote {space} to {}. It holds the space's key, so only you can read it; delete it once it is imported.",
+                exported.archive.display()
+            );
+            println!(
+                "On the primary run: threadlane space import {}",
+                exported.archive.display()
+            );
+            println!(
+                "This computer no longer runs {space}; its folder stays at {}.",
+                exported.folder.display()
+            );
+            if exported.worktrees {
+                println!(
+                    "Worktrees with unfinished work stay in that folder. Tasks that used them start over from their last checkpoint on the primary."
+                );
+            }
+            println!(
+                "To work for {space} from here, run `threadlane worker invite -s {space}` on the primary, then `threadlane worker join CODE` here."
+            );
+        }
+        SpaceCommand::Import { file, name } => {
+            let home = home()?;
+            let space = threadlane_hub::service::import_space(&home, &file, name.as_deref())?;
+            println!(
+                "Imported {} into {}.",
+                space.name,
+                home.space_dir(&space).root().display()
+            );
+            if running_service(&home)?.is_none() {
+                println!("Start it with: threadlane hub start");
             }
         }
         SpaceCommand::Clients { space } => {
@@ -2008,6 +2129,86 @@ async fn join_space(
 
 async fn worker(core: &ClientCore, command: WorkerCommand) -> anyhow::Result<()> {
     match command {
+        WorkerCommand::Invite {
+            space,
+            project,
+            guest,
+        } => {
+            anyhow::ensure!(
+                project.is_none() || space.len() <= 1,
+                "a project belongs to one space; name only that space"
+            );
+            let spaces = if space.is_empty() {
+                vec![core.space_name(None)?]
+            } else {
+                space
+            };
+            let mut names = Vec::new();
+            let mut codes = Vec::new();
+            let mut expires_at = None;
+            for space in spaces {
+                let project = match &project {
+                    Some(name) => {
+                        let listed = core.projects(Some(&space)).await?;
+                        let found = listed
+                            .projects
+                            .iter()
+                            .find(|candidate| candidate.name.eq_ignore_ascii_case(name))
+                            .with_context(|| format!("{space} has no project named {name:?}"))?;
+                        Some(found.id)
+                    }
+                    None => None,
+                };
+                let issued = core.worker_code(&space, project, guest).await?;
+                names.push(issued.space);
+                codes.push(issued.code);
+                expires_at = expires_at
+                    .min(Some(issued.expires_at))
+                    .or(Some(issued.expires_at));
+            }
+            let code =
+                threadlane_transport_iroh::bundle_codes(&codes).map_err(anyhow::Error::msg)?;
+            let minutes = expires_at
+                .map_or(0, |expires| {
+                    expires.saturating_since(SystemClock.now()).as_secs()
+                })
+                .div_ceil(60);
+            println!(
+                "[{}] worker code, for one use within {minutes} minutes. On the worker computer run:\nthreadlane worker join {code}",
+                names.join(", ")
+            );
+        }
+        WorkerCommand::Join { code } => {
+            let home = home()?;
+            for code in threadlane_transport_iroh::unbundle_codes(&code) {
+                let membership = threadlane_hub::service::join_as_worker(&home, &code).await?;
+                let hub =
+                    threadlane_hub::remote_runner::enrolled_hub(&home.membership_dir(&membership))
+                        .unwrap_or_else(|| "the primary".to_owned());
+                println!("Joined {hub} as a worker ({}).", short_id(&membership.id));
+            }
+            if running_service(&home)?.is_none() {
+                println!("Start Threadlane to take its tasks: threadlane hub start");
+            }
+        }
+        WorkerCommand::Adopt { dir } => {
+            let home = home()?;
+            let membership = threadlane_hub::service::adopt_worker(&home, &dir)?;
+            println!(
+                "The service now runs the worker in {} ({}).",
+                dir.display(),
+                short_id(&membership.id)
+            );
+        }
+        WorkerCommand::Leave { id } => {
+            let home = home()?;
+            let membership = threadlane_hub::service::leave_membership(&home, &id)?;
+            println!(
+                "Left {}; its files stay in {}.",
+                short_id(&membership.id),
+                home.membership_dir(&membership).root().display()
+            );
+        }
         WorkerCommand::List { space } => {
             let mut none = true;
             for listing in core.machines(space.as_deref()).await? {

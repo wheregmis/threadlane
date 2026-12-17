@@ -2063,13 +2063,23 @@ impl ClientCore {
     }
 
     /// Issue a one-time worker code for a project, or for the entire space.
+    /// A `guest` worker (someone else's computer) is invited for one project.
     pub async fn worker_code(
         &self,
         space: &str,
         project: Option<threadlane_core::ids::ProjectId>,
+        guest: bool,
     ) -> Result<IssuedCode, ClientError> {
+        if guest && project.is_none() {
+            return Err(ClientError::Api {
+                space: space.to_owned(),
+                source: ApiError::Invalid(
+                    "A guest worker is invited for one project: name the project.".into(),
+                ),
+            });
+        }
         let request = match project {
-            Some(project) => PairingRequest::IssueWorkerCode { project },
+            Some(project) => PairingRequest::IssueWorkerCode { project, guest },
             None => PairingRequest::IssueSpaceWorkerCode,
         };
         match self.pairing(Some(space), request).await? {

@@ -153,6 +153,7 @@ impl HubApi for FakeHub {
             default_models: self.default_models.lock().expect("lock").clone(),
             build: None,
             pid: None,
+            space_uid: None,
         })
     }
 

@@ -252,6 +252,58 @@ impl JoinCode {
 
 const CLIENT_CODE_PREFIX: &str = "tl1";
 const WORKER_CODE_PREFIX: &str = "tlw1";
+const CLIENT_BUNDLE_PREFIX: &str = "tl2";
+const WORKER_BUNDLE_PREFIX: &str = "tlw2";
+
+/// One code for several spaces (docs/one-hub-per-machine.md §4.3): `tl1-`
+/// codes become one `tl2-` code, `tlw1-` codes one `tlw2-` code. A single
+/// code is returned as it is.
+///
+/// # Errors
+///
+/// The codes are not all of one kind.
+pub fn bundle_codes(codes: &[String]) -> Result<String, String> {
+    if let [only] = codes {
+        return Ok(only.clone());
+    }
+    let mut kind = None;
+    let mut parts = Vec::with_capacity(codes.len());
+    for code in codes {
+        let (prefix, rest) = code
+            .trim()
+            .split_once('-')
+            .ok_or("not a Threadlane join code")?;
+        let bundle = match prefix {
+            CLIENT_CODE_PREFIX => CLIENT_BUNDLE_PREFIX,
+            WORKER_CODE_PREFIX => WORKER_BUNDLE_PREFIX,
+            _ => return Err("only single codes can be bundled".to_owned()),
+        };
+        if kind.is_some_and(|kind| kind != bundle) {
+            return Err("an app code and a worker code can't share a bundle".to_owned());
+        }
+        kind = Some(bundle);
+        parts.push(rest);
+    }
+    let kind = kind.ok_or("no codes to bundle")?;
+    Ok(format!("{kind}-{}", parts.join("+")))
+}
+
+/// The single codes inside a `tl2-` or `tlw2-` code, or the code itself.
+#[must_use]
+pub fn unbundle_codes(code: &str) -> Vec<String> {
+    let code = code.trim();
+    let single = match code.split_once('-') {
+        Some((CLIENT_BUNDLE_PREFIX, rest)) => (CLIENT_CODE_PREFIX, rest),
+        Some((WORKER_BUNDLE_PREFIX, rest)) => (WORKER_CODE_PREFIX, rest),
+        _ => return vec![code.to_owned()],
+    };
+    single
+        .1
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(|part| format!("{}-{part}", single.0))
+        .collect()
+}
 
 impl fmt::Debug for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1001,5 +1053,33 @@ mod tests {
         ] {
             assert!(bad.parse::<JoinCode>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn codes_for_several_spaces_bundle_and_unbundle() {
+        let first = JoinCode::new(EndpointAddr::from_parts(
+            SecretKey::generate().public(),
+            ["127.0.0.1:1".parse::<SocketAddr>().unwrap()].map(TransportAddr::Ip),
+        ));
+        let second = JoinCode::new(EndpointAddr::from_parts(
+            SecretKey::generate().public(),
+            ["[::1]:2".parse::<SocketAddr>().unwrap()].map(TransportAddr::Ip),
+        ));
+        let workers = vec![first.worker_code(), second.worker_code()];
+        let bundled = bundle_codes(&workers).unwrap();
+        assert!(bundled.starts_with("tlw2-"), "{bundled}");
+        assert_eq!(unbundle_codes(&bundled), workers);
+        for code in unbundle_codes(&bundled) {
+            JoinCode::parse_worker(&code).unwrap();
+        }
+
+        let apps = vec![first.to_string(), second.to_string()];
+        let bundled = bundle_codes(&apps).unwrap();
+        assert!(bundled.starts_with("tl2-"), "{bundled}");
+        assert_eq!(unbundle_codes(&bundled), apps);
+
+        assert_eq!(bundle_codes(&apps[..1]).unwrap(), apps[0]);
+        assert_eq!(unbundle_codes(&apps[0]), apps[..1]);
+        assert!(bundle_codes(&[apps[0].clone(), workers[0].clone()]).is_err());
     }
 }

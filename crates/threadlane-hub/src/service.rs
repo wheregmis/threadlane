@@ -39,6 +39,8 @@ pub const REGISTRY_FILE: &str = "spaces.toml";
 pub const SERVICE_LOCK_FILE: &str = "service.lock";
 /// Where new spaces get their directories, under the home.
 pub const SPACES_DIR: &str = "spaces";
+/// Where a worker's new memberships get their directories, under the home.
+pub const MEMBERSHIPS_DIR: &str = "memberships";
 /// What an adopted directory's `hub.toml` is renamed to, so a downgrade can
 /// put it back.
 pub const ADOPTED_CONFIG_FILE: &str = "hub.toml.adopted";
@@ -120,6 +122,18 @@ impl Home {
         self.root.join(SPACES_DIR)
     }
 
+    /// Where `threadlane worker join` makes membership directories.
+    #[must_use]
+    pub fn memberships_dir(&self) -> PathBuf {
+        self.root.join(MEMBERSHIPS_DIR)
+    }
+
+    /// A registered membership's directory.
+    #[must_use]
+    pub fn membership_dir(&self, membership: &RegisteredMembership) -> DataDir {
+        DataDir::new(self.root.join(&membership.path))
+    }
+
     /// A registered space's directory: its path as written, under the home
     /// when it is relative.
     #[must_use]
@@ -141,6 +155,18 @@ pub struct RegisteredSpace {
     pub path: PathBuf,
 }
 
+/// One of a worker's memberships in the registry: today's worker data
+/// directory, enrolled in one space of the primary (§2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredMembership {
+    /// A random identifier, also the directory's name for one made here.
+    pub id: String,
+    /// The membership's directory: relative to the home for one made by
+    /// `threadlane worker join`, absolute for one adopted in place.
+    pub path: PathBuf,
+}
+
 /// The contents of `spaces.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +174,10 @@ pub struct Registry {
     /// The spaces, in the order they were added.
     #[serde(default, rename = "space")]
     pub spaces: Vec<RegisteredSpace>,
+    /// A worker's memberships. A computer holds spaces or memberships,
+    /// never both: it is the primary or a worker.
+    #[serde(default, rename = "membership", skip_serializing_if = "Vec::is_empty")]
+    pub memberships: Vec<RegisteredMembership>,
 }
 
 impl Registry {
@@ -180,6 +210,11 @@ impl Registry {
                 space.uid
             );
         }
+        anyhow::ensure!(
+            registry.spaces.is_empty() || registry.memberships.is_empty(),
+            "{} lists both spaces and worker memberships; a computer is the primary or a worker, not both",
+            path.display()
+        );
         Ok(registry)
     }
 
@@ -193,6 +228,22 @@ impl Registry {
             .with_context(|| format!("creating {}", home.root().display()))?;
         let text = toml::to_string_pretty(self).context("writing the registry")?;
         write_replacing(&home.registry(), &text)
+    }
+
+    fn ensure_primary(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.memberships.is_empty(),
+            "this computer is a worker of another primary; a computer is the primary or a worker, not both"
+        );
+        Ok(())
+    }
+
+    fn ensure_worker(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.spaces.is_empty(),
+            "this computer is a primary with spaces of its own; workers join it from other computers"
+        );
+        Ok(())
     }
 
     /// The space called `name`.
@@ -227,6 +278,7 @@ fn check_space_name(name: &str) -> anyhow::Result<()> {
 pub fn new_space(home: &Home, name: &str) -> anyhow::Result<RegisteredSpace> {
     check_space_name(name)?;
     let mut registry = Registry::load(home)?;
+    registry.ensure_primary()?;
     anyhow::ensure!(
         registry.find(name).is_none(),
         "there is already a space called {name:?}"
@@ -287,6 +339,7 @@ pub fn adopt_space(home: &Home, dir: &Path, name: Option<&str>) -> anyhow::Resul
         )
     })?;
     let mut registry = Registry::load(home)?;
+    registry.ensure_primary()?;
     let canonical = std::fs::canonicalize(&dir)?;
     for space in &registry.spaces {
         let registered = home.root().join(&space.path);
@@ -356,6 +409,154 @@ pub fn adopt_space(home: &Home, dir: &Path, name: Option<&str>) -> anyhow::Resul
     Ok(Adopted { space, overridden })
 }
 
+/// Has the service run the space in `dir`, under `name`, where it is: the
+/// desktop app's spaces stay in the folders it made. A folder already
+/// registered is left as it is; one with a hub database is adopted; an empty
+/// one becomes a new space.
+///
+/// # Errors
+///
+/// This computer is a worker, the name is taken by another space, or a hub
+/// still runs in the folder.
+pub fn serve_folder(home: &Home, dir: &Path, name: &str) -> anyhow::Result<RegisteredSpace> {
+    let dir = std::path::absolute(dir).with_context(|| format!("finding {}", dir.display()))?;
+    let mut registry = Registry::load(home)?;
+    registry.ensure_primary()?;
+    if let Ok(canonical) = std::fs::canonicalize(&dir)
+        && let Some(space) = registry.spaces.iter().find(|space| {
+            std::fs::canonicalize(home.root().join(&space.path))
+                .ok()
+                .as_ref()
+                == Some(&canonical)
+        })
+    {
+        return Ok(space.clone());
+    }
+    if DataDir::new(&dir).database().is_file() {
+        return adopt_space(home, &dir, Some(name)).map(|adopted| adopted.space);
+    }
+    check_space_name(name)?;
+    anyhow::ensure!(
+        registry.find(name).is_none(),
+        "there is already a space called {name:?}"
+    );
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut space = toml::Table::new();
+    space.insert("name".into(), toml::Value::String(name.to_owned()));
+    let mut table = toml::Table::new();
+    table.insert("space".into(), toml::Value::Table(space));
+    std::fs::write(dir.join(SPACE_CONFIG_FILE), toml::to_string(&table)?)
+        .with_context(|| format!("writing {}", dir.join(SPACE_CONFIG_FILE).display()))?;
+    let registered = RegisteredSpace {
+        uid: uuid::Uuid::new_v4().simple().to_string(),
+        name: name.to_owned(),
+        path: dir,
+    };
+    registry.spaces.push(registered.clone());
+    registry.save(home)?;
+    Ok(registered)
+}
+
+/// Joins a space of the primary as a worker with the worker code `code`:
+/// a new membership directory under the home, with its own key (§2.5). A
+/// running service starts it within a few seconds.
+///
+/// # Errors
+///
+/// This computer has spaces of its own, the code is not a worker code, or
+/// the space refuses it. A join whose answer was lost stays registered as
+/// pending, and the service confirms it when it starts it.
+pub async fn join_as_worker(home: &Home, code: &str) -> anyhow::Result<RegisteredMembership> {
+    Registry::load(home)?.ensure_worker()?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let path = Path::new(MEMBERSHIPS_DIR).join(&id);
+    let dir = DataDir::new(home.root().join(&path));
+    let joined = crate::remote_runner::redeem(&dir, code).await;
+    if let Err(error) = joined {
+        if !crate::remote_runner::is_enrolled(&dir) {
+            let _ = std::fs::remove_dir_all(dir.root());
+            return Err(error);
+        }
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "the join is pending; the service will confirm it"
+        );
+    }
+    let membership = RegisteredMembership { id, path };
+    let mut registry = Registry::load(home)?;
+    registry.ensure_worker()?;
+    registry.memberships.push(membership.clone());
+    registry.save(home)?;
+    Ok(membership)
+}
+
+/// Registers an existing worker data directory as a membership, where it
+/// is. Its key and enrollment are kept, so the space still admits it.
+///
+/// # Errors
+///
+/// This computer has spaces, the directory is not an enrolled worker, a
+/// worker process still runs in it, or it is registered already.
+pub fn adopt_worker(home: &Home, dir: &Path) -> anyhow::Result<RegisteredMembership> {
+    let dir = std::path::absolute(dir).with_context(|| format!("finding {}", dir.display()))?;
+    let data_dir = DataDir::new(&dir);
+    anyhow::ensure!(
+        !data_dir.database().exists(),
+        "{} is a hub's directory; adopt it with `threadlane space adopt`",
+        dir.display()
+    );
+    anyhow::ensure!(
+        crate::remote_runner::is_enrolled(&data_dir),
+        "{} holds no worker enrollment",
+        dir.display()
+    );
+    let _lock = DirLock::acquire(&data_dir).map_err(|_| {
+        anyhow::anyhow!(
+            "Stop the worker running in {} first, then adopt it",
+            dir.display()
+        )
+    })?;
+    let mut registry = Registry::load(home)?;
+    registry.ensure_worker()?;
+    let canonical = std::fs::canonicalize(&dir)?;
+    anyhow::ensure!(
+        !registry.memberships.iter().any(|membership| {
+            std::fs::canonicalize(home.membership_dir(membership).root())
+                .ok()
+                .as_ref()
+                == Some(&canonical)
+        }),
+        "{} is already a membership of this worker",
+        dir.display()
+    );
+    let membership = RegisteredMembership {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        path: canonical,
+    };
+    registry.memberships.push(membership.clone());
+    registry.save(home)?;
+    Ok(membership)
+}
+
+/// Takes the membership `id` out of the registry; a running service stops
+/// it. Its directory stays, still enrolled, and the space keeps the
+/// machine until it is removed there.
+///
+/// # Errors
+///
+/// No such membership, or the registry can't be written.
+pub fn leave_membership(home: &Home, id: &str) -> anyhow::Result<RegisteredMembership> {
+    let mut registry = Registry::load(home)?;
+    let index = registry
+        .memberships
+        .iter()
+        .position(|membership| membership.id == id || membership.id.starts_with(id))
+        .with_context(|| format!("no membership {id}"))?;
+    let membership = registry.memberships.remove(index);
+    registry.save(home)?;
+    Ok(membership)
+}
+
 /// Where a space's configuration comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfigSource {
@@ -373,6 +574,8 @@ struct SpaceSpec {
     name: String,
     dir: DataDir,
     config: ConfigSource,
+    /// A worker's membership rather than a space.
+    membership: bool,
 }
 
 impl SpaceSpec {
@@ -384,7 +587,34 @@ impl SpaceSpec {
             config: ConfigSource::Layered {
                 machine_file: home.machine_config(),
             },
+            membership: false,
         }
+    }
+
+    fn member(home: &Home, membership: &RegisteredMembership) -> Self {
+        Self {
+            key: membership.id.clone(),
+            name: format!("membership {}", membership.id),
+            dir: home.membership_dir(membership),
+            config: ConfigSource::Layered {
+                machine_file: home.machine_config(),
+            },
+            membership: true,
+        }
+    }
+
+    fn all(home: &Home, registry: &Registry) -> Vec<Self> {
+        registry
+            .spaces
+            .iter()
+            .map(|space| Self::registered(home, space))
+            .chain(
+                registry
+                    .memberships
+                    .iter()
+                    .map(|membership| Self::member(home, membership)),
+            )
+            .collect()
     }
 
     fn config(&self) -> anyhow::Result<HubConfig> {
@@ -479,6 +709,152 @@ pub struct Removed {
     pub kept: Option<PathBuf>,
 }
 
+/// The files of a space that move with it (docs/one-hub-per-machine.md
+/// §4.2). Worktrees in `lanes/` and `workspaces/` stay where they are.
+const MOVING_FILES: &[&str] = &[
+    DATABASE_FILE,
+    "hub.db-wal",
+    "hub.db-shm",
+    crate::config::KEY_FILE,
+    SPACE_CONFIG_FILE,
+    CONFIG_FILE,
+    crate::config::IMPORTED_SKILLS_DIR,
+];
+
+/// What [`export_space`] wrote and left.
+#[derive(Debug)]
+pub struct Exported {
+    /// The archive, readable only by you: it holds the space's key.
+    pub archive: PathBuf,
+    /// The space's folder, still here but no longer run by the service.
+    pub folder: PathBuf,
+    /// Whether worktrees stay behind in the folder.
+    pub worktrees: bool,
+}
+
+/// Writes the space `name` to the archive `to` and takes it out of this
+/// computer's registry, to be imported on the primary with
+/// [`import_space`]. Its folder stays, worktrees included.
+///
+/// # Errors
+///
+/// No such space, the service runs it, or the archive can't be written.
+pub fn export_space(home: &Home, name: &str, to: &Path) -> anyhow::Result<Exported> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut registry = Registry::load(home)?;
+    let space = registry
+        .find(name)
+        .cloned()
+        .with_context(|| format!("no space is called {name:?}"))?;
+    let dir = home.space_dir(&space);
+    let _lock = DirLock::acquire(&dir).map_err(|_| {
+        anyhow::anyhow!("{name} is running; stop Threadlane with `threadlane hub stop` first")
+    })?;
+    anyhow::ensure!(
+        dir.database().is_file(),
+        "{name} has never run, so there is nothing to move"
+    );
+    anyhow::ensure!(!to.exists(), "{} exists already", to.display());
+    let files: Vec<&str> = MOVING_FILES
+        .iter()
+        .copied()
+        .filter(|file| dir.root().join(file).exists())
+        .collect();
+    let archive = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+        .with_context(|| format!("creating {}", to.display()))?;
+    let written = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg("-")
+        .arg("-C")
+        .arg(dir.root())
+        .args(&files)
+        .stdout(archive)
+        .status()
+        .context("running tar")?;
+    if !written.success() {
+        let _ = std::fs::remove_file(to);
+        anyhow::bail!("tar could not write {}", to.display());
+    }
+    registry
+        .spaces
+        .retain(|registered| registered.uid != space.uid);
+    registry.save(home)?;
+    let used =
+        |path: PathBuf| std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some());
+    Ok(Exported {
+        archive: to.to_path_buf(),
+        folder: dir.root().to_path_buf(),
+        worktrees: used(dir.lanes()) || used(dir.root().join("workspaces")),
+    })
+}
+
+/// Adds the space in the archive `from`, written by [`export_space`] on
+/// another computer, as a new space of this one, named `name` or its own
+/// name. A running service starts it within a few seconds.
+///
+/// # Errors
+///
+/// This computer is a worker, the archive holds no space, the space is here
+/// already, or the name is taken.
+pub fn import_space(
+    home: &Home,
+    from: &Path,
+    name: Option<&str>,
+) -> anyhow::Result<RegisteredSpace> {
+    Registry::load(home)?.ensure_primary()?;
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let relative = Path::new(SPACES_DIR).join(&uid);
+    let dir = DataDir::new(home.root().join(&relative));
+    std::fs::create_dir_all(dir.root())
+        .with_context(|| format!("creating {}", dir.root().display()))?;
+    let imported =
+        (|| {
+            let unpacked = std::process::Command::new("tar")
+                .arg("-xzf")
+                .arg(from)
+                .arg("-C")
+                .arg(dir.root())
+                .status()
+                .context("running tar")?;
+            anyhow::ensure!(unpacked.success(), "tar could not read {}", from.display());
+            anyhow::ensure!(
+                dir.database().is_file() && dir.key().is_file(),
+                "{} holds no Threadlane space",
+                from.display()
+            );
+            let key = std::fs::read(dir.key())?;
+            let registry = Registry::load(home)?;
+            if let Some(same) = registry.spaces.iter().find(|space| {
+                std::fs::read(home.space_dir(space).key()).ok().as_ref() == Some(&key)
+            }) {
+                anyhow::bail!("this space is here already, as {:?}", same.name);
+            }
+            let adopted = adopt_space(home, dir.root(), name)?;
+            // Made under the home, so `space delete` removes it like any other.
+            let mut registry = Registry::load(home)?;
+            let mut space = adopted.space;
+            if let Some(registered) = registry
+                .spaces
+                .iter_mut()
+                .find(|registered| registered.uid == space.uid)
+            {
+                registered.uid.clone_from(&uid);
+                registered.path.clone_from(&relative);
+                space = registered.clone();
+            }
+            registry.save(home)?;
+            Ok(space)
+        })();
+    if imported.is_err() {
+        let _ = std::fs::remove_dir_all(dir.root());
+    }
+    imported
+}
+
 /// Takes the space `name` out of the registry. A running service stops it
 /// within a few seconds. A directory the service made under its home is
 /// then deleted with everything in it; an adopted directory is left where
@@ -558,6 +934,7 @@ impl Service {
             keep_awake: config.power.keep_awake,
             spaces: vec![SpaceSpec {
                 key: data_dir.root().display().to_string(),
+                membership: false,
                 name,
                 dir: data_dir,
                 config: ConfigSource::Fixed(Box::new(config)),
@@ -581,11 +958,7 @@ impl Service {
         let lock = ServiceLock::acquire(home)?;
         let machine = HubConfig::load_machine(&home.machine_config())?;
         let registry = Registry::load(home)?;
-        let spaces = registry
-            .spaces
-            .iter()
-            .map(|space| SpaceSpec::registered(home, space))
-            .collect();
+        let spaces = SpaceSpec::all(home, &registry);
         let slots = usize::try_from(machine.runner.max_parallel).unwrap_or(usize::MAX);
         Ok(Self {
             spaces,
@@ -743,16 +1116,17 @@ impl Running {
                 return;
             }
         };
+        let wanted = SpaceSpec::all(home, &registry);
         for (key, stop) in &self.stops {
-            if !registry.spaces.iter().any(|space| &space.uid == key) && !*stop.borrow() {
-                tracing::info!(uid = %key, "space removed from the registry; stopping it");
+            if !wanted.iter().any(|unit| &unit.key == key) && !*stop.borrow() {
+                tracing::info!(id = %key, "removed from the registry; stopping it");
                 let _ = stop.send(true);
             }
         }
-        for space in &registry.spaces {
-            if !self.stops.contains_key(&space.uid) {
-                tracing::info!(name = %space.name, "space added to the registry; starting it");
-                self.start(SpaceSpec::registered(home, space));
+        for unit in wanted {
+            if !self.stops.contains_key(&unit.key) {
+                tracing::info!(name = %unit.name, "added to the registry; starting it");
+                self.start(unit);
             }
         }
     }
@@ -816,8 +1190,24 @@ async fn serve_space(
     stopped: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let config = space.config()?;
+    if space.membership {
+        return crate::remote_runner::run_membership(
+            &space.dir,
+            &config,
+            until_stopped(stopped),
+            slots.as_ref(),
+        )
+        .await;
+    }
     let hub = Hub::open(space.dir.clone(), config).await?;
     hub.check().await?;
+    // A registered space's id is its registry uid; a lone directory gets a
+    // fresh one. Either is kept if the space already has its own.
+    let uid = match space.config {
+        ConfigSource::Layered { .. } => space.key.clone(),
+        ConfigSource::Fixed(_) => uuid::Uuid::new_v4().simple().to_string(),
+    };
+    hub.db.ensure_space_uid(&uid).await?;
     hub.serve_in_service(until_stopped(stopped), updates, slots)
         .await
 }

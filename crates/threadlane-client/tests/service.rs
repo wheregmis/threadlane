@@ -73,6 +73,12 @@ impl Machine {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    /// What a command prints, whether or not it succeeds: `hub status`
+    /// fails while the service is stopped.
+    fn stdout(&self, args: &[&str]) -> String {
+        String::from_utf8(self.run(args).stdout).unwrap()
+    }
+
     /// Makes a space whose endpoint stays on loopback.
     fn new_space(&self, name: &str) {
         self.ok(&["space", "new", name]);
@@ -165,4 +171,152 @@ fn old_commands_still_work_and_name_the_new_one() {
     );
     let version = machine.ok(&["hub", "legacy", "--version"]);
     assert!(version.starts_with("threadlane-hub "), "{version}");
+}
+
+/// The code printed on the last line of `threadlane worker invite`.
+fn worker_code(output: &str) -> String {
+    output
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("threadlane worker join "))
+        .unwrap_or_else(|| panic!("no code in {output:?}"))
+        .to_owned()
+}
+
+#[test]
+fn a_worker_joins_two_spaces_of_the_primary_through_its_service() {
+    let primary = Machine::new();
+    primary.new_space("work");
+    primary.new_space("personal");
+    primary.ok(&["hub", "start"]);
+    for space in ["work", "personal"] {
+        primary.wait_until("the space to answer", |machine| {
+            machine.run(&["projects", "-s", space]).status.success()
+        });
+    }
+
+    // A guest needs a project; the whole space is for your own computers.
+    assert!(
+        !primary
+            .run(&["worker", "invite", "-s", "work", "--guest"])
+            .status
+            .success()
+    );
+    let work = worker_code(&primary.ok(&["worker", "invite", "-s", "work"]));
+    let personal = worker_code(&primary.ok(&[
+        "worker",
+        "invite",
+        "-s",
+        "personal",
+        "--project",
+        "general",
+        "--guest",
+    ]));
+
+    let worker = Machine::new();
+    assert!(worker.ok(&["worker", "join", &work]).contains("Joined"));
+    assert!(worker.ok(&["worker", "join", &personal]).contains("Joined"));
+    // A worker computer hosts no spaces, and a primary joins no one.
+    assert!(!worker.run(&["space", "new", "mine"]).status.success());
+    assert!(!primary.run(&["worker", "join", &work]).status.success());
+
+    worker.ok(&["hub", "start"]);
+    let status = worker.ok(&["hub", "status"]);
+    assert_eq!(status.matches("worker ").count(), 2, "{status}");
+
+    // One service on the worker serves both spaces.
+    primary.wait_until("the worker to come online in both spaces", |machine| {
+        let listed = machine.ok(&["worker", "list"]);
+        listed
+            .lines()
+            .filter(|line| line.contains("online"))
+            .count()
+            == 2
+    });
+    let listed = primary.ok(&["worker", "list"]);
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.starts_with("[personal]") && line.contains("guest")),
+        "{listed}"
+    );
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.starts_with("[work]") && line.contains("trusted")),
+        "{listed}"
+    );
+
+    let id = status
+        .lines()
+        .find_map(|line| line.strip_prefix("worker "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_owned();
+    assert!(worker.ok(&["worker", "leave", &id]).contains("Left"));
+    assert_eq!(worker.ok(&["hub", "status"]).matches("worker ").count(), 1);
+}
+
+#[test]
+fn a_space_moves_to_the_primary_with_its_projects() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let old = Machine::new();
+    old.new_space("work");
+    old.ok(&["hub", "start"]);
+    old.wait_until("work to answer", |machine| {
+        machine.run(&["projects", "-s", "work"]).status.success()
+    });
+    old.ok(&["project", "add", "-s", "work", "Website"]);
+    assert!(
+        !old.run(&["space", "export", "work"]).status.success(),
+        "a running space is not exported"
+    );
+    old.ok(&["hub", "stop"]);
+
+    let archive = old.dir.path().join("work.tlspace");
+    let archive_arg = archive.to_str().unwrap();
+    let exported = old.ok(&["space", "export", "work", "--to", archive_arg]);
+    assert!(exported.contains("threadlane space import"), "{exported}");
+    let mode = std::fs::metadata(&archive).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!old.stdout(&["hub", "status"]).contains("work  "));
+
+    let primary = Machine::new();
+    primary.ok(&["space", "import", archive_arg]);
+    assert!(
+        !primary
+            .run(&["space", "import", archive_arg])
+            .status
+            .success(),
+        "the same space is not imported twice"
+    );
+    primary.ok(&["hub", "start"]);
+    primary.wait_until("work to answer on the primary", |machine| {
+        let listed = machine.run(&["projects", "-s", "work"]);
+        String::from_utf8_lossy(&listed.stdout).contains("Website")
+    });
+}
+
+#[test]
+fn one_code_joins_a_worker_to_several_spaces() {
+    let primary = Machine::new();
+    primary.new_space("work");
+    primary.new_space("personal");
+    primary.ok(&["hub", "start"]);
+    for space in ["work", "personal"] {
+        primary.wait_until("the space to answer", |machine| {
+            machine.run(&["projects", "-s", space]).status.success()
+        });
+    }
+    let code = worker_code(&primary.ok(&["worker", "invite", "-s", "work", "-s", "personal"]));
+    assert!(code.starts_with("tlw2-"), "{code}");
+
+    let worker = Machine::new();
+    let joined = worker.ok(&["worker", "join", &code]);
+    assert_eq!(joined.matches("Joined").count(), 2, "{joined}");
+    assert_eq!(
+        worker.stdout(&["hub", "status"]).matches("worker ").count(),
+        2
+    );
 }

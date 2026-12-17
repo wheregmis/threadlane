@@ -58,6 +58,7 @@ fn info() -> HubInfo {
         default_models: Default::default(),
         build: None,
         pid: None,
+        space_uid: None,
     }
 }
 

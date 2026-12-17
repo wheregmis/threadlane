@@ -2169,7 +2169,7 @@ impl Desktop {
         self.worker_code_error = None;
         self.worker_copied = None;
         self.run(
-            async move { core.read().await.worker_code(&space, project).await },
+            async move { core.read().await.worker_code(&space, project, false).await },
             move |this, issued, _| {
                 this.worker_code_pending = false;
                 match issued {

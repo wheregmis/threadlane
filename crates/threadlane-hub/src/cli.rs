@@ -39,6 +39,9 @@ pub enum LegacyCommand {
         address: std::net::SocketAddr,
         key: String,
     },
+    /// Runs the service of `$THREADLANE_HOME`: how the desktop app starts it
+    /// with the hub program it bundles.
+    Service,
     Version,
     Help,
 }
@@ -54,7 +57,7 @@ impl LegacyCommand {
             Self::WorkerJoin | Self::WorkerRun | Self::Worker { .. } => {
                 Some("threadlane worker join CODE")
             }
-            Self::WorkerKey | Self::Version | Self::Help => None,
+            Self::WorkerKey | Self::Service | Self::Version | Self::Help => None,
         }
     }
 }
@@ -96,6 +99,7 @@ pub fn parse_legacy(
                         .context("worker requires the pinned hub public key")?,
                 }
             }
+            "service" => return Ok(LegacyArgs::only(LegacyCommand::Service)),
             "--version" => return Ok(LegacyArgs::only(LegacyCommand::Version)),
             "-h" | "--help" => return Ok(LegacyArgs::only(LegacyCommand::Help)),
             other => bail!("unknown argument {other:?}\n{LEGACY_USAGE}"),
@@ -138,6 +142,7 @@ pub async fn run_legacy(args: Vec<String>) -> anyhow::Result<()> {
             return Ok(());
         }
         LegacyCommand::WorkerKey => return crate::remote_runner::print_key(&data_dir),
+        LegacyCommand::Service => return run_service(&Home::from_env()?).await,
         _ => {}
     }
     let config = HubConfig::load(data_dir.root())?;
@@ -521,6 +526,7 @@ mod tests {
             }
         );
         assert_eq!(parse(&["--version"]), LegacyCommand::Version);
+        assert_eq!(parse(&["service"]), LegacyCommand::Service);
         let args = parse_legacy(
             ["--data-dir", "/tmp/x", "check"].map(str::to_owned),
             Some("/env".into()),

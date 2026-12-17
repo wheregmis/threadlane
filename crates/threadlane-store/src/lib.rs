@@ -45,7 +45,7 @@ use threadlane_core::model::{Mode, SpaceSettings};
 use threadlane_core::store::{StoreError, StoreResult};
 use threadlane_core::time::Clock;
 
-use crate::db::{Db, DbLocation, exec, query_all, query_opt};
+use crate::db::{Db, DbLocation, exec, query_all, query_one, query_opt};
 use crate::row::{Cols, json_text, params};
 
 pub use crate::decision::NO_RESPONSE;
@@ -94,6 +94,40 @@ impl Default for Bootstrap {
 pub struct HubDb {
     db: Arc<Db>,
     clock: Arc<dyn Clock>,
+}
+
+impl HubDb {
+    /// The space's stable id, which outlives its name and folder
+    /// (docs/one-hub-per-machine.md §4.5). `None` until first stamped.
+    ///
+    /// # Errors
+    ///
+    /// The database can't be read.
+    pub async fn space_uid(&self) -> StoreResult<Option<String>> {
+        let conn = self.db.reader()?;
+        query_one(&conn, "SELECT uid FROM space WHERE id = 1", (), |row| {
+            Cols(row).opt_text(0)
+        })
+        .await
+    }
+
+    /// Gives the space `uid` unless it has one already, and returns the
+    /// one it keeps: a space carries its id with it when it moves.
+    ///
+    /// # Errors
+    ///
+    /// The database can't be written.
+    pub async fn ensure_space_uid(&self, uid: &str) -> StoreResult<String> {
+        let tx = self.db.begin().await?;
+        exec(
+            tx.conn(),
+            "UPDATE space SET uid = ?1 WHERE id = 1 AND uid IS NULL",
+            params![uid],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(self.space_uid().await?.unwrap_or_else(|| uid.to_owned()))
+    }
 }
 
 impl HubDb {

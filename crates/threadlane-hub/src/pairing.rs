@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use threadlane_core::admission::{AdmissionStore, KeyRole};
 use threadlane_core::client::{ApiError, PairingReply, PairingRequest};
+use threadlane_core::model::MachineTrust;
 use threadlane_core::store::MachineStore as _;
 use threadlane_core::store::StoreError;
 use threadlane_transport_iroh::{EndpointId, Gate, JoinCode};
@@ -46,7 +47,7 @@ pub(crate) async fn handle(
                 expires_at,
             })
         }
-        PairingRequest::IssueWorkerCode { project } => {
+        PairingRequest::IssueWorkerCode { project, guest } => {
             let addr = inner.iroh.clone().ok_or_else(|| {
                 ApiError::Invalid("This hub is not reachable over the network.".into())
             })?;
@@ -55,7 +56,17 @@ pub(crate) async fn handle(
             let expires_at = now + JOIN_CODE_TTL;
             inner
                 .db
-                .issue_worker_enrollment(Some(project), &secret_hash(&code.secret), expires_at, now)
+                .issue_worker_enrollment_as(
+                    Some(project),
+                    if guest {
+                        MachineTrust::Guest
+                    } else {
+                        MachineTrust::Trusted
+                    },
+                    &secret_hash(&code.secret),
+                    expires_at,
+                    now,
+                )
                 .await
                 .map_err(api_error)?;
             Ok(PairingReply::JoinCode {

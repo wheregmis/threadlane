@@ -370,6 +370,7 @@ impl HubApi for ClientApi {
                 .collect(),
             build: Some(crate::context::build()),
             pid: Some(std::process::id()),
+            space_uid: db.space_uid().await.map_err(api_error)?,
         })
     }
 

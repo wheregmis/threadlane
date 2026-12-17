@@ -42,6 +42,7 @@ impl HubApi for FakeHub {
             default_models: Default::default(),
             build: None,
             pid: None,
+            space_uid: None,
         })
     }
 
