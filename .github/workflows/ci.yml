@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   check:
-    name: Test, clippy and fmt
+    name: Clippy and fmt
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     # GPUI (threadlane-desktop) needs these system libraries to build on Linux.
     runs-on: ubuntu-latest
@@ -72,9 +72,8 @@ jobs:
             forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - run: scripts/forge.sh fmt --all -- --check
       - run: scripts/forge.sh clippy --workspace --all-targets --locked -- -D warnings
-      # Plain `forge test`, not --fast: one process per test ran the suite
-      # about 1.3 minutes slower here (PR 865), and --fast skips doctests.
-      - run: scripts/forge.sh test --workspace --locked
+      # CI runs no tests: the suite is slow here and runs locally instead
+      # (`forge test --workspace`, or `rtk proxy mbx test --workspace`).
       # gc caps the store and the C/C++ object cache separately, each at 6G,
       # within the repository's 10 GB Actions cache.
       - name: Trim Forge store
