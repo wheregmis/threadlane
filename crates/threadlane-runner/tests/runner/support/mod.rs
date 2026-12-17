@@ -342,6 +342,16 @@ impl Harness {
         }
     }
 
+    /// The same harness, its runner drawing task slots from `pool`, as each
+    /// space's runner does in a service with several spaces.
+    pub fn sharing(mut self, pool: &threadlane_runner::SlotPool) -> Self {
+        let runner = Arc::try_unwrap(self.runner)
+            .unwrap_or_else(|_| panic!("the runner is not shared yet"))
+            .with_slots(pool);
+        self.runner = Arc::new(runner);
+        self
+    }
+
     pub fn now(&self) -> Timestamp {
         self.clock.now()
     }

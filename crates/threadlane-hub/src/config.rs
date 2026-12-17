@@ -346,7 +346,7 @@ pub struct OpencodeTable {
 impl Default for OpencodeTable {
     fn default() -> Self {
         Self {
-            program: "opencode".into(),
+            program: "opencode2".into(),
             model: None,
         }
     }

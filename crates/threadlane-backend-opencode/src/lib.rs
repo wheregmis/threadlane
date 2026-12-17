@@ -223,7 +223,10 @@ impl AgentBackend for OpencodeBackend {
                 other => other.map_err(failed)?,
             };
             if !output.status.success() {
-                return Err(failed("opencode --version failed"));
+                return Err(failed(format!(
+                    "{} --version failed",
+                    self.program.display()
+                )));
             }
             let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             if major_version(&version).is_none_or(|major| major < 2) {
