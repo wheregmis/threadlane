@@ -53,7 +53,7 @@ pub fn triage_view(setting: &TriageSetting) -> TriageView {
         source: match (&setting.project, effective.is_off()) {
             (Some(_), _) => "Set for this project.",
             (None, true) => {
-                "Off: every wake reaches the lead. The hub's configuration sets no triage model."
+                "Off: wakes reach the lead untriaged, except routines given their own model. The hub's configuration sets no triage model."
             }
             (None, false) => "From the hub's configuration ([triage] in space.toml).",
         },

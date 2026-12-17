@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// The longest model name, in characters.
 pub const MAX_TRIAGE_MODEL: usize = 200;
 
+/// The start of the skip reason of events the triage model kept from the
+/// lead; its own reason follows.
+pub const SILENT_PREFIX: &str = "Triage model stayed silent: ";
+
 /// A wake from an owner routine, at its scheduled time.
 pub const ROUTINE: &str = "routine";
 /// A wake from a follow-up the lead set for itself.

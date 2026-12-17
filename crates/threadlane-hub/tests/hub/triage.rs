@@ -8,15 +8,18 @@ use std::time::Duration;
 
 use serde_json::json;
 use threadlane_core::backend::BackendError;
-use threadlane_core::client::{OrgReply, OrgRequest, TimerReply, TimerRequest};
+use threadlane_core::client::{
+    OrgReply, OrgRequest, OverviewReply, OverviewRequest, TimerReply, TimerRequest,
+};
 use threadlane_core::link::Begin;
 use threadlane_core::model::{
-    BackendKind, EventKind, EventStatus, LaneKind, NewEvent, Recurrence, Rule, Timer, Trust,
+    BackendKind, EventKind, EventStatus, LaneKind, Mode, NewEvent, NewRepository, NewTask,
+    Recurrence, Rule, TaskOrigin, TaskStatus, Timer, Trust,
 };
 use threadlane_core::runtime::NoHooks;
-use threadlane_core::store::{InboxStore, TimerStore};
+use threadlane_core::store::{InboxStore, OrgStore, TaskStore, TimerStore};
 use threadlane_core::time::Clock;
-use threadlane_core::triage::{GITHUB, ROUTINE, Triage, TriageSetting};
+use threadlane_core::triage::{FOLLOW_UP, GITHUB, ROUTINE, Triage, TriageSetting};
 use threadlane_hub::{HubSettings, TRIAGE_SILENT_PREFIX};
 use threadlane_testkit::ScriptedBackend;
 
@@ -370,6 +373,192 @@ async fn a_github_notification_is_screened_then_triaged() {
             .as_deref(),
         Some(format!("{TRIAGE_SILENT_PREFIX}A thank-you note").as_str())
     );
+    // The silenced event and the model's reason are listed in the project's
+    // "Recorded, not acted on" section, and counted on Home.
+    match hub
+        .api
+        .overview(OverviewRequest::Recorded {
+            project: None,
+            limit: 10,
+        })
+        .await
+        .unwrap()
+    {
+        OverviewReply::Recorded { events, total } => {
+            assert_eq!(total, 1);
+            assert_eq!(events[0].source, "github");
+            assert_eq!(
+                events[0].reason.as_deref(),
+                Some(format!("{TRIAGE_SILENT_PREFIX}A thank-you note").as_str())
+            );
+        }
+        other => panic!("expected the recorded events, got {other:?}"),
+    }
+    assert!(matches!(
+        hub.api
+            .overview(OverviewRequest::RecordedCount)
+            .await
+            .unwrap(),
+        OverviewReply::RecordedCount { total: 1 }
+    ));
+}
+
+/// Inserts `payload` as a pending event of `kind` from `source` in General's
+/// lead lane: from GitHub external and requested, as the poller inserts
+/// activity on a task's pull request; otherwise from the system, not
+/// requested.
+async fn insert_lead_event(
+    hub: &TestHub,
+    source: &str,
+    kind: EventKind,
+    payload: serde_json::Value,
+) {
+    let general = hub.general().await;
+    let github = source == threadlane_core::github::GITHUB_SOURCE;
+    hub.db
+        .insert_event(&NewEvent {
+            project_id: general.id,
+            lane_id: general.lead_lane_id,
+            source: source.to_owned(),
+            source_event_id: format!("{source}-{}", hub.clock.now().as_millis()),
+            kind,
+            payload,
+            trust: if github {
+                Trust::External
+            } else {
+                Trust::System
+            },
+            requested: github,
+            session_ref: None,
+            decision_ref: None,
+            reply_to_ref: None,
+            received_at: hub.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_comment_on_a_finished_tasks_pull_request_always_reaches_the_lead() {
+    let (hub, backend) = hub().await;
+    set_triage(&hub, Some(triage(&[(GITHUB, "cheap")]))).await;
+    let general = hub.general().await;
+    hub.db
+        .create_repository(&NewRepository {
+            project_id: general.id,
+            name: "widgets".into(),
+            remote_url: "https://github.com/acme/widgets.git".into(),
+            default_branch: "main".into(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let repository = hub.db.repositories(general.id).await.unwrap()[0].id;
+    let agent = hub.db.agents().await.unwrap()[0].id;
+    let task = hub
+        .db
+        .create_task(
+            None,
+            &NewTask {
+                project_id: general.id,
+                agent_id: agent,
+                title: "Add the settings page".into(),
+                goal: "The page saves".into(),
+                repositories: vec![repository],
+                parent_task_id: None,
+                depends_on: Vec::new(),
+                origin: TaskOrigin::User,
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let lease = hub
+        .db
+        .grant_lease(
+            task.lane_id,
+            hub.machine,
+            hub.clock.now(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // Its pull request #42, opened from threadlane/T-0001.
+    crate::github::record_pull_request(&hub, &task, &lease).await;
+    hub.db.release_lease(&lease).await.unwrap();
+    for status in [TaskStatus::Running, TaskStatus::Done] {
+        hub.db.set_task_status(task.id, status, None).await.unwrap();
+    }
+    // Whatever the task's end queued is handled first, so the comment
+    // below is the lead's only pending event.
+    while let Some(lease) = hub.link.request_work().await.unwrap() {
+        if let Begin::Run(run) = hub.link.begin_run(&lease).await.unwrap() {
+            hub.link.complete(&lease, run.run_id, None).await.unwrap();
+        }
+        hub.link.release(&lease).await.unwrap();
+    }
+
+    // A comment GitHub reports by pull request number only, with no branch,
+    // and nothing in it that says merge or approve.
+    insert_lead_event(
+        &hub,
+        threadlane_core::github::GITHUB_SOURCE,
+        EventKind::OutsideEvent,
+        json!({"id":"c1","kind":"comment","repository":"Acme/Widgets","pull_request":42,
+            "branch":null,"author":"someone","title":"Why this default?","body":"",
+            "url":null,"at":"2026-01-01T00:00:00Z"}),
+    )
+    .await;
+    // Screening of the outside event may ask once; triage must not.
+    backend.push_answer(Ok(json!({"verdict":"clean","reason":"A question"})));
+    let woke = wakes(&hub).await;
+    let event = last_event(&hub, EventKind::OutsideEvent).await;
+    assert!(
+        woke,
+        "the lead wakes: {:?} {:?} {:?}",
+        event.status,
+        event.status_reason,
+        backend.question_models()
+    );
+    assert!(
+        !backend
+            .question_models()
+            .contains(&Some("cheap".to_owned())),
+        "no triage model was asked: {:?}",
+        backend.question_models()
+    );
+}
+
+#[tokio::test]
+async fn a_follow_up_for_a_space_leads_ask_always_reaches_the_lead() {
+    let (hub, backend) = hub().await;
+    set_triage(&hub, Some(triage(&[(FOLLOW_UP, "cheap")]))).await;
+    // An Assisted lead, so an unrequested follow-up may start a run and only
+    // triage could keep it asleep.
+    let mut space = hub.db.space().await.unwrap();
+    space.mode_ceiling = Mode::Autonomous;
+    hub.db.update_space(&space).await.unwrap();
+    let general = hub.general().await;
+    let binding = hub.db.lead_binding(general.id).await.unwrap().unwrap();
+    hub.db
+        .set_binding_mode(binding.id, Some(Mode::Assisted))
+        .await
+        .unwrap();
+    insert_lead_event(
+        &hub,
+        threadlane_store::TIMER_SOURCE,
+        EventKind::TimerFired,
+        json!({"timer_id": 999_999, "category": "follow_up",
+            "instruction": "Answer the Space lead", "space_lead_event": 1}),
+    )
+    .await;
+    assert!(wakes(&hub).await, "the lead wakes");
+    assert!(backend.questions().is_empty(), "nothing was triaged");
 }
 
 #[tokio::test]

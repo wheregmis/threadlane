@@ -249,13 +249,14 @@ pub trait InboxStore: Send + Sync {
         before: Option<Timestamp>,
         limit: u32,
     ) -> StoreResult<Vec<Event>>;
-    /// Events skipped for either reason, in one project or in the whole space
-    /// when `None`: the newest `limit`, newest first, and how many there
-    /// are in all.
+    /// Events skipped for either reason, or for a reason starting with
+    /// `prefix`, in one project or in the whole space when `None`: the
+    /// newest `limit`, newest first, and how many there are in all.
     async fn skipped_events(
         &self,
         project_id: Option<ProjectId>,
         reasons: [&str; 2],
+        prefix: Option<&str>,
         limit: u32,
     ) -> StoreResult<(Vec<Event>, u64)>;
 }

@@ -8,7 +8,8 @@
 //!
 //! Some wakes always reach the lead without asking: your messages and
 //! routines you run from the app, answered decisions, task results (failed,
-//! stopped or finished), stops, and on GitHub reviews, merges, approvals and
+//! stopped or finished), stops, follow-ups that answer a Space lead's ask or
+//! continue work you asked for, and on GitHub reviews, merges, approvals and
 //! anything about a task's branch or pull request. It fails open: an error,
 //! a timeout or an unclear answer escalates.
 
@@ -23,9 +24,7 @@ use threadlane_core::triage::{FOLLOW_UP, GITHUB, OUTSIDE, ROUTINE, Triage, Triag
 
 use crate::core::HubCore;
 
-/// The start of the skip reason of events the triage model kept from the
-/// lead; its own reason follows.
-pub const SILENT_PREFIX: &str = "Triage model stayed silent: ";
+pub use threadlane_core::triage::SILENT_PREFIX;
 
 /// The open tasks the summary lists at most.
 const SUMMARY_TASKS: usize = 20;
@@ -53,7 +52,15 @@ fn wake_kind(event: &Event) -> Result<&'static str, &'static str> {
             }
             match event.payload["category"].as_str() {
                 Some(category) if category == TimerCategory::Schedule.as_str() => Ok(ROUTINE),
-                Some(category) if category == TimerCategory::FollowUp.as_str() => Ok(FOLLOW_UP),
+                Some(category) if category == TimerCategory::FollowUp.as_str() => {
+                    if !event.payload["space_lead_event"].is_null() {
+                        Err("a follow-up for a Space lead's ask")
+                    } else if event.requested {
+                        Err("a follow-up on work you asked for")
+                    } else {
+                        Ok(FOLLOW_UP)
+                    }
+                }
                 _ => Err("a system timer"),
             }
         }
@@ -349,6 +356,17 @@ mod tests {
             threadlane_store::TIMER_SOURCE,
             json!({"timer_id": 1, "category": "schedule", "manual": true}),
         );
+        let space_lead_follow_up = event(
+            EventKind::TimerFired,
+            threadlane_store::TIMER_SOURCE,
+            json!({"timer_id": 3, "category": "follow_up", "space_lead_event": 42}),
+        );
+        let mut requested_follow_up = event(
+            EventKind::TimerFired,
+            threadlane_store::TIMER_SOURCE,
+            json!({"timer_id": 4, "category": "follow_up"}),
+        );
+        requested_follow_up.requested = true;
         for always in [
             event(EventKind::UserMessage, "client", json!({"text": "hi"})),
             event(EventKind::DecisionAnswer, "decision", json!({})),
@@ -358,6 +376,8 @@ mod tests {
             event(EventKind::Stop, "client", json!({})),
             event(EventKind::Dream, "timer", json!({})),
             manual,
+            space_lead_follow_up,
+            requested_follow_up,
         ] {
             assert!(
                 matches!(

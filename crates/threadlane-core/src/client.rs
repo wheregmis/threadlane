@@ -1107,6 +1107,10 @@ pub struct RecordedEvent {
     /// What it says, as a run would have read it.
     pub text: String,
     pub received_at: Timestamp,
+    /// Why it started no run, when that is worth showing: the triage
+    /// model's reason for keeping the lead asleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Active projects' lead status and tasks, refreshed together.

@@ -4043,6 +4043,7 @@ fn recorded_event(id: i64, text: &str) -> RecordedEvent {
         kind: EventKind::OutsideEvent,
         text: text.to_owned(),
         received_at: Timestamp::from_millis(5 * 60_000),
+        reason: None,
     }
 }
 

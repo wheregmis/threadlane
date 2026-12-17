@@ -911,12 +911,15 @@ impl InboxStore for HubDb {
         &self,
         project_id: Option<ProjectId>,
         [reason, additional_reason]: [&str; 2],
+        prefix: Option<&str>,
         limit: u32,
     ) -> StoreResult<(Vec<Event>, u64)> {
         let conn = self.db.reader()?;
         let project = opt_raw(project_id, ProjectId::get);
-        let filter =
-            "status = ?1 AND status_reason IN (?2, ?3) AND (?4 IS NULL OR project_id = ?4)";
+        let prefix = prefix.map(str::to_owned);
+        let filter = "status = ?1 AND (status_reason IN (?2, ?3)
+             OR (?6 IS NOT NULL AND substr(status_reason, 1, length(?6)) = ?6))
+             AND (?4 IS NULL OR project_id = ?4)";
         let events = query_all(
             &conn,
             &format!(
@@ -928,7 +931,8 @@ impl InboxStore for HubDb {
                 reason,
                 additional_reason,
                 project.clone(),
-                i64::from(limit)
+                i64::from(limit),
+                prefix.clone()
             ],
             decode_event,
         )
@@ -940,7 +944,9 @@ impl InboxStore for HubDb {
                 EventStatus::Skipped.as_str(),
                 reason,
                 additional_reason,
-                project
+                project,
+                Option::<i64>::None,
+                prefix
             ],
             |row| Cols(row).i64(0),
         )

@@ -301,6 +301,9 @@ fn row_of(timer: &Timer, when: &When, confirming: bool) -> RoutineRow {
     if let Some(pull) = &timer.watch_pr {
         by.push_str(&format!(" · watches {pull}, skips when unchanged"));
     }
+    if let Some(model) = &timer.triage_model {
+        by.push_str(&format!(" · triaged by {model}"));
+    }
     let fired = match (timer.fire_count, timer.last_fired_at) {
         (0, _) => "Not fired yet".to_owned(),
         (count, last) => {

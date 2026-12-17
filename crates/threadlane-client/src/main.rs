@@ -860,7 +860,7 @@ enum RoutineCommand {
     /// occurrence wakes the lead: it can only keep the lead asleep, with its
     /// reason in the run history, or wake it. Errors and unclear answers
     /// wake the lead.
-    #[command(group(ArgGroup::new("model_or_off").required(true)))]
+    #[command(group(ArgGroup::new("model_or_inherit").required(true)))]
     Triage {
         /// The space (paired hub name); may be left out if only one is paired.
         #[arg(short, long)]
@@ -868,11 +868,12 @@ enum RoutineCommand {
         /// Its number, as `threadlane routines` lists it.
         timer: String,
         /// The model, as the hub machine's backend names it.
-        #[arg(group = "model_or_off")]
+        #[arg(group = "model_or_inherit")]
         model: Option<String>,
-        /// Follow the project's triage setting for routines again.
-        #[arg(long, group = "model_or_off")]
-        off: bool,
+        /// Drop the routine's own model and follow the project's triage
+        /// setting for routines again.
+        #[arg(long, group = "model_or_inherit")]
+        inherit: bool,
     },
 }
 
@@ -1799,7 +1800,7 @@ async fn routine(core: &ClientCore, command: RoutineCommand) -> anyhow::Result<(
             space,
             timer,
             model,
-            off: _,
+            inherit: _,
         } => {
             let timer = core
                 .set_routine_triage_model(space.as_deref(), &timer, model)

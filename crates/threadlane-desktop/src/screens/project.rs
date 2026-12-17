@@ -2977,8 +2977,6 @@ impl Desktop {
             )
     }
 
-    /// The project's mode and each assigned agent's on/off, own mode, and
-    /// permissions.
     /// Which cheap model, if any, triages each kind of the lead's wakes
     /// before it runs: shown, edited, or set to follow the hub's.
     fn triage_card(
@@ -2997,7 +2995,8 @@ impl Desktop {
             .child(section("Lead wake triage"))
             .child(div().text_size(TYPE_BODY).text_color(muted).child(
                 "A cheap model can look at a routine, follow-up or notification first and keep \
-                 the lead asleep when nothing needs doing; the reason shows in the run history. \
+                 the lead asleep when nothing needs doing; the reason shows under \"Recorded, not \
+                 acted on\" and in a routine's run history. \
                  It never acts or messages you. Your messages, answered decisions, task results, \
                  merges, approvals and anything on a task's pull request always wake the lead, \
                  and so does any error or unclear answer. Leave a kind blank to keep it off.",
@@ -3107,6 +3106,8 @@ impl Desktop {
         panel.child(controls)
     }
 
+    /// The project's mode and each assigned agent's on/off, own mode, and
+    /// permissions.
     fn agents_tab(&self, space: &str, project: &str, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let card = self.state.ceiling_card(space, project);

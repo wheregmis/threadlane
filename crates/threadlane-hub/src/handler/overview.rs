@@ -688,6 +688,7 @@ pub(super) async fn handle(
                 .skipped_events(
                     Some(project.id),
                     [SKIP_REASON, threadlane_store::ARCHIVED_EVENT_REASON],
+                    Some(crate::triage::SILENT_PREFIX),
                     limit.min(FEED_PAGE),
                 )
                 .await
@@ -697,6 +698,9 @@ pub(super) async fn handle(
                     .into_iter()
                     .map(|event| RecordedEvent {
                         text: event_text(&event),
+                        reason: event
+                            .status_reason
+                            .filter(|reason| reason.starts_with(crate::triage::SILENT_PREFIX)),
                         id: event.id,
                         source: event.source,
                         kind: event.kind,
@@ -711,6 +715,7 @@ pub(super) async fn handle(
                 .skipped_events(
                     None,
                     [SKIP_REASON, threadlane_store::ARCHIVED_EVENT_REASON],
+                    Some(crate::triage::SILENT_PREFIX),
                     0,
                 )
                 .await
