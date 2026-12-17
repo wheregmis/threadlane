@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.78](https://github.com/wheregmis/threadlane/compare/v0.1.77...v0.1.78) (2026-12-17)
+
+
+### Features
+
+* **cli:** run the hub, spaces and workers from the threadlane command ([251e631](https://github.com/wheregmis/threadlane/commit/251e6311aedd5656e82d5a58f67d21a81478817c))
+* **hub:** run several spaces in one service process ([86cd855](https://github.com/wheregmis/threadlane/commit/86cd855934f77415a68f04b7676b2542d21d0ba6))
+* one primary hub per computer, with spaces and workers ([6190e62](https://github.com/wheregmis/threadlane/commit/6190e62c518d54974d0496d5dee2b8aa43b1cdf8))
+* **runner:** share task slots across the spaces of one service ([789b4a1](https://github.com/wheregmis/threadlane/commit/789b4a116fc33edf40b5d02e98ada8275e83ea5a))
+* workers join the primary, the desktop runs on the service, spaces move ([96c5aa4](https://github.com/wheregmis/threadlane/commit/96c5aa4d1e2f76dff2b5e5e7bf51f60c512bc96a))
+
+
+### CI
+
+* follow Forge's CI guide and update Forge to v0.2.2 ([cdef71e](https://github.com/wheregmis/threadlane/commit/cdef71e5d8878880c1dfa39ee0443bb79b88e7a6))
+* follow Forge's CI guide for the store cache and toolchain ([5d22087](https://github.com/wheregmis/threadlane/commit/5d2208792858b4e791792afba43bf39bb813ee6a))
+* update Forge to v0.2.2 ([1369899](https://github.com/wheregmis/threadlane/commit/136989900f3b28de18a6d6e609e028aff301455a))
+
 ## [0.1.77](https://github.com/wheregmis/threadlane/compare/v0.1.76...v0.1.77) (2026-12-16)
 
 
