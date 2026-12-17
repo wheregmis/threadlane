@@ -441,7 +441,7 @@ async fn start_embedded_runner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::time::Duration;
 
@@ -646,7 +646,7 @@ mod tests {
     /// A fake `claude`: answers the probe as logged in, and runs as a lead
     /// that says nothing and gives a reason.
     #[cfg(unix)]
-    fn fake_claude(dir: &Path) -> PathBuf {
+    pub(crate) fn fake_claude(dir: &Path) -> PathBuf {
         let script = r#"#!/bin/sh
 case "$1" in
   --version) echo "2.1.325 (Claude Code)"; exit 0 ;;

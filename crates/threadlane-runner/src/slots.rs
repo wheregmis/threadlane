@@ -151,8 +151,14 @@ impl Drop for Slot {
         if let Some(held) = state.held.get_mut(&self.member) {
             *held = held.saturating_sub(1);
         }
+        // Only a runner that was refused a slot waits for one. Waking the
+        // others when nobody wants it makes idle runners take the slot in
+        // turn, each finding no work and waking the next, forever.
+        let wanted = !state.wanting.is_empty();
         drop(state);
-        self.shared.freed.notify_waiters();
+        if wanted {
+            self.shared.freed.notify_waiters();
+        }
     }
 }
 
@@ -193,6 +199,36 @@ mod tests {
         // Once the quiet space wants nothing, the busy one may take it.
         quiet.satisfied();
         assert!(busy.try_take().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_slot_handed_back_wakes_only_a_runner_that_wants_one() {
+        use std::time::Duration;
+        let pool = SlotPool::new(1);
+        let a = pool.join();
+        let b = pool.join();
+        let mut b_waits = std::pin::pin!(b.freed());
+        // Registers b's wait, as a runner's loop does.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut b_waits)
+                .await
+                .is_err()
+        );
+        // a takes the slot, finds no work and hands it back: b wants nothing.
+        drop(a.try_take().unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut b_waits)
+                .await
+                .is_err(),
+            "b was woken for a slot it never asked for"
+        );
+        // Once b has been refused a slot, a slot handed back wakes it.
+        let held = a.try_take().unwrap();
+        assert!(b.try_take().is_none());
+        drop(held);
+        tokio::time::timeout(Duration::from_millis(50), &mut b_waits)
+            .await
+            .expect("b wants a slot and is woken");
     }
 
     #[test]
