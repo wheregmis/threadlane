@@ -1888,6 +1888,13 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
         "you see the head and the method: {}",
         decision.question
     );
+    assert!(
+        decision
+            .question
+            .contains("still a draft is marked ready for review first, then merged"),
+        "the same approval publishes a draft (#978): {}",
+        decision.question
+    );
     let begun = hub
         .link
         .begin_perform(&lease, run.run_id, decision.id)

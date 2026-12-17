@@ -183,7 +183,9 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
              that SHA; the batch stops at the first that fails. If an approved merge fails only \
              because the base branch moved, call it again with the same arguments: while the \
              head is unchanged and the pull request is cleanly mergeable it is retried under \
-             the same approval, up to 3 times. merge_method picks how it merges (squash, merge \
+             the same approval, up to 3 times. A draft pull request is marked ready for review \
+             under the same approval just before it merges, so it needs no separate mark_ready. \
+             merge_method picks how it merges (squash, merge \
              or rebase, for the whole batch); without it, the repository's default: the first \
              of merge, squash and rebase that the repository allows. A lead's merge is \
              refused while checks are not green; set override_red_ci only when the user said \
@@ -789,6 +791,11 @@ pub(crate) async fn missing_review_pull_request(
         repository.name
     )))
 }
+
+/// How an approved merge treats a draft pull request (#978), as the approval
+/// card says: GitHub refuses to merge a draft, so the merge publishes it.
+const DRAFT_MERGE_NOTE: &str =
+    "A pull request that is still a draft is marked ready for review first, then merged.";
 
 /// Why the lead may not merge (#763), or `None`: each pull request it names
 /// must still be at its `expected_head`, be green on GitHub, and have a code
@@ -1651,7 +1658,7 @@ pub(crate) async fn proposal(
                 format!(
                     "Merge these {} pull requests in {name}, in this order, each only if its \
                      head is still the commit shown, {}? The batch stops at the first that \
-                     fails.\n{}",
+                     fails. {DRAFT_MERGE_NOTE}\n{}",
                     pulls.len(),
                     merge_method_words(*method),
                     list.join("\n")
@@ -1694,7 +1701,8 @@ pub(crate) async fn proposal(
                     arguments["number"]
                 ),
                 MERGE => format!(
-                    "Merge pull request {slug}#{} in {name} at head {}, {}?",
+                    "Merge pull request {slug}#{} in {name} at head {}, {}? \
+                     {DRAFT_MERGE_NOTE}",
                     arguments["number"],
                     arguments[EXPECTED_HEAD].as_str().unwrap_or_default(),
                     merge_method_words(
