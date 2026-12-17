@@ -35,6 +35,7 @@ mod placement;
 mod pr_watch;
 mod proposal;
 mod publish;
+mod quiet;
 pub mod remote_runner;
 mod review;
 mod review_notes;
