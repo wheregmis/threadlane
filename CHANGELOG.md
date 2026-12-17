@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.80](https://github.com/wheregmis/threadlane/compare/v0.1.79...v0.1.80) (2026-12-17)
+
+
+### Features
+
+* **hub:** cheap triage model for lead wakes ([d58e3e7](https://github.com/wheregmis/threadlane/commit/d58e3e7a81e634b7c286d9a3c0de79c1742a4327))
+* **hub:** cheap triage model for lead wakes (stay silent or escalate) ([5f452a9](https://github.com/wheregmis/threadlane/commit/5f452a9fa7026b774bf0070bb1efe98482d47140))
+* **hub:** skip a routine's lead wake when its inputs are unchanged ([5515bd5](https://github.com/wheregmis/threadlane/commit/5515bd564fa4f4f0a20af5d95a4ee368a8829637))
+
+
+### CI
+
+* run only fmt and clippy, drop tests from CI ([6cc1079](https://github.com/wheregmis/threadlane/commit/6cc1079b06a517849820ba1098895885729d5e79))
+
 ## [0.1.79](https://github.com/wheregmis/threadlane/compare/v0.1.78...v0.1.79) (2026-12-17)
 
 
