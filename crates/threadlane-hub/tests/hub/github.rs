@@ -386,6 +386,22 @@ async fn pull_requests_a_batch_handled_reach_the_tasks_lane() {
         ) }),
     )
     .await;
+    // A draft the merge marked ready before the merge was refused (#978).
+    record_performed(
+        &hub,
+        &task,
+        &lease,
+        threadlane_hub::MERGE,
+        json!({ "repository": "widgets", "pulls": [
+            { "number": 1101, "expected_head": head },
+        ] }),
+        json!({ "performed": false, "error": format!(
+            "forge: batch stopped at #1101 (expected head {head}{}), none merged (marked \
+             draft #1101 ready for review first), the rest not attempted: refused",
+            threadlane_core::forge::BATCH_MARKED_READY,
+        ) }),
+    )
+    .await;
     // A mark ready that timed out may have taken effect.
     record_performed(
         &hub,
@@ -402,7 +418,9 @@ async fn pull_requests_a_batch_handled_reach_the_tasks_lane() {
     .await;
     hub.db.release_lease(&lease).await.unwrap();
     let at = "2026-11-17T08:00:00Z";
-    for number in [601, 602, 701, 702, 703, 801, 802, 803, 901, 902, 1001, 1002] {
+    for number in [
+        601, 602, 701, 702, 703, 801, 802, 803, 901, 902, 1001, 1002, 1101,
+    ] {
         github.add_to(
             "acme/widgets",
             &format!("feature-{number}"),
@@ -431,6 +449,7 @@ async fn pull_requests_a_batch_handled_reach_the_tasks_lane() {
         routed,
         [
             "check_run:1001",
+            "check_run:1101",
             "check_run:601",
             "check_run:602",
             "check_run:701",
@@ -440,7 +459,7 @@ async fn pull_requests_a_batch_handled_reach_the_tasks_lane() {
         ],
         "{events:?}"
     );
-    for number in [601, 602, 701, 801, 802, 901, 1001] {
+    for number in [601, 602, 701, 801, 802, 901, 1001, 1101] {
         assert!(github.calls().contains(&GithubCall::PullRequest {
             target: PullTarget {
                 repository: "acme/widgets".into(),

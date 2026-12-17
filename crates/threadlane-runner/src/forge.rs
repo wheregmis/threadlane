@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value as Json;
 use threadlane_core::forge::{
-    ApprovedBranch, BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CommentTarget, Forge, ForgeError,
-    MergeMethod, PullRequestImage, PullRequestUpdate, RepositoryAction,
+    ApprovedBranch, BATCH_MARKED_READY, BATCH_MAY_BE_READY, BATCH_MAY_HAVE_CHANGED, CommentTarget,
+    Forge, ForgeError, MergeMethod, PullRequestImage, PullRequestUpdate, RepositoryAction,
 };
 use threadlane_core::github::{REVIEW_MARKER_PREFIX, normalize_remote};
 use threadlane_core::model::Repository;
@@ -563,12 +563,95 @@ impl GitForge {
         ))
     }
 
+    /// Merges PR `number` of `repo` (`host/owner/name`) only at `head`, first
+    /// marking it ready for review if it is still a draft (#978): GitHub
+    /// refuses to merge a draft, and the user approved the merge, so the
+    /// approval covers publishing it. The report says when it did.
+    async fn merge_pull(
+        &self,
+        repo: &str,
+        number: std::num::NonZeroU64,
+        head: &str,
+        method: MergeMethod,
+        batch: bool,
+    ) -> Result<Merge, ForgeError> {
+        if !self
+            .ready_if_draft(repo, number, head)
+            .await
+            .map_err(|(error, _)| error)?
+        {
+            return self.merge_at_head(repo, number, head, method, batch).await;
+        }
+        let readied = format!("Marked draft PR #{number} ready for review");
+        match self.merge_at_head(repo, number, head, method, batch).await {
+            Ok(Merge::Confirmed(report)) => Ok(Merge::Confirmed(format!("{readied}. {report}"))),
+            Ok(Merge::Requested(report)) => Ok(Merge::Requested(format!("{readied}. {report}"))),
+            Ok(Merge::Accepted(error)) => Ok(Merge::Accepted(ForgeError(format!(
+                "{readied}, then: {}",
+                error.0
+            )))),
+            Err(error) => Err(ForgeError(format!(
+                "{readied} (it stays ready), but the merge failed: {}",
+                error.0
+            ))),
+        }
+    }
+
+    /// Marks PR `number` of `repo` ready for review when GitHub reports it a
+    /// draft still at `head`, and says whether it did. `gh pr ready` takes no
+    /// head pin, so a draft whose head moved is left a draft for the merge to
+    /// refuse on its own pin: the approval covered publishing the reviewed
+    /// head only. A draft state that cannot be read is left to the merge too,
+    /// which GitHub refuses for a draft anyway. A failure says whether the
+    /// ready request timed out, so GitHub may have marked it ready.
+    async fn ready_if_draft(
+        &self,
+        repo: &str,
+        number: std::num::NonZeroU64,
+        head: &str,
+    ) -> Result<bool, (ForgeError, bool)> {
+        let repo_flag = format!("--repo={repo}");
+        let draft = self
+            .gh(
+                Path::new("."),
+                args(&[
+                    "pr",
+                    "view",
+                    &number.to_string(),
+                    "--json=isDraft,headRefOid",
+                    "--jq=\"\\(.isDraft) \\(.headRefOid)\"",
+                    &repo_flag,
+                ]),
+            )
+            .await
+            .unwrap_or_default();
+        let mut draft = draft.split_whitespace();
+        if (draft.next(), draft.next()) != (Some("true"), Some(head)) {
+            return Ok(false);
+        }
+        let ready = args(&["pr", "ready", &number.to_string(), &repo_flag]);
+        self.gh(Path::new("."), ready.clone())
+            .await
+            .map_err(|error| {
+                let timed_out = self.timed_out(&error, &ready);
+                (
+                    ForgeError(format!(
+                        "PR #{number} is a draft and could not be marked ready for review, so \
+                         it was not merged: {}",
+                        error.0
+                    )),
+                    timed_out,
+                )
+            })?;
+        Ok(true)
+    }
+
     /// Merges PR `number` of `repo` (`host/owner/name`) only at `head`. A PR in a
     /// GitHub stack refuses `gh pr merge`, so it goes through the asynchronous
     /// merge REST API, pinned to the same head, and waits for its result.
     /// That API also merges the open PRs below it in the stack, so in a
     /// `batch` it is refused while one is open: those would skip their checks.
-    async fn merge_pull(
+    async fn merge_at_head(
         &self,
         repo: &str,
         number: std::num::NonZeroU64,
@@ -764,8 +847,25 @@ impl GitForge {
     ) -> Result<String, ForgeError> {
         let method = self.merge_method(repo, method).await?;
         let mut merged = Vec::new();
+        // The drafts marked ready for review before their merge (#978).
+        let mut readied = Vec::new();
         for (number, head) in pulls {
-            let merge = self.merge_pull(repo, *number, head, method, true).await;
+            // Whether this PR was, or may have been, marked ready, so a
+            // refused merge still changed it.
+            let mut marked_ready = false;
+            let merge = match self.ready_if_draft(repo, *number, head).await {
+                Ok(was_draft) => {
+                    if was_draft {
+                        readied.push(format!("#{number}"));
+                        marked_ready = true;
+                    }
+                    self.merge_at_head(repo, *number, head, method, true).await
+                }
+                Err((error, timed_out)) => {
+                    marked_ready = timed_out;
+                    Err(error)
+                }
+            };
             // With a merge queue or auto-merge, `gh pr merge` succeeds having only queued the PR.
             // Whether a failure may still have merged, or queued, this PR.
             let uncertain = matches!(merge, Ok(Merge::Requested(_) | Merge::Accepted(_)));
@@ -810,18 +910,25 @@ impl GitForge {
                 // The hub links the stopped PR to the task only when this marker says it may have changed.
                 let changed = if uncertain {
                     BATCH_MAY_HAVE_CHANGED
+                } else if marked_ready {
+                    BATCH_MARKED_READY
                 } else {
                     ""
                 };
                 return Err(ForgeError(format!(
-                    "batch stopped at #{number} (expected head {head}{changed}), {done}, the rest \
-                     not attempted: {}",
+                    "batch stopped at #{number} (expected head {head}{changed}), {done}{}, the \
+                     rest not attempted: {}",
+                    readied_note(&readied),
                     error.0
                 )));
             }
             merged.push(format!("#{number}"));
         }
-        Ok(format!("merged {} in order", merged.join(", ")))
+        Ok(format!(
+            "merged {} in order{}",
+            merged.join(", "),
+            readied_note(&readied)
+        ))
     }
 
     /// Marks each draft PR ready in order, stopping at the first that fails.
@@ -1085,6 +1192,18 @@ impl GitForge {
             report.push(format!("Removed {}.", remove.join(", ")));
         }
         Ok(format!("Issue #{number} in {repo}: {}", report.join(" ")))
+    }
+}
+
+/// Which drafts a merge batch marked ready for review first, if any.
+fn readied_note(readied: &[String]) -> String {
+    if readied.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (marked draft {} ready for review first)",
+            readied.join(", ")
+        )
     }
 }
 

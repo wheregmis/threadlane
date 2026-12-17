@@ -163,6 +163,12 @@ pub struct CheckRun {
 }
 
 impl CheckRun {
+    /// It finished as skipped, so it checked nothing.
+    #[must_use]
+    pub fn skipped(&self) -> bool {
+        self.conclusion.as_deref() == Some("skipped")
+    }
+
     /// A run that is still going, else whether its conclusion passes.
     #[must_use]
     pub fn status(&self) -> CheckStatus {
@@ -212,15 +218,20 @@ pub struct PullRequestFile {
 
 impl PullRequestState {
     /// It merges cleanly and has checks, each finished as success, neutral
-    /// or skipped. A repository without checks is never green.
+    /// or skipped. A repository without checks is never green, and neither
+    /// is a draft with a skipped check: CI often skips drafts, so its head
+    /// has not been checked, and a merge readies it then merges at once
+    /// (#978). GitHub may report a draft's `mergeable_state` as `draft`,
+    /// which counts as clean, since the merge marks it ready first.
     #[must_use]
     pub fn green(&self) -> bool {
-        self.mergeable_state == "clean"
+        (self.mergeable_state == "clean" || (self.draft && self.mergeable_state == "draft"))
             && !self.checks.is_empty()
             && self
                 .checks
                 .iter()
                 .all(|check| check.status() == CheckStatus::Passing)
+            && !(self.draft && self.checks.iter().any(CheckRun::skipped))
     }
 
     /// Merged, closed, draft or open.
@@ -457,6 +468,48 @@ mod tests {
             ..PullRequestState::default()
         };
         assert!(green.green());
+        // A draft whose CI skipped it has not been checked (#978); a draft
+        // whose checks all ran is green.
+        assert!(
+            !PullRequestState {
+                draft: true,
+                ..green.clone()
+            }
+            .green()
+        );
+        let ran = PullRequestState {
+            draft: true,
+            checks: vec![CheckRun {
+                name: "ci".into(),
+                conclusion: Some("success".into()),
+            }],
+            ..green.clone()
+        };
+        assert!(ran.green());
+        assert!(
+            PullRequestState {
+                mergeable_state: "draft".into(),
+                ..ran.clone()
+            }
+            .green(),
+            "GitHub's draft state is clean once checks ran"
+        );
+        for not_green in [
+            PullRequestState {
+                mergeable_state: "draft".into(),
+                draft: false,
+                ..ran.clone()
+            },
+            PullRequestState {
+                mergeable_state: "draft".into(),
+                ..PullRequestState {
+                    draft: true,
+                    ..green.clone()
+                }
+            },
+        ] {
+            assert!(!not_green.green(), "{not_green:?}");
+        }
         for (state, checks) in [
             ("unstable", vec![Some("success")]),
             ("dirty", vec![Some("success")]),
