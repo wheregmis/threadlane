@@ -1,7 +1,7 @@
 # One primary hub: spaces and projects inside it, workers around it
 
-Status: proposed. The model is decided (§2.1, §9); the details below are
-open for review. Changes `Plan.md` principle 11, §1.3, §2.1, §3.1, §3.3,
+Status: implemented in phases 1 to 5, with the differences listed in §11.
+The model is decided (§2.1, §9). Changes `Plan.md` principle 11, §1.3, §2.1, §3.1, §3.3,
 §3.5, §3.6, §5.3, §5.9, §11.3 and invariants 17 and 18, the `threadlane-hub`
 binary (`crates/threadlane-hub/src/main.rs`, `node.rs`, `config.rs`,
 `remote_runner.rs`), the client's pairings (`threadlane-client`), the
@@ -346,10 +346,14 @@ name as a fallback. `keys/<name>.key` keeps one key per paired space.
 ### 4.5 Downgrade
 
 Until phase 5 removes the shim, every space directory is still a valid hub
-data directory. A user who goes back to an older release stops the service,
-renames `hub.toml.adopted` back, and runs `threadlane-hub --data-dir DIR
-run` as before. The new `uid` column is ignored by older hubs. A move (§4.2)
-is not undone by a downgrade; the space stays on the primary.
+data directory, but only for a release that knows its schema. The store
+refuses a database whose schema is newer than its build ("database schema
+version N is newer than this build"), and the uid and worker-trust columns
+come in a new migration (`0054_primary_service.sql`). So an older release
+does not open a space once the service has run it: going back means
+restoring a backup of `hub.db` taken before the upgrade, or staying on this
+release. A move (§4.2) is not undone by a downgrade; the space stays on the
+primary.
 
 ## 5. Pairing and iroh
 
@@ -540,3 +544,50 @@ Known costs, accepted:
   written private and the command says to delete it after import. An
   interrupted move leaves the old hub stopped with its data intact, so
   starting it again undoes the move.
+
+## 11. What was built, and how it differs
+
+The phases landed as planned, with these differences:
+
+- **No `service.sock` yet.** The service reads `spaces.toml` every two
+  seconds and starts or stops spaces to match, so `space new`, `space
+  delete`, `space adopt`, `space import` and `worker join` work by editing
+  the registry. The CLI reaches each space at its own `hub.sock`, found
+  through the registry, with no pairing. Updates and status go through each
+  space's socket, as before.
+- **The shim runs in process.** `threadlane-hub` calls the same code as
+  `threadlane` rather than running it, and keeps printing `threadlane-hub
+  <version> <commit>` for the desktop's build check. It gained a hidden
+  `threadlane-hub service`, which the desktop uses to start the service with
+  the hub program it already bundles.
+- **One migration.** The space uid and the worker trust share
+  `0054_primary_service.sql`. A registered space takes its registry uid the
+  first time the service runs it; a space that already has one keeps it, so
+  a moved space keeps its id. `HubInfo` reports it as `space_uid`.
+- **Downgrade.** §4.5 was wrong that older hubs ignore the new column; it is
+  corrected above.
+- **Guest workers, narrowed.** A guest is only ever invited for one project,
+  never for a whole space, and is recorded with trust `guest` on the invite
+  and on its machine. Withholding memory from a guest and marking its
+  results as external (§2.8) are not built yet.
+- **Moving a space, narrowed.** `space export` (with the service stopped)
+  writes `hub.db`, `hub.key`, `space.toml` or `hub.toml` and
+  `imported-skills/` to a private archive and takes the space out of the old
+  computer's registry; `space import` adds it on the primary and refuses a
+  space whose key is already there. The old hub's machine row is not yet
+  rewritten into a worker: the old computer joins the primary as a new
+  worker with an ordinary code, and tasks whose worktrees stayed on it start
+  again from their last checkpoint. The app's "Move this space to the
+  primary…" is not built.
+- **Bundled codes, CLI only.** `space invite` and `worker invite` take `-s`
+  more than once and print one `tl2-` or `tlw2-` code: the single codes
+  joined, not a small invitation endpoint. The desktop still issues one code
+  per space.
+- **Desktop, narrowed.** The app registers each space folder it made with
+  the service where it is, starts the service, and restarts it (or moves an
+  older per-space hub into it) when it is behind the app's build. Its
+  pairings by socket keep working unchanged. `desktop.json` and drafts are
+  still keyed by space name, and Machines is unchanged.
+- **Not removed yet.** The shim, the hidden aliases and the desktop's
+  handling of older per-space hubs stay, as phase 5 planned, until two
+  releases after phase 2.
