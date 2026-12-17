@@ -800,6 +800,11 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "Create a routine that wakes you in this lane on a cadence, in a time zone: \
              rule interval (every minutes, at least 15), daily (hour, minute), weekdays \
              (days such as [\"mon\", \"fri\"], hour, minute) or monthly (day, hour, minute). \
+             An occurrence is skipped, for up to 12 hours, when nothing it could see changed \
+             since the last run: the project's tasks, pending decisions and newest event, and \
+             open pull requests and issues of its GitHub repositories. So a routine must not \
+             rely on a tick to check anything else, such as main's CI, a deploy or a reminder; \
+             a daily or rarer routine always runs. \
              The user may be asked first: if the call returns \"waiting on you\", you must \
              then end your turn.",
             Tier::Local,
@@ -971,6 +976,56 @@ impl HubCore {
                 }
                 _ => None,
             };
+            // Any other routine of the lead fingerprints what its run would
+            // look at (T-0853): as the last handled run saw it, the
+            // occurrence is only logged. Any read failure wakes as before.
+            let inputs = match next {
+                Some(next) if crate::quiet::gated(&timer) => {
+                    let read =
+                        crate::quiet::fingerprint(&inner.db, inner.github.as_deref(), &timer).await;
+                    let note = crate::quiet::note(&read);
+                    // A store error reading the last run fails open.
+                    let last = inner
+                        .db
+                        .handled_routine_inputs(timer.id)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let (crate::quiet::Gate::Skip, Ok(fingerprint)) = (
+                        crate::quiet::decide(&read, last.as_ref(), now, crate::quiet::MAX_QUIET),
+                        &read,
+                    ) {
+                        match inner
+                            .db
+                            .skip_quiet_routine(
+                                timer.id,
+                                timer.due_at,
+                                next,
+                                now,
+                                threadlane_store::QuietInputs {
+                                    fingerprint,
+                                    note: &note,
+                                    max_age_ms: crate::quiet::millis(crate::quiet::MAX_QUIET),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(false) => {}
+                            Ok(true)
+                            | Err(
+                                StoreError::Conflict(_)
+                                | StoreError::NotFound { kind: "timer", .. },
+                            ) => {
+                                inner.hook.reach(scheduler::AFTER_FIRE)?;
+                                continue;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Some(note)
+                }
+                _ => None,
+            };
             match inner
                 .db
                 .fire_checked(
@@ -979,7 +1034,10 @@ impl HubCore {
                     next,
                     now,
                     timer.watch_pr.as_deref(),
-                    watch.as_ref(),
+                    threadlane_store::FireNotes {
+                        pr_watch: watch.as_ref(),
+                        inputs: inputs.as_ref(),
+                    },
                 )
                 .await
             {
