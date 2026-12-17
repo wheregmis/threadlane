@@ -127,8 +127,12 @@ impl FakeGh {
                cat {record}/downstack\n\
              elif [ \"$1 $2\" = \"pr list\" ] && [ -f {record}/created ]; then\n\
                echo 'https://github.test/me/app/pull/7'\n\
-             elif [ \"$1 $2 $4\" = \"pr view --json=isDraft\" ]; then\n\
+             elif [ \"$1 $2 $4\" = \"pr view --json=isDraft,headRefOid\" ] && [ -f {record}/draft_unreadable ]; then\n\
+               echo 'gh: timed out' >&2; exit 1\n\
+             elif [ \"$1 $2 $4\" = \"pr view --json=isDraft,headRefOid\" ]; then\n\
                cat {record}/draft-$3 2>/dev/null || echo false\n\
+             elif [ \"$1 $2\" = \"pr merge\" ] && [ -f {record}/merge_fails-$3 ]; then\n\
+               echo 'Head branch was modified. Review and try the merge again. (HTTP 409)' >&2; exit 1\n\
              elif [ \"$1 $2\" = \"pr ready\" ] && [ -f {record}/ready_fails ]; then\n\
                echo 'GraphQL: Resource not accessible by integration (HTTP 403)' >&2; exit 1\n\
              elif [ \"$1 $3\" = \"pr 18\" ]; then\n\
@@ -210,7 +214,7 @@ impl FakeGh {
     fn without_draft_reads(&self) -> Vec<Vec<String>> {
         self.invocations()
             .into_iter()
-            .filter(|call| !call.iter().any(|arg| arg == "--json=isDraft"))
+            .filter(|call| !call.iter().any(|arg| arg == "--json=isDraft,headRefOid"))
             .collect()
     }
 
@@ -503,7 +507,14 @@ async fn repository_actions_use_the_registered_remote_and_bind_text_to_flags() {
                 "--body=First line\nNext",
                 repo
             ],
-            vec!["pr", "view", "12", "--json=isDraft", "--jq=.isDraft", repo],
+            vec![
+                "pr",
+                "view",
+                "12",
+                "--json=isDraft,headRefOid",
+                "--jq=\"\\(.isDraft) \\(.headRefOid)\"",
+                repo
+            ],
             vec![
                 "pr",
                 "merge",
@@ -1963,8 +1974,8 @@ async fn a_squash_batch_squashes_each_pull_request_through_either_api() {
 async fn an_approved_merge_marks_a_draft_ready_first_and_says_so() {
     use threadlane_core::forge::RepositoryAction;
     let gh = FakeGh::new();
-    std::fs::write(gh.dir.path().join("draft-12"), "true\n").unwrap();
     let head = "a".repeat(40);
+    std::fs::write(gh.dir.path().join("draft-12"), format!("true {head}\n")).unwrap();
     let report = GitForge::with_gh(gh.program())
         .apply(
             "https://github.test/acme/app.git",
@@ -1984,7 +1995,14 @@ async fn an_approved_merge_marks_a_draft_ready_first_and_says_so() {
     assert_eq!(
         gh.invocations(),
         [
-            vec!["pr", "view", "12", "--json=isDraft", "--jq=.isDraft", repo],
+            vec![
+                "pr",
+                "view",
+                "12",
+                "--json=isDraft,headRefOid",
+                "--jq=\"\\(.isDraft) \\(.headRefOid)\"",
+                repo
+            ],
             vec!["pr", "ready", "12", repo],
             vec![
                 "pr",
@@ -2003,7 +2021,11 @@ async fn an_approved_merge_marks_a_draft_ready_first_and_says_so() {
 async fn a_draft_that_cannot_be_marked_ready_is_not_merged() {
     use threadlane_core::forge::RepositoryAction;
     let gh = FakeGh::new();
-    std::fs::write(gh.dir.path().join("draft-12"), "true\n").unwrap();
+    std::fs::write(
+        gh.dir.path().join("draft-12"),
+        format!("true {}\n", "a".repeat(40)),
+    )
+    .unwrap();
     std::fs::write(gh.dir.path().join("ready_fails"), "").unwrap();
     let error = GitForge::with_gh(gh.program())
         .apply(
@@ -2034,7 +2056,11 @@ async fn a_draft_that_cannot_be_marked_ready_is_not_merged() {
 async fn a_batch_marks_only_its_drafts_ready_and_reports_them() {
     use threadlane_core::forge::RepositoryAction;
     let gh = FakeGh::new();
-    std::fs::write(gh.dir.path().join("draft-14"), "true\n").unwrap();
+    std::fs::write(
+        gh.dir.path().join("draft-14"),
+        format!("true {}\n", "c".repeat(40)),
+    )
+    .unwrap();
     let batch = RepositoryAction::MergeBatch {
         pulls: vec![
             (12.try_into().unwrap(), "a".repeat(40)),
@@ -2057,4 +2083,96 @@ async fn a_batch_marks_only_its_drafts_ready_and_reports_them() {
         .map(|call| call[2].clone())
         .collect();
     assert_eq!(readied, ["14"], "only the draft is marked ready");
+}
+
+/// The approval covered the reviewed head only, and `gh pr ready` takes no
+/// head pin: a draft whose head moved stays a draft, and the merge refuses
+/// it on its own pin.
+#[tokio::test]
+async fn a_draft_whose_head_moved_is_not_published() {
+    use threadlane_core::forge::RepositoryAction;
+    let gh = FakeGh::new();
+    std::fs::write(
+        gh.dir.path().join("draft-13"),
+        format!("true {}\n", "b".repeat(40)),
+    )
+    .unwrap();
+    let error = GitForge::with_gh(gh.program())
+        .apply(
+            "https://github.test/acme/app.git",
+            &RepositoryAction::Merge {
+                number: 13.try_into().unwrap(),
+                expected_head: "a".repeat(40),
+                method: Some(threadlane_core::forge::MergeMethod::Merge),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("Head branch was modified"), "{error}");
+    assert!(!error.0.contains("Marked draft"), "{error}");
+    assert!(
+        gh.invocations().iter().all(|call| call[1] != "ready"),
+        "the moved draft is not published: {:?}",
+        gh.invocations()
+    );
+}
+
+/// A draft state that cannot be read leaves the merge as it was before #978.
+#[tokio::test]
+async fn an_unreadable_draft_state_merges_as_before() {
+    use threadlane_core::forge::RepositoryAction;
+    let gh = FakeGh::new();
+    std::fs::write(gh.dir.path().join("draft_unreadable"), "").unwrap();
+    let head = "a".repeat(40);
+    let report = GitForge::with_gh(gh.program())
+        .apply(
+            "https://github.test/acme/app.git",
+            &RepositoryAction::Merge {
+                number: 12.try_into().unwrap(),
+                expected_head: head.clone(),
+                method: Some(threadlane_core::forge::MergeMethod::Merge),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!report.contains("Marked draft"), "{report}");
+    let calls = gh.invocations();
+    assert!(calls.iter().all(|call| call[1] != "ready"), "{calls:?}");
+    assert!(
+        calls.iter().any(|call| call[1] == "merge"
+            && call.contains(&format!("--match-head-commit={head}"))),
+        "{calls:?}"
+    );
+}
+
+/// A batch that stops after readying a draft keeps the hub's
+/// `batch stopped at #N (expected head ...)` prefix and names the draft.
+#[tokio::test]
+async fn a_batch_stopped_at_a_readied_draft_keeps_its_prefix() {
+    use threadlane_core::forge::RepositoryAction;
+    let gh = FakeGh::new();
+    let head = "a".repeat(40);
+    std::fs::write(gh.dir.path().join("draft-14"), format!("true {head}\n")).unwrap();
+    std::fs::write(gh.dir.path().join("merge_fails-14"), "").unwrap();
+    let error = GitForge::with_gh(gh.program())
+        .apply(
+            "https://github.test/acme/app.git",
+            &RepositoryAction::MergeBatch {
+                pulls: vec![
+                    (12.try_into().unwrap(), "c".repeat(40)),
+                    (14.try_into().unwrap(), head.clone()),
+                ],
+                method: Some(threadlane_core::forge::MergeMethod::Merge),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.0.starts_with(&format!(
+            "batch stopped at #14 (expected head {head}), merged #12 (marked draft #14 ready \
+             for review first), the rest not attempted: "
+        )),
+        "{error}"
+    );
+    assert!(error.0.contains("Head branch was modified"), "{error}");
 }

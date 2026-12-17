@@ -794,8 +794,8 @@ pub(crate) async fn missing_review_pull_request(
 
 /// How an approved merge treats a draft pull request (#978), as the approval
 /// card says: GitHub refuses to merge a draft, so the merge publishes it.
-const DRAFT_MERGE_NOTE: &str =
-    "A pull request that is still a draft is marked ready for review first, then merged.";
+const DRAFT_MERGE_NOTE: &str = "A pull request that is still a draft is marked ready for \
+     review first, then merged at once: CI that skips drafts will not have run on that head.";
 
 /// Why the lead may not merge (#763), or `None`: each pull request it names
 /// must still be at its `expected_head`, be green on GitHub, and have a code
@@ -845,6 +845,20 @@ pub(crate) async fn lead_merge_refusal(
             )));
         }
         if !pull.green() && !overrides_red_ci(MERGE, arguments) {
+            // CI skipped the draft, so nothing checked this head (#978).
+            if pull.draft
+                && pull
+                    .checks
+                    .iter()
+                    .any(threadlane_core::github::CheckRun::skipped)
+            {
+                return Ok(Some(format!(
+                    "#{number} is a draft and its CI was skipped, so no check ran on head \
+                     {head}. Mark it ready with mark_ready, wait for its checks to pass, then \
+                     merge; or, if the user said CI should be ignored for this merge, call \
+                     merge again with override_red_ci set to true"
+                )));
+            }
             let unfinished: Vec<String> = pull
                 .checks
                 .iter()

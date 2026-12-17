@@ -1604,6 +1604,16 @@ async fn the_lead_merges_only_the_reviewed_green_head_and_you_approve_it() {
             "no code review",
         ),
         (
+            // CI skipped the draft, so nothing checked this head (#978).
+            "skipped-draft",
+            PullRequestState {
+                draft: true,
+                ..widgets_pull("threadlane/T-0001", &approved_head(), "skipped")
+            },
+            merge(&approved_head()),
+            "is a draft and its CI was skipped",
+        ),
+        (
             "retargeted",
             PullRequestState {
                 base_ref: "v2".into(),
@@ -1891,8 +1901,9 @@ async fn a_merge_names_its_method_on_the_card_and_keeps_it_to_the_runner() {
     assert!(
         decision
             .question
-            .contains("still a draft is marked ready for review first, then merged"),
-        "the same approval publishes a draft (#978): {}",
+            .contains("still a draft is marked ready for review first, then merged")
+            && decision.question.contains("will not have run on that head"),
+        "the same approval publishes a draft, and says CI skipped it (#978): {}",
         decision.question
     );
     let begun = hub

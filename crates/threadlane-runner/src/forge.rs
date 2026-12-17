@@ -575,7 +575,7 @@ impl GitForge {
         method: MergeMethod,
         batch: bool,
     ) -> Result<Merge, ForgeError> {
-        if !self.ready_if_draft(repo, number).await? {
+        if !self.ready_if_draft(repo, number, head).await? {
             return self.merge_at_head(repo, number, head, method, batch).await;
         }
         let readied = format!("Marked draft PR #{number} ready for review");
@@ -594,12 +594,16 @@ impl GitForge {
     }
 
     /// Marks PR `number` of `repo` ready for review when GitHub reports it a
-    /// draft, and says whether it did. A draft state that cannot be read is
-    /// left to the merge, which GitHub refuses for a draft anyway.
+    /// draft still at `head`, and says whether it did. `gh pr ready` takes no
+    /// head pin, so a draft whose head moved is left a draft for the merge to
+    /// refuse on its own pin: the approval covered publishing the reviewed
+    /// head only. A draft state that cannot be read is left to the merge too,
+    /// which GitHub refuses for a draft anyway.
     async fn ready_if_draft(
         &self,
         repo: &str,
         number: std::num::NonZeroU64,
+        head: &str,
     ) -> Result<bool, ForgeError> {
         let repo_flag = format!("--repo={repo}");
         let draft = self
@@ -609,13 +613,15 @@ impl GitForge {
                     "pr",
                     "view",
                     &number.to_string(),
-                    "--json=isDraft",
-                    "--jq=.isDraft",
+                    "--json=isDraft,headRefOid",
+                    "--jq=\"\\(.isDraft) \\(.headRefOid)\"",
                     &repo_flag,
                 ]),
             )
-            .await;
-        if !matches!(draft.as_deref().map(str::trim), Ok("true")) {
+            .await
+            .unwrap_or_default();
+        let mut draft = draft.split_whitespace();
+        if (draft.next(), draft.next()) != (Some("true"), Some(head)) {
             return Ok(false);
         }
         self.gh(
@@ -837,7 +843,7 @@ impl GitForge {
         // The drafts marked ready for review before their merge (#978).
         let mut readied = Vec::new();
         for (number, head) in pulls {
-            let merge = match self.ready_if_draft(repo, *number).await {
+            let merge = match self.ready_if_draft(repo, *number, head).await {
                 Ok(was_draft) => {
                     if was_draft {
                         readied.push(format!("#{number}"));
@@ -1173,7 +1179,6 @@ impl GitForge {
     }
 }
 
-/// The report of a close whose branch was kept because it moved.
 /// Which drafts a merge batch marked ready for review first, if any.
 fn readied_note(readied: &[String]) -> String {
     if readied.is_empty() {
@@ -1186,6 +1191,7 @@ fn readied_note(readied: &[String]) -> String {
     }
 }
 
+/// The report of a close whose branch was kept because it moved.
 fn kept(closed: &str, branch: &str, expected_head: &str) -> String {
     format!(
         "{closed}. Warning: kept branch {branch}, because it no longer points at {expected_head}."
