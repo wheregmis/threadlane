@@ -800,6 +800,11 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "Create a routine that wakes you in this lane on a cadence, in a time zone: \
              rule interval (every minutes, at least 15), daily (hour, minute), weekdays \
              (days such as [\"mon\", \"fri\"], hour, minute) or monthly (day, hour, minute). \
+             An occurrence is skipped, for up to 12 hours, when nothing it could see changed \
+             since the last run: the project's tasks, pending decisions and newest event, and \
+             open pull requests and issues of its GitHub repositories. So a routine must not \
+             rely on a tick to check anything else, such as main's CI, a deploy or a reminder; \
+             a daily or rarer routine always runs. \
              The user may be asked first: if the call returns \"waiting on you\", you must \
              then end your turn.",
             Tier::Local,

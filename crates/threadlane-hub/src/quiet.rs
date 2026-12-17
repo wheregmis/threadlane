@@ -211,6 +211,8 @@ async fn list(github: &dyn GithubSource, path: &str) -> Result<Vec<Json>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use threadlane_core::ids::{LaneId, ProjectId, TaskId, TimerId};
+    use threadlane_core::model::{PrWatch, Recurrence, Rule, TimerStatus};
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -223,6 +225,84 @@ mod tests {
 
     fn at_hours(hours: i64) -> Timestamp {
         Timestamp::from_millis(hours * 3_600_000)
+    }
+
+    fn routine(created_by: TimerCreator) -> Timer {
+        Timer {
+            id: TimerId(1),
+            project_id: ProjectId(1),
+            lane_id: LaneId(1),
+            agent_id: None,
+            task_ref: None,
+            category: TimerCategory::Schedule,
+            due_at: Timestamp::from_millis(0),
+            recurrence: Some(Recurrence {
+                rule: Rule::Interval { minutes: 60 },
+                zone: "UTC".into(),
+            }),
+            missed_grace_minutes: None,
+            watch_pr: None,
+            instruction: "Scan the open pull requests.".into(),
+            status: TimerStatus::Active,
+            created_by,
+            created_by_call: None,
+            last_fired_at: None,
+            fire_count: 0,
+            requested: true,
+        }
+    }
+
+    #[test]
+    fn only_ordinary_recurring_routines_of_the_owner_or_an_agent_are_gated() {
+        assert!(gated(&routine(TimerCreator::User)));
+        assert!(gated(&routine(TimerCreator::Agent)));
+
+        let excluded = [
+            (
+                "follow-up",
+                Timer {
+                    category: TimerCategory::FollowUp,
+                    recurrence: None,
+                    ..routine(TimerCreator::Agent)
+                },
+            ),
+            (
+                "one-off schedule",
+                Timer {
+                    recurrence: None,
+                    ..routine(TimerCreator::User)
+                },
+            ),
+            (
+                "task routine",
+                Timer {
+                    task_ref: Some(TaskId(4)),
+                    ..routine(TimerCreator::Agent)
+                },
+            ),
+            (
+                "pull-request watch",
+                Timer {
+                    watch_pr: Some(Box::new(PrWatch {
+                        repository: "owner/name".into(),
+                        number: 7,
+                    })),
+                    ..routine(TimerCreator::User)
+                },
+            ),
+            (
+                "dreaming",
+                Timer {
+                    category: TimerCategory::Dreaming,
+                    created_by: TimerCreator::System,
+                    ..routine(TimerCreator::System)
+                },
+            ),
+            ("system routine", routine(TimerCreator::System)),
+        ];
+        for (kind, timer) in excluded {
+            assert!(!gated(&timer), "a {kind} must never be gated");
+        }
     }
 
     #[test]
