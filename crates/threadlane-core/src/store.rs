@@ -105,6 +105,17 @@ pub trait OrgStore: Send + Sync {
         links: &[ReferenceLink],
     ) -> StoreResult<Project>;
 
+    /// A project's own triage of lead wakes; `None` follows the hub's.
+    async fn project_triage(&self, id: ProjectId) -> StoreResult<Option<crate::triage::Triage>>;
+
+    /// Sets a project's own triage of lead wakes, or with `None` lets it
+    /// follow the hub's. `triage` is already checked.
+    async fn set_project_triage(
+        &self,
+        id: ProjectId,
+        triage: Option<&crate::triage::Triage>,
+    ) -> StoreResult<()>;
+
     /// Archives an idle non-General project or restores it and returns its current state.
     async fn set_project_archived(&self, id: ProjectId, archived: bool) -> StoreResult<Project>;
 
@@ -238,13 +249,14 @@ pub trait InboxStore: Send + Sync {
         before: Option<Timestamp>,
         limit: u32,
     ) -> StoreResult<Vec<Event>>;
-    /// Events skipped for either reason, in one project or in the whole space
-    /// when `None`: the newest `limit`, newest first, and how many there
-    /// are in all.
+    /// Events skipped for either reason, or for a reason starting with
+    /// `prefix`, in one project or in the whole space when `None`: the
+    /// newest `limit`, newest first, and how many there are in all.
     async fn skipped_events(
         &self,
         project_id: Option<ProjectId>,
         reasons: [&str; 2],
+        prefix: Option<&str>,
         limit: u32,
     ) -> StoreResult<(Vec<Event>, u64)>;
 }

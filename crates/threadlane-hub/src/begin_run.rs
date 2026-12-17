@@ -221,6 +221,23 @@ impl LocalLink {
             return Ok(Begin::Idle);
         }
 
+        // Triage: a lead wake the project's triage model covers is shown to
+        // it first; it can only keep the lead asleep. Fails open.
+        if lane.kind == LaneKind::Lead && !dreaming && review.is_none() && task.is_none() {
+            match self.triage(lease, &lane, &events).await {
+                Ok(Some(reason)) => {
+                    let ids: Vec<_> = events.iter().map(|e| e.id).collect();
+                    let reason = format!("{}{reason}", crate::triage::SILENT_PREFIX);
+                    db.skip_events(lease, &ids, &reason)
+                        .await
+                        .map_err(link_error)?;
+                    return Ok(Begin::Idle);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "triage failed; waking the lead"),
+            }
+        }
+
         // 4. Backend.
         let backend = self.choose_backend(&agent).await?;
 
@@ -720,6 +737,20 @@ impl LocalLink {
             max_turns: inner.settings.max_turns,
             stream_reply,
         })))
+    }
+
+    /// The triage model's reason for keeping the lead asleep, if the
+    /// project triages this wake and the model says so.
+    async fn triage(
+        &self,
+        lease: &Lease,
+        lane: &Lane,
+        events: &[Event],
+    ) -> Result<Option<String>, threadlane_core::store::StoreError> {
+        let Some(project) = self.core.inner.db.project(lane.project_id).await? else {
+            return Ok(None);
+        };
+        self.core.triage_lead_wake(lease, &project, events).await
     }
 
     /// The agent working the lane and its binding in the project: the

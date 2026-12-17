@@ -46,6 +46,7 @@ mod space_lead;
 mod templates;
 mod timers;
 mod tools;
+mod triage;
 mod updater;
 mod upstream;
 mod wake;
@@ -84,6 +85,7 @@ pub use crate::tools::{
     DELETE_TASKS, FINISH_TASK, HubTools, LIST_TASKS, PR_READINESS, PR_REVIEW_STATUS, RETRY_TASK,
     SEND_MESSAGE, STAY_SILENT, STOP_TASK, UPDATE_TASK, VIEW_ISSUE, derived_call_key, offered_in,
 };
+pub use crate::triage::SILENT_PREFIX as TRIAGE_SILENT_PREFIX;
 pub use threadlane_core::forge::{
     ASSIGN_ISSUE, CLOSE_PULL_REQUEST, COMMENT, CREATE_ISSUE, EDIT_PULL_REQUEST,
     FAST_FORWARD_PULL_REQUEST, LABEL_ISSUE, MARK_READY, MERGE, OPEN_PULL_REQUEST, PUBLISH_BRANCH,

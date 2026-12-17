@@ -390,6 +390,17 @@ pub enum OrgRequest {
     /// streamed text is shown live and never stored; the finished reply is
     /// delivered as before. Answered with [`OrgReply::ReplyStreaming`].
     SetReplyStreaming { on: bool },
+    /// Reads a project's triage of lead wakes, with the hub's default.
+    /// Answered with [`OrgReply::Triage`]. `None` means the General project.
+    Triage { project: Option<String> },
+    /// Sets which cheap model triages each kind of the project's lead wakes,
+    /// or with `None` follows the hub's configuration again. An empty
+    /// setting turns triage off. A separate operation so a hub before it
+    /// refuses rather than ignores it. Answered with [`OrgReply::Triage`].
+    SetTriage {
+        project: Option<String>,
+        triage: Option<crate::triage::Triage>,
+    },
     /// Stops the target lane, retaining its work and pending events.
     Stop {
         target: LaneTarget,
@@ -655,6 +666,10 @@ pub enum OrgReply {
     /// Whether the Lead's direct replies stream to the client.
     ReplyStreaming {
         on: bool,
+    },
+    /// A project's triage of lead wakes.
+    Triage {
+        setting: crate::triage::TriageSetting,
     },
     /// A stop or resume was recorded.
     LaneUpdated,
@@ -1092,6 +1107,10 @@ pub struct RecordedEvent {
     /// What it says, as a run would have read it.
     pub text: String,
     pub received_at: Timestamp,
+    /// Why it started no run, when that is worth showing: the triage
+    /// model's reason for keeping the lead asleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Active projects' lead status and tasks, refreshed together.
@@ -1625,12 +1644,23 @@ pub enum TimerRequest {
         timer: TimerId,
         pull_request: Option<PrWatch>,
     },
+    /// Names the cheap model that triages a routine of yours before each
+    /// occurrence wakes the lead, or with `None` follows the project's
+    /// setting for routines again.
+    SetTriageModel {
+        timer: TimerId,
+        model: Option<String>,
+    },
 }
 
 /// The answer to a [`TimerRequest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one timer per reply; boxing it would change every caller for 24 bytes"
+)]
 pub enum TimerReply {
     Timers {
         timers: Vec<Timer>,

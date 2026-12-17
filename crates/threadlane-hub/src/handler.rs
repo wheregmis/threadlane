@@ -1274,6 +1274,34 @@ impl HubApi for ClientApi {
                 self.core.fence_drafts().await;
                 Ok(OrgReply::ReplyStreaming { on })
             }
+            OrgRequest::Triage { project } => {
+                let project = self.project_named(project.as_deref()).await?;
+                Ok(OrgReply::Triage {
+                    setting: self
+                        .core
+                        .triage_setting(&project)
+                        .await
+                        .map_err(api_error)?,
+                })
+            }
+            OrgRequest::SetTriage { project, triage } => {
+                let project = self.project_named(project.as_deref()).await?;
+                let triage = triage
+                    .as_ref()
+                    .map(threadlane_core::triage::check_triage)
+                    .transpose()
+                    .map_err(ApiError::Invalid)?;
+                db.set_project_triage(project.id, triage.as_ref())
+                    .await
+                    .map_err(project_error)?;
+                Ok(OrgReply::Triage {
+                    setting: self
+                        .core
+                        .triage_setting(&project)
+                        .await
+                        .map_err(api_error)?,
+                })
+            }
             OrgRequest::Stop {
                 target,
                 client_request_id,

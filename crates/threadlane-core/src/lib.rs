@@ -24,6 +24,7 @@ pub mod skill_import;
 pub mod store;
 pub mod time;
 pub mod tools;
+pub mod triage;
 pub mod work;
 pub mod worker_skills;
 pub mod workspace;

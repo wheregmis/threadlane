@@ -1430,7 +1430,14 @@ impl RunLines {
             .as_deref()
             .map(str::trim)
             .filter(|error| !error.is_empty())
-            .map(|error| format!("Error: {error}"));
+            .map(|error| {
+                // A wake the triage model kept from the lead is not a failure.
+                if error.starts_with(threadlane_core::triage::SILENT_PREFIX) {
+                    error.to_owned()
+                } else {
+                    format!("Error: {error}")
+                }
+            });
         Self {
             heading,
             origin: origin.join(" · "),

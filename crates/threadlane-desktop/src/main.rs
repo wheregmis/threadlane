@@ -515,6 +515,8 @@ struct Desktop {
     machine_saving: bool,
     machine_error: Option<(String, MachineId, String)>,
     pacing_inputs: [Entity<InputState>; 4],
+    /// The Team tab's lead wake triage models, one per kind of wake.
+    triage_inputs: [Entity<InputState>; 4],
     /// The task screen's composer (wireframe 5).
     task_composer: Entity<TextareaState>,
     task_composer_focus: FocusHandle,
@@ -672,6 +674,8 @@ impl Desktop {
         };
         let pacing_inputs =
             threadlane_desktop::PACING_FIELDS.map(|setting| field(setting.placeholder, cx));
+        let triage_inputs = threadlane_core::triage::TRIAGE_EVENT_TYPES
+            .map(|_| field("Model, for example claude-haiku-5-5 (blank: off)", cx));
         let agent_name = field("Name", cx);
         let agent_role = field("Role, for example reviewer", cx);
         let agent_instructions = field("Instructions (optional)", cx);
@@ -957,6 +961,7 @@ impl Desktop {
             machine_saving: false,
             machine_error: None,
             pacing_inputs,
+            triage_inputs,
             task_composer,
             task_composer_focus,
             task_composer_label,
@@ -1499,6 +1504,24 @@ impl Desktop {
                 let (fresh_tasks, fresh_lead) = parts;
                 if tab == Tab::Routines {
                     self.load_routines(vec![(space.clone(), project.clone())], cx);
+                }
+                if tab == Tab::Team {
+                    let (in_space, named) = (space.clone(), project.clone());
+                    let for_triage = Arc::clone(&core);
+                    self.run(
+                        async move {
+                            let setting = for_triage
+                                .read()
+                                .await
+                                .triage(Some(&in_space), Some(&named))
+                                .await;
+                            (in_space, named, setting)
+                        },
+                        |this, (space, project, setting), _| {
+                            this.state.apply_triage(space, project, setting);
+                        },
+                        cx,
+                    );
                 }
                 if tab == Tab::Memory {
                     let (in_space, named) = (space.clone(), project.clone());

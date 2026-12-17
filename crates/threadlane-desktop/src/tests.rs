@@ -1236,6 +1236,7 @@ fn timer(id: i64, project: ProjectId, recurrence: Option<Recurrence>, by: TimerC
         fire_count: 0,
         missed_grace_minutes: None,
         watch_pr: None,
+        triage_model: None,
         requested: by == TimerCreator::User,
     }
 }
@@ -4042,6 +4043,7 @@ fn recorded_event(id: i64, text: &str) -> RecordedEvent {
         kind: EventKind::OutsideEvent,
         text: text.to_owned(),
         received_at: Timestamp::from_millis(5 * 60_000),
+        reason: None,
     }
 }
 

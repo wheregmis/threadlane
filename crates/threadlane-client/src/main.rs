@@ -856,6 +856,25 @@ enum RoutineCommand {
         #[arg(long, group = "watch")]
         off: bool,
     },
+    /// Name the cheap model that triages a routine of yours before each
+    /// occurrence wakes the lead: it can only keep the lead asleep, with its
+    /// reason in the run history, or wake it. Errors and unclear answers
+    /// wake the lead.
+    #[command(group(ArgGroup::new("model_or_inherit").required(true)))]
+    Triage {
+        /// The space (paired hub name); may be left out if only one is paired.
+        #[arg(short, long)]
+        space: Option<String>,
+        /// Its number, as `threadlane routines` lists it.
+        timer: String,
+        /// The model, as the hub machine's backend names it.
+        #[arg(group = "model_or_inherit")]
+        model: Option<String>,
+        /// Drop the routine's own model and follow the project's triage
+        /// setting for routines again.
+        #[arg(long, group = "model_or_inherit")]
+        inherit: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1777,6 +1796,17 @@ async fn routine(core: &ClientCore, command: RoutineCommand) -> anyhow::Result<(
                 .await?;
             println!("{}", timer_line(&timer));
         }
+        RoutineCommand::Triage {
+            space,
+            timer,
+            model,
+            inherit: _,
+        } => {
+            let timer = core
+                .set_routine_triage_model(space.as_deref(), &timer, model)
+                .await?;
+            println!("{}", timer_line(&timer));
+        }
     }
     Ok(())
 }
@@ -1809,8 +1839,12 @@ fn timer_line(timer: &Timer) -> String {
     let watch = timer.watch_pr.as_ref().map_or_else(String::new, |pull| {
         format!(", watching {pull}: skips when unchanged")
     });
+    let triage = timer
+        .triage_model
+        .as_ref()
+        .map_or_else(String::new, |model| format!(", triaged by {model}"));
     format!(
-        "{} {what}, {next}{paused}{by}{policy}{watch}: {}",
+        "{} {what}, {next}{paused}{by}{policy}{watch}{triage}: {}",
         timer.id, timer.instruction
     )
 }

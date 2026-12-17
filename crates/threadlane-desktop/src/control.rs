@@ -806,7 +806,10 @@ impl AppState {
                 .iter()
                 .map(|event: &RecordedEvent| RecordedRow {
                     source: event.source.clone(),
-                    text: first_line(&event.text),
+                    text: event.reason.as_ref().map_or_else(
+                        || first_line(&event.text),
+                        |reason| format!("{} · {reason}", first_line(&event.text)),
+                    ),
                     time: when.moment(event.received_at),
                 })
                 .collect(),

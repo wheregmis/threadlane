@@ -2977,6 +2977,135 @@ impl Desktop {
             )
     }
 
+    /// Which cheap model, if any, triages each kind of the lead's wakes
+    /// before it runs: shown, edited, or set to follow the hub's.
+    fn triage_card(
+        &self,
+        space: &str,
+        project: &str,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mut panel = v_flex()
+            .gap(SM)
+            .p(MD)
+            .bg(cx.theme().muted)
+            .rounded(ROW_RADIUS)
+            .child(section("Lead wake triage"))
+            .child(div().text_size(TYPE_BODY).text_color(muted).child(
+                "A cheap model can look at a routine, follow-up or notification first and keep \
+                 the lead asleep when nothing needs doing; the reason shows under \"Recorded, not \
+                 acted on\" and in a routine's run history. \
+                 It never acts or messages you. Your messages, answered decisions, task results, \
+                 merges, approvals and anything on a task's pull request always wake the lead, \
+                 and so does any error or unclear answer. Leave a kind blank to keep it off.",
+            ));
+        let view = match self.state.triage_view(space, project) {
+            Ok(view) => view,
+            Err(why) => {
+                return panel.child(
+                    div()
+                        .text_size(TYPE_BODY)
+                        .text_color(muted)
+                        .child(why.to_owned()),
+                );
+            }
+        };
+        let editing = self.state.triage_editor(space, project);
+        for (index, (label, model)) in view.rows.iter().enumerate() {
+            let row = h_flex().gap(SM).w_full().child(
+                div()
+                    .w(SHORT_LABEL_WIDTH)
+                    .text_size(TYPE_BODY)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(*label),
+            );
+            panel = panel.child(match editing {
+                Some(saving) => row.child(
+                    field(&self.triage_inputs[index])
+                        .aria_label(format!("Triage model for {label} in {project}"))
+                        .disabled(saving),
+                ),
+                None => row.child(div().text_size(TYPE_BODY).child(model.clone())),
+            });
+        }
+        panel = panel.child(meta(view.source, cx));
+        let (in_space, named) = (space.to_owned(), project.to_owned());
+        let controls = match editing {
+            Some(saving) => h_flex()
+                .gap(SM)
+                .child(
+                    button(SharedString::from(format!("save-triage-{project}")))
+                        .small()
+                        .primary()
+                        .disabled(saving)
+                        .icon(AppIcon::Save)
+                        .label(if saving { "Saving…" } else { "Save triage" })
+                        .accessibility_label(format!("Save lead wake triage for {project}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_triage(in_space.clone(), named.clone(), false, cx);
+                        })),
+                )
+                .child(
+                    button("keep-triage")
+                        .small()
+                        .ghost()
+                        .disabled(saving)
+                        .icon(AppIcon::X)
+                        .label("Cancel")
+                        .accessibility_label("Cancel lead wake triage edit")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.keep_triage();
+                            cx.notify();
+                        })),
+                ),
+            None => {
+                let (follow_space, follow_named) = (space.to_owned(), project.to_owned());
+                h_flex()
+                    .gap(SM)
+                    .child(
+                        button(SharedString::from(format!("edit-triage-{project}")))
+                            .small()
+                            .outline()
+                            .icon(AppIcon::Pencil)
+                            .label("Edit triage")
+                            .disabled(archived || !self.state.can_edit_triage())
+                            .accessibility_label(format!("Edit lead wake triage for {project}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(values) = this.state.edit_triage(&in_space, &named) {
+                                    for (input, value) in this.triage_inputs.iter().zip(values) {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value(value, window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .children(view.own.then(|| {
+                        button(SharedString::from(format!("follow-hub-triage-{project}")))
+                            .small()
+                            .ghost()
+                            .label("Follow hub setting")
+                            .disabled(archived || !self.state.can_edit_triage())
+                            .accessibility_label(format!(
+                                "Make {project} follow the hub's lead wake triage"
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_triage(
+                                    follow_space.clone(),
+                                    follow_named.clone(),
+                                    true,
+                                    cx,
+                                );
+                            }))
+                    }))
+            }
+        };
+        panel.child(controls)
+    }
+
     /// The project's mode and each assigned agent's on/off, own mode, and
     /// permissions.
     fn agents_tab(&self, space: &str, project: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -3025,6 +3154,7 @@ impl Desktop {
                     .child(ceiling.disabled(archived)),
             )
             .children(locked_note(&card.choices, muted));
+        rows = rows.child(self.triage_card(space, project, archived, cx));
         let gap = self.state.project_gap(space, project, Part::Bindings);
         let agents = self.state.agent_rows(space, project);
         let team = Screen::Agents(Some(space.to_owned()));

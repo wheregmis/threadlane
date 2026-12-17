@@ -418,6 +418,8 @@ threadlane routine resume 3                              # at its next occurrenc
 threadlane routine cancel 3                              # for good
 threadlane routine watch-pr 3 acme/web#42                # skip runs while that PR is unchanged
 threadlane routine watch-pr 3 --off
+threadlane routine triage 3 claude-haiku-5-5              # a cheap model triages its wakes first
+threadlane routine triage 3 --inherit                     # follow the project's triage setting again
 ```
 
 `watch-pr` is for a routine that only reads one pull request. Before each
@@ -427,6 +429,33 @@ saw, and a run handled that occurrence successfully, the occurrence is logged
 as "Checked, no change." and no model starts. A first check, any change, a
 failed read, or a run that failed or has not finished yet still wakes the
 lead.
+
+Lead wake triage is off by default. When it is on, a cheap model sees a
+lead wake first, with a short summary of the project's open tasks, and
+answers only "stay silent" or "escalate". Staying silent wakes nothing and
+records its reason ("Triage model stayed silent: …"): a routine's or
+follow-up's in its run history, and every silenced wake, with the reason, in
+the project's "Recorded, not acted on" section. Escalating starts the lead as
+before. The triage model never acts and never
+messages you. Your messages, routines you run from the app, answered
+decisions, task results (failed, stopped or finished), stops, follow-ups
+that answer a Space lead's ask or continue work you asked for, and on GitHub
+reviews, merges, approvals and anything on the branch or pull request of a
+running or ended task (not a cancelled one, whose work was given up) always
+wake the lead without asking it, and so does any error, timeout or
+unclear answer. Set the model per kind of wake (`routine`, `follow_up`,
+`github`, `outside_event`) in the project's Setup → Team page, per routine
+with `routine triage`, or as the hub's default for projects that set none:
+
+```toml
+# space.toml
+[triage]
+routine = "claude-haiku-5-5"
+github = "claude-haiku-5-5"
+```
+
+The model name goes to the hub machine's backend as its model for the
+question, so name one that backend runs.
 
 `add` takes exactly one cadence: `--every` (minutes, or with a unit, such as
 `90m` or `2h`), `--daily HH:MM`, or `--weekdays` with `--at HH:MM`. Times are

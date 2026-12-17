@@ -133,6 +133,24 @@ impl ClientCore {
         .await
     }
 
+    /// Names the cheap model that triages routine `timer` before each
+    /// occurrence wakes the lead, or with `None` follows the project's
+    /// setting for routines.
+    ///
+    /// # Errors
+    ///
+    /// No such hub or timer, several hubs and none named, or the hub's error.
+    pub async fn set_routine_triage_model(
+        &self,
+        space: Option<&str>,
+        timer: &str,
+        model: Option<String>,
+    ) -> Result<Timer, ClientError> {
+        let timer = self.timer_id(space, timer)?;
+        self.one_timer(space, TimerRequest::SetTriageModel { timer, model })
+            .await
+    }
+
     /// Resumes a paused timer.
     ///
     /// # Errors

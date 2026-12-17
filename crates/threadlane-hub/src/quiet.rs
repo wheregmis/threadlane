@@ -242,6 +242,7 @@ mod tests {
             }),
             missed_grace_minutes: None,
             watch_pr: None,
+            triage_model: None,
             instruction: "Scan the open pull requests.".into(),
             status: TimerStatus::Active,
             created_by,

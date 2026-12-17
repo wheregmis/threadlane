@@ -1201,6 +1201,24 @@ pub(crate) async fn handle(core: &HubCore, request: TimerRequest) -> Result<Time
                     })?,
             })
         }
+        TimerRequest::SetTriageModel { timer: id, model } => {
+            timer(db, id).await?;
+            let model = match model.as_deref() {
+                Some(model) => {
+                    threadlane_core::triage::check_triage_model(model).map_err(ApiError::Invalid)?
+                }
+                None => None,
+            };
+            Ok(TimerReply::Timer {
+                timer: db
+                    .set_routine_triage_model(id, model.as_deref())
+                    .await
+                    .map_err(|error| match error {
+                        StoreError::Invalid(why) => ApiError::Invalid(why),
+                        other => ended(other),
+                    })?,
+            })
+        }
         TimerRequest::Cancel { timer: id } => {
             timer(db, id).await?;
             db.cancel_timer(id).await.map_err(ended)?;

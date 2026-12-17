@@ -1,5 +1,6 @@
 //! Hub configuration, read from `hub.toml` in the hub's data directory.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -33,6 +34,7 @@ const SPACE_TABLES: &[&str] = &[
     "remote_workers",
     "iroh",
     "backends",
+    "triage",
 ];
 /// The keys of `[iroh]` that belong to the machine.
 const MACHINE_IROH_KEYS: &[&str] = &["enabled", "local_discovery"];
@@ -439,6 +441,11 @@ pub struct HubConfig {
     pub iroh: IrohConfig,
     pub github: GithubConfig,
     pub power: PowerConfig,
+    /// `[triage]`: the cheap model that triages each kind of lead wake
+    /// (`routine`, `follow_up`, `github`, `outside_event`) before the lead
+    /// wakes, for projects whose Setup does not set their own. Off when
+    /// absent.
+    pub triage: BTreeMap<String, String>,
 }
 
 impl HubConfig {
@@ -618,6 +625,10 @@ impl HubConfig {
                 "backends.{name}.model must be a model name without surrounding spaces"
             );
         }
+        threadlane_core::triage::check_triage(&threadlane_core::triage::Triage {
+            models: self.triage.clone(),
+        })
+        .map_err(|error| anyhow::anyhow!("[triage]: {error}"))?;
         Ok(())
     }
 
@@ -679,6 +690,10 @@ impl HubConfig {
             .into_iter()
             .filter_map(|(kind, model)| Some((kind, model.clone()?)))
             .collect(),
+            triage: threadlane_core::triage::check_triage(&threadlane_core::triage::Triage {
+                models: self.triage.clone(),
+            })
+            .unwrap_or_default(),
         }
     }
 
@@ -1079,6 +1094,22 @@ mod tests {
             Some(Duration::from_secs(3 * 24 * 60 * 60))
         );
         assert_eq!(settings.lease_ttl, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn triage_is_off_by_default_and_read_from_its_table() {
+        assert!(HubConfig::parse("").unwrap().settings().triage.is_off());
+        let config =
+            HubConfig::parse("[triage]\nroutine = \" haiku \"\ngithub = \"haiku\"").unwrap();
+        let triage = config.settings().triage;
+        assert_eq!(triage.model("routine"), Some("haiku"));
+        assert_eq!(triage.model("github"), Some("haiku"));
+        assert_eq!(triage.model("follow_up"), None);
+        let error = HubConfig::parse("[triage]\nuser_message = \"haiku\"").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot be triaged"),
+            "{error:#}"
+        );
     }
 
     #[test]
