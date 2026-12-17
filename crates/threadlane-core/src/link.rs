@@ -288,6 +288,14 @@ pub trait HubLink: Send + Sync + fmt::Debug {
     /// Asks placement for one lane (Plan.md §5.4).
     async fn request_work(&self) -> Result<Option<Lease>, LinkError>;
 
+    /// Asks placement for one lead lane only, for a runner whose task lanes
+    /// come from slots shared with other runners on its computer
+    /// (docs/one-hub-per-machine.md §2.7). The default grants none, so such
+    /// a runner takes leads with a slot, as tasks.
+    async fn request_lead_work(&self) -> Result<Option<Lease>, LinkError> {
+        Ok(None)
+    }
+
     /// Current run slot limit for this machine, or `None` to use the runner's
     /// configured `max_parallel`.
     async fn max_parallel(&self) -> Result<Option<u32>, LinkError> {

@@ -47,6 +47,7 @@ use crate::draft::{DRAFT_SEND_LIMIT, ReplyDraft};
 use crate::error::RunnerError;
 use crate::lane::{LaneExit, LaneState, Stop};
 use crate::mirror::{Flush, Mirror};
+use crate::slots::{Slot, SlotMember, SlotPool};
 use crate::tools::LaneTools;
 use crate::workspace::branch_revision;
 
@@ -89,8 +90,25 @@ impl Runner {
                 recovery_pending: AtomicBool::new(false),
                 beating: tokio::sync::Mutex::new(()),
                 gh_login: AtomicBool::new(false),
+                slots: None,
             }),
         }
+    }
+
+    /// Draws this runner's task lanes from `pool`, shared with other runners
+    /// on the computer, instead of from its own `max_parallel` alone. Lead
+    /// lanes take no slot.
+    ///
+    /// # Panics
+    ///
+    /// If called after the runner was shared, which [`Self::new`]'s result
+    /// never is.
+    #[must_use]
+    pub fn with_slots(mut self, pool: &SlotPool) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the runner is not shared yet")
+            .slots = Some(pool.join());
+        self
     }
 
     /// Probes the backends and the forge login, and sends `hello`.
@@ -203,6 +221,7 @@ impl Runner {
                     lane_finished(joined)?;
                     self.claim(&mut lanes).await?;
                 }
+                () = self.inner.slot_freed() => self.claim(&mut lanes).await?,
                 Some(message) = messages.next() => {
                     match message {
                         HubMessage::Nudge => self.claim(&mut lanes).await?,
@@ -245,11 +264,24 @@ impl Runner {
         };
         let max_parallel = usize::try_from(limit).unwrap_or(usize::MAX);
         while lanes.len() < max_parallel {
-            match self.inner.link.request_work().await {
-                Ok(Some(lease)) => {
+            let claimed = match &self.inner.slots {
+                Some(member) => self.claim_shared(member).await,
+                None => self
+                    .inner
+                    .link
+                    .request_work()
+                    .await
+                    .map(|lease| lease.map(|lease| (lease, None))),
+            };
+            match claimed {
+                Ok(Some((lease, slot))) => {
                     let registration = Registration::new(&self.inner, lease);
                     let inner = Arc::clone(&self.inner);
-                    lanes.spawn(async move { inner.work_lane(&registration.lane).await });
+                    lanes.spawn(async move {
+                        // Held while the lane runs, and freed when it ends.
+                        let _slot = slot;
+                        inner.work_lane(&registration.lane).await
+                    });
                 }
                 Ok(None) => break,
                 Err(LinkError::Killed(killed)) => return Err(killed.into()),
@@ -260,6 +292,30 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// Claims one lane while sharing task slots with other runners: a lead
+    /// lane first, which takes no slot, then any lane with a slot taken from
+    /// the pool. `None` when there is no work or no slot for this runner.
+    async fn claim_shared(
+        &self,
+        member: &SlotMember,
+    ) -> Result<Option<(Lease, Option<Slot>)>, LinkError> {
+        if let Some(lease) = self.inner.link.request_lead_work().await? {
+            return Ok(Some((lease, None)));
+        }
+        let Some(slot) = member.try_take() else {
+            return Ok(None);
+        };
+        match self.inner.link.request_work().await {
+            Ok(Some(lease)) => Ok(Some((lease, Some(slot)))),
+            Ok(None) => {
+                drop(slot);
+                member.satisfied();
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Stops every running lane, which stops its backend and releases its
@@ -359,6 +415,18 @@ struct Inner {
     beating: tokio::sync::Mutex<()>,
     /// Whether `hello` found the forge logged in.
     gh_login: AtomicBool,
+    /// The computer's shared task slots, when this runner is one of several.
+    slots: Option<SlotMember>,
+}
+
+impl Inner {
+    /// Completes when the shared pool frees a slot; never without a pool.
+    async fn slot_freed(&self) {
+        match &self.slots {
+            Some(member) => member.freed().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl Inner {

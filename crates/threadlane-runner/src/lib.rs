@@ -15,6 +15,7 @@ mod lane;
 mod mirror;
 mod runner;
 mod skill_import;
+mod slots;
 mod tools;
 mod workspace;
 
@@ -22,4 +23,5 @@ pub use crate::config::RunnerConfig;
 pub use crate::error::RunnerError;
 pub use crate::forge::GitForge;
 pub use crate::runner::{PROGRESS_PROMPT, QUIET_END_PROMPT, Runner};
+pub use crate::slots::{Slot, SlotMember, SlotPool};
 pub use crate::workspace::GitWorkspaces;

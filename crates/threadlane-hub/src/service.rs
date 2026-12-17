@@ -31,6 +31,7 @@ use crate::config::{
 };
 use crate::node::{Hub, keep_awake, until_stopped};
 use crate::updater::HubUpdates;
+use threadlane_runner::SlotPool;
 
 /// The registry of the service's spaces, in its home.
 pub const REGISTRY_FILE: &str = "spaces.toml";
@@ -423,6 +424,8 @@ impl Drop for ServiceLock {
 pub struct Service {
     spaces: Vec<SpaceSpec>,
     keep_awake: bool,
+    /// Task slots shared by every space's runner, when there are several.
+    slots: Option<SlotPool>,
     restart_failed: bool,
     _lock: Option<ServiceLock>,
 }
@@ -441,6 +444,7 @@ impl Service {
                 dir: data_dir,
                 config: ConfigSource::Fixed(Box::new(config)),
             }],
+            slots: None,
             restart_failed: false,
             _lock: None,
         }
@@ -469,8 +473,10 @@ impl Service {
                 },
             })
             .collect();
+        let slots = usize::try_from(machine.runner.max_parallel).unwrap_or(usize::MAX);
         Ok(Self {
             spaces,
+            slots: Some(SlotPool::new(slots)),
             keep_awake: machine.power.keep_awake,
             restart_failed: true,
             _lock: Some(lock),
@@ -540,8 +546,14 @@ impl Service {
         for space in self.spaces {
             let span = tracing::info_span!("space", name = %space.name);
             spaces.spawn(
-                run_space(space, updates.clone(), stopped.clone(), self.restart_failed)
-                    .instrument(span),
+                run_space(
+                    space,
+                    updates.clone(),
+                    self.slots.clone(),
+                    stopped.clone(),
+                    self.restart_failed,
+                )
+                .instrument(span),
             );
         }
         tokio::pin!(shutdown);
@@ -575,13 +587,14 @@ fn space_ended(ended: Result<anyhow::Result<()>, tokio::task::JoinError>) -> any
 async fn run_space(
     space: SpaceSpec,
     updates: Option<Arc<HubUpdates>>,
+    slots: Option<SlotPool>,
     stopped: watch::Receiver<bool>,
     restart: bool,
 ) -> anyhow::Result<()> {
     let mut backoff = RESTART_BACKOFF_MIN;
     loop {
         let started = tokio::time::Instant::now();
-        let result = serve_space(&space, updates.clone(), stopped.clone()).await;
+        let result = serve_space(&space, updates.clone(), slots.clone(), stopped.clone()).await;
         if *stopped.borrow() || !restart {
             return result;
         }
@@ -608,12 +621,14 @@ async fn run_space(
 async fn serve_space(
     space: &SpaceSpec,
     updates: Option<Arc<HubUpdates>>,
+    slots: Option<SlotPool>,
     stopped: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let config = space.config()?;
     let hub = Hub::open(space.dir.clone(), config).await?;
     hub.check().await?;
-    hub.serve_in_service(until_stopped(stopped), updates).await
+    hub.serve_in_service(until_stopped(stopped), updates, slots)
+        .await
 }
 
 #[cfg(test)]

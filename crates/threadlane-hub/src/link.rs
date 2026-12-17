@@ -203,6 +203,11 @@ impl HubLink for LocalLink {
         self.place().await
     }
 
+    async fn request_lead_work(&self) -> Result<Option<Lease>, LinkError> {
+        self.place_kind(Some(threadlane_core::model::LaneKind::Lead))
+            .await
+    }
+
     async fn max_parallel(&self) -> Result<Option<u32>, LinkError> {
         Ok(self
             .core
