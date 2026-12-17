@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.79](https://github.com/wheregmis/threadlane/compare/v0.1.78...v0.1.79) (2026-12-17)
+
+
+### Bug Fixes
+
+* **opencode:** call the opencode2 binary by default ([244362d](https://github.com/wheregmis/threadlane/commit/244362df9a3447247bd3b60d75cc35f952ed3438))
+* **runner:** stop idle spaces waking each other's runners ([e5b80a1](https://github.com/wheregmis/threadlane/commit/e5b80a14695a578af9a22bad4cbb3f21b2712a98))
+* stop idle hub CPU spin and call opencode2 ([93c1283](https://github.com/wheregmis/threadlane/commit/93c1283dc933d2eb0647c1064067aef836be7778))
+
 ## [0.1.78](https://github.com/wheregmis/threadlane/compare/v0.1.77...v0.1.78) (2026-12-17)
 
 
