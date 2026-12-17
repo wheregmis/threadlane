@@ -136,8 +136,13 @@ Without Forge, `scripts/forge.sh` runs the same command with Cargo (it drops
 Forge-only flags such as `--llvm` and `--fast`), and plain `cargo` works as
 before. CI and the release workflow run through `scripts/forge.sh`, so a
 failed Forge install falls back to Cargo with a warning instead of failing.
+GitHub CI runs only `fmt --check` and clippy (`-D warnings`); it does not run
+the test suite, which is too slow there. Run the tests locally with
+`forge test --workspace` or `cargo test --workspace` (on the maintainer's
+machine, `rtk proxy mbx test --workspace`) before you open a pull request.
 `forge test --fast` runs each test in its own process, in parallel, but it
-skips doctests and ran this workspace's suite slower than `forge test` in CI.
+skips doctests and ran this workspace's suite slower than `forge test` when
+CI still ran tests.
 
 `forge test` runs nothing that calls a model. The milestone 1 exit tests are
 in `crates/threadlane-hub/tests/exit/` and run the real hub and runner on an
