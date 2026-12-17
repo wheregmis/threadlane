@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use threadlane_core::backend::merge_usage;
 use threadlane_core::ids::{MachineId, ProjectId};
 use threadlane_core::model::{
-    Account, BackendKind, Lease, Machine, MachineReport, MachineStatus, NewMachine, ReportedUsage,
-    WorkerPause,
+    Account, BackendKind, Lease, Machine, MachineReport, MachineStatus, MachineTrust, NewMachine,
+    ReportedUsage, WorkerPause,
 };
 use threadlane_core::store::{MachineStore, StoreError, StoreResult};
 use threadlane_core::time::Timestamp;
@@ -408,6 +408,25 @@ impl HubDb {
         expires: Timestamp,
         now: Timestamp,
     ) -> StoreResult<()> {
+        self.issue_worker_enrollment_as(project, MachineTrust::Trusted, hash, expires, now)
+            .await
+    }
+
+    /// As [`Self::issue_worker_enrollment`], for a worker admitted with
+    /// `trust`. A guest is only ever invited for one project.
+    pub async fn issue_worker_enrollment_as(
+        &self,
+        project: Option<ProjectId>,
+        trust: MachineTrust,
+        hash: &str,
+        expires: Timestamp,
+        now: Timestamp,
+    ) -> StoreResult<()> {
+        if trust == MachineTrust::Guest && project.is_none() {
+            return Err(StoreError::Invalid(
+                "A guest worker is invited for one project only.".into(),
+            ));
+        }
         let tx = self.db.begin().await?;
         let conn = tx.conn();
         if let Some(project) = project {
@@ -435,9 +454,14 @@ impl HubDb {
         .await?;
         exec(
             conn,
-            "INSERT INTO worker_enrollment_invites (secret_hash, project_id, expires_at)
-             VALUES (?1, ?2, ?3)",
-            params![hash, opt_raw(project, ProjectId::get), expires.as_millis()],
+            "INSERT INTO worker_enrollment_invites (secret_hash, project_id, expires_at, trust)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                hash,
+                opt_raw(project, ProjectId::get),
+                expires.as_millis(),
+                trust.as_str()
+            ],
         )
         .await?;
         tx.commit().await
@@ -478,9 +502,9 @@ impl HubDb {
             return Err(StoreError::Invalid(
                 "This worker key has already been registered. If the machine was removed, use a fresh worker data directory.".to_owned()));
         }
-        let (project, name) = query_opt(
+        let (project, name, trust) = query_opt(
             conn,
-            "SELECT i.project_id, p.name FROM worker_enrollment_invites i
+            "SELECT i.project_id, p.name, i.trust FROM worker_enrollment_invites i
              LEFT JOIN projects p ON p.id = i.project_id
              WHERE i.secret_hash = ?1 AND i.expires_at > ?2
              AND (i.project_id IS NULL OR (p.id IS NOT NULL AND p.archived_at IS NULL
@@ -489,7 +513,7 @@ impl HubDb {
             params![hash, now.as_millis()],
             |row| {
                 let c = Cols(row);
-                Ok((c.opt_id::<ProjectId>(0)?, c.opt_text(1)?))
+                Ok((c.opt_id::<ProjectId>(0)?, c.opt_text(1)?, c.text(2)?))
             },
         )
         .await?
@@ -507,8 +531,8 @@ impl HubDb {
             conn,
             "INSERT INTO machines
             (name, endpoint_id, is_hub, trust, status, max_parallel)
-            VALUES (?1, ?2, 0, 'trusted', 'offline', 1) RETURNING id",
-            params![name, endpoint],
+            VALUES (?1, ?2, 0, ?3, 'offline', 1) RETURNING id",
+            params![name, endpoint, trust],
             |row| Cols(row).i64(0),
         )
         .await?;

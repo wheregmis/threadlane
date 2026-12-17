@@ -15,7 +15,7 @@ use threadlane_core::client::{PairingReply, PairingRequest};
 use threadlane_core::runtime::NoHooks;
 use threadlane_core::store::OrgStore;
 use threadlane_core::time::{Clock, SystemClock};
-use threadlane_runner::{GitForge, GitWorkspaces, Runner};
+use threadlane_runner::{GitForge, GitWorkspaces, Runner, SlotPool};
 use threadlane_store::HubDb;
 use tokio::sync::watch;
 
@@ -77,11 +77,12 @@ impl Hub {
         anyhow::ensure!(problems.is_empty(), "integrity check failed: {problems:?}");
         let space = self.db.space().await?;
         let projects = self.db.projects().await?;
+        let schema = self.db.schema_version().await?;
         tracing::info!(
             space = %space.name,
             ceiling = %space.mode_ceiling,
             projects = projects.len(),
-            schema = self.db.schema_version().await?,
+            schema,
             data_dir = %self.data_dir.root().display(),
             "hub database is healthy"
         );
@@ -187,7 +188,8 @@ impl Hub {
     /// Fails if the socket or the endpoint cannot be bound, the key cannot be
     /// read or created, or a role stops with an error.
     pub async fn run(&self, shutdown: impl Future<Output = ()> + Send) -> anyhow::Result<()> {
-        self.serve(shutdown, None).await
+        self.serve(shutdown, None, self.config.power.keep_awake, None)
+            .await
     }
 
     /// Runs the packaged hub and returns the new executable after an update.
@@ -213,17 +215,33 @@ impl Hub {
                 }
             },
             Some(updates),
+            self.config.power.keep_awake,
+            None,
         )
         .await?;
         Ok(installed.borrow().clone())
+    }
+
+    /// Serves this space as one of the service's, which holds the machine's
+    /// keep-awake, its update channel and, when it runs several spaces, the
+    /// task slots their runners share.
+    pub(crate) async fn serve_in_service(
+        &self,
+        shutdown: impl Future<Output = ()> + Send,
+        updates: Option<Arc<HubUpdates>>,
+        slots: Option<SlotPool>,
+    ) -> anyhow::Result<()> {
+        self.serve(shutdown, updates, false, slots).await
     }
 
     async fn serve(
         &self,
         shutdown: impl Future<Output = ()> + Send,
         updates: Option<Arc<HubUpdates>>,
+        awake: bool,
+        slots: Option<SlotPool>,
     ) -> anyhow::Result<()> {
-        let _awake = self.config.power.keep_awake.then(keep_awake).flatten();
+        let _awake = awake.then(keep_awake).flatten();
         let mut core = self.core().await?;
         let iroh = &self.config.iroh;
         anyhow::ensure!(
@@ -295,6 +313,7 @@ impl Hub {
                         &self.config,
                         &self.data_dir,
                         Arc::clone(&self.clock),
+                        slots.as_ref(),
                         until_stopped(stopped.clone()),
                     )
                     .await;
@@ -354,7 +373,7 @@ async fn print_first_join_code(core: &HubCore) -> anyhow::Result<()> {
 
 /// Holds macOS's idle-sleep assertion while the returned child lives: it is
 /// killed when dropped, and `-w` ends it if the hub dies first.
-fn keep_awake() -> Option<tokio::process::Child> {
+pub(crate) fn keep_awake() -> Option<tokio::process::Child> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -366,7 +385,7 @@ fn keep_awake() -> Option<tokio::process::Child> {
         .ok()
 }
 
-async fn until_stopped(mut stopped: watch::Receiver<bool>) {
+pub(crate) async fn until_stopped(mut stopped: watch::Receiver<bool>) {
     // An error means the sender is gone, which also means stop.
     let _ = stopped.wait_for(|stop| *stop).await;
 }
@@ -382,6 +401,7 @@ async fn start_embedded_runner(
     config: &HubConfig,
     data_dir: &DataDir,
     clock: Arc<dyn Clock>,
+    slots: Option<&SlotPool>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let machine = core
@@ -410,6 +430,10 @@ async fn start_embedded_runner(
         Arc::new(NoHooks),
         runner_config,
     );
+    let runner = match slots {
+        Some(pool) => runner.with_slots(pool),
+        None => runner,
+    };
     runner
         .run(shutdown)
         .await
@@ -724,7 +748,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Nothing ne
             let (core, config) = (core.clone(), hub.config.clone());
             let (data_dir, clock) = (hub.data_dir.clone(), Arc::clone(&hub.clock));
             async move {
-                start_embedded_runner(&core, &config, &data_dir, clock, async {
+                start_embedded_runner(&core, &config, &data_dir, clock, None, async {
                     let _ = stopped.await;
                 })
                 .await

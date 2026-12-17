@@ -124,6 +124,7 @@ impl HubApi for FakeHub {
             default_models: Default::default(),
             build: None,
             pid: None,
+            space_uid: None,
         })
     }
 
@@ -744,6 +745,7 @@ fn command(client_dir: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .env("THREADLANE_CLIENT_DIR", client_dir)
+        .env("THREADLANE_HOME", client_dir.join("home"))
         .kill_on_drop(true);
     command
 }

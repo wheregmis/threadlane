@@ -158,7 +158,7 @@ pub async fn run(
         address,
     )
     .await?;
-    run_link(data_dir, config, link).await
+    run_link(data_dir, config, link, ctrl_c(), None).await
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -213,21 +213,58 @@ impl SavedHub {
 /// Redeem a new code from stdin and start the worker on the same connection settings.
 pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()> {
     use std::io::{BufRead as _, Read as _};
+    std::fs::create_dir_all(data_dir.root())?;
+    let _lock = DirLock::acquire(data_dir)?;
+    eprintln!("Paste the one-time worker code and press Enter:");
+    let mut line = String::new();
+    std::io::BufReader::new(std::io::stdin().lock().take(8192)).read_line(&mut line)?;
+    let link = redeem_locked(data_dir, &line).await?;
+    println!("Machine enrolled. To reconnect later, use worker-run with this data directory.");
+    run_link(data_dir, config, link, ctrl_c(), None).await
+}
+
+/// Redeems the worker code `code` into the empty membership directory
+/// `data_dir`: makes its key, joins the space, and saves where the space
+/// is. Doesn't run anything (docs/one-hub-per-machine.md §2.5).
+///
+/// # Errors
+///
+/// The directory is in use or already enrolled, the code is not a worker
+/// code, or the space refuses it. When the space may have admitted the key
+/// without the answer arriving, the enrollment is left pending, and the
+/// service confirms it on its next start.
+pub async fn redeem(data_dir: &DataDir, code: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir.root())?;
+    let _lock = DirLock::acquire(data_dir)?;
+    redeem_locked(data_dir, code).await.map(drop)
+}
+
+/// Whether `data_dir` holds a worker's enrollment, done or pending.
+#[must_use]
+pub fn is_enrolled(data_dir: &DataDir) -> bool {
+    data_dir.root().join(SAVED_HUB).is_file() || data_dir.root().join(PENDING_HUB).is_file()
+}
+
+/// The key of the space `data_dir` is enrolled in, if any.
+#[must_use]
+pub fn enrolled_hub(data_dir: &DataDir) -> Option<String> {
+    [SAVED_HUB, PENDING_HUB]
+        .into_iter()
+        .find_map(|file| SavedHub::read(&data_dir.root().join(file)).ok())
+        .map(|saved| saved.key)
+}
+
+async fn redeem_locked(data_dir: &DataDir, code: &str) -> anyhow::Result<RemoteRunnerLink> {
     anyhow::ensure!(
         !data_dir.database().exists(),
         "Use a separate data directory for the worker."
     );
-    std::fs::create_dir_all(data_dir.root())?;
-    let _lock = DirLock::acquire(data_dir)?;
     let path = data_dir.root().join(SAVED_HUB);
     anyhow::ensure!(
         !path.exists(),
         "This worker is already paired. Run worker-run with this data directory."
     );
-    eprintln!("Paste the one-time worker code and press Enter:");
-    let mut line = String::new();
-    std::io::BufReader::new(std::io::stdin().lock().take(8192)).read_line(&mut line)?;
-    let code = JoinCode::parse_worker(&line)
+    let code = JoinCode::parse_worker(code)
         .map_err(anyhow::Error::msg)
         .context("Expected a worker code from Machines → Add Machine.")?;
     let key = load_or_create_key(&data_dir.root().join("worker.key"))?;
@@ -247,13 +284,35 @@ pub async fn enroll(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()
             "Join response could not be verified ({error}). When the hub is reachable, run worker-run with this data directory."))?;
     }
     promote_enrollment(data_dir)?;
-    println!("Machine enrolled. To reconnect later, use worker-run with this data directory.");
-    run_link(data_dir, config, link).await
+    Ok(link)
 }
 
 /// Restart a previously enrolled worker without asking for another code.
 pub async fn run_saved(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result<()> {
     let _lock = DirLock::acquire(data_dir)?;
+    let link = open_saved(data_dir).await?;
+    run_link(data_dir, config, link, ctrl_c(), None).await
+}
+
+/// Runs the enrolled membership `data_dir` until `shutdown`, its runner
+/// drawing task slots from `slots`: what the service runs for each of a
+/// worker's memberships.
+///
+/// # Errors
+///
+/// The directory is in use or not enrolled, or the link fails.
+pub(crate) async fn run_membership(
+    data_dir: &DataDir,
+    config: &HubConfig,
+    shutdown: impl Future<Output = ()> + Send,
+    slots: Option<&threadlane_runner::SlotPool>,
+) -> anyhow::Result<()> {
+    let _lock = DirLock::acquire(data_dir)?;
+    let link = open_saved(data_dir).await?;
+    run_link(data_dir, config, link, shutdown, slots).await
+}
+
+async fn open_saved(data_dir: &DataDir) -> anyhow::Result<RemoteRunnerLink> {
     let complete = data_dir.root().join(SAVED_HUB);
     let pending = !complete.exists();
     let saved = SavedHub::read(&if pending {
@@ -270,7 +329,11 @@ pub async fn run_saved(data_dir: &DataDir, config: &HubConfig) -> anyhow::Result
         )?;
         promote_enrollment(data_dir)?;
     }
-    run_link(data_dir, config, link).await
+    Ok(link)
+}
+
+async fn ctrl_c() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn promote_enrollment(data_dir: &DataDir) -> anyhow::Result<()> {
@@ -286,6 +349,8 @@ async fn run_link(
     data_dir: &DataDir,
     config: &HubConfig,
     link: RemoteRunnerLink,
+    shutdown: impl Future<Output = ()> + Send,
+    slots: Option<&threadlane_runner::SlotPool>,
 ) -> anyhow::Result<()> {
     let imported = Some(data_dir.imported_skills_root());
     let runner = Runner::new(
@@ -310,11 +375,11 @@ async fn run_link(
         Arc::new(NoHooks),
         config.runner_config(data_dir),
     );
-    runner
-        .run(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let runner = match slots {
+        Some(pool) => runner.with_slots(pool),
+        None => runner,
+    };
+    runner.run(shutdown).await?;
     Ok(())
 }
 
@@ -695,7 +760,10 @@ mod enrollment_tests {
             project: threadlane_core::ids::ProjectId,
         ) -> JoinCode {
             let PairingReply::JoinCode { code, .. } = api
-                .pairing(PairingRequest::IssueWorkerCode { project })
+                .pairing(PairingRequest::IssueWorkerCode {
+                    project,
+                    guest: false,
+                })
                 .await
                 .unwrap()
             else {
@@ -866,7 +934,10 @@ mod enrollment_tests {
         }
         let pinned_invite = code(
             api.as_ref(),
-            PairingRequest::IssueWorkerCode { project: pinned },
+            PairingRequest::IssueWorkerCode {
+                project: pinned,
+                guest: false,
+            },
         )
         .await;
         let old_pool = code(api.as_ref(), PairingRequest::IssueSpaceWorkerCode).await;

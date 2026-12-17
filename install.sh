@@ -155,8 +155,13 @@ if [ -d "$tmp/x/Threadlane.app" ]; then
   echo "Installed $APP_DIR/Threadlane.app"
 fi
 
-echo "Threadlane $version installed. Restart a running hub or app to use it."
+echo "Threadlane $version installed."
+if "$BIN_DIR/threadlane" hub status >/dev/null 2>&1; then
+  echo "Restart Threadlane with: threadlane hub stop && threadlane hub start"
+else
+  echo "Restart a running hub or app to use it."
+fi
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
-  *) echo "Add $BIN_DIR to your PATH to run threadlane and threadlane-hub." ;;
+  *) echo "Add $BIN_DIR to your PATH to run threadlane." ;;
 esac

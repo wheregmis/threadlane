@@ -74,20 +74,25 @@ macOS (Apple Silicon) and Linux (x86_64, aarch64):
 curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/install.sh | sh
 ```
 
-This installs `threadlane` and `threadlane-hub` to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). Run the same command again to update to the latest release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
+This installs `threadlane` (and `threadlane-hub`, kept for older scripts) to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). Run the same command again to update to the latest release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
 
 You also need at least one agent CLI installed and logged in (`claude`, `codex`, `agy` or `opencode`), and `gh` logged in for tasks that work in repositories.
 
 ## Quick start
 
 ```sh
-threadlane-hub --data-dir ~/threadlane/work run     # start a hub (leave it running)
-threadlane hub add work ~/threadlane/work           # pair this computer with it
+threadlane space new work                           # a space on this computer
+threadlane hub start                                # run Threadlane in the background
 threadlane project add web --description "the website"
 threadlane send -p web "What changed in the build yesterday?"
 ```
 
-Then open Threadlane from `~/Applications` (macOS) or run `threadlane-desktop`. Other computers join with `threadlane pair-code` and `threadlane hub join`; see below.
+This computer is your primary: one Threadlane service runs every space on it,
+and the `threadlane` command reaches them with no pairing. Then open
+Threadlane from `~/Applications` (macOS) or run `threadlane-desktop`. Other
+computers join as apps with `threadlane space invite` and `threadlane space
+join`, or as workers with `threadlane worker invite` and `threadlane worker
+join`; see below.
 
 ## Reference
 
@@ -174,17 +179,33 @@ components can verify the package before replacing anything.
 ## Run a hub
 
 ```sh
-cargo run -p threadlane-hub -- --data-dir ~/threadlane/work run
+threadlane space new work        # and as many more as you like: personal, …
+threadlane hub start             # or `threadlane hub run` in the foreground
+threadlane hub status            # the service and each space
+threadlane hub install           # start it at login (launchd or systemd)
+threadlane hub stop
 ```
 
-The data directory defaults to `$THREADLANE_HUB_DIR`, then
-`./.threadlane-dev/hub`. It holds `hub.db`, the socket `hub.sock`, the hub's
-iroh key `hub.key` (created on first start, readable only by you), and
-`lanes/` (one working directory per lane). The hub serves its socket, runs
-your messages through the selected CLI (`claude`, `codex`, `agy`, or `opencode`), and stops on Ctrl-C.
-A run uses the first of its agent's backends (by default Claude, then Codex)
-that is installed, logged in, and on an account not at its usage limit.
-`threadlane-hub --data-dir DIR check` checks the database and exits.
+One service per computer runs every space, in one process with one log
+(`service.log`) and one pool of run slots shared by all of them. Its home is
+`$THREADLANE_HOME`, else `~/Library/Application Support/Threadlane` on macOS
+and `$XDG_DATA_HOME/threadlane` or `~/.local/share/threadlane` elsewhere. It
+holds `threadlane.toml` (settings for the whole computer), `spaces.toml` (the
+list of spaces) and `spaces/<id>/`, one folder per space with its `hub.db`,
+the socket `hub.sock`, its iroh key `hub.key` (readable only by you),
+`space.toml` (the space's own settings, which override the computer's) and
+`lanes/`. A space made while the service runs starts within seconds. Each
+space runs your messages through the selected CLI (`claude`, `codex`, `agy`,
+or `opencode`), using the first of its agent's backends (by default Claude,
+then Codex) that is installed, logged in, and not at its usage limit.
+`threadlane hub check` checks each database while the service is stopped.
+
+A hub folder from an older release becomes a space with `threadlane space
+adopt DIR` (it stays where it is). `threadlane-hub --data-dir DIR run` still
+works for scripts and runs that one folder alone. To move a space from
+another computer onto this one, run `threadlane space export work` there
+(with Threadlane stopped) and `threadlane space import work.tlspace` here;
+the archive holds the space's key, so delete it once it is imported.
 
 Set a machine’s shared task limit in **Machines → Run slots**, or run
 `threadlane at-once <machine-id> <slots>`. Agents can keep creating tasks while
@@ -252,22 +273,20 @@ says "the disk is full" first, apart from other setup errors.
 
 ```sh
 cargo install --path crates/threadlane-client   # or: cargo run -p threadlane-client --
-threadlane hub add work ~/threadlane/work        # pair by data directory or socket
 threadlane status
-threadlane send "What changed in the build yesterday?"
+threadlane send -s work "What changed in the build yesterday?"
 threadlane feed --follow
 ```
 
-From another computer on the same network, pair over iroh instead. A new hub
-prints a join code on start while no client is paired; a paired client gets
-more with `threadlane pair-code`. A code works once, for ten minutes, and the
-new client makes a key of its own for that hub alone:
+On the primary, every space of the service is reachable at once. From another
+computer on the same network, pair over iroh. A code works once, for ten
+minutes, and the new client makes a key of its own for each space:
 
 ```sh
-threadlane hub join work tl1-…          # the code the hub printed
-threadlane pair-code                     # a code for the next client
-threadlane clients                       # the keys the hub has admitted
-threadlane revoke client-2               # cut one off at once
+threadlane space invite -s work -s personal   # on the primary: one tl2- code for both
+threadlane space join tl2-…                   # on the other computer
+threadlane space clients -s work              # the keys a space has admitted
+threadlane space revoke -s work client-2      # cut one off at once
 ```
 
 Every other command works the same over either pairing; over iroh, `feed
@@ -487,17 +506,23 @@ sets how long an account waits when the backend did not say.
 
 ## Add a worker machine
 
-Open **Machines → Add worker** to share a worker across projects. To dedicate it to one project, expand **Limit to one project** in the worker setup. On the other Mac or Linux computer, with the matching Threadlane build already installed, copy the displayed command, for example:
+Open **Machines → Add worker** to share a worker across projects. To dedicate it to one project, expand **Limit to one project** in the worker setup. From the command line:
 
 ```sh
-threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-join
+threadlane worker invite -s work -s personal          # on the primary: one tlw2- code
+threadlane worker invite -s work -p web --guest       # someone else's computer: one project only
+threadlane worker join tlw2-…                         # on the worker computer
+threadlane hub start                                  # the worker's service serves every space it joined
+threadlane worker leave <id>                          # stop working for one (ids in `threadlane hub status`)
 ```
 
-Paste the one-time worker code at the prompt. The worker appears in the same space and uses its own local coding-CLI logins; the code does not grant desktop access. A code lasts ten minutes. Making a new code for the same enrollment scope replaces the previous code, not workers already enrolled. Use a different worker data directory for each enrollment. To reconnect without a new code:
-
-```sh
-threadlane-hub --data-dir ~/.local/share/threadlane/worker worker-run
-```
+A computer is either the primary (it has spaces) or a worker (it joined
+spaces); the commands refuse to mix the two. The worker appears in each space
+and uses its own local coding-CLI logins; the code does not grant desktop
+access. A guest worker is only ever admitted for one project and is marked
+guest. A code lasts ten minutes. A worker set up with an older release (`threadlane-hub
+--data-dir DIR worker-join`) moves into the service with `threadlane worker
+adopt DIR`. The run slots of every space the worker serves come from one pool.
 
 Both computers need to reach each other on the private network. New tasks in unpinned projects go to the first eligible machine to claim them: the hub or a worker pooled for the space. A pooled worker needs a compatible, logged-in coding CLI, a free run slot, and a GitHub CLI login for repository-backed tasks. It uses its own Git and SSH credentials; repository-specific access is verified by checkout, not by enrollment. Lead conversations stay on the hub. Explicit project pins stay in effect, and previously assigned work and reviews stay on their original hosts. Disconnecting or removing a worker does not move its unshipped worktrees. To remove an app-paired worker, use Machines.
 
@@ -532,10 +557,14 @@ Start a hub and pair the app's client directory with it, as for the
 command-line client, then open the app with that directory:
 
 ```sh
-cargo run -p threadlane-hub -- --data-dir ~/threadlane/work run
-threadlane hub add work ~/threadlane/work         # or: threadlane hub join work <code>
+cargo run -p threadlane-client -- space new work
+cargo run -p threadlane-client -- hub run         # leave it running
+threadlane hub add work ~/.local/share/threadlane/spaces/<id>   # or: threadlane space join <code>
 open --env THREADLANE_CLIENT_DIR="$HOME/.config/threadlane" target/Threadlane.app
 ```
+
+A space the app makes is registered with the service and started by it; the
+app restarts the service when it is on an older build.
 
 Without `--env`, the app uses the same default client directory as
 `threadlane`. `THREADLANE_DESKTOP_OPEN` opens a screen at start: `home`,

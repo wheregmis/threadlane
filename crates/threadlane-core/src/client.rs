@@ -49,6 +49,10 @@ pub struct HubInfo {
     /// The hub's process id, so the app that started it can restart it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// The space's stable id, kept when it is renamed or moved. `None` from
+    /// a hub older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_uid: Option<String>,
 }
 
 /// A release version and the commit it was built from.
@@ -758,8 +762,13 @@ pub enum DecisionReply {
 pub enum PairingRequest {
     /// A new one-time join code for a client, valid for a few minutes.
     IssueJoinCode,
-    /// A distinct, worker-only invite for this project's task queue.
-    IssueWorkerCode { project: ProjectId },
+    /// A distinct, worker-only invite for this project's task queue. A guest
+    /// worker is someone else's computer: it may only ever join one project.
+    IssueWorkerCode {
+        project: ProjectId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guest: bool,
+    },
     /// Invite a worker which can run tasks in any unpinned project in this space.
     IssueSpaceWorkerCode,
     /// Remove an app-enrolled worker from the project and revoke its key.

@@ -390,3 +390,71 @@ async fn a_pause_covers_one_space_and_only_paired_workers() {
         );
     }
 }
+
+/// A runner sharing task slots with other spaces' runners asks for leads
+/// first, so a message to a lead never waits for a slot
+/// (docs/one-hub-per-machine.md §2.7).
+#[tokio::test]
+async fn lead_work_grants_lead_lanes_only() {
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let general = hub.general().await.id;
+    let agent = engineer(&hub, &[general]).await;
+    let task = queue(&hub, general, agent, "a task").await;
+    assert_eq!(
+        hub.link.request_lead_work().await.unwrap(),
+        None,
+        "only a task is ready"
+    );
+    hub.send("m-1", "hello").await;
+    let lead = hub
+        .link
+        .request_lead_work()
+        .await
+        .unwrap()
+        .expect("the lead");
+    assert_eq!(lead.lane_id, hub.general().await.lead_lane_id);
+    assert_eq!(hub.link.request_lead_work().await.unwrap(), None);
+    let granted = hub.link.request_work().await.unwrap().expect("the task");
+    assert_eq!(granted.lane_id, task.lane_id);
+}
+
+#[tokio::test]
+async fn a_guest_worker_is_invited_for_one_project_and_kept_as_a_guest() {
+    let hub = TestHub::start().await;
+    let now = hub.clock.now();
+    let expires = now + Duration::from_secs(60);
+    assert!(
+        hub.db
+            .issue_worker_enrollment_as(None, MachineTrust::Guest, "guest-space", expires, now)
+            .await
+            .is_err(),
+        "a guest may not join the whole space"
+    );
+
+    let general = hub.general().await.id;
+    hub.db
+        .issue_worker_enrollment_as(Some(general), MachineTrust::Guest, "guest", expires, now)
+        .await
+        .unwrap();
+    hub.db
+        .redeem_worker_invite("guest", "runner:guest", now)
+        .await
+        .unwrap();
+    let guest = hub
+        .db
+        .machine_by_endpoint("runner:guest")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(guest.trust, MachineTrust::Guest);
+    assert_eq!(
+        hub.db.project_worker(general).await.unwrap(),
+        Some(guest.id)
+    );
+    assert!(!hub.db.is_space_worker(guest.id).await.unwrap());
+
+    let (trusted, _) = paired_worker(&hub, "trusted", None).await;
+    let trusted = hub.db.machine(trusted).await.unwrap().unwrap();
+    assert_eq!(trusted.trust, MachineTrust::Trusted);
+}

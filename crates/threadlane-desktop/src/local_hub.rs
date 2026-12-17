@@ -1,19 +1,24 @@
 //! Hubs of the spaces this app created. A space made here is a folder under
-//! the client's `spaces/`; the app starts a hub in it, so a new space works
-//! at once and comes back after a restart of the computer.
+//! the client's `spaces/`; the app registers it with this computer's one
+//! Threadlane service and starts the service, so a new space works at once
+//! and comes back after a restart of the computer
+//! (docs/one-hub-per-machine.md §8 phase 4).
 //!
-//! The app keeps those hubs on its own build: it launches the hub bundled
-//! with it, and on start restarts a hub it launched that runs an older build.
+//! The app keeps the service on its own build: it launches the hub program
+//! bundled with it, and on start restarts a service, or a hub of the older
+//! one-hub-per-space kind that it launched, that runs an older build. Such
+//! an older hub moves into the service when it is restarted.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use threadlane_client::{PairedHub, Reach};
 use threadlane_core::client::HubBuild;
+use threadlane_hub::cli::{start_service, stop_service};
+use threadlane_hub::service::{Home, running_service, serve_folder};
 use threadlane_updater::cli;
 
 const HUB: &str = "threadlane-hub";
@@ -89,6 +94,15 @@ pub(crate) fn plan(name: &str, app: &HubBuild, hub: Option<&HubBuild>, ours: boo
 /// holding the folder's lock is asked instead.
 pub(crate) fn ours(root: &Path, socket: &Path, reported: Option<u32>) -> Option<u32> {
     let data_dir = socket.parent().filter(|dir| owned(root, dir))?;
+    // The service serves every space of this computer: the app restarts it.
+    if let Some(pid) = reported
+        && service_home()
+            .ok()
+            .and_then(|home| running_service(&home).ok().flatten())
+            == Some(pid)
+    {
+        return Some(pid);
+    }
     let pid = reported.or_else(|| {
         let output = Command::new("lsof")
             .arg("-t")
@@ -379,37 +393,34 @@ pub(crate) fn cli_notice(
 /// so it keeps working after the window closes. Returns once it is spawned,
 /// not once it listens.
 pub(crate) fn start(root: &Path, data_dir: &Path, name: &str) -> Result<(), String> {
+    let home = service_home()?;
+    serve_folder(&home, data_dir, name).map_err(|error| format!("{error:#}"))?;
+    ensure_service(root, &home)
+}
+
+/// This computer's Threadlane home, where the service keeps its registry.
+fn service_home() -> Result<Home, String> {
+    Home::from_env().map_err(|error| format!("{error:#}"))
+}
+
+/// Starts the service of `home` on the hub program beside this app, unless
+/// it runs already. It picks up a newly registered space within seconds.
+fn ensure_service(root: &Path, home: &Home) -> Result<(), String> {
     let program = program(root)?;
-    let text = |error: std::io::Error| error.to_string();
-    fs::create_dir_all(data_dir).map_err(text)?;
-    let config = data_dir.join("hub.toml");
-    if !config.exists() {
-        fs::write(&config, format!("[space]\nname = {name:?}\n")).map_err(text)?;
-    }
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join("hub.log"))
-        .map_err(text)?;
+    let program = program
+        .to_str()
+        .ok_or_else(|| format!("{} is not a usable path", program.display()))?
+        .to_owned();
     // Through a login shell: an app opened from the Dock has a bare PATH, and
-    // the hub must find claude, codex, git and gh as your terminal does.
+    // the service must find claude, codex, git and gh as your terminal does.
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-    Command::new(shell)
-        .args(["-lc", "exec \"$0\" \"$@\""])
-        .arg(program)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("run")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(text)?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .map_err(text)
-        .map(|mut child| {
-            // Reaped, so a hub that exits leaves no zombie that looks alive.
-            std::thread::spawn(move || child.wait());
-        })
+    start_service(
+        home,
+        Path::new(&shell),
+        &["-lc", "exec \"$0\" \"$@\"", &program, "service"],
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:#}"))
 }
 
 /// Stops the hub with process id `pid` as Ctrl-C does, so its runs stop
@@ -421,6 +432,7 @@ pub(crate) fn restart(root: &Path, socket: &Path, name: &str, pid: u32) -> Resul
     // stopped, nor restart it on the build it already runs every launch.
     let program = program(root)?;
     replaceable(&app_build(), built(&program).as_ref())?;
+    let home = service_home()?;
     let kill = |signal: &str| {
         Command::new("kill")
             .args([signal, &pid.to_string()])
@@ -428,18 +440,24 @@ pub(crate) fn restart(root: &Path, socket: &Path, name: &str, pid: u32) -> Resul
             .status()
             .is_ok_and(|status| status.success())
     };
-    if !kill("-INT") {
-        return Err("could not ask it to stop".to_owned());
-    }
-    let asked = Instant::now();
-    while kill("-0") {
-        if asked.elapsed() > STOP_WITHIN {
-            return Err(format!(
-                "it did not stop within {} s and is still running",
-                STOP_WITHIN.as_secs()
-            ));
+    if running_service(&home).map_err(|error| format!("{error:#}"))? == Some(pid) {
+        stop_service(&home).map_err(|error| format!("{error:#}"))?;
+    } else if kill("-0") {
+        // A hub of the older kind, alone in its folder; or the service,
+        // already restarted for another space, is gone and needs nothing.
+        if !kill("-INT") {
+            return Err("could not ask it to stop".to_owned());
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let asked = Instant::now();
+        while kill("-0") {
+            if asked.elapsed() > STOP_WITHIN {
+                return Err(format!(
+                    "it did not stop within {} s and is still running",
+                    STOP_WITHIN.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
     start(root, data_dir, name)?;
     for _ in 0..50 {
@@ -450,7 +468,9 @@ pub(crate) fn restart(root: &Path, socket: &Path, name: &str, pid: u32) -> Resul
     }
     Err(format!(
         "it was started again but is not answering; see {}",
-        data_dir.join("hub.log").display()
+        home.root()
+            .join(threadlane_hub::cli::SERVICE_LOG_FILE)
+            .display()
     ))
 }
 
