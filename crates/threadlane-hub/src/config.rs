@@ -17,6 +17,30 @@ use crate::settings::HubSettings;
 
 /// Name of the configuration file inside the data directory.
 pub const CONFIG_FILE: &str = "hub.toml";
+/// The machine configuration in the service's home: the machine-level tables
+/// of `hub.toml`, shared by every space on this computer.
+pub const MACHINE_CONFIG_FILE: &str = "threadlane.toml";
+/// A space's own configuration in its directory: the space-level tables of
+/// `hub.toml`, plus the overrides a space may keep for itself.
+pub const SPACE_CONFIG_FILE: &str = "space.toml";
+/// The tables `threadlane.toml` may hold.
+const MACHINE_TABLES: &[&str] = &["runner", "backends", "iroh", "log", "power", "github"];
+/// The tables `space.toml` may hold.
+const SPACE_TABLES: &[&str] = &[
+    "space",
+    "timing",
+    "runs",
+    "remote_workers",
+    "iroh",
+    "backends",
+];
+/// The keys of `[iroh]` that belong to the machine.
+const MACHINE_IROH_KEYS: &[&str] = &["enabled", "local_discovery"];
+/// The keys of `[iroh]` a space keeps: each space has its own endpoint.
+const SPACE_IROH_KEYS: &[&str] = &["bind"];
+/// The keys of a `[backends.*]` table a space may override: its own login
+/// and model. The program stays the machine's.
+const SPACE_BACKEND_KEYS: &[&str] = &["config_dir", "home", "model"];
 /// Name of the database file inside the data directory.
 pub const DATABASE_FILE: &str = "hub.db";
 /// Name of the lock file that keeps a second process off the database.
@@ -443,6 +467,57 @@ impl HubConfig {
         }
     }
 
+    /// Reads a space's configuration inside a service: `hub.toml` in
+    /// `space_dir` if it is still there, then `threadlane.toml` at
+    /// `machine_file`, then `space.toml` in `space_dir`. A key set by a
+    /// later file wins over the same key in an earlier one, so an old
+    /// `hub.toml` keeps working and its machine-level keys apply only where
+    /// `threadlane.toml` doesn't set them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a file cannot be read or parsed, `threadlane.toml` holds a
+    /// space-level table, `space.toml` holds a machine-level one, or the
+    /// result is invalid.
+    pub fn load_layered(machine_file: &Path, space_dir: &Path) -> anyhow::Result<Self> {
+        let mut merged = read_table(&space_dir.join(CONFIG_FILE))?.unwrap_or_default();
+        if let Some(machine) = read_table(machine_file)? {
+            check_machine_table(&machine)
+                .with_context(|| format!("in {}", machine_file.display()))?;
+            merge_tables(&mut merged, machine);
+        }
+        let space_file = space_dir.join(SPACE_CONFIG_FILE);
+        if let Some(space) = read_table(&space_file)? {
+            check_space_table(&space).with_context(|| format!("in {}", space_file.display()))?;
+            merge_tables(&mut merged, space);
+        }
+        let config: Self = toml::Value::Table(merged)
+            .try_into()
+            .with_context(|| format!("invalid configuration for {}", space_dir.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("in the configuration for {}", space_dir.display()))?;
+        Ok(config)
+    }
+
+    /// Reads the machine configuration alone, for what the service needs
+    /// before any space opens: its log and power settings.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read or parsed or holds a space-level table.
+    pub fn load_machine(machine_file: &Path) -> anyhow::Result<Self> {
+        let Some(machine) = read_table(machine_file)? else {
+            return Ok(Self::default());
+        };
+        check_machine_table(&machine).with_context(|| format!("in {}", machine_file.display()))?;
+        let config: Self = toml::Value::Table(machine)
+            .try_into()
+            .with_context(|| format!("invalid configuration in {}", machine_file.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         let timing = &self.timing;
         anyhow::ensure!(
@@ -621,6 +696,139 @@ impl HubConfig {
     }
 }
 
+/// Reads a TOML file as a table, or `None` if there is no file.
+pub(crate) fn read_table(path: &Path) -> anyhow::Result<Option<toml::Table>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .parse::<toml::Table>()
+            .map(Some)
+            .with_context(|| format!("invalid TOML in {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Copies `over` onto `base`: tables merge key by key, anything else replaces.
+pub(crate) fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(over)) => merge_tables(base, over),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn check_machine_table(table: &toml::Table) -> anyhow::Result<()> {
+    for (key, value) in table {
+        anyhow::ensure!(
+            MACHINE_TABLES.contains(&key.as_str()),
+            "[{key}] belongs to a space: put it in that space's {SPACE_CONFIG_FILE}"
+        );
+        if key == "iroh" {
+            for iroh_key in value.as_table().into_iter().flat_map(toml::Table::keys) {
+                anyhow::ensure!(
+                    MACHINE_IROH_KEYS.contains(&iroh_key.as_str()),
+                    "iroh.{iroh_key} belongs to a space: each space has its own endpoint, so put it in that space's {SPACE_CONFIG_FILE}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_space_table(table: &toml::Table) -> anyhow::Result<()> {
+    for (key, value) in table {
+        anyhow::ensure!(
+            SPACE_TABLES.contains(&key.as_str()),
+            "[{key}] belongs to the machine: put it in {MACHINE_CONFIG_FILE}"
+        );
+        if key == "iroh" {
+            for iroh_key in value.as_table().into_iter().flat_map(toml::Table::keys) {
+                anyhow::ensure!(
+                    SPACE_IROH_KEYS.contains(&iroh_key.as_str()),
+                    "iroh.{iroh_key} belongs to the machine: put it in {MACHINE_CONFIG_FILE}"
+                );
+            }
+        }
+        if key == "backends" {
+            for (backend, keys) in value.as_table().into_iter().flatten() {
+                for backend_key in keys.as_table().into_iter().flat_map(toml::Table::keys) {
+                    anyhow::ensure!(
+                        SPACE_BACKEND_KEYS.contains(&backend_key.as_str()),
+                        "backends.{backend}.{backend_key} belongs to the machine: put it in {MACHINE_CONFIG_FILE}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Splits an old `hub.toml` into what goes in `space.toml` and what belongs
+/// to the machine, for adopting a hub directory into a service.
+pub(crate) fn split_legacy(table: toml::Table) -> (toml::Table, toml::Table) {
+    let mut space = toml::Table::new();
+    let mut machine = toml::Table::new();
+    for (key, value) in table {
+        match (key.as_str(), value) {
+            ("iroh" | "backends", toml::Value::Table(inner)) => {
+                let (space_part, machine_part) = split_nested(&key, inner);
+                if !space_part.is_empty() {
+                    space.insert(key.clone(), toml::Value::Table(space_part));
+                }
+                if !machine_part.is_empty() {
+                    machine.insert(key, toml::Value::Table(machine_part));
+                }
+            }
+            (name, value) if MACHINE_TABLES.contains(&name) => {
+                machine.insert(key, value);
+            }
+            (_, value) => {
+                space.insert(key, value);
+            }
+        }
+    }
+    (space, machine)
+}
+
+fn split_nested(key: &str, inner: toml::Table) -> (toml::Table, toml::Table) {
+    let mut space = toml::Table::new();
+    let mut machine = toml::Table::new();
+    if key == "iroh" {
+        for (name, value) in inner {
+            if SPACE_IROH_KEYS.contains(&name.as_str()) {
+                space.insert(name, value);
+            } else {
+                machine.insert(name, value);
+            }
+        }
+        return (space, machine);
+    }
+    for (backend, value) in inner {
+        let toml::Value::Table(keys) = value else {
+            machine.insert(backend, value);
+            continue;
+        };
+        let (mut own, mut shared) = (toml::Table::new(), toml::Table::new());
+        for (name, value) in keys {
+            if SPACE_BACKEND_KEYS.contains(&name.as_str()) {
+                own.insert(name, value);
+            } else {
+                shared.insert(name, value);
+            }
+        }
+        if !own.is_empty() {
+            space.insert(backend.clone(), toml::Value::Table(own));
+        }
+        if !shared.is_empty() {
+            machine.insert(backend, toml::Value::Table(shared));
+        }
+    }
+    (space, machine)
+}
+
 /// Paths inside one hub's data directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDir {
@@ -694,6 +902,124 @@ impl DataDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(dir: &Path, name: &str, text: &str) {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn a_hub_toml_alone_loads_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            CONFIG_FILE,
+            "[space]\nname = \"Work\"\n[runner]\nmax_parallel = 3\n[iroh]\nbind = \"127.0.0.1:7000\"",
+        );
+        let layered =
+            HubConfig::load_layered(&dir.path().join(MACHINE_CONFIG_FILE), dir.path()).unwrap();
+        assert_eq!(layered, HubConfig::load(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn the_machine_config_wins_over_an_old_hub_toml_and_the_space_config_over_both() {
+        let home = tempfile::tempdir().unwrap();
+        let space = tempfile::tempdir().unwrap();
+        write(
+            space.path(),
+            CONFIG_FILE,
+            "[space]\nname = \"Old\"\n[runner]\nmax_parallel = 3\ndebounce_secs = 1\n\
+             [backends.claude]\nprogram = \"/old/claude\"\nmodel = \"old-model\"",
+        );
+        write(
+            home.path(),
+            MACHINE_CONFIG_FILE,
+            "[runner]\nmax_parallel = 5\n[backends.claude]\nprogram = \"/machine/claude\"\nmodel = \"machine-model\"",
+        );
+        write(
+            space.path(),
+            SPACE_CONFIG_FILE,
+            "[space]\nname = \"Work\"\n[backends.claude]\nmodel = \"space-model\"\nconfig_dir = \"/work/claude\"",
+        );
+        let config =
+            HubConfig::load_layered(&home.path().join(MACHINE_CONFIG_FILE), space.path()).unwrap();
+        assert_eq!(config.space.name, "Work");
+        assert_eq!(config.runner.max_parallel, 5, "the machine's");
+        assert_eq!(config.runner.debounce_secs, 1, "the machine doesn't set it");
+        assert_eq!(config.backends.claude.program, Path::new("/machine/claude"));
+        assert_eq!(config.backends.claude.model.as_deref(), Some("space-model"));
+        assert_eq!(
+            config.backends.claude.config_dir.as_deref(),
+            Some(Path::new("/work/claude"))
+        );
+    }
+
+    #[test]
+    fn each_file_keeps_to_its_own_tables() {
+        let home = tempfile::tempdir().unwrap();
+        let space = tempfile::tempdir().unwrap();
+        let machine_file = home.path().join(MACHINE_CONFIG_FILE);
+        for (text, expected) in [
+            ("[space]\nname = \"Work\"", "[space] belongs to a space"),
+            (
+                "[iroh]\nbind = \"127.0.0.1:7000\"",
+                "iroh.bind belongs to a space",
+            ),
+        ] {
+            write(home.path(), MACHINE_CONFIG_FILE, text);
+            let error = format!(
+                "{:#}",
+                HubConfig::load_layered(&machine_file, space.path()).unwrap_err()
+            );
+            assert!(error.contains(expected), "{error}");
+        }
+        std::fs::remove_file(&machine_file).unwrap();
+        for (text, expected) in [
+            (
+                "[runner]\nmax_parallel = 4",
+                "[runner] belongs to the machine",
+            ),
+            (
+                "[iroh]\nenabled = false",
+                "iroh.enabled belongs to the machine",
+            ),
+            (
+                "[backends.codex]\nprogram = \"/x/codex\"",
+                "backends.codex.program belongs to the machine",
+            ),
+        ] {
+            write(space.path(), SPACE_CONFIG_FILE, text);
+            let error = format!(
+                "{:#}",
+                HubConfig::load_layered(&machine_file, space.path()).unwrap_err()
+            );
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_old_hub_toml_splits_into_space_and_machine_parts() {
+        let table: toml::Table = "[space]\nname = \"Work\"\n[timing]\npoll_secs = 2\n\
+             [runner]\nmax_parallel = 3\n[iroh]\nenabled = true\nbind = \"127.0.0.1:7000\"\n\
+             [backends.codex]\nprogram = \"/x/codex\"\nhome = \"/work/codex\""
+            .parse()
+            .unwrap();
+        let (space, machine) = split_legacy(table);
+        let space_keys: Vec<_> = space.keys().map(String::as_str).collect();
+        let machine_keys: Vec<_> = machine.keys().map(String::as_str).collect();
+        assert_eq!(space_keys, ["backends", "iroh", "space", "timing"]);
+        assert_eq!(machine_keys, ["backends", "iroh", "runner"]);
+        assert_eq!(space["iroh"].as_table().unwrap().len(), 1);
+        assert_eq!(
+            space["backends"]["codex"]["home"].as_str(),
+            Some("/work/codex")
+        );
+        assert_eq!(
+            machine["backends"]["codex"]["program"].as_str(),
+            Some("/x/codex")
+        );
+        check_space_table(&space).unwrap();
+        check_machine_table(&machine).unwrap();
+    }
 
     #[test]
     fn empty_config_uses_plan_defaults() {

@@ -37,6 +37,7 @@ mod publish;
 pub mod remote_runner;
 mod review;
 mod review_notes;
+pub mod service;
 mod settings;
 mod skill_import;
 mod space_lead;
@@ -69,6 +70,7 @@ pub use crate::handler::CLIENT_SOURCE;
 pub use crate::memory::{MEMORY_CREATE, MEMORY_DELETE, MEMORY_EDIT, MEMORY_RENAME, MEMORY_VIEW};
 pub use crate::node::Hub;
 pub use crate::pairing::JOIN_CODE_TTL;
+pub use crate::service::Service;
 pub use crate::settings::HubSettings;
 pub use crate::space_lead::{ASK_PROJECT_LEAD, PROJECT_LEAD_SOURCE, SPACE_LEAD_SOURCE};
 pub use crate::timers::{

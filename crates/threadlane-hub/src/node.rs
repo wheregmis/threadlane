@@ -77,11 +77,12 @@ impl Hub {
         anyhow::ensure!(problems.is_empty(), "integrity check failed: {problems:?}");
         let space = self.db.space().await?;
         let projects = self.db.projects().await?;
+        let schema = self.db.schema_version().await?;
         tracing::info!(
             space = %space.name,
             ceiling = %space.mode_ceiling,
             projects = projects.len(),
-            schema = self.db.schema_version().await?,
+            schema,
             data_dir = %self.data_dir.root().display(),
             "hub database is healthy"
         );
@@ -187,7 +188,8 @@ impl Hub {
     /// Fails if the socket or the endpoint cannot be bound, the key cannot be
     /// read or created, or a role stops with an error.
     pub async fn run(&self, shutdown: impl Future<Output = ()> + Send) -> anyhow::Result<()> {
-        self.serve(shutdown, None).await
+        self.serve(shutdown, None, self.config.power.keep_awake)
+            .await
     }
 
     /// Runs the packaged hub and returns the new executable after an update.
@@ -213,17 +215,29 @@ impl Hub {
                 }
             },
             Some(updates),
+            self.config.power.keep_awake,
         )
         .await?;
         Ok(installed.borrow().clone())
+    }
+
+    /// Serves this space as one of the service's, which holds the machine's
+    /// keep-awake and its update channel for every space.
+    pub(crate) async fn serve_in_service(
+        &self,
+        shutdown: impl Future<Output = ()> + Send,
+        updates: Option<Arc<HubUpdates>>,
+    ) -> anyhow::Result<()> {
+        self.serve(shutdown, updates, false).await
     }
 
     async fn serve(
         &self,
         shutdown: impl Future<Output = ()> + Send,
         updates: Option<Arc<HubUpdates>>,
+        awake: bool,
     ) -> anyhow::Result<()> {
-        let _awake = self.config.power.keep_awake.then(keep_awake).flatten();
+        let _awake = awake.then(keep_awake).flatten();
         let mut core = self.core().await?;
         let iroh = &self.config.iroh;
         anyhow::ensure!(
@@ -354,7 +368,7 @@ async fn print_first_join_code(core: &HubCore) -> anyhow::Result<()> {
 
 /// Holds macOS's idle-sleep assertion while the returned child lives: it is
 /// killed when dropped, and `-w` ends it if the hub dies first.
-fn keep_awake() -> Option<tokio::process::Child> {
+pub(crate) fn keep_awake() -> Option<tokio::process::Child> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -366,7 +380,7 @@ fn keep_awake() -> Option<tokio::process::Child> {
         .ok()
 }
 
-async fn until_stopped(mut stopped: watch::Receiver<bool>) {
+pub(crate) async fn until_stopped(mut stopped: watch::Receiver<bool>) {
     // An error means the sender is gone, which also means stop.
     let _ = stopped.wait_for(|stop| *stop).await;
 }
