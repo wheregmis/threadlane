@@ -487,6 +487,50 @@ async fn a_nudge_triggers_a_claim() {
 }
 
 #[tokio::test]
+async fn idle_runners_sharing_slots_do_not_wake_each_other() {
+    // Two spaces of one service with nothing to do. Each one's claim takes a
+    // slot, finds no work and hands the slot back; that must not wake the
+    // other one to claim again, or the two spin forever (0.1.78).
+    let pool = threadlane_runner::SlotPool::new(2);
+    let quiet = |config: &mut threadlane_runner::RunnerConfig| {
+        config.poll = HOUR;
+        config.heartbeat = HOUR;
+    };
+    let work = Harness::with_config(quiet).sharing(&pool);
+    let personal = Harness::with_config(quiet).sharing(&pool);
+    let (stop_work, work_task) = work.spawn_run();
+    let (stop_personal, personal_task) = personal.spawn_run();
+    eventually("both first claims", || {
+        work.link.count(is_request_work) >= 1 && personal.link.count(is_request_work) >= 1
+    })
+    .await;
+    settle().await;
+    assert_eq!(
+        (
+            work.link.count(is_request_work),
+            personal.link.count(is_request_work)
+        ),
+        (1, 1),
+        "no claim without a reason"
+    );
+    assert_eq!(pool.free(), 2);
+
+    // A nudge to one still claims there, and only there.
+    work.link.nudge();
+    eventually("a claim after the nudge", || {
+        work.link.count(is_request_work) == 2
+    })
+    .await;
+    settle().await;
+    assert_eq!(personal.link.count(is_request_work), 1);
+
+    stop_work.send(()).expect("runner is running");
+    stop_personal.send(()).expect("runner is running");
+    work_task.await.expect("task").expect("run");
+    personal_task.await.expect("task").expect("run");
+}
+
+#[tokio::test]
 async fn the_poll_interval_triggers_a_claim_without_a_nudge() {
     let h = Harness::with_config(|config| config.heartbeat = HOUR);
     let (shutdown, task) = h.spawn_run();

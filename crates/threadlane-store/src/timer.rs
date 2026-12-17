@@ -20,6 +20,37 @@ use crate::row::{Cols, json_text, opt_raw, params};
 /// Why a watched routine's occurrence was skipped (#910).
 pub const PR_UNCHANGED: &str = "Checked, no change.";
 
+/// Why a routine's occurrence was skipped because nothing it looks at
+/// changed since its last handled run (T-0853).
+pub const INPUTS_UNCHANGED: &str = "Checked, nothing changed since the last handled run.";
+
+/// The inputs fingerprint a routine's last handled occurrence recorded, and
+/// when that occurrence fired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandledInputs {
+    pub fingerprint: String,
+    pub at: Timestamp,
+}
+
+/// A routine occurrence the hub found unchanged (T-0853): its inputs
+/// fingerprint, the note it records (`note["fingerprint"]`), and how long
+/// since the last handled run it may still be skipped.
+#[derive(Debug, Clone, Copy)]
+pub struct QuietInputs<'a> {
+    pub fingerprint: &'a str,
+    pub note: &'a serde_json::Value,
+    pub max_age_ms: i64,
+}
+
+/// What a fired routine occurrence records of the hub's checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FireNotes<'a> {
+    /// The pull-request watch's read (#910).
+    pub pr_watch: Option<&'a serde_json::Value>,
+    /// The inputs fingerprint or why there is none (T-0853).
+    pub inputs: Option<&'a serde_json::Value>,
+}
+
 /// Why a routine occurrence records a receipt and wakes nothing.
 enum Skip<'a> {
     /// More than its grace late.
@@ -29,6 +60,9 @@ enum Skip<'a> {
         expected: &'a PrWatch,
         note: &'a serde_json::Value,
     },
+    /// Nothing the routine looks at changed since its last handled run,
+    /// which fired less than `max_age_ms` ago.
+    Quiet(QuietInputs<'a>),
 }
 
 /// Source name of `timer_fired` events.
@@ -243,6 +277,63 @@ impl HubDb {
         .await
     }
 
+    /// Like [`Self::skip_unchanged_routine`], for an ordinary routine whose
+    /// inputs fingerprint equals the one its last handled occurrence
+    /// recorded, less than `quiet.max_age_ms` ago (T-0853). `Ok(false)` when that no longer holds: the caller fires.
+    pub async fn skip_quiet_routine(
+        &self,
+        id: TimerId,
+        occurrence: Timestamp,
+        next: Timestamp,
+        now: Timestamp,
+        quiet: QuietInputs<'_>,
+    ) -> StoreResult<bool> {
+        self.skip_routine(id, occurrence, next, now, Skip::Quiet(quiet))
+            .await
+    }
+
+    /// The inputs fingerprint routine `id`'s last scheduled, non-skipped
+    /// occurrence recorded, if a run consumed it and committed.
+    pub async fn handled_routine_inputs(&self, id: TimerId) -> StoreResult<Option<HandledInputs>> {
+        let conn = self.db.reader()?;
+        handled_inputs_in(&conn, id).await
+    }
+
+    /// What a routine's lead would look at in the hub itself (T-0853): every
+    /// task of its project with its status, the project's pending
+    /// decisions, and the newest event on the routine's lane that is not a
+    /// routine occurrence. The hub adds GitHub's side and hashes the lot.
+    pub async fn routine_inputs(&self, timer: &Timer) -> StoreResult<serde_json::Value> {
+        let conn = self.db.reader()?;
+        let tasks = query_all(
+            &conn,
+            "SELECT id, status, COALESCE(waiting_reason, '') FROM tasks
+              WHERE project_id = ?1 ORDER BY id",
+            params![timer.project_id.get()],
+            |row| {
+                let c = Cols(row);
+                Ok(json!([c.i64(0)?, c.text(1)?, c.text(2)?]))
+            },
+        )
+        .await?;
+        let decisions = query_all(
+            &conn,
+            "SELECT id FROM decisions WHERE project_id = ?1 AND status = 'pending' ORDER BY id",
+            params![timer.project_id.get()],
+            |row| Cols(row).i64(0),
+        )
+        .await?;
+        let event = query_one(
+            &conn,
+            "SELECT MAX(id) FROM events
+              WHERE lane_id = ?1 AND NOT (source = ?2 AND kind = 'timer_fired')",
+            params![timer.lane_id.get(), TIMER_SOURCE],
+            |row| Cols(row).opt_i64(0),
+        )
+        .await?;
+        Ok(json!({"tasks": tasks, "decisions": decisions, "last_event": event}))
+    }
+
     async fn skip_routine(
         &self,
         id: TimerId,
@@ -264,6 +355,7 @@ impl HubDb {
         let still = match &skip {
             Skip::Late => timer.skips_late_at(now),
             Skip::Unchanged { expected, .. } => timer.watch_pr.as_deref() == Some(*expected),
+            Skip::Quiet(_) => timer.watch_pr.is_none(),
         };
         if timer.due_at != occurrence || timer.status != TimerStatus::Active || !still {
             return Err(StoreError::Conflict(format!(
@@ -275,6 +367,18 @@ impl HubDb {
             if snapshot.is_none()
                 || handled_pr_snapshot_in(conn, id, expected).await?.as_deref() != snapshot
             {
+                tx.commit().await?;
+                return Ok(false);
+            }
+        }
+        if let Skip::Quiet(quiet) = &skip {
+            let handled = handled_inputs_in(conn, id).await?;
+            let fresh = handled.is_some_and(|handled| {
+                handled.fingerprint == quiet.fingerprint
+                    && quiet.note["fingerprint"].as_str() == Some(quiet.fingerprint)
+                    && now.as_millis() - handled.at.as_millis() < quiet.max_age_ms
+            });
+            if !fresh {
                 tx.commit().await?;
                 return Ok(false);
             }
@@ -303,6 +407,10 @@ impl HubDb {
             Skip::Unchanged { note, .. } => {
                 payload["pr_watch"] = note.clone();
                 PR_UNCHANGED.to_owned()
+            }
+            Skip::Quiet(quiet) => {
+                payload["inputs"] = quiet.note.clone();
+                INPUTS_UNCHANGED.to_owned()
             }
         };
         let receipt = insert_event_with_skip_in(
@@ -562,6 +670,33 @@ async fn handled_pr_snapshot_in(
     })
 }
 
+// Like `handled_pr_snapshot_in`, for the inputs fingerprint (T-0853).
+async fn handled_inputs_in(conn: &Connection, id: TimerId) -> StoreResult<Option<HandledInputs>> {
+    let last = query_opt(
+        conn,
+        "SELECT json_extract(e.payload, '$.inputs.fingerprint'), e.received_at,
+                (SELECT r.status FROM run_events re JOIN runs r ON r.id = re.run_id
+                  WHERE re.event_id = e.id ORDER BY r.id DESC LIMIT 1)
+           FROM events e
+          WHERE e.source = ?1 AND e.kind = 'timer_fired' AND e.status <> 'skipped'
+            AND json_extract(e.payload, '$.timer_id') = ?2
+            AND json_extract(e.payload, '$.manual') IS NULL
+          ORDER BY e.id DESC LIMIT 1",
+        params![TIMER_SOURCE, id.get()],
+        |row| {
+            let c = Cols(row);
+            Ok((c.opt_text(0)?, c.ts(1)?, c.opt_text(2)?))
+        },
+    )
+    .await?;
+    Ok(match last {
+        Some((Some(fingerprint), at, Some(status))) if status == "committed" => {
+            Some(HandledInputs { fingerprint, at })
+        }
+        _ => None,
+    })
+}
+
 impl HubDb {
     /// Fire only if the scheduler's captured watch still matches. Include
     /// the result before committing the event and advancing the timer.
@@ -572,10 +707,17 @@ impl HubDb {
         next_due_at: Option<Timestamp>,
         now: Timestamp,
         expected: Option<&PrWatch>,
-        note: Option<&serde_json::Value>,
+        notes: FireNotes<'_>,
     ) -> StoreResult<Inserted> {
-        self.fire_impl(id, occurrence, next_due_at, now, Some((expected, note)))
-            .await
+        self.fire_impl(
+            id,
+            occurrence,
+            next_due_at,
+            now,
+            Some((expected, notes.pr_watch)),
+            notes.inputs,
+        )
+        .await
     }
 
     async fn fire_impl(
@@ -585,6 +727,7 @@ impl HubDb {
         next_due_at: Option<Timestamp>,
         now: Timestamp,
         watch: Option<(Option<&PrWatch>, Option<&serde_json::Value>)>,
+        inputs: Option<&serde_json::Value>,
     ) -> StoreResult<Inserted> {
         let source_event_id = occurrence_id(id, occurrence);
         let tx = self.db.begin().await?;
@@ -695,6 +838,9 @@ impl HubDb {
         if let Some((_, Some(note))) = watch {
             payload["pr_watch"] = note.clone();
         }
+        if let Some(inputs) = inputs {
+            payload["inputs"] = inputs.clone();
+        }
         if timer.category == TimerCategory::FollowUp
             && let Some(ask) = query_one(
                 conn,
@@ -773,7 +919,8 @@ impl TimerStore for HubDb {
         next_due_at: Option<Timestamp>,
         now: Timestamp,
     ) -> StoreResult<Inserted> {
-        self.fire_impl(id, occurrence, next_due_at, now, None).await
+        self.fire_impl(id, occurrence, next_due_at, now, None, None)
+            .await
     }
 
     async fn cancel_timer(&self, id: TimerId) -> StoreResult<()> {

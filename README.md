@@ -28,7 +28,7 @@ You message a project's **lead** agent in plain words. A **hub** queues the work
 
 ## Why Threadlane
 
-- **Your hardware, your logins.** Runners use the `claude`, `codex`, `agy` and `opencode` you already have, on your accounts. When one account hits its usage limit, work falls back to the next backend or waits and tells you when.
+- **Your hardware, your logins.** Runners use the `claude`, `codex`, `agy` and `opencode2` you already have, on your accounts. When one account hits its usage limit, work falls back to the next backend or waits and tells you when.
 - **A team, not a chat.** A lead plans and delegates to agents with roles (Engineer, Reviewer, Chief of Staff, …). You choose how much each may do on its own, from *Off* to *Autonomous*, under a ceiling per project.
 - **You approve what ships.** Agents can't push. Publishing a branch, opening a pull request, merging or releasing becomes a decision card you answer with one key.
 - **Real projects, many repositories.** A project can span several repositories; a task gets its own worktree and branch in each one it touches.
@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/install.s
 
 This installs `threadlane` (and `threadlane-hub`, kept for older scripts) to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). Run the same command again to update to the latest release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
 
-You also need at least one agent CLI installed and logged in (`claude`, `codex`, `agy` or `opencode`), and `gh` logged in for tasks that work in repositories.
+You also need at least one agent CLI installed and logged in (`claude`, `codex`, `agy` or `opencode2`), and `gh` logged in for tasks that work in repositories.
 
 ## Quick start
 
@@ -108,7 +108,7 @@ join`; see below.
 | `threadlane-mcp` | `McpServer`: serves a run's tools to a backend over loopback HTTP |
 | `threadlane-backend-claude` | `ClaudeBackend`: drives `claude -p` |
 | `threadlane-backend-antigravity` | Drives Google Antigravity CLI (`agy`) |
-| `threadlane-backend-opencode` | Drives the OpenCode 2 CLI (`opencode`) |
+| `threadlane-backend-opencode` | Drives the OpenCode 2 CLI (`opencode2`) |
 | `threadlane-backend-codex` | `CodexBackend`: drives `codex exec --json` |
 | `threadlane-transport-local` | `LocalClient` and `serve`: the client interface over a Unix socket |
 | `threadlane-transport-iroh` | `IrohClient`, `serve`, join codes: the client interface over iroh |
@@ -196,7 +196,7 @@ the socket `hub.sock`, its iroh key `hub.key` (readable only by you),
 `space.toml` (the space's own settings, which override the computer's) and
 `lanes/`. A space made while the service runs starts within seconds. Each
 space runs your messages through the selected CLI (`claude`, `codex`, `agy`,
-or `opencode`), using the first of its agent's backends (by default Claude,
+or `opencode2`), using the first of its agent's backends (by default Claude,
 then Codex) that is installed, logged in, and not at its usage limit.
 `threadlane hub check` checks each database while the service is stopped.
 
@@ -238,7 +238,7 @@ program = "agy"
 # model = "..."       # use a slug from agy models
 
 [backends.opencode]
-program = "opencode"  # OpenCode 2 or later; set the path if it is installed as opencode2
+program = "opencode2"  # OpenCode 2 or later; set the path if it is installed elsewhere
 # model = "..."       # provider/model, as opencode models lists it
 
 [timing]
@@ -625,7 +625,7 @@ tools, resume by id, each deny rule refusing its command, and the usage limit.
 ```sh
 forge test -p threadlane-backend-claude --test live -- --ignored real_claude_passes_the_conformance_suite
 forge test -p threadlane-backend-antigravity --test live -- --ignored
-THREADLANE_OPENCODE=opencode2 THREADLANE_OPENCODE_MODEL=<provider/model> forge test -p threadlane-backend-opencode --test live -- --ignored
+THREADLANE_OPENCODE_MODEL=<provider/model> forge test -p threadlane-backend-opencode --test live -- --ignored
 THREADLANE_CODEX_MODEL=<model> forge test -p threadlane-backend-codex --test live -- --ignored real_codex_conforms
 forge test -p threadlane-backend-codex --test live -- --ignored the_deny_rules   # codex execpolicy check only; no model
 ```

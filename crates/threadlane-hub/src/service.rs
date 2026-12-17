@@ -1222,6 +1222,11 @@ mod tests {
     /// A home whose machine config keeps every space off the network and
     /// away from real backends, as the hub's own tests do.
     fn quiet_home(root: &Path) -> Home {
+        home_with_claude(root, &root.join("no-claude-here"))
+    }
+
+    /// The same quiet home, its `claude` being `claude`.
+    fn home_with_claude(root: &Path, claude: &Path) -> Home {
         let home = Home::new(root.join("home"));
         std::fs::create_dir_all(home.root()).unwrap();
         std::fs::write(
@@ -1231,7 +1236,7 @@ mod tests {
                  [github]\ngh = \"/nonexistent/gh\"\n[runner]\ndebounce_secs = 0\n\
                  [backends.claude]\nprogram = {:?}\n[backends.codex]\nprogram = \"/nonexistent/codex\"\n\
                  [backends.antigravity]\nprogram = \"/nonexistent/agy\"\n[backends.opencode]\nprogram = \"/nonexistent/opencode\"\n",
-                root.join("no-claude-here").display().to_string()
+                claude.display().to_string()
             ),
         )
         .unwrap();
@@ -1329,6 +1334,65 @@ mod tests {
         assert!(error.contains("another service"), "{error}");
         drop(first);
         Service::open(&home).expect("the lock is released when the service stops");
+    }
+
+    /// Each space's runner, drawing on the service's shared slots, claims and
+    /// works the message sent to that space.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_space_in_one_service_runs_its_own_messages() {
+        use threadlane_core::client::UserMessage;
+
+        let tools = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let claude = crate::node::tests::fake_claude(tools.path());
+        let home = home_with_claude(dir.path(), &claude);
+        let spaces = [quiet_space(&home, "Work"), quiet_space(&home, "Personal")];
+        let service = Service::open(&home).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let running = service.run(async {
+            let _ = stopped.await;
+        });
+        let client = async {
+            let mut answers = Vec::new();
+            for space in &spaces {
+                wait_for(&space.socket(), Duration::from_secs(30)).await;
+                let client = LocalClient::new(space.socket());
+                client
+                    .send_message(&UserMessage {
+                        project: None,
+                        text: "Anything new?".into(),
+                        images: Vec::new(),
+                        client_message_id: "m-1".into(),
+                        task: None,
+                    })
+                    .await
+                    .unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut answer = None;
+                while answer.is_none() && tokio::time::Instant::now() < deadline {
+                    answer = client
+                        .feed(0, Duration::from_millis(500))
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|item| item.message.run_id.is_some())
+                        .map(|item| item.message.body.to_string());
+                }
+                answers.push(answer);
+            }
+            stop.send(()).unwrap();
+            answers
+        };
+        let (result, answers) = tokio::join!(running, client);
+        result.unwrap();
+        for (space, answer) in ["Work", "Personal"].into_iter().zip(answers) {
+            let answer = answer.unwrap_or_else(|| panic!("{space} never answered"));
+            assert!(
+                answer.contains("Nothing needs saying."),
+                "{space}: {answer}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1947,3 +1947,163 @@ async fn only_your_recurring_routines_can_watch_a_pull_request() {
             .is_err()
     );
 }
+
+/// A routine of the lead whose inputs did not change since its last handled
+/// run wakes nothing (T-0853): changes, events the lead must see, a failed
+/// read and a long quiet all wake it.
+#[tokio::test]
+async fn a_routine_whose_inputs_did_not_change_since_a_handled_run_wakes_nothing() {
+    let github = threadlane_testkit::fakes::FakeGithub::default();
+    let plain = TestHub::start().await;
+    let core = plain.core.clone().with_github(Arc::new(github.clone()));
+    let hub = TestHub::around(core, plain.clock.clone()).await;
+    hub.hello().await;
+    hub.dreaming_off(None).await;
+    let general = hub.general().await;
+    hub.db
+        .create_repository(&threadlane_core::model::NewRepository {
+            project_id: general.id,
+            name: "api".into(),
+            remote_url: "https://github.com/acme/api.git".into(),
+            default_branch: "main".into(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let pulls = "repos/acme/api/pulls?state=open&per_page=100";
+    let checks = "repos/acme/api/commits/abc/check-runs?per_page=100";
+    let issues = "repos/acme/api/issues?state=open&per_page=100";
+    github.set_read(
+        pulls,
+        json!([{"number": 7, "head": {"sha": "abc"}, "draft": false, "updated_at": "t1"}]),
+    );
+    let check = |conclusion: &str| json!({"check_runs": [{"name": "test", "status": "completed", "conclusion": conclusion}]});
+    github.set_read(checks, check("success"));
+    github.set_read(issues, json!([{"number": 3, "updated_at": "t1"}]));
+    let routine = your_routine(
+        &hub,
+        Recurrence {
+            rule: Rule::Interval { minutes: 15 },
+            zone: "UTC".into(),
+        },
+    )
+    .await;
+    let lane = routine.lane_id;
+    let occur = async |hub: &TestHub| {
+        let due = hub.db.timer(routine.id).await.unwrap().unwrap().due_at;
+        hub.clock.set(due);
+        hub.core.schedule_once().await.unwrap()
+    };
+    let handle = async |hub: &TestHub| {
+        let (lease, run) = begin(&*hub.link).await;
+        assert_eq!(run.lane_kind, LaneKind::Lead);
+        hub.link.complete(&lease, run.run_id, None).await.unwrap();
+        hub.link.release(&lease).await.unwrap();
+    };
+
+    assert_eq!(occur(&hub).await, 1, "a first occurrence wakes");
+    let first = hub.db.pending_events(lane).await.unwrap();
+    assert!(first[0].payload["inputs"]["fingerprint"].is_string());
+    assert_eq!(
+        occur(&hub).await,
+        1,
+        "an unhandled occurrence is not unchanged"
+    );
+    handle(&hub).await;
+    assert_eq!(occur(&hub).await, 0, "unchanged inputs wake nothing");
+    assert!(hub.db.pending_events(lane).await.unwrap().is_empty());
+    let skipped = timer_events(&hub).await.pop().unwrap();
+    assert_eq!(skipped.status, EventStatus::Skipped);
+    assert_eq!(
+        skipped.status_reason.as_deref(),
+        Some(threadlane_store::INPUTS_UNCHANGED)
+    );
+    assert!(skipped.payload["inputs"]["fingerprint"].is_string());
+    // The skip is in the routine's run history.
+    let history = project_runs(&hub, None, Some(routine.id)).await;
+    assert!(!history.is_empty());
+
+    // A same-head check result, a new issue comment, and a pushed head each wake once.
+    for change in 0..3 {
+        match change {
+            0 => github.set_read(checks, check("failure")),
+            1 => github.set_read(issues, json!([{"number": 3, "updated_at": "t2"}])),
+            _ => {
+                github.set_read(
+                    pulls,
+                    json!([{"number": 7, "head": {"sha": "def"}, "draft": false, "updated_at": "t2"}]),
+                );
+                github.set_read(
+                    "repos/acme/api/commits/def/check-runs?per_page=100",
+                    check("success"),
+                );
+            }
+        }
+        assert_eq!(occur(&hub).await, 1, "change {change} wakes");
+        handle(&hub).await;
+        assert_eq!(occur(&hub).await, 0, "then quiet after change {change}");
+    }
+
+    // Never skipped: a user message, an answered decision, a task's result
+    // and GitHub activity on a pull request's branch reach the lead, and the
+    // routine's next occurrence wakes with them.
+    for (index, kind) in [
+        EventKind::UserMessage,
+        EventKind::DecisionAnswer,
+        EventKind::TaskResult,
+        EventKind::OutsideEvent,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = if kind == EventKind::UserMessage {
+            hub.send("m-1", "Anything new?").await;
+            hub.db.pending_events(lane).await.unwrap()[0].id
+        } else {
+            hub.insert(|event| {
+                event.kind = kind;
+                event.source_event_id = format!("never-skip-{index}");
+            })
+            .await
+        };
+        assert_eq!(occur(&hub).await, 1, "the occurrence after a {kind} wakes");
+        let pending = hub.db.pending_events(lane).await.unwrap();
+        assert!(pending.iter().any(|event| event.id == id));
+        handle(&hub).await;
+        assert_eq!(hub.committed_runs_with(id).await, 1);
+        assert_eq!(occur(&hub).await, 0, "then quiet after a {kind}");
+    }
+
+    // GitHub out of reach fails open, saying why; the next readable
+    // occurrence wakes too, since the last handled run had no fingerprint.
+    github.set_read(pulls, json!({"message": "Bad credentials"}));
+    assert_eq!(occur(&hub).await, 1, "a failed read wakes");
+    let pending = hub.db.pending_events(lane).await.unwrap();
+    assert!(
+        pending[0].payload["inputs"]["error"].is_string(),
+        "{:?}",
+        pending[0].payload
+    );
+    handle(&hub).await;
+    github.set_read(
+        pulls,
+        json!([{"number": 7, "head": {"sha": "def"}, "draft": false, "updated_at": "t2"}]),
+    );
+    assert_eq!(occur(&hub).await, 1, "after a failed read the next wakes");
+    handle(&hub).await;
+    assert_eq!(occur(&hub).await, 0);
+
+    // However quiet, the lead runs at least every twelve hours: with
+    // quarter-hourly occurrences, the 48th after the handled run wakes.
+    let mut quiet = 1;
+    while occur(&hub).await == 0 {
+        quiet += 1;
+        assert!(quiet <= 48, "a long quiet must wake");
+    }
+    assert_eq!(
+        quiet, 47,
+        "47 skips, then the occurrence twelve hours on wakes"
+    );
+    handle(&hub).await;
+    assert_eq!(occur(&hub).await, 0, "and quiet again after that run");
+}

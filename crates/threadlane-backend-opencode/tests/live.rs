@@ -5,11 +5,11 @@ use threadlane_backend_opencode::OpencodeBackend;
 use threadlane_core::backend::{AgentBackend, AskRequest};
 use threadlane_testkit::conformance::Conformance;
 
-/// The OpenCode 2 program, `THREADLANE_OPENCODE` or `opencode`.
+/// The OpenCode 2 program, `THREADLANE_OPENCODE` or `opencode2`.
 fn backend() -> OpencodeBackend {
     OpencodeBackend::new(
         std::env::var("THREADLANE_OPENCODE")
-            .unwrap_or_else(|_| "opencode".into())
+            .unwrap_or_else(|_| "opencode2".into())
             .into(),
     )
 }

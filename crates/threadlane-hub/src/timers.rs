@@ -971,6 +971,56 @@ impl HubCore {
                 }
                 _ => None,
             };
+            // Any other routine of the lead fingerprints what its run would
+            // look at (T-0853): as the last handled run saw it, the
+            // occurrence is only logged. Any read failure wakes as before.
+            let inputs = match next {
+                Some(next) if crate::quiet::gated(&timer) => {
+                    let read =
+                        crate::quiet::fingerprint(&inner.db, inner.github.as_deref(), &timer).await;
+                    let note = crate::quiet::note(&read);
+                    // A store error reading the last run fails open.
+                    let last = inner
+                        .db
+                        .handled_routine_inputs(timer.id)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let (crate::quiet::Gate::Skip, Ok(fingerprint)) = (
+                        crate::quiet::decide(&read, last.as_ref(), now, crate::quiet::MAX_QUIET),
+                        &read,
+                    ) {
+                        match inner
+                            .db
+                            .skip_quiet_routine(
+                                timer.id,
+                                timer.due_at,
+                                next,
+                                now,
+                                threadlane_store::QuietInputs {
+                                    fingerprint,
+                                    note: &note,
+                                    max_age_ms: crate::quiet::millis(crate::quiet::MAX_QUIET),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(false) => {}
+                            Ok(true)
+                            | Err(
+                                StoreError::Conflict(_)
+                                | StoreError::NotFound { kind: "timer", .. },
+                            ) => {
+                                inner.hook.reach(scheduler::AFTER_FIRE)?;
+                                continue;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Some(note)
+                }
+                _ => None,
+            };
             match inner
                 .db
                 .fire_checked(
@@ -979,7 +1029,10 @@ impl HubCore {
                     next,
                     now,
                     timer.watch_pr.as_deref(),
-                    watch.as_ref(),
+                    threadlane_store::FireNotes {
+                        pr_watch: watch.as_ref(),
+                        inputs: inputs.as_ref(),
+                    },
                 )
                 .await
             {
