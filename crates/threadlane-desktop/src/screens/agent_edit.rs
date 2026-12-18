@@ -84,7 +84,7 @@ pub(super) fn backend_picker(
             &format!("{id}-{kind}"),
             Some(kind),
             (kind.as_str(), true),
-            "Default model",
+            ("Default model", false),
             &inputs[index],
             cx,
         )
@@ -159,7 +159,8 @@ pub(super) fn backend_picker(
 /// hub listed for `kind` (none for any backend), a custom model ID, and an
 /// effort menu when the model offers efforts. `blank` names the empty
 /// value; `name` names the row to assistive tech, and is shown as
-/// "`name` model" when `labelled`; `id` prefixes its element ids.
+/// "`name` model" when `labelled`; `id` prefixes its element ids. Every
+/// control is disabled while `disabled`, such as during a save.
 #[allow(
     clippy::too_many_arguments,
     reason = "the form, its space, its row and its field"
@@ -170,7 +171,7 @@ pub(super) fn model_picker(
     id: &str,
     kind: Option<BackendKind>,
     (name, labelled): (&str, bool),
-    blank: &'static str,
+    (blank, disabled): (&'static str, bool),
     input: &Entity<InputState>,
     cx: &App,
 ) -> Div {
@@ -200,6 +201,7 @@ pub(super) fn model_picker(
                 .outline()
                 .label(current.clone())
                 .dropdown_caret(true)
+                .disabled(disabled)
                 .accessibility_label(format!("{name} model, {current}"))
                 .dropdown_menu(move |mut menu, _, _| {
                     let default = target.clone();
@@ -253,6 +255,7 @@ pub(super) fn model_picker(
                 .outline()
                 .label(label.clone())
                 .dropdown_caret(true)
+                .disabled(disabled)
                 .accessibility_label(format!("{name} effort, {label}"))
                 .dropdown_menu(move |mut menu, _, _| {
                     for level in std::iter::once(None).chain(efforts.iter().map(Some)) {

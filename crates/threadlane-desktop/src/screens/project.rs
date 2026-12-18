@@ -3043,7 +3043,7 @@ impl Desktop {
                         &format!("triage-{index}"),
                         drafted[index],
                         (&format!("{label} triage"), false),
-                        "Off",
+                        ("Off", saving),
                         &self.triage_inputs[index],
                         cx,
                     )),

@@ -106,8 +106,10 @@ pub(crate) fn github_always_escalates(item: &GithubItem) -> Option<&'static str>
 
 /// Whether to ask a triage model about `events`, and which, from the
 /// project's setting and each routine's own choice by timer id. Every event
-/// must be of a kind with a model; the first one's backend and model are
-/// asked.
+/// must be of a kind with a model, and every one must name the same backend
+/// and model: a batch whose events choose differently wakes the lead, so no
+/// event's choice is overridden by another's (an unavailable backend one of
+/// them chose cannot be silenced by a different backend's answer).
 pub(crate) fn plan(
     events: &[Event],
     triage: &Triage,
@@ -139,7 +141,13 @@ pub(crate) fn plan(
         let Some(choice) = own.cloned().or_else(|| triage.choice(kind)) else {
             return Plan::Escalate("triage is off for this kind of wake");
         };
-        chosen.get_or_insert(choice);
+        match &chosen {
+            None => chosen = Some(choice),
+            Some(first) if *first == choice => {}
+            Some(_) => {
+                return Plan::Escalate("wakes in this batch choose different triage models");
+            }
+        }
     }
     chosen.map_or(Plan::Escalate("nothing to triage"), Plan::Ask)
 }
@@ -405,6 +413,39 @@ mod tests {
         );
         assert!(matches!(
             plan(&[routine(1), follow_up], &triage, &none),
+            Plan::Escalate(_)
+        ));
+    }
+
+    #[test]
+    fn a_batch_with_different_choices_escalates_and_a_matching_one_asks() {
+        let none = HashMap::new();
+        let mut triage = on(&[ROUTINE, GITHUB]);
+        let comment = github("comment", "A comment", None);
+        assert_eq!(
+            plan(&[routine(1), comment.clone()], &triage, &none),
+            ask(None, "cheap")
+        );
+        triage.backends.insert(GITHUB.into(), BackendKind::Codex);
+        assert!(matches!(
+            plan(&[routine(1), comment.clone()], &triage, &none),
+            Plan::Escalate(_)
+        ));
+        triage.backends.insert(ROUTINE.into(), BackendKind::Codex);
+        assert_eq!(
+            plan(&[routine(1), comment.clone()], &triage, &none),
+            ask(Some(BackendKind::Codex), "cheap")
+        );
+        // A routine's own backend differing from the kind's wakes the lead.
+        let own = HashMap::from([(
+            1,
+            TriageChoice {
+                backend: Some(BackendKind::Claude),
+                model: "cheap".into(),
+            },
+        )]);
+        assert!(matches!(
+            plan(&[comment, routine(1)], &triage, &own),
             Plan::Escalate(_)
         ));
     }
