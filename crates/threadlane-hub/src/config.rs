@@ -338,19 +338,23 @@ impl Default for AntigravityTable {
 }
 
 /// Settings for the OpenCode 2 CLI.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpencodeTable {
-    pub program: PathBuf,
+    /// The program to run. Unset means `opencode2`, or `opencode` when only
+    /// that is installed; a set program is run as given.
+    pub program: Option<PathBuf>,
     pub model: Option<String>,
 }
 
-impl Default for OpencodeTable {
-    fn default() -> Self {
-        Self {
-            program: threadlane_backend_opencode::DEFAULT_PROGRAM.into(),
-            model: None,
-        }
+impl OpencodeTable {
+    /// The backend these settings describe.
+    #[must_use]
+    pub fn backend(&self) -> threadlane_backend_opencode::OpencodeBackend {
+        self.program.clone().map_or_else(
+            threadlane_backend_opencode::OpencodeBackend::with_default_program,
+            threadlane_backend_opencode::OpencodeBackend::new,
+        )
     }
 }
 
@@ -614,6 +618,12 @@ impl HubConfig {
         );
         let claude = &self.backends.claude;
         let codex = &self.backends.codex;
+        let opencode_program = self
+            .backends
+            .opencode
+            .program
+            .clone()
+            .unwrap_or_else(|| threadlane_backend_opencode::DEFAULT_PROGRAM.into());
         for (name, program, dir, dir_key, model) in [
             (
                 "claude",
@@ -631,7 +641,7 @@ impl HubConfig {
             ),
             (
                 "opencode",
-                &self.backends.opencode.program,
+                &opencode_program,
                 &None,
                 "",
                 &self.backends.opencode.model,
@@ -1342,5 +1352,15 @@ mod tests {
         assert_eq!(HubConfig::load(dir.path()).unwrap(), HubConfig::default());
         std::fs::write(dir.path().join(CONFIG_FILE), "[space]\nname = \"Personal\"").unwrap();
         assert_eq!(HubConfig::load(dir.path()).unwrap().space.name, "Personal");
+    }
+
+    #[test]
+    fn an_opencode_program_set_on_purpose_is_kept() {
+        assert_eq!(HubConfig::default().backends.opencode.program, None);
+        let config = HubConfig::parse("[backends.opencode]\nprogram = \"opencode2\"").unwrap();
+        assert_eq!(
+            config.backends.opencode.backend().program(),
+            Path::new("opencode2")
+        );
     }
 }

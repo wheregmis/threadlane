@@ -35,14 +35,24 @@ pub const DEFAULT_PROGRAM: &str = "opencode2";
 const OLD_PROGRAM: &str = "opencode";
 
 impl OpencodeBackend {
-    /// A backend running `program`. The default `opencode2` falls back to
-    /// `opencode` when only that is on the `PATH`, as on machines that
-    /// installed OpenCode 2 under the old name.
+    /// A backend running `program`, exactly as configured.
     #[must_use]
     pub fn new(program: PathBuf) -> Self {
-        Self {
-            program: resolve(program, std::env::var_os("PATH").as_deref()),
-        }
+        Self { program }
+    }
+
+    /// A backend running the default `opencode2`, or `opencode` when only
+    /// that is on the `PATH`, as on machines that installed OpenCode 2 under
+    /// the old name.
+    #[must_use]
+    pub fn with_default_program() -> Self {
+        Self::new(default_program(std::env::var_os("PATH").as_deref()))
+    }
+
+    /// The program this backend runs.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     fn command(&self) -> Command {
@@ -54,22 +64,19 @@ impl OpencodeBackend {
     }
 }
 
-/// `program`, or `opencode` when `program` is the default `opencode2`, is
-/// not on `path` and `opencode` is.
-fn resolve(program: PathBuf, path: Option<&std::ffi::OsStr>) -> PathBuf {
-    if program.as_os_str() != DEFAULT_PROGRAM {
-        return program;
-    }
+/// `opencode2`, or `opencode` when `opencode2` is not on `path` and
+/// `opencode` is.
+fn default_program(path: Option<&std::ffi::OsStr>) -> PathBuf {
     let on_path = |name: &str| {
         path.is_some_and(|path| {
             std::env::split_paths(path).any(|dir| is_executable(&dir.join(name)))
         })
     };
-    if !on_path(DEFAULT_PROGRAM) && on_path(OLD_PROGRAM) {
-        PathBuf::from(OLD_PROGRAM)
+    PathBuf::from(if !on_path(DEFAULT_PROGRAM) && on_path(OLD_PROGRAM) {
+        OLD_PROGRAM
     } else {
-        program
-    }
+        DEFAULT_PROGRAM
+    })
 }
 
 #[cfg(unix)]
@@ -392,27 +399,32 @@ mod tests {
         }
         let path =
             |dirs: &[&TempDir]| std::env::join_paths(dirs.iter().map(|dir| dir.path())).unwrap();
-        let default = || PathBuf::from(DEFAULT_PROGRAM);
+        let default = PathBuf::from(DEFAULT_PROGRAM);
         // Only the old name installed: use it.
         assert_eq!(
-            resolve(default(), Some(&path(&[&with_old]))),
+            default_program(Some(&path(&[&with_old]))),
             PathBuf::from(OLD_PROGRAM)
         );
         // opencode2 installed, alone or beside the old name: keep it.
-        assert_eq!(resolve(default(), Some(&path(&[&with_new]))), default());
+        assert_eq!(default_program(Some(&path(&[&with_new]))), default);
         assert_eq!(
-            resolve(default(), Some(&path(&[&with_old, &with_new]))),
-            default()
+            default_program(Some(&path(&[&with_old, &with_new]))),
+            default
         );
         // Neither installed: keep the default, so the probe reports it missing.
-        assert_eq!(resolve(default(), Some(&path(&[]))), default());
-        assert_eq!(resolve(default(), None), default());
-        // A configured program is never replaced.
-        let configured = PathBuf::from("/opt/opencode/bin/opencode2");
-        assert_eq!(
-            resolve(configured.clone(), Some(&path(&[&with_old]))),
-            configured
-        );
+        assert_eq!(default_program(Some(&path(&[]))), default);
+        assert_eq!(default_program(None), default);
+    }
+
+    #[test]
+    fn a_configured_program_is_run_as_given() {
+        // Even the default's own name, set on purpose, is never swapped.
+        for program in [DEFAULT_PROGRAM, "/opt/opencode/bin/opencode2"] {
+            assert_eq!(
+                OpencodeBackend::new(program.into()).program(),
+                Path::new(program)
+            );
+        }
     }
 
     #[test]
