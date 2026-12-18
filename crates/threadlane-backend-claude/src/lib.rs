@@ -347,6 +347,20 @@ impl AgentBackend for ClaudeBackend {
                 request.working_dir.display()
             )));
         }
+        let system_tools: Vec<String> = request
+            .tools
+            .as_ref()
+            .map(|endpoint| {
+                endpoint
+                    .definitions()
+                    .into_iter()
+                    .map(|tool| tool.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !system_tools.is_empty() {
+            request.appended_instructions.push_str(&tool_names_note());
+        }
         let (server, config_dir, mcp_config) = match request.tools {
             Some(endpoint) => {
                 let server = McpServer::start(endpoint).await.map_err(|error| {
@@ -383,6 +397,7 @@ impl AgentBackend for ClaudeBackend {
             user_settings,
             single_use: request.single_use,
             stream_text: request.stream_text,
+            system_tools,
         };
         match ClaudeRun::start(launch, request.session, server, config_dir) {
             Ok(run) => Ok(with_warnings(warnings, Box::new(run))),
@@ -460,6 +475,19 @@ impl AgentBackend for ClaudeBackend {
             )),
         }
     }
+}
+
+/// Tells a run how claude names the system's tools (#993). Instructions
+/// and messages name them bare (`github_cli`), and an agent that calls the
+/// bare name is refused with "No such tool available", which it read as
+/// the tool being withheld.
+fn tool_names_note() -> String {
+    format!(
+        "\n\nThe system's tools come from the MCP server \"{SERVER_NAME}\": call each by its full name, \
+         mcp__{SERVER_NAME}__ followed by the name instructions and messages use \
+         (github_cli is mcp__{SERVER_NAME}__github_cli, memory_view is mcp__{SERVER_NAME}__memory_view). \
+         \"No such tool available\" for a bare name means the prefix was left out, not that the tool is withheld."
+    )
 }
 
 fn mcp_config(server: &McpServer) -> String {

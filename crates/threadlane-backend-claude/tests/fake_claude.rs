@@ -437,7 +437,18 @@ async fn start_passes_every_option() {
     ]
     .map(str::to_owned)
     .to_vec();
-    assert_eq!(fake.invocations(), vec![expected]);
+    let mut invocations = fake.invocations();
+    // A run with the system's tools is told their full names (#993). The
+    // recorder writes one line per argument line, so the note follows.
+    let note = invocations[0].drain(14..16).collect::<Vec<_>>();
+    assert_eq!(note[0], "");
+    assert!(
+        note[1].starts_with("The system's tools come from the MCP server")
+            && note[1].contains("github_cli is mcp__threadlane__github_cli")
+            && note[1].contains("not that the tool is withheld"),
+        "{note:?}"
+    );
+    assert_eq!(invocations, vec![expected]);
 
     assert_eq!(
         recorded_prompts(&fake),
@@ -853,6 +864,88 @@ exit 0"#,
     assert_eq!(
         recorded_prompts(&fake),
         ["Say hello.", "One more question."]
+    );
+}
+
+/// The calls of one assistant line, by bare name, and claude's refusals.
+fn refused_bare_call(id: &str, name: &str) -> [String; 2] {
+    [
+        json!({"type": "assistant", "session_id": SESSION, "message": {"content": [
+            {"type": "tool_use", "id": id, "name": name, "input": {}},
+        ]}})
+        .to_string(),
+        json!({"type": "user", "session_id": SESSION, "message": {"content": [{
+            "type": "tool_result", "tool_use_id": id, "is_error": true,
+            "content": format!("<tool_use_error>Error: No such tool available: {name}</tool_use_error>"),
+        }]}})
+        .to_string(),
+    ]
+}
+
+/// #993: an agent that called a system tool by its bare name read claude's
+/// refusal as the tool being withheld and ended its run having done
+/// nothing. The run is told the full name and goes on, a bounded number of
+/// times, and each correction is recorded as a warning.
+#[tokio::test]
+async fn a_run_that_calls_a_system_tool_by_its_bare_name_is_told_the_full_name() {
+    let [call_1, refusal_1] = refused_bare_call("toolu_1", "send_message");
+    let [call_2, refusal_2] = refused_bare_call("toolu_2", "send_message");
+    let [call_3, refusal_3] = refused_bare_call("toolu_3", "send_message");
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r second
+printf '%s\n' "$second" >> @DIR@/stdin
+{}
+IFS= read -r third
+printf '%s\n' "$third" >> @DIR@/stdin
+{}
+IFS= read -r unexpected && exit 1
+exit 0"#,
+        prints(&[init("connected"), call_1, refusal_1, success("could not")]),
+        prints(&[call_2, refusal_2, success("still could not")]),
+        prints(&[call_3, refusal_3, success("gave up")]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events: Vec<_> = collect(run.as_mut())
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                BackendEvent::ToolUse { .. } | BackendEvent::ToolResult { .. }
+            )
+        })
+        .collect();
+    let told = BackendEvent::Warning {
+        message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; the run was told the full names and went on.".into(),
+    };
+    assert_eq!(
+        events,
+        vec![
+            started(),
+            told.clone(),
+            told,
+            BackendEvent::Warning {
+                message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; the run was not told the full names (told 2 of at most 2 times).".into(),
+            },
+            finished("gave up"),
+        ]
+    );
+    let prompts = recorded_prompts(&fake);
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert_eq!(prompts[0], "Say hello.");
+    assert_eq!(prompts[1], prompts[2]);
+    assert!(
+        prompts[1].contains("calls to `send_message` failed with \"No such tool available\"")
+            && prompts[1].contains("this run has them as `mcp__threadlane__send_message`"),
+        "{}",
+        prompts[1]
     );
 }
 

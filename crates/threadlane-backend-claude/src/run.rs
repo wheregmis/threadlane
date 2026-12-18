@@ -42,6 +42,11 @@ const DISABLE_BACKGROUND_TASKS: &str = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS";
 /// How long to wait for the rest of stderr once the process has exited.
 const STDERR_DRAIN: Duration = Duration::from_secs(1);
 
+/// How many times one run is told the full names of the system tools it
+/// called by their bare names (#993). Bounded so an agent that keeps
+/// leaving the prefix out cannot keep the run going.
+const MAX_NAME_CORRECTIONS: u8 = 2;
+
 /// What claude prints on stderr when `--session-id` names an existing session.
 const SESSION_IN_USE: &str = "is already in use";
 
@@ -63,6 +68,8 @@ pub(crate) struct Launch {
     pub(crate) single_use: bool,
     /// Ask claude for partial messages, read as text deltas (#860).
     pub(crate) stream_text: bool,
+    /// The bare names of the system's tools served to the run (#993).
+    pub(crate) system_tools: Vec<String>,
 }
 
 impl Launch {
@@ -200,6 +207,32 @@ impl Launch {
     }
 }
 
+/// The prefix claude gives the system's tools: `mcp__threadlane__`.
+fn tool_prefix() -> String {
+    format!("mcp__{}__", threadlane_mcp::SERVER_NAME)
+}
+
+/// What the agent is told when claude refused system tools it called by
+/// their bare `names` (#993).
+fn correction(names: &[String]) -> String {
+    let prefix = tool_prefix();
+    let full = names
+        .iter()
+        .map(|name| format!("`{prefix}{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bare = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Threadlane: your calls to {bare} failed with \"No such tool available\" because they left out the `{prefix}` prefix. \
+         Those tools are not withheld: this run has them as {full}. \
+         Call them by those full names, redo the steps those calls were for, and finish the work as your instructions say."
+    )
+}
+
 /// A deny rule, a command prefix such as `git push`, as a Claude permission
 /// rule: `Bash(git push:*)` refuses every Bash command that starts with it.
 pub(crate) fn disallowed_tool(rule: &str) -> String {
@@ -335,6 +368,8 @@ pub(crate) struct ClaudeRun {
     line: Vec<u8>,
     retried: bool,
     done: bool,
+    /// How many times the run was told the system tools' full names (#993).
+    name_corrections: u8,
     /// The terminal event of the latest `result` line, held until stdout
     /// closes. One process can run several turns, each ending in a `result`
     /// (a resumed session first answers a leftover background-task
@@ -370,16 +405,19 @@ impl ClaudeRun {
     ) -> std::io::Result<Self> {
         let process = launch.spawn(&session)?;
         let expects_tools = server.is_some();
+        let parser =
+            StreamParser::new(expects_tools).with_system_tools(launch.system_tools.clone());
         Ok(Self {
             launch,
             session,
             process: Some(process),
-            parser: StreamParser::new(expects_tools),
+            parser,
             expects_tools,
             pending: VecDeque::new(),
             line: Vec::new(),
             retried: false,
             done: false,
+            name_corrections: 0,
             held: None,
             server,
             _config_dir: config_dir,
@@ -407,7 +445,11 @@ impl ClaudeRun {
                     .as_ref()
                     .is_some_and(|process| process.input.is_some())
             {
-                events.push(BackendEvent::TurnBoundary);
+                let (warning, corrected) = self.correct_tool_names().await;
+                events.extend(warning);
+                if !corrected {
+                    events.push(BackendEvent::TurnBoundary);
+                }
             }
             self.parser.next_turn();
         }
@@ -421,6 +463,56 @@ impl ClaudeRun {
         {
             tracing::warn!(%error, "could not kill claude");
         }
+    }
+
+    /// At the end of a turn in which claude refused system tools the agent
+    /// called by their bare names, tells the agent their full names and lets
+    /// it go on, up to [`MAX_NAME_CORRECTIONS`] times (#993). Without this
+    /// the agent reads claude's "No such tool available" as the tool being
+    /// withheld and ends the run having done nothing. Returns the warning
+    /// that records it in the run, if anything was refused, and whether the
+    /// agent was told, so the turn goes on.
+    async fn correct_tool_names(&mut self) -> (Option<BackendEvent>, bool) {
+        let names = self.parser.take_misnamed();
+        if names.is_empty() {
+            return (None, false);
+        }
+        let listed = names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sent = match (self.name_corrections < MAX_NAME_CORRECTIONS)
+            .then(|| {
+                self.process
+                    .as_ref()
+                    .and_then(|process| process.input.as_ref())
+            })
+            .flatten()
+            .zip(user_input(&correction(&names), &[]).ok())
+        {
+            Some((input, message)) => input.send(message).await.is_ok(),
+            None => false,
+        };
+        if !sent {
+            let warning = BackendEvent::Warning {
+                message: format!(
+                    "claude refused {listed}, called without the {prefix} prefix; the run was not told the full names (told {told} of at most {MAX_NAME_CORRECTIONS} times).",
+                    prefix = tool_prefix(),
+                    told = self.name_corrections,
+                ),
+            };
+            return (Some(warning), false);
+        }
+        self.name_corrections += 1;
+        self.held = None;
+        let warning = BackendEvent::Warning {
+            message: format!(
+                "claude refused {listed}, called without the {prefix} prefix; the run was told the full names and went on.",
+                prefix = tool_prefix(),
+            ),
+        };
+        (Some(warning), true)
     }
 
     async fn on_eof(&mut self) {
@@ -445,7 +537,8 @@ impl ClaudeRun {
             tracing::info!("claude session already exists; resuming it instead");
             self.retried = true;
             self.session = NativeSession::Resume { id: id.clone() };
-            self.parser = StreamParser::new(self.expects_tools);
+            self.parser = StreamParser::new(self.expects_tools)
+                .with_system_tools(self.launch.system_tools.clone());
             self.line.clear();
             match self.launch.spawn(&self.session) {
                 Ok(process) => self.process = Some(process),
@@ -560,6 +653,7 @@ mod tests {
             user_settings: false,
             single_use: false,
             stream_text: false,
+            system_tools: Vec::new(),
         }
     }
 
