@@ -29,10 +29,20 @@ pub struct OpencodeBackend {
     program: PathBuf,
 }
 
+/// The program OpenCode 2 installs as, and the backend's default.
+pub const DEFAULT_PROGRAM: &str = "opencode2";
+/// The name earlier OpenCode 2 installs used.
+const OLD_PROGRAM: &str = "opencode";
+
 impl OpencodeBackend {
+    /// A backend running `program`. The default `opencode2` falls back to
+    /// `opencode` when only that is on the `PATH`, as on machines that
+    /// installed OpenCode 2 under the old name.
     #[must_use]
     pub fn new(program: PathBuf) -> Self {
-        Self { program }
+        Self {
+            program: resolve(program, std::env::var_os("PATH").as_deref()),
+        }
     }
 
     fn command(&self) -> Command {
@@ -42,6 +52,36 @@ impl OpencodeBackend {
             .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
         cmd
     }
+}
+
+/// `program`, or `opencode` when `program` is the default `opencode2`, is
+/// not on `path` and `opencode` is.
+fn resolve(program: PathBuf, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    if program.as_os_str() != DEFAULT_PROGRAM {
+        return program;
+    }
+    let on_path = |name: &str| {
+        path.is_some_and(|path| {
+            std::env::split_paths(path).any(|dir| is_executable(&dir.join(name)))
+        })
+    };
+    if !on_path(DEFAULT_PROGRAM) && on_path(OLD_PROGRAM) {
+        PathBuf::from(OLD_PROGRAM)
+    } else {
+        program
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(file)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(file: &Path) -> bool {
+    file.is_file()
 }
 
 fn failed(error: impl std::fmt::Display) -> BackendError {
@@ -340,6 +380,39 @@ mod tests {
             Some(json!({"ok":true}))
         );
         assert_eq!(json_answer("sure: {\"ok\":true}"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_default_program_falls_back_to_the_old_name() {
+        let with_new = tempfile::tempdir().unwrap();
+        let with_old = tempfile::tempdir().unwrap();
+        for (dir, name) in [(&with_new, DEFAULT_PROGRAM), (&with_old, OLD_PROGRAM)] {
+            threadlane_testkit::script::write_executable(&dir.path().join(name), "#!/bin/sh\n");
+        }
+        let path =
+            |dirs: &[&TempDir]| std::env::join_paths(dirs.iter().map(|dir| dir.path())).unwrap();
+        let default = || PathBuf::from(DEFAULT_PROGRAM);
+        // Only the old name installed: use it.
+        assert_eq!(
+            resolve(default(), Some(&path(&[&with_old]))),
+            PathBuf::from(OLD_PROGRAM)
+        );
+        // opencode2 installed, alone or beside the old name: keep it.
+        assert_eq!(resolve(default(), Some(&path(&[&with_new]))), default());
+        assert_eq!(
+            resolve(default(), Some(&path(&[&with_old, &with_new]))),
+            default()
+        );
+        // Neither installed: keep the default, so the probe reports it missing.
+        assert_eq!(resolve(default(), Some(&path(&[]))), default());
+        assert_eq!(resolve(default(), None), default());
+        // A configured program is never replaced.
+        let configured = PathBuf::from("/opt/opencode/bin/opencode2");
+        assert_eq!(
+            resolve(configured.clone(), Some(&path(&[&with_old]))),
+            configured
+        );
     }
 
     #[test]
