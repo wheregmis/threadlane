@@ -359,7 +359,9 @@ impl AgentBackend for ClaudeBackend {
             })
             .unwrap_or_default();
         if !system_tools.is_empty() {
-            request.appended_instructions.push_str(&tool_names_note());
+            request
+                .appended_instructions
+                .push_str(&tool_names_note(&system_tools));
         }
         let (server, config_dir, mcp_config) = match request.tools {
             Some(endpoint) => {
@@ -480,13 +482,32 @@ impl AgentBackend for ClaudeBackend {
 /// Tells a run how claude names the system's tools (#993). Instructions
 /// and messages name them bare (`github_cli`), and an agent that calls the
 /// bare name is refused with "No such tool available", which it read as
-/// the tool being withheld.
-fn tool_names_note() -> String {
+/// the tool being withheld. The examples are tools this run is served.
+fn tool_names_note(system_tools: &[String]) -> String {
+    let prefix = format!("mcp__{SERVER_NAME}__");
+    let preferred = ["github_cli", "memory_view", "send_message"];
+    let mut examples: Vec<&str> = preferred
+        .iter()
+        .copied()
+        .filter(|name| system_tools.iter().any(|tool| tool == name))
+        .collect();
+    examples.extend(
+        system_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !preferred.contains(name)),
+    );
+    let examples = examples
+        .iter()
+        .take(2)
+        .map(|name| format!("{name} is {prefix}{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "\n\nThe system's tools come from the MCP server \"{SERVER_NAME}\": call each by its full name, \
-         mcp__{SERVER_NAME}__ followed by the name instructions and messages use \
-         (github_cli is mcp__{SERVER_NAME}__github_cli, memory_view is mcp__{SERVER_NAME}__memory_view). \
-         \"No such tool available\" for a bare name means the prefix was left out, not that the tool is withheld."
+         {prefix} followed by the name instructions and messages use ({examples}). \
+         \"No such tool available\" for a bare name means the prefix was left out, not that the tool is withheld; \
+         for a full name it means this run is not offered that tool."
     )
 }
 
@@ -580,5 +601,24 @@ mod model_tests {
         assert_eq!(models[0].id, "opus");
         assert_eq!(models[0].efforts, ["low", "max"]);
         assert!(models[1].efforts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_names_note;
+
+    #[test]
+    fn the_tool_names_note_gives_examples_from_the_tools_this_run_has() {
+        let note = tool_names_note(&["list_tasks".to_owned(), "github_cli".to_owned()]);
+        assert!(
+            note.contains("(github_cli is mcp__threadlane__github_cli, list_tasks is mcp__threadlane__list_tasks)"),
+            "{note}"
+        );
+        assert!(!note.contains("memory_view"), "{note}");
+        assert!(
+            note.contains("for a full name it means this run is not offered that tool"),
+            "{note}"
+        );
     }
 }

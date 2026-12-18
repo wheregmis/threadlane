@@ -229,7 +229,7 @@ fn correction(names: &[String]) -> String {
     format!(
         "Threadlane: your calls to {bare} failed with \"No such tool available\" because they left out the `{prefix}` prefix. \
          Those tools are not withheld: this run has them as {full}. \
-         Call them by those full names, redo the steps those calls were for, and finish the work as your instructions say."
+         Call them by those full names, redo only the steps those calls were for that did not complete, and finish the work as your instructions say."
     )
 }
 

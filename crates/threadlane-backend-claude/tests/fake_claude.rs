@@ -444,7 +444,7 @@ async fn start_passes_every_option() {
     assert_eq!(note[0], "");
     assert!(
         note[1].starts_with("The system's tools come from the MCP server")
-            && note[1].contains("github_cli is mcp__threadlane__github_cli")
+            && note[1].contains("(send_message is mcp__threadlane__send_message)")
             && note[1].contains("not that the tool is withheld"),
         "{note:?}"
     );
@@ -947,6 +947,53 @@ exit 0"#,
         "{}",
         prompts[1]
     );
+}
+
+/// Review of #994: an agent that retried a refused bare call by the full
+/// name, and succeeded, is not told to redo anything.
+#[tokio::test]
+async fn a_run_that_recovers_from_a_bare_name_on_its_own_is_not_corrected() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let retry = json!({"type": "assistant", "session_id": SESSION, "message": {"content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "mcp__threadlane__send_message", "input": {}},
+    ]}})
+    .to_string();
+    let sent = json!({"type": "user", "session_id": SESSION, "message": {"content": [{
+        "type": "tool_result", "tool_use_id": "toolu_2", "is_error": false, "content": "sent",
+    }]}})
+    .to_string();
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r unexpected && exit 1
+exit 0"#,
+        prints(&[
+            init("connected"),
+            call,
+            refusal,
+            retry,
+            sent,
+            success("done")
+        ]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events: Vec<_> = collect(run.as_mut())
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                BackendEvent::ToolUse { .. } | BackendEvent::ToolResult { .. }
+            )
+        })
+        .collect();
+    assert_eq!(events, vec![started(), finished("done")]);
+    assert_eq!(recorded_prompts(&fake), ["Say hello."]);
 }
 
 #[tokio::test]
