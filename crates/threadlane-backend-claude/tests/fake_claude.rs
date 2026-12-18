@@ -164,14 +164,26 @@ fn prints(lines: &[String]) -> String {
     format!("cat <<'LINES'\n{}\nLINES", lines.join("\n"))
 }
 
+/// The run's events, letting it go on at each turn boundary as the runner
+/// does when the lane waits on nothing.
 async fn collect(run: &mut dyn BackendRun) -> Vec<BackendEvent> {
+    collect_going_on(run, true).await
+}
+
+/// The run's events; at each turn boundary it is let go on if `go_on`, else
+/// passed by as the runner does while the lane waits on a decision.
+async fn collect_going_on(run: &mut dyn BackendRun, go_on: bool) -> Vec<BackendEvent> {
     let mut events = Vec::new();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(20), run.next_event())
             .await
             .expect("the run produces events without hanging");
         match event {
-            Some(BackendEvent::TurnBoundary) => {}
+            Some(BackendEvent::TurnBoundary) => {
+                if go_on {
+                    run.go_on().await.expect("go on");
+                }
+            }
             Some(event) => events.push(event),
             None => break,
         }
@@ -922,17 +934,19 @@ exit 0"#,
             )
         })
         .collect();
-    let told = BackendEvent::Warning {
-        message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; the run was told the full names and went on.".into(),
+    let told = |n: u8| BackendEvent::Warning {
+        message: format!(
+            "claude refused `send_message`, called without the mcp__threadlane__ prefix; queued a correction with the full names ({n} of at most 2)."
+        ),
     };
     assert_eq!(
         events,
         vec![
             started(),
-            told.clone(),
-            told,
+            told(1),
+            told(2),
             BackendEvent::Warning {
-                message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; the run was not told the full names (told 2 of at most 2 times).".into(),
+                message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; gave up after 2 corrections.".into(),
             },
             finished("gave up"),
         ]
@@ -947,6 +961,122 @@ exit 0"#,
         "{}",
         prompts[1]
     );
+}
+
+/// The events of `run` without its tool calls and results.
+async fn collect_without_tools(run: &mut dyn BackendRun, go_on: bool) -> Vec<BackendEvent> {
+    collect_going_on(run, go_on)
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                BackendEvent::ToolUse { .. } | BackendEvent::ToolResult { .. }
+            )
+        })
+        .collect()
+}
+
+/// Review of #994: a refusal in a turn that ends the run, such as one that
+/// ran out of turns, is still recorded, though no correction can be sent.
+#[tokio::test]
+async fn a_bare_name_refusal_in_a_failed_turn_is_recorded() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let out_of_turns = json!({
+        "type": "result", "subtype": "error_max_turns", "is_error": true,
+        "session_id": SESSION, "num_turns": 9, "errors": ["Reached maximum number of turns"],
+    })
+    .to_string();
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+exit 0"#,
+        prints(&[init("connected"), call, refusal, out_of_turns]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events = collect_without_tools(run.as_mut(), true).await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        events[1],
+        BackendEvent::Warning {
+            message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; no correction was sent because the turn ended the run.".into(),
+        }
+    );
+    assert!(
+        matches!(events[2], BackendEvent::Failed { .. }),
+        "{events:?}"
+    );
+    assert_eq!(recorded_prompts(&fake), ["Say hello."]);
+}
+
+/// Review of #994: the correction starts no turn the runner would not
+/// start, such as while the lane waits on a decision; the refusal is
+/// still recorded.
+#[tokio::test]
+async fn a_run_not_let_go_on_is_not_corrected_but_the_refusal_is_recorded() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r unexpected && exit 1
+exit 0"#,
+        prints(&[init("connected"), call, refusal, success("waiting on you")]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events = collect_without_tools(run.as_mut(), false).await;
+    assert_eq!(
+        events,
+        vec![
+            started(),
+            BackendEvent::Warning {
+                message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; no correction was sent because the run did not go on after the turn.".into(),
+            },
+            finished("waiting on you"),
+        ]
+    );
+    assert_eq!(recorded_prompts(&fake), ["Say hello."]);
+}
+
+/// Review of #994: when claude ends without a result for the correction's
+/// turn, the run ends on the turn before it, which completed, rather than
+/// failing after a clean exit.
+#[tokio::test]
+async fn a_correction_turn_without_a_result_keeps_the_completed_turn() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r second
+printf '%s\n' "$second" >> @DIR@/stdin
+exit 0"#,
+        prints(&[init("connected"), call, refusal, success("could not")]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events = collect_without_tools(run.as_mut(), true).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(
+        matches!(&events[2], BackendEvent::Warning { message }
+            if message.starts_with("claude ended without a result for the turn after the tool-name correction (")
+                && message.ends_with("the run ends on the turn before it.")),
+        "{events:?}"
+    );
+    assert_eq!(events[3], finished("could not"));
+    assert_eq!(recorded_prompts(&fake).len(), 2);
 }
 
 /// Review of #994: an agent that retried a refused bare call by the full

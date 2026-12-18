@@ -50,8 +50,9 @@ pub(crate) struct StreamParser {
     /// name, until their result arrives.
     prefixed_calls: Vec<(String, String)>,
     /// The system tools a full-name call succeeded for since
-    /// [`Self::take_misnamed`]: the agent recovered from a bare-name refusal
-    /// on its own, so it needs no correction.
+    /// [`Self::take_misnamed`], and not refused by a bare name after it: the
+    /// agent recovered from a bare-name refusal on its own, so it needs no
+    /// correction.
     recovered: Vec<String>,
 }
 
@@ -314,8 +315,13 @@ impl StreamParser {
                 continue;
             };
             let (_, name) = self.bare_calls.swap_remove(at);
-            if *is_error && !self.misnamed.contains(&name) {
-                self.misnamed.push(name);
+            if *is_error {
+                // The last outcome for a tool wins: a refusal after a
+                // recovery needs a correction again.
+                self.recovered.retain(|tool| *tool != name);
+                if !self.misnamed.contains(&name) {
+                    self.misnamed.push(name);
+                }
             }
         }
     }
@@ -725,6 +731,54 @@ mod tests {
             parser.take_misnamed(),
             ["github_cli"],
             "a recovery counts for its own turn only"
+        );
+    }
+
+    /// Review of #994: the last outcome for a tool wins. A bare call refused
+    /// after a successful full-name call needs a correction again, and a
+    /// full-name call that succeeds after that suppresses it once more.
+    #[test]
+    fn a_refusal_after_a_recovery_is_reported() {
+        let mut parser = StreamParser::new(true)
+            .with_system_tools(vec!["github_cli".to_owned(), "memory_view".to_owned()]);
+        let call = |id: &str, name: &str| {
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": {}},
+            ]}})
+            .to_string()
+        };
+        let result = |id: &str, is_error: bool| {
+            json!({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": "x",
+            }]}})
+            .to_string()
+        };
+        feed(
+            &mut parser,
+            &[
+                &call("toolu_1", "github_cli"),
+                &result("toolu_1", true),
+                &call("toolu_2", "mcp__threadlane__github_cli"),
+                &result("toolu_2", false),
+                &call("toolu_3", "github_cli"),
+                &result("toolu_3", true),
+            ],
+        );
+        assert_eq!(parser.take_misnamed(), ["github_cli"]);
+        feed(
+            &mut parser,
+            &[
+                &call("toolu_4", "mcp__threadlane__memory_view"),
+                &result("toolu_4", false),
+                &call("toolu_5", "memory_view"),
+                &result("toolu_5", true),
+                &call("toolu_6", "mcp__threadlane__memory_view"),
+                &result("toolu_6", false),
+            ],
+        );
+        assert!(
+            parser.take_misnamed().is_empty(),
+            "a full-name success after the refusal still recovers"
         );
     }
 

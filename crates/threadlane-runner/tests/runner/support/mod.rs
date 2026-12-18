@@ -163,11 +163,17 @@ pub async fn settle() {
 pub struct CountingBackend {
     pub scripted: ScriptedBackend,
     stops: Arc<AtomicUsize>,
+    go_ons: Arc<AtomicUsize>,
 }
 
 impl CountingBackend {
     pub fn stops(&self) -> usize {
         self.stops.load(Ordering::SeqCst)
+    }
+
+    /// How many times the runner asked a run to go on after a turn boundary.
+    pub fn go_ons(&self) -> usize {
+        self.go_ons.load(Ordering::SeqCst)
     }
 }
 
@@ -197,6 +203,7 @@ impl AgentBackend for CountingBackend {
         Ok(Box::new(CountingRun {
             inner,
             stops: Arc::clone(&self.stops),
+            go_ons: Arc::clone(&self.go_ons),
         }))
     }
 
@@ -209,6 +216,7 @@ impl AgentBackend for CountingBackend {
 struct CountingRun {
     inner: Box<dyn BackendRun>,
     stops: Arc<AtomicUsize>,
+    go_ons: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -219,6 +227,11 @@ impl BackendRun for CountingRun {
 
     async fn fold_in(&mut self, message: &str) -> Result<bool, BackendError> {
         self.inner.fold_in(message).await
+    }
+
+    async fn go_on(&mut self) -> Result<bool, BackendError> {
+        self.go_ons.fetch_add(1, Ordering::SeqCst);
+        self.inner.go_on().await
     }
 
     async fn stop(&mut self) -> Result<(), BackendError> {
@@ -309,6 +322,7 @@ impl Harness {
         let backend = CountingBackend {
             scripted: ScriptedBackend::new(BackendKind::Claude, Arc::new(clock.clone())),
             stops: Arc::default(),
+            go_ons: Arc::default(),
         };
         let mut config = RunnerConfig {
             lanes_dir: dir.path().join("lanes"),
