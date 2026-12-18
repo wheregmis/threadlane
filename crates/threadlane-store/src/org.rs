@@ -350,12 +350,12 @@ impl OrgStore for HubDb {
         })
     }
 
-    async fn project_triage(&self, id: ProjectId) -> StoreResult<Option<Triage>> {
+    async fn project_triage(&self, id: ProjectId) -> StoreResult<(Option<Triage>, Option<Triage>)> {
         query_opt(
             &self.db.reader()?,
-            "SELECT triage FROM projects WHERE id = ?1",
+            "SELECT p.triage, s.triage FROM projects p, space s WHERE p.id = ?1 AND s.id = 1",
             params![id.get()],
-            |row| Cols(row).opt_de(0),
+            |row| Ok((Cols(row).opt_de(0)?, Cols(row).opt_de(1)?)),
         )
         .await?
         .ok_or_else(|| StoreError::not_found("project", id))
@@ -376,6 +376,28 @@ impl OrgStore for HubDb {
         if changed != 1 {
             return Err(StoreError::not_found("project", id));
         }
+        tx.commit().await
+    }
+
+    async fn space_triage(&self) -> StoreResult<Option<Triage>> {
+        query_one(
+            &self.db.reader()?,
+            "SELECT triage FROM space WHERE id = 1",
+            (),
+            |row| Cols(row).opt_de(0),
+        )
+        .await
+    }
+
+    async fn set_space_triage(&self, triage: Option<&Triage>) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let stored = triage.map(json_text).transpose()?;
+        exec(
+            tx.conn(),
+            "UPDATE space SET triage = ?1 WHERE id = 1",
+            params![stored.map_or(turso::Value::Null, turso::Value::Text)],
+        )
+        .await?;
         tx.commit().await
     }
 

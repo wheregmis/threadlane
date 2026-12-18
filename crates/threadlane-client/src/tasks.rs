@@ -280,7 +280,8 @@ impl ClientCore {
     }
 
     /// Sets a project's triage of lead wakes, or with `None` follows the
-    /// hub's configuration. An empty setting turns it off.
+    /// space's default (else the hub's configuration). An empty setting
+    /// turns it off.
     ///
     /// # Errors
     ///
@@ -298,6 +299,44 @@ impl ClientCore {
         match self.org(space, request).await? {
             (_, OrgReply::Triage { setting }) => Ok(setting),
             (space, _) => Err(wrong_reply(&space, "triage")),
+        }
+    }
+
+    /// Reads the space's default triage of lead wakes, which its projects
+    /// follow unless they set their own, with the hub's.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error (a hub
+    /// before space defaults refuses the request).
+    pub async fn space_triage(
+        &self,
+        space: Option<&str>,
+    ) -> Result<threadlane_core::triage::TriageSetting, ClientError> {
+        match self.org(space, OrgRequest::SpaceTriage).await? {
+            (_, OrgReply::Triage { setting }) => Ok(setting),
+            (space, _) => Err(wrong_reply(&space, "space triage")),
+        }
+    }
+
+    /// Sets the space's default triage of lead wakes, or with `None` lets
+    /// its projects follow the hub's configuration. An empty setting turns
+    /// it off for every project without its own.
+    ///
+    /// # Errors
+    ///
+    /// No such hub, several hubs and none named, or the hub's error.
+    pub async fn set_space_triage(
+        &self,
+        space: Option<&str>,
+        triage: Option<threadlane_core::triage::Triage>,
+    ) -> Result<threadlane_core::triage::TriageSetting, ClientError> {
+        match self
+            .org(space, OrgRequest::SetSpaceTriage { triage })
+            .await?
+        {
+            (_, OrgReply::Triage { setting }) => Ok(setting),
+            (space, _) => Err(wrong_reply(&space, "space triage")),
         }
     }
 

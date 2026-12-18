@@ -123,6 +123,50 @@ async fn bootstrap_creates_space_and_general_project_once() {
 }
 
 #[tokio::test]
+async fn the_space_triage_default_is_stored_apart_from_projects() {
+    use threadlane_core::triage::{GITHUB, ROUTINE, Triage};
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    assert_eq!(hub.space_triage().await.unwrap(), None, "follows the hub");
+
+    let mut space = Triage::default();
+    space.set(ROUTINE, Some(BackendKind::Codex), "mini");
+    hub.set_space_triage(Some(&space)).await.unwrap();
+    assert_eq!(hub.space_triage().await.unwrap(), Some(space.clone()));
+    assert_eq!(
+        hub.project_triage(general.id).await.unwrap(),
+        (None, Some(space.clone())),
+        "a project keeps following, read with the space's default"
+    );
+
+    // Saving the space's other settings leaves its triage alone.
+    let mut settings = hub.space().await.unwrap();
+    settings.paused = true;
+    hub.update_space(&settings).await.unwrap();
+    assert_eq!(hub.space_triage().await.unwrap(), Some(space));
+
+    let mut own = Triage::default();
+    own.set(GITHUB, None, "haiku");
+    hub.set_project_triage(general.id, Some(&own))
+        .await
+        .unwrap();
+    hub.set_space_triage(Some(&Triage::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.space_triage().await.unwrap(),
+        Some(Triage::default()),
+        "off"
+    );
+    assert_eq!(
+        hub.project_triage(general.id).await.unwrap(),
+        (Some(own), Some(Triage::default()))
+    );
+    hub.set_space_triage(None).await.unwrap();
+    assert_eq!(hub.space_triage().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn reopening_a_file_keeps_data_and_does_not_rebootstrap() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.db");

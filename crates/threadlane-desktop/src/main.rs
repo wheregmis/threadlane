@@ -1506,22 +1506,7 @@ impl Desktop {
                     self.load_routines(vec![(space.clone(), project.clone())], cx);
                 }
                 if tab == Tab::Team {
-                    let (in_space, named) = (space.clone(), project.clone());
-                    let for_triage = Arc::clone(&core);
-                    self.run(
-                        async move {
-                            let setting = for_triage
-                                .read()
-                                .await
-                                .triage(Some(&in_space), Some(&named))
-                                .await;
-                            (in_space, named, setting)
-                        },
-                        |this, (space, project, setting), _| {
-                            this.state.apply_triage(space, project, setting);
-                        },
-                        cx,
-                    );
+                    self.load_triage(space.clone(), Some(project.clone()), cx);
                 }
                 if tab == Tab::Memory {
                     let (in_space, named) = (space.clone(), project.clone());
@@ -1651,6 +1636,8 @@ impl Desktop {
                     .map(|space| space.name.clone())
                     .collect();
                 for space in skill_spaces {
+                    // The space's default lead wake triage, for its Team page.
+                    self.load_triage(space.clone(), None, cx);
                     self.load_space_skills(space, cx);
                 }
                 let projects = self

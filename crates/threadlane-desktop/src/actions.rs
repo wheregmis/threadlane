@@ -68,41 +68,75 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Saves the Team tab's triage draft for a project, or with
-    /// `follow_hub` lets the project follow the hub's configuration again.
+    /// Saves a Team triage draft for a project, or with no project for the
+    /// space's default; with `follow` the project follows the space's
+    /// default (else the hub's) again, and the space follows the hub's.
     pub(crate) fn save_triage(
         &mut self,
         space: String,
-        project: String,
-        follow_hub: bool,
+        project: Option<String>,
+        follow: bool,
         cx: &mut Context<Self>,
     ) {
         let values = self
             .triage_inputs
             .each_ref()
             .map(|input| input.read(cx).value());
-        let fields = (!follow_hub).then(|| values.each_ref().map(|value| value.as_ref()));
-        let Some(triage) = self.state.submit_triage(&space, &project, fields) else {
+        let fields = (!follow).then(|| values.each_ref().map(|value| value.as_ref()));
+        let Some(triage) = self.state.submit_triage(&space, project.as_deref(), fields) else {
             cx.notify();
             return;
         };
         let core = Arc::clone(&self.core);
         self.run(
             async move {
-                let result = core
-                    .read()
-                    .await
-                    .set_triage(Some(&space), Some(&project), triage)
-                    .await;
+                let core = core.read().await;
+                let result = match &project {
+                    Some(project) => core.set_triage(Some(&space), Some(project), triage).await,
+                    None => core.set_space_triage(Some(&space), triage).await,
+                };
                 (space, project, result)
             },
             |this, (space, project, result), cx| {
-                this.state.finish_triage(&space, &project, result);
+                let failed = result.is_err();
+                this.state.finish_triage(&space, project.as_deref(), result);
+                if failed {
+                    // The save may have committed with only its answer
+                    // lost: read the setting again before any retry.
+                    this.load_triage(space, project, cx);
+                }
                 cx.notify();
             },
             cx,
         );
         cx.notify();
+    }
+
+    /// Reads a project's lead wake triage, or with no project the space's
+    /// default; an answer a save has overtaken is dropped.
+    pub(crate) fn load_triage(
+        &mut self,
+        space: String,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let read = self.state.triage_read(&space, project.as_deref());
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let core = core.read().await;
+                let setting = match &project {
+                    Some(named) => core.triage(Some(&space), Some(named)).await,
+                    None => core.space_triage(Some(&space)).await,
+                };
+                (space, project, setting)
+            },
+            move |this, (space, project, setting), cx| {
+                this.state.apply_triage_read(space, project, read, setting);
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// Opens the "+ New agent" form in `space` and lists its templates.

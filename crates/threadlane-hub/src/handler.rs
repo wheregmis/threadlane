@@ -87,6 +87,21 @@ impl ClientApi {
         }
     }
 
+    /// A project's or the space's triage setting as it may be stored:
+    /// trimmed, known kinds, and backends this hub has.
+    fn checked_triage(
+        &self,
+        triage: Option<&threadlane_core::triage::Triage>,
+    ) -> Result<Option<threadlane_core::triage::Triage>, ApiError> {
+        let Some(triage) = triage else {
+            return Ok(None);
+        };
+        let triage = threadlane_core::triage::check_triage(triage).map_err(ApiError::Invalid)?;
+        threadlane_core::triage::check_triage_backends(&triage, &self.core.configured_backends())
+            .map_err(ApiError::Invalid)?;
+        Ok(Some(triage))
+    }
+
     async fn agent_named(&self, name: &str) -> Result<Agent, ApiError> {
         let name = name.trim();
         self.core
@@ -1286,18 +1301,7 @@ impl HubApi for ClientApi {
             }
             OrgRequest::SetTriage { project, triage } => {
                 let project = self.project_named(project.as_deref()).await?;
-                let triage = triage
-                    .as_ref()
-                    .map(threadlane_core::triage::check_triage)
-                    .transpose()
-                    .map_err(ApiError::Invalid)?;
-                if let Some(triage) = &triage {
-                    threadlane_core::triage::check_triage_backends(
-                        triage,
-                        &self.core.configured_backends(),
-                    )
-                    .map_err(ApiError::Invalid)?;
-                }
+                let triage = self.checked_triage(triage.as_ref())?;
                 db.set_project_triage(project.id, triage.as_ref())
                     .await
                     .map_err(project_error)?;
@@ -1307,6 +1311,18 @@ impl HubApi for ClientApi {
                         .triage_setting(&project)
                         .await
                         .map_err(api_error)?,
+                })
+            }
+            OrgRequest::SpaceTriage => Ok(OrgReply::Triage {
+                setting: self.core.space_triage_setting().await.map_err(api_error)?,
+            }),
+            OrgRequest::SetSpaceTriage { triage } => {
+                let triage = self.checked_triage(triage.as_ref())?;
+                db.set_space_triage(triage.as_ref())
+                    .await
+                    .map_err(api_error)?;
+                Ok(OrgReply::Triage {
+                    setting: self.core.space_triage_setting().await.map_err(api_error)?,
                 })
             }
             OrgRequest::Stop {

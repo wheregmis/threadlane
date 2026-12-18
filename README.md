@@ -446,7 +446,11 @@ running or ended task (not a cancelled one, whose work was given up) always
 wake the lead without asking it, and so does any error, timeout or
 unclear answer. Set the model per kind of wake (`routine`, `follow_up`,
 `github`, `outside_event`) in the project's Setup → Team page, per routine
-with `routine triage`, or as the hub's default for projects that set none.
+with `routine triage`, as the space's default on its Team page (Team,
+routines, usage), or as the hub's default. A project's own setting wins,
+then the space's default, then the hub's; Team says which one applies, and
+**Follow space default** (or **Follow hub setting** when the space sets
+none) drops a project's own setting.
 Each kind also names the backend that runs its model (claude, codex,
 antigravity or opencode). Setup offers the backends the hub machine can run
 and, once its models are synced, that backend's models. A model listed only

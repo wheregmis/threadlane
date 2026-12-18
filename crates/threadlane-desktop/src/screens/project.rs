@@ -2979,21 +2979,34 @@ impl Desktop {
 
     /// Which cheap model, if any, triages each kind of the lead's wakes
     /// before it runs, and on which backend: shown, edited, or set to
-    /// follow the hub's.
-    fn triage_card(
+    /// follow the level above. A project's (`Some`) follows the space's
+    /// default, else the hub's; the space's (`None`) follows the hub's.
+    pub(crate) fn triage_card(
         &self,
         space: &str,
-        project: &str,
+        project: Option<&str>,
         archived: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let muted = cx.theme().muted_foreground;
+        // Element ids and spoken names for this card's controls.
+        let id = project.map_or_else(
+            || format!("space-{space}"),
+            |project| format!("project-{project}"),
+        );
+        let whose = project.map_or_else(|| format!("the {space} space"), str::to_owned);
         let mut panel = v_flex()
             .gap(SM)
             .p(MD)
             .bg(cx.theme().muted)
             .rounded(ROW_RADIUS)
             .child(section("Lead wake triage"))
+            .children(project.is_none().then(|| {
+                div().text_size(TYPE_BODY).text_color(muted).child(
+                    "The default for every project in this space. A project can set its own \
+                     in its Setup → Team, which replaces this one.",
+                )
+            }))
             .child(div().text_size(TYPE_BODY).text_color(muted).child(
                 "A cheap model can look at a routine, follow-up or notification first and keep \
                  the lead asleep when nothing needs doing; the reason shows under \"Recorded, not \
@@ -3058,18 +3071,18 @@ impl Desktop {
             ));
         }
         panel = panel.child(meta(view.source, cx));
-        let (in_space, named) = (space.to_owned(), project.to_owned());
+        let (in_space, named) = (space.to_owned(), project.map(str::to_owned));
         let controls = match editing {
             Some(saving) => h_flex()
                 .gap(SM)
                 .child(
-                    button(SharedString::from(format!("save-triage-{project}")))
+                    button(SharedString::from(format!("save-triage-{id}")))
                         .small()
                         .primary()
                         .disabled(saving)
                         .icon(AppIcon::Save)
                         .label(if saving { "Saving…" } else { "Save triage" })
-                        .accessibility_label(format!("Save lead wake triage for {project}"))
+                        .accessibility_label(format!("Save lead wake triage for {whose}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save_triage(in_space.clone(), named.clone(), false, cx);
                         })),
@@ -3088,19 +3101,26 @@ impl Desktop {
                         })),
                 ),
             None => {
-                let (follow_space, follow_named) = (space.to_owned(), project.to_owned());
+                let (follow_space, follow_named) = (space.to_owned(), project.map(str::to_owned));
+                let follows = if view.follow == "Follow space default" {
+                    "the space's default"
+                } else {
+                    "the hub's"
+                };
                 h_flex()
                     .gap(SM)
                     .child(
-                        button(SharedString::from(format!("edit-triage-{project}")))
+                        button(SharedString::from(format!("edit-triage-{id}")))
                             .small()
                             .outline()
                             .icon(AppIcon::Pencil)
                             .label("Edit triage")
                             .disabled(archived || !self.state.can_edit_triage())
-                            .accessibility_label(format!("Edit lead wake triage for {project}"))
+                            .accessibility_label(format!("Edit lead wake triage for {whose}"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(values) = this.state.edit_triage(&in_space, &named) {
+                                if let Some(values) =
+                                    this.state.edit_triage(&in_space, named.as_deref())
+                                {
                                     for (input, value) in this.triage_inputs.iter().zip(values) {
                                         input.update(cx, |input, cx| {
                                             input.set_value(value, window, cx);
@@ -3114,13 +3134,13 @@ impl Desktop {
                             })),
                     )
                     .children(view.own.then(|| {
-                        button(SharedString::from(format!("follow-hub-triage-{project}")))
+                        button(SharedString::from(format!("follow-triage-{id}")))
                             .small()
                             .ghost()
-                            .label("Follow hub setting")
+                            .label(view.follow)
                             .disabled(archived || !self.state.can_edit_triage())
                             .accessibility_label(format!(
-                                "Make {project} follow the hub's lead wake triage"
+                                "Make {whose} follow {follows} lead wake triage"
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_triage(
@@ -3248,7 +3268,7 @@ impl Desktop {
                     .child(ceiling.disabled(archived)),
             )
             .children(locked_note(&card.choices, muted));
-        rows = rows.child(self.triage_card(space, project, archived, cx));
+        rows = rows.child(self.triage_card(space, Some(project), archived, cx));
         let gap = self.state.project_gap(space, project, Part::Bindings);
         let agents = self.state.agent_rows(space, project);
         let team = Screen::Agents(Some(space.to_owned()));
