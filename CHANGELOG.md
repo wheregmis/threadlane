@@ -5,9 +5,7 @@
 
 ### Bug Fixes
 
-* **opencode:** fall back to opencode when opencode2 is not installed ([64ed6d1](https://github.com/wheregmis/threadlane/commit/64ed6d135bbc5bb6311f8d7ca1e955941f34d0be))
 * **opencode:** fall back to opencode when opencode2 is not installed ([f00ca58](https://github.com/wheregmis/threadlane/commit/f00ca58912bddbeb997d5d799b627ec5945afe54))
-* **opencode:** run a configured program as given ([97e542d](https://github.com/wheregmis/threadlane/commit/97e542d755b978a5c703649f98ac6ad1e13a4635))
 * **opencode:** run a configured program as given ([b5d02ed](https://github.com/wheregmis/threadlane/commit/b5d02ed3759e2ec19e8b5ac2cdcbbc2807b17707))
 
 ## [0.1.81](https://github.com/wheregmis/threadlane/compare/v0.1.80...v0.1.81) (2026-12-18)
