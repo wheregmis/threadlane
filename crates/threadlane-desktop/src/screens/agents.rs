@@ -20,7 +20,9 @@ use super::agent_edit::backend_picker;
 use super::{empty, gap_line};
 use crate::components::{button, card, count, field, meta, page_header, section};
 use crate::icons::AppIcon;
-use crate::tokens::{BADGE_RADIUS, FORM_WIDTH, LG, MD, SCROLLBAR_GUTTER, SM, TYPE_META, XL, XS};
+use crate::tokens::{
+    BADGE_RADIUS, FORM_WIDTH, LG, MD, READING_WIDTH, SCROLLBAR_GUTTER, SM, TYPE_META, XL, XS,
+};
 use crate::{Desktop, Screen, Tab};
 
 impl Desktop {
@@ -109,15 +111,22 @@ impl Desktop {
                     // Give each panel a readable width; flex-wrap stacks them when they
                     // no longer fit side by side, including at larger text sizes.
                     let panel = || v_flex().flex_1().flex_basis(rems(25.)).min_w_0();
-                    part = part.child(
-                        h_flex()
-                            .min_w_0()
-                            .items_start()
-                            .flex_wrap()
-                            .gap(XL)
-                            .child(panel().child(self.space_agent_roster(space, cx)))
-                            .child(panel().child(self.space_project_assignments(space, cx))),
-                    );
+                    part = part
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_start()
+                                .flex_wrap()
+                                .gap(XL)
+                                .child(panel().child(self.space_agent_roster(space, cx)))
+                                .child(panel().child(self.space_project_assignments(space, cx))),
+                        )
+                        .child(div().w_full().max_w(READING_WIDTH).child(self.triage_card(
+                            &space.name,
+                            None,
+                            false,
+                            cx,
+                        )));
                 }
                 spaces = spaces.child(part);
             }

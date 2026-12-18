@@ -1598,9 +1598,11 @@ pub struct AppState {
     reply_streaming: HashMap<String, Result<bool, String>>,
     pacing_edit: Option<String>,
     pacing_saving: bool,
-    /// Each project's lead wake triage, for Setup → Team.
-    triage: HashMap<InSpace<String>, Result<threadlane_core::triage::TriageSetting, String>>,
-    triage_edit: Option<InSpace<String>>,
+    /// Each project's lead wake triage, for Setup → Team, and each space's
+    /// default (no project), for the space's Team page.
+    triage:
+        HashMap<InSpace<Option<String>>, Result<threadlane_core::triage::TriageSetting, String>>,
+    triage_edit: Option<InSpace<Option<String>>>,
     triage_saving: bool,
     /// The open triage editor's backend per kind of wake (`None`: any).
     triage_backends: [Option<threadlane_core::model::BackendKind>; 4],

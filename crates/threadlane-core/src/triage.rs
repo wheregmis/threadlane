@@ -359,7 +359,10 @@ mod tests {
             hub: hub.clone(),
             ..TriageSetting::default()
         };
-        assert_eq!((setting.effective(), setting.level()), (&hub, TriageLevel::Hub));
+        assert_eq!(
+            (setting.effective(), setting.level()),
+            (&hub, TriageLevel::Hub)
+        );
         setting.space = Some(space.clone());
         assert_eq!(
             (setting.effective(), setting.level()),
@@ -376,7 +379,10 @@ mod tests {
 
         setting.space = Some(Triage::default());
         setting.project = None;
-        assert!(setting.effective().is_off(), "an empty space default is off");
+        assert!(
+            setting.effective().is_off(),
+            "an empty space default is off"
+        );
         assert_eq!(setting.level(), TriageLevel::Space);
     }
 

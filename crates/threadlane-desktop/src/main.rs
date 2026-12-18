@@ -1518,7 +1518,7 @@ impl Desktop {
                             (in_space, named, setting)
                         },
                         |this, (space, project, setting), _| {
-                            this.state.apply_triage(space, project, setting);
+                            this.state.apply_triage(space, Some(project), setting);
                         },
                         cx,
                     );
@@ -1651,6 +1651,19 @@ impl Desktop {
                     .map(|space| space.name.clone())
                     .collect();
                 for space in skill_spaces {
+                    // The space's default lead wake triage, for its Team page.
+                    let (in_space, for_triage) = (space.clone(), Arc::clone(&core));
+                    self.run(
+                        async move {
+                            let setting =
+                                for_triage.read().await.space_triage(Some(&in_space)).await;
+                            (in_space, setting)
+                        },
+                        |this, (space, setting), _| {
+                            this.state.apply_triage(space, None, setting);
+                        },
+                        cx,
+                    );
                     self.load_space_skills(space, cx);
                 }
                 let projects = self
@@ -1725,6 +1738,19 @@ impl Desktop {
                     .map(|space| space.name.clone())
                     .collect();
                 for space in skill_spaces {
+                    // The space's default lead wake triage, for its Team page.
+                    let (in_space, for_triage) = (space.clone(), Arc::clone(&core));
+                    self.run(
+                        async move {
+                            let setting =
+                                for_triage.read().await.space_triage(Some(&in_space)).await;
+                            (in_space, setting)
+                        },
+                        |this, (space, setting), _| {
+                            this.state.apply_triage(space, None, setting);
+                        },
+                        cx,
+                    );
                     self.load_space_skills(space, cx);
                 }
                 let projects = self.state.timeline_projects();

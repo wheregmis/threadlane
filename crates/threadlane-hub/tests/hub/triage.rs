@@ -862,7 +862,11 @@ async fn the_space_default_is_checked_like_a_projects() {
     let refused = hub
         .api
         .org(OrgRequest::SetSpaceTriage {
-            triage: Some(on(triage(&[(ROUTINE, "mini")]), ROUTINE, BackendKind::Codex)),
+            triage: Some(on(
+                triage(&[(ROUTINE, "mini")]),
+                ROUTINE,
+                BackendKind::Codex,
+            )),
         })
         .await;
     assert!(

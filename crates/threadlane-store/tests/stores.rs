@@ -147,9 +147,17 @@ async fn the_space_triage_default_is_stored_apart_from_projects() {
 
     let mut own = Triage::default();
     own.set(GITHUB, None, "haiku");
-    hub.set_project_triage(general.id, Some(&own)).await.unwrap();
-    hub.set_space_triage(Some(&Triage::default())).await.unwrap();
-    assert_eq!(hub.space_triage().await.unwrap(), Some(Triage::default()), "off");
+    hub.set_project_triage(general.id, Some(&own))
+        .await
+        .unwrap();
+    hub.set_space_triage(Some(&Triage::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.space_triage().await.unwrap(),
+        Some(Triage::default()),
+        "off"
+    );
     assert_eq!(hub.project_triage(general.id).await.unwrap(), Some(own));
     hub.set_space_triage(None).await.unwrap();
     assert_eq!(hub.space_triage().await.unwrap(), None);

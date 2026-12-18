@@ -68,36 +68,37 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Saves the Team tab's triage draft for a project, or with
-    /// `follow_hub` lets the project follow the hub's configuration again.
+    /// Saves a Team triage draft for a project, or with no project for the
+    /// space's default; with `follow` the project follows the space's
+    /// default (else the hub's) again, and the space follows the hub's.
     pub(crate) fn save_triage(
         &mut self,
         space: String,
-        project: String,
-        follow_hub: bool,
+        project: Option<String>,
+        follow: bool,
         cx: &mut Context<Self>,
     ) {
         let values = self
             .triage_inputs
             .each_ref()
             .map(|input| input.read(cx).value());
-        let fields = (!follow_hub).then(|| values.each_ref().map(|value| value.as_ref()));
-        let Some(triage) = self.state.submit_triage(&space, &project, fields) else {
+        let fields = (!follow).then(|| values.each_ref().map(|value| value.as_ref()));
+        let Some(triage) = self.state.submit_triage(&space, project.as_deref(), fields) else {
             cx.notify();
             return;
         };
         let core = Arc::clone(&self.core);
         self.run(
             async move {
-                let result = core
-                    .read()
-                    .await
-                    .set_triage(Some(&space), Some(&project), triage)
-                    .await;
+                let core = core.read().await;
+                let result = match &project {
+                    Some(project) => core.set_triage(Some(&space), Some(project), triage).await,
+                    None => core.set_space_triage(Some(&space), triage).await,
+                };
                 (space, project, result)
             },
             |this, (space, project, result), cx| {
-                this.state.finish_triage(&space, &project, result);
+                this.state.finish_triage(&space, project.as_deref(), result);
                 cx.notify();
             },
             cx,
