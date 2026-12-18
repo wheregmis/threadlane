@@ -134,21 +134,46 @@ impl ClientCore {
     }
 
     /// Names the cheap model that triages routine `timer` before each
-    /// occurrence wakes the lead, or with `None` follows the project's
-    /// setting for routines.
+    /// occurrence wakes the lead, and the backend that runs it (`None`: the
+    /// hub machine's first free one), or with no model follows the
+    /// project's setting for routines.
     ///
     /// # Errors
     ///
     /// No such hub or timer, several hubs and none named, or the hub's error.
+    /// A backend the hub did not save, as a hub older than backend choice
+    /// ignores it, is an error too.
     pub async fn set_routine_triage_model(
         &self,
         space: Option<&str>,
         timer: &str,
         model: Option<String>,
+        backend: Option<threadlane_core::model::BackendKind>,
     ) -> Result<Timer, ClientError> {
         let timer = self.timer_id(space, timer)?;
-        self.one_timer(space, TimerRequest::SetTriageModel { timer, model })
-            .await
+        let saved = self
+            .one_timer(
+                space,
+                TimerRequest::SetTriageModel {
+                    timer,
+                    model,
+                    backend,
+                },
+            )
+            .await?;
+        if let Some(backend) = backend
+            && saved.triage_backend != Some(backend)
+        {
+            let (name, _api) = self.target(space)?;
+            return Err(api_error(
+                &name,
+                ApiError::Invalid(format!(
+                    "the hub saved routine {timer}'s triage model but not the {backend} \
+                     backend; it is older than choosing a triage backend, so update it"
+                )),
+            ));
+        }
+        Ok(saved)
     }
 
     /// Resumes a paused timer.

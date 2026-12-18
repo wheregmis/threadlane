@@ -1645,11 +1645,15 @@ pub enum TimerRequest {
         pull_request: Option<PrWatch>,
     },
     /// Names the cheap model that triages a routine of yours before each
-    /// occurrence wakes the lead, or with `None` follows the project's
-    /// setting for routines again.
+    /// occurrence wakes the lead, and the backend that runs it (`None`: the
+    /// hub machine's first free one), or with no model follows the
+    /// project's setting for routines again. A hub before backends could be
+    /// chosen ignores `backend`.
     SetTriageModel {
         timer: TimerId,
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<BackendKind>,
     },
 }
 

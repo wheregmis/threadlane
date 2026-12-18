@@ -445,7 +445,35 @@ pub struct HubConfig {
     /// (`routine`, `follow_up`, `github`, `outside_event`) before the lead
     /// wakes, for projects whose Setup does not set their own. Off when
     /// absent.
-    pub triage: BTreeMap<String, String>,
+    pub triage: BTreeMap<String, TriageEntry>,
+}
+
+/// One kind of wake in `[triage]`: a model name, which runs on the hub
+/// machine's first free backend, or `{ backend = "codex", model = "…" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum TriageEntry {
+    Model(String),
+    On { backend: BackendKind, model: String },
+}
+
+impl HubConfig {
+    /// `[triage]` as a setting, unchecked.
+    fn triage(&self) -> threadlane_core::triage::Triage {
+        let mut triage = threadlane_core::triage::Triage::default();
+        for (kind, entry) in &self.triage {
+            let (backend, model) = match entry {
+                TriageEntry::Model(model) => (None, model),
+                TriageEntry::On { backend, model } => (Some(*backend), model),
+            };
+            // Keep blank models so checking sees every kind named.
+            triage.models.insert(kind.clone(), model.clone());
+            if let Some(backend) = backend {
+                triage.backends.insert(kind.clone(), backend);
+            }
+        }
+        triage
+    }
 }
 
 impl HubConfig {
@@ -625,10 +653,8 @@ impl HubConfig {
                 "backends.{name}.model must be a model name without surrounding spaces"
             );
         }
-        threadlane_core::triage::check_triage(&threadlane_core::triage::Triage {
-            models: self.triage.clone(),
-        })
-        .map_err(|error| anyhow::anyhow!("[triage]: {error}"))?;
+        threadlane_core::triage::check_triage(&self.triage())
+            .map_err(|error| anyhow::anyhow!("[triage]: {error}"))?;
         Ok(())
     }
 
@@ -690,10 +716,7 @@ impl HubConfig {
             .into_iter()
             .filter_map(|(kind, model)| Some((kind, model.clone()?)))
             .collect(),
-            triage: threadlane_core::triage::check_triage(&threadlane_core::triage::Triage {
-                models: self.triage.clone(),
-            })
-            .unwrap_or_default(),
+            triage: threadlane_core::triage::check_triage(&self.triage()).unwrap_or_default(),
         }
     }
 
@@ -1105,6 +1128,23 @@ mod tests {
         assert_eq!(triage.model("routine"), Some("haiku"));
         assert_eq!(triage.model("github"), Some("haiku"));
         assert_eq!(triage.model("follow_up"), None);
+        assert_eq!(
+            triage.backend("routine"),
+            None,
+            "a bare model runs on any backend"
+        );
+        let chosen = HubConfig::parse(
+            "[triage]\nroutine = \"haiku\"\ngithub = { backend = \"codex\", model = \"gpt-5-mini\" }",
+        )
+        .unwrap()
+        .settings()
+        .triage;
+        assert_eq!(chosen.backend("github"), Some(BackendKind::Codex));
+        assert_eq!(chosen.model("github"), Some("gpt-5-mini"));
+        assert_eq!(chosen.model("routine"), Some("haiku"));
+        assert!(
+            HubConfig::parse("[triage]\ngithub = { backend = \"nope\", model = \"m\" }").is_err()
+        );
         let error = HubConfig::parse("[triage]\nuser_message = \"haiku\"").unwrap_err();
         assert!(
             format!("{error:#}").contains("cannot be triaged"),

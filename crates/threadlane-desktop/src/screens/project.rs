@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadlane_core::ids::TaskId;
-use threadlane_core::model::Mode;
+use threadlane_core::model::{BackendKind, Mode};
 use threadlane_desktop::{
     Consequence, Destination, EarlierStatus, EmptyRegion, LeadPresence, Line, ModeChoice, Part,
     ProjectTasksViewMode, ReplyQuote, SpaceTasksViewMode, TaskGroup, When, build_task_dag,
@@ -2978,7 +2978,8 @@ impl Desktop {
     }
 
     /// Which cheap model, if any, triages each kind of the lead's wakes
-    /// before it runs: shown, edited, or set to follow the hub's.
+    /// before it runs, and on which backend: shown, edited, or set to
+    /// follow the hub's.
     fn triage_card(
         &self,
         space: &str,
@@ -2999,7 +3000,10 @@ impl Desktop {
                  acted on\" and in a routine's run history. \
                  It never acts or messages you. Your messages, answered decisions, task results, \
                  merges, approvals and anything on a task's pull request always wake the lead, \
-                 and so does any error or unclear answer. Leave a kind blank to keep it off.",
+                 and so does any error or unclear answer. For each kind, choose the backend on \
+                 the hub machine and its model; Any backend runs it on the first free one, and a \
+                 chosen backend that cannot run when a wake comes wakes the lead. Choose Off to \
+                 keep a kind off.",
             ));
         let view = match self.state.triage_view(space, project) {
             Ok(view) => view,
@@ -3013,8 +3017,9 @@ impl Desktop {
             }
         };
         let editing = self.state.triage_editor(space, project);
+        let drafted = self.state.triage_backends();
         for (index, (label, model)) in view.rows.iter().enumerate() {
-            let row = h_flex().gap(SM).w_full().child(
+            let row = h_flex().gap(SM).w_full().flex_wrap().child(
                 div()
                     .w(SHORT_LABEL_WIDTH)
                     .text_size(TYPE_BODY)
@@ -3022,13 +3027,35 @@ impl Desktop {
                     .child(*label),
             );
             panel = panel.child(match editing {
-                Some(saving) => row.child(
-                    field(&self.triage_inputs[index])
-                        .aria_label(format!("Triage model for {label} in {project}"))
-                        .disabled(saving),
-                ),
+                Some(saving) => row
+                    .child(self.triage_backend_menu(
+                        space,
+                        index,
+                        label,
+                        drafted[index],
+                        view.backends.as_deref(),
+                        saving,
+                        cx,
+                    ))
+                    .child(super::agent_edit::model_picker(
+                        self,
+                        space,
+                        &format!("triage-{index}"),
+                        drafted[index],
+                        (&format!("{label} triage"), false),
+                        ("Off", saving),
+                        &self.triage_inputs[index],
+                        cx,
+                    )),
                 None => row.child(div().text_size(TYPE_BODY).child(model.clone())),
             });
+        }
+        if editing.is_some() && view.backends.is_none() {
+            panel = panel.child(meta(
+                "This hub predates choosing a triage backend: models run on its first free \
+                 backend until it is updated.",
+                cx,
+            ));
         }
         panel = panel.child(meta(view.source, cx));
         let (in_space, named) = (space.to_owned(), project.to_owned());
@@ -3079,6 +3106,9 @@ impl Desktop {
                                             input.set_value(value, window, cx);
                                         });
                                     }
+                                    if this.state.models(&in_space).is_none() {
+                                        this.sync_models(in_space.clone(), cx);
+                                    }
                                     cx.notify();
                                 }
                             })),
@@ -3104,6 +3134,70 @@ impl Desktop {
             }
         };
         panel.child(controls)
+    }
+
+    /// One triage row's backend menu: Any backend and each backend the hub
+    /// machine can run, plus a saved one it cannot run now so the row
+    /// still shows it. Picking a backend clears a model only another
+    /// backend lists.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the row, its draft and what the hub offers"
+    )]
+    fn triage_backend_menu(
+        &self,
+        space: &str,
+        row: usize,
+        label: &str,
+        picked: Option<BackendKind>,
+        offered: Option<&[BackendKind]>,
+        saving: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current: SharedString = picked.map_or("Any backend", BackendKind::as_str).into();
+        let mut choices: Vec<Option<BackendKind>> = vec![None];
+        choices.extend(offered.unwrap_or_default().iter().copied().map(Some));
+        if picked.is_some() && !choices.contains(&picked) {
+            choices.push(picked);
+        }
+        let view = cx.entity().downgrade();
+        let space = space.to_owned();
+        button(SharedString::from(format!("triage-{row}-backend")))
+            .outline()
+            .label(current.clone())
+            .dropdown_caret(true)
+            .disabled(saving || offered.is_none())
+            .accessibility_label(format!("{label} triage backend, {current}"))
+            .dropdown_menu(move |mut menu, _, _| {
+                for choice in &choices {
+                    let (view, choice, space) = (view.clone(), *choice, space.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(choice.map_or("Any backend", BackendKind::as_str))
+                            .checked(choice == picked)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.state.pick_triage_backend(row, choice);
+                                    let input = &this.triage_inputs[row];
+                                    let model = input.read(cx).value().to_string();
+                                    if let Some(backend) = choice
+                                        && threadlane_desktop::model_belongs_elsewhere(
+                                            this.state.models(&space),
+                                            backend,
+                                            &model,
+                                        )
+                                        .is_some()
+                                    {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     /// The project's mode and each assigned agent's on/off, own mode, and

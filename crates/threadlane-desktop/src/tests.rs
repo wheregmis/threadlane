@@ -1237,6 +1237,7 @@ fn timer(id: i64, project: ProjectId, recurrence: Option<Recurrence>, by: TimerC
         missed_grace_minutes: None,
         watch_pr: None,
         triage_model: None,
+        triage_backend: None,
         requested: by == TimerCreator::User,
     }
 }

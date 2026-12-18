@@ -870,6 +870,10 @@ enum RoutineCommand {
         /// The model, as the hub machine's backend names it.
         #[arg(group = "model_or_inherit")]
         model: Option<String>,
+        /// The backend that runs the model (claude, codex, antigravity or
+        /// opencode); left out, the hub machine's first free backend runs it.
+        #[arg(long, requires = "model")]
+        backend: Option<BackendKind>,
         /// Drop the routine's own model and follow the project's triage
         /// setting for routines again.
         #[arg(long, group = "model_or_inherit")]
@@ -1800,10 +1804,11 @@ async fn routine(core: &ClientCore, command: RoutineCommand) -> anyhow::Result<(
             space,
             timer,
             model,
+            backend,
             inherit: _,
         } => {
             let timer = core
-                .set_routine_triage_model(space.as_deref(), &timer, model)
+                .set_routine_triage_model(space.as_deref(), &timer, model, backend)
                 .await?;
             println!("{}", timer_line(&timer));
         }
@@ -1842,7 +1847,10 @@ fn timer_line(timer: &Timer) -> String {
     let triage = timer
         .triage_model
         .as_ref()
-        .map_or_else(String::new, |model| format!(", triaged by {model}"));
+        .map_or_else(String::new, |model| match timer.triage_backend {
+            Some(backend) => format!(", triaged by {model} on {backend}"),
+            None => format!(", triaged by {model}"),
+        });
     format!(
         "{} {what}, {next}{paused}{by}{policy}{watch}{triage}: {}",
         timer.id, timer.instruction

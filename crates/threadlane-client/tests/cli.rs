@@ -506,6 +506,23 @@ impl HubApi for FakeHub {
                     ),
                 }
             }
+            // Timer 9 answers as a hub older than triage backends, which
+            // ignores the backend.
+            TimerRequest::SetTriageModel {
+                timer: id,
+                model,
+                backend,
+            } => {
+                let mut timer = timer(
+                    id.0,
+                    Some(daily_berlin()),
+                    TimerStatus::Active,
+                    TimerCreator::User,
+                );
+                timer.triage_model = model;
+                timer.triage_backend = backend.filter(|_| id.0 != 9);
+                TimerReply::Timer { timer }
+            }
             other => return Err(ApiError::Invalid(format!("unsupported {other:?}"))),
         })
     }
@@ -612,6 +629,7 @@ fn timer(
         missed_grace_minutes: None,
         watch_pr: None,
         triage_model: None,
+        triage_backend: None,
         requested: true,
     }
 }
@@ -1510,6 +1528,27 @@ async fn the_cli_lists_adds_and_changes_routines() {
         assert!(!output.status.success(), "threadlane {bad:?} is refused");
     }
 
+    let saved = threadlane(
+        client_dir,
+        &["routine", "triage", "3", "cheap", "--backend", "codex"],
+    )
+    .await;
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let older = threadlane(
+        client_dir,
+        &["routine", "triage", "9", "cheap", "--backend", "codex"],
+    )
+    .await;
+    assert!(
+        !older.status.success(),
+        "a backend an older hub drops fails"
+    );
+    assert!(
+        stderr(&older).contains("not the codex backend"),
+        "{}",
+        stderr(&older)
+    );
+
     let sent = hub.fake.0.timers.lock().expect("lock").clone();
     assert_eq!(
         sent,
@@ -1545,6 +1584,16 @@ async fn the_cli_lists_adds_and_changes_routines() {
             TimerRequest::Pause { timer: TimerId(3) },
             TimerRequest::Resume { timer: TimerId(3) },
             TimerRequest::Cancel { timer: TimerId(3) },
+            TimerRequest::SetTriageModel {
+                timer: TimerId(3),
+                model: Some("cheap".to_owned()),
+                backend: Some(BackendKind::Codex),
+            },
+            TimerRequest::SetTriageModel {
+                timer: TimerId(9),
+                model: Some("cheap".to_owned()),
+                backend: Some(BackendKind::Codex),
+            },
         ]
     );
     hub.stop().await;

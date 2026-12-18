@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use threadlane_core::backend::BackendError;
+use threadlane_core::backend::{BackendError, Probe, encode_backends};
 use threadlane_core::client::{
     OrgReply, OrgRequest, OverviewReply, OverviewRequest, TimerReply, TimerRequest,
 };
 use threadlane_core::link::Begin;
 use threadlane_core::model::{
-    BackendKind, EventKind, EventStatus, LaneKind, Mode, NewEvent, NewRepository, NewTask,
-    Recurrence, Rule, TaskOrigin, TaskStatus, Timer, Trust,
+    BackendKind, EventKind, EventStatus, LaneKind, MachineReport, Mode, NewEvent, NewRepository,
+    NewTask, Recurrence, Rule, TaskOrigin, TaskStatus, Timer, Trust,
 };
 use threadlane_core::runtime::NoHooks;
 use threadlane_core::store::{InboxStore, OrgStore, TaskStore, TimerStore};
@@ -40,13 +40,51 @@ async fn hub() -> (TestHub, ScriptedBackend) {
     hub_with(HubSettings::default()).await
 }
 
+/// A hub with a Claude and a Codex backend, of which the hub machine
+/// reports `usable` as able to run.
+async fn two_backends(usable: &[BackendKind]) -> (TestHub, ScriptedBackend, ScriptedBackend) {
+    let plain = TestHub::with(HubSettings::default(), Arc::new(NoHooks)).await;
+    let claude = ScriptedBackend::new(BackendKind::Claude, Arc::new(plain.clock.clone()));
+    let codex = ScriptedBackend::new(BackendKind::Codex, Arc::new(plain.clock.clone()));
+    let core = plain
+        .core
+        .with_backends(vec![Arc::new(claude.clone()), Arc::new(codex.clone())]);
+    let hub = TestHub::around(core, plain.clock).await;
+    let probe = Probe {
+        installed: true,
+        version: Some("1.0.0".into()),
+        logged_in: true,
+        account_label: None,
+        usage: Vec::new(),
+    };
+    let probes: Vec<_> = usable.iter().map(|kind| (*kind, probe.clone())).collect();
+    hub.link
+        .hello(&MachineReport {
+            capabilities: json!({}),
+            backends: encode_backends(&probes),
+            gh_login: true,
+            load: 0,
+        })
+        .await
+        .unwrap();
+    hub.dreaming_off(None).await;
+    (hub, claude, codex)
+}
+
 fn triage(pairs: &[(&str, &str)]) -> Triage {
     Triage {
         models: pairs
             .iter()
             .map(|(kind, model)| ((*kind).to_owned(), (*model).to_owned()))
             .collect(),
+        ..Triage::default()
     }
+}
+
+/// `triage` with `kind` run on `backend`.
+fn on(mut triage: Triage, kind: &str, backend: BackendKind) -> Triage {
+    triage.backends.insert(kind.to_owned(), backend);
+    triage
 }
 
 async fn set_triage(hub: &TestHub, triage: Option<Triage>) -> TriageSetting {
@@ -152,7 +190,13 @@ async fn off_by_default_a_routine_wakes_the_lead_without_asking() {
         OrgReply::Triage { setting } => setting,
         other => panic!("{other:?}"),
     };
-    assert_eq!(setting, TriageSetting::default());
+    assert_eq!(
+        setting,
+        TriageSetting {
+            backends: Some(vec![BackendKind::Claude]),
+            ..TriageSetting::default()
+        }
+    );
     let timer = routine(&hub).await;
     fire(&hub, &timer).await;
     assert!(wakes(&hub).await);
@@ -276,6 +320,7 @@ async fn a_routines_own_model_triages_it_while_the_project_is_off() {
         .timers(TimerRequest::SetTriageModel {
             timer: timer.id,
             model: Some(" own-model ".into()),
+            backend: None,
         })
         .await
         .unwrap()
@@ -293,6 +338,7 @@ async fn a_routines_own_model_triages_it_while_the_project_is_off() {
         .timers(TimerRequest::SetTriageModel {
             timer: timer.id,
             model: None,
+            backend: None,
         })
         .await
         .unwrap();
@@ -575,4 +621,151 @@ async fn unknown_wake_kinds_are_refused() {
         matches!(refused, Err(threadlane_core::client::ApiError::Invalid(ref why)) if why.contains("cannot be triaged")),
         "{refused:?}"
     );
+}
+
+#[tokio::test]
+async fn the_chosen_backend_runs_the_triage_model() {
+    let (hub, claude, codex) = two_backends(&[BackendKind::Claude, BackendKind::Codex]).await;
+    let setting = set_triage(
+        &hub,
+        Some(on(
+            triage(&[(ROUTINE, "mini")]),
+            ROUTINE,
+            BackendKind::Codex,
+        )),
+    )
+    .await;
+    assert_eq!(
+        setting.backends,
+        Some(vec![BackendKind::Claude, BackendKind::Codex])
+    );
+    assert_eq!(
+        setting.effective().backend(ROUTINE),
+        Some(BackendKind::Codex)
+    );
+    let timer = routine(&hub).await;
+    fire(&hub, &timer).await;
+    codex.push_answer(Ok(json!({"verdict":"stay_silent","reason":"Nothing new"})));
+    assert!(!wakes(&hub).await, "Codex kept the lead asleep");
+    assert_eq!(codex.question_models(), [Some("mini".to_owned())]);
+    assert!(claude.questions().is_empty(), "Claude was not asked");
+}
+
+#[tokio::test]
+async fn a_model_saved_without_a_backend_still_runs_on_the_first_free_one() {
+    let (hub, claude, codex) = two_backends(&[BackendKind::Claude, BackendKind::Codex]).await;
+    set_triage(&hub, Some(triage(&[(ROUTINE, "haiku")]))).await;
+    let timer = routine(&hub).await;
+    fire(&hub, &timer).await;
+    claude.push_answer(Ok(json!({"verdict":"stay_silent","reason":"Nothing new"})));
+    assert!(!wakes(&hub).await);
+    assert_eq!(claude.question_models(), [Some("haiku".to_owned())]);
+    assert!(codex.questions().is_empty());
+}
+
+#[tokio::test]
+async fn a_chosen_backend_that_cannot_run_now_wakes_the_lead() {
+    // Codex is configured but the hub machine reports only Claude usable.
+    let (hub, claude, codex) = two_backends(&[BackendKind::Claude]).await;
+    let setting = set_triage(
+        &hub,
+        Some(on(
+            triage(&[(ROUTINE, "mini")]),
+            ROUTINE,
+            BackendKind::Codex,
+        )),
+    )
+    .await;
+    assert_eq!(setting.backends, Some(vec![BackendKind::Claude]));
+    let timer = routine(&hub).await;
+    fire(&hub, &timer).await;
+    assert!(wakes(&hub).await, "fails open");
+    assert!(claude.questions().is_empty(), "no other backend is asked");
+    assert!(codex.questions().is_empty());
+}
+
+#[tokio::test]
+async fn a_backend_the_hub_lacks_is_refused_with_what_it_has() {
+    let (hub, _) = hub().await;
+    let refused = hub
+        .api
+        .org(OrgRequest::SetTriage {
+            project: None,
+            triage: Some(on(
+                triage(&[(GITHUB, "mini")]),
+                GITHUB,
+                BackendKind::Opencode,
+            )),
+        })
+        .await;
+    match refused {
+        Err(threadlane_core::client::ApiError::Invalid(why)) => assert_eq!(
+            why,
+            "GitHub notifications: this hub has no opencode backend to triage with; \
+             choose claude or Any backend."
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // A backend with a blank model is off, not an error.
+    let setting = set_triage(
+        &hub,
+        Some(on(triage(&[(GITHUB, " ")]), GITHUB, BackendKind::Claude)),
+    )
+    .await;
+    assert_eq!(setting.project, Some(Triage::default()));
+
+    let timer = routine(&hub).await;
+    for (model, backend, expect) in [
+        (Some("mini"), BackendKind::Opencode, "no opencode backend"),
+        (None, BackendKind::Claude, "Name the triage model"),
+    ] {
+        let refused = hub
+            .api
+            .timers(TimerRequest::SetTriageModel {
+                timer: timer.id,
+                model: model.map(str::to_owned),
+                backend: Some(backend),
+            })
+            .await;
+        assert!(
+            matches!(&refused, Err(threadlane_core::client::ApiError::Invalid(why)) if why.contains(expect)),
+            "{refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_routines_own_backend_runs_its_model() {
+    let (hub, claude, codex) = two_backends(&[BackendKind::Claude, BackendKind::Codex]).await;
+    set_triage(&hub, Some(triage(&[(ROUTINE, "haiku")]))).await;
+    let timer = routine(&hub).await;
+    let TimerReply::Timer { timer } = hub
+        .api
+        .timers(TimerRequest::SetTriageModel {
+            timer: timer.id,
+            model: Some("mini".into()),
+            backend: Some(BackendKind::Codex),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a timer");
+    };
+    assert_eq!(timer.triage_backend, Some(BackendKind::Codex));
+    assert_eq!(
+        hub.db
+            .timer(timer.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .triage_backend,
+        Some(BackendKind::Codex),
+        "stored"
+    );
+    fire(&hub, &timer).await;
+    codex.push_answer(Ok(json!({"verdict":"stay_silent","reason":"Nothing new"})));
+    assert!(!wakes(&hub).await);
+    assert_eq!(codex.question_models(), [Some("mini".to_owned())]);
+    assert!(claude.questions().is_empty());
 }
