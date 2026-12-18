@@ -15,7 +15,6 @@
 
 ### Maintenance
 
-* **release:** make Release Please see [#992](https://github.com/wheregmis/threadlane/issues/992) and [#994](https://github.com/wheregmis/threadlane/issues/994) ([0311c98](https://github.com/wheregmis/threadlane/commit/0311c98cc04961a29c27638dcf1a0a36a087cacc))
 * **release:** make Release Please see [#992](https://github.com/wheregmis/threadlane/issues/992) and [#994](https://github.com/wheregmis/threadlane/issues/994) ([dd5eb44](https://github.com/wheregmis/threadlane/commit/dd5eb44f746e4d7af8486a9e5eff7f7fe4b56186))
 
 ## [0.1.80](https://github.com/wheregmis/threadlane/compare/v0.1.79...v0.1.80) (2026-12-17)
