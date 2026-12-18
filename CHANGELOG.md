@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.81](https://github.com/wheregmis/threadlane/compare/v0.1.80...v0.1.81) (2026-12-18)
+
+
+### Features
+
+* **hub:** choose the backend as well as the model for lead wake triage ([#992](https://github.com/wheregmis/threadlane/issues/992)) ([dd5eb44](https://github.com/wheregmis/threadlane/commit/dd5eb44f746e4d7af8486a9e5eff7f7fe4b56186))
+
+
+### Bug Fixes
+
+* **claude:** tell a run the full names of system tools it called bare, so a refused bare name is not read as a withheld tool ([#993](https://github.com/wheregmis/threadlane/issues/993), [#994](https://github.com/wheregmis/threadlane/issues/994)) ([dd5eb44](https://github.com/wheregmis/threadlane/commit/dd5eb44f746e4d7af8486a9e5eff7f7fe4b56186))
+
+
+### Maintenance
+
+* **release:** make Release Please see [#992](https://github.com/wheregmis/threadlane/issues/992) and [#994](https://github.com/wheregmis/threadlane/issues/994) ([dd5eb44](https://github.com/wheregmis/threadlane/commit/dd5eb44f746e4d7af8486a9e5eff7f7fe4b56186))
+
 ## [0.1.80](https://github.com/wheregmis/threadlane/compare/v0.1.79...v0.1.80) (2026-12-17)
 
 
