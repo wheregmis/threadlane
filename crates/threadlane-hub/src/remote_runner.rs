@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use threadlane_backend_antigravity::AntigravityBackend;
 use threadlane_backend_claude::ClaudeBackend;
 use threadlane_backend_codex::CodexBackend;
-use threadlane_backend_opencode::OpencodeBackend;
 use threadlane_core::{
     admission::AdmissionStore as _,
     link::HubLink,
@@ -365,9 +364,7 @@ async fn run_link(
             Arc::new(AntigravityBackend::new(
                 config.backends.antigravity.program.clone(),
             )),
-            Arc::new(OpencodeBackend::new(
-                config.backends.opencode.program.clone(),
-            )),
+            Arc::new(config.backends.opencode.backend()),
         ],
         Arc::new(GitWorkspaces::new(data_dir.workspaces())),
         Arc::new(GitForge::with_gh(&config.github.gh)),

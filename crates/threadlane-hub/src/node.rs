@@ -9,7 +9,6 @@ use anyhow::Context;
 use threadlane_backend_antigravity::AntigravityBackend;
 use threadlane_backend_claude::ClaudeBackend;
 use threadlane_backend_codex::CodexBackend;
-use threadlane_backend_opencode::OpencodeBackend;
 use threadlane_core::admission::AdmissionStore;
 use threadlane_core::client::{PairingReply, PairingRequest};
 use threadlane_core::runtime::NoHooks;
@@ -121,9 +120,7 @@ impl Hub {
                     Arc::new(AntigravityBackend::new(
                         self.config.backends.antigravity.program.clone(),
                     )),
-                    Arc::new(OpencodeBackend::new(
-                        self.config.backends.opencode.program.clone(),
-                    )),
+                    Arc::new(self.config.backends.opencode.backend()),
                 ])
         })
         .context("starting the hub's roles")
@@ -413,7 +410,7 @@ async fn start_embedded_runner(
         claude = %config.backends.claude.program.display(),
         codex = %config.backends.codex.program.display(),
         antigravity = %config.backends.antigravity.program.display(),
-        opencode = %config.backends.opencode.program.display(),
+        opencode = %config.backends.opencode.backend().program().display(),
         lanes_dir = %runner_config.lanes_dir.display(),
         max_parallel = runner_config.max_parallel,
         "starting the embedded runner"

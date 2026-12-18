@@ -243,7 +243,7 @@ program = "agy"
 # model = "..."       # use a slug from agy models
 
 [backends.opencode]
-program = "opencode2"  # OpenCode 2 or later; falls back to opencode if only that is installed
+# program = "opencode2"  # OpenCode 2 or later; unset uses opencode2, or opencode if only that is installed
 # model = "..."       # provider/model, as opencode models lists it
 
 [timing]
@@ -333,7 +333,7 @@ input. Image attachments require another backend. Threadlane enforces the wall-t
 limit for Antigravity runs. The CLI has no model-turn limit flag.
 
 To use OpenCode, install OpenCode 2 on the runner machine and connect a provider
-with `opencode2 auth`, then select it with `threadlane agent edit Lead --backend opencode`.
+with `opencode2 auth` (`opencode auth` where OpenCode 2 is installed as `opencode`), then select it with `threadlane agent edit Lead --backend opencode`.
 Each run starts its own private OpenCode server (`--standalone`), so the background
 service is not needed. OpenCode has no listed skills or model-turn limit yet;
 Threadlane enforces the wall-time limit. Its JSON output does not say when a
