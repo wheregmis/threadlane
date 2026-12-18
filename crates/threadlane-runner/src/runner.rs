@@ -924,7 +924,13 @@ impl Inner {
             if event.is_terminal() {
                 return Ok(Ended::Terminal(event));
             }
-            if !assignment.dreaming
+            // A run that waits on a decision takes no further turn (#993).
+            if lane.deferred().is_none()
+                && event == BackendEvent::TurnBoundary
+                && self.go_on(lane, run).await?
+            {
+                draft.new_turn();
+            } else if !assignment.dreaming
                 && assignment.review.is_none()
                 && assignment.space_lead_ask.is_none()
                 && lane.deferred().is_none()
@@ -972,6 +978,19 @@ impl Inner {
                     false
                 }
             }
+        }))
+    }
+
+    /// Lets the backend go on with input of its own after a turn boundary.
+    async fn go_on(&self, lane: &LaneState, run: &mut dyn BackendRun) -> Result<bool, LaneExit> {
+        let went_on = tokio::select! {
+            biased;
+            stop = lane.stopped() => return Err(stop.into()),
+            result = run.go_on() => result,
+        };
+        Ok(went_on.unwrap_or_else(|error| {
+            warn!(%error, "backend could not go on after the turn");
+            false
         }))
     }
 

@@ -42,6 +42,11 @@ const DISABLE_BACKGROUND_TASKS: &str = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS";
 /// How long to wait for the rest of stderr once the process has exited.
 const STDERR_DRAIN: Duration = Duration::from_secs(1);
 
+/// How many times one run is told the full names of the system tools it
+/// called by their bare names (#993). Bounded so an agent that keeps
+/// leaving the prefix out cannot keep the run going.
+const MAX_NAME_CORRECTIONS: u8 = 2;
+
 /// What claude prints on stderr when `--session-id` names an existing session.
 const SESSION_IN_USE: &str = "is already in use";
 
@@ -63,6 +68,8 @@ pub(crate) struct Launch {
     pub(crate) single_use: bool,
     /// Ask claude for partial messages, read as text deltas (#860).
     pub(crate) stream_text: bool,
+    /// The bare names of the system's tools served to the run (#993).
+    pub(crate) system_tools: Vec<String>,
 }
 
 impl Launch {
@@ -197,6 +204,48 @@ impl Launch {
             input: Some(input),
             stdin_task,
         })
+    }
+}
+
+/// The prefix claude gives the system's tools: `mcp__threadlane__`.
+fn tool_prefix() -> String {
+    format!("mcp__{}__", threadlane_mcp::SERVER_NAME)
+}
+
+/// What the agent is told when claude refused system tools it called by
+/// their bare `names` (#993).
+fn correction(names: &[String]) -> String {
+    let prefix = tool_prefix();
+    let full = names
+        .iter()
+        .map(|name| format!("`{prefix}{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bare = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Threadlane: your calls to {bare} failed with \"No such tool available\" because they left out the `{prefix}` prefix. \
+         Those tools are not withheld: this run has them as {full}. \
+         Call them by those full names, redo only the steps those calls were for that did not complete, and finish the work as your instructions say."
+    )
+}
+
+/// The warning that records claude refusing the system tools `names`, called
+/// by their bare names, and what came of it (#993).
+fn refusal_warning(names: &[String], outcome: &str) -> BackendEvent {
+    let listed = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    BackendEvent::Warning {
+        message: format!(
+            "claude refused {listed}, called without the {prefix} prefix; {outcome}.",
+            prefix = tool_prefix(),
+        ),
     }
 }
 
@@ -335,6 +384,14 @@ pub(crate) struct ClaudeRun {
     line: Vec<u8>,
     retried: bool,
     done: bool,
+    /// How many times the run was told the system tools' full names (#993).
+    name_corrections: u8,
+    /// The bare names claude refused in the turn that just ended, until the
+    /// runner lets the run go on with a correction or passes it by (#993).
+    correction_due: Option<Vec<String>>,
+    /// The result of the turn a correction followed. It ends the run if the
+    /// correction's turn ends without a result of its own (#993).
+    before_correction: Option<BackendEvent>,
     /// The terminal event of the latest `result` line, held until stdout
     /// closes. One process can run several turns, each ending in a `result`
     /// (a resumed session first answers a leftover background-task
@@ -370,16 +427,21 @@ impl ClaudeRun {
     ) -> std::io::Result<Self> {
         let process = launch.spawn(&session)?;
         let expects_tools = server.is_some();
+        let parser =
+            StreamParser::new(expects_tools).with_system_tools(launch.system_tools.clone());
         Ok(Self {
             launch,
             session,
             process: Some(process),
-            parser: StreamParser::new(expects_tools),
+            parser,
             expects_tools,
             pending: VecDeque::new(),
             line: Vec::new(),
             retried: false,
             done: false,
+            name_corrections: 0,
+            correction_due: None,
+            before_correction: None,
             held: None,
             server,
             _config_dir: config_dir,
@@ -401,12 +463,13 @@ impl ClaudeRun {
         if self.parser.ended_by_result() {
             // Another turn may follow; the last result ends the run at EOF.
             self.held = events.pop();
-            if matches!(self.held, Some(BackendEvent::Finished { .. }))
-                && self
-                    .process
-                    .as_ref()
-                    .is_some_and(|process| process.input.is_some())
-            {
+            let finished = matches!(self.held, Some(BackendEvent::Finished { .. }));
+            let open = self
+                .process
+                .as_ref()
+                .is_some_and(|process| process.input.is_some());
+            self.note_tool_names(finished, open, &mut events);
+            if finished && open {
                 events.push(BackendEvent::TurnBoundary);
             }
             self.parser.next_turn();
@@ -423,6 +486,49 @@ impl ClaudeRun {
         }
     }
 
+    /// At the end of a turn, takes the system tools claude refused because
+    /// the agent called them by their bare names (#993). Without a correction
+    /// the agent reads claude's "No such tool available" as the tool being
+    /// withheld and ends the run having done nothing. A turn the run can go
+    /// on from holds the correction for [`BackendRun::go_on`], up to
+    /// [`MAX_NAME_CORRECTIONS`] times; any other refusal is recorded as a
+    /// warning in `events`, so it shows in the run even when it ends.
+    fn note_tool_names(&mut self, finished: bool, open: bool, events: &mut Vec<BackendEvent>) {
+        let names = self.parser.take_misnamed();
+        if names.is_empty() {
+            return;
+        }
+        let why = if !finished {
+            "the turn ended the run"
+        } else if !open {
+            "claude no longer takes input"
+        } else if self.name_corrections >= MAX_NAME_CORRECTIONS {
+            events.push(refusal_warning(
+                &names,
+                &format!("gave up after {MAX_NAME_CORRECTIONS} corrections"),
+            ));
+            return;
+        } else {
+            self.correction_due = Some(names);
+            return;
+        };
+        events.push(refusal_warning(
+            &names,
+            &format!("no correction was sent because {why}"),
+        ));
+    }
+
+    /// Records a held correction the runner did not let the run go on with,
+    /// such as while the lane waits on a decision.
+    fn pass_by_correction(&mut self) {
+        if let Some(names) = self.correction_due.take() {
+            self.pending.push_back(refusal_warning(
+                &names,
+                "no correction was sent because the run did not go on after the turn",
+            ));
+        }
+    }
+
     async fn on_eof(&mut self) {
         let secret = self.secret().map(str::to_owned);
         let Some(process) = self.process.as_mut() else {
@@ -436,6 +542,24 @@ impl ClaudeRun {
         }
         process.drain_stderr().await;
         let stderr = process.stderr_text(secret.as_deref());
+        if let Some(result) = self.before_correction.take() {
+            // The correction's turn is the one that failed; the turn before
+            // it completed, so the run ends on that.
+            let status =
+                status.map_or_else(|| "did not exit".to_owned(), |status| status.to_string());
+            let detail = if stderr.is_empty() {
+                status
+            } else {
+                format!("{status}: {stderr}")
+            };
+            self.pending.push_back(BackendEvent::Warning {
+                message: format!(
+                    "claude ended without a result for the turn after the tool-name correction ({detail}); the run ends on the turn before it."
+                ),
+            });
+            self.end_with(result);
+            return;
+        }
 
         if let NativeSession::Start { id } = &self.session
             && !self.retried
@@ -445,7 +569,8 @@ impl ClaudeRun {
             tracing::info!("claude session already exists; resuming it instead");
             self.retried = true;
             self.session = NativeSession::Resume { id: id.clone() };
-            self.parser = StreamParser::new(self.expects_tools);
+            self.parser = StreamParser::new(self.expects_tools)
+                .with_system_tools(self.launch.system_tools.clone());
             self.line.clear();
             match self.launch.spawn(&self.session) {
                 Ok(process) => self.process = Some(process),
@@ -478,6 +603,10 @@ impl BackendRun for ClaudeRun {
             }
             if self.done {
                 return None;
+            }
+            if self.held.is_some() && self.correction_due.is_some() {
+                self.pass_by_correction();
+                continue;
             }
             let Some(process) = self.process.as_mut() else {
                 self.done = true;
@@ -521,6 +650,44 @@ impl BackendRun for ClaudeRun {
             .await
             .map_err(|_| BackendError::Failed("claude closed its streaming input".to_owned()))?;
         self.held.take();
+        self.pass_by_correction();
+        Ok(true)
+    }
+
+    async fn go_on(&mut self) -> Result<bool, BackendError> {
+        let Some(names) = self.correction_due.take() else {
+            return Ok(false);
+        };
+        let Some(input) = self
+            .process
+            .as_ref()
+            .and_then(|process| process.input.as_ref())
+            .filter(|_| matches!(self.held, Some(BackendEvent::Finished { .. })))
+        else {
+            self.pending.push_back(refusal_warning(
+                &names,
+                "no correction was sent because claude no longer takes input",
+            ));
+            return Ok(false);
+        };
+        let message = user_input(&correction(&names), &[])
+            .map_err(|error| BackendError::Failed(error.to_string()))?;
+        if input.send(message).await.is_err() {
+            self.pending.push_back(refusal_warning(
+                &names,
+                "no correction was sent because claude closed its streaming input",
+            ));
+            return Ok(false);
+        }
+        self.name_corrections += 1;
+        self.before_correction = self.held.take();
+        self.pending.push_back(refusal_warning(
+            &names,
+            &format!(
+                "queued a correction with the full names ({} of at most {MAX_NAME_CORRECTIONS})",
+                self.name_corrections
+            ),
+        ));
         Ok(true)
     }
 
@@ -560,6 +727,7 @@ mod tests {
             user_settings: false,
             single_use: false,
             stream_text: false,
+            system_tools: Vec::new(),
         }
     }
 

@@ -164,14 +164,26 @@ fn prints(lines: &[String]) -> String {
     format!("cat <<'LINES'\n{}\nLINES", lines.join("\n"))
 }
 
+/// The run's events, letting it go on at each turn boundary as the runner
+/// does when the lane waits on nothing.
 async fn collect(run: &mut dyn BackendRun) -> Vec<BackendEvent> {
+    collect_going_on(run, true).await
+}
+
+/// The run's events; at each turn boundary it is let go on if `go_on`, else
+/// passed by as the runner does while the lane waits on a decision.
+async fn collect_going_on(run: &mut dyn BackendRun, go_on: bool) -> Vec<BackendEvent> {
     let mut events = Vec::new();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(20), run.next_event())
             .await
             .expect("the run produces events without hanging");
         match event {
-            Some(BackendEvent::TurnBoundary) => {}
+            Some(BackendEvent::TurnBoundary) => {
+                if go_on {
+                    run.go_on().await.expect("go on");
+                }
+            }
             Some(event) => events.push(event),
             None => break,
         }
@@ -437,7 +449,18 @@ async fn start_passes_every_option() {
     ]
     .map(str::to_owned)
     .to_vec();
-    assert_eq!(fake.invocations(), vec![expected]);
+    let mut invocations = fake.invocations();
+    // A run with the system's tools is told their full names (#993). The
+    // recorder writes one line per argument line, so the note follows.
+    let note = invocations[0].drain(14..16).collect::<Vec<_>>();
+    assert_eq!(note[0], "");
+    assert!(
+        note[1].starts_with("The system's tools come from the MCP server")
+            && note[1].contains("(send_message is mcp__threadlane__send_message)")
+            && note[1].contains("not that the tool is withheld"),
+        "{note:?}"
+    );
+    assert_eq!(invocations, vec![expected]);
 
     assert_eq!(
         recorded_prompts(&fake),
@@ -854,6 +877,253 @@ exit 0"#,
         recorded_prompts(&fake),
         ["Say hello.", "One more question."]
     );
+}
+
+/// The calls of one assistant line, by bare name, and claude's refusals.
+fn refused_bare_call(id: &str, name: &str) -> [String; 2] {
+    [
+        json!({"type": "assistant", "session_id": SESSION, "message": {"content": [
+            {"type": "tool_use", "id": id, "name": name, "input": {}},
+        ]}})
+        .to_string(),
+        json!({"type": "user", "session_id": SESSION, "message": {"content": [{
+            "type": "tool_result", "tool_use_id": id, "is_error": true,
+            "content": format!("<tool_use_error>Error: No such tool available: {name}</tool_use_error>"),
+        }]}})
+        .to_string(),
+    ]
+}
+
+/// #993: an agent that called a system tool by its bare name read claude's
+/// refusal as the tool being withheld and ended its run having done
+/// nothing. The run is told the full name and goes on, a bounded number of
+/// times, and each correction is recorded as a warning.
+#[tokio::test]
+async fn a_run_that_calls_a_system_tool_by_its_bare_name_is_told_the_full_name() {
+    let [call_1, refusal_1] = refused_bare_call("toolu_1", "send_message");
+    let [call_2, refusal_2] = refused_bare_call("toolu_2", "send_message");
+    let [call_3, refusal_3] = refused_bare_call("toolu_3", "send_message");
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r second
+printf '%s\n' "$second" >> @DIR@/stdin
+{}
+IFS= read -r third
+printf '%s\n' "$third" >> @DIR@/stdin
+{}
+IFS= read -r unexpected && exit 1
+exit 0"#,
+        prints(&[init("connected"), call_1, refusal_1, success("could not")]),
+        prints(&[call_2, refusal_2, success("still could not")]),
+        prints(&[call_3, refusal_3, success("gave up")]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events: Vec<_> = collect(run.as_mut())
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                BackendEvent::ToolUse { .. } | BackendEvent::ToolResult { .. }
+            )
+        })
+        .collect();
+    let told = |n: u8| BackendEvent::Warning {
+        message: format!(
+            "claude refused `send_message`, called without the mcp__threadlane__ prefix; queued a correction with the full names ({n} of at most 2)."
+        ),
+    };
+    assert_eq!(
+        events,
+        vec![
+            started(),
+            told(1),
+            told(2),
+            BackendEvent::Warning {
+                message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; gave up after 2 corrections.".into(),
+            },
+            finished("gave up"),
+        ]
+    );
+    let prompts = recorded_prompts(&fake);
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert_eq!(prompts[0], "Say hello.");
+    assert_eq!(prompts[1], prompts[2]);
+    assert!(
+        prompts[1].contains("calls to `send_message` failed with \"No such tool available\"")
+            && prompts[1].contains("this run has them as `mcp__threadlane__send_message`"),
+        "{}",
+        prompts[1]
+    );
+}
+
+/// The events of `run` without its tool calls and results.
+async fn collect_without_tools(run: &mut dyn BackendRun, go_on: bool) -> Vec<BackendEvent> {
+    collect_going_on(run, go_on)
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                BackendEvent::ToolUse { .. } | BackendEvent::ToolResult { .. }
+            )
+        })
+        .collect()
+}
+
+/// Review of #994: a refusal in a turn that ends the run, such as one that
+/// ran out of turns, is still recorded, though no correction can be sent.
+#[tokio::test]
+async fn a_bare_name_refusal_in_a_failed_turn_is_recorded() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let out_of_turns = json!({
+        "type": "result", "subtype": "error_max_turns", "is_error": true,
+        "session_id": SESSION, "num_turns": 9, "errors": ["Reached maximum number of turns"],
+    })
+    .to_string();
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+exit 0"#,
+        prints(&[init("connected"), call, refusal, out_of_turns]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events = collect_without_tools(run.as_mut(), true).await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        events[1],
+        BackendEvent::Warning {
+            message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; no correction was sent because the turn ended the run.".into(),
+        }
+    );
+    assert!(
+        matches!(events[2], BackendEvent::Failed { .. }),
+        "{events:?}"
+    );
+    assert_eq!(recorded_prompts(&fake), ["Say hello."]);
+}
+
+/// Review of #994: the correction starts no turn the runner would not
+/// start, such as while the lane waits on a decision; the refusal is
+/// still recorded.
+#[tokio::test]
+async fn a_run_not_let_go_on_is_not_corrected_but_the_refusal_is_recorded() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r unexpected && exit 1
+exit 0"#,
+        prints(&[init("connected"), call, refusal, success("waiting on you")]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events = collect_without_tools(run.as_mut(), false).await;
+    assert_eq!(
+        events,
+        vec![
+            started(),
+            BackendEvent::Warning {
+                message: "claude refused `send_message`, called without the mcp__threadlane__ prefix; no correction was sent because the run did not go on after the turn.".into(),
+            },
+            finished("waiting on you"),
+        ]
+    );
+    assert_eq!(recorded_prompts(&fake), ["Say hello."]);
+}
+
+/// Review of #994: when claude ends without a result for the correction's
+/// turn, the run ends on the turn before it, which completed, rather than
+/// failing after a clean exit.
+#[tokio::test]
+async fn a_correction_turn_without_a_result_keeps_the_completed_turn() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r second
+printf '%s\n' "$second" >> @DIR@/stdin
+exit 0"#,
+        prints(&[init("connected"), call, refusal, success("could not")]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events = collect_without_tools(run.as_mut(), true).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(
+        matches!(&events[2], BackendEvent::Warning { message }
+            if message.starts_with("claude ended without a result for the turn after the tool-name correction (")
+                && message.ends_with("the run ends on the turn before it.")),
+        "{events:?}"
+    );
+    assert_eq!(events[3], finished("could not"));
+    assert_eq!(recorded_prompts(&fake).len(), 2);
+}
+
+/// Review of #994: an agent that retried a refused bare call by the full
+/// name, and succeeded, is not told to redo anything.
+#[tokio::test]
+async fn a_run_that_recovers_from_a_bare_name_on_its_own_is_not_corrected() {
+    let [call, refusal] = refused_bare_call("toolu_1", "send_message");
+    let retry = json!({"type": "assistant", "session_id": SESSION, "message": {"content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "mcp__threadlane__send_message", "input": {}},
+    ]}})
+    .to_string();
+    let sent = json!({"type": "user", "session_id": SESSION, "message": {"content": [{
+        "type": "tool_result", "tool_use_id": "toolu_2", "is_error": false, "content": "sent",
+    }]}})
+    .to_string();
+    let fake = Fake::new(&format!(
+        r#"IFS= read -r first
+printf '%s\n' "$first" > @DIR@/stdin
+{}
+IFS= read -r unexpected && exit 1
+exit 0"#,
+        prints(&[
+            init("connected"),
+            call,
+            refusal,
+            retry,
+            sent,
+            success("done")
+        ]),
+    ));
+    let mut request = fake.request(NativeSession::Start {
+        id: SESSION.to_owned(),
+    });
+    request.tools = Some(Arc::new(Endpoint));
+    let mut run = fake.backend().run(request).await.unwrap();
+    let events: Vec<_> = collect(run.as_mut())
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                BackendEvent::ToolUse { .. } | BackendEvent::ToolResult { .. }
+            )
+        })
+        .collect();
+    assert_eq!(events, vec![started(), finished("done")]);
+    assert_eq!(recorded_prompts(&fake), ["Say hello."]);
 }
 
 #[tokio::test]

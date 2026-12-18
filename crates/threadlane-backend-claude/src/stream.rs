@@ -38,6 +38,22 @@ pub(crate) struct StreamParser {
     reply: Option<StreamedReply>,
     /// The cache counts this turn's partial messages reported (#902).
     cache: StreamedCache,
+    /// The bare names of the system's tools this run is served (#993).
+    system_tools: Vec<String>,
+    /// Calls made by a system tool's bare name, by call id, until their
+    /// result arrives (#993).
+    bare_calls: Vec<(String, String)>,
+    /// The system tools claude refused because they were called by their
+    /// bare name, in the order first seen, since [`Self::take_misnamed`].
+    misnamed: Vec<String>,
+    /// Calls made by a system tool's full name, by call id, with its bare
+    /// name, until their result arrives.
+    prefixed_calls: Vec<(String, String)>,
+    /// The system tools a full-name call succeeded for since
+    /// [`Self::take_misnamed`], and not refused by a bare name after it: the
+    /// agent recovered from a bare-name refusal on its own, so it needs no
+    /// correction.
+    recovered: Vec<String>,
 }
 
 /// A `send_message` call's input as it streams in.
@@ -66,7 +82,33 @@ impl StreamParser {
             rate_limited: None,
             reply: None,
             cache: StreamedCache::default(),
+            system_tools: Vec::new(),
+            bare_calls: Vec::new(),
+            misnamed: Vec::new(),
+            prefixed_calls: Vec::new(),
+            recovered: Vec::new(),
         }
+    }
+
+    /// Names the system's tools served to this run, by their bare names, so
+    /// a call that leaves out the server prefix can be told apart (#993).
+    #[must_use]
+    pub(crate) fn with_system_tools(mut self, names: Vec<String>) -> Self {
+        self.system_tools = names;
+        self
+    }
+
+    /// The system tools claude refused since the last call because the
+    /// agent called them by their bare name, such as `github_cli` for
+    /// `mcp__threadlane__github_cli`. Claude knows only the full name, so
+    /// such a call always fails with "No such tool available", which reads
+    /// as if the tool were withheld (#993). A tool the agent then called by
+    /// its full name successfully is left out: it recovered on its own.
+    pub(crate) fn take_misnamed(&mut self) -> Vec<String> {
+        let recovered = std::mem::take(&mut self.recovered);
+        let mut misnamed = std::mem::take(&mut self.misnamed);
+        misnamed.retain(|name| !recovered.contains(name));
+        misnamed
     }
 
     /// Whether the `system`/`init` line has been seen.
@@ -114,8 +156,15 @@ impl StreamParser {
         };
         let events = match message.get("type").and_then(Json::as_str) {
             Some("system") => self.system(message),
-            Some("assistant") => self.assistant(message),
-            Some("user") => user(message),
+            Some("assistant") => {
+                self.note_bare_calls(message);
+                self.assistant(message)
+            }
+            Some("user") => {
+                let events = user(message);
+                self.note_refusals(&events);
+                events
+            }
             Some("stream_event") => self.stream_event(message),
             Some("rate_limit_event") => {
                 self.rate_limit(message);
@@ -213,6 +262,68 @@ impl StreamParser {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Remembers the calls that name a system tool without the prefix, and
+    /// those that name it in full. Claude is given every system tool
+    /// prefixed, so a bare name came from the agent leaving the prefix out,
+    /// and claude refuses it.
+    fn note_bare_calls(&mut self, message: &Map<String, Json>) {
+        if self.system_tools.is_empty() {
+            return;
+        }
+        for block in content_blocks(message) {
+            if block.get("type").and_then(Json::as_str) != Some("tool_use") {
+                continue;
+            }
+            let (Some(id), Some(name)) = (
+                block.get("id").and_then(Json::as_str),
+                block.get("name").and_then(Json::as_str),
+            ) else {
+                continue;
+            };
+            if self.system_tools.iter().any(|tool| tool == name) {
+                self.bare_calls.push((id.to_owned(), name.to_owned()));
+            } else if let Some(bare) = name.strip_prefix(self.tool_prefix.as_str())
+                && self.system_tools.iter().any(|tool| tool == bare)
+            {
+                self.prefixed_calls.push((id.to_owned(), bare.to_owned()));
+            }
+        }
+    }
+
+    /// Records each bare-name call whose result was an error: claude refused
+    /// it. A full-name call that succeeded marks its tool recovered.
+    fn note_refusals(&mut self, events: &[BackendEvent]) {
+        for event in events {
+            let BackendEvent::ToolResult {
+                call_id: Some(id),
+                is_error,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if let Some(at) = self.prefixed_calls.iter().position(|(call, _)| call == id) {
+                let (_, name) = self.prefixed_calls.swap_remove(at);
+                if !*is_error && !self.recovered.contains(&name) {
+                    self.recovered.push(name);
+                }
+                continue;
+            }
+            let Some(at) = self.bare_calls.iter().position(|(call, _)| call == id) else {
+                continue;
+            };
+            let (_, name) = self.bare_calls.swap_remove(at);
+            if *is_error {
+                // The last outcome for a tool wins: a refusal after a
+                // recovery needs a correction again.
+                self.recovered.retain(|tool| *tool != name);
+                if !self.misnamed.contains(&name) {
+                    self.misnamed.push(name);
+                }
+            }
+        }
     }
 
     fn rate_limit(&mut self, message: &Map<String, Json>) {
@@ -523,6 +634,171 @@ mod tests {
 
     fn feed(parser: &mut StreamParser, lines: &[&str]) -> Vec<BackendEvent> {
         lines.iter().flat_map(|line| parser.line(line)).collect()
+    }
+
+    /// #993: run 635d4717 on 2026-12-17 called `memory_view` and
+    /// `github_cli` bare; claude refused both, and the agent ended the sweep
+    /// thinking they were withheld.
+    #[test]
+    fn bare_system_tool_calls_that_claude_refuses_are_reported_once() {
+        let mut parser = StreamParser::new(true).with_system_tools(vec![
+            "github_cli".to_owned(),
+            "memory_view".to_owned(),
+            "list_tasks".to_owned(),
+        ]);
+        let calls = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "memory_view", "input": {}},
+            {"type": "tool_use", "id": "toolu_2", "name": "github_cli", "input": {}},
+            {"type": "tool_use", "id": "toolu_3", "name": "github_cli", "input": {}},
+            {"type": "tool_use", "id": "toolu_4", "name": "mcp__threadlane__list_tasks", "input": {}},
+            {"type": "tool_use", "id": "toolu_5", "name": "Bash", "input": {}},
+        ]}})
+        .to_string();
+        let refused = |id: &str, name: &str| {
+            json!({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": id, "is_error": true,
+                "content": format!("<tool_use_error>Error: No such tool available: {name}</tool_use_error>"),
+            }]}})
+            .to_string()
+        };
+        let failed = |id: &str| {
+            json!({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": id, "is_error": true, "content": "boom",
+            }]}})
+            .to_string()
+        };
+        let events = feed(
+            &mut parser,
+            &[
+                &calls,
+                &refused("toolu_1", "memory_view"),
+                &refused("toolu_2", "github_cli"),
+                &refused("toolu_3", "github_cli"),
+                &failed("toolu_4"),
+                &failed("toolu_5"),
+            ],
+        );
+        assert_eq!(
+            events.len(),
+            10,
+            "the stream itself is unchanged: {events:?}"
+        );
+        assert_eq!(parser.take_misnamed(), ["memory_view", "github_cli"]);
+        assert!(
+            parser.take_misnamed().is_empty(),
+            "each refusal is reported once"
+        );
+    }
+
+    /// Review of #994: in most lane-2 turns with a refused bare call the
+    /// agent retried by the full name and it worked; such a tool needs no
+    /// correction, while one whose full-name call failed too still does.
+    #[test]
+    fn a_bare_call_recovered_by_a_successful_full_name_call_is_not_reported() {
+        let mut parser = StreamParser::new(true)
+            .with_system_tools(vec!["github_cli".to_owned(), "memory_view".to_owned()]);
+        let call = |id: &str, name: &str| {
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": {}},
+            ]}})
+            .to_string()
+        };
+        let result = |id: &str, is_error: bool| {
+            json!({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": "x",
+            }]}})
+            .to_string()
+        };
+        feed(
+            &mut parser,
+            &[
+                &call("toolu_1", "github_cli"),
+                &result("toolu_1", true),
+                &call("toolu_2", "mcp__threadlane__github_cli"),
+                &result("toolu_2", false),
+                &call("toolu_3", "memory_view"),
+                &result("toolu_3", true),
+                &call("toolu_4", "mcp__threadlane__memory_view"),
+                &result("toolu_4", true),
+            ],
+        );
+        assert_eq!(parser.take_misnamed(), ["memory_view"]);
+        feed(
+            &mut parser,
+            &[&call("toolu_5", "github_cli"), &result("toolu_5", true)],
+        );
+        assert_eq!(
+            parser.take_misnamed(),
+            ["github_cli"],
+            "a recovery counts for its own turn only"
+        );
+    }
+
+    /// Review of #994: the last outcome for a tool wins. A bare call refused
+    /// after a successful full-name call needs a correction again, and a
+    /// full-name call that succeeds after that suppresses it once more.
+    #[test]
+    fn a_refusal_after_a_recovery_is_reported() {
+        let mut parser = StreamParser::new(true)
+            .with_system_tools(vec!["github_cli".to_owned(), "memory_view".to_owned()]);
+        let call = |id: &str, name: &str| {
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": {}},
+            ]}})
+            .to_string()
+        };
+        let result = |id: &str, is_error: bool| {
+            json!({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": "x",
+            }]}})
+            .to_string()
+        };
+        feed(
+            &mut parser,
+            &[
+                &call("toolu_1", "github_cli"),
+                &result("toolu_1", true),
+                &call("toolu_2", "mcp__threadlane__github_cli"),
+                &result("toolu_2", false),
+                &call("toolu_3", "github_cli"),
+                &result("toolu_3", true),
+            ],
+        );
+        assert_eq!(parser.take_misnamed(), ["github_cli"]);
+        feed(
+            &mut parser,
+            &[
+                &call("toolu_4", "mcp__threadlane__memory_view"),
+                &result("toolu_4", false),
+                &call("toolu_5", "memory_view"),
+                &result("toolu_5", true),
+                &call("toolu_6", "mcp__threadlane__memory_view"),
+                &result("toolu_6", false),
+            ],
+        );
+        assert!(
+            parser.take_misnamed().is_empty(),
+            "a full-name success after the refusal still recovers"
+        );
+    }
+
+    #[test]
+    fn bare_names_are_not_watched_without_system_tools() {
+        let mut parser = StreamParser::new(false);
+        feed(
+            &mut parser,
+            &[
+                &json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "github_cli", "input": {}},
+                ]}})
+                .to_string(),
+                &json!({"type": "user", "message": {"content": [{
+                    "type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": "x",
+                }]}})
+                .to_string(),
+            ],
+        );
+        assert!(parser.take_misnamed().is_empty());
     }
 
     #[test]

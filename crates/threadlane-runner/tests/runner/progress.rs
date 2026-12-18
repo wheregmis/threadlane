@@ -161,6 +161,39 @@ async fn a_run_at_its_usage_limit_takes_no_extra_turn() {
     assert!(h.calls().iter().any(is_fail));
 }
 
+/// #993: a backend's own continuation, such as a tool-name correction,
+/// follows the fold-in rule: never while the lane waits on a decision.
+#[tokio::test]
+async fn a_run_waiting_on_a_decision_is_not_asked_to_go_on() {
+    let h = Harness::new();
+    task_run(
+        &h,
+        Script::new()
+            .call("toolu_a", "publish_branch", json!({}))
+            .then(ScriptStep::TurnBoundary)
+            .finish("waiting on the user"),
+    );
+    h.link.push_tool(Err(ToolError::WaitingOnYou));
+
+    h.runner.work_once().await.expect("work_once");
+
+    assert_eq!(h.backend.go_ons(), 0);
+    assert_eq!(completed(&h), vec![Some("waiting on the user".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_run_at_a_turn_boundary_is_asked_to_go_on() {
+    let h = Harness::new();
+    task_run(
+        &h,
+        Script::new().then(ScriptStep::TurnBoundary).finish("done"),
+    );
+
+    h.runner.work_once().await.expect("work_once");
+
+    assert_eq!(h.backend.go_ons(), 1);
+}
+
 #[tokio::test]
 async fn a_run_waiting_on_a_decision_takes_no_extra_turn() {
     let h = Harness::new();

@@ -480,6 +480,14 @@ pub trait BackendRun: Send + fmt::Debug {
         Ok(false)
     }
 
+    /// Lets the run go on after a turn boundary with input of its own, such
+    /// as telling the agent how to call a tool it misnamed (#993). Called
+    /// only where the runner would fold in user input, never while the lane
+    /// waits on a decision. Returns false when the run has nothing to add.
+    async fn go_on(&mut self) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// Halts the run on cancel or limit.
     async fn stop(&mut self) -> Result<(), BackendError>;
 }
@@ -665,6 +673,10 @@ impl BackendRun for Warned {
 
     async fn fold_in(&mut self, message: &str) -> Result<bool, BackendError> {
         self.run.fold_in(message).await
+    }
+
+    async fn go_on(&mut self) -> Result<bool, BackendError> {
+        self.run.go_on().await
     }
 
     async fn stop(&mut self) -> Result<(), BackendError> {
