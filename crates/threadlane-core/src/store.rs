@@ -116,6 +116,13 @@ pub trait OrgStore: Send + Sync {
         triage: Option<&crate::triage::Triage>,
     ) -> StoreResult<()>;
 
+    /// The space's default triage of lead wakes; `None` follows the hub's.
+    async fn space_triage(&self) -> StoreResult<Option<crate::triage::Triage>>;
+
+    /// Sets the space's default triage of lead wakes, or with `None` lets
+    /// its projects follow the hub's. `triage` is already checked.
+    async fn set_space_triage(&self, triage: Option<&crate::triage::Triage>) -> StoreResult<()>;
+
     /// Archives an idle non-General project or restores it and returns its current state.
     async fn set_project_archived(&self, id: ProjectId, archived: bool) -> StoreResult<Project>;
 

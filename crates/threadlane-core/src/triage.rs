@@ -114,11 +114,29 @@ impl Triage {
     }
 }
 
-/// A project's triage setting as a client reads it.
+/// Which level a project's triage comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageLevel {
+    /// The project's own setting.
+    Project,
+    /// The space's default, which every project without its own follows.
+    Space,
+    /// The hub's configuration (`[triage]`), when neither sets one.
+    Hub,
+}
+
+/// A project's triage setting as a client reads it, or the space's (with
+/// no project) when read for the space. A project's own setting wins, then
+/// the space's default, then the hub's configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageSetting {
-    /// The project's own setting; `None` follows the hub's.
+    /// The project's own setting; `None` follows the space's default, or
+    /// the hub's when the space sets none. Always `None` read for the space.
     pub project: Option<Triage>,
+    /// The space's default for its projects; `None` follows the hub's.
+    /// Absent from a hub that predates space defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<Triage>,
     /// The hub's default from its configuration file.
     pub hub: Triage,
     /// The backends the hub machine can run a triage model on, in
@@ -129,10 +147,28 @@ pub struct TriageSetting {
 }
 
 impl TriageSetting {
-    /// The setting the hub applies to the project.
+    /// The setting the hub applies to the project: its own, else the
+    /// space's default, else the hub's.
     #[must_use]
     pub fn effective(&self) -> &Triage {
-        self.project.as_ref().unwrap_or(&self.hub)
+        self.project.as_ref().unwrap_or_else(|| self.inherited())
+    }
+
+    /// What a project without its own setting follows: the space's
+    /// default, else the hub's.
+    #[must_use]
+    pub fn inherited(&self) -> &Triage {
+        self.space.as_ref().unwrap_or(&self.hub)
+    }
+
+    /// Which level [`Self::effective`] comes from.
+    #[must_use]
+    pub fn level(&self) -> TriageLevel {
+        match (&self.project, &self.space) {
+            (Some(_), _) => TriageLevel::Project,
+            (None, Some(_)) => TriageLevel::Space,
+            (None, None) => TriageLevel::Hub,
+        }
     }
 }
 
@@ -300,14 +336,57 @@ mod tests {
         let hub = triage(&[(ROUTINE, "haiku")]);
         let mut setting = TriageSetting {
             project: None,
+            space: None,
             hub: hub.clone(),
             backends: None,
         };
         assert_eq!(setting.effective(), &hub);
+        assert_eq!(setting.level(), TriageLevel::Hub);
         setting.project = Some(Triage::default());
         assert!(
             setting.effective().is_off(),
             "an empty project setting is off"
         );
+        assert_eq!(setting.level(), TriageLevel::Project);
+    }
+
+    #[test]
+    fn a_project_override_wins_then_the_space_then_the_hub() {
+        let hub = triage(&[(ROUTINE, "hub-model")]);
+        let space = triage(&[(GITHUB, "space-model")]);
+        let own = triage(&[(FOLLOW_UP, "own-model")]);
+        let mut setting = TriageSetting {
+            hub: hub.clone(),
+            ..TriageSetting::default()
+        };
+        assert_eq!((setting.effective(), setting.level()), (&hub, TriageLevel::Hub));
+        setting.space = Some(space.clone());
+        assert_eq!(
+            (setting.effective(), setting.level()),
+            (&space, TriageLevel::Space),
+            "the space's default replaces the hub's whole, kind by kind"
+        );
+        assert_eq!(setting.effective().model(ROUTINE), None);
+        setting.project = Some(own.clone());
+        assert_eq!(
+            (setting.effective(), setting.level()),
+            (&own, TriageLevel::Project)
+        );
+        assert_eq!(setting.inherited(), &space);
+
+        setting.space = Some(Triage::default());
+        setting.project = None;
+        assert!(setting.effective().is_off(), "an empty space default is off");
+        assert_eq!(setting.level(), TriageLevel::Space);
+    }
+
+    #[test]
+    fn a_setting_from_a_hub_before_space_defaults_reads_with_none() {
+        let old: TriageSetting =
+            serde_json::from_str(r#"{"project":null,"hub":{"models":{"routine":"h"}}}"#).unwrap();
+        assert_eq!(old.space, None);
+        assert_eq!(old.level(), TriageLevel::Hub);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("space"), "{json}");
     }
 }

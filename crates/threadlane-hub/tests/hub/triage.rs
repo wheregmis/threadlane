@@ -19,7 +19,7 @@ use threadlane_core::model::{
 use threadlane_core::runtime::NoHooks;
 use threadlane_core::store::{InboxStore, OrgStore, TaskStore, TimerStore};
 use threadlane_core::time::Clock;
-use threadlane_core::triage::{FOLLOW_UP, GITHUB, ROUTINE, Triage, TriageSetting};
+use threadlane_core::triage::{FOLLOW_UP, GITHUB, ROUTINE, Triage, TriageLevel, TriageSetting};
 use threadlane_hub::{HubSettings, TRIAGE_SILENT_PREFIX};
 use threadlane_testkit::ScriptedBackend;
 
@@ -94,6 +94,30 @@ async fn set_triage(hub: &TestHub, triage: Option<Triage>) -> TriageSetting {
             project: None,
             triage,
         })
+        .await
+        .unwrap()
+    {
+        OrgReply::Triage { setting } => setting,
+        other => panic!("expected the triage setting, got {other:?}"),
+    }
+}
+
+async fn set_space_triage(hub: &TestHub, triage: Option<Triage>) -> TriageSetting {
+    match hub
+        .api
+        .org(OrgRequest::SetSpaceTriage { triage })
+        .await
+        .unwrap()
+    {
+        OrgReply::Triage { setting } => setting,
+        other => panic!("expected the space's triage setting, got {other:?}"),
+    }
+}
+
+async fn project_triage(hub: &TestHub) -> TriageSetting {
+    match hub
+        .api
+        .org(OrgRequest::Triage { project: None })
         .await
         .unwrap()
     {
@@ -768,4 +792,85 @@ async fn a_routines_own_backend_runs_its_model() {
     assert!(!wakes(&hub).await);
     assert_eq!(codex.question_models(), [Some("mini".to_owned())]);
     assert!(claude.questions().is_empty());
+}
+
+#[tokio::test]
+async fn a_project_override_beats_the_space_default_which_beats_the_hubs() {
+    let settings = HubSettings {
+        triage: triage(&[(ROUTINE, "hub-model")]),
+        ..HubSettings::default()
+    };
+    let (hub, backend) = hub_with(settings).await;
+
+    // The space's default replaces the hub's for every project without its own.
+    let space = set_space_triage(&hub, Some(triage(&[(ROUTINE, " space-model ")]))).await;
+    assert_eq!(space.project, None);
+    assert_eq!(space.space, Some(triage(&[(ROUTINE, "space-model")])));
+    assert_eq!(space.hub, triage(&[(ROUTINE, "hub-model")]));
+    let setting = project_triage(&hub).await;
+    assert_eq!(setting.level(), TriageLevel::Space);
+    assert_eq!(setting.effective().model(ROUTINE), Some("space-model"));
+    let timer = routine(&hub).await;
+    fire(&hub, &timer).await;
+    backend.push_answer(Ok(json!({"verdict":"stay_silent","reason":"Nothing new"})));
+    assert!(!wakes(&hub).await);
+    assert_eq!(backend.question_models(), [Some("space-model".to_owned())]);
+
+    // The project's own setting wins over the space's.
+    set_triage(&hub, Some(triage(&[(ROUTINE, "own-model")]))).await;
+    let setting = project_triage(&hub).await;
+    assert_eq!(setting.level(), TriageLevel::Project);
+    let timer = named_routine(&hub, "Scan as the project says.").await;
+    fire(&hub, &timer).await;
+    backend.push_answer(Ok(json!({"verdict":"stay_silent","reason":"Nothing new"})));
+    assert!(!wakes(&hub).await);
+    assert_eq!(
+        backend.question_models()[1..],
+        [Some("own-model".to_owned())]
+    );
+
+    // An empty space default turns triage off for projects that follow it.
+    set_triage(&hub, None).await;
+    set_space_triage(&hub, Some(Triage::default())).await;
+    assert!(project_triage(&hub).await.effective().is_off());
+    let timer = named_routine(&hub, "Scan with triage off.").await;
+    fire(&hub, &timer).await;
+    assert!(wakes(&hub).await);
+    assert_eq!(backend.questions().len(), 2, "not triaged");
+
+    // Clearing the space's default follows the hub again.
+    let space = set_space_triage(&hub, None).await;
+    assert_eq!(space.space, None);
+    let setting = project_triage(&hub).await;
+    assert_eq!(setting.level(), TriageLevel::Hub);
+    assert_eq!(setting.effective().model(ROUTINE), Some("hub-model"));
+}
+
+#[tokio::test]
+async fn the_space_default_is_checked_like_a_projects() {
+    let (hub, _backend) = hub().await;
+    let refused = hub
+        .api
+        .org(OrgRequest::SetSpaceTriage {
+            triage: Some(triage(&[("user_message", "haiku")])),
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(threadlane_core::client::ApiError::Invalid(why)) if why.contains("cannot be triaged")),
+        "{refused:?}"
+    );
+    let refused = hub
+        .api
+        .org(OrgRequest::SetSpaceTriage {
+            triage: Some(on(triage(&[(ROUTINE, "mini")]), ROUTINE, BackendKind::Codex)),
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(threadlane_core::client::ApiError::Invalid(why)) if why.contains("no codex backend")),
+        "{refused:?}"
+    );
+    match hub.api.org(OrgRequest::SpaceTriage).await.unwrap() {
+        OrgReply::Triage { setting } => assert_eq!(setting.space, None, "nothing stored"),
+        other => panic!("{other:?}"),
+    }
 }

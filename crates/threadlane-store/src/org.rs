@@ -379,6 +379,28 @@ impl OrgStore for HubDb {
         tx.commit().await
     }
 
+    async fn space_triage(&self) -> StoreResult<Option<Triage>> {
+        query_one(
+            &self.db.reader()?,
+            "SELECT triage FROM space WHERE id = 1",
+            (),
+            |row| Cols(row).opt_de(0),
+        )
+        .await
+    }
+
+    async fn set_space_triage(&self, triage: Option<&Triage>) -> StoreResult<()> {
+        let tx = self.db.begin().await?;
+        let stored = triage.map(json_text).transpose()?;
+        exec(
+            tx.conn(),
+            "UPDATE space SET triage = ?1 WHERE id = 1",
+            params![stored.map_or(turso::Value::Null, turso::Value::Text)],
+        )
+        .await?;
+        tx.commit().await
+    }
+
     async fn set_project_archived(&self, id: ProjectId, archived: bool) -> StoreResult<Project> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();

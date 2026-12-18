@@ -401,6 +401,17 @@ pub enum OrgRequest {
         project: Option<String>,
         triage: Option<crate::triage::Triage>,
     },
+    /// Reads the space's default triage of lead wakes, which every project
+    /// without its own follows, with the hub's. Answered with
+    /// [`OrgReply::Triage`] with no project setting.
+    SpaceTriage,
+    /// Sets the space's default triage of lead wakes, or with `None` lets
+    /// its projects follow the hub's configuration again. An empty setting
+    /// turns triage off for every project that has none of its own.
+    /// Answered with [`OrgReply::Triage`] with no project setting.
+    SetSpaceTriage {
+        triage: Option<crate::triage::Triage>,
+    },
     /// Stops the target lane, retaining its work and pending events.
     Stop {
         target: LaneTarget,

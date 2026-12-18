@@ -160,11 +160,22 @@ pub(crate) fn silent_reason(answer: &Json) -> Option<&str> {
 }
 
 impl HubCore {
-    /// A project's triage setting: its own, or the hub's, with the
-    /// backends a triage model can run on.
+    /// A project's triage setting: its own, the space's default and the
+    /// hub's, with the backends a triage model can run on. The project's
+    /// wins, then the space's, then the hub's.
     pub(crate) async fn triage_setting(&self, project: &Project) -> StoreResult<TriageSetting> {
         Ok(TriageSetting {
             project: self.inner.db.project_triage(project.id).await?,
+            ..self.space_triage_setting().await?
+        })
+    }
+
+    /// The space's default triage and the hub's, as the space's Team page
+    /// reads it: no project setting.
+    pub(crate) async fn space_triage_setting(&self) -> StoreResult<TriageSetting> {
+        Ok(TriageSetting {
+            project: None,
+            space: self.inner.db.space_triage().await?,
             hub: self.inner.settings.triage.clone(),
             backends: Some(self.triage_backends().await?),
         })
