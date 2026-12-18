@@ -1214,6 +1214,10 @@ pub struct Timer {
     /// project's setting for routines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage_model: Option<String>,
+    /// The backend that runs [`Self::triage_model`]; `None` runs it on the
+    /// hub machine's first free backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_backend: Option<BackendKind>,
     pub instruction: String,
     pub status: TimerStatus,
     pub created_by: TimerCreator,

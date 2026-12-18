@@ -134,8 +134,9 @@ impl ClientCore {
     }
 
     /// Names the cheap model that triages routine `timer` before each
-    /// occurrence wakes the lead, or with `None` follows the project's
-    /// setting for routines.
+    /// occurrence wakes the lead, and the backend that runs it (`None`: the
+    /// hub machine's first free one), or with no model follows the
+    /// project's setting for routines.
     ///
     /// # Errors
     ///
@@ -145,10 +146,18 @@ impl ClientCore {
         space: Option<&str>,
         timer: &str,
         model: Option<String>,
+        backend: Option<threadlane_core::model::BackendKind>,
     ) -> Result<Timer, ClientError> {
         let timer = self.timer_id(space, timer)?;
-        self.one_timer(space, TimerRequest::SetTriageModel { timer, model })
-            .await
+        self.one_timer(
+            space,
+            TimerRequest::SetTriageModel {
+                timer,
+                model,
+                backend,
+            },
+        )
+        .await
     }
 
     /// Resumes a paused timer.

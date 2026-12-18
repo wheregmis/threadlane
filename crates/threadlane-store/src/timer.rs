@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use threadlane_core::ids::{EventId, ProjectId, TimerId};
 use threadlane_core::model::{
-    EventKind, Inserted, MAX_MISSED_GRACE_MINUTES, NewEvent, NewTimer, PrWatch, Recurrence, Timer,
-    TimerCategory, TimerCreator, TimerStatus, Trust,
+    BackendKind, EventKind, Inserted, MAX_MISSED_GRACE_MINUTES, NewEvent, NewTimer, PrWatch,
+    Recurrence, Timer, TimerCategory, TimerCreator, TimerStatus, Trust,
 };
 use threadlane_core::store::{StoreError, StoreResult, TimerStore};
 use threadlane_core::time::Timestamp;
@@ -71,7 +71,7 @@ pub const TIMER_SOURCE: &str = "timer";
 pub(crate) const TIMER_FIELDS: &str =
     "id, project_id, lane_id, agent_id, task_ref, category, due_at,
     recurrence, instruction, status, created_by, created_by_call, last_fired_at, fire_count,
-    requested, missed_grace_minutes, watch_pr, triage_model";
+    requested, missed_grace_minutes, watch_pr, triage_model, triage_backend";
 
 pub(crate) fn decode_timer(row: &Row) -> StoreResult<Timer> {
     let c = Cols(row);
@@ -98,6 +98,10 @@ pub(crate) fn decode_timer(row: &Row) -> StoreResult<Timer> {
             .map_err(|_| StoreError::Corrupt("invalid stored missed-run grace".into()))?,
         watch_pr: c.opt_de(16)?,
         triage_model: c.opt_text(17)?,
+        // An unknown backend (from a newer hub) runs on any backend.
+        triage_backend: c
+            .opt_text(18)?
+            .and_then(|backend| backend.parse::<BackendKind>().ok()),
     })
 }
 
@@ -489,12 +493,14 @@ impl HubDb {
         Ok(saved)
     }
 
-    /// Names an owner routine's own triage model, or with `None` lets it
-    /// follow the project's setting for routines. `model` is already checked.
+    /// Names an owner routine's own triage model and the backend that runs
+    /// it, or with no model lets it follow the project's setting for
+    /// routines. `model` is already checked; `backend` is dropped without one.
     pub async fn set_routine_triage_model(
         &self,
         id: TimerId,
         model: Option<&str>,
+        backend: Option<BackendKind>,
     ) -> StoreResult<Timer> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
@@ -512,12 +518,17 @@ impl HubDb {
         }
         exec(
             conn,
-            "UPDATE timers SET triage_model = ?1 WHERE id = ?2",
+            "UPDATE timers SET triage_model = ?1, triage_backend = ?3 WHERE id = ?2",
             params![
                 model.map_or(turso::Value::Null, |model| turso::Value::Text(
                     model.to_owned()
                 )),
-                id.get()
+                id.get(),
+                backend
+                    .filter(|_| model.is_some())
+                    .map_or(turso::Value::Null, |backend| turso::Value::Text(
+                        backend.as_str().to_owned()
+                    ))
             ],
         )
         .await?;

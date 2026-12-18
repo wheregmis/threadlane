@@ -1291,6 +1291,13 @@ impl HubApi for ClientApi {
                     .map(threadlane_core::triage::check_triage)
                     .transpose()
                     .map_err(ApiError::Invalid)?;
+                if let Some(triage) = &triage {
+                    threadlane_core::triage::check_triage_backends(
+                        triage,
+                        &self.core.configured_backends(),
+                    )
+                    .map_err(ApiError::Invalid)?;
+                }
                 db.set_project_triage(project.id, triage.as_ref())
                     .await
                     .map_err(project_error)?;

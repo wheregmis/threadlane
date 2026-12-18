@@ -419,6 +419,7 @@ threadlane routine cancel 3                              # for good
 threadlane routine watch-pr 3 acme/web#42                # skip runs while that PR is unchanged
 threadlane routine watch-pr 3 --off
 threadlane routine triage 3 claude-haiku-5-5              # a cheap model triages its wakes first
+threadlane routine triage 3 gpt-5-mini --backend codex    # ...run on a chosen backend
 threadlane routine triage 3 --inherit                     # follow the project's triage setting again
 ```
 
@@ -445,17 +446,21 @@ running or ended task (not a cancelled one, whose work was given up) always
 wake the lead without asking it, and so does any error, timeout or
 unclear answer. Set the model per kind of wake (`routine`, `follow_up`,
 `github`, `outside_event`) in the project's Setup → Team page, per routine
-with `routine triage`, or as the hub's default for projects that set none:
+with `routine triage`, or as the hub's default for projects that set none.
+Each kind also names the backend that runs its model (claude, codex,
+antigravity or opencode). Setup offers the backends the hub machine can run
+and, once its models are synced, that backend's models. A model listed only
+under another backend is refused. With no backend named, the model runs on
+the hub machine's first free backend, as settings saved before backends could
+be chosen still do. A chosen backend that can't run when a wake comes wakes
+the lead.
 
 ```toml
 # space.toml
 [triage]
-routine = "claude-haiku-5-5"
-github = "claude-haiku-5-5"
+routine = "claude-haiku-5-5"                          # first free backend
+github = { backend = "codex", model = "gpt-5-mini" }
 ```
-
-The model name goes to the hub machine's backend as its model for the
-question, so name one that backend runs.
 
 `add` takes exactly one cadence: `--every` (minutes, or with a unit, such as
 `90m` or `2h`), `--daily HH:MM`, or `--weekdays` with `--at HH:MM`. Times are

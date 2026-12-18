@@ -143,7 +143,9 @@ pub use tasks::{
 pub use timeline::{
     Spoken, TIMELINE_PAGE, TimelineEntry, TimelineLoad, is_quiet_update, load_timeline,
 };
-pub use triage::{TriageView, parse_triage, triage_view};
+pub use triage::{
+    TriageView, check_triage_draft, model_belongs_elsewhere, parse_triage, triage_view,
+};
 
 /// How many of the newest delivered items Home asks each hub for.
 const RECENT: u32 = 50;
@@ -1600,6 +1602,8 @@ pub struct AppState {
     triage: HashMap<InSpace<String>, Result<threadlane_core::triage::TriageSetting, String>>,
     triage_edit: Option<InSpace<String>>,
     triage_saving: bool,
+    /// The open triage editor's backend per kind of wake (`None`: any).
+    triage_backends: [Option<threadlane_core::model::BackendKind>; 4],
     stopping: Vec<InSpace<LaneTarget>>,
     codes: HashMap<String, IssuedCode>,
     /// Each project's memory, for the Memory tab.

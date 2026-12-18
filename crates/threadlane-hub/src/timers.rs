@@ -1201,7 +1201,11 @@ pub(crate) async fn handle(core: &HubCore, request: TimerRequest) -> Result<Time
                     })?,
             })
         }
-        TimerRequest::SetTriageModel { timer: id, model } => {
+        TimerRequest::SetTriageModel {
+            timer: id,
+            model,
+            backend,
+        } => {
             timer(db, id).await?;
             let model = match model.as_deref() {
                 Some(model) => {
@@ -1209,9 +1213,24 @@ pub(crate) async fn handle(core: &HubCore, request: TimerRequest) -> Result<Time
                 }
                 None => None,
             };
+            if let Some(backend) = backend {
+                if model.is_none() {
+                    return Err(ApiError::Invalid(
+                        "Name the triage model the backend runs, or follow the project's setting without one."
+                            .into(),
+                    ));
+                }
+                let mut chosen = threadlane_core::triage::Triage::default();
+                chosen.set(threadlane_core::triage::ROUTINE, Some(backend), "routine");
+                threadlane_core::triage::check_triage_backends(
+                    &chosen,
+                    &core.configured_backends(),
+                )
+                .map_err(ApiError::Invalid)?;
+            }
             Ok(TimerReply::Timer {
                 timer: db
-                    .set_routine_triage_model(id, model.as_deref())
+                    .set_routine_triage_model(id, model.as_deref(), backend)
                     .await
                     .map_err(|error| match error {
                         StoreError::Invalid(why) => ApiError::Invalid(why),

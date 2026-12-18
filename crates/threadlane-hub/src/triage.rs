@@ -4,23 +4,29 @@
 //! to that model first, with a compact summary of the project. It answers
 //! only `stay_silent`, recorded as the events' skip reason, or `escalate`,
 //! which starts the lead's run as before. It is asked through a durable
-//! one-shot question, so it holds no tools and cannot message anyone.
+//! one-shot question on the hub machine, on the backend the setting names
+//! (or the first free one when it names none), so it holds no tools and
+//! cannot message anyone.
 //!
 //! Some wakes always reach the lead without asking: your messages and
 //! routines you run from the app, answered decisions, task results (failed,
 //! stopped or finished), stops, follow-ups that answer a Space lead's ask or
 //! continue work you asked for, and on GitHub reviews, merges, approvals and
 //! anything about a task's branch or pull request. It fails open: an error,
-//! a timeout or an unclear answer escalates.
+//! a timeout, an unclear answer or a chosen backend that cannot answer now
+//! escalates.
 
 use std::collections::HashMap;
 
 use serde_json::{Value as Json, json};
+use threadlane_core::backend::free_backends;
 use threadlane_core::github::{GITHUB_SOURCE, GithubItem, GithubKind};
 use threadlane_core::ids::TimerId;
-use threadlane_core::model::{Event, EventKind, Lease, Project, TimerCategory};
-use threadlane_core::store::{DecisionStore, OrgStore, StoreResult, TimerStore};
-use threadlane_core::triage::{FOLLOW_UP, GITHUB, OUTSIDE, ROUTINE, Triage, TriageSetting};
+use threadlane_core::model::{BackendKind, Event, EventKind, Lease, Project, TimerCategory};
+use threadlane_core::store::{DecisionStore, MachineStore, OrgStore, StoreResult, TimerStore};
+use threadlane_core::triage::{
+    FOLLOW_UP, GITHUB, OUTSIDE, ROUTINE, Triage, TriageChoice, TriageSetting,
+};
 
 use crate::core::HubCore;
 
@@ -36,8 +42,8 @@ const INSTRUCTIONS: &str = "You triage a wake of a project's lead agent. Decide 
 pub(crate) enum Plan {
     /// Wake the lead without asking, for this reason.
     Escalate(&'static str),
-    /// Ask this model first.
-    Ask(String),
+    /// Ask this backend and model first.
+    Ask(TriageChoice),
 }
 
 /// The kind of wake `event` is for triage, or why it always reaches the lead.
@@ -99,12 +105,13 @@ pub(crate) fn github_always_escalates(item: &GithubItem) -> Option<&'static str>
 }
 
 /// Whether to ask a triage model about `events`, and which, from the
-/// project's setting and each routine's own model by timer id. Every event
-/// must be of a kind with a model; the first one's model is asked.
+/// project's setting and each routine's own choice by timer id. Every event
+/// must be of a kind with a model; the first one's backend and model are
+/// asked.
 pub(crate) fn plan(
     events: &[Event],
     triage: &Triage,
-    routine_models: &HashMap<i64, String>,
+    routine_models: &HashMap<i64, TriageChoice>,
 ) -> Plan {
     let mut chosen = None;
     for event in events {
@@ -129,10 +136,10 @@ pub(crate) fn plan(
                     .and_then(|id| routine_models.get(&id))
             })
             .flatten();
-        let Some(model) = own.map(String::as_str).or_else(|| triage.model(kind)) else {
+        let Some(choice) = own.cloned().or_else(|| triage.choice(kind)) else {
             return Plan::Escalate("triage is off for this kind of wake");
         };
-        chosen.get_or_insert_with(|| model.to_owned());
+        chosen.get_or_insert(choice);
     }
     chosen.map_or(Plan::Escalate("nothing to triage"), Plan::Ask)
 }
@@ -145,12 +152,43 @@ pub(crate) fn silent_reason(answer: &Json) -> Option<&str> {
 }
 
 impl HubCore {
-    /// A project's triage setting: its own, or the hub's.
+    /// A project's triage setting: its own, or the hub's, with the
+    /// backends a triage model can run on.
     pub(crate) async fn triage_setting(&self, project: &Project) -> StoreResult<TriageSetting> {
         Ok(TriageSetting {
             project: self.inner.db.project_triage(project.id).await?,
             hub: self.inner.settings.triage.clone(),
+            backends: Some(self.triage_backends().await?),
         })
+    }
+
+    /// The backends of this hub, in [`BackendKind::ALL`] order. Once the
+    /// hub machine has reported, only those it can run now.
+    pub(crate) async fn triage_backends(&self) -> StoreResult<Vec<BackendKind>> {
+        let hub = self
+            .inner
+            .db
+            .machines()
+            .await?
+            .into_iter()
+            .find(|machine| machine.is_hub);
+        let usable = hub.map(|machine| free_backends(&machine.backends, machine.id, &[]));
+        Ok(BackendKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| self.inner.backends.iter().any(|b| b.kind() == *kind))
+            .filter(|kind| usable.as_ref().is_none_or(|usable| usable.contains(kind)))
+            .collect())
+    }
+
+    /// The backends this hub has, whether or not they can run now: what a
+    /// saved setting may name.
+    pub(crate) fn configured_backends(&self) -> Vec<BackendKind> {
+        BackendKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| self.inner.backends.iter().any(|b| b.kind() == *kind))
+            .collect()
     }
 
     /// Asks the triage model about a lead wake when the project's setting
@@ -169,23 +207,27 @@ impl HubCore {
         for event in events {
             if let Some(id) = event.payload["timer_id"].as_i64()
                 && event.kind == EventKind::TimerFired
-                && let Some(model) = db
-                    .timer(TimerId(id))
-                    .await?
-                    .and_then(|timer| timer.triage_model)
+                && let Some(timer) = db.timer(TimerId(id)).await?
+                && let Some(model) = timer.triage_model
             {
-                routine_models.insert(id, model);
+                routine_models.insert(
+                    id,
+                    TriageChoice {
+                        backend: timer.triage_backend,
+                        model,
+                    },
+                );
             }
         }
         if setting.effective().is_off() && routine_models.is_empty() {
             return Ok(None);
         }
-        let model = match plan(events, setting.effective(), &routine_models) {
+        let choice = match plan(events, setting.effective(), &routine_models) {
             Plan::Escalate(why) => {
                 tracing::debug!(project = project.name, why, "lead wake not triaged");
                 return Ok(None);
             }
-            Plan::Ask(model) => model,
+            Plan::Ask(choice) => choice,
         };
         for event in events.iter().filter(|event| event.source == GITHUB_SOURCE) {
             let item: GithubItem = match serde_json::from_value(event.payload.clone()) {
@@ -202,14 +244,21 @@ impl HubCore {
             "events": events.iter().map(crate::review::event_data).collect::<Vec<_>>(),
         });
         let ids: Vec<i64> = events.iter().map(|event| event.id.get()).collect();
-        let key = crate::tools::derived_call_key("triage", &json!([ids, model]));
+        // A setting saved before backends could be chosen keeps its key.
+        let key = match choice.backend {
+            None => crate::tools::derived_call_key("triage", &json!([ids, choice.model])),
+            Some(backend) => crate::tools::derived_call_key(
+                "triage",
+                &json!([ids, choice.model, backend.as_str()]),
+            ),
+        };
         let answer = self
             .ask_once(
                 lease,
                 &key,
                 (INSTRUCTIONS, &["stay_silent", "escalate"], "escalate"),
                 &data,
-                Some(model),
+                (choice.backend, Some(choice.model)),
             )
             .await?;
         let reason = silent_reason(&answer).map(str::to_owned);
@@ -299,7 +348,15 @@ mod tests {
                 .iter()
                 .map(|kind| ((*kind).to_owned(), "cheap".to_owned()))
                 .collect(),
+            ..Triage::default()
         }
+    }
+
+    fn ask(backend: Option<BackendKind>, model: &str) -> Plan {
+        Plan::Ask(TriageChoice {
+            backend,
+            model: model.into(),
+        })
     }
 
     #[test]
@@ -317,18 +374,23 @@ mod tests {
     fn a_covered_wake_asks_its_model_and_a_routines_own_model_wins() {
         let none = HashMap::new();
         let triage = on(&[ROUTINE, GITHUB]);
-        assert_eq!(
-            plan(&[routine(1)], &triage, &none),
-            Plan::Ask("cheap".into())
-        );
-        let own = HashMap::from([(1, "own".to_owned())]);
+        assert_eq!(plan(&[routine(1)], &triage, &none), ask(None, "cheap"));
+        let own = HashMap::from([(
+            1,
+            TriageChoice {
+                backend: Some(BackendKind::Codex),
+                model: "own".into(),
+            },
+        )]);
         assert_eq!(
             plan(&[routine(1)], &Triage::default(), &own),
-            Plan::Ask("own".into())
+            ask(Some(BackendKind::Codex), "own")
         );
+        let mut chosen = triage.clone();
+        chosen.backends.insert(GITHUB.into(), BackendKind::Opencode);
         assert_eq!(
-            plan(&[github("comment", "A comment", None)], &triage, &none),
-            Plan::Ask("cheap".into())
+            plan(&[github("comment", "A comment", None)], &chosen, &none),
+            ask(Some(BackendKind::Opencode), "cheap")
         );
     }
 

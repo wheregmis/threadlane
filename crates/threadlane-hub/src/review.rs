@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value as Json, json};
 use threadlane_core::backend::{AskRequest, free_backends};
 use threadlane_core::forge::REPORT_LIMITATION;
-use threadlane_core::model::{Event, Lease, NewDecision, Run};
+use threadlane_core::model::{BackendKind, Event, Lease, NewDecision, Run};
 use threadlane_core::store::{MachineStore, SessionStore, StoreResult, TaskStore};
 
 use crate::core::HubCore;
@@ -69,13 +69,21 @@ impl HubCore {
             Question::Review => (REVIEW, &["allow", "block", "ask"], "ask"),
             Question::LimitationReview => (LIMITATION_REVIEW, &["allow", "block", "ask"], "ask"),
         };
-        self.ask_once(lease, key, (instructions, choices, fallback), data, None)
-            .await
+        self.ask_once(
+            lease,
+            key,
+            (instructions, choices, fallback),
+            data,
+            (None, None),
+        )
+        .await
     }
 
     /// Asks a backend on the hub machine one durable question with a fixed
     /// set of verdicts. The fallback is recorded before anything is sent, so
     /// an interrupted, failed, late or unclear answer gives the fallback.
+    /// `backend` asks that backend only, and the fallback answers when it
+    /// is not free on the hub machine; `None` asks the first free one.
     /// `model` replaces the backend's default model.
     pub(crate) async fn ask_once(
         &self,
@@ -83,7 +91,7 @@ impl HubCore {
         key: &str,
         (instructions, choices, fallback): (&str, &[&str], &str),
         data: &Json,
-        model: Option<String>,
+        (wanted, model): (Option<BackendKind>, Option<String>),
     ) -> StoreResult<Json> {
         let db = &self.inner.db;
         let failed = json!({"verdict":fallback,"reason":"No valid backend answer was available."});
@@ -97,8 +105,14 @@ impl HubCore {
             self.inner
                 .backends
                 .iter()
+                .filter(|b| wanted.is_none_or(|wanted| b.kind() == wanted))
                 .find(|b| free.contains(&b.kind()))
         });
+        if backend.is_none()
+            && let Some(wanted) = wanted
+        {
+            tracing::warn!(backend = %wanted, "the chosen backend cannot answer on the hub machine now");
+        }
         let answer = match backend {
             Some(backend) => {
                 let mut question = request(instructions, choices, data);
