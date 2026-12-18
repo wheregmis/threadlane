@@ -105,8 +105,13 @@ pub trait OrgStore: Send + Sync {
         links: &[ReferenceLink],
     ) -> StoreResult<Project>;
 
-    /// A project's own triage of lead wakes; `None` follows the hub's.
-    async fn project_triage(&self, id: ProjectId) -> StoreResult<Option<crate::triage::Triage>>;
+    /// A project's own triage of lead wakes and the space's default, read
+    /// together so the precedence is resolved from one coherent state;
+    /// `None` follows the level above.
+    async fn project_triage(
+        &self,
+        id: ProjectId,
+    ) -> StoreResult<(Option<crate::triage::Triage>, Option<crate::triage::Triage>)>;
 
     /// Sets a project's own triage of lead wakes, or with `None` lets it
     /// follow the hub's. `triage` is already checked.

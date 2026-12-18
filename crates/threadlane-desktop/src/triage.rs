@@ -185,6 +185,48 @@ impl AppState {
             .insert((space, project), setting.map_err(|error| describe(&error)));
     }
 
+    /// Marks the start of a read of a project's (or the space's) triage:
+    /// pass what this returns to [`Self::apply_triage_read`]. A save of the
+    /// setting, or of the space's default it follows, finishing before the
+    /// read's answer makes that answer stale.
+    #[must_use]
+    pub fn triage_read(&self, space: &str, project: Option<&str>) -> u64 {
+        let saves = |key| self.triage_saves.get(&key).copied().unwrap_or(0);
+        let default = saves(key(space, None));
+        match project {
+            Some(_) => default + saves(key(space, project)),
+            None => default,
+        }
+    }
+
+    /// Takes the answer of a read started at `read`, unless a save has
+    /// finished since. While the setting's editor is open, a failed read
+    /// keeps the last setting read, so the draft stays open and can be
+    /// cancelled, and reports the failure instead.
+    pub fn apply_triage_read(
+        &mut self,
+        space: String,
+        project: Option<String>,
+        read: u64,
+        setting: Result<TriageSetting, threadlane_client::ClientError>,
+    ) {
+        if read != self.triage_read(&space, project.as_deref()) {
+            return;
+        }
+        let at = (space, project);
+        if let Err(error) = &setting
+            && self.triage_edit.as_ref() == Some(&at)
+            && matches!(self.triage.get(&at), Some(Ok(_)))
+        {
+            self.report(Activity::Failed(format!(
+                "Could not refresh lead wake triage: {}",
+                describe(error)
+            )));
+            return;
+        }
+        self.apply_triage(at.0, at.1, setting);
+    }
+
     /// The project's (or with `None` the space's) triage as Team shows it,
     /// or why it cannot be shown.
     pub fn triage_view(&self, space: &str, project: Option<&str>) -> Result<TriageView, &str> {
@@ -286,7 +328,8 @@ impl AppState {
 
     /// Applies a finished save; a refused one leaves the draft open. A
     /// saved space default is what its projects follow now, so their
-    /// settings are dropped to be read again.
+    /// settings are dropped to be read again. Reads started before the
+    /// save are dropped when they answer, so the save wins.
     pub fn finish_triage(
         &mut self,
         space: &str,
@@ -294,6 +337,7 @@ impl AppState {
         result: Result<TriageSetting, threadlane_client::ClientError>,
     ) {
         self.triage_saving = false;
+        *self.triage_saves.entry(key(space, project)).or_default() += 1;
         match result {
             Ok(setting) => {
                 if project.is_none() {
@@ -621,5 +665,86 @@ mod tests {
 
         // Following the hub again needs no open editor.
         assert_eq!(state.submit_triage("work", None, None), Some(None));
+    }
+
+    fn offline() -> threadlane_client::ClientError {
+        threadlane_client::ClientError::Unreachable {
+            space: "work".into(),
+            reason: "offline".into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_an_open_draft_and_its_setting() {
+        let mut state = AppState::default();
+        state.apply_triage("work".into(), None, Ok(hub_routines()));
+        state.edit_triage("work", None).unwrap();
+        let read = state.triage_read("work", None);
+        state.apply_triage_read("work".into(), None, read, Err(offline()));
+        assert!(state.triage_view("work", None).is_ok(), "still shown");
+        assert_eq!(state.triage_editor("work", None), Some(false));
+        state.keep_triage();
+        assert_eq!(state.triage_editor("work", None), None, "cancellable");
+
+        // With no editor open, the failure shows in place of the setting.
+        state.apply_triage_read("work".into(), None, read, Err(offline()));
+        assert!(state.triage_view("work", None).is_err());
+    }
+
+    #[test]
+    fn a_read_started_before_a_space_save_is_dropped() {
+        let mut state = AppState::default();
+        state.apply_triage("work".into(), None, Ok(hub_routines()));
+        state.apply_triage("work".into(), Some("api".into()), Ok(hub_routines()));
+        let stale_project = state.triage_read("work", Some("api"));
+        let stale_space = state.triage_read("work", None);
+        state.edit_triage("work", None).unwrap();
+        let sent = state
+            .submit_triage("work", None, Some(["mini", "", "", ""]))
+            .unwrap();
+        let saved = TriageSetting {
+            space: sent,
+            ..hub_routines()
+        };
+        state.finish_triage("work", None, Ok(saved.clone()));
+
+        state.apply_triage_read(
+            "work".into(),
+            Some("api".into()),
+            stale_project,
+            Ok(hub_routines()),
+        );
+        assert_eq!(
+            state.triage_view("work", Some("api")),
+            Err("Loading lead wake triage…"),
+            "the project's stale read is dropped"
+        );
+        state.apply_triage_read("work".into(), None, stale_space, Ok(hub_routines()));
+        assert_eq!(
+            state.triage_view("work", None).unwrap().level,
+            TriageLevel::Space,
+            "the save wins over the space's stale read"
+        );
+
+        let fresh = state.triage_read("work", Some("api"));
+        state.apply_triage_read("work".into(), Some("api".into()), fresh, Ok(saved));
+        assert_eq!(
+            state.triage_view("work", Some("api")).unwrap().level,
+            TriageLevel::Space
+        );
+    }
+
+    #[test]
+    fn removing_a_space_closes_only_its_triage_editor() {
+        let mut state = AppState::default();
+        state.apply_triage("work".into(), None, Ok(hub_routines()));
+        state.apply_triage("home".into(), None, Ok(hub_routines()));
+        state.edit_triage("home", None).unwrap();
+        state.space_removed("work");
+        assert_eq!(state.triage_editor("home", None), Some(false), "kept");
+        assert!(state.triage_view("work", None).is_err(), "forgotten");
+        state.space_removed("home");
+        assert_eq!(state.triage_editor("home", None), None);
+        assert!(state.can_edit_triage());
     }
 }

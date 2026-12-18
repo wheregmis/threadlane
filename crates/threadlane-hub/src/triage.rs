@@ -164,9 +164,12 @@ impl HubCore {
     /// hub's, with the backends a triage model can run on. The project's
     /// wins, then the space's, then the hub's.
     pub(crate) async fn triage_setting(&self, project: &Project) -> StoreResult<TriageSetting> {
+        let (own, space) = self.inner.db.project_triage(project.id).await?;
         Ok(TriageSetting {
-            project: self.inner.db.project_triage(project.id).await?,
-            ..self.space_triage_setting().await?
+            project: own,
+            space,
+            hub: self.inner.settings.triage.clone(),
+            backends: Some(self.triage_backends().await?),
         })
     }
 

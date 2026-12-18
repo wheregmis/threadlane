@@ -98,12 +98,45 @@ impl Desktop {
                 (space, project, result)
             },
             |this, (space, project, result), cx| {
+                let failed = result.is_err();
                 this.state.finish_triage(&space, project.as_deref(), result);
+                if failed {
+                    // The save may have committed with only its answer
+                    // lost: read the setting again before any retry.
+                    this.load_triage(space, project, cx);
+                }
                 cx.notify();
             },
             cx,
         );
         cx.notify();
+    }
+
+    /// Reads a project's lead wake triage, or with no project the space's
+    /// default; an answer a save has overtaken is dropped.
+    pub(crate) fn load_triage(
+        &mut self,
+        space: String,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let read = self.state.triage_read(&space, project.as_deref());
+        let core = Arc::clone(&self.core);
+        self.run(
+            async move {
+                let core = core.read().await;
+                let setting = match &project {
+                    Some(named) => core.triage(Some(&space), Some(named)).await,
+                    None => core.space_triage(Some(&space)).await,
+                };
+                (space, project, setting)
+            },
+            move |this, (space, project, setting), cx| {
+                this.state.apply_triage_read(space, project, read, setting);
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// Opens the "+ New agent" form in `space` and lists its templates.

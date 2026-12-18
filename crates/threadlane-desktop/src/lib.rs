@@ -1604,6 +1604,9 @@ pub struct AppState {
         HashMap<InSpace<Option<String>>, Result<threadlane_core::triage::TriageSetting, String>>,
     triage_edit: Option<InSpace<Option<String>>>,
     triage_saving: bool,
+    /// How many saves of each triage setting have finished, so a read that
+    /// started before one is dropped rather than showing what it replaced.
+    triage_saves: HashMap<InSpace<Option<String>>, u64>,
     /// The open triage editor's backend per kind of wake (`None`: any).
     triage_backends: [Option<threadlane_core::model::BackendKind>; 4],
     stopping: Vec<InSpace<LaneTarget>>,
@@ -2525,6 +2528,16 @@ impl AppState {
         self.task_outputs.retain(|(space, _), _| space != name);
         self.pull_files.retain(|(space, _), _| space != name);
         self.routines.retain(|(space, _), _| space != name);
+        self.triage.retain(|(space, _), _| space != name);
+        self.triage_saves.retain(|(space, _), _| space != name);
+        if self
+            .triage_edit
+            .as_ref()
+            .is_some_and(|(space, _)| space == name)
+        {
+            self.triage_edit = None;
+            self.triage_saving = false;
+        }
         if self
             .cancelling
             .as_ref()

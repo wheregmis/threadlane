@@ -135,8 +135,8 @@ async fn the_space_triage_default_is_stored_apart_from_projects() {
     assert_eq!(hub.space_triage().await.unwrap(), Some(space.clone()));
     assert_eq!(
         hub.project_triage(general.id).await.unwrap(),
-        None,
-        "a project keeps following"
+        (None, Some(space.clone())),
+        "a project keeps following, read with the space's default"
     );
 
     // Saving the space's other settings leaves its triage alone.
@@ -158,7 +158,10 @@ async fn the_space_triage_default_is_stored_apart_from_projects() {
         Some(Triage::default()),
         "off"
     );
-    assert_eq!(hub.project_triage(general.id).await.unwrap(), Some(own));
+    assert_eq!(
+        hub.project_triage(general.id).await.unwrap(),
+        (Some(own), Some(Triage::default()))
+    );
     hub.set_space_triage(None).await.unwrap();
     assert_eq!(hub.space_triage().await.unwrap(), None);
 }

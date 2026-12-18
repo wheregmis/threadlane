@@ -350,12 +350,12 @@ impl OrgStore for HubDb {
         })
     }
 
-    async fn project_triage(&self, id: ProjectId) -> StoreResult<Option<Triage>> {
+    async fn project_triage(&self, id: ProjectId) -> StoreResult<(Option<Triage>, Option<Triage>)> {
         query_opt(
             &self.db.reader()?,
-            "SELECT triage FROM projects WHERE id = ?1",
+            "SELECT p.triage, s.triage FROM projects p, space s WHERE p.id = ?1 AND s.id = 1",
             params![id.get()],
-            |row| Cols(row).opt_de(0),
+            |row| Ok((Cols(row).opt_de(0)?, Cols(row).opt_de(1)?)),
         )
         .await?
         .ok_or_else(|| StoreError::not_found("project", id))
