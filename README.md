@@ -533,6 +533,27 @@ hub's runner performs exactly the call you approved, once, with your own
 and pull request are recorded in the task's result. A decline reaches the
 agent with your note.
 
+If your release tooling reads pull request titles, as Release Please does with
+Conventional Commit prefixes, add one line to the project's instructions
+(`project/instructions.md`):
+
+```text
+PR title prefixes: feat, fix, chore, docs, refactor, perf, test, ci, build
+```
+
+Prefixes are lowercase words. The list ends at the first other word, so you
+can add a short note after it. If that note contains a comma, the hub can't
+tell where the list ends, so it ignores the whole line.
+
+Task runs that work in a repository are then told the form,
+`<prefix>[(scope)][!]: <summary>`. A task's `open_pull_request` is refused
+until its title has that form. So are `edit_pull_request` with a new title and
+`mark_ready` on a pull request from a task branch. The agent gets a message
+saying how to fix the title. Pull requests from other branches, such as
+Release Please's own, are never blocked. If the hub can't read a pull request
+from GitHub, it lets `edit_pull_request` and `mark_ready` through rather than
+guessing.
+
 Where the hub's machine has `gh` logged in, the hub reads GitHub through `gh
 api`, with GET only: your notifications, and for each active task's branch
 and pull request its check runs, reviews, and comments. It never writes and

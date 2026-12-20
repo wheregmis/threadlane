@@ -367,6 +367,21 @@ impl LocalLink {
                 hub_started: inner.started_at,
             })
         };
+        // A task that can open pull requests is told the project's title
+        // convention, which its forge tools enforce (#1001).
+        if !dreaming
+            && review.is_none()
+            && task
+                .as_ref()
+                .is_some_and(|task| !task.repositories.is_empty())
+            && let Some(convention) = crate::pr_title::project_convention(db, project.id)
+                .await
+                .map_err(link_error)?
+        {
+            prompt.push('\n');
+            prompt.push_str(&convention.prompt_line());
+            prompt.push('\n');
+        }
         let scan = !dreaming
             && review.is_none()
             && (lane.kind == LaneKind::Lead

@@ -20,7 +20,7 @@ use threadlane_core::model::{
 use threadlane_core::runtime::NoHooks;
 use threadlane_core::runtime::steps::scheduler;
 use threadlane_core::store::{
-    DecisionStore, InboxStore, OrgStore, OutboxStore, TaskStore, TimerStore,
+    DecisionStore, InboxStore, MemoryStore, OrgStore, OutboxStore, TaskStore, TimerStore,
 };
 use threadlane_core::time::Clock;
 use threadlane_core::tools::{Tier, ToolDefinition, ToolError};
@@ -2241,4 +2241,169 @@ async fn sync_read_only_github_cli_returns_inline_without_decision() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// What GitHub answers for pull request `number` of `acme/widgets`.
+fn widgets_read(github: &FakeGithub, number: u64, head: &str, title: &str) {
+    github.set_read(
+        &format!("repos/acme/widgets/pulls/{number}"),
+        json!({ "number": number, "title": title, "head": { "ref": head } }),
+    );
+}
+
+/// A task's mark_ready and edit_pull_request are refused, with what to do,
+/// when its own pull request's title does not follow the project's
+/// convention; a pull request from another branch, such as Release
+/// Please's, or one the hub cannot read, is not blocked, and a fixed title
+/// goes on (#1001).
+#[tokio::test]
+async fn a_task_cannot_ready_or_retitle_its_pull_request_against_the_convention() {
+    let (hub, github, engineer) = reviewing_hub().await;
+    let project = hub.general().await.id;
+    hub.db
+        .write_by_owner(
+            &format!("projects/{}/instructions.md", project.get()),
+            "- PR title prefixes: feat, fix, chore\n",
+            hub.clock.now(),
+        )
+        .await
+        .unwrap();
+    let widgets = widgets_in(&hub, project, engineer, WIDGETS).await;
+    let task = widgets_task(&hub, project, engineer, widgets, TaskOrigin::User).await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert_eq!(run.task_id, Some(task.id));
+    assert!(
+        run.prompt.contains(
+            "Pull request titles in this project follow its convention (PR title prefixes: in \
+             project/instructions.md): \"<prefix>[(scope)][!]: <summary>\", where <prefix> is \
+             one of feat, fix, chore"
+        ),
+        "{}",
+        run.prompt
+    );
+    widgets_read(&github, 42, "threadlane/T-0001", "Fix widgets");
+    widgets_read(
+        &github,
+        43,
+        "release-please--branches--main",
+        "Release 1.4.0",
+    );
+    let ready = |number: u64| json!({ "repository": "widgets", "number": number });
+
+    let refused = call(
+        &hub,
+        &lease,
+        &run,
+        "r1",
+        threadlane_hub::MARK_READY,
+        &ready(42),
+    )
+    .await;
+    let Err(ToolError::InvalidArguments(why)) = refused else {
+        panic!("not refused: {refused:?}");
+    };
+    assert!(
+        why.starts_with("#42 is titled \"Fix widgets\", which does not follow")
+            && why.contains("Retitle it with edit_pull_request"),
+        "{why}"
+    );
+    let batch = json!({ "repository": "widgets", "numbers": [43, 42] });
+    let refused = call(&hub, &lease, &run, "r2", threadlane_hub::MARK_READY, &batch).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(why)) if why.starts_with("#42 ")),
+        "only the task's own is named: {refused:?}"
+    );
+    // A malformed batch is refused by the batch parser, before any pull
+    // request is read or judged by its title.
+    let twice = json!({ "repository": "widgets", "numbers": [42, 42] });
+    let refused = call(&hub, &lease, &run, "r3", threadlane_hub::MARK_READY, &twice).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(why)) if why.contains("listed twice")),
+        "{refused:?}"
+    );
+    let retitle = |title: &str| json!({ "repository": "widgets", "number": 42, "title": title });
+    let refused = call(
+        &hub,
+        &lease,
+        &run,
+        "e1",
+        threadlane_hub::EDIT_PULL_REQUEST,
+        &retitle("Fix the widgets"),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(why))
+            if why.contains("Call edit_pull_request again")),
+        "{refused:?}"
+    );
+    assert_eq!(cards(&hub).await, 0, "nothing asked yet");
+
+    // Not the task's branch, unreadable (not found, or the read fails), or
+    // fixed: on as before.
+    github.fail_read("repos/acme/widgets/pulls/45");
+    for (id, tool, arguments) in [
+        ("n1", threadlane_hub::MARK_READY, ready(43)),
+        ("n2", threadlane_hub::MARK_READY, ready(44)),
+        ("n2e", threadlane_hub::MARK_READY, ready(45)),
+        (
+            "n2f",
+            threadlane_hub::EDIT_PULL_REQUEST,
+            json!({ "repository": "widgets", "number": 45, "title": "Fix the widgets" }),
+        ),
+        (
+            "n3",
+            threadlane_hub::EDIT_PULL_REQUEST,
+            json!({ "repository": "widgets", "number": 43, "title": "Release 1.4.0" }),
+        ),
+        (
+            "n4",
+            threadlane_hub::EDIT_PULL_REQUEST,
+            retitle("fix(widgets): keep them whole"),
+        ),
+    ] {
+        let result = call(&hub, &lease, &run, id, tool, &arguments).await;
+        assert!(
+            matches!(
+                result,
+                Ok(_) | Err(ToolError::WaitingOnYou | ToolError::AuthorizedAndQueued)
+            ),
+            "{id}: {result:?}"
+        );
+    }
+    widgets_read(
+        &github,
+        42,
+        "threadlane/T-0001",
+        "fix(widgets): keep them whole",
+    );
+    let result = call(
+        &hub,
+        &lease,
+        &run,
+        "n5",
+        threadlane_hub::MARK_READY,
+        &ready(42),
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Ok(_) | Err(ToolError::WaitingOnYou | ToolError::AuthorizedAndQueued)
+        ),
+        "{result:?}"
+    );
+
+    // The same call repeated replays its recorded outcome, even once the
+    // title on GitHub no longer follows the convention.
+    widgets_read(&github, 42, "threadlane/T-0001", "Fix widgets");
+    let repeated = call(
+        &hub,
+        &lease,
+        &run,
+        "n5",
+        threadlane_hub::MARK_READY,
+        &ready(42),
+    )
+    .await;
+    assert_eq!(repeated, result);
 }

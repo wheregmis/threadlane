@@ -900,7 +900,7 @@ pub(crate) async fn lead_merge_refusal(
 
 /// The registration `arguments["repository"]` names in the lane's project,
 /// and its GitHub `owner/name`.
-async fn registered_github(
+pub(crate) async fn registered_github(
     db: &HubDb,
     lane: &Lane,
     arguments: &Json,
@@ -1031,7 +1031,7 @@ fn thread_batch(ids: &Json) -> Result<Vec<String>, ToolError> {
 }
 
 /// A batch mark-ready's pull requests, in order, each listed once.
-fn ready_batch(numbers: &Json) -> Result<Vec<std::num::NonZeroU64>, ToolError> {
+pub(crate) fn ready_batch(numbers: &Json) -> Result<Vec<std::num::NonZeroU64>, ToolError> {
     let numbers = numbers
         .as_array()
         .filter(|numbers| (1..=MAX_MERGE_BATCH).contains(&numbers.len()))

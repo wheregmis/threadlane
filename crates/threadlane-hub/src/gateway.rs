@@ -132,6 +132,25 @@ impl LocalLink {
         let (verdict, new_work, effective_mode) = self
             .gate(&run, &lane, &definition, arguments, &events, None)
             .await?;
+        let key = ToolCallKey {
+            run_id,
+            key: call_id.map_or_else(|| derived_call_key(tool, arguments), str::to_owned),
+        };
+        // A task's pull request titled against the project's convention is
+        // refused before anything is asked, so the agent fixes the title
+        // (#1001); a blocked call keeps its own reason. A call that already
+        // finished replays its recorded outcome instead, since the title on
+        // GitHub may have changed since it was queued.
+        if dream.is_none()
+            && !matches!(verdict, Verdict::Block { .. })
+            && let Err(refused) =
+                crate::pr_title::check(db, inner.github.as_deref(), &lane, tool, arguments).await
+        {
+            return match db.finished_tool_call(&key).await.map_err(tool_error)? {
+                Some(result) => replay(result),
+                None => Err(refused),
+            };
+        }
         // A pull request onto a branch other than the default one is yours to
         // decide below Autonomous (#788).
         let off_default = dream.is_none()
@@ -221,10 +240,6 @@ impl LocalLink {
             }),
         };
 
-        let key = ToolCallKey {
-            run_id,
-            key: call_id.map_or_else(|| derived_call_key(tool, arguments), str::to_owned),
-        };
         let begin = db
             .begin_tool_call(
                 lease,

@@ -32,6 +32,7 @@ mod pacing;
 mod page;
 mod pairing;
 mod placement;
+mod pr_title;
 mod pr_watch;
 mod proposal;
 mod publish;
