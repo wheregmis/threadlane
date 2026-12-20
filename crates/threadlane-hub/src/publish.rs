@@ -900,7 +900,7 @@ pub(crate) async fn lead_merge_refusal(
 
 /// The registration `arguments["repository"]` names in the lane's project,
 /// and its GitHub `owner/name`.
-async fn registered_github(
+pub(crate) async fn registered_github(
     db: &HubDb,
     lane: &Lane,
     arguments: &Json,

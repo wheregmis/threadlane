@@ -132,6 +132,12 @@ impl LocalLink {
         let (verdict, new_work, effective_mode) = self
             .gate(&run, &lane, &definition, arguments, &events, None)
             .await?;
+        // A task's pull request titled against the project's convention is
+        // refused before anything is asked, so the agent fixes the title
+        // (#1001); a blocked call keeps its own reason.
+        if dream.is_none() && !matches!(verdict, Verdict::Block { .. }) {
+            crate::pr_title::check(db, inner.github.as_deref(), &lane, tool, arguments).await?;
+        }
         // A pull request onto a branch other than the default one is yours to
         // decide below Autonomous (#788).
         let off_default = dream.is_none()

@@ -931,3 +931,107 @@ async fn a_pull_request_opens_against_the_base_it_names() {
     assert!(sim.decisions().await.is_empty(), "nothing asked");
     assert!(sim.world.forge.calls().is_empty(), "nothing pushed");
 }
+
+/// The project's pull request title convention (#1001).
+const TITLE_CONVENTION: &str = "# Owner decisions\n\n- PR title prefixes: feat, fix, chore, docs, refactor, perf, test, ci, build\n";
+
+/// A world whose project records [`TITLE_CONVENTION`] and whose task agent
+/// asks to open its pull request titled `title`.
+async fn convention_world(title: &str) -> World {
+    let mut arguments = pull_request();
+    arguments["title"] = json!(title);
+    let script = Script::new()
+        .text("The page is done; asking to open the pull request.")
+        .call("toolu_pr", OPEN_PULL_REQUEST, arguments)
+        .finish("Waiting on the user.");
+    let world = publish_world(World::new().await, script).await;
+    world
+        .db
+        .write_by_owner(
+            "projects/1/instructions.md",
+            TITLE_CONVENTION,
+            world.clock.now(),
+        )
+        .await
+        .unwrap();
+    world
+}
+
+/// A task's pull request titled against the project's convention is refused
+/// with the form to use, before anything is asked or pushed; the task run
+/// was told the convention in its prompt (#1001).
+#[tokio::test]
+async fn a_title_against_the_projects_convention_is_refused_with_the_form_to_use() {
+    let world = convention_world("Add the page").await;
+    let sim = world.boot(CrashPlan::new()).await;
+    sim.send("m-1", "Put the page up and open a pull request")
+        .await;
+    drive(&sim, "approve", None).await.unwrap();
+    assert!(sim.decisions().await.is_empty(), "nothing asked");
+    assert!(sim.world.forge.calls().is_empty(), "nothing pushed");
+    let mut refusals = Vec::new();
+    for run in sim.runs().await {
+        for row in sim.journal(run.id).await {
+            if row.entry["type"] == "tool_result"
+                && row.entry["call_id"] == "toolu_pr"
+                && row.entry["is_error"] == true
+            {
+                refusals.push(row.entry["output"].to_string());
+            }
+        }
+    }
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("does not follow this project's pull request title convention")
+            && refusals[0].contains("one of feat, fix, chore"),
+        "{}",
+        refusals[0]
+    );
+    let prompts = task_prompts(&sim);
+    assert!(
+        prompts[0].contains("Pull request titles in this project follow its convention"),
+        "{}",
+        prompts[0]
+    );
+}
+
+/// A conventional title is opened by default as before.
+#[tokio::test]
+async fn a_conventional_title_is_opened_by_default() {
+    let world = convention_world("feat(web): add the page").await;
+    let sim = world.boot(CrashPlan::new()).await;
+    sim.send("m-1", "Put the page up and open a pull request")
+        .await;
+    drive(&sim, "approve", None).await.unwrap();
+    assert_invariants(&sim, "conventional title").await;
+    let decisions = sim.decisions().await;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].answer.as_ref().unwrap()["by_default"], true);
+    let titles: Vec<_> = sim
+        .world
+        .forge
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            ForgeCall::Open { title, .. } => Some(title),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles, ["feat(web): add the page"]);
+}
+
+/// Without a convention a task run is not told of one.
+#[tokio::test]
+async fn a_project_without_a_convention_says_nothing_of_titles() {
+    let world = publish_world(World::new().await, ask_script()).await;
+    let sim = world.boot(CrashPlan::new()).await;
+    sim.send("m-1", "Put the page up and open a pull request")
+        .await;
+    drive(&sim, "approve", None).await.unwrap();
+    assert_published(&sim, "no convention").await;
+    assert!(
+        task_prompts(&sim)
+            .iter()
+            .all(|prompt| !prompt.contains("Pull request titles")),
+    );
+}
