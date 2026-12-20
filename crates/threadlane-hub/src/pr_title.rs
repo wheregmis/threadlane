@@ -41,8 +41,15 @@ pub(crate) struct Convention {
 
 /// The convention `instructions` record on their first [`LINE`], which may
 /// be a list item or in bold; `None` when there is none or it names no
-/// valid prefix. Prefixes are separated by commas or spaces and may be in
-/// backticks.
+/// valid prefix.
+///
+/// Prefixes are plain lowercase words (`[a-z][a-z0-9_-]*`), separated by
+/// commas or spaces and possibly in backticks. The list ends at the first
+/// other word, so a note after it, such as `(Release Please reads them)` or
+/// `- see CONTRIBUTING`, is not read as prefixes. When that note itself
+/// holds a comma, as in `conventional commits (feat, fix)`, the list is
+/// ambiguous and the line records no convention: a convention the hub
+/// misreads would refuse titles the owner meant to allow.
 pub(crate) fn convention(instructions: &str) -> Option<Convention> {
     let rest = instructions.lines().find_map(|line| {
         let line = line
@@ -56,20 +63,31 @@ pub(crate) fn convention(instructions: &str) -> Option<Convention> {
     })?;
     let mut prefixes: Vec<String> = Vec::new();
     for word in rest.split([',', ' ', '\t']) {
-        let word = word
-            .trim()
-            .trim_matches(['`', '*', '.'])
-            .to_ascii_lowercase();
-        if !word.is_empty()
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            && !prefixes.contains(&word)
-        {
-            prefixes.push(word);
+        let plain = word.trim_matches(['`', '*', '.']);
+        if plain.is_empty() {
+            continue;
+        }
+        if !is_prefix(plain) {
+            // `word` is a slice of `rest`, so this is where the note starts.
+            let note = &rest[word.as_ptr() as usize - rest.as_ptr() as usize..];
+            if note.contains(',') {
+                return None;
+            }
+            break;
+        }
+        if !prefixes.iter().any(|known| known == plain) {
+            prefixes.push(plain.to_owned());
         }
     }
     (!prefixes.is_empty()).then_some(Convention { prefixes })
+}
+
+/// Whether `word` is a plain lowercase word a title can start with.
+fn is_prefix(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_lowercase())
+        && word
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 impl Convention {
@@ -276,7 +294,7 @@ mod tests {
         for line in [
             "- pr title prefixes: `feat`, `fix`.",
             "* **PR title prefixes:** feat fix",
-            "  + PR TITLE PREFIXES: Feat,fix, feat",
+            "  + PR TITLE PREFIXES: feat,fix, feat",
         ] {
             assert_eq!(
                 convention(line).map(|found| found.prefixes),
@@ -286,6 +304,12 @@ mod tests {
         }
         assert_eq!(convention("PR title prefixes:"), None, "no prefix named");
         assert_eq!(convention("PR title prefixes: (none)"), None);
+        assert_eq!(convention("PR title prefixes: - feat"), None, "a bare dash");
+        assert_eq!(
+            convention("PR title prefixes: Feat, fix"),
+            None,
+            "not lowercase"
+        );
         assert_eq!(
             convention("PR title prefixes: feat\nPR title prefixes: fix")
                 .map(|found| found.prefixes),
@@ -296,6 +320,32 @@ mod tests {
             convention("Our PR title prefixes: feat"),
             None,
             "only a line that starts with it"
+        );
+    }
+
+    /// The three lines of the review of #1002: a note after the list is not
+    /// read as prefixes, and a list the hub cannot tell from its note
+    /// records nothing.
+    #[test]
+    fn a_note_after_the_prefixes_is_not_a_prefix() {
+        let prefixes = |line: &str| convention(line).map(|found| found.prefixes);
+        let words = |words: &[&str]| Some(words.iter().map(|w| (*w).to_owned()).collect());
+        assert_eq!(
+            prefixes("PR title prefixes: feat, fix, chore, docs (Release Please reads them)"),
+            words(&["feat", "fix", "chore", "docs"])
+        );
+        assert_eq!(
+            prefixes("PR title prefixes: conventional commits (feat, fix, chore)"),
+            None
+        );
+        assert_eq!(
+            prefixes("PR title prefixes: feat, fix, chore - see CONTRIBUTING"),
+            words(&["feat", "fix", "chore"])
+        );
+        assert_eq!(
+            prefixes("PR title prefixes: `feat`, `fix`. Release Please reads them."),
+            words(&["feat", "fix"]),
+            "a capitalised word ends the list"
         );
     }
 

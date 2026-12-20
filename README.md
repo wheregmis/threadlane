@@ -541,6 +541,10 @@ Conventional Commit prefixes, add one line to the project's instructions
 PR title prefixes: feat, fix, chore, docs, refactor, perf, test, ci, build
 ```
 
+Prefixes are lowercase words. The list ends at the first other word, so you
+can add a short note after it. If that note contains a comma, the hub can't
+tell where the list ends, so it ignores the whole line.
+
 Task runs that work in a repository are then told the form,
 `<prefix>[(scope)][!]: <summary>`. A task's `open_pull_request` is refused
 until its title has that form. So are `edit_pull_request` with a new title and

@@ -580,6 +580,8 @@ struct GithubState {
     gh_cli_reads: Vec<(String, Vec<String>, Result<String, String>)>,
     /// What [`GithubSource::read`] answers, by path.
     reads: HashMap<String, serde_json::Value>,
+    /// The paths [`GithubSource::read`] fails for.
+    failed_reads: Vec<String>,
 }
 
 /// A [`GithubSource`] that touches no network. It records every call, keeps
@@ -642,6 +644,11 @@ impl FakeGithub {
     /// an unscripted path is not found.
     pub fn set_read(&self, path: &str, answer: serde_json::Value) {
         lock(&self.state).reads.insert(path.to_owned(), answer);
+    }
+
+    /// Makes [`GithubSource::read`] fail for `path`.
+    pub fn fail_read(&self, path: &str) {
+        lock(&self.state).failed_reads.push(path.to_owned());
     }
 
     /// What [`GithubSource::issue`] answers for `number` of `repository`.
@@ -779,7 +786,11 @@ impl GithubSource for FakeGithub {
     }
 
     async fn read(&self, path: &str) -> Result<Option<serde_json::Value>, GithubError> {
-        Ok(lock(&self.state).reads.get(path).cloned())
+        let state = lock(&self.state);
+        if state.failed_reads.iter().any(|failed| failed == path) {
+            return Err(GithubError(format!("reading {path} failed")));
+        }
+        Ok(state.reads.get(path).cloned())
     }
 
     async fn issue_claim(&self, repository: &str, number: u64) -> Result<IssueClaim, GithubError> {

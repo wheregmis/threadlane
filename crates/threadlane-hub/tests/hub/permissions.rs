@@ -2330,10 +2330,18 @@ async fn a_task_cannot_ready_or_retitle_its_pull_request_against_the_convention(
     );
     assert_eq!(cards(&hub).await, 0, "nothing asked yet");
 
-    // Not the task's branch, unreadable, or fixed: on as before.
+    // Not the task's branch, unreadable (not found, or the read fails), or
+    // fixed: on as before.
+    github.fail_read("repos/acme/widgets/pulls/45");
     for (id, tool, arguments) in [
         ("n1", threadlane_hub::MARK_READY, ready(43)),
         ("n2", threadlane_hub::MARK_READY, ready(44)),
+        ("n2e", threadlane_hub::MARK_READY, ready(45)),
+        (
+            "n2f",
+            threadlane_hub::EDIT_PULL_REQUEST,
+            json!({ "repository": "widgets", "number": 45, "title": "Fix the widgets" }),
+        ),
         (
             "n3",
             threadlane_hub::EDIT_PULL_REQUEST,
