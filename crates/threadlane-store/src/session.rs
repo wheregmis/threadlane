@@ -627,6 +627,18 @@ impl SessionStore for HubDb {
         tx.commit().await
     }
 
+    async fn finished_tool_call(&self, key: &ToolCallKey) -> StoreResult<Option<Json>> {
+        let conn = self.db.reader()?;
+        let result = query_opt(
+            &conn,
+            "SELECT result FROM tool_calls WHERE run_id = ?1 AND call_key = ?2 AND status = 'finished'",
+            params![key.run_id.get(), key.key.as_str()],
+            |row| Cols(row).opt_json(0),
+        )
+        .await?;
+        Ok(result.map(|result| result.unwrap_or(Json::Null)))
+    }
+
     async fn append_journal(&self, lease: &Lease, entries: &[JournalEntry]) -> StoreResult<()> {
         if let Some(entry) = entries.iter().find(|entry| entry.seq < 1) {
             return Err(StoreError::Invalid(format!(

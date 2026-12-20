@@ -342,6 +342,9 @@ pub trait SessionStore: Send + Sync {
         result: &Json,
         now: Timestamp,
     ) -> StoreResult<()>;
+    /// The recorded result of a finished call, without beginning it: `None`
+    /// when the call was never made or has not finished.
+    async fn finished_tool_call(&self, key: &ToolCallKey) -> StoreResult<Option<Json>>;
 
     /// Appends mirrored backend events to an active run, in order (Plan.md
     /// §4.6). Entries already stored are skipped, so a retried append is

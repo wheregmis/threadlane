@@ -39,9 +39,28 @@ pub(crate) struct Convention {
     prefixes: Vec<String>,
 }
 
-/// The convention `instructions` record on their first [`LINE`], which may
-/// be a list item or in bold; `None` when there is none or it names no
-/// valid prefix.
+/// The convention `instructions` record on the first [`LINE`] that names
+/// one, which may be a list item or in bold; `None` when no such line names
+/// a valid prefix.
+///
+/// Each line is read on its own by [`parse_prefixes`], so a line that records
+/// nothing, such as an ambiguous draft, does not hide a later one that does.
+pub(crate) fn convention(instructions: &str) -> Option<Convention> {
+    instructions.lines().find_map(|line| {
+        let line = line
+            .trim()
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start()
+            .trim_start_matches("**");
+        let head = line.get(..LINE.len())?;
+        if !head.eq_ignore_ascii_case(LINE) {
+            return None;
+        }
+        parse_prefixes(line[LINE.len()..].trim_start_matches("**"))
+    })
+}
+
+/// The prefixes after one [`LINE`].
 ///
 /// Prefixes are plain lowercase words (`[a-z][a-z0-9_-]*`), separated by
 /// commas or spaces and possibly in backticks. The list ends at the first
@@ -50,17 +69,7 @@ pub(crate) struct Convention {
 /// holds a comma, as in `conventional commits (feat, fix)`, the list is
 /// ambiguous and the line records no convention: a convention the hub
 /// misreads would refuse titles the owner meant to allow.
-pub(crate) fn convention(instructions: &str) -> Option<Convention> {
-    let rest = instructions.lines().find_map(|line| {
-        let line = line
-            .trim()
-            .trim_start_matches(['-', '*', '+'])
-            .trim_start()
-            .trim_start_matches("**");
-        let head = line.get(..LINE.len())?;
-        head.eq_ignore_ascii_case(LINE)
-            .then(|| line[LINE.len()..].trim_start_matches("**"))
-    })?;
+fn parse_prefixes(rest: &str) -> Option<Convention> {
     let mut prefixes: Vec<String> = Vec::new();
     for word in rest.split([',', ' ', '\t']) {
         let plain = word.trim_matches(['`', '*', '.']);
@@ -214,11 +223,13 @@ pub(crate) async fn check(
             }
         }
         _ => {
+            // A malformed batch is refused by the same parser that performs
+            // it, before any pull request is read from GitHub.
             let numbers: Vec<u64> = match arguments.get("numbers") {
-                Some(numbers) => numbers
-                    .as_array()
-                    .map(|numbers| numbers.iter().filter_map(Json::as_u64).collect())
-                    .unwrap_or_default(),
+                Some(numbers) => crate::publish::ready_batch(numbers)?
+                    .into_iter()
+                    .map(std::num::NonZeroU64::get)
+                    .collect(),
                 None => arguments["number"].as_u64().into_iter().collect(),
             };
             let mut off = Vec::new();
@@ -281,7 +292,7 @@ mod tests {
         "PR title prefixes: feat, fix, chore, docs, refactor, perf, test, ci, build";
 
     #[test]
-    fn the_convention_is_the_first_prefixes_line_of_the_instructions() {
+    fn the_convention_is_the_first_prefixes_line_that_names_one() {
         assert_eq!(convention(""), None);
         assert_eq!(convention("# Owner decisions\n- Keep it short."), None);
         let found = convention(&format!("# Rules\n\n{CONVENTIONAL}\n")).unwrap();
@@ -315,6 +326,20 @@ mod tests {
                 .map(|found| found.prefixes),
             Some(vec!["feat".to_owned()]),
             "the first line wins"
+        );
+        assert_eq!(
+            convention(
+                "PR title prefixes: conventional commits (feat, fix)\nPR title prefixes: feat, fix"
+            )
+            .map(|found| found.prefixes),
+            Some(vec!["feat".to_owned(), "fix".to_owned()]),
+            "a line that records nothing does not hide a later one"
+        );
+        assert_eq!(
+            convention("PR title prefixes: (none)\n- PR title prefixes: chore")
+                .map(|found| found.prefixes),
+            Some(vec!["chore".to_owned()]),
+            "nor does a line that names no prefix"
         );
         assert_eq!(
             convention("Our PR title prefixes: feat"),

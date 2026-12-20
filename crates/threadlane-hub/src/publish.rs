@@ -1031,7 +1031,7 @@ fn thread_batch(ids: &Json) -> Result<Vec<String>, ToolError> {
 }
 
 /// A batch mark-ready's pull requests, in order, each listed once.
-fn ready_batch(numbers: &Json) -> Result<Vec<std::num::NonZeroU64>, ToolError> {
+pub(crate) fn ready_batch(numbers: &Json) -> Result<Vec<std::num::NonZeroU64>, ToolError> {
     let numbers = numbers
         .as_array()
         .filter(|numbers| (1..=MAX_MERGE_BATCH).contains(&numbers.len()))

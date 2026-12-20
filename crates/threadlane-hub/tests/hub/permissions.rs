@@ -2313,6 +2313,14 @@ async fn a_task_cannot_ready_or_retitle_its_pull_request_against_the_convention(
         matches!(&refused, Err(ToolError::InvalidArguments(why)) if why.starts_with("#42 ")),
         "only the task's own is named: {refused:?}"
     );
+    // A malformed batch is refused by the batch parser, before any pull
+    // request is read or judged by its title.
+    let twice = json!({ "repository": "widgets", "numbers": [42, 42] });
+    let refused = call(&hub, &lease, &run, "r3", threadlane_hub::MARK_READY, &twice).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(why)) if why.contains("listed twice")),
+        "{refused:?}"
+    );
     let retitle = |title: &str| json!({ "repository": "widgets", "number": 42, "title": title });
     let refused = call(
         &hub,
@@ -2355,7 +2363,10 @@ async fn a_task_cannot_ready_or_retitle_its_pull_request_against_the_convention(
     ] {
         let result = call(&hub, &lease, &run, id, tool, &arguments).await;
         assert!(
-            !matches!(result, Err(ToolError::InvalidArguments(_))),
+            matches!(
+                result,
+                Ok(_) | Err(ToolError::WaitingOnYou | ToolError::AuthorizedAndQueued)
+            ),
             "{id}: {result:?}"
         );
     }
@@ -2375,7 +2386,24 @@ async fn a_task_cannot_ready_or_retitle_its_pull_request_against_the_convention(
     )
     .await;
     assert!(
-        !matches!(result, Err(ToolError::InvalidArguments(_))),
+        matches!(
+            result,
+            Ok(_) | Err(ToolError::WaitingOnYou | ToolError::AuthorizedAndQueued)
+        ),
         "{result:?}"
     );
+
+    // The same call repeated replays its recorded outcome, even once the
+    // title on GitHub no longer follows the convention.
+    widgets_read(&github, 42, "threadlane/T-0001", "Fix widgets");
+    let repeated = call(
+        &hub,
+        &lease,
+        &run,
+        "n5",
+        threadlane_hub::MARK_READY,
+        &ready(42),
+    )
+    .await;
+    assert_eq!(repeated, result);
 }
