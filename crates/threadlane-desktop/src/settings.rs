@@ -196,6 +196,53 @@ impl AppState {
         }
     }
 
+    /// Finishes a model sync of `space` with the hub's answer: keeps each
+    /// backend that listed its models, and reports how each backend went.
+    /// A backend that could not list (opencode not installed, say) is named
+    /// in a note beside the others' success and keeps its earlier list; the
+    /// sync reads as failed only when no backend listed (T-0878).
+    pub fn models_sync_finished(&mut self, space: &str, result: Result<ModelCatalog, String>) {
+        self.models_syncing = false;
+        let (listed, unavailable) = match result {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                self.report(crate::Activity::Failed(format!(
+                    "Could not sync models: {error}"
+                )));
+                return;
+            }
+        };
+        let synced = listed.keys().map(|kind| kind.as_str()).collect::<Vec<_>>();
+        let notes = unavailable
+            .iter()
+            .map(|kind| format!("{kind}: could not list models"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let activity = if unavailable.is_empty() {
+            crate::Activity::Done(format!("Synced the models of {space}."))
+        } else if synced.is_empty() {
+            crate::Activity::Failed(format!("Could not sync models: {notes}."))
+        } else {
+            crate::Activity::Done(format!(
+                "Synced the models of {} in {space}. {notes}; kept the last synced models.",
+                synced.join(", ")
+            ))
+        };
+        self.models_unavailable
+            .insert(space.to_owned(), unavailable.clone());
+        self.models_synced(space, (listed, unavailable));
+        self.report(activity);
+    }
+
+    /// The backends of `space` that could not list their models in the
+    /// last sync, for the note beside the model pickers.
+    #[must_use]
+    pub fn models_unavailable(&self, space: &str) -> &[BackendKind] {
+        self.models_unavailable
+            .get(space)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Whether the sidebar was collapsed when last saved.
     #[must_use]
     pub fn sidebar_collapsed(&self) -> bool {

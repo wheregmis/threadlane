@@ -1587,6 +1587,9 @@ pub struct AppState {
     models: BTreeMap<String, Models>,
     /// Whether a model sync is under way.
     pub models_syncing: bool,
+    /// Each space's backends that could not list their models in the last
+    /// sync, which kept their earlier lists (T-0878).
+    models_unavailable: BTreeMap<String, Vec<threadlane_core::model::BackendKind>>,
     /// A lead picked on a project Chat tab: the page, then who it sends to.
     chat_target: Option<((String, String), (String, String))>,
     pacing: HashMap<String, Result<Pacing, String>>,

@@ -11262,6 +11262,89 @@ fn synced_models_are_saved_and_a_failed_backend_keeps_its_last_list() {
     assert_eq!(models[&BackendKind::Codex], [choice("gpt-6.2-sol")]);
 }
 
+/// T-0878: opencode failing to list its models is a note beside claude's
+/// and codex's success, not a failed sync, and keeps opencode's last list.
+#[test]
+fn a_backend_that_cannot_list_models_is_a_note_beside_the_others_success() {
+    use threadlane_core::backend::ModelChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let choice = |id: &str| ModelChoice {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        efforts: Vec::new(),
+    };
+    let mut state = AppState::default();
+    state.set_client_dir(dir.path().to_owned());
+    state.models_syncing = true;
+    state.models_sync_finished(
+        "work",
+        Ok((
+            [
+                (BackendKind::Claude, vec![choice("opus")]),
+                (BackendKind::Opencode, vec![choice("openai/gpt-5")]),
+            ]
+            .into(),
+            Vec::new(),
+        )),
+    );
+    assert_eq!(
+        state.activity,
+        Some(Activity::Done("Synced the models of work.".into()))
+    );
+    assert!(state.models_unavailable("work").is_empty());
+
+    state.models_syncing = true;
+    state.models_sync_finished(
+        "work",
+        Ok((
+            [
+                (BackendKind::Claude, vec![choice("sonnet")]),
+                (BackendKind::Codex, vec![choice("gpt-6.2-sol")]),
+            ]
+            .into(),
+            vec![BackendKind::Opencode],
+        )),
+    );
+    assert!(!state.models_syncing);
+    assert_eq!(
+        state.activity,
+        Some(Activity::Done(
+            "Synced the models of claude, codex in work. opencode: could not list models; \
+             kept the last synced models."
+                .into()
+        ))
+    );
+    assert_eq!(state.models_unavailable("work"), [BackendKind::Opencode]);
+    let models = state.models("work").unwrap();
+    assert_eq!(models[&BackendKind::Claude], [choice("sonnet")]);
+    assert_eq!(models[&BackendKind::Codex], [choice("gpt-6.2-sol")]);
+    assert_eq!(models[&BackendKind::Opencode], [choice("openai/gpt-5")]);
+
+    // Nothing listed at all is a failure, and still clears nothing.
+    state.models_sync_finished(
+        "work",
+        Ok((
+            Default::default(),
+            vec![BackendKind::Claude, BackendKind::Codex],
+        )),
+    );
+    assert_eq!(
+        state.activity,
+        Some(Activity::Failed(
+            "Could not sync models: claude: could not list models; codex: could not list models."
+                .into()
+        ))
+    );
+    assert_eq!(
+        state.models("work").unwrap()[&BackendKind::Claude],
+        [choice("sonnet")]
+    );
+
+    // The next clean sync clears the note.
+    state.models_sync_finished("work", Ok((Default::default(), Vec::new())));
+    assert!(state.models_unavailable("work").is_empty());
+}
+
 #[tokio::test]
 async fn an_unanswered_message_says_when_it_waits_for_a_free_machine() {
     let work = FakeHub::new("Work", Vec::new());

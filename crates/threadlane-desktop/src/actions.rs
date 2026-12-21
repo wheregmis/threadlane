@@ -176,31 +176,7 @@ impl Desktop {
                     .map_err(|e| describe(&e));
                 (space, result)
             },
-            |this, (space, result), _| {
-                this.state.models_syncing = false;
-                match result {
-                    Ok(catalog) if catalog.1.is_empty() => {
-                        this.state.models_synced(&space, catalog);
-                        this.state
-                            .report(Activity::Done(format!("Synced the models of {space}.")));
-                    }
-                    Ok(catalog) => {
-                        let missed = catalog
-                            .1
-                            .iter()
-                            .map(|kind| kind.as_str())
-                            .collect::<Vec<_>>();
-                        this.state.report(Activity::Failed(format!(
-                            "Could not list the models of {}.",
-                            missed.join(", ")
-                        )));
-                        this.state.models_synced(&space, catalog);
-                    }
-                    Err(error) => this
-                        .state
-                        .report(Activity::Failed(format!("Could not sync models: {error}"))),
-                }
-            },
+            |this, (space, result), _| this.state.models_sync_finished(&space, result),
             cx,
         );
         cx.notify();

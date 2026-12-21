@@ -442,6 +442,62 @@ async fn one_backend_failing_to_list_skills_leaves_the_others_listed() {
     assert_eq!(unavailable, [BackendKind::Codex]);
 }
 
+/// T-0878: a backend that cannot list its models (opencode missing or not
+/// answering) neither stops nor waits on the others: they list at once and
+/// the reply names the one that failed.
+#[tokio::test]
+async fn one_backend_failing_to_list_models_leaves_the_others_listed() {
+    use std::time::Duration;
+    use threadlane_core::backend::{BackendError, ModelChoice};
+    use threadlane_testkit::ScriptedBackend;
+    let hub = TestHub::start().await;
+    let clock = Arc::new(hub.clock.clone());
+    let choice = |id: &str| ModelChoice {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        efforts: Vec::new(),
+    };
+    // All three wait for each other before answering: listings that ran one
+    // after another would never finish.
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let opencode = ScriptedBackend::new(BackendKind::Opencode, clock.clone());
+    opencode.set_models(Err(BackendError::Failed("opencode models failed".into())));
+    let claude = ScriptedBackend::new(BackendKind::Claude, clock.clone());
+    claude.set_models(Ok(vec![choice("opus")]));
+    let codex = ScriptedBackend::new(BackendKind::Codex, clock);
+    codex.set_models(Ok(vec![choice("gpt-6.2-sol")]));
+    for backend in [&opencode, &claude, &codex] {
+        backend.set_models_barrier(Arc::clone(&barrier));
+    }
+    let hub = TestHub::around(
+        hub.core
+            .with_backends(vec![Arc::new(opencode), Arc::new(claude), Arc::new(codex)]),
+        hub.clock,
+    )
+    .await;
+
+    let reply = tokio::time::timeout(Duration::from_secs(10), hub.api.org(OrgRequest::Models))
+        .await
+        .expect("the backends list at once")
+        .unwrap();
+    let OrgReply::Models {
+        models,
+        unavailable,
+    } = reply
+    else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(
+        models,
+        [
+            (BackendKind::Claude, vec![choice("opus")]),
+            (BackendKind::Codex, vec![choice("gpt-6.2-sol")]),
+        ]
+        .into()
+    );
+    assert_eq!(unavailable, [BackendKind::Opencode]);
+}
+
 #[tokio::test]
 async fn a_task_run_falling_back_from_codex_keeps_only_claude_s_skills() {
     use threadlane_core::model::{LaneKind, SkillBinding};
