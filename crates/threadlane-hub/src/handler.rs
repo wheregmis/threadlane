@@ -809,15 +809,35 @@ impl HubApi for ClientApi {
                     .await?,
             }),
             OrgRequest::Models => {
+                // Each backend lists on its own, all at once: one that is
+                // missing, fails or hangs until its timeout neither stops
+                // nor delays the others (T-0878).
+                let listings = self
+                    .core
+                    .inner
+                    .backends
+                    .iter()
+                    .map(|backend| {
+                        let backend = std::sync::Arc::clone(backend);
+                        (
+                            backend.kind(),
+                            tokio::spawn(async move { backend.list_models().await }),
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let (mut models, mut unavailable) = (BTreeMap::new(), Vec::new());
-                for backend in &self.core.inner.backends {
-                    match backend.list_models().await {
-                        Ok(listed) => {
-                            models.insert(backend.kind(), listed);
+                for (kind, listing) in listings {
+                    match listing.await {
+                        Ok(Ok(listed)) => {
+                            models.insert(kind, listed);
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(backend = %kind, %error, "could not list models");
+                            unavailable.push(kind);
                         }
                         Err(error) => {
-                            tracing::warn!(backend = %backend.kind(), %error, "could not list models");
-                            unavailable.push(backend.kind());
+                            tracing::warn!(backend = %kind, %error, "listing models stopped");
+                            unavailable.push(kind);
                         }
                     }
                 }

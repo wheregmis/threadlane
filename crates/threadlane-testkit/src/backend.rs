@@ -15,8 +15,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use threadlane_core::backend::{
-    AgentBackend, AskRequest, BackendError, BackendEvent, BackendRun, NativeSession, Probe,
-    RunRequest,
+    AgentBackend, AskRequest, BackendError, BackendEvent, BackendRun, ModelChoice, NativeSession,
+    Probe, RunRequest,
 };
 use threadlane_core::model::BackendKind;
 use threadlane_core::time::{Clock, Sleep, Timestamp};
@@ -216,6 +216,10 @@ struct State {
     /// What [`AgentBackend::imported_skills_unsupported`] says: `None`, the
     /// default, takes imported skills.
     imports_unsupported: Option<String>,
+    /// What [`AgentBackend::list_models`] answers.
+    models: Result<Vec<ModelChoice>, BackendError>,
+    /// Waited on before [`AgentBackend::list_models`] answers, when set.
+    models_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl State {
@@ -275,6 +279,8 @@ impl ScriptedBackend {
                 sessions: Vec::new(),
                 skills: Ok(Vec::new()),
                 imports_unsupported: None,
+                models: Ok(Vec::new()),
+                models_barrier: None,
             })),
         }
     }
@@ -337,6 +343,18 @@ impl ScriptedBackend {
     /// Replaces what [`AgentBackend::installed_skills`] answers.
     pub fn set_skills(&self, skills: Result<Vec<String>, BackendError>) {
         self.state().skills = skills;
+    }
+
+    /// Replaces what [`AgentBackend::list_models`] answers.
+    pub fn set_models(&self, models: Result<Vec<ModelChoice>, BackendError>) {
+        self.state().models = models;
+    }
+
+    /// Makes [`AgentBackend::list_models`] wait at `barrier` before it
+    /// answers, so a test can tell listings that overlap from ones that run
+    /// one after another.
+    pub fn set_models_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
+        self.state().models_barrier = Some(barrier);
     }
 
     /// Makes this backend refuse imported skills, for this reason (#906).
@@ -408,6 +426,14 @@ impl AgentBackend for ScriptedBackend {
 
     async fn probe(&self) -> Result<Probe, BackendError> {
         Ok(self.state().probe.clone())
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
+        let barrier = self.state().models_barrier.clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+        self.state().models.clone()
     }
 
     async fn run(&self, request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError> {
