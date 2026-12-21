@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.82](https://github.com/wheregmis/threadlane/compare/v0.1.81...v0.1.82) (2026-12-20)
+
+
+### Features
+
+* **hub:** enforce a project's pull request title convention ([616ea57](https://github.com/wheregmis/threadlane/commit/616ea574201f749aa2f7b2a61469e49d92747a6a))
+* **hub:** enforce a project's pull request title convention ([e4e17f3](https://github.com/wheregmis/threadlane/commit/e4e17f384b7d3b276a84b65378bb4a2ddf0b0386)), closes [#1001](https://github.com/wheregmis/threadlane/issues/1001)
+
+
+### Bug Fixes
+
+* **hub:** read only plain prefix words from the PR title convention ([8d06095](https://github.com/wheregmis/threadlane/commit/8d06095fd61a0cc2a9502a34e2209350dcb6871c))
+* **hub:** replay finished calls before the PR title check, parse each prefixes line ([3723ac8](https://github.com/wheregmis/threadlane/commit/3723ac868b2cff4d74143c05192762427a33fdaf))
+* **opencode:** fall back to opencode when opencode2 is not installed ([f00ca58](https://github.com/wheregmis/threadlane/commit/f00ca58912bddbeb997d5d799b627ec5945afe54))
+* **opencode:** run a configured program as given ([b5d02ed](https://github.com/wheregmis/threadlane/commit/b5d02ed3759e2ec19e8b5ac2cdcbbc2807b17707))
+
 ## [0.1.81](https://github.com/wheregmis/threadlane/compare/v0.1.80...v0.1.81) (2026-12-18)
 
 
