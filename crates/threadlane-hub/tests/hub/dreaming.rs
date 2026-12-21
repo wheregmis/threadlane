@@ -2128,3 +2128,53 @@ async fn pruned_choices_leave_the_count_so_paging_ends() {
     assert_eq!(read, 2, "{pages:?}");
     assert_eq!(pages.last().unwrap()["more_remain"], false);
 }
+
+#[tokio::test]
+async fn a_report_repeated_while_its_card_waits_is_pending_not_refused() {
+    use threadlane_core::forge::REPORT_LIMITATION;
+
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    hub.general().await;
+    set(&hub, Some(interval())).await;
+    hub.clock.advance(HOUR);
+    hub.core.schedule_once().await.unwrap();
+    let (lease, dream) = begin(&*hub.link).await;
+    let report = json!({"title":"Explain blocked tasks", "situation":"A blocked task gave no reason.", "suggestion":"Show the blocking dependency."});
+    for id in ["toolu_report_1", "toolu_report_2"] {
+        assert_eq!(
+            hub.link
+                .call_tool(&lease, dream.run_id, Some(id), REPORT_LIMITATION, &report)
+                .await,
+            Err(ToolError::WaitingOnYou),
+            "{id}: a repeat waits on the same card (#1003)"
+        );
+    }
+    let DecisionReply::Pending { decisions } =
+        hub.api.decisions(DecisionRequest::Pending).await.unwrap()
+    else {
+        panic!("expected the pending report")
+    };
+    assert_eq!(decisions.len(), 1, "one card");
+    hub.api
+        .decisions(DecisionRequest::Answer {
+            decision: decisions[0].id,
+            option: "decline".into(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    // Once answered, a repeat is refused as already considered.
+    assert!(matches!(
+        hub.link
+            .call_tool(
+                &lease,
+                dream.run_id,
+                Some("toolu_report_3"),
+                REPORT_LIMITATION,
+                &report
+            )
+            .await,
+        Err(ToolError::Blocked(_))
+    ));
+}

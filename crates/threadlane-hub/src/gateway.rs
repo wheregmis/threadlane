@@ -9,12 +9,14 @@ use threadlane_core::ids::{DecisionId, RunId, StandingRuleId};
 use threadlane_core::link::{FINISH_TASK, LinkError, Perform};
 use threadlane_core::memory::progress_path;
 use threadlane_core::model::{
-    Decision, DecisionKind, DecisionOption, Lane, LaneKind, Lease, MemoryAuthor, Mode, NewDecision,
-    Run, RunStatus, StandingRule, TaskReviewVerdict, TaskStatus, ToolCallBegin, ToolCallKey, Trust,
+    Decision, DecisionKind, DecisionOption, DecisionStatus, Lane, LaneKind, Lease, MemoryAuthor,
+    Mode, NewDecision, Run, RunStatus, StandingRule, TaskReviewVerdict, TaskStatus, ToolCallBegin,
+    ToolCallKey, Trust,
 };
 use threadlane_core::runtime::steps::{perform, tool_call as step};
 use threadlane_core::runtime::{WakeTarget, Waker};
 use threadlane_core::store::{DecisionStore, OrgStore, SessionStore, TaskStore};
+use threadlane_core::time::Timestamp;
 use threadlane_core::tools::{Tier, ToolContext, ToolDefinition, ToolError, Verdict};
 use threadlane_core::workspace::branch_task;
 
@@ -707,7 +709,8 @@ impl LocalLink {
         let mut proposal = if tool == REPORT_LIMITATION {
             let (title, body) = dreaming::report_issue(arguments)?;
             let existing = inner.db.lane_decisions(lane.id).await.map_err(tool_error)?;
-            if existing.iter().any(|d| {
+            let now = inner.clock.now();
+            if let Some(prior) = existing.iter().find(|d| {
                 d.tool == tool
                     && d.arguments["title"]
                         .as_str()
@@ -717,6 +720,10 @@ impl LocalLink {
                         .as_ref()
                         .is_some_and(|outcome| outcome["performed"] == false)
             }) {
+                // Still waiting on its card: the repeat waits too (#1003).
+                if waits_on(prior, now) {
+                    return Err(ToolError::WaitingOnYou);
+                }
                 return Err(ToolError::Blocked(
                     "This limitation has already been reported or considered.".into(),
                 ));
@@ -738,7 +745,7 @@ impl LocalLink {
             let filing = crate::upstream::parse(arguments)?;
             let existing = inner.db.lane_decisions(lane.id).await.map_err(tool_error)?;
             // The same issue is filed, or declined, once; a failed filing asks again.
-            if existing.iter().any(|d| {
+            if let Some(prior) = existing.iter().find(|d| {
                 d.tool == tool
                     && crate::upstream::parse(&d.arguments).is_ok_and(|prior| {
                         prior.upstream.eq_ignore_ascii_case(&filing.upstream)
@@ -749,6 +756,10 @@ impl LocalLink {
                         .as_ref()
                         .is_some_and(|outcome| outcome["performed"] == false)
             }) {
+                // Still waiting on its card: the repeat waits too (#1003).
+                if waits_on(prior, inner.clock.now()) {
+                    return Err(ToolError::WaitingOnYou);
+                }
                 return Err(ToolError::Blocked(format!(
                     "An issue titled “{}” in {} was already asked about in this lane; see its \
                      decision before filing it again.",
@@ -860,11 +871,7 @@ impl LocalLink {
             .await
             .map_err(tool_error)?
             .iter()
-            .any(|d| {
-                d.tool == tool
-                    && d.arguments_hash == arguments_hash
-                    && d.expires_at.is_none_or(|at| at > now)
-            })
+            .any(|d| d.tool == tool && d.arguments_hash == arguments_hash && waits_on(d, now))
         {
             return Err(ToolError::WaitingOnYou);
         }
@@ -1407,6 +1414,16 @@ fn error_record(error: &ToolError) -> Option<Json> {
         _ => return None,
     };
     Some(json!({ ERROR_RECORD: { "kind": kind, "message": message } }))
+}
+
+/// Whether a decision is still open for the owner's answer.
+fn waits_on(d: &Decision, now: Timestamp) -> bool {
+    d.status == DecisionStatus::Pending && d.expires_at.is_none_or(|at| at > now)
+}
+
+/// Whether a recorded call result is a wait on the owner's answer.
+pub(crate) fn waited_on_you(result: &Json) -> bool {
+    result[ERROR_RECORD]["kind"] == "waiting_on_you"
 }
 
 /// A recorded result, or the recorded error.

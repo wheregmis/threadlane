@@ -66,10 +66,19 @@ impl LocalLink {
             event.kind == EventKind::UserMessage
                 || (event.kind == EventKind::DecisionAnswer && event.trust == Trust::User)
         });
+        // A call of this run that waited on a card already open, from an
+        // earlier run, opened none of its own (#1003).
+        let waited = db
+            .finished_results(run_id)
+            .await
+            .map_err(link_error)?
+            .iter()
+            .any(crate::gateway::waited_on_you);
         // A run that waited on you ended for your answer: its final text, or
         // the runner's stop notice, is a note for the run detail (#612).
         let replying = replying
             && lane.kind == LaneKind::Lead
+            && !waited
             && !db
                 .lane_decisions(lane.id)
                 .await
@@ -84,7 +93,7 @@ impl LocalLink {
             .await
             .map_err(link_error)?
             .iter()
-            .any(|decision| decision.run_id == Some(run_id))
+            .any(|decision| waited || decision.run_id == Some(run_id))
         {
             RunOutcome::Deferred
         } else if let Some(reason) = silent_reason {

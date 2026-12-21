@@ -326,6 +326,62 @@ async fn a_lead_reply_to_the_owners_answer_is_delivered_once() {
 }
 
 #[tokio::test]
+async fn a_later_lead_run_that_repeats_a_waiting_ask_is_deferred_and_silent() {
+    // Run 2 repeats run 1's still-open ask: it waits on that card, opens no
+    // other, and is held as deferred like the run that opened it (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let ask = json!({ "question": "Which repo?", "options": ["docs", "app"] });
+    hub.send("m-1", "Set up the docs site").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert_eq!(
+        hub.link
+            .call_tool(&lease, run.run_id, Some("toolu_ask"), ASK_USER, &ask)
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    let outcome = hub
+        .link
+        .complete(&lease, run.run_id, Some("Asked which repo."))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Deferred);
+    hub.link.release(&lease).await.unwrap();
+
+    hub.send("m-2", "Any progress?").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert_eq!(
+        hub.link
+            .call_tool(&lease, run.run_id, Some("toolu_ask2"), ASK_USER, &ask)
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    let stopped =
+        "Stopped by the runner: the run went on working after a call of it waited on the user.";
+    let outcome = hub
+        .link
+        .complete(&lease, run.run_id, Some(stopped))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Deferred);
+    hub.link.release(&lease).await.unwrap();
+    hub.core.dispatch_once().await.unwrap();
+    let feed = hub.feed().await;
+    assert!(
+        feed.iter()
+            .all(|entry| entry.message.kind != OutboxKind::Message),
+        "{feed:?}"
+    );
+    assert_eq!(
+        feed.iter()
+            .filter(|entry| entry.message.kind == OutboxKind::Decision)
+            .count(),
+        1,
+        "one card for both asks"
+    );
+}
+
+#[tokio::test]
 async fn a_lead_run_that_waited_on_you_never_delivers_its_final_text() {
     use threadlane_core::client::{DecisionReply, DecisionRequest};
     use threadlane_core::ids::DecisionId;
