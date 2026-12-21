@@ -132,6 +132,18 @@ pub(super) fn backend_picker(
                     })),
             ),
     );
+    let unavailable = this.state.models_unavailable(space);
+    if !unavailable.is_empty() {
+        let names = unavailable
+            .iter()
+            .map(|kind| format!("{kind}: could not list models"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        rows = rows.child(meta(
+            format!("{names}; showing the last synced models."),
+            cx,
+        ));
+    }
     if let Some(first) = preferred {
         let choices = BACKENDS
             .iter()
