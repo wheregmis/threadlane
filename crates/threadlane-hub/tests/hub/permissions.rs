@@ -362,12 +362,14 @@ async fn always_also_answers_a_matching_card_already_waiting_and_the_next_call_a
     hub.hello().await;
     let (lease, run) = unrequested_run(&hub).await;
     let instructions = write("project/instructions.md", "A");
-    // Two identical calls asked before you answer either: two cards.
+    // Two identical calls asked before you answer either: the second waits
+    // on the first's card (#1003).
     for id in ["c-1", "c-2"] {
         let asked = call(&hub, &lease, &run, id, MEMORY_CREATE, &instructions).await;
         assert_eq!(asked, Err(ToolError::WaitingOnYou));
     }
-    // A third, in another agent's lane of the same project.
+    assert_eq!(cards(&hub).await, 1, "one card for the same call");
+    // Another, in another agent's lane of the same project.
     let general = hub.general().await.id;
     let backend = hub
         .db
@@ -393,7 +395,7 @@ async fn always_also_answers_a_matching_card_already_waiting_and_the_next_call_a
         .await
         .unwrap();
     hub.link.release(&other).await.unwrap();
-    assert_eq!(cards(&hub).await, 3);
+    assert_eq!(cards(&hub).await, 2);
     decide(
         &hub,
         DecisionRequest::AnswerAlways {
@@ -404,21 +406,18 @@ async fn always_also_answers_a_matching_card_already_waiting_and_the_next_call_a
     )
     .await
     .unwrap();
-    // The rule answers the second card too, so it no longer waits on you.
+    // The other lane's card is answered too, and its lane is woken to resume.
     let second = decision(&hub, 2).await;
     assert_eq!(second.status, DecisionStatus::Answered);
-    assert!(second.approved());
-    // The other lane's card is answered too, and its lane is woken to resume.
-    let third = decision(&hub, 3).await;
-    assert_eq!(third.lane_id, other.lane_id);
-    assert!(third.approved(), "{third:?}");
+    assert_eq!(second.lane_id, other.lane_id);
+    assert!(second.approved(), "{second:?}");
     assert!(
         hub.db
             .pending_events(other.lane_id)
             .await
             .unwrap()
             .iter()
-            .any(|event| event.decision_ref == Some(DecisionId(3))),
+            .any(|event| event.decision_ref == Some(DecisionId(2))),
         "the rule's answer resumes the other lane"
     );
     let woken = hub.link.request_work().await.unwrap().expect("granted");
@@ -426,11 +425,11 @@ async fn always_also_answers_a_matching_card_already_waiting_and_the_next_call_a
     hub.link.release(&woken).await.unwrap();
     let listed = rules(&hub).await;
     assert_eq!(listed.len(), 1, "one rule, not one per card");
-    assert_eq!(listed[0].rule.uses, 2);
+    assert_eq!(listed[0].rule.uses, 1);
     // A later identical call raises no card.
     let third = call(&hub, &lease, &run, "c-3", MEMORY_CREATE, &instructions).await;
     assert_eq!(third, Err(ToolError::AuthorizedAndQueued));
-    assert_eq!(cards(&hub).await, 3, "no new card");
+    assert_eq!(cards(&hub).await, 2, "no new card");
 }
 
 #[tokio::test]
@@ -573,7 +572,9 @@ async fn a_tier_three_rule_has_no_effect_outside_autonomous() {
         Err(ToolError::WaitingOnYou)
     );
     assert!(!decision(&hub, 1).await.offers_standing_rule);
-    // Assisted: still asked, with no rule offered.
+    // Assisted: still asked, with no rule offered. Another release, since
+    // the same one would wait on its first card (#1003).
+    let merge = json!({ "repository": "app", "tag": "v2" });
     hub.api
         .org(OrgRequest::SetMode {
             project: None,

@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use serde_json::{Value as Json, json};
-use threadlane_core::tools::{ToolDefinition, ToolEndpoint};
+use threadlane_core::tools::{ToolDefinition, ToolEndpoint, ToolError};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -300,12 +300,29 @@ async fn call_tool(shared: &Shared, params: &Json) -> Result<Json, (i64, String)
     let (text, is_error) = match shared.endpoint.call(call_id, name, arguments).await {
         // Indented, so a long result reads as lines rather than one line (#563).
         Ok(result) => (text_of(&result), false),
+        // A call waiting on the owner has not failed: an error result reads
+        // to the agent as refused or declined (#1003).
+        Err(error) if error.is_pending() => (text_of(&pending_result(&error)), false),
         Err(error) => (error.to_string(), true),
     };
     Ok(json!({
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
     }))
+}
+
+/// The result of a call that waits on the owner: its state, distinct from a
+/// refusal or an error, and what to do about it.
+fn pending_result(error: &ToolError) -> Json {
+    let status = match error {
+        ToolError::AuthorizedAndQueued => "authorized_and_queued",
+        _ => "pending_approval",
+    };
+    json!({
+        "status": status,
+        "failed": false,
+        "message": error.to_string(),
+    })
 }
 
 /// A tool result as indented JSON text.
@@ -333,7 +350,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use threadlane_core::tools::{Tier, ToolError};
+    use threadlane_core::tools::Tier;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -376,6 +393,9 @@ mod tests {
             match name {
                 "echo" => Ok(json!({"echo": arguments})),
                 "blocked" => Err(ToolError::Blocked("not allowed here".to_owned())),
+                "failed" => Err(ToolError::Failed("boom".to_owned())),
+                "waits" => Err(ToolError::WaitingOnYou),
+                "queued" => Err(ToolError::AuthorizedAndQueued),
                 other => Err(ToolError::UnknownTool(other.to_owned())),
             }
         }
@@ -613,6 +633,71 @@ mod tests {
                 "isError": true,
             })
         );
+    }
+
+    async fn call_result(server: &McpServer, name: &str) -> Json {
+        let reply = post(
+            server,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": name, "arguments": {}}}),
+        )
+        .await;
+        assert_eq!(reply.status, 200);
+        reply.json()["result"].clone()
+    }
+
+    fn result_text(result: &Json) -> String {
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    /// A call waiting on the owner is pending, not failed: an error result
+    /// read as refused or declined, and agents retried or reported it lost
+    /// (#1003).
+    #[tokio::test]
+    async fn a_call_waiting_on_the_owner_is_a_pending_result_not_an_error() {
+        let (_endpoint, server) = start().await;
+        let result = call_result(&server, "waits").await;
+        assert_eq!(result["isError"], false);
+        let pending: Json = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(pending["status"], "pending_approval");
+        assert_eq!(pending["failed"], false);
+        let message = pending["message"].as_str().unwrap();
+        for says in [
+            "waiting on you",
+            "pending approval",
+            "Do not retry",
+            "end your turn",
+        ] {
+            assert!(message.contains(says), "{says:?} missing from {message:?}");
+        }
+        for wrong in ["blocked", "tool failed"] {
+            assert!(!message.contains(wrong), "{wrong:?} in {message:?}");
+        }
+
+        let result = call_result(&server, "queued").await;
+        assert_eq!(result["isError"], false);
+        let queued: Json = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(queued["status"], "authorized_and_queued");
+        assert_eq!(queued["failed"], false);
+        let message = queued["message"].as_str().unwrap();
+        assert!(
+            message.contains("already authorized and queued"),
+            "{message}"
+        );
+        assert!(message.contains("Do not retry"), "{message}");
+    }
+
+    /// A refusal and a failure keep their own error results.
+    #[tokio::test]
+    async fn a_refusal_and_a_failure_stay_errors() {
+        let (_endpoint, server) = start().await;
+        let refused = call_result(&server, "blocked").await;
+        assert_eq!(refused["isError"], true);
+        assert_eq!(result_text(&refused), "blocked: not allowed here");
+        let failed = call_result(&server, "failed").await;
+        assert_eq!(failed["isError"], true);
+        assert_eq!(result_text(&failed), "tool failed: boom");
+        let approved = call_result(&server, "echo").await;
+        assert_eq!(approved["isError"], false);
     }
 
     #[tokio::test]

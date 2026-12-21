@@ -848,6 +848,26 @@ impl LocalLink {
         };
         let now = inner.clock.now();
         let recorded = recorded.unwrap_or_else(|| arguments.clone());
+        let arguments_hash = derived_call_key(tool, &recorded);
+        // The same call asked again while its card waits, from this run or a
+        // later one, waits on that card instead of opening another (#1003).
+        if matches!(
+            asked,
+            Asked::You { .. } | Asked::Review { .. } | Asked::Dream
+        ) && inner
+            .db
+            .pending_decisions(lane.id)
+            .await
+            .map_err(tool_error)?
+            .iter()
+            .any(|d| {
+                d.tool == tool
+                    && d.arguments_hash == arguments_hash
+                    && d.expires_at.is_none_or(|at| at > now)
+            })
+        {
+            return Err(ToolError::WaitingOnYou);
+        }
         let mut decision = NewDecision {
             project_id: lane.project_id,
             lane_id: lane.id,
@@ -856,7 +876,7 @@ impl LocalLink {
             run_id: Some(run.id),
             tool_call_id: Some(key.key.clone()),
             tool: tool.to_owned(),
-            arguments_hash: derived_call_key(tool, &recorded),
+            arguments_hash,
             arguments: recorded,
             kind,
             question: proposal.question,
