@@ -954,7 +954,9 @@ impl LocalLink {
                     .reviewed_decision(lease, &id, &decision, reason.as_deref(), rule)
                     .await
             }
-            Asked::You { .. } | Asked::Dream => inner.db.open_decision(Some(lease), &decision).await,
+            Asked::You { .. } | Asked::Dream => {
+                inner.db.open_decision(Some(lease), &decision).await
+            }
             Asked::Rule(rule) => inner.db.allow_by_rule(lease, &decision, rule).await,
             Asked::Default => inner.db.allow_by_default(lease, &decision).await,
         }

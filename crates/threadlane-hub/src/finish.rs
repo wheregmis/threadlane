@@ -71,7 +71,10 @@ impl LocalLink {
         let results = db.finished_results(run_id).await.map_err(link_error)?;
         let waited = results.iter().any(crate::gateway::waited_on_you);
         // The cards those calls waited on.
-        let waited_on: Vec<_> = results.iter().filter_map(crate::gateway::waited_on).collect();
+        let waited_on: Vec<_> = results
+            .iter()
+            .filter_map(crate::gateway::waited_on)
+            .collect();
         // A run that waited on you ended for your answer: its final text, or
         // the runner's stop notice, is a note for the run detail (#612).
         let replying = replying
@@ -91,9 +94,7 @@ impl LocalLink {
             .await
             .map_err(link_error)?
             .iter()
-            .any(|decision| {
-                decision.run_id == Some(run_id) || waited_on.contains(&decision.id)
-            })
+            .any(|decision| decision.run_id == Some(run_id) || waited_on.contains(&decision.id))
         {
             RunOutcome::Deferred
         } else if let Some(reason) = silent_reason {
