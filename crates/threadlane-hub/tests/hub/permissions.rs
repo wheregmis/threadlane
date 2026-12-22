@@ -2038,7 +2038,7 @@ async fn tainted_autonomous_write_uses_classifier_and_never_opens_human_card() {
         &json!({ "repository": "app" }),
     )
     .await;
-    assert_eq!(allowed, Err(ToolError::WaitingOnYou));
+    assert_eq!(allowed, Err(ToolError::AuthorizedAndQueued));
     assert_eq!(cards(&hub).await, cards_before);
 }
 
@@ -2083,7 +2083,7 @@ async fn autonomous_limitation_report_uses_classifier_and_never_opens_human_card
         &args,
     )
     .await;
-    assert_eq!(allowed, Err(ToolError::WaitingOnYou));
+    assert_eq!(allowed, Err(ToolError::AuthorizedAndQueued));
     assert_eq!(cards(&hub).await, cards_before);
 }
 
