@@ -80,9 +80,10 @@ pub enum ToolError {
     #[error(
         "waiting on you: pending approval. This call has not failed and was not refused or \
          declined; it waits for the owner's answer, which reaches you as an event in a later \
-         run, with the call's outcome. Do not retry it, and do not report it as failed or not \
-         done: report it as waiting on approval. Save your progress file with the memory tools \
-         if it is behind, then end your turn"
+         run, with the call's outcome. A dream's suggested instruction change is the exception: \
+         the owner applies it or dismisses it, and no answer or outcome follows. Do not retry \
+         it, and do not report it as failed or not done: report it as waiting on approval. Save \
+         your progress file with the memory tools if it is behind, then end your turn"
     )]
     WaitingOnYou,
     /// The call was authorized and will be performed when the lane resumes.
