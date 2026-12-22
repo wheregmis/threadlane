@@ -2181,6 +2181,47 @@ async fn a_report_repeated_while_its_card_waits_is_pending_not_refused() {
 }
 
 #[tokio::test]
+async fn a_changed_report_while_its_card_waits_is_refused_not_pending() {
+    use threadlane_core::forge::REPORT_LIMITATION;
+
+    // The open card covers only its own text: a revised report under the
+    // same title has no card to wait on, so it is refused as before (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    hub.general().await;
+    set(&hub, Some(interval())).await;
+    hub.clock.advance(HOUR);
+    hub.core.schedule_once().await.unwrap();
+    let (lease, dream) = begin(&*hub.link).await;
+    let report = json!({"title":"Explain blocked tasks", "situation":"A blocked task gave no reason.", "suggestion":"Show the blocking dependency."});
+    let revised = json!({"title":"Explain blocked tasks", "situation":"A blocked task gave no reason.", "suggestion":"Name the blocking task."});
+    assert_eq!(
+        hub.link
+            .call_tool(
+                &lease,
+                dream.run_id,
+                Some("toolu_r1"),
+                REPORT_LIMITATION,
+                &report
+            )
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert!(matches!(
+        hub.link
+            .call_tool(
+                &lease,
+                dream.run_id,
+                Some("toolu_r2"),
+                REPORT_LIMITATION,
+                &revised
+            )
+            .await,
+        Err(ToolError::Blocked(_))
+    ));
+}
+
+#[tokio::test]
 async fn a_lead_s_same_instruction_change_gets_its_own_card_not_the_dream_s_advisory() {
     // The dream's advisory card cannot approve a call, so the lead's same
     // call opens a card of its own instead of waiting on it (#1003).

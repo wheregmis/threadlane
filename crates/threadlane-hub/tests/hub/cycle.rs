@@ -486,3 +486,51 @@ async fn a_repeat_s_run_is_held_only_by_the_card_it_waited_on() {
     let outcome = hub.link.complete(&lease, run.run_id, None).await.unwrap();
     assert_ne!(outcome, RunOutcome::Deferred);
 }
+
+#[tokio::test]
+async fn a_repeat_in_a_new_session_opens_its_own_card() {
+    // The answer to a card resumes the session that opened it, so a repeat
+    // from a later session cannot wait on it: it asks again (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let ask = json!({ "question": "Which repo?", "options": ["docs", "app"] });
+    hub.send("m-1", "Set up the docs site").await;
+    let (lease, first) = begin(&*hub.link).await;
+    assert_eq!(
+        hub.link
+            .call_tool(&lease, first.run_id, Some("toolu_ask"), ASK_USER, &ask)
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    hub.link.complete(&lease, first.run_id, None).await.unwrap();
+    hub.link.release(&lease).await.unwrap();
+
+    // Past the idle window, the lead starts a new session.
+    hub.clock
+        .advance(std::time::Duration::from_secs(2 * 60 * 60));
+    hub.send("m-2", "Any progress?").await;
+    let (lease, second) = begin(&*hub.link).await;
+    assert_ne!(second.session_id, first.session_id);
+    assert_eq!(
+        hub.link
+            .call_tool(&lease, second.run_id, Some("toolu_ask2"), ASK_USER, &ask)
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    let outcome = hub
+        .link
+        .complete(&lease, second.run_id, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Deferred, "held by its own card");
+    hub.core.dispatch_once().await.unwrap();
+    assert_eq!(
+        hub.feed()
+            .await
+            .iter()
+            .filter(|entry| entry.message.kind == OutboxKind::Decision)
+            .count(),
+        2,
+        "one card per session"
+    );
+}

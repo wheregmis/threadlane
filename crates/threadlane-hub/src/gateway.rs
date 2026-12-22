@@ -748,8 +748,13 @@ impl LocalLink {
                         .as_ref()
                         .is_some_and(|outcome| outcome["performed"] == false)
             }) {
-                // Still waiting on its card: the repeat waits too (#1003).
-                if waits_on(prior, now) {
+                // Still waiting on its card, for this exact text: the repeat
+                // waits too (#1003). A changed text is refused, as before.
+                if waits_on(prior, now)
+                    && answers_here(prior, run)
+                    && dreaming::report_issue(&prior.arguments)
+                        .is_ok_and(|(t, b)| t == title && b == body)
+                {
                     *waited_on = Some(prior.id);
                     return Err(ToolError::WaitingOnYou);
                 }
@@ -785,8 +790,17 @@ impl LocalLink {
                         .as_ref()
                         .is_some_and(|outcome| outcome["performed"] == false)
             }) {
-                // Still waiting on its card: the repeat waits too (#1003).
-                if waits_on(prior, inner.clock.now()) {
+                // Still waiting on its card, for this exact filing: the
+                // repeat waits too (#1003). A changed filing is refused.
+                if waits_on(prior, inner.clock.now())
+                    && answers_here(prior, run)
+                    && crate::upstream::parse(&prior.arguments).is_ok_and(|prior| {
+                        prior.upstream.eq_ignore_ascii_case(&filing.upstream)
+                            && prior.title == filing.title
+                            && prior.body == filing.body
+                            && prior.include_project_details == filing.include_project_details
+                    })
+                {
                     *waited_on = Some(prior.id);
                     return Err(ToolError::WaitingOnYou);
                 }
@@ -907,6 +921,7 @@ impl LocalLink {
                 d.tool == tool
                     && d.arguments_hash == arguments_hash
                     && waits_on(d, now)
+                    && answers_here(d, run)
                     && (matches!(asked, Asked::Dream) || !d.is_instruction_proposal())
             })
         {
@@ -1455,6 +1470,12 @@ fn error_record(error: &ToolError) -> Option<Json> {
 /// Whether a decision is still open for the owner's answer.
 fn waits_on(d: &Decision, now: Timestamp) -> bool {
     d.status == DecisionStatus::Pending && d.expires_at.is_none_or(|at| at > now)
+}
+
+/// Whether the answer to `d` reaches `run`: it resumes the session that
+/// opened the card, so only a call of that session may wait on it (#1003).
+fn answers_here(d: &Decision, run: &Run) -> bool {
+    d.session_id == Some(run.session_id)
 }
 
 /// Whether a recorded call result is a wait on the owner's answer.
