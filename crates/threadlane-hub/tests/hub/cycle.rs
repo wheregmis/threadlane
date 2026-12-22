@@ -439,3 +439,50 @@ async fn a_lead_run_that_waited_on_you_never_delivers_its_final_text() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_repeat_s_run_is_held_only_by_the_card_it_waited_on() {
+    use threadlane_core::client::{DecisionReply, DecisionRequest};
+    use threadlane_core::ids::DecisionId;
+    // Run 1 leaves two cards open. Run 2 repeats the first, which you answer
+    // before it ends: the other card, which run 2 never waited on, does not
+    // hold run 2 as deferred (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let first = json!({ "question": "Which repo?", "options": ["docs", "app"] });
+    let second = json!({ "question": "Which theme?", "options": ["light", "dark"] });
+    hub.send("m-1", "Set up the docs site").await;
+    let (lease, run) = begin(&*hub.link).await;
+    for (call, ask) in [("toolu_a", &first), ("toolu_b", &second)] {
+        assert_eq!(
+            hub.link
+                .call_tool(&lease, run.run_id, Some(call), ASK_USER, ask)
+                .await,
+            Err(ToolError::WaitingOnYou)
+        );
+    }
+    let outcome = hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    assert_eq!(outcome, RunOutcome::Deferred);
+    hub.link.release(&lease).await.unwrap();
+
+    hub.send("m-2", "Any progress?").await;
+    let (lease, run) = begin(&*hub.link).await;
+    assert_eq!(
+        hub.link
+            .call_tool(&lease, run.run_id, Some("toolu_a2"), ASK_USER, &first)
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    let answered = hub
+        .api
+        .decisions(DecisionRequest::Answer {
+            decision: DecisionId(1),
+            option: "docs".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(answered, DecisionReply::Answered { .. }));
+    let outcome = hub.link.complete(&lease, run.run_id, None).await.unwrap();
+    assert_ne!(outcome, RunOutcome::Deferred);
+}

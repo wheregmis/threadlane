@@ -2179,3 +2179,47 @@ async fn a_report_repeated_while_its_card_waits_is_pending_not_refused() {
         Err(ToolError::Blocked(_))
     ));
 }
+
+#[tokio::test]
+async fn a_lead_s_same_instruction_change_gets_its_own_card_not_the_dream_s_advisory() {
+    // The dream's advisory card cannot approve a call, so the lead's same
+    // call opens a card of its own instead of waiting on it (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let path = format!("projects/{}/instructions.md", hub.general().await.id.get());
+    hub.db
+        .write_by_owner(&path, "Original", hub.clock.now())
+        .await
+        .unwrap();
+    set(&hub, Some(interval())).await;
+    hub.clock.advance(HOUR);
+    hub.core.schedule_once().await.unwrap();
+    let change = json!({"path":"project/instructions.md","content":"Suggested"});
+    let (lease, dream) = begin(&*hub.link).await;
+    assert_eq!(
+        call(&*hub.link, &lease, &dream, MEMORY_CREATE, change.clone()).await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(complete(&hub, &lease, &dream).await, RunOutcome::Deferred);
+    // A run you did not request asks before it changes the instructions.
+    hub.insert(|event| event.trust = threadlane_core::model::Trust::System)
+        .await;
+    let (lease, lead) = begin(&*hub.link).await;
+    assert_eq!(
+        call(&*hub.link, &lease, &lead, MEMORY_CREATE, change).await,
+        Err(ToolError::WaitingOnYou)
+    );
+    let DecisionReply::Pending { decisions } =
+        hub.api.decisions(DecisionRequest::Pending).await.unwrap()
+    else {
+        panic!("pending");
+    };
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|decision| decision.is_instruction_proposal())
+            .count(),
+        1
+    );
+}
