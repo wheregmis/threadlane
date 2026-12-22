@@ -4578,15 +4578,18 @@ async fn decision_stats_group_by_who_answered() {
         .await
         .unwrap();
     hub.claim_question(&lease, "q", &json!({})).await.unwrap();
-    hub.reviewed_decision(
-        &lease,
-        "q",
-        &new("publish_branch", DecisionKind::Approval, T0),
-        Some("routine"),
-        None,
-    )
-    .await
-    .unwrap();
+    // The classifier allowed it, so the decision comes back approved.
+    assert!(
+        hub.reviewed_decision(
+            &lease,
+            "q",
+            &new("publish_branch", DecisionKind::Approval, T0),
+            Some("routine"),
+            None,
+        )
+        .await
+        .unwrap()
+    );
     // Outside the window, and still pending: neither counts.
     let old = hub
         .open_decision(

@@ -772,7 +772,8 @@ async fn a_dream_report_is_reviewed_and_one_the_classifier_allows_is_filed_witho
         .await,
         Err(ToolError::WaitingOnYou)
     );
-    // The classifier allows the next: answered, and no card.
+    // The classifier allows the next: answered, no card, and the agent is
+    // told it is authorized and queued rather than to wait for you.
     reviewer.push_answer(Ok(
         json!({"verdict":"allow","reason":"A concrete Threadlane limitation."}),
     ));
@@ -785,7 +786,7 @@ async fn a_dream_report_is_reviewed_and_one_the_classifier_allows_is_filed_witho
             report("Explain blocked tasks")
         )
         .await,
-        Err(ToolError::WaitingOnYou)
+        Err(ToolError::AuthorizedAndQueued)
     );
     complete(&hub, &lease, &dream).await;
     let DecisionReply::Pending { decisions } =

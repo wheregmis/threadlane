@@ -915,7 +915,6 @@ impl LocalLink {
                     .db
                     .reviewed_decision(lease, &id, &decision, reason.as_deref(), rule)
                     .await
-                    .map(|()| false)
             }
             Asked::You { .. } | Asked::Dream => inner
                 .db

@@ -630,6 +630,8 @@ impl HubDb {
 
     /// Stores the reviewed call, answering it automatically or opening its fallback card.
     /// A replay of the same question also reuses its decision across run attempts.
+    /// Returns whether the stored decision is approved: true when the
+    /// classifier allowed the call, false while its fallback card waits.
     pub async fn reviewed_decision(
         &self,
         lease: &Lease,
@@ -637,7 +639,7 @@ impl HubDb {
         new: &NewDecision,
         reason: Option<&str>,
         rule: Option<StandingRuleId>,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let tx = self.db.begin().await?;
         let conn = tx.conn();
         check_lease(conn, lease).await?;
@@ -648,7 +650,9 @@ impl HubDb {
             |r| Cols(r).opt_id::<DecisionId>(0),
         )
         .await?;
-        if existing.is_none() {
+        let id = if let Some(id) = existing {
+            id
+        } else {
             let (decision, inserted) = insert_decision_in(conn, Some(lease), new).await?;
             if inserted {
                 if let Some(reason) = reason {
@@ -681,8 +685,13 @@ impl HubDb {
                 params![key, decision.id.get()],
             )
             .await?;
-        }
-        tx.commit().await
+            decision.id
+        };
+        let approved = decision_in(conn, id)
+            .await?
+            .is_some_and(|decision| decision.approved());
+        tx.commit().await?;
+        Ok(approved)
     }
 
     /// Grants one dispatch of a repository effect even after lease recovery.
