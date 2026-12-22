@@ -4578,15 +4578,19 @@ async fn decision_stats_group_by_who_answered() {
         .await
         .unwrap();
     hub.claim_question(&lease, "q", &json!({})).await.unwrap();
-    hub.reviewed_decision(
-        &lease,
-        "q",
-        &new("publish_branch", DecisionKind::Approval, T0),
-        Some("routine"),
-        None,
-    )
-    .await
-    .unwrap();
+    // The classifier allowed it, so the decision comes back approved.
+    assert!(
+        hub.reviewed_decision(
+            &lease,
+            "q",
+            &new("publish_branch", DecisionKind::Approval, T0),
+            Some("routine"),
+            None,
+        )
+        .await
+        .unwrap()
+        .approved()
+    );
     // Outside the window, and still pending: neither counts.
     let old = hub
         .open_decision(
@@ -4622,6 +4626,77 @@ async fn decision_stats_group_by_who_answered() {
             stat("publish_branch", AnsweredBy::Default, 1, 0, None),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_replayed_review_returns_its_decision_pending_then_declined() {
+    let hub = hub().await;
+    let general = hub.general_project().await.unwrap();
+    let mac = machine(&hub, "mac").await;
+    hub.insert_event(&message(&general, "m1")).await.unwrap();
+    let (lease, run) = run_pending(&hub, general.lead_lane_id, mac, T0).await;
+    let new = NewDecision {
+        project_id: general.id,
+        lane_id: general.lead_lane_id,
+        task_id: None,
+        session_id: None,
+        run_id: Some(run.id),
+        tool_call_id: Some("call-1".into()),
+        tool: "publish_branch".into(),
+        arguments: json!({}),
+        arguments_hash: "hash-1".into(),
+        kind: DecisionKind::Approval,
+        question: "Go?".into(),
+        context: String::new(),
+        options: vec![
+            DecisionOption {
+                label: "approve".into(),
+                effect: json!({ "approve": true }),
+            },
+            DecisionOption {
+                label: "decline".into(),
+                effect: json!({ "approve": false }),
+            },
+        ],
+        recommended: None,
+        offers_standing_rule: true,
+        expires_at: None,
+        created_at: T0,
+        urgent: true,
+    };
+    hub.claim_question(&lease, "q", &json!({})).await.unwrap();
+    // No classifier answer: the fallback card waits.
+    let first = hub
+        .reviewed_decision(&lease, "q", &new, None, None)
+        .await
+        .unwrap();
+    assert_eq!(first.status, DecisionStatus::Pending);
+    // A replay of the same question reuses that decision.
+    let replay = hub
+        .reviewed_decision(&lease, "q", &new, None, None)
+        .await
+        .unwrap();
+    assert_eq!(replay.id, first.id);
+    assert_eq!(replay.status, DecisionStatus::Pending);
+    // Once you decline it, a replay returns it closed and not approved.
+    hub.answer(
+        first.id,
+        &DecisionAnswer {
+            option: 1,
+            note: None,
+            standing_rule: false,
+            answered_at: T0,
+        },
+    )
+    .await
+    .unwrap();
+    let declined = hub
+        .reviewed_decision(&lease, "q", &new, Some("routine"), None)
+        .await
+        .unwrap();
+    assert_eq!(declined.id, first.id);
+    assert_ne!(declined.status, DecisionStatus::Pending);
+    assert!(!declined.approved());
 }
 
 #[tokio::test]

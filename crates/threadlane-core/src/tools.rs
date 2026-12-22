@@ -75,13 +75,23 @@ pub enum ToolError {
     InvalidArguments(String),
     #[error("blocked: {0}")]
     Blocked(String),
-    /// A decision was opened; the agent must end its turn (Plan.md §9.4).
+    /// A decision was opened, or this same call already waits on one; the
+    /// agent must end its turn (Plan.md §9.4). Pending, not refused (#1003).
     #[error(
-        "waiting on you; save your progress file with the memory tools if it is behind, then end your turn"
+        "waiting on you: pending approval. This call has not failed and was not refused or \
+         declined; it waits for the owner's answer, which reaches you as an event in a later \
+         run, with the call's outcome. A dream's suggested instruction change is the exception: \
+         the owner applies it or dismisses it, and no answer or outcome follows. Do not retry \
+         it, and do not report it as failed or not done: report it as waiting on approval. Save \
+         your progress file with the memory tools if it is behind, then end your turn"
     )]
     WaitingOnYou,
     /// The call was authorized and will be performed when the lane resumes.
-    #[error("already authorized and queued. End your turn to receive the outcome")]
+    #[error(
+        "already authorized and queued: pending, not failed. The system performs this call \
+         before your next run and gives you its outcome there. Do not retry it or report it as \
+         failed. End your turn to receive the outcome"
+    )]
     AuthorizedAndQueued,
     /// Started before and not safe to repeat (Plan.md §4.6).
     #[error("outcome unknown, verify before retrying")]
@@ -98,6 +108,16 @@ pub enum ToolError {
     #[serde(skip)]
     #[error(transparent)]
     Killed(#[from] Killed),
+}
+
+impl ToolError {
+    /// Whether the call is pending: waiting on the owner, or authorized and
+    /// queued. Neither is a failure, so an agent is told so as a result, not
+    /// an error (#1003). A refusal is [`ToolError::Blocked`].
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::WaitingOnYou | Self::AuthorizedAndQueued)
+    }
 }
 
 /// Where a call comes from. Every call carries the run's lease.

@@ -9,12 +9,14 @@ use threadlane_core::ids::{DecisionId, RunId, StandingRuleId};
 use threadlane_core::link::{FINISH_TASK, LinkError, Perform};
 use threadlane_core::memory::progress_path;
 use threadlane_core::model::{
-    Decision, DecisionKind, DecisionOption, Lane, LaneKind, Lease, MemoryAuthor, Mode, NewDecision,
-    Run, RunStatus, StandingRule, TaskReviewVerdict, TaskStatus, ToolCallBegin, ToolCallKey, Trust,
+    Decision, DecisionKind, DecisionOption, DecisionStatus, Lane, LaneKind, Lease, MemoryAuthor,
+    Mode, NewDecision, Run, RunStatus, StandingRule, TaskReviewVerdict, TaskStatus, ToolCallBegin,
+    ToolCallKey, Trust,
 };
 use threadlane_core::runtime::steps::{perform, tool_call as step};
 use threadlane_core::runtime::{WakeTarget, Waker};
 use threadlane_core::store::{DecisionStore, OrgStore, SessionStore, TaskStore};
+use threadlane_core::time::Timestamp;
 use threadlane_core::tools::{Tier, ToolContext, ToolDefinition, ToolError, Verdict};
 use threadlane_core::workspace::branch_task;
 
@@ -362,6 +364,8 @@ impl LocalLink {
             task_id: lane.task_id,
             call_id: call_id.map(str::to_owned),
         };
+        // The card a call that waits on you waits on (#1003).
+        let mut waited_on = None;
         let outcome = match (asked, dream) {
             (None, Some(event)) => self.core.dream_call(event, &context, tool, arguments).await,
             (None, None) if tool == crate::VIEW_ISSUE => {
@@ -382,21 +386,46 @@ impl LocalLink {
                     {
                         Ok(Some(result)) => Ok(result),
                         Ok(None) => {
-                            self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
-                                .await
+                            self.ask(
+                                lease,
+                                &run,
+                                &lane,
+                                &key,
+                                tool,
+                                arguments,
+                                asked,
+                                autonomous,
+                                &mut waited_on,
+                            )
+                            .await
                         }
                         Err(error) => Err(error),
                     }
                 } else {
-                    self.ask(lease, &run, &lane, &key, tool, arguments, asked, autonomous)
-                        .await
+                    self.ask(
+                        lease,
+                        &run,
+                        &lane,
+                        &key,
+                        tool,
+                        arguments,
+                        asked,
+                        autonomous,
+                        &mut waited_on,
+                    )
+                    .await
                 }
             }
         };
         let record = match &outcome {
             Ok(result) => result.clone(),
             Err(error) => match error_record(error) {
-                Some(record) => record,
+                Some(mut record) => {
+                    if let Some(id) = waited_on {
+                        record[ERROR_RECORD]["decision"] = json!(id.get());
+                    }
+                    record
+                }
                 // Lease loss, a crash, or an unknown outcome: leave the call
                 // started, as a process death would.
                 None => return outcome,
@@ -698,6 +727,7 @@ impl LocalLink {
         arguments: &Json,
         mut asked: Asked,
         autonomous: bool,
+        waited_on: &mut Option<DecisionId>,
     ) -> Result<Json, ToolError> {
         let inner = &self.core.inner;
         // Checks the call, so a refused one is refused before any ask
@@ -707,7 +737,8 @@ impl LocalLink {
         let mut proposal = if tool == REPORT_LIMITATION {
             let (title, body) = dreaming::report_issue(arguments)?;
             let existing = inner.db.lane_decisions(lane.id).await.map_err(tool_error)?;
-            if existing.iter().any(|d| {
+            let now = inner.clock.now();
+            if let Some(prior) = existing.iter().find(|d| {
                 d.tool == tool
                     && d.arguments["title"]
                         .as_str()
@@ -717,6 +748,16 @@ impl LocalLink {
                         .as_ref()
                         .is_some_and(|outcome| outcome["performed"] == false)
             }) {
+                // Still waiting on its card, for this exact text: the repeat
+                // waits too (#1003). A changed text is refused, as before.
+                if waits_on(prior, now)
+                    && answers_here(prior, run)
+                    && dreaming::report_issue(&prior.arguments)
+                        .is_ok_and(|(t, b)| t == title && b == body)
+                {
+                    *waited_on = Some(prior.id);
+                    return Err(ToolError::WaitingOnYou);
+                }
                 return Err(ToolError::Blocked(
                     "This limitation has already been reported or considered.".into(),
                 ));
@@ -738,7 +779,7 @@ impl LocalLink {
             let filing = crate::upstream::parse(arguments)?;
             let existing = inner.db.lane_decisions(lane.id).await.map_err(tool_error)?;
             // The same issue is filed, or declined, once; a failed filing asks again.
-            if existing.iter().any(|d| {
+            if let Some(prior) = existing.iter().find(|d| {
                 d.tool == tool
                     && crate::upstream::parse(&d.arguments).is_ok_and(|prior| {
                         prior.upstream.eq_ignore_ascii_case(&filing.upstream)
@@ -749,6 +790,20 @@ impl LocalLink {
                         .as_ref()
                         .is_some_and(|outcome| outcome["performed"] == false)
             }) {
+                // Still waiting on its card, for this exact filing: the
+                // repeat waits too (#1003). A changed filing is refused.
+                if waits_on(prior, inner.clock.now())
+                    && answers_here(prior, run)
+                    && crate::upstream::parse(&prior.arguments).is_ok_and(|prior| {
+                        prior.upstream.eq_ignore_ascii_case(&filing.upstream)
+                            && prior.title == filing.title
+                            && prior.body == filing.body
+                            && prior.include_project_details == filing.include_project_details
+                    })
+                {
+                    *waited_on = Some(prior.id);
+                    return Err(ToolError::WaitingOnYou);
+                }
                 return Err(ToolError::Blocked(format!(
                     "An issue titled “{}” in {} was already asked about in this lane; see its \
                      decision before filing it again.",
@@ -848,6 +903,31 @@ impl LocalLink {
         };
         let now = inner.clock.now();
         let recorded = recorded.unwrap_or_else(|| arguments.clone());
+        let arguments_hash = derived_call_key(tool, &recorded);
+        // The same call asked again while its card waits, from this run or a
+        // later one, waits on that card instead of opening another (#1003).
+        // A dream's advisory card cannot approve a call, so only a dream's
+        // repeat waits on one.
+        if matches!(
+            asked,
+            Asked::You { .. } | Asked::Review { .. } | Asked::Dream
+        ) && let Some(pending) = inner
+            .db
+            .pending_decisions(lane.id)
+            .await
+            .map_err(tool_error)?
+            .into_iter()
+            .find(|d| {
+                d.tool == tool
+                    && d.arguments_hash == arguments_hash
+                    && waits_on(d, now)
+                    && answers_here(d, run)
+                    && (matches!(asked, Asked::Dream) || !d.is_instruction_proposal())
+            })
+        {
+            *waited_on = Some(pending.id);
+            return Err(ToolError::WaitingOnYou);
+        }
         let mut decision = NewDecision {
             project_id: lane.project_id,
             lane_id: lane.id,
@@ -856,7 +936,7 @@ impl LocalLink {
             run_id: Some(run.id),
             tool_call_id: Some(key.key.clone()),
             tool: tool.to_owned(),
-            arguments_hash: derived_call_key(tool, &recorded),
+            arguments_hash,
             arguments: recorded,
             kind,
             question: proposal.question,
@@ -870,7 +950,7 @@ impl LocalLink {
             created_at: now,
             urgent: kind != DecisionKind::Proposal && tool != REPORT_LIMITATION,
         };
-        let authorized = match asked {
+        let decision = match asked {
             Asked::Review { rule, .. } => {
                 let (id, reason) = self.classify(lease, run, &decision).await?;
                 if autonomous && reason.is_none() {
@@ -888,30 +968,28 @@ impl LocalLink {
                     .db
                     .reviewed_decision(lease, &id, &decision, reason.as_deref(), rule)
                     .await
-                    .map(|()| false)
             }
-            Asked::You { .. } | Asked::Dream => inner
-                .db
-                .open_decision(Some(lease), &decision)
-                .await
-                .map(|_| false),
-            Asked::Rule(rule) => inner
-                .db
-                .allow_by_rule(lease, &decision, rule)
-                .await
-                .map(|decision| decision.approved()),
-            Asked::Default => inner
-                .db
-                .allow_by_default(lease, &decision)
-                .await
-                .map(|decision| decision.approved()),
+            Asked::You { .. } | Asked::Dream => {
+                inner.db.open_decision(Some(lease), &decision).await
+            }
+            Asked::Rule(rule) => inner.db.allow_by_rule(lease, &decision, rule).await,
+            Asked::Default => inner.db.allow_by_default(lease, &decision).await,
         }
         .map_err(tool_error)?;
         inner.wake.wake(WakeTarget::Dispatcher);
-        if authorized {
+        if decision.approved() {
             Err(ToolError::AuthorizedAndQueued)
-        } else {
+        } else if waits_on(&decision, now) {
+            *waited_on = Some(decision.id);
             Err(ToolError::WaitingOnYou)
+        } else {
+            // A replayed review the owner already declined, or that expired:
+            // nothing waits and nothing will be performed (#1003).
+            Err(ToolError::Blocked(format!(
+                "{} for this call was closed without approval, so it will not be performed. Do \
+                 not retry it; report it as not approved.",
+                decision.id
+            )))
         }
     }
 
@@ -1387,6 +1465,32 @@ fn error_record(error: &ToolError) -> Option<Json> {
         _ => return None,
     };
     Some(json!({ ERROR_RECORD: { "kind": kind, "message": message } }))
+}
+
+/// Whether a decision is still open for the owner's answer.
+fn waits_on(d: &Decision, now: Timestamp) -> bool {
+    d.status == DecisionStatus::Pending && d.expires_at.is_none_or(|at| at > now)
+}
+
+/// Whether the answer to `d` reaches `run`: it resumes the session that
+/// opened the card, so only a call of that session may wait on it (#1003).
+fn answers_here(d: &Decision, run: &Run) -> bool {
+    d.session_id == Some(run.session_id)
+}
+
+/// Whether a recorded call result is a wait on the owner's answer.
+pub(crate) fn waited_on_you(result: &Json) -> bool {
+    result[ERROR_RECORD]["kind"] == "waiting_on_you"
+}
+
+/// The decision a recorded wait on the owner's answer waits on, if recorded.
+pub(crate) fn waited_on(result: &Json) -> Option<DecisionId> {
+    if !waited_on_you(result) {
+        return None;
+    }
+    result[ERROR_RECORD]["decision"]
+        .as_i64()
+        .map(DecisionId::from)
 }
 
 /// A recorded result, or the recorded error.

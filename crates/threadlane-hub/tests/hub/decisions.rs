@@ -279,6 +279,55 @@ async fn asking_opens_one_decision_and_one_card_and_the_run_ends_deferred() {
     assert_eq!(task(&hub).await.status, TaskStatus::WaitingOnYou);
 }
 
+/// The same call asked again under a new call id while its card waits, as an
+/// agent told it was refused retried it, waits on that card: no second
+/// decision or card (#1003). Once you decline, asking again is a new
+/// question.
+#[tokio::test]
+async fn the_same_call_again_while_its_card_waits_opens_no_second_card() {
+    let (hub, lease, run) = task_run().await;
+    for call in ["toolu_pr", "toolu_pr_again"] {
+        let asked = hub
+            .link
+            .call_tool(
+                &lease,
+                run.run_id,
+                Some(call),
+                OPEN_PULL_REQUEST,
+                &pull_request_args(),
+            )
+            .await;
+        assert_eq!(asked, Err(ToolError::WaitingOnYou), "{call}");
+        assert!(asked.unwrap_err().is_pending());
+    }
+    let lane = run_lane(&hub).await;
+    assert_eq!(hub.db.pending_decisions(lane).await.unwrap().len(), 1);
+    assert_eq!(cards(&hub).await.len(), 1, "one card for one call");
+    assert_eq!(end(&hub, &lease, &run).await, RunOutcome::Deferred);
+
+    assert!(answer(&hub, 1, "decline", None).await.1);
+    let (lease, run) = begin(&*hub.link).await;
+    let asked = hub
+        .link
+        .call_tool(
+            &lease,
+            run.run_id,
+            Some("toolu_pr_after_decline"),
+            OPEN_PULL_REQUEST,
+            &pull_request_args(),
+        )
+        .await;
+    assert_eq!(
+        asked,
+        Err(ToolError::WaitingOnYou),
+        "declined, so asked anew"
+    );
+    let pending = hub.db.pending_decisions(lane).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, DecisionId(2));
+    assert_eq!(cards(&hub).await.len(), 2);
+}
+
 async fn run_lane(hub: &TestHub) -> threadlane_core::ids::LaneId {
     task(hub).await.lane_id
 }

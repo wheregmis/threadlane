@@ -772,7 +772,8 @@ async fn a_dream_report_is_reviewed_and_one_the_classifier_allows_is_filed_witho
         .await,
         Err(ToolError::WaitingOnYou)
     );
-    // The classifier allows the next: answered, and no card.
+    // The classifier allows the next: answered, no card, and the agent is
+    // told it is authorized and queued rather than to wait for you.
     reviewer.push_answer(Ok(
         json!({"verdict":"allow","reason":"A concrete Threadlane limitation."}),
     ));
@@ -785,7 +786,7 @@ async fn a_dream_report_is_reviewed_and_one_the_classifier_allows_is_filed_witho
             report("Explain blocked tasks")
         )
         .await,
-        Err(ToolError::WaitingOnYou)
+        Err(ToolError::AuthorizedAndQueued)
     );
     complete(&hub, &lease, &dream).await;
     let DecisionReply::Pending { decisions } =
@@ -2127,4 +2128,139 @@ async fn pruned_choices_leave_the_count_so_paging_ends() {
     assert_eq!(pages[0]["total"], 2);
     assert_eq!(read, 2, "{pages:?}");
     assert_eq!(pages.last().unwrap()["more_remain"], false);
+}
+
+#[tokio::test]
+async fn a_report_repeated_while_its_card_waits_is_pending_not_refused() {
+    use threadlane_core::forge::REPORT_LIMITATION;
+
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    hub.general().await;
+    set(&hub, Some(interval())).await;
+    hub.clock.advance(HOUR);
+    hub.core.schedule_once().await.unwrap();
+    let (lease, dream) = begin(&*hub.link).await;
+    let report = json!({"title":"Explain blocked tasks", "situation":"A blocked task gave no reason.", "suggestion":"Show the blocking dependency."});
+    for id in ["toolu_report_1", "toolu_report_2"] {
+        assert_eq!(
+            hub.link
+                .call_tool(&lease, dream.run_id, Some(id), REPORT_LIMITATION, &report)
+                .await,
+            Err(ToolError::WaitingOnYou),
+            "{id}: a repeat waits on the same card (#1003)"
+        );
+    }
+    let DecisionReply::Pending { decisions } =
+        hub.api.decisions(DecisionRequest::Pending).await.unwrap()
+    else {
+        panic!("expected the pending report")
+    };
+    assert_eq!(decisions.len(), 1, "one card");
+    hub.api
+        .decisions(DecisionRequest::Answer {
+            decision: decisions[0].id,
+            option: "decline".into(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    // Once answered, a repeat is refused as already considered.
+    assert!(matches!(
+        hub.link
+            .call_tool(
+                &lease,
+                dream.run_id,
+                Some("toolu_report_3"),
+                REPORT_LIMITATION,
+                &report
+            )
+            .await,
+        Err(ToolError::Blocked(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_changed_report_while_its_card_waits_is_refused_not_pending() {
+    use threadlane_core::forge::REPORT_LIMITATION;
+
+    // The open card covers only its own text: a revised report under the
+    // same title has no card to wait on, so it is refused as before (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    hub.general().await;
+    set(&hub, Some(interval())).await;
+    hub.clock.advance(HOUR);
+    hub.core.schedule_once().await.unwrap();
+    let (lease, dream) = begin(&*hub.link).await;
+    let report = json!({"title":"Explain blocked tasks", "situation":"A blocked task gave no reason.", "suggestion":"Show the blocking dependency."});
+    let revised = json!({"title":"Explain blocked tasks", "situation":"A blocked task gave no reason.", "suggestion":"Name the blocking task."});
+    assert_eq!(
+        hub.link
+            .call_tool(
+                &lease,
+                dream.run_id,
+                Some("toolu_r1"),
+                REPORT_LIMITATION,
+                &report
+            )
+            .await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert!(matches!(
+        hub.link
+            .call_tool(
+                &lease,
+                dream.run_id,
+                Some("toolu_r2"),
+                REPORT_LIMITATION,
+                &revised
+            )
+            .await,
+        Err(ToolError::Blocked(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_lead_s_same_instruction_change_gets_its_own_card_not_the_dream_s_advisory() {
+    // The dream's advisory card cannot approve a call, so the lead's same
+    // call opens a card of its own instead of waiting on it (#1003).
+    let hub = TestHub::start().await;
+    hub.hello().await;
+    let path = format!("projects/{}/instructions.md", hub.general().await.id.get());
+    hub.db
+        .write_by_owner(&path, "Original", hub.clock.now())
+        .await
+        .unwrap();
+    set(&hub, Some(interval())).await;
+    hub.clock.advance(HOUR);
+    hub.core.schedule_once().await.unwrap();
+    let change = json!({"path":"project/instructions.md","content":"Suggested"});
+    let (lease, dream) = begin(&*hub.link).await;
+    assert_eq!(
+        call(&*hub.link, &lease, &dream, MEMORY_CREATE, change.clone()).await,
+        Err(ToolError::WaitingOnYou)
+    );
+    assert_eq!(complete(&hub, &lease, &dream).await, RunOutcome::Deferred);
+    // A run you did not request asks before it changes the instructions.
+    hub.insert(|event| event.trust = threadlane_core::model::Trust::System)
+        .await;
+    let (lease, lead) = begin(&*hub.link).await;
+    assert_eq!(
+        call(&*hub.link, &lease, &lead, MEMORY_CREATE, change).await,
+        Err(ToolError::WaitingOnYou)
+    );
+    let DecisionReply::Pending { decisions } =
+        hub.api.decisions(DecisionRequest::Pending).await.unwrap()
+    else {
+        panic!("pending");
+    };
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|decision| decision.is_instruction_proposal())
+            .count(),
+        1
+    );
 }

@@ -730,6 +730,20 @@ impl HubDb {
         .await
     }
 
+    /// The results of the run's finished calls, oldest first.
+    pub async fn finished_results(&self, run: RunId) -> StoreResult<Vec<Json>> {
+        let conn = self.db.reader()?;
+        query_all(
+            &conn,
+            "SELECT result FROM tool_calls
+             WHERE run_id = ?1 AND status = 'finished' AND result IS NOT NULL
+             ORDER BY id",
+            params![run.get()],
+            |row| Cols(row).json(0),
+        )
+        .await
+    }
+
     /// Newest journal entries for a lane, before an optional exclusive position.
     pub async fn lane_journal_page(
         &self,
