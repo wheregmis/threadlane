@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.83](https://github.com/wheregmis/threadlane/compare/v0.1.82...v0.1.83) (2026-12-22)
+
+
+### Bug Fixes
+
+* **hub:** a call the classifier allows reports authorized-and-queued, not waiting on you ([e51a77a](https://github.com/wheregmis/threadlane/commit/e51a77a344678edbc2330fac16aedafcb5695c2a))
+* **hub:** a repeat that waits on an earlier run's card defers its run; pending report repeats wait ([d5dc08c](https://github.com/wheregmis/threadlane/commit/d5dc08ca73197d341886f34221279a66140ddf7f)), closes [#1003](https://github.com/wheregmis/threadlane/issues/1003)
+* **hub:** a repeat waits only on its own session's card for the same payload ([c1a1d6c](https://github.com/wheregmis/threadlane/commit/c1a1d6c90b826253afad43a4c612a7d260047754))
+* **hub:** review replay separates pending, approved and declined; waits match their own card; advisory cards don't hold calls ([33f1b47](https://github.com/wheregmis/threadlane/commit/33f1b47180cb7fb78608ff4efa7b5103d59d4fee))
+* **mcp,hub:** report owner-approval waits to agents as pending, not refused ([e44aedb](https://github.com/wheregmis/threadlane/commit/e44aedb24805ab4107ff397396e484e4c0064216))
+* **mcp,hub:** report owner-approval waits to agents as pending, not refused ([ba537e6](https://github.com/wheregmis/threadlane/commit/ba537e6eb2b293e0ac22e32f6af171589ed2f964)), closes [#1003](https://github.com/wheregmis/threadlane/issues/1003)
+* **models:** one backend failing to list models no longer blocks or fails the sync ([ac352ed](https://github.com/wheregmis/threadlane/commit/ac352ed6d3344eefe6917e435e40ae2cb385ca4f))
+* **models:** one backend failing to list models no longer reads as a failed sync ([ce06058](https://github.com/wheregmis/threadlane/commit/ce060586615851a11455f08de2dc5a8a1d52aa95))
+
 ## [0.1.82](https://github.com/wheregmis/threadlane/compare/v0.1.81...v0.1.82) (2026-12-20)
 
 
