@@ -3805,11 +3805,10 @@ dependencies = [
 
 [[package]]
 name = "hotpath"
-version = "0.33.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5652e0290d1c98497b65ca4205d2b8ae06868145ee46e27359f5ace137a00bc"
+checksum = "507173c0702681c9daff7043fc9f3f3530e22868e7718978b2f28af505e52f9c"
 dependencies = [
- "arc-swap",
  "cfg-if",
  "crossbeam-channel",
  "flate2",
@@ -3830,19 +3829,19 @@ dependencies = [
 
 [[package]]
 name = "hotpath-drain"
-version = "0.33.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f94b164a67a6a2d28b03cb6c7d738f4bdb870987c27313aa3e48294b19f9db1c"
+checksum = "cbdb1460965e94183b345bda31f8c70ea1a468ccddb841c8b4a7ef503b822a8e"
 
 [[package]]
 name = "hotpath-macros"
-version = "0.33.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fee0be156154847eeb16120b5e7ec0018203cff36253ff6593de649a9cef4d5f"
+checksum = "d13f20e1d1444098f8ebe8e21344c88cd782e00f0976581b6cc395b0634e859f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
