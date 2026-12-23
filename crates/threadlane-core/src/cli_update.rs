@@ -101,6 +101,21 @@ pub fn is_newer_version(installed: &str, latest: &str) -> bool {
     }
 }
 
+/// Whether an update left the CLI where it was: `after` reads as a
+/// version whose numbers are no higher than `before`'s. False when either
+/// does not read as a version, so an update is never called a no-op on a
+/// guess.
+#[must_use]
+pub fn update_left_version(before: &str, after: &str) -> bool {
+    let (Some((mut was, _)), Some((mut now, _))) = (parse(before), parse(after)) else {
+        return false;
+    };
+    let len = was.len().max(now.len());
+    was.resize(len, 0);
+    now.resize(len, 0);
+    now <= was
+}
+
 /// Where the npm registry answers with the newest release of `package`.
 #[must_use]
 pub fn npm_latest_url(package: &str) -> String {
@@ -160,6 +175,20 @@ pub async fn run_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_that_did_not_move_the_version_is_told_apart() {
+        assert!(update_left_version("2.1.352", "2.1.352"));
+        assert!(update_left_version("2.1.352", "2.1.352 (Claude Code)"));
+        assert!(update_left_version("v0.180", "0.180.0"));
+        assert!(update_left_version("2.1.352", "2.1.300"));
+        assert!(!update_left_version("2.1.352", "2.1.357"));
+        // A pre-release with higher numbers moved.
+        assert!(!update_left_version("2.1.352", "2.2.0-beta.1"));
+        // Not a version: never called a no-op.
+        assert!(!update_left_version("2.1.352", "unknown"));
+        assert!(!update_left_version("", "2.1.352"));
+    }
 
     #[test]
     fn newer_versions_are_found_part_by_part() {

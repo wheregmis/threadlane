@@ -1597,6 +1597,8 @@ pub struct AppState {
     /// Each backend's CLI version the owner chose to skip; saved in
     /// `desktop.json`.
     skipped_cli_versions: BTreeMap<threadlane_core::model::BackendKind, String>,
+    /// Spaces whose model sync waits for the one under way to end.
+    queued_model_syncs: std::collections::BTreeSet<String>,
     /// Each space's backends that could not list their models in the last
     /// sync, which kept their earlier lists (T-0878).
     models_unavailable: BTreeMap<String, Vec<threadlane_core::model::BackendKind>>,

@@ -3,7 +3,7 @@
 //! them in a small popup with Update, Skip and Later. A skipped version is
 //! kept in `desktop.json` and not offered again; a newer one is.
 
-use threadlane_core::cli_update::{CliUpdate, CliVersion};
+use threadlane_core::cli_update::{CliUpdate, CliVersion, update_left_version};
 use threadlane_core::model::BackendKind;
 
 use crate::AppState;
@@ -21,6 +21,10 @@ pub enum CliUpdateState {
     Updating,
     /// Finished; the version the CLI reports now, when it reports one.
     Updated(Option<String>),
+    /// The update command succeeded but the CLI reports a version no newer
+    /// than before: its install channel (a stable channel, or a package
+    /// manager) has nothing newer yet.
+    Unchanged(String),
     Failed(String),
 }
 
@@ -43,6 +47,9 @@ impl CliUpdateRow {
             CliUpdateState::Updating => format!("Updating to {}…", self.latest),
             CliUpdateState::Updated(Some(version)) => format!("Updated to {version}"),
             CliUpdateState::Updated(None) => "Updated".to_owned(),
+            CliUpdateState::Unchanged(version) => {
+                format!("Still at {version}; your install channel has nothing newer")
+            }
             CliUpdateState::Failed(error) => format!("Update failed: {error}"),
         }
     }
@@ -53,6 +60,9 @@ impl CliUpdateRow {
 pub struct CliUpdateProgress {
     /// Backends whose update finished, with the version they report now.
     pub updated: Vec<(BackendKind, Option<String>)>,
+    /// Backends whose update command succeeded without moving the CLI to
+    /// a newer version, with the version it still reports.
+    pub unchanged: Vec<(BackendKind, String)>,
     /// Backends whose update failed, with why.
     pub failed: Vec<(BackendKind, String)>,
     /// Whether an update in this space still runs.
@@ -71,6 +81,25 @@ impl AppState {
     /// per launch, so a space paired later is checked too.
     pub fn begin_cli_check(&mut self, space: &str) -> bool {
         self.cli_checked.insert(space.to_owned())
+    }
+
+    /// The launch check of `space` could not reach its hub: forgets that it
+    /// ran, so the next refresh asks again instead of waiting for the next
+    /// launch.
+    pub fn cli_check_unreachable(&mut self, space: &str) {
+        self.cli_checked.remove(space);
+    }
+
+    /// Queues a model sync of `space` to run when the one in progress ends,
+    /// so a sync asked for while another runs (two CLI updates finishing
+    /// one after the other, say) is not dropped.
+    pub fn queue_model_sync(&mut self, space: &str) {
+        self.queued_model_syncs.insert(space.to_owned());
+    }
+
+    /// The next queued model sync, taken off the queue.
+    pub fn take_queued_model_sync(&mut self) -> Option<String> {
+        self.queued_model_syncs.pop_first()
     }
 
     /// Takes `space`'s answer to the launch check: offers each CLI with a
@@ -116,7 +145,9 @@ impl AppState {
     }
 
     /// Skips the offered version of `backend` in `space`: it is not offered
-    /// again in any space, and the choice is kept in `desktop.json`.
+    /// again in any space, and the choice is kept in `desktop.json`. Its row
+    /// leaves the popup whether it was offered or its update failed, as do
+    /// the same offer in other spaces; a running update stays.
     pub fn skip_cli_version(&mut self, space: &str, backend: BackendKind) {
         let Some(latest) = self
             .cli_update_rows
@@ -127,9 +158,9 @@ impl AppState {
             return;
         };
         self.cli_update_rows.retain(|row| {
-            !(row.backend == backend
-                && row.latest == latest
-                && row.state == CliUpdateState::Offered)
+            row.state == CliUpdateState::Updating
+                || row.backend != backend
+                || !(row.space == space || row.latest == latest)
         });
         self.skipped_cli_versions.insert(backend, latest);
         if let Some(dir) = &self.client_dir {
@@ -190,6 +221,14 @@ impl AppState {
                 .find(|version| version.backend == row.backend)
                 .and_then(|version| version.update.clone());
             match update {
+                // A version no newer than the one offered from means the
+                // command ran but its channel had nothing newer.
+                Some(CliUpdate::Done {
+                    version: Some(version),
+                }) if update_left_version(&row.installed, &version) => {
+                    progress.unchanged.push((row.backend, version.clone()));
+                    row.state = CliUpdateState::Unchanged(version);
+                }
                 Some(CliUpdate::Done { version }) => {
                     progress.updated.push((row.backend, version.clone()));
                     row.state = CliUpdateState::Updated(version);
@@ -352,6 +391,7 @@ mod tests {
             progress,
             CliUpdateProgress {
                 updated: vec![(BackendKind::Claude, Some("2.1.357".into()))],
+                unchanged: Vec::new(),
                 failed: vec![(BackendKind::Codex, "permission denied".into())],
                 running: false,
             }
@@ -390,5 +430,84 @@ mod tests {
             state.cli_update_rows()[0].status(),
             "Update failed: older hub"
         );
+    }
+
+    #[test]
+    fn skip_drops_a_failed_row_and_the_same_offer_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::default();
+        state.set_client_dir(dir.path().to_owned());
+        state.cli_versions_checked("work", &checked());
+        state.cli_versions_checked("home", &checked());
+        state.cli_update_started("work", BackendKind::Claude);
+        state.cli_update_refused("work", BackendKind::Claude, "permission denied".into());
+
+        state.skip_cli_version("work", BackendKind::Claude);
+        assert!(!state.cli_updates_shown(), "{:?}", state.cli_update_rows());
+        assert_eq!(
+            state.skipped_cli_version(BackendKind::Claude),
+            Some("2.1.357")
+        );
+
+        // A running update in another space is not dropped by a skip.
+        let mut state = AppState::default();
+        state.cli_versions_checked("work", &checked());
+        state.cli_versions_checked("home", &checked());
+        state.cli_update_started("home", BackendKind::Claude);
+        state.skip_cli_version("work", BackendKind::Claude);
+        assert_eq!(state.cli_update_rows().len(), 1);
+        assert!(state.cli_updating("home"));
+    }
+
+    #[test]
+    fn an_update_that_did_not_move_says_so_instead_of_updated() {
+        let mut state = AppState::default();
+        let mut versions = vec![version(BackendKind::Claude, "2.1.352", Some("2.1.357"))];
+        state.cli_versions_checked("work", &versions);
+        state.cli_update_started("work", BackendKind::Claude);
+        versions[0].update = Some(CliUpdate::Done {
+            version: Some("2.1.352".into()),
+        });
+        let progress = state.cli_update_progress("work", &versions);
+        assert_eq!(
+            progress,
+            CliUpdateProgress {
+                unchanged: vec![(BackendKind::Claude, "2.1.352".into())],
+                ..CliUpdateProgress::default()
+            }
+        );
+        let row = &state.cli_update_rows()[0];
+        assert_eq!(
+            row.status(),
+            "Still at 2.1.352; your install channel has nothing newer"
+        );
+        // It can still be skipped, which ends the offer for good.
+        state.skip_cli_version("work", BackendKind::Claude);
+        assert!(!state.cli_updates_shown());
+        assert_eq!(
+            state.skipped_cli_version(BackendKind::Claude),
+            Some("2.1.357")
+        );
+    }
+
+    #[test]
+    fn a_model_sync_asked_for_during_another_waits_its_turn() {
+        let mut state = AppState::default();
+        assert_eq!(state.take_queued_model_sync(), None);
+        state.queue_model_sync("work");
+        state.queue_model_sync("work");
+        state.queue_model_sync("home");
+        assert_eq!(state.take_queued_model_sync().as_deref(), Some("home"));
+        assert_eq!(state.take_queued_model_sync().as_deref(), Some("work"));
+        assert_eq!(state.take_queued_model_sync(), None);
+    }
+
+    #[test]
+    fn an_unreachable_hub_is_checked_again_at_the_next_refresh() {
+        let mut state = AppState::default();
+        assert!(state.begin_cli_check("work"));
+        state.cli_check_unreachable("work");
+        assert!(state.begin_cli_check("work"));
+        assert!(!state.begin_cli_check("work"));
     }
 }

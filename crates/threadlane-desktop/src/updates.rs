@@ -8,6 +8,7 @@ use threadlane_updater::Component;
 
 use threadlane_updater::cli::Earlier;
 
+use threadlane_client::ClientError;
 use threadlane_core::model::BackendKind;
 use threadlane_desktop::{Activity, CliUpdateState, Consequence};
 
@@ -304,14 +305,20 @@ impl Desktop {
                     let versions = core.read().await.backend_cli_versions(Some(&space)).await;
                     (space, versions)
                 },
-                |this, (space, versions), cx| {
-                    // Unreachable, or older than this check: say nothing.
-                    if let Ok(versions) = versions
-                        && this.state.cli_versions_checked(&space, &versions)
-                    {
-                        this.open_cli_updates = true;
-                        cx.notify();
+                |this, (space, versions), cx| match versions {
+                    Ok(versions) => {
+                        if this.state.cli_versions_checked(&space, &versions) {
+                            this.open_cli_updates = true;
+                            cx.notify();
+                        }
                     }
+                    // Say nothing; a hub that was briefly unreachable is
+                    // asked again at the next refresh.
+                    Err(ClientError::Unreachable { .. }) => {
+                        this.state.cli_check_unreachable(&space);
+                    }
+                    // Older than this check, or otherwise unable: say nothing.
+                    Err(_) => {}
                 },
                 cx,
             );
@@ -347,41 +354,48 @@ impl Desktop {
                 let mut actions = h_flex().gap(SM);
                 if matches!(
                     row.state,
+                    CliUpdateState::Offered
+                        | CliUpdateState::Failed(_)
+                        | CliUpdateState::Unchanged(_)
+                ) {
+                    let skip = view.clone();
+                    let (space, backend) = (row.space.clone(), row.backend);
+                    actions = actions.child(
+                        button(SharedString::from(format!("skip-cli-{index}")))
+                            .ghost()
+                            .label("Skip this version")
+                            .on_click(move |_, window, cx| {
+                                let left = skip.update(cx, |this, cx| {
+                                    this.state.skip_cli_version(&space, backend);
+                                    cx.notify();
+                                    this.state.cli_updates_shown()
+                                });
+                                if matches!(left, Ok(false)) {
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                    );
+                }
+                if matches!(
+                    row.state,
                     CliUpdateState::Offered | CliUpdateState::Failed(_)
                 ) {
-                    let (update, skip) = (view.clone(), view.clone());
+                    let update = view.clone();
                     let (space, backend) = (row.space.clone(), row.backend);
-                    let skip_space = space.clone();
-                    actions = actions
-                        .child(
-                            button(SharedString::from(format!("skip-cli-{index}")))
-                                .ghost()
-                                .label("Skip this version")
-                                .on_click(move |_, window, cx| {
-                                    let left = skip.update(cx, |this, cx| {
-                                        this.state.skip_cli_version(&skip_space, backend);
-                                        cx.notify();
-                                        this.state.cli_updates_shown()
-                                    });
-                                    if matches!(left, Ok(false)) {
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        )
-                        .child(
-                            button(SharedString::from(format!("update-cli-{index}")))
-                                .primary()
-                                .label(if matches!(row.state, CliUpdateState::Failed(_)) {
-                                    "Try again"
-                                } else {
-                                    "Update"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _gone = update.update(cx, |this, cx| {
-                                        this.update_backend_cli(space.clone(), backend, cx);
-                                    });
-                                }),
-                        );
+                    actions = actions.child(
+                        button(SharedString::from(format!("update-cli-{index}")))
+                            .primary()
+                            .label(if matches!(row.state, CliUpdateState::Failed(_)) {
+                                "Try again"
+                            } else {
+                                "Update"
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _gone = update.update(cx, |this, cx| {
+                                    this.update_backend_cli(space.clone(), backend, cx);
+                                });
+                            }),
+                    );
                 }
                 list = list.child(
                     h_flex()
@@ -482,13 +496,18 @@ impl Desktop {
                 None => format!("Updated the {backend} CLI in {space}. Syncing models…"),
             }));
         }
+        for (backend, version) in &progress.unchanged {
+            self.state.report(Activity::Done(format!(
+                "The {backend} CLI in {space} is still at {version}; its install channel has nothing newer."
+            )));
+        }
         for (backend, error) in &progress.failed {
             self.state.report(Activity::Failed(format!(
                 "Could not update the {backend} CLI in {space}: {error}"
             )));
         }
         if !progress.updated.is_empty() {
-            self.sync_models(space.to_owned(), cx);
+            self.sync_models_soon(space.to_owned(), cx);
         }
         if progress.running {
             self.poll_cli_updates(space.to_owned(), cx);
@@ -530,7 +549,12 @@ mod cli_update_popup_tests {
     use crate::screens::lead_presence_ui_tests::test_desktop;
 
     fn offered(state: &mut AppState) {
-        let versions = [BackendKind::Claude, BackendKind::Codex].map(|backend| CliVersion {
+        let versions = [
+            BackendKind::Claude,
+            BackendKind::Codex,
+            BackendKind::Opencode,
+        ]
+        .map(|backend| CliVersion {
             backend,
             installed: Some("1.0.0".into()),
             latest: Some("1.1.0".into()),
@@ -582,7 +606,7 @@ mod cli_update_popup_tests {
                 this.state.skipped_cli_version(BackendKind::Claude),
                 Some("1.1.0")
             );
-            assert_eq!(this.state.cli_update_rows().len(), 1);
+            assert_eq!(this.state.cli_update_rows().len(), 2);
         });
 
         // No hub answers here, so the update is refused and can be tried again.
@@ -607,6 +631,21 @@ mod cli_update_popup_tests {
             assert!(matches!(row.state, CliUpdateState::Failed(_)), "{row:?}");
         });
 
+        // Skip on a failed row drops it too, not only offered rows.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.click("skip-cli-0", cx)
+        });
+        frame(cx, window);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.state.skipped_cli_version(BackendKind::Codex),
+                Some("1.1.0")
+            );
+            let rows = this.state.cli_update_rows();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].backend, BackendKind::Opencode);
+        });
+
         // Later closes the popup; nothing is skipped.
         let _ = cx.update_window(window.into(), |_, window, cx| {
             window.click("cli-updates-later", cx)
@@ -618,7 +657,22 @@ mod cli_update_popup_tests {
         .unwrap();
         view.read_with(cx, |this, _| {
             assert!(!this.state.cli_updates_shown());
-            assert_eq!(this.state.skipped_cli_version(BackendKind::Codex), None);
+            assert_eq!(this.state.skipped_cli_version(BackendKind::Opencode), None);
+        });
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    }
+
+    /// A model sync asked for after an update while another sync runs is
+    /// queued, not dropped, so the updated CLI's models still appear.
+    #[gpui_kit::test]
+    fn a_sync_after_an_update_waits_for_the_one_running(cx: &mut TestAppContext) {
+        let mut state = AppState::paired(["work"]);
+        state.models_syncing = true;
+        let (_dir, _rt, window, view) = test_desktop(cx, state, crate::Screen::Home);
+        view.update(cx, |this, cx| this.sync_models_soon("work".into(), cx));
+        view.update(cx, |this, _| {
+            assert!(this.state.models_syncing);
+            assert_eq!(this.state.take_queued_model_sync().as_deref(), Some("work"));
         });
         let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
     }

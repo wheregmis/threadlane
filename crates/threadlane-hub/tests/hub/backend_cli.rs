@@ -215,3 +215,43 @@ async fn a_failed_or_impossible_update_is_reported() {
     );
     assert_eq!(failed[0].installed.as_deref(), Some("0.166.0"));
 }
+
+/// An update command that succeeds on a channel with nothing newer (a stable
+/// channel, or a package-manager install) reports the version the CLI still
+/// has, so the client can say it did not move instead of "Updated".
+#[tokio::test]
+async fn an_update_that_leaves_the_version_reports_it_unchanged() {
+    let hub = TestHub::start().await;
+    let clock = Arc::new(hub.clock.clone());
+    let claude = Arc::new(ScriptedBackend::new(BackendKind::Claude, clock));
+    claude.set_probe(probe(Some("2.1.352")));
+    claude.set_cli_latest(Ok(Some("2.1.357".into())));
+    claude.set_cli_update(Ok("2.1.352".into()), None);
+    let hub = TestHub::around(hub.core.with_backends(vec![claude.clone()]), hub.clock).await;
+
+    hub.api
+        .org(OrgRequest::UpdateBackendCli {
+            backend: BackendKind::Claude,
+        })
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let now = versions(&hub).await;
+            if now[0].update != Some(CliUpdate::Running) {
+                return now;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the update finishes");
+    assert_eq!(claude.cli_updates(), 1);
+    assert_eq!(
+        done[0].update,
+        Some(CliUpdate::Done {
+            version: Some("2.1.352".into())
+        })
+    );
+    assert!(done[0].update_available(), "the newer version is still out");
+}
