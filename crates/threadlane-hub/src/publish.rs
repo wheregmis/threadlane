@@ -1825,7 +1825,7 @@ pub(crate) async fn proposal(
             .ok_or_else(|| invalid("onto_task must be another task of this project"))?;
         if !target.repositories.contains(&repository.id) {
             return Err(invalid(
-                "onto_task must be an ended task that worked in this repository",
+                "onto_task must be a task that worked in this repository",
             ));
         }
         // A task that has not ended, even one paused, can still move its own
@@ -1833,9 +1833,10 @@ pub(crate) async fn proposal(
         if !target.status.is_terminal() {
             return Err(ToolError::InvalidArguments(format!(
                 "onto_task {onto} is {} and has not ended, so its own runs can still move \
-                 its branch. Ask the lead either to wake {onto} so it does the work itself \
-                 (a task paused after lost-host runs can be woken by the lead), or to cancel \
-                 {onto}, then publish onto it",
+                 its branch. Ask the lead to cancel {onto}, then publish onto it. If {onto} \
+                 was paused after lost-host runs, the lead can instead wake it so it does \
+                 the work itself; a task the user stopped only resumes when the user resumes \
+                 it, so cancel it or ask the user",
                 target.status
             )));
         }

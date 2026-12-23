@@ -1455,8 +1455,9 @@ pub(crate) async fn lease_endings(conn: &Connection, lane_id: LaneId) -> StoreRe
 
 /// Stops retrying `task` after `endings` lease endings in a row (#792): it
 /// waits on you, and its lead lane is told once for this streak. A task in
-/// review keeps its result and review; its lane is stopped until your
-/// message resumes it.
+/// review keeps its result and review; its lane is stopped, by a
+/// [`LEASE_PAUSE_STOP`], until your message, or the lead's resume or wake,
+/// lifts it (#1007).
 async fn pause_for_lease_endings(
     conn: &Connection,
     task: &Task,
@@ -2622,21 +2623,8 @@ impl TaskStore for HubDb {
             )
             .await?;
         }
-        // A lead wake lifts a stop made automatically after lost-host runs
-        // (#1007), never your Stop or the lead's own (resumed explicitly).
-        if update.wake.is_some() && !task.status.is_terminal() {
-            exec(
-                conn,
-                "UPDATE lanes SET stopped = 0, backoff_until = NULL
-                 WHERE id = ?1 AND stopped = 1
-                   AND (SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
-                        ORDER BY id DESC LIMIT 1) = ?2",
-                params![task.lane_id.get(), LEASE_PAUSE_STOP],
-            )
-            .await?;
-        }
         if let Some(wake) = update.wake {
-            insert_event_in(
+            let inserted = insert_event_in(
                 conn,
                 &NewEvent {
                     project_id: task.project_id,
@@ -2654,6 +2642,21 @@ impl TaskStore for HubDb {
                 },
             )
             .await?;
+            // A new lead wake lifts a stop made automatically after lost-host
+            // runs (#1007), never your Stop or the lead's own (resumed
+            // explicitly). A replayed wake lifts nothing: a pause made since
+            // the first one is not the pause it was sent for.
+            if matches!(inserted, Inserted::New(_)) && !task.status.is_terminal() {
+                exec(
+                    conn,
+                    "UPDATE lanes SET stopped = 0, backoff_until = NULL
+                     WHERE id = ?1 AND stopped = 1
+                       AND (SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
+                            ORDER BY id DESC LIMIT 1) = ?2",
+                    params![task.lane_id.get(), LEASE_PAUSE_STOP],
+                )
+                .await?;
+            }
         }
         let updated = existing_task(conn, id).await?;
         tx.commit().await?;

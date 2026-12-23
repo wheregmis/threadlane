@@ -72,7 +72,8 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "Stop tasks without cancelling them: a running task's run is interrupted, its \
              work and pending messages are kept, and it starts no run until resumed. Pass \
              resume true to resume tasks you stopped, or ones paused automatically after \
-             repeated lost-host runs; a task the user stopped is theirs to resume. Reports what it changed and skipped.",
+             repeated lost-host runs; a task the user stopped is theirs to resume. Reports \
+             what it changed and skipped.",
             Tier::Local,
             json!({
                 "type": "object",
@@ -288,19 +289,19 @@ impl HubTools {
                 // lost-host runs (#1007), is lifted, checked as it is lifted:
                 // your Stop, even one made after the lead's, is yours to
                 // lift, from the app.
-                let mut resumed = false;
-                for source in [LEAD_STOP, LEASE_PAUSE_STOP] {
-                    if self
-                        .db
-                        .resume_lane_from(task.lane_id, source)
-                        .await
-                        .map_err(tool_error)?
-                    {
-                        resumed = true;
-                        break;
-                    }
-                }
-                if resumed {
+                // A replay of this call is acknowledged without lifting a
+                // stop made since.
+                if self
+                    .db
+                    .resume_lane_once(
+                        task.lane_id,
+                        &[LEAD_STOP, LEASE_PAUSE_STOP],
+                        format!("{key}:{id}"),
+                        self.clock.now(),
+                    )
+                    .await
+                    .map_err(tool_error)?
+                {
                     self.waker.wake(WakeTarget::Lane(task.lane_id));
                     outcome.change(&task, json!({ "status": task.status }));
                 } else if self

@@ -944,8 +944,9 @@ async fn publishing_onto_a_task_that_has_not_ended_names_wake_or_cancel() {
         message.contains(&format!(
             "onto_task {} is queued and has not ended",
             paused.id
-        )) && message.contains(&format!("wake {}", paused.id))
-            && message.contains(&format!("cancel {}", paused.id)),
+        )) && message.contains("wake it")
+            && message.contains(&format!("cancel {}", paused.id))
+            && message.contains("a task the user stopped only resumes when the user resumes"),
         "{message}"
     );
     assert!(hub.db.open_decisions().await.unwrap().is_empty());

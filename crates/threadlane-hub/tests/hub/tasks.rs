@@ -5072,3 +5072,163 @@ async fn project_team_wakes_on_rejected_child_reviewer_configuration() {
         TaskStatus::InReview
     );
 }
+
+/// Pauses `created`'s lane again as a lost-host pause does, under a new key.
+async fn pause_again(hub: &TestHub, created: &Task, key: &str) {
+    let stop = hub
+        .db
+        .stop_unstopped_lane(
+            created.lane_id,
+            threadlane_store::LEASE_PAUSE_STOP,
+            key.to_owned(),
+            "Paused automatically: lease ended repeatedly.",
+            hub.clock.now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(stop, threadlane_store::LaneStop::Stopped { .. }),
+        "{stop:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_lead_wake_does_not_lift_a_later_lost_host_pause() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    let (lease, run) = lead_turn(&hub, "m-lead").await;
+    let wake = json!({"task_id": created.id.to_string(), "wake": "Handle the new PR comment."});
+    call(&hub, &lease, &run, "wake", UPDATE_TASK, wake.clone())
+        .await
+        .unwrap();
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    // The task is paused again after more lost-host runs; a replay of the
+    // first wake, with the same call, is not meant for this pause (#1007).
+    pause_again(&hub, &created, "lease-pause:later").await;
+    call(&hub, &lease, &run, "wake", UPDATE_TASK, wake)
+        .await
+        .unwrap();
+    finish_run(&hub, &lease, &run).await;
+    assert!(hub.db.lane_stopped(created.lane_id).await.unwrap());
+    assert!(!ready(&hub, &created).await);
+}
+
+#[tokio::test]
+async fn a_replayed_lead_resume_is_acknowledged_without_lifting_a_later_pause() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    let (lease, run) = lead_turn(&hub, "m-lead").await;
+    let resume = json!({ "task_ids": [created.id.to_string()], "resume": true });
+    let first = call(
+        &hub,
+        &lease,
+        &run,
+        "resume",
+        threadlane_hub::STOP_TASK,
+        resume.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first["changed"][0]["task_id"],
+        created.id.to_string(),
+        "{first}"
+    );
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    pause_again(&hub, &created, "lease-pause:later").await;
+    let replayed = call(
+        &hub,
+        &lease,
+        &run,
+        "resume",
+        threadlane_hub::STOP_TASK,
+        resume,
+    )
+    .await
+    .unwrap();
+    // The replay reports the first resume, and the later pause stays.
+    assert_eq!(
+        replayed["changed"][0]["task_id"],
+        created.id.to_string(),
+        "{replayed}"
+    );
+    assert!(hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    // A new resume call lifts the later pause.
+    let fresh = call(
+        &hub,
+        &lease,
+        &run,
+        "resume-2",
+        threadlane_hub::STOP_TASK,
+        json!({ "task_ids": [created.id.to_string()], "resume": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fresh["changed"][0]["task_id"],
+        created.id.to_string(),
+        "{fresh}"
+    );
+    finish_run(&hub, &lease, &run).await;
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+}
+
+/// A lead wake whose tool result was never recorded reaches the store again
+/// with the same call key: it must not lift a pause made since (#1007).
+#[tokio::test]
+async fn a_wake_replayed_in_the_store_does_not_lift_a_later_lost_host_pause() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    let wake = |hub: &TestHub| TaskUpdate {
+        title: None,
+        goal: None,
+        priority: None,
+        repositories: &[],
+        depends_on: None,
+        remove_dependency: None,
+        wake: Some(TaskWake {
+            call_key: "lead-wake".into(),
+            instruction: "Handle the new PR comment.",
+            requested: false,
+            at: hub.clock.now(),
+        }),
+    };
+    hub.db
+        .update_task(None, created.id, wake(&hub))
+        .await
+        .unwrap();
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    pause_again(&hub, &created, "lease-pause:later").await;
+    hub.db
+        .update_task(None, created.id, wake(&hub))
+        .await
+        .unwrap();
+    assert!(hub.db.lane_stopped(created.lane_id).await.unwrap());
+}
+
+/// A lead resume whose tool result was never recorded reaches the store
+/// again with the same key: it is acknowledged, and a pause made since stays.
+#[tokio::test]
+async fn a_resume_replayed_in_the_store_is_acknowledged_without_lifting_a_later_pause() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    let sources = [threadlane_store::LEASE_PAUSE_STOP];
+    let resume = |key: &str| {
+        hub.db
+            .resume_lane_once(created.lane_id, &sources, key.to_owned(), hub.clock.now())
+    };
+    assert!(resume("lead-resume").await.unwrap());
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    pause_again(&hub, &created, "lease-pause:later").await;
+    assert!(resume("lead-resume").await.unwrap());
+    assert!(hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    // A new call lifts the later pause.
+    assert!(resume("lead-resume-2").await.unwrap());
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+}
