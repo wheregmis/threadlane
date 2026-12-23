@@ -602,6 +602,43 @@ mod model_tests {
         assert_eq!(models[0].efforts, ["low", "max"]);
         assert!(models[1].efforts.is_empty());
     }
+
+    /// T-0889: the list is whatever the installed CLI reports, with no
+    /// static list or alias filter in between. Claude Code 2.1.357 moved the
+    /// `opus` and `sonnet` aliases to 5.6 and added pinned 5.5 ids; 2.1.325
+    /// still named 5.5, so a sync on that CLI could never show 5.6.
+    #[test]
+    fn a_newer_cli_lists_its_new_models_and_the_pinned_ids_they_replace() {
+        let entry =
+            |value: &str, name: &str| serde_json::json!({"value": value, "displayName": name});
+        let reply = serde_json::json!({"type": "control_response", "response": {"response": {
+            "models": [
+                entry("default", "Default (recommended)"),
+                entry("opus", "Opus 5.6"),
+                entry("claude-opus-5-5", "Opus 5.5"),
+                entry("fable", "Fable 5.2"),
+                entry("sonnet", "Sonnet 5.6"),
+                entry("claude-sonnet-5-5", "Sonnet 5.5"),
+                entry("haiku", "Haiku 5.5"),
+                entry("claude-opus-4-6", "Opus 4.6"),
+            ]
+        }}});
+        let listed = super::models(&reply)
+            .into_iter()
+            .map(|model| (model.id, model.name))
+            .collect::<Vec<_>>();
+        let expected = [
+            ("opus", "Opus 5.6"),
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("fable", "Fable 5.2"),
+            ("sonnet", "Sonnet 5.6"),
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("haiku", "Haiku 5.5"),
+            ("claude-opus-4-6", "Opus 4.6"),
+        ]
+        .map(|(id, name)| (id.to_owned(), name.to_owned()));
+        assert_eq!(listed, expected);
+    }
 }
 
 #[cfg(test)]
