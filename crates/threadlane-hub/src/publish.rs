@@ -1823,10 +1823,22 @@ pub(crate) async fn proposal(
             .map_err(tool_error)?
             .filter(|target| target.project_id == lane.project_id && target.id != task.id)
             .ok_or_else(|| invalid("onto_task must be another task of this project"))?;
-        if !target.status.is_terminal() || !target.repositories.contains(&repository.id) {
+        if !target.repositories.contains(&repository.id) {
             return Err(invalid(
-                "onto_task must be an ended task that worked in this repository",
+                "onto_task must be a task that worked in this repository",
             ));
+        }
+        // A task that has not ended, even one paused, can still move its own
+        // branch, so it is not pushed onto (#1007). Say what unblocks it.
+        if !target.status.is_terminal() {
+            return Err(ToolError::InvalidArguments(format!(
+                "onto_task {onto} is {} and has not ended, so its own runs can still move \
+                 its branch. Ask the lead to cancel {onto}, then publish onto it. If {onto} \
+                 was paused after lost-host runs, the lead can instead wake it so it does \
+                 the work itself; a task the user stopped only resumes when the user resumes \
+                 it, so cancel it or ask the user",
+                target.status
+            )));
         }
         let onto = task_branch(onto);
         return Ok(Proposal {

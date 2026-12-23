@@ -201,6 +201,13 @@ pub(crate) async fn insert_event_with_skip_in(
     Ok(Inserted::New(id))
 }
 
+/// The `source` of the receipt recording a lead resume by its call key, so a
+/// replay of that call is acknowledged without lifting a later stop (#1007).
+const LEAD_RESUME: &str = "lead_resume";
+
+/// Why a lead-resume receipt is never delivered: it only records the resume.
+const LEAD_RESUME_RECEIPT: &str = "receipt of a lead resume";
+
 /// The `error` of a run abandoned because its lease expired while its host
 /// was still reporting in: the host kept running but stopped renewing that
 /// lease (#792).
@@ -495,6 +502,80 @@ impl HubDb {
         )
         .await?
             > 0;
+        tx.commit().await?;
+        Ok(resumed)
+    }
+
+    /// Resumes the lane once for the lead's call `receipt_key` (#1007): only
+    /// if it is stopped and its latest stop came from one of `sources`,
+    /// checked in the same transaction. A replay of the same call is
+    /// acknowledged as resumed without lifting a stop made since, so a
+    /// retried resume cannot lift a later pause it was never meant for.
+    pub async fn resume_lane_once(
+        &self,
+        lane: LaneId,
+        sources: &[&str],
+        receipt_key: String,
+        now: Timestamp,
+    ) -> StoreResult<bool> {
+        let tx = self.db.begin().await?;
+        let conn = tx.conn();
+        let replayed: Option<i64> = query_opt(
+            conn,
+            "SELECT 1 FROM events WHERE source = ?1 AND source_event_id = ?2 AND lane_id = ?3",
+            params![LEAD_RESUME, receipt_key.as_str(), lane.get()],
+            |row| Cols(row).i64(0),
+        )
+        .await?;
+        if replayed.is_some() {
+            tx.commit().await?;
+            return Ok(true);
+        }
+        let mut resumed = false;
+        for source in sources {
+            if exec(
+                conn,
+                "UPDATE lanes SET stopped = 0, backoff_until = NULL
+                 WHERE id = ?1 AND stopped = 1
+                   AND (SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
+                        ORDER BY id DESC LIMIT 1) = ?2",
+                params![lane.get(), *source],
+            )
+            .await?
+                > 0
+            {
+                resumed = true;
+                break;
+            }
+        }
+        if resumed {
+            let project_id = query_one(
+                conn,
+                "SELECT project_id FROM lanes WHERE id = ?1",
+                params![lane.get()],
+                |row| Cols(row).id(0),
+            )
+            .await?;
+            insert_event_with_skip_in(
+                conn,
+                &NewEvent {
+                    project_id,
+                    lane_id: lane,
+                    source: LEAD_RESUME.to_owned(),
+                    source_event_id: receipt_key,
+                    kind: EventKind::System,
+                    payload: json!({ "text": "Resumed by the project lead." }),
+                    trust: Trust::System,
+                    requested: false,
+                    session_ref: None,
+                    decision_ref: None,
+                    reply_to_ref: None,
+                    received_at: now,
+                },
+                Some(LEAD_RESUME_RECEIPT),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(resumed)
     }
