@@ -601,6 +601,8 @@ struct Desktop {
     task_form_return_focus: Option<FocusHandle>,
     /// Empty these fields at the next render, which has the window it needs.
     clear_fields: Vec<Entity<InputState>>,
+    /// Open the backend CLI update popup at the next render (T-0890).
+    open_cli_updates: bool,
     /// Whether the window was full screen at the last render, which the
     /// View menu's label follows.
     full_screen: bool,
@@ -1019,6 +1021,7 @@ impl Desktop {
             task_form_focus: cx.focus_handle(),
             task_form_return_focus: None,
             clear_fields: Vec::new(),
+            open_cli_updates: false,
             full_screen: false,
             offset_minutes: local_offset_minutes(),
             #[cfg(test)]
@@ -1415,6 +1418,7 @@ impl Desktop {
                     this.state.set_draft_pairings(&roster);
                     let names: Vec<_> = roster.into_iter().map(|hub| hub.name).collect();
                     this.state.retain_paired_spaces(&names);
+                    this.check_backend_clis(&names, cx);
                     // These unscoped screens fetch auxiliary data across all hubs.
                     // Load once, rather than re-querying every hub on each result.
                     if this.screen.loads_after_refresh_pass() {
@@ -2734,6 +2738,7 @@ impl Render for Desktop {
         }
         self.sync_drafts_if_needed(window, cx);
         self.prepare_decision_inputs(window, cx);
+        self.open_cli_updates_if_due(window, cx);
         let when = self.when();
         let body = match self.screen.clone() {
             Screen::Work { space, page } => self.work_screen(&space, &page, &when, window, cx),

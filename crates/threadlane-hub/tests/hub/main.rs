@@ -39,3 +39,4 @@ mod worker_skills;
 
 mod agents;
 mod archive;
+mod backend_cli;

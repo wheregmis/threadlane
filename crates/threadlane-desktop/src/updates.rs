@@ -1,17 +1,19 @@
 //! The user-initiated update flow in App Settings and Space Settings.
 
-use gpui_kit::component::{Disableable as _, v_flex};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use threadlane_core::client::HubUpdate;
 use threadlane_updater::Component;
 
 use threadlane_updater::cli::Earlier;
 
-use threadlane_desktop::{Activity, Consequence};
+use threadlane_core::model::BackendKind;
+use threadlane_desktop::{Activity, CliUpdateState, Consequence};
 
 use crate::Desktop;
 use crate::components::{button, meta};
-use crate::tokens::XS;
+use crate::tokens::{FORM_WIDTH, MD, SM, XS};
 
 #[derive(Debug)]
 pub(crate) enum UpdateState {
@@ -279,5 +281,345 @@ impl Desktop {
             },
             cx,
         );
+    }
+}
+
+/// How long the app waits between asks while a backend CLI update runs.
+const CLI_UPDATE_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Desktop {
+    /// Once per launch, asks each space's hub which backend CLIs have a
+    /// newer version (T-0890), and opens the popup when one is new. A hub
+    /// that cannot answer (unreachable, or older than this check) is left
+    /// alone: the check never gets in the way.
+    pub(crate) fn check_backend_clis(&mut self, spaces: &[String], cx: &mut Context<Self>) {
+        for space in spaces {
+            if !self.state.begin_cli_check(space) {
+                continue;
+            }
+            let core = self.core.clone();
+            let space = space.clone();
+            self.run(
+                async move {
+                    let versions = core.read().await.backend_cli_versions(Some(&space)).await;
+                    (space, versions)
+                },
+                |this, (space, versions), cx| {
+                    // Unreachable, or older than this check: say nothing.
+                    if let Ok(versions) = versions
+                        && this.state.cli_versions_checked(&space, &versions)
+                    {
+                        this.open_cli_updates = true;
+                        cx.notify();
+                    }
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Opens the popup listing the backend CLIs with a newer version, unless
+    /// a dialog is already open; then it waits for the next render.
+    pub(crate) fn open_cli_updates_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open_cli_updates || window.has_active_dialog(cx) {
+            return;
+        }
+        self.open_cli_updates = false;
+        if !self.state.cli_updates_shown() {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(desktop) = view.upgrade() else {
+                return dialog;
+            };
+            let rows = desktop.read(cx).state.cli_update_rows().to_vec();
+            let several = rows
+                .iter()
+                .any(|row| rows.first().is_some_and(|first| first.space != row.space));
+            let mut list = v_flex().gap(MD);
+            for (index, row) in rows.into_iter().enumerate() {
+                let name = if several {
+                    format!("{} in {}", row.backend, row.space)
+                } else {
+                    row.backend.to_string()
+                };
+                let mut actions = h_flex().gap(SM);
+                if matches!(
+                    row.state,
+                    CliUpdateState::Offered | CliUpdateState::Failed(_)
+                ) {
+                    let (update, skip) = (view.clone(), view.clone());
+                    let (space, backend) = (row.space.clone(), row.backend);
+                    let skip_space = space.clone();
+                    actions = actions
+                        .child(
+                            button(SharedString::from(format!("skip-cli-{index}")))
+                                .ghost()
+                                .label("Skip this version")
+                                .on_click(move |_, window, cx| {
+                                    let left = skip.update(cx, |this, cx| {
+                                        this.state.skip_cli_version(&skip_space, backend);
+                                        cx.notify();
+                                        this.state.cli_updates_shown()
+                                    });
+                                    if matches!(left, Ok(false)) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            button(SharedString::from(format!("update-cli-{index}")))
+                                .primary()
+                                .label(if matches!(row.state, CliUpdateState::Failed(_)) {
+                                    "Try again"
+                                } else {
+                                    "Update"
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _gone = update.update(cx, |this, cx| {
+                                        this.update_backend_cli(space.clone(), backend, cx);
+                                    });
+                                }),
+                        );
+                }
+                list = list.child(
+                    h_flex()
+                        .justify_between()
+                        .gap(MD)
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap(XS)
+                                .child(name)
+                                .child(meta(row.status(), cx)),
+                        )
+                        .child(actions),
+                );
+            }
+            let later = view.clone();
+            let closed = view.clone();
+            dialog
+                .title("Agent CLI updates")
+                .width(FORM_WIDTH)
+                .on_close(move |_, _, cx| {
+                    let _gone = closed.update(cx, |this, cx| {
+                        this.state.dismiss_cli_updates();
+                        cx.notify();
+                    });
+                })
+                .child(
+                    v_flex()
+                        .gap(MD)
+                        .child(meta(
+                            "Newer versions list newer models. After an update, Threadlane syncs the models again.",
+                            cx,
+                        ))
+                        .child(list),
+                )
+                .footer(
+                    h_flex().justify_end().child(
+                        button("cli-updates-later")
+                            .label("Later")
+                            .on_click(move |_, window, cx| {
+                                let _gone = later.update(cx, |this, cx| {
+                                    this.state.dismiss_cli_updates();
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
+        });
+    }
+
+    /// Asks `space`'s hub to run `backend`'s own update command, which the
+    /// owner just confirmed, then follows it until it ends.
+    fn update_backend_cli(&mut self, space: String, backend: BackendKind, cx: &mut Context<Self>) {
+        if !self.state.cli_update_started(&space, backend) {
+            return;
+        }
+        cx.notify();
+        let core = self.core.clone();
+        self.run(
+            async move {
+                let result = core
+                    .read()
+                    .await
+                    .update_backend_cli(Some(&space), backend)
+                    .await
+                    .map_err(|error| threadlane_desktop::describe(&error));
+                (space, result)
+            },
+            move |this, (space, result), cx| match result {
+                Ok(versions) => this.apply_cli_progress(&space, &versions, cx),
+                Err(error) => {
+                    this.state
+                        .cli_update_refused(&space, backend, error.clone());
+                    this.state.report(Activity::Failed(format!(
+                        "Could not update the {backend} CLI in {space}: {error}"
+                    )));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Takes a progress answer: reports each update that ended, syncs the
+    /// models of a space where one finished, and asks again while one runs.
+    fn apply_cli_progress(
+        &mut self,
+        space: &str,
+        versions: &[threadlane_core::cli_update::CliVersion],
+        cx: &mut Context<Self>,
+    ) {
+        let progress = self.state.cli_update_progress(space, versions);
+        for (backend, version) in &progress.updated {
+            self.state.report(Activity::Done(match version {
+                Some(version) => {
+                    format!("Updated the {backend} CLI in {space} to {version}. Syncing models…")
+                }
+                None => format!("Updated the {backend} CLI in {space}. Syncing models…"),
+            }));
+        }
+        for (backend, error) in &progress.failed {
+            self.state.report(Activity::Failed(format!(
+                "Could not update the {backend} CLI in {space}: {error}"
+            )));
+        }
+        if !progress.updated.is_empty() {
+            self.sync_models(space.to_owned(), cx);
+        }
+        if progress.running {
+            self.poll_cli_updates(space.to_owned(), cx);
+        }
+        cx.notify();
+    }
+
+    fn poll_cli_updates(&mut self, space: String, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        self.run(
+            async move {
+                tokio::time::sleep(CLI_UPDATE_POLL).await;
+                let versions = core.read().await.backend_cli_versions(Some(&space)).await;
+                (space, versions)
+            },
+            |this, (space, versions), cx| match versions {
+                Ok(versions) => this.apply_cli_progress(&space, &versions, cx),
+                // The hub may be busy or briefly unreachable: ask again.
+                Err(_) => {
+                    if this.state.cli_updating(&space) {
+                        this.poll_cli_updates(space, cx);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+}
+
+#[cfg(test)]
+mod cli_update_popup_tests {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, gpui};
+    use threadlane_core::cli_update::CliVersion;
+    use threadlane_core::model::BackendKind;
+    use threadlane_desktop::{AppState, CliUpdateState};
+
+    use crate::screens::lead_presence_ui_tests::test_desktop;
+
+    fn offered(state: &mut AppState) {
+        let versions = [BackendKind::Claude, BackendKind::Codex].map(|backend| CliVersion {
+            backend,
+            installed: Some("1.0.0".into()),
+            latest: Some("1.1.0".into()),
+            updatable: true,
+            update: None,
+        });
+        assert!(state.cli_versions_checked("work", &versions));
+    }
+
+    fn frame(cx: &mut TestAppContext, window: gpui_kit::WindowHandle<gpui_kit::base::Root>) {
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_popup_lists_offered_updates_and_skip_or_a_refused_update_shows(cx: &mut TestAppContext) {
+        let mut state = AppState::paired(["work"]);
+        offered(&mut state);
+        let (_dir, _rt, window, view) = test_desktop(cx, state, crate::Screen::Home);
+        view.update(cx, |this, cx| {
+            this.open_cli_updates = true;
+            cx.notify();
+        });
+        frame(cx, window);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.has_active_dialog(cx));
+            for id in [
+                "update-cli-0",
+                "skip-cli-0",
+                "update-cli-1",
+                "cli-updates-later",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} is shown");
+            }
+        })
+        .unwrap();
+        assert!(!view.read_with(cx, |this, _| this.open_cli_updates));
+
+        // Skip remembers the version and drops the row.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.click("skip-cli-0", cx)
+        });
+        frame(cx, window);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.state.skipped_cli_version(BackendKind::Claude),
+                Some("1.1.0")
+            );
+            assert_eq!(this.state.cli_update_rows().len(), 1);
+        });
+
+        // No hub answers here, so the update is refused and can be tried again.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.click("update-cli-0", cx)
+        });
+        for _ in 0..20 {
+            frame(cx, window);
+            if view.read_with(cx, |this, _| {
+                matches!(
+                    this.state.cli_update_rows()[0].state,
+                    CliUpdateState::Failed(_)
+                )
+            }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        view.read_with(cx, |this, _| {
+            let row = &this.state.cli_update_rows()[0];
+            assert_eq!(row.backend, BackendKind::Codex);
+            assert!(matches!(row.state, CliUpdateState::Failed(_)), "{row:?}");
+        });
+
+        // Later closes the popup; nothing is skipped.
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.click("cli-updates-later", cx)
+        });
+        frame(cx, window);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+        view.read_with(cx, |this, _| {
+            assert!(!this.state.cli_updates_shown());
+            assert_eq!(this.state.skipped_cli_version(BackendKind::Codex), None);
+        });
+        let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
     }
 }

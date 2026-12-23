@@ -4648,7 +4648,7 @@ mod chat_details_tests {
 }
 
 #[cfg(test)]
-mod lead_presence_ui_tests {
+pub(crate) mod lead_presence_ui_tests {
     use std::sync::Arc;
 
     use gpui_kit::test::TestWindowExt as _;
@@ -4663,7 +4663,7 @@ mod lead_presence_ui_tests {
     use threadlane_desktop::{AWAIT_LEAD_FOR, AppState, LeadPresence, QUIET_AFTER};
     use tokio::sync::{RwLock, mpsc};
 
-    fn test_desktop(
+    pub(crate) fn test_desktop(
         cx: &mut TestAppContext,
         state: AppState,
         screen: crate::Screen,

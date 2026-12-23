@@ -808,6 +808,15 @@ impl HubApi for ClientApi {
                     .remove_skill_bundle(machine, &name, &commit)
                     .await?,
             }),
+            OrgRequest::BackendCliVersions => Ok(OrgReply::BackendCliVersions {
+                versions: self.core.backend_cli_versions().await,
+            }),
+            OrgRequest::UpdateBackendCli { backend } => {
+                self.core.update_backend_cli(backend)?;
+                Ok(OrgReply::BackendCliVersions {
+                    versions: self.core.backend_cli_versions().await,
+                })
+            }
             OrgRequest::Models => {
                 // Each backend lists on its own, all at once: one that is
                 // missing, fails or hangs until its timeout neither stops

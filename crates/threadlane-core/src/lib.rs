@@ -8,6 +8,7 @@ pub mod adapters;
 pub mod admission;
 pub mod attachment;
 pub mod backend;
+pub mod cli_update;
 pub mod client;
 pub mod codex_policy;
 pub mod forge;

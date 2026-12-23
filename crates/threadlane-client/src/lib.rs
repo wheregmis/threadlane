@@ -1274,6 +1274,43 @@ impl ClientCore {
         }
     }
 
+    /// Each backend CLI on the selected hub's machine, with its installed
+    /// and newest published version (T-0890).
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors; a hub older than this
+    /// request rejects it.
+    pub async fn backend_cli_versions(
+        &self,
+        space: Option<&str>,
+    ) -> Result<Vec<threadlane_core::cli_update::CliVersion>, ClientError> {
+        match self.org(space, OrgRequest::BackendCliVersions).await? {
+            (_, OrgReply::BackendCliVersions { versions }) => Ok(versions),
+            (space, _) => Err(wrong_reply(&space, "backend CLI versions")),
+        }
+    }
+
+    /// Starts `backend`'s own CLI update on the selected hub, at the
+    /// owner's request. Answers at once; later
+    /// [`ClientCore::backend_cli_versions`] calls report how it goes.
+    ///
+    /// # Errors
+    /// Returns pairing, discovery or hub errors, or the hub's refusal when
+    /// it cannot update that CLI.
+    pub async fn update_backend_cli(
+        &self,
+        space: Option<&str>,
+        backend: BackendKind,
+    ) -> Result<Vec<threadlane_core::cli_update::CliVersion>, ClientError> {
+        match self
+            .org(space, OrgRequest::UpdateBackendCli { backend })
+            .await?
+        {
+            (_, OrgReply::BackendCliVersions { versions }) => Ok(versions),
+            (space, _) => Err(wrong_reply(&space, "backend CLI update")),
+        }
+    }
+
     /// Creates an agent in one space, with the backends it may use in order
     /// of preference (empty for either). `None` means the only paired hub.
     ///

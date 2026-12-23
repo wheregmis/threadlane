@@ -85,6 +85,8 @@ pub(crate) struct Inner {
     /// Skill bundles read for review, and installs a worker has yet to
     /// answer (#884); in memory only.
     pub(crate) skill_imports: Arc<crate::skill_import::Imports>,
+    /// The backend CLI updates the owner asked for (T-0890); in memory only.
+    pub(crate) cli_updates: Arc<crate::backend_cli::CliUpdates>,
 }
 
 /// How the hub reads the free bytes on the disk holding a path: the file
@@ -188,6 +190,7 @@ impl HubCore {
                 sent_preferences: Arc::default(),
                 live: Arc::default(),
                 skill_imports: Arc::default(),
+                cli_updates: Arc::default(),
                 backends: Vec::new(),
             }),
         };

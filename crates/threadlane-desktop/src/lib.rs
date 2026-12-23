@@ -32,6 +32,7 @@ mod agent_edit;
 use threadlane_core::attachment::ImageAttachment;
 
 mod attention;
+mod cli_updates;
 mod clock;
 mod composer;
 mod control;
@@ -60,6 +61,7 @@ mod triage;
 pub use agent_edit::{
     AgentBinding, AgentEdit, AgentFields, ProjectWorkers, WorkerLine, backend_summary,
 };
+pub use cli_updates::{CliUpdateProgress, CliUpdateRow, CliUpdateState};
 pub use clock::{When, duration, elapsed_seconds, format_count, format_usd, parse_iso_utc};
 pub use composer::{
     Destination, Draft, Outgoing, ReplyQuote, SEND_HOLD_SECONDS, SendRequest, sends_on_enter,
@@ -1587,6 +1589,14 @@ pub struct AppState {
     models: BTreeMap<String, Models>,
     /// Whether a model sync is under way.
     pub models_syncing: bool,
+    /// Backend CLIs with a newer version, as the launch popup lists them
+    /// (T-0890).
+    cli_update_rows: Vec<CliUpdateRow>,
+    /// The spaces whose backend CLIs were checked this launch.
+    cli_checked: std::collections::BTreeSet<String>,
+    /// Each backend's CLI version the owner chose to skip; saved in
+    /// `desktop.json`.
+    skipped_cli_versions: BTreeMap<threadlane_core::model::BackendKind, String>,
     /// Each space's backends that could not list their models in the last
     /// sync, which kept their earlier lists (T-0878).
     models_unavailable: BTreeMap<String, Vec<threadlane_core::model::BackendKind>>,

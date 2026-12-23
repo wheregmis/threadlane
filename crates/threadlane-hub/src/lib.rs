@@ -8,6 +8,7 @@
 //! directory, lock, database, socket.
 
 mod accounts;
+mod backend_cli;
 mod begin_run;
 pub mod cli;
 pub mod config;
