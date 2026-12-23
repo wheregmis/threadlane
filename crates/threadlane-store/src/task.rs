@@ -94,6 +94,12 @@ pub const MAX_LEASE_ENDINGS: i64 = 5;
 /// so only a message or a lead wake resumes it.
 pub const LEASE_PAUSE_REASON: &str = "Paused for you: lease ended repeatedly: ";
 
+/// The `source` of the stop event that records a review lane stopped
+/// automatically after [`MAX_LEASE_ENDINGS`] runs in a row (#1007). Unlike
+/// your Stop (`client_stop`), the project lead may lift it, by resuming or
+/// waking the task; a later stop from anyone else stays theirs.
+pub const LEASE_PAUSE_STOP: &str = "lease_pause";
+
 /// One DB-backed page of agent-visible tasks, including counts for empty pages.
 #[derive(Debug)]
 pub struct TaskListPage {
@@ -1489,6 +1495,26 @@ async fn pause_for_lease_endings(
     if task.status == TaskStatus::Running {
         return pause_for_owner(conn, task, &reason, key, extra, now).await;
     }
+    // Recorded as a stop of its own, so the lead can lift it (#1007) while
+    // your Stop stays yours.
+    insert_event_in(
+        conn,
+        &NewEvent {
+            project_id: task.project_id,
+            lane_id: task.lane_id,
+            source: LEASE_PAUSE_STOP.to_owned(),
+            source_event_id: key.clone(),
+            kind: EventKind::Stop,
+            payload: json!({ "text": "Paused automatically: lease ended repeatedly." }),
+            trust: Trust::System,
+            requested: false,
+            session_ref: None,
+            decision_ref: None,
+            reply_to_ref: None,
+            received_at: now,
+        },
+    )
+    .await?;
     exec(
         conn,
         "UPDATE lanes SET stopped = 1 WHERE id = ?1",
@@ -2593,6 +2619,19 @@ impl TaskStore for HubDb {
                     reply_to_ref: None,
                     received_at: wake.at,
                 },
+            )
+            .await?;
+        }
+        // A lead wake lifts a stop made automatically after lost-host runs
+        // (#1007), never your Stop or the lead's own (resumed explicitly).
+        if update.wake.is_some() && !task.status.is_terminal() {
+            exec(
+                conn,
+                "UPDATE lanes SET stopped = 0, backoff_until = NULL
+                 WHERE id = ?1 AND stopped = 1
+                   AND (SELECT source FROM events WHERE lane_id = ?1 AND kind = 'stop'
+                        ORDER BY id DESC LIMIT 1) = ?2",
+                params![task.lane_id.get(), LEASE_PAUSE_STOP],
             )
             .await?;
         }

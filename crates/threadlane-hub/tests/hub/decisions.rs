@@ -894,3 +894,59 @@ async fn an_image_attachment_is_asked_about_by_file_and_blob_and_handed_to_the_r
     };
     assert_eq!((tool.as_str(), handed), (ATTACH_IMAGE, arguments));
 }
+
+#[tokio::test]
+async fn publishing_onto_a_task_that_has_not_ended_names_wake_or_cancel() {
+    let (hub, lease, run) = task_run().await;
+    let own = task(&hub).await;
+    // Another task of the project that worked in the same repository and
+    // has not ended, as one paused after lost-host runs (#1007).
+    let paused = hub
+        .db
+        .create_task(
+            None,
+            &threadlane_core::model::NewTask {
+                project_id: own.project_id,
+                agent_id: own.agent_id,
+                title: "Paused".to_owned(),
+                goal: "Finish it.".to_owned(),
+                repositories: own.repositories.clone(),
+                parent_task_id: None,
+                depends_on: Vec::new(),
+                origin: threadlane_core::model::TaskOrigin::Agent,
+                status: TaskStatus::Queued,
+                priority: 0,
+                created_by_call: None,
+                created_at: hub.clock.now(),
+                playbooks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let refused = hub
+        .link
+        .call_tool(
+            &lease,
+            run.run_id,
+            Some("toolu_onto"),
+            PUBLISH_BRANCH,
+            &json!({
+                "repository": "app",
+                "onto_task": paused.id.to_string(),
+                PUBLISH_REVISION: "a".repeat(40),
+            }),
+        )
+        .await;
+    let Err(ToolError::InvalidArguments(message)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        message.contains(&format!(
+            "onto_task {} is queued and has not ended",
+            paused.id
+        )) && message.contains(&format!("wake {}", paused.id))
+            && message.contains(&format!("cancel {}", paused.id)),
+        "{message}"
+    );
+    assert!(hub.db.open_decisions().await.unwrap().is_empty());
+}

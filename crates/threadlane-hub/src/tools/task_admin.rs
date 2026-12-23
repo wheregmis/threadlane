@@ -18,7 +18,7 @@ use threadlane_core::runtime::WakeTarget;
 use threadlane_core::store::{OrgStore, SessionStore, TaskStore};
 use threadlane_core::time::Timestamp;
 use threadlane_core::tools::{Tier, ToolContext, ToolDefinition, ToolError};
-use threadlane_store::{HubDb, LaneStop, TaskCleanupFilter};
+use threadlane_store::{HubDb, LEASE_PAUSE_REASON, LEASE_PAUSE_STOP, LaneStop, TaskCleanupFilter};
 
 use super::{HubTools, effect_key, fields, invalid, task_ref};
 use crate::error::tool_error;
@@ -71,8 +71,8 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             STOP_TASK,
             "Stop tasks without cancelling them: a running task's run is interrupted, its \
              work and pending messages are kept, and it starts no run until resumed. Pass \
-             resume true to resume tasks you stopped; a task the user stopped is theirs to \
-             resume. Reports what it changed and skipped.",
+             resume true to resume tasks you stopped, or ones paused automatically after \
+             repeated lost-host runs; a task the user stopped is theirs to resume. Reports what it changed and skipped.",
             Tier::Local,
             json!({
                 "type": "object",
@@ -284,15 +284,23 @@ impl HubTools {
                 continue;
             };
             if resume {
-                // Only a stop the lead made is lifted, checked as it is
-                // lifted: your Stop, even one made after the lead's, is
-                // yours to lift, from the app.
-                if self
-                    .db
-                    .resume_lane_from(task.lane_id, LEAD_STOP)
-                    .await
-                    .map_err(tool_error)?
-                {
+                // Only a stop the lead made, or one made automatically after
+                // lost-host runs (#1007), is lifted, checked as it is lifted:
+                // your Stop, even one made after the lead's, is yours to
+                // lift, from the app.
+                let mut resumed = false;
+                for source in [LEAD_STOP, LEASE_PAUSE_STOP] {
+                    if self
+                        .db
+                        .resume_lane_from(task.lane_id, source)
+                        .await
+                        .map_err(tool_error)?
+                    {
+                        resumed = true;
+                        break;
+                    }
+                }
+                if resumed {
                     self.waker.wake(WakeTarget::Lane(task.lane_id));
                     outcome.change(&task, json!({ "status": task.status }));
                 } else if self
@@ -304,6 +312,17 @@ impl HubTools {
                     outcome.skip(
                         id,
                         "the user stopped it; only they can resume it, from the app",
+                    );
+                } else if task.status == TaskStatus::WaitingOnYou
+                    && task
+                        .waiting_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with(LEASE_PAUSE_REASON))
+                {
+                    outcome.skip(
+                        id,
+                        "it is not stopped: it waits after lost-host runs; wake it with \
+                         update_task's wake to resume it",
                     );
                 } else {
                     outcome.skip(id, "it is not stopped");

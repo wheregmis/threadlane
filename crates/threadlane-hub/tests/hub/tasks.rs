@@ -4296,14 +4296,17 @@ async fn a_task_finished_as_blocked_skips_review_and_waits_for_the_owner() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
-    let (hub, created) = unattached_review_task().await;
+/// Submits `created` for review, then ends [`MAX_LEASE_ENDINGS`] review
+/// runs in a row by letting their lease lapse, which pauses the review
+/// (#792). Returns the task as it was submitted.
+///
+/// [`MAX_LEASE_ENDINGS`]: threadlane_store::MAX_LEASE_ENDINGS
+async fn pause_review_after_lease_endings(hub: &TestHub, created: &Task) -> Task {
     let id = created.id.to_string();
-    let (lease, run) = begin_task_run(&hub, &created).await;
-    write_progress(&hub, &lease, &run, &id).await;
+    let (lease, run) = begin_task_run(hub, created).await;
+    write_progress(hub, &lease, &run, &id).await;
     let submitted = call(
-        &hub,
+        hub,
         &lease,
         &run,
         "f1",
@@ -4314,7 +4317,7 @@ async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
     .unwrap();
     assert_eq!(submitted["submitted_for_review"], true, "{submitted}");
     hub.link.complete(&lease, run.run_id, None).await.unwrap();
-    let submitted = task(&hub, &id).await;
+    let submitted = task(hub, &id).await;
     assert_eq!(submitted.status, TaskStatus::InReview);
 
     // Each review run's lease ends before it finishes.
@@ -4326,7 +4329,7 @@ async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
             };
             *review
         } else {
-            begin_task_run(&hub, &created).await.1
+            begin_task_run(hub, created).await.1
         };
         assert!(review.review.is_some(), "ending {ending}");
         hub.clock.advance(PAST_LEASE);
@@ -4334,6 +4337,15 @@ async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
         // Repeated host losses back the lane off (#953): wait it out.
         hub.clock.advance(threadlane_store::HOST_LOSS_BACKOFF_MAX);
     }
+    submitted
+}
+
+#[tokio::test]
+async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
+    let (hub, created) = unattached_review_task().await;
+    let id = created.id.to_string();
+    let cap = threadlane_store::MAX_LEASE_ENDINGS;
+    let submitted = pause_review_after_lease_endings(&hub, &created).await;
 
     // The review stops retrying, keeps the submitted result, and says why once.
     let paused = task(&hub, &id).await;
@@ -4366,6 +4378,145 @@ async fn review_runs_whose_lease_keeps_ending_pause_the_review_for_the_owner() {
         .complete(&lease, review.run_id, None)
         .await
         .unwrap();
+}
+
+/// Begins a lead run after your message `key`, finishing any other run first.
+async fn lead_turn(hub: &TestHub, key: &str) -> (Lease, RunAssignment) {
+    hub.send(key, "Handle the new review comment").await;
+    loop {
+        let (lease, run) = begin(&*hub.link).await;
+        if run.lane_kind == LaneKind::Lead {
+            return (lease, run);
+        }
+        finish_run(hub, &lease, &run).await;
+    }
+}
+
+/// Whether `task`'s lane could run now.
+async fn ready(hub: &TestHub, task: &Task) -> bool {
+    hub.db
+        .ready_lanes(hub.clock.now())
+        .await
+        .unwrap()
+        .contains(&task.lane_id)
+}
+
+#[tokio::test]
+async fn the_lead_resumes_a_review_paused_after_lost_host_runs() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    // The pause is recorded as a stop of its own, not as yours (#1007).
+    assert!(hub.db.lane_stopped(created.lane_id).await.unwrap());
+    assert_eq!(
+        hub.db.last_stop_source(created.lane_id).await.unwrap(),
+        Some(threadlane_store::LEASE_PAUSE_STOP.to_owned())
+    );
+
+    let (lease, run) = lead_turn(&hub, "m-lead").await;
+    let resumed = call(
+        &hub,
+        &lease,
+        &run,
+        "resume",
+        threadlane_hub::STOP_TASK,
+        json!({ "task_ids": [created.id.to_string()], "resume": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed["changed"][0]["task_id"],
+        created.id.to_string(),
+        "{resumed}"
+    );
+    finish_run(&hub, &lease, &run).await;
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    let (lease, review) = begin_task_run(&hub, &created).await;
+    assert!(review.review.is_some());
+    hub.link
+        .complete(&lease, review.run_id, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_lead_wake_lifts_a_review_paused_after_lost_host_runs() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    assert!(!ready(&hub, &created).await);
+
+    let (lease, run) = lead_turn(&hub, "m-lead").await;
+    call(
+        &hub,
+        &lease,
+        &run,
+        "wake",
+        UPDATE_TASK,
+        json!({"task_id": created.id.to_string(), "wake": "Handle the new PR comment."}),
+    )
+    .await
+    .unwrap();
+    finish_run(&hub, &lease, &run).await;
+    assert!(!hub.db.lane_stopped(created.lane_id).await.unwrap());
+
+    let (lease, review) = begin_task_run(&hub, &created).await;
+    assert!(review.review.is_some());
+    hub.link
+        .complete(&lease, review.run_id, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_user_stop_over_a_lost_host_pause_stays_the_users_to_lift() {
+    let (hub, created) = unattached_review_task().await;
+    pause_review_after_lease_endings(&hub, &created).await;
+    // You press Stop on the paused task: the stop is now yours.
+    hub.db
+        .stop_lane(created.lane_id, "user-stop".into(), hub.clock.now())
+        .await
+        .unwrap();
+
+    let (lease, run) = lead_turn(&hub, "m-lead").await;
+    let resumed = call(
+        &hub,
+        &lease,
+        &run,
+        "resume",
+        threadlane_hub::STOP_TASK,
+        json!({ "task_ids": [created.id.to_string()], "resume": true }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        resumed["changed"].as_array().unwrap().is_empty(),
+        "{resumed}"
+    );
+    assert!(
+        resumed["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("user stopped it"),
+        "{resumed}"
+    );
+    // A wake does not lift your stop either.
+    call(
+        &hub,
+        &lease,
+        &run,
+        "wake",
+        UPDATE_TASK,
+        json!({"task_id": created.id.to_string(), "wake": "Handle the new PR comment."}),
+    )
+    .await
+    .unwrap();
+    finish_run(&hub, &lease, &run).await;
+    assert!(hub.db.lane_stopped(created.lane_id).await.unwrap());
+    assert_eq!(
+        hub.db.last_stop_source(created.lane_id).await.unwrap(),
+        Some("client_stop".to_owned())
+    );
+    assert!(!ready(&hub, &created).await);
 }
 
 #[tokio::test]
