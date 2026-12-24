@@ -12,17 +12,11 @@
 
 ### Build System
 
-* **deps:** bump googleapis/release-please-action from 5.0.2 to 5.0.4 ([2a8c03c](https://github.com/wheregmis/threadlane/commit/2a8c03c417fe88af9d85afae596c00ecf925c83c))
 * **deps:** bump googleapis/release-please-action from 5.0.2 to 5.0.4 ([8666413](https://github.com/wheregmis/threadlane/commit/866641317a3c8423cba99bb3bf3cc4f0fb181aec))
-* **deps:** bump hotpath from 0.33.3 to 0.34.0 ([79c9a90](https://github.com/wheregmis/threadlane/commit/79c9a903173f85837374197abe21b614c93c568e))
 * **deps:** bump hotpath from 0.33.3 to 0.34.0 ([5a1329c](https://github.com/wheregmis/threadlane/commit/5a1329c89629b794cefe73acdfaaec56bb79a77d))
-* **deps:** bump iroh from 1.6.0 to 1.7.0 ([08cac01](https://github.com/wheregmis/threadlane/commit/08cac0179e520b0775f321396dfb97e684597135))
 * **deps:** bump iroh from 1.6.0 to 1.7.0 ([e46b379](https://github.com/wheregmis/threadlane/commit/e46b379ebf75ae1559647c3cb91c5c3ceac77820))
-* **deps:** bump rusqlite from 0.43.0 to 0.44.0 ([61d902e](https://github.com/wheregmis/threadlane/commit/61d902ec85c75fa34e84295991f704f83d05828a))
 * **deps:** bump rusqlite from 0.43.0 to 0.44.0 ([88f52a6](https://github.com/wheregmis/threadlane/commit/88f52a673d93cc199149358ff0bc6e9100156846))
-* **deps:** bump tracing from 0.1.44 to 0.1.45 ([1ed86f5](https://github.com/wheregmis/threadlane/commit/1ed86f5a8ef3cfd3d27e076cdc73fa9839469569))
 * **deps:** bump tracing from 0.1.44 to 0.1.45 ([804b7ac](https://github.com/wheregmis/threadlane/commit/804b7ace17dbbc27f79f0fd99d6f165aacd90df0))
-* **deps:** bump tracing-subscriber from 0.3.23 to 0.3.24 ([ff26bdd](https://github.com/wheregmis/threadlane/commit/ff26bddf9b94e008103683994467d1c05dd1e409))
 * **deps:** bump tracing-subscriber from 0.3.23 to 0.3.24 ([7d3430d](https://github.com/wheregmis/threadlane/commit/7d3430d926ffa878bbd6ad8d6e9fb117708ab90d))
 
 ## [0.1.83](https://github.com/wheregmis/threadlane/compare/v0.1.82...v0.1.83) (2026-12-22)
