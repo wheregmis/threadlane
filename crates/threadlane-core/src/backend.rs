@@ -639,6 +639,25 @@ pub trait AgentBackend: Send + Sync + fmt::Debug {
     async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {
         Ok(Vec::new())
     }
+
+    /// The newest published version of this backend's CLI (T-0890).
+    /// `Ok(None)` when it is published nowhere this backend reads.
+    async fn latest_cli_version(&self) -> Result<Option<String>, BackendError> {
+        Ok(None)
+    }
+
+    /// Whether [`AgentBackend::update_cli`] can update this backend's CLI.
+    fn can_update_cli(&self) -> bool {
+        false
+    }
+
+    /// Runs the CLI's own update command. The hub calls it only when the
+    /// owner asked for the update.
+    async fn update_cli(&self) -> Result<(), BackendError> {
+        Err(BackendError::Failed(
+            "Threadlane cannot update this CLI; update it yourself".to_owned(),
+        ))
+    }
     /// Starts a new session or resumes `request.resume`.
     async fn run(&self, request: RunRequest) -> Result<Box<dyn BackendRun>, BackendError>;
     async fn ask(&self, request: AskRequest) -> Result<Json, BackendError>;

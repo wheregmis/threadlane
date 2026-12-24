@@ -93,7 +93,7 @@ impl Notifications {
     }
 }
 
-fn read(dir: &Path) -> Json {
+pub(crate) fn read(dir: &Path) -> Json {
     std::fs::read_to_string(dir.join(SETTINGS_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<Json>(&text).ok())
@@ -101,7 +101,7 @@ fn read(dir: &Path) -> Json {
         .unwrap_or_else(|| json!({}))
 }
 
-fn write(dir: &Path, saved: &Json) -> std::io::Result<()> {
+pub(crate) fn write(dir: &Path, saved: &Json) -> std::io::Result<()> {
     let path = dir.join(SETTINGS_FILE);
     let temp = dir.join(format!("{SETTINGS_FILE}.tmp"));
     std::fs::create_dir_all(dir)?;
@@ -144,6 +144,7 @@ impl AppState {
         self.last_targets =
             serde_json::from_value(saved["last_projects"].clone()).unwrap_or_default();
         self.models = serde_json::from_value(saved["models"].clone()).unwrap_or_default();
+        self.load_skipped_cli_versions(&saved);
         self.appearance = Appearance::from_saved(&saved);
         self.skip_send_hold = saved["hold_messages"].as_bool() == Some(false);
         self.selected_space = saved["selected_space"].as_str().map(str::to_owned);

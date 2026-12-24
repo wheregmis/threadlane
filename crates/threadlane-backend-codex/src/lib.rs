@@ -166,6 +166,31 @@ impl CodexBackend {
     }
 }
 
+/// The newest release of `package` in the npm registry, where this CLI is
+/// published (T-0890). The read blocks, so it runs off the async threads.
+async fn npm_latest(package: &'static str) -> Result<Option<String>, BackendError> {
+    use threadlane_core::cli_update::{LATEST_TIMEOUT, npm_latest_url, npm_latest_version};
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .timeout_global(Some(LATEST_TIMEOUT))
+            .build()
+            .into();
+        let body = agent
+            .get(&npm_latest_url(package))
+            .call()
+            .map_err(|error| BackendError::Failed(format!("npm registry: {error}")))?
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024)
+            .read_to_string()
+            .map_err(|error| BackendError::Failed(format!("npm registry: {error}")))?;
+        Ok(npm_latest_version(&body))
+    })
+    .await
+    .map_err(|error| BackendError::Failed(format!("npm registry: {error}")))?
+}
+
 #[async_trait]
 impl AgentBackend for CodexBackend {
     fn kind(&self) -> BackendKind {
@@ -191,6 +216,23 @@ impl AgentBackend for CodexBackend {
             .lock()
             .expect("refused imports lock poisoned")
             .clone()
+    }
+
+    async fn latest_cli_version(&self) -> Result<Option<String>, BackendError> {
+        npm_latest("@openai/codex").await
+    }
+
+    fn can_update_cli(&self) -> bool {
+        true
+    }
+
+    async fn update_cli(&self) -> Result<(), BackendError> {
+        let mut command = Command::new(&self.config.program);
+        command.arg("update");
+        if let Some(home) = &self.config.home {
+            command.env("CODEX_HOME", home);
+        }
+        threadlane_core::cli_update::run_update(command, "codex update").await
     }
 
     async fn probe(&self) -> Result<Probe, BackendError> {

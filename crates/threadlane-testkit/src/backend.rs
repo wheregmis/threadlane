@@ -220,6 +220,19 @@ struct State {
     models: Result<Vec<ModelChoice>, BackendError>,
     /// Waited on before [`AgentBackend::list_models`] answers, when set.
     models_barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// What [`AgentBackend::latest_cli_version`] answers.
+    cli_latest: Result<Option<String>, BackendError>,
+    /// How [`AgentBackend::update_cli`] goes; `None` cannot update.
+    cli_update: Option<CliUpdateScript>,
+    /// How many CLI updates were asked for.
+    cli_updates: usize,
+}
+
+/// How a scripted CLI update goes.
+#[derive(Debug, Clone)]
+struct CliUpdateScript {
+    outcome: Result<String, BackendError>,
+    gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl State {
@@ -281,6 +294,9 @@ impl ScriptedBackend {
                 imports_unsupported: None,
                 models: Ok(Vec::new()),
                 models_barrier: None,
+                cli_latest: Ok(None),
+                cli_update: None,
+                cli_updates: 0,
             })),
         }
     }
@@ -362,6 +378,28 @@ impl ScriptedBackend {
         self.state().imports_unsupported = reason;
     }
 
+    /// Replaces what [`AgentBackend::latest_cli_version`] answers.
+    pub fn set_cli_latest(&self, latest: Result<Option<String>, BackendError>) {
+        self.state().cli_latest = latest;
+    }
+
+    /// Lets [`AgentBackend::update_cli`] run: on `Ok(version)` the probe
+    /// reports that version afterwards. With `gate`, the update waits for a
+    /// notification before it finishes.
+    pub fn set_cli_update(
+        &self,
+        outcome: Result<String, BackendError>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    ) {
+        self.state().cli_update = Some(CliUpdateScript { outcome, gate });
+    }
+
+    /// How many CLI updates were asked for.
+    #[must_use]
+    pub fn cli_updates(&self) -> usize {
+        self.state().cli_updates
+    }
+
     /// Replaces what [`AgentBackend::probe`] reports.
     pub fn set_probe(&self, probe: Probe) {
         self.state().probe = probe;
@@ -426,6 +464,33 @@ impl AgentBackend for ScriptedBackend {
 
     async fn probe(&self) -> Result<Probe, BackendError> {
         Ok(self.state().probe.clone())
+    }
+
+    async fn latest_cli_version(&self) -> Result<Option<String>, BackendError> {
+        self.state().cli_latest.clone()
+    }
+
+    fn can_update_cli(&self) -> bool {
+        self.state().cli_update.is_some()
+    }
+
+    async fn update_cli(&self) -> Result<(), BackendError> {
+        let script = {
+            let mut state = self.state();
+            state.cli_updates += 1;
+            state.cli_update.clone()
+        };
+        let Some(script) = script else {
+            return Err(BackendError::Failed(
+                "scripted backend: no CLI update".into(),
+            ));
+        };
+        if let Some(gate) = script.gate {
+            gate.notified().await;
+        }
+        let version = script.outcome?;
+        self.state().probe.version = Some(version);
+        Ok(())
     }
 
     async fn list_models(&self) -> Result<Vec<ModelChoice>, BackendError> {

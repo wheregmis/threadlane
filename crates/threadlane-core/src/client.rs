@@ -238,6 +238,13 @@ pub enum OrgRequest {
     InstalledSkills,
     /// The models the hub's configured backends list, with their efforts.
     Models,
+    /// Each backend CLI on the hub's machine: its installed version and the
+    /// newest published one (T-0890). Older hubs reject it.
+    BackendCliVersions,
+    /// Runs one backend CLI's own update command in the background. The
+    /// hub never updates a CLI unless the owner asks with this; answers at
+    /// once, and [`OrgRequest::BackendCliVersions`] reports how it goes.
+    UpdateBackendCli { backend: BackendKind },
     /// The workers eligible for new tasks of a project, each with the skill
     /// names its backends last reported (#882). `None` means the General
     /// project. Older hubs reject it.
@@ -609,6 +616,9 @@ pub enum OrgReply {
     SkillPinChanged,
     SkillUpdate {
         update: Box<crate::skill_import::SkillUpdate>,
+    },
+    BackendCliVersions {
+        versions: Vec<crate::cli_update::CliVersion>,
     },
     Models {
         models: BTreeMap<BackendKind, Vec<crate::backend::ModelChoice>>,

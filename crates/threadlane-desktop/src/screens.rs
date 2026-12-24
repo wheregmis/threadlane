@@ -22,6 +22,8 @@ pub(crate) use home::Inbox;
 mod machines;
 mod new_project;
 mod project;
+#[cfg(test)]
+pub(crate) use project::lead_presence_ui_tests;
 pub(crate) mod references;
 mod routines;
 mod settings;

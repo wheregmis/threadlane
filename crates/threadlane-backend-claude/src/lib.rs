@@ -191,6 +191,31 @@ enum ProbeError {
     Io(std::io::Error),
 }
 
+/// The newest release of `package` in the npm registry, where this CLI is
+/// published (T-0890). The read blocks, so it runs off the async threads.
+async fn npm_latest(package: &'static str) -> Result<Option<String>, BackendError> {
+    use threadlane_core::cli_update::{LATEST_TIMEOUT, npm_latest_url, npm_latest_version};
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .timeout_global(Some(LATEST_TIMEOUT))
+            .build()
+            .into();
+        let body = agent
+            .get(&npm_latest_url(package))
+            .call()
+            .map_err(|error| BackendError::Failed(format!("npm registry: {error}")))?
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024)
+            .read_to_string()
+            .map_err(|error| BackendError::Failed(format!("npm registry: {error}")))?;
+        Ok(npm_latest_version(&body))
+    })
+    .await
+    .map_err(|error| BackendError::Failed(format!("npm registry: {error}")))?
+}
+
 #[async_trait]
 impl AgentBackend for ClaudeBackend {
     fn kind(&self) -> BackendKind {
@@ -227,6 +252,23 @@ impl AgentBackend for ClaudeBackend {
                  remove that line from its SKILL.md or unbind it"
                     .to_owned()
             })
+    }
+
+    async fn latest_cli_version(&self) -> Result<Option<String>, BackendError> {
+        npm_latest("@anthropic-ai/claude-code").await
+    }
+
+    fn can_update_cli(&self) -> bool {
+        true
+    }
+
+    async fn update_cli(&self) -> Result<(), BackendError> {
+        let mut command = Command::new(&self.config.program);
+        command.arg("update");
+        if let Some(dir) = &self.config.config_dir {
+            command.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        threadlane_core::cli_update::run_update(command, "claude update").await
     }
 
     async fn probe(&self) -> Result<Probe, BackendError> {
@@ -587,6 +629,20 @@ mod frontmatter_tests {
 
 #[cfg(test)]
 mod model_tests {
+    /// Reads the real npm registry; run by hand with `--ignored`.
+    #[tokio::test]
+    #[ignore = "reads the npm registry over the network"]
+    async fn the_newest_release_is_read_from_npm() {
+        let latest = super::npm_latest("@anthropic-ai/claude-code")
+            .await
+            .unwrap();
+        let latest = latest.expect("npm lists a version");
+        assert!(
+            threadlane_core::cli_update::is_newer_version("2.0.0", &latest),
+            "{latest}"
+        );
+    }
+
     #[test]
     fn initialize_models_keep_their_efforts_without_the_default_alias() {
         let models = super::models(

@@ -176,10 +176,25 @@ impl Desktop {
                     .map_err(|e| describe(&e));
                 (space, result)
             },
-            |this, (space, result), _| this.state.models_sync_finished(&space, result),
+            |this, (space, result), cx| {
+                this.state.models_sync_finished(&space, result);
+                if let Some(next) = this.state.take_queued_model_sync() {
+                    this.sync_models(next, cx);
+                }
+            },
             cx,
         );
         cx.notify();
+    }
+
+    /// Syncs `space`'s models now, or once the sync under way ends, so the
+    /// ask is never dropped: after a CLI update, new models must appear.
+    pub(crate) fn sync_models_soon(&mut self, space: String, cx: &mut Context<Self>) {
+        if self.state.models_syncing {
+            self.state.queue_model_sync(&space);
+        } else {
+            self.sync_models(space, cx);
+        }
     }
 
     pub(crate) fn load_agent_skills(
