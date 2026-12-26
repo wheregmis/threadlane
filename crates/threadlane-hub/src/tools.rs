@@ -401,6 +401,7 @@ impl HubTools {
             .map_err(tool_error)?
             .ok_or_else(|| ToolError::Failed(format!("agent {agent_id} not found")))?;
         let named = named_repositories(&self.db, context.project_id, object).await?;
+        let omitted = named.is_none();
         // A subtask inherits its parent's origin, and its repositories if it
         // names none; a lead's task comes from you if the run works on
         // something you asked for.
@@ -463,21 +464,9 @@ impl HubTools {
                 )
             }
         };
-        // #836: a task whose goal names a repository of the project but
-        // attaches none would start with no worktree; say how to attach it.
-        if accepted.is_none()
-            && repositories.is_empty()
-            && object.get("repositories").is_none_or(Json::is_null)
-            && !object.contains_key("pr_review")
-        {
-            let registered = self
-                .db
-                .repositories(context.project_id)
-                .await
-                .map_err(tool_error)?;
-            if let Some(refusal) = unattached_repository_refusal(&registered, &[title, goal]) {
-                return Err(invalid(&refusal));
-            }
+        if accepted.is_none() && omitted && repositories.is_empty() {
+            call.check_omitted_repositories(&self.db, context.project_id, parent_task_id.is_none())
+                .await?;
         }
         let (origin, created_by_call) = match accepted {
             Some(decision) => (
@@ -1412,14 +1401,38 @@ pub(crate) async fn bound_agent(
     )))
 }
 
-/// Why a `create_task` call that attaches no repository is refused (#836):
-/// `texts` name the forge `owner/name` of one of the project's `registered`
-/// repositories, so the task would start without a worktree of it. `None`
-/// when they name none.
-pub(crate) fn unattached_repository_refusal(
-    registered: &[Repository],
-    texts: &[&str],
-) -> Option<String> {
+impl TaskCall<'_> {
+    /// Leads must choose explicitly when the project has repositories (#1018).
+    /// For subtasks with nothing to inherit, only flag a named remote (#836).
+    pub(crate) async fn check_omitted_repositories(
+        &self,
+        db: &HubDb,
+        project: ProjectId,
+        lead: bool,
+    ) -> Result<(), ToolError> {
+        if self.object.contains_key("pr_review") {
+            return Ok(());
+        }
+        let registered = db.repositories(project).await.map_err(tool_error)?;
+        if registered.is_empty() {
+            return Ok(());
+        }
+        if let Some(reason) = unattached_repository_refusal(&registered, &[self.title, self.goal]) {
+            return Err(invalid(&reason));
+        }
+        if lead {
+            let names: Vec<_> = registered.iter().map(|repo| repo.name.as_str()).collect();
+            return Err(invalid(&format!(
+                "the task would start without a worktree. Pass repositories with the registered \
+                 names to work in ({}), or repositories: [] if the task needs no repository",
+                names.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn unattached_repository_refusal(registered: &[Repository], texts: &[&str]) -> Option<String> {
     let mut slugs: Vec<String> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
     for repository in registered {
@@ -1779,7 +1792,9 @@ fn core_task_definitions() -> Vec<ToolDefinition> {
                         "items": { "type": "string" },
                         "description": "The names of this project's repositories the task \
                                         works in; it gets its own worktree of each, on its own \
-                                        branch. A subtask defaults to its parent's."
+                                        branch. If the project has repositories, leads must name them \
+                                        or pass [] for work that needs none. PR reviews infer the \
+                                        repository. Subtasks inherit their parent's repositories by default."
                     },
                     "start_from": {
                         "type": "object",

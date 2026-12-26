@@ -257,6 +257,16 @@ async fn a_task_from_unrequested_work_follows_the_stricter_of_the_two_agents() {
 #[tokio::test]
 async fn a_proposal_names_no_agent_or_repository_it_cannot_have() {
     let hub = hub(Mode::Assisted, Mode::Assisted).await;
+    hub.db
+        .create_repository(&threadlane_core::model::NewRepository {
+            project_id: hub.general().await.id,
+            name: "app-main".into(),
+            remote_url: "/repos/app.git".into(),
+            default_branch: "main".into(),
+            protected_branches: Vec::new(),
+        })
+        .await
+        .unwrap();
     outside(&hub).await;
     let (lease, run) = begin(&*hub.link).await;
     for (id, arguments, why) in [
@@ -271,6 +281,7 @@ async fn a_proposal_names_no_agent_or_repository_it_cannot_have() {
             "no repository",
         ),
         ("c-3", json!({ "title": "x" }), "goal"),
+        ("c-4", fix_the_build(), "app-main"),
     ] {
         match call(&hub, &lease, &run, id, CREATE_TASK, &arguments).await {
             Err(ToolError::InvalidArguments(message)) => {
