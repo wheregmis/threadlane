@@ -77,6 +77,10 @@ pub(crate) async fn task(db: &HubDb, lane: &Lane, arguments: &Json) -> Result<Pr
         },
     };
     let repositories = named_repositories(db, lane.project_id, call.object).await?;
+    if lane.task_id.is_none() && repositories.is_none() {
+        call.check_omitted_repositories(db, lane.project_id, true)
+            .await?;
+    }
     let mut context = format!("{}\n\nFrom work you did not ask for.", call.goal);
     if let Some(Json::Array(names)) = call.object.get("repositories")
         && repositories.is_some_and(|ids| !ids.is_empty())

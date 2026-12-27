@@ -2693,16 +2693,11 @@ async fn the_lead_can_attach_repositories_and_wake_a_sleeping_task() {
         })
         .await
         .unwrap();
-    call(
-        &hub,
-        &lease,
-        &lead_run,
-        "create",
-        CREATE_TASK,
-        task_args("page", &[]),
-    )
-    .await
-    .unwrap();
+    let mut args = task_args("page", &[]);
+    args["repositories"] = json!([]);
+    call(&hub, &lease, &lead_run, "create", CREATE_TASK, args)
+        .await
+        .unwrap();
     finish_run(&hub, &lease, &lead_run).await;
 
     let (lease, run) = begin(&*hub.link).await;
@@ -2767,16 +2762,11 @@ async fn the_user_can_attach_a_repository_to_a_task_that_has_not_ended() {
         })
         .await
         .unwrap();
-    call(
-        &hub,
-        &lease,
-        &lead_run,
-        "create",
-        CREATE_TASK,
-        task_args("page", &[]),
-    )
-    .await
-    .unwrap();
+    let mut args = task_args("page", &[]);
+    args["repositories"] = json!([]);
+    call(&hub, &lease, &lead_run, "create", CREATE_TASK, args)
+        .await
+        .unwrap();
     finish_run(&hub, &lease, &lead_run).await;
     let (lease, run) = begin(&*hub.link).await;
     assert!(run.repositories.is_empty());
@@ -3060,16 +3050,11 @@ async fn an_attachment_during_review_applies_to_the_next_implementation_run() {
         })
         .await
         .unwrap();
-    call(
-        &hub,
-        &lead,
-        &run,
-        "create",
-        CREATE_TASK,
-        task_args("page", &[]),
-    )
-    .await
-    .unwrap();
+    let mut args = task_args("page", &[]);
+    args["repositories"] = json!([]);
+    call(&hub, &lead, &run, "create", CREATE_TASK, args)
+        .await
+        .unwrap();
     finish_run(&hub, &lead, &run).await;
 
     let (lease, implementation) = begin(&*hub.link).await;
@@ -3238,6 +3223,36 @@ async fn a_task_whose_target_repository_is_not_attached_is_blocked_and_does_not_
     );
 }
 
+#[tokio::test]
+async fn a_lead_must_choose_even_when_registrations_share_a_remote() {
+    let (hub, lease, run) = lead_run(2).await;
+    let project = hub.general().await;
+    for (name, remote) in [
+        ("widgets-main", "https://github.com/acme/widgets.git"),
+        ("widgets-stable", "git@github.com:acme/widgets.git"),
+    ] {
+        hub.db
+            .create_repository(&threadlane_core::model::NewRepository {
+                project_id: project.id,
+                name: name.into(),
+                remote_url: remote.into(),
+                default_branch: "main".into(),
+                protected_branches: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+    let args = task_args("Fix the build", &[]);
+    let refused = call(&hub, &lease, &run, "create", CREATE_TASK, args).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(reason))
+            if reason.contains("widgets-main") && reason.contains("widgets-stable")
+                && reason.contains("repositories: []")),
+        "{refused:?}"
+    );
+    assert!(tasks(&hub).await.is_empty());
+}
+
 /// #836: a task whose goal names a repository of its project but attaches
 /// none would start with no worktree, so `create_task` refuses it and says
 /// how to attach the repository; an explicit empty list still creates it.
@@ -3281,9 +3296,12 @@ async fn a_task_naming_a_registered_repository_it_does_not_attach_is_refused() {
     // A longer name that only starts with the slug is another repository.
     let mut other = task_args("Fix gadgets", &[]);
     other["goal"] = json!("Fix acme/widgets-legacy, which is not registered here.");
-    call(&hub, &lease, &run, "toolu_2", CREATE_TASK, other)
-        .await
-        .unwrap();
+    let refused = call(&hub, &lease, &run, "toolu_2", CREATE_TASK, other).await;
+    assert!(
+        matches!(&refused, Err(ToolError::InvalidArguments(reason))
+            if !reason.contains("acme/widgets") && reason.contains("widgets-main")),
+        "{refused:?}"
+    );
 
     let mut attached = args.clone();
     attached["repositories"] = json!(["widgets-main"]);
@@ -3296,9 +3314,9 @@ async fn a_task_naming_a_registered_repository_it_does_not_attach_is_refused() {
         .await
         .unwrap();
     let created = tasks(&hub).await;
-    assert_eq!(created.len(), 3, "{created:?}");
-    assert_eq!(task(&hub, "T-0002").await.repositories, vec![widgets.id]);
-    assert!(task(&hub, "T-0003").await.repositories.is_empty());
+    assert_eq!(created.len(), 2, "{created:?}");
+    assert_eq!(task(&hub, "T-0001").await.repositories, vec![widgets.id]);
+    assert!(task(&hub, "T-0002").await.repositories.is_empty());
 }
 
 #[tokio::test]
