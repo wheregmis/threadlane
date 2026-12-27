@@ -4,6 +4,13 @@
 
 <h1 align="center">Threadlane</h1>
 
+## Developing Threadlane in Blood
+
+Run `make run` with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) installed. Use `make test` for the Blood tests and `make build` for the native binary. See [the Blood app](blood/README.md) for setup and local data.
+
+The Blood app runs local tasks through Codex, Claude, OpenCode and Antigravity. The release instructions and distributed agent features below describe the Rust version during migration.
+
+
 <p align="center">
   <b>Your coding agents. Your machines. You approve what ships.</b><br>
   Run Claude Code, Codex, Antigravity and OpenCode as a team, on the Macs and Linux boxes you already own.

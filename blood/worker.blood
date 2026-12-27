@@ -1,0 +1,103 @@
+namespace threadlane
+
+@derive(std.Json) struct Ticket {
+    node: str
+    agent: u64
+    prompt: str
+    session: str = ""
+}
+
+fn backend(a: u64, prompt: str) -> std.sys.Command {
+    turn(Ticket { agent: a, prompt: prompt.clone(), node: "Local" })
+}
+
+fn turn(t: Ticket) -> std.sys.Command {
+    let resume = !t.session.is_empty()
+    let cmd = match t.agent {
+        0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"read-only\""]) }
+            else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", "read-only"]) }
+        1 => std.sys.argv_command(["claude", "--print", "--output-format", "json", "--tools", "Read,Grep,Glob"])
+        2 => std.sys.argv_command(["opencode", "run", "--format", "json"])
+        _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
+    }
+    if resume {
+        match t.agent {
+            0 => {}
+            1 => std.sys.arg(mut cmd, "--resume")
+            2 => std.sys.arg(mut cmd, "--session")
+            _ => std.sys.arg(mut cmd, "--conversation")
+        }
+        std.sys.arg(mut cmd, t.session)
+    }
+    if t.agent == 3 { std.sys.arg(mut cmd, "--print") }
+    else { std.sys.arg(mut cmd, "--") }
+    std.sys.arg(mut cmd, t.prompt)
+    move cmd
+}
+
+fn value(row: std.json.Cursor, key: str) -> str {
+    let field = row.field(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+fn unpack(mut reply: Reply, a: u64) {
+    let body = ""
+    for line in reply.output.lines() {
+        let bytes = std.bytes.of_str(line)
+        let row = std.json.Cursor.new(bytes.view_of())
+        let key = match a { 0 => "thread_id", 1 => "session_id", 2 => "sessionID", _ => "conversation_id" }
+        let id = value(row, key)
+        if !id.is_empty() && !id.starts_with("-") { reply.session = id.clone() }
+        let kind = value(row, "type")
+        if a == 0 && kind == "item.completed" {
+            let item = row.field("item") ?? continue
+            if value(item, "type") == "agent_message" { body.push(value(item, "text")) }
+        }
+        if a == 1 { body.push(value(row, "result")) }
+        if a == 2 && kind == "text" {
+            let part = row.field("part") ?? continue
+            body.push(value(part, "text"))
+        }
+        if a == 3 { body.push(value(row, "text")) }
+    }
+    if !body.is_empty() && reply.status == "Done" { reply.output = move body }
+}
+
+fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
+    let t = std.json.decode<Ticket>(raw) ?? return .None
+    if t.agent >= AGENTS.len() || t.session.starts_with("-") { return .None }
+    .Some(move t)
+}
+
+fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(t) = read_ticket(dir) else { return 2u8 }
+    if t.node != node { return 2u8 }
+    // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
+    std.sys.Fs.create_dir("$dir/claimed") ?? return 2u8
+    let cmd = turn(t)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 600000000000)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let reply = execute(cmd)
+    unpack(mut reply, t.agent)
+    if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
+}
+
+fn serve(node: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let pool = std.os.env("THREADLANE_POOL") ?? return 2u8
+    let cwd = std.os.env("THREADLANE_WORKSPACE") ?? "."
+    if !pool.starts_with("/") || node.is_empty() || node == "Local" { return 2u8 }
+    loop {
+        let entries = std.sys.Fs.list(pool) ?? return 2u8
+        for entry in entries {
+            if !entry.name.starts_with("job-") { continue }
+            let dir = "$pool/${entry.name}"
+            if std.sys.Fs.exists("$dir/claimed") ?? true { continue }
+            let .Some(t) = read_ticket(dir) else { continue }
+            if t.node == node { let _ = work(dir, node, cwd) }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}

@@ -1,0 +1,100 @@
+namespace threadlane
+
+enum Msg { Target(u64), Resume(u64), Follow(str), Answer(u64, u64, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, Decide(bool), List, Detail(str) }
+@derive(std.Json) struct Project {
+    draft: str = ""
+    task_draft: str = ""
+    messages: Vec<str> = []
+    tasks: Vec<str> = []
+    @std.Json(omit_empty) runs: Vec<Run> = []
+    decision: str = ""
+}
+struct State {
+    projects: Vec<Project> = [Project {}, Project {}, Project {}]
+    save_error: bool = false
+    project: u64 = 0
+    page: u64 = 2
+    list: bool = false
+    creating: bool = false
+    workspace: str = "."
+    pool: str = ""
+    nodes: Vec<str> = ["Local"]
+    target: u64 = 0
+    follow: str = ""
+    agent: u64 = 0
+    task: Option<u64> = .None
+    live: Vec<Live> = []
+    selected: str = ""
+}
+
+fn navigate(mut s: State, page: u64) {
+    s.page = page
+    s.creating = false
+    s.selected = ""
+    s.task = .None
+    s.follow = ""
+}
+
+fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    let i = s.project
+    match move msg {
+        .Target(n) => s.target = n
+        .Follow(value) => s.follow = move value
+        .Run | .Tick | .Answer(_, _, _) | .Resume(_) | .Refresh => {}
+        .Agent(a) => s.agent = a
+        .Task(k) => {
+            s.task = .Some(k)
+            s.selected = s.projects[i].tasks[k].clone()
+        }
+        .Go(page) => navigate(mut s, page)
+        .Pick(index) => {
+            s.project = index
+            navigate(mut s, 2)
+        }
+        .List => s.list = !s.list
+        .Detail(name) => s.selected = move name
+        .NewTask => {
+            s.selected = ""
+            s.task = .None
+    s.follow = ""
+            s.creating = !s.creating
+        }
+        .Edit(value) => {
+            if s.creating { s.projects[i].task_draft = move value }
+            else { s.projects[i].draft = move value }
+        }
+        .Submit => {
+            let value = if s.creating { s.projects[i].task_draft.trim() } else { s.projects[i].draft.trim() }
+            if !value.is_empty() {
+                if s.creating {
+                    s.projects[i].tasks.push(move value)
+                    s.projects[i].task_draft = ""
+                    navigate(mut s, 2)
+                } else {
+                    s.projects[i].messages.push(move value)
+                    s.projects[i].draft = ""
+                }
+            }
+        }
+        .Decide(ok) => s.projects[i].decision = if ok { "Approved by you" } else { "Declined by you" }
+    }
+}
+
+
+test "saved work restores across projects" {
+    let s = State {}
+    s.projects[0].tasks.push("Review export")
+    s.projects[1].messages.push("Ready")
+    s.projects[2].decision = "Declined by you"
+    let data = std.json.encode(s.projects)
+    let restored = std.json.decode<Vec<Project>>(data) ?? []
+    assert restored.len() == PROJECTS.len()
+    assert restored[0].tasks[0] == "Review export"
+    assert restored[1].messages[0] == "Ready"
+    assert restored[2].decision == "Declined by you"
+}
+
+fn save_projects(path: str, data: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(data).view_of()) ?? return false
+    true
+}

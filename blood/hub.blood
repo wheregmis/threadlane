@@ -1,0 +1,198 @@
+namespace threadlane
+const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
+
+@derive(std.Json) struct Run {
+    task: u64
+    agent: str
+    status: str
+    @std.Json(omit_empty) node: str = ""
+    @std.Json(omit_empty) session: str = ""
+    @std.Json(omit_empty) job: str = ""
+    @std.Json(omit_empty) prompt: str = ""
+    output: str = ""
+}
+
+struct Live {
+    project: u64
+    index: u64
+    dir: str
+    request: str = ""
+    question: str = ""
+    ticks: u64 = 0
+}
+
+fn start(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    submit_run(mut s, mut cmds, "")
+}
+
+fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let node = s.nodes[s.target]
+    if busy(s, node) { return }
+    let first = s.live.is_empty()
+    let .Some(k) = s.task else { return }
+    let i = s.project
+    let idx = s.projects[i].runs.len()
+    let prompt = if session.is_empty() { s.projects[i].tasks[k].clone() } else { s.follow.trim() }
+    if prompt.is_empty() { return }
+    let ticket = Ticket { agent: s.agent, prompt: prompt.clone(), session: session.clone(), node: node.clone() }
+    s.projects[i].runs.push(Run { task: k, agent: AGENTS[s.agent], status: "Dispatch failed", node: node.clone(), session: session.clone(), prompt: prompt.clone() })
+    if s.target != 0 {
+        let dir = std.test.TempDir.new_in(s.pool, "job-") ?? return
+        if !save_projects("${dir.path()}/ticket", std.json.encode(ticket)) {
+            dir.close_quiet()
+            return
+        }
+        let path = dir.keep()
+        s.projects[i].runs[idx].job = path.clone()
+        s.projects[i].runs[idx].status = "Queued"
+        s.live.push(Live { project: i, index: idx, dir: move path })
+        s.follow = ""
+        if first { cmds.after(std.time.millis(250), .Tick) }
+        return
+    }
+    let exe = std.sys.Process.self_path() ?? {
+        s.projects[i].runs[idx].status = "Cannot locate worker executable"
+        return
+    }
+    let cmd = std.sys.argv_command([exe.clone(), "--threadlane-worker"])
+    std.sys.in_dir(mut cmd, s.workspace)
+    s.projects[i].runs[idx].status = "Running"
+    let dir = std.test.TempDir.new() ?? {
+        s.projects[i].runs[idx].status = "Cannot create output directory"
+        return
+    }
+    let path = dir.path()
+    if !save_projects("$path/ticket", std.json.encode(ticket)) {
+        dir.close_quiet()
+        s.projects[i].runs[idx].status = "Cannot save ticket"
+        return
+    }
+    std.sys.arg(mut cmd, path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        detached: true, own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) ?? {
+        dir.close_quiet()
+        s.projects[i].runs[idx].status = "Launch failed. Check PATH and workspace."
+        return
+    }
+    let result = child.detach()
+    match move result {
+        .Ok(_) => s.live.push(Live { project: i, index: idx, dir: dir.keep() })
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            c.abort()
+            dir.close_quiet()
+            s.projects[i].runs[idx].status = "Cannot detach worker"
+            return
+        }
+    }
+    s.projects[i].runs[idx].job = path.clone()
+    s.follow = ""
+    if first { cmds.after(std.time.millis(250), .Tick) }
+}
+
+@derive(std.Json) struct Reply {
+    status: str
+    output: str
+    @std.Json(omit_empty) session: str = ""
+}
+
+fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
+    let result = std.sys.run_bytes(cmd, 65536) ?? return Reply {
+        status: "Launch failed", output: "Check that the agent CLI is installed and on PATH."
+    }
+    let status = match result.status {
+        .Code { code: n } => if n == 0 { "Done" } else { "Failed (exit $n)" }
+        _ => "Interrupted"
+    }
+    let out = std.bytes.to_str(result.stdout.view_of()) ?? "Invalid UTF-8 in agent output"
+    let err = std.bytes.to_str(result.stderr.view_of()) ?? "Invalid UTF-8 in diagnostics"
+    let body = if status == "Done" && !out.is_empty() { out.clone() } else { "$out\n$err" }
+    Reply { status: if result.timed_out { "Timed out" } else { move status },
+        output: if result.truncated { "$body\n[Output truncated]" } else { move body } }
+}
+
+fn latest(p: Project, k: u64) -> str {
+    for n in 0..p.runs.len() {
+        let run = p.runs[p.runs.len() - 1 - n]
+        if run.task == k { return run.status.clone() }
+    }
+    "Queued"
+}
+
+test "older project snapshots and duplicate task names" {
+    let raw = "{\"draft\":\"\",\"task_draft\":\"\",\"messages\":[],\"tasks\":[\"same\",\"same\"],\"decision\":\"\"}"
+    let p = std.json.decode<Project>(raw) ?? Project {}
+    assert p.tasks.len() == 2
+    p.runs.push(Run { task: 1, status: "Running", agent: "Claude" })
+    assert latest(p, 0) == "Queued"
+    assert latest(p, 1) == "Running"
+}
+
+test "prompts stay one literal argument" {
+    for a in 0..4u64 {
+        let prompt = "write 'hello' & echo $$HOME"
+        let cmd = backend(a, prompt)
+        assert cmd.args[cmd.args.len() - 1] == prompt
+    }
+}
+
+/// Run through the same dispatcher from a terminal, without changing desktop history.
+fn run_local(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if args.len() != 3 { return 2u8 }
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    s.workspace = std.os.env("THREADLANE_WORKSPACE") ?? "."
+    let found = false
+    for i in 0..AGENTS.len() {
+        if args[1] == AGENTS[i] {
+            s.agent = i
+            found = true
+        }
+    }
+    if !found || args[2].trim().is_empty() { return 2u8 }
+    s.projects[0].tasks.push(args[2].clone())
+    on(mut s, .Task(0), mut cmds)
+    start(mut s, mut cmds)
+    while !s.live.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(250))
+        poll(mut s, mut cmds)
+    }
+    let r = s.projects[0].runs[0]
+    std.sys.Stdio.write_out("${r.status}\n${r.output}\n") ?? return 2u8
+    if r.status == "Done" { 0u8 } else { 1u8 }
+}
+
+fn busy(s: State, node: str) -> bool {
+    for job in s.live {
+        if s.projects[job.project].runs[job.index].node == node { return true }
+    }
+    false
+}
+
+fn poll(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let jobs = std.mem.take(mut s.live)
+    for job in mut jobs {
+        let raw = std.sys.Fs.read_text("${job.dir}/result") ?? ""
+        let p = job.project
+        let j = job.index
+        if raw.is_empty() {
+            if std.sys.Fs.exists("${job.dir}/claimed") ?? false {
+                s.projects[p].runs[j].status = "Running"
+                job.ticks += 1
+            }
+            if job.ticks < 2520 {
+                s.live.push(job.clone())
+                continue
+            }
+        }
+        let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
+        s.projects[p].runs[j].status = reply.status.clone()
+        s.projects[p].runs[j].output = reply.output.clone()
+        if !reply.session.is_empty() { s.projects[p].runs[j].session = reply.session.clone() }
+        s.projects[p].runs[j].job = ""
+        if !raw.is_empty() { std.sys.Fs.remove_tree(job.dir) ?? continue }
+    }
+    if !s.live.is_empty() { cmds.after(std.time.millis(250), .Tick) }
+}
