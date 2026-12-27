@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Target(u64), Resume(u64), Follow(str), Answer(u64, u64, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, Decide(bool), List, Detail(str) }
+enum Msg { Auto, Target(u64), Resume(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, Decide(bool), List, Detail(str) }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -11,18 +11,22 @@ enum Msg { Target(u64), Resume(u64), Follow(str), Answer(u64, u64, bool), Refres
 }
 struct State {
     projects: Vec<Project> = [Project {}, Project {}, Project {}]
+    notice: str = ""
     save_error: bool = false
     project: u64 = 0
     page: u64 = 2
     list: bool = false
     creating: bool = false
     workspace: str = "."
+    reconnect: bool = false
+    desktop: bool = false
     pool: str = ""
     nodes: Vec<str> = ["Local"]
     target: u64 = 0
     follow: str = ""
     agent: u64 = 0
     task: Option<u64> = .None
+    finished: Vec<str> = []
     live: Vec<Live> = []
     selected: str = ""
 }
@@ -32,6 +36,7 @@ fn navigate(mut s: State, page: u64) {
     s.creating = false
     s.selected = ""
     s.task = .None
+    s.notice = ""
     s.follow = ""
 }
 
@@ -40,7 +45,7 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Run | .Tick | .Answer(_, _, _) | .Resume(_) | .Refresh => {}
+        .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Refresh => {}
         .Agent(a) => s.agent = a
         .Task(k) => {
             s.task = .Some(k)
@@ -56,7 +61,8 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .NewTask => {
             s.selected = ""
             s.task = .None
-    s.follow = ""
+            s.notice = ""
+            s.follow = ""
             s.creating = !s.creating
         }
         .Edit(value) => {

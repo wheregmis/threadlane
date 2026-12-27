@@ -1,0 +1,69 @@
+namespace threadlane
+
+// The worker owns the request directory. A decision belongs to exactly one turn or tool call.
+fn ask(dir: str, question: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tmp = std.test.TempDir.new_in(dir, "ask-") ?? return false
+    let path = tmp.path()
+    defer tmp.close_quiet()
+    if !save_projects("$path/question", question) { return false }
+    for _ in 0..1800u64 {
+        if std.sys.Fs.exists("$path/answer") ?? false {
+            return (std.sys.Fs.read_text("$path/answer") ?? "") == "allow"
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    false
+}
+
+fn pending(mut job: Live) needs { std.sys.Fs } {
+    job.request = ""
+    job.question = ""
+    let entries = std.sys.Fs.list(job.dir) ?? return
+    for entry in entries {
+        if !entry.name.starts_with(".ask-") { continue }
+        let path = "${job.dir}/${entry.name}"
+        if std.sys.Fs.exists("$path/answer") ?? true { continue }
+        let text = std.sys.Fs.read_text("$path/question") ?? continue
+        job.request = path.clone()
+        job.question = move text
+        return
+    }
+}
+
+fn decide(mut s: State, p: u64, j: u64, path: str, ok: bool) needs { std.sys.Fs } {
+    for job in mut s.live {
+        if job.project == p && job.index == j && !path.is_empty() && job.request == path {
+            if std.sys.Fs.exists("$path/answer") ?? true { return }
+            if !save_projects("$path/answer", if ok { "allow" } else { "deny" }) {
+                s.save_error = true
+                return
+            }
+            job.request = ""
+            job.question = ""
+            s.projects[p].runs[j].status = if ok { "Approved" } else { "Declining" }
+            return
+        }
+    }
+}
+
+fn claude_hook(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let raw = std.sys.Stdio.read_all_bytes(65536) ?? return 2u8
+    let data = raw.to_str() ?? return 2u8
+    let event = std.json.Cursor.new(raw.view_of())
+    if value(event, "hook_event_name") != "PreToolUse" { return 2u8 }
+    let tool = value(event, "tool_name")
+    let allowed = ask(dir, "Claude wants to use $tool\n$data")
+    let decision = if allowed { "allow" } else { "deny" }
+    std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\"}}\n") ?? return 2u8
+    0u8
+}
+
+fn quoted(value: str) -> str {
+    let safe = value.replace("'", "'\\''")
+    "'$safe'"
+}
+
+fn hook_settings(exe: str, dir: str) -> str {
+    let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
+    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\".*\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":480}]}]}}"
+}

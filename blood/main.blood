@@ -37,10 +37,10 @@ fn board(s: State, mut v: ui.View<Msg>) {
             if !s.list || i == 0 {
                 v.col(LANES[i], ui.Box { w: .Fill, h: .Fill, style: lane, gap: 10.0 }) { mut v =>
                     if !s.list { v.text("status", LANES[i], ui.StyleId.none()) }
-                    if s.list || i != 2 {
+                    {
                         for k in 0..p.tasks.len() {
                             let status = latest(p, k)
-                            let col = match status { "Running" => 1u64, "Done" => 3, _ => 0 }
+                            let col = match status { "Running" => 1u64, "Waiting on you" => 2, "Done" => 3, _ => 0 }
                             if !s.list && col != i { continue }
                             v.col("new$k", ui.Box { style: card, gap: 6.0 }) { mut v =>
                                 v.text("name", p.tasks[k], ui.StyleId.none())
@@ -70,6 +70,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--threadlane-worker" { return work(args[1], "Local", ".") }
+        if args.len() == 2 && args[0] == "--claude-hook" { return claude_hook(args[1]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if !args.is_empty() && args[0] == "--run-task" { return run_local(args) }
         let home = std.os.env("HOME") ?? return 2u8
@@ -81,20 +82,43 @@ pub fn main() -> u8 {
             if s.projects.len() != PROJECTS.len() { return 2u8 }
         }
         s.workspace = std.os.env("THREADLANE_WORKSPACE") ?? "."
-        for project in mut s.projects {
-            for run in mut project.runs {
-                if run.status == "Running" { run.status = "Disconnected" }
-            }
-        }
+        restore_jobs(mut s)
         ui.app.run("Threadlane", 1240.0, 760.0, move s, draw) { mut state, move msg, mut cmds =>
+            if state.reconnect {
+                state.reconnect = false
+                if !(msg is .Tick) { cmds.after(std.time.millis(1), .Tick) }
+            }
             let save = match msg {
+                .Auto => {
+                    state.notice = "No idle machine has this agent available."
+                    for i in 0..state.nodes.len() {
+                        if busy(state, state.nodes[i]) { continue }
+                        let ready = if i == 0 {
+                            std.sys.which(BINS[state.agent], .AllowScripts) is .Some(_)
+                        } else { available(state.pool, state.nodes[i], state.agent) }
+                        if ready {
+                            state.target = i
+                            state.notice = ""
+                            start(mut state, mut cmds)
+                            break
+                        }
+                    }
+                    true
+                }
+                .Answer(p, j, path, ok) => {
+                    decide(mut state, p, j, path, ok)
+                    true
+                }
+                .Resume(j) => {
+                    resume_run(mut state, j, mut cmds)
+                    true
+                }
                 .Run => {
                     start(mut state, mut cmds)
                     true
                 }
                 .Tick => {
                     poll(mut state, mut cmds)
-                    state.live.is_empty()
                 }
                 .Submit | .Decide(_) => true
                 _ => false
@@ -103,6 +127,7 @@ pub fn main() -> u8 {
             if save {
                 let data = std.json.encode(state.projects)
                 state.save_error = !save_projects(path, data)
+                if !state.save_error { cleanup(mut state) }
             }
         }
     }
@@ -131,7 +156,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 action(mut v, PAGES[i], s.page == i, .Go(i))
             }
             v.spacer("tail", .Fixed(1.0), .Fill)
-            action(mut v, "Machines  ·  1 running", s.page == 6, .Go(6))
+            action(mut v, "Machines  ·  ${s.nodes.len()}", s.page == 6, .Go(6))
         }
         v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(20.0) }) { mut v =>
             v.row("header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -141,7 +166,14 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 action(mut v, "+  New task…", true, .NewTask)
             }
             if s.save_error { v.text("error", "Could not save changes to disk.", heading) }
-            v.text("scope", "Local tasks    ·    One agent at a time    ·    Sample cards are read-only", muted)
+            for job in s.live {
+                if !job.request.is_empty() {
+                    action(mut v, "Approval needed  →  Inbox", true, .Go(0))
+                    break
+                }
+            }
+            if s.reconnect { action(mut v, "Refresh restored jobs", true, .Refresh) }
+            v.text("scope", "Local tasks    ·    One agent per machine    ·    Sample cards are read-only", muted)
             v.row("tabs", ui.Box { gap: 6.0 }) { mut v =>
                 for i in [1u64, 2, 4, 5, 7, 8] {
                     action(mut v, PAGES[i], s.page == i, .Go(i))
@@ -165,15 +197,23 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("task", s.selected, heading)
                 action(mut v, "← Back to tasks", true, .Go(2))
                 if s.task is .Some(k) {
-                    v.text("policy", "Uses local CLI permissions. OpenCode and Antigravity may edit this workspace.", muted)
-                    v.text("cwd", "Workspace    ·    ${s.workspace}", muted)
+                    v.text("policy", "Approve in Inbox before launch. OpenCode and Antigravity may edit this workspace.", muted)
+                    v.text("cwd", if s.target == 0 { "Workspace    ·    ${s.workspace}" } else { "Worker    ·    ${s.nodes[s.target]}    ·    Confirm checkout in Inbox" }, muted)
                     v.row("agents", ui.Box { gap: 6.0 }) { mut v =>
                         for a in 0..AGENTS.len() {
                             action(mut v, AGENTS[a], s.agent == a, .Agent(a))
                         }
-                        if s.live.is_empty() { action(mut v, "Run task", true, .Run) }
+                        if !busy(s, s.nodes[s.target]) { action(mut v, "Run task", true, .Run) }
                         else { v.text("busy", "Agent running…", muted) }
                     }
+                    v.row("targets", ui.Box { gap: 6.0 }) { mut v =>
+                        for n in 0..s.nodes.len() {
+                            action(mut v, s.nodes[n], s.target == n, .Target(n))
+                        }
+                    }
+                    if s.nodes.len() > 1 { action(mut v, "Run on first available machine", false, .Auto) }
+                    if !s.notice.is_empty() { v.text("notice", s.notice, muted) }
+                    v.field("follow", "Follow-up for a previous session…", s.follow, ui.FieldSpec { w: .Fill }) { move text => .Follow(move text) }
                     v.scroll("history", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                         for n in 0..p.runs.len() {
                             let j = p.runs.len() - 1 - n
@@ -181,6 +221,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                             if run.task == k {
                                 v.col("run$j", ui.Box { gap: 6.0, style: card }) { mut v =>
                                     v.text("status", "${run.agent}   ·   ${run.status}", heading)
+                                    v.text("where", run.node, muted)
+                                    if !run.prompt.is_empty() { v.text("prompt", run.prompt, muted) }
+                                    if !run.session.is_empty() {
+                                        if s.nodes.contains(run.node) && !busy(s, run.node) {
+                                            action(mut v, "Resume session", false, .Resume(j))
+                                        } else { v.text("offline", "Original worker unavailable or busy", muted) }
+                                    }
                                     let lines = output_lines(run.output)
                                     for l in 0..lines.len() {
                                         v.text("line$l", lines[l], ui.StyleId.none())
@@ -194,15 +241,33 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 board(s, mut v)
             } else if s.page == 0 {
                 v.text("inbox", "Inbox", heading)
-                v.text("filters", "Needs you      Activity       ·       Work", muted)
-                v.col("decision", ui.Box { style: card, gap: 12.0 }) { mut v =>
-                    v.text("id", "D-0031    ·    T-0415    ·    Backend Developer", muted)
-                    v.text("question", "Open a pull request for “${WORK[s.project]}”?", heading)
-                    v.text("diff", "7 files changed   +318  −24   ·   tests pass", muted)
-                    if p.decision.is_empty() {
-                        action(mut v, "Approve and open draft pull request", true, .Decide(true))
-                        action(mut v, "Decline", false, .Decide(false))
-                    } else { v.text("answer", p.decision, ui.StyleId.none()) }
+                v.scroll("requests", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    let count = 0u64
+                    for job in s.live {
+                        if job.request.is_empty() { continue }
+                        count += 1
+                        let i = job.project
+                        let j = job.index
+                        let run = s.projects[i].runs[j]
+                        v.col("request$i-$j", ui.Box { style: card, gap: 8.0 }) { mut v =>
+                            v.text("source", "${PROJECTS[i]}   ·   ${run.agent} on ${run.node}   ·   Task ${run.task + 1}", heading)
+                            let lines = output_lines(job.question)
+                            for n in 0..lines.len() { v.text("part$n", lines[n], ui.StyleId.none()) }
+                            v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+                                action(mut v, "Approve once", true, .Answer(i, j, job.request.clone(), true))
+                                action(mut v, "Decline", false, .Answer(i, j, job.request.clone(), false))
+                            }
+                        }
+                    }
+                    if count == 0 { v.text("none", "No pending approvals", muted) }
+                }
+            } else if s.page == 6 {
+                v.text("machines", "Machines", heading)
+                v.text("hint", "Select a worker for the next task. Resumed sessions stay on the original worker.", muted)
+                for i in 0..s.nodes.len() {
+                    let name = s.nodes[i]
+                    let label = if busy(s, name) { "$name   ·   Busy" } else { "$name   ·   Select for next task" }
+                    action(mut v, label, s.target == i, .Target(i))
                 }
             } else {
                 let rows = match s.page {
@@ -210,7 +275,6 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     4 => ["Lead     ·     Assisted", "Engineer     ·     Codex"]
                     5 => ["Review open pull requests     ·     Daily", "Dreaming     ·     Nightly"]
                     7 => ["Instructions     ·     12 notes", "Task progress     ·     48 files"]
-                    6 => ["macbook     ·     Running", "linux-box     ·     Offline"]
                     _ => ["Ceiling     ·     Autonomous", "Lead mode     ·     Assisted"]
                 }
                 v.text("section", PAGES[s.page], heading)
@@ -281,4 +345,18 @@ test "agent detail offers Run and keeps results tied to the original project" {
     assert s.task.is_none()
     assert s.live[0].project == 0
     assert latest(s.projects[0], 0) == "Running"
+}
+
+test "Inbox renders a live permission request from a different project" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State {}
+    s.projects[1].tasks.push("Review")
+    s.projects[1].runs.push(Run { task: 0, status: "Waiting on you", agent: "Claude", node: "mac" })
+    s.live.push(Live { project: 1, index: 0, dir: "/tmp/test", request: "/tmp/test/.ask-1", question: "Read notes?" })
+    navigate(mut s, 0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let buttons = ui.key("window").child("project").child("requests").child("request1-0").child("answer")
+    assert w.control(buttons.child("Approve once")).is_some()
+    assert w.control(buttons.child("Decline")).is_some()
 }
