@@ -254,9 +254,7 @@ async fn a_task_from_unrequested_work_follows_the_stricter_of_the_two_agents() {
     }
 }
 
-#[tokio::test]
-async fn a_proposal_names_no_agent_or_repository_it_cannot_have() {
-    let hub = hub(Mode::Assisted, Mode::Assisted).await;
+async fn register_app(hub: &TestHub) {
     hub.db
         .create_repository(&threadlane_core::model::NewRepository {
             project_id: hub.general().await.id,
@@ -267,6 +265,41 @@ async fn a_proposal_names_no_agent_or_repository_it_cannot_have() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn accepting_a_lead_proposal_rechecks_repositories_registered_since_proposal() {
+    let hub = hub(Mode::Assisted, Mode::OnRequest).await;
+    propose(&hub).await;
+    register_app(&hub).await;
+    assert!(answer(&hub, 1, "start", None).await);
+    let (lease, run) = begin(&*hub.link).await;
+    let Perform::Recorded { outcome } = hub
+        .link
+        .begin_perform(&lease, run.run_id, DecisionId(1))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a recorded refusal");
+    };
+    assert_eq!(outcome["performed"], false, "{outcome}");
+    assert!(
+        outcome["error"].as_str().unwrap().contains("app-main"),
+        "{outcome}"
+    );
+    assert!(
+        hub.db
+            .tasks(hub.general().await.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_proposal_names_no_agent_or_repository_it_cannot_have() {
+    let hub = hub(Mode::Assisted, Mode::Assisted).await;
+    register_app(&hub).await;
     outside(&hub).await;
     let (lease, run) = begin(&*hub.link).await;
     for (id, arguments, why) in [

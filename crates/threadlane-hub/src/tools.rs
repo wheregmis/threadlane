@@ -464,8 +464,10 @@ impl HubTools {
                 )
             }
         };
-        if accepted.is_none() && omitted && repositories.is_empty() {
-            call.check_omitted_repositories(&self.db, context.project_id, parent_task_id.is_none())
+        // A lead's project may have gained repositories while awaiting approval.
+        let lead = parent_task_id.is_none();
+        if omitted && repositories.is_empty() && (lead || accepted.is_none()) {
+            call.check_omitted_repositories(&self.db, context.project_id, lead)
                 .await?;
         }
         let (origin, created_by_call) = match accepted {
