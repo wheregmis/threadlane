@@ -180,6 +180,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 let _ = own_process("--clis", "")
             }
         }
+        .ReadAll => read_all(mut s)
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
@@ -340,6 +341,13 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             }
         }
         .Save(id) => { let _ = answer(mut db, id, PLAN_REQUEST, true, "later")? }
+        .StartOnly(id, only) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            let plan = std.json.decode<Plan>(s.projects[n].runs[j].plan) ?? return
+            s.view.notice = only_problem(plan, only)
+            if s.view.notice.is_empty() { let _ = answer(mut db, id, PLAN_REQUEST, true, "$ONLY${std.json.encode(only)}")? }
+        }
         .Never(id) => {
             let n = project_of(s, id) ?? return
             let j = run_in(s.projects[n], id) ?? return
@@ -412,7 +420,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let _ = sync(mut db, mut s)?
             return
         }
-        .Why(_) | .WhyText(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
+        .Why(_) | .WhyText(_) | .Include(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
         _ => {}
     }
     save_drafts(mut db, s.projects[i])?
@@ -422,6 +430,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
 /// Open the shared database, take in an earlier board, and load everything.
 fn open_board(cwd: str, mut s: State) -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     s.home = base_dir()
+    s.reads = stored_reads(s.home)
     if s.home.is_empty() { fail bsqlite.Error.Usage }
     s.links = links_dir()
     s.projects = []
@@ -768,7 +777,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
-            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
@@ -788,7 +797,12 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             state.now = unix_now()
+            // What was on screen when the person did something, and what is there now.
+            let theirs = !(msg is .Tick || msg is .Scan || msg is .Asked)
+            if theirs { read_shown(mut state) }
             on(mut state, move msg, mut cmds)
+            if theirs { read_shown(mut state) }
+            state.fresh = count_new(state)
             if late { state.view.notice = "This question was already answered, or it changed since that notification." }
             if state.view.offer.busy { state.view.offer = stored_offer(state.home) }
             if (state.view.page == .Machines || state.view.page == .Settings) && !state.view.scanning {

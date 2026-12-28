@@ -208,6 +208,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         keys.projects[1].tasks = [Task { id: 12, text: "Rotate the signing keys" }]
         keys.projects[1].runs = [Run { id: 40, task: 0, agent: "OpenCode", node: "Local", status: "Done", output: "**Rotated** both keys. The old ones stop working on Friday." }]
         navigate(mut keys, .Home)
+        keys.reads = Reads { all: 1000000 - 8000, known: true }
+        keys.fresh = count_new(keys)
         shot(mut keys, dir, "home", 1240.0, 760.0)
         shot(mut keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)
@@ -228,6 +230,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.live[2].request = PLAN_REQUEST
         shot(mut g, dir, "plan", 1240.0, 760.0)
         shot(mut g, dir, "plan-small", 860.0, 560.0)
+        on(mut g, .Include(2), mut cmds)
+        shot(mut g, dir, "plan-part", 1240.0, 760.0)
         g.live[2].request = move was_path
         let wanted = Plan { github: [Deed { act: "pull_request", title: "Add a CSV export to the audit log", text: "Streams the log from /audit/export.\n\nTested with an empty log and with commas in values." }, Deed { act: "comment", number: 41, text: "The export is ready for a first look." }, Deed { act: "merge", number: 40, method: "squash" }] }
         let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
@@ -241,7 +245,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "github-task", 1240.0, 760.0)
         let _ = g.projects[0].runs.pop()?
         navigate(mut g, .Inbox)
-        let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"] }
+        let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"], pick: 1, why: "The page already hides internal IDs, so nothing new becomes visible." }
         let at = g.live[2].index
         let kept = (g.live[2].clone(), g.projects[g.live[2].project].runs[at].clone())
         let (was, before) = kept

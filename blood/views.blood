@@ -518,7 +518,13 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         // The rows below already show an agent's choices.
         let offered = choices(run)
         let shown = !offered.is_empty() && lines.len() == offered.len() + 1
-        if lines.len() > 1 && !shown {
+        // A plan with several tasks has a row for each, to tick only some.
+        let (steps, rest) = plan_rows(if job.request == PLAN_REQUEST { job.question.clone() } else { "" })
+        let cleared = cleared_of(s, job)
+        if steps.len() > 1 {
+            v.col("steps", ui.Box { gap: 6.0 }) { mut v => for n in 0..steps.len() { step_row(mut v, steps[n], n + 1, !cleared.contains(n + 1)) } }
+            for n in 0..rest.len() { para(mut v, "rest$n", if rest[n].is_empty() { " " } else { rest[n].clone() }, face(mut v, 12.0, ui.FACE_MONO, SOFT)) }
+        } else if lines.len() > 1 && !shown {
             // Approving runs exactly this text, so show all of it unformatted.
             let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
             v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
@@ -527,7 +533,9 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             }
         }
         if job.request == ASK_REQUEST {
-            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, .Reply(run.id, offered[n].clone())) } }
+            let (pick, why) = recommended(run)
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
+            if pick > 0 { hint(mut v, "Another choice is saved in Notes, so later agents know.") }
             if many == 0 { return }
             if writing {
                 let box = framed(mut v, 8.0)
@@ -547,10 +555,10 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             return
         }
         v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(run.id, job.request.clone(), true))
+            if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", if cleared.is_empty() { "Approve once" } else { "Approve ${steps.len() - cleared.len()} of ${steps.len()}" }, .Primary, yes.clone()) }
             button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, job.request.clone(), false))
             button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
-            if job.request == PLAN_REQUEST && run.plan.contains("\"title\"") {
+            if job.request == PLAN_REQUEST && cleared.is_empty() && run.plan.contains("\"title\"") {
                 push(mut v)
                 button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
                 button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))
@@ -577,11 +585,27 @@ fn ask_title(line: str) -> str {
     line.replace(" on Local in ", " in ").replace(" in a worktree of ", " in its own copy of ")
 }
 
-/// One of an agent's choices, over the full width because it can be long.
-priv fn answer_row(mut v: ui.View<Msg>, label: str, number: u64, move msg: Msg) {
+/// One task of a plan with everything its approval covers. Pressing it ticks or clears it.
+priv fn step_row(mut v: ui.View<Msg>, lines: Vec<str>, number: u64, ticked: bool) {
+    let st = ui.Style { bg: .Some(rgb(v, if ticked { RAISED } else { CARD })), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) }
+    press(mut v, "step$number", lines[0], if ticked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { gap: 10.0 }, st, .Include(number)) { mut v =>
+        icon(mut v, "tick", if ticked { "checkmark.square.fill" } else { "square" }, 13.0, if ticked { BLOOD } else { FAINT })
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            para(mut v, "title", lines[0], face(mut v, 13.0, ui.FACE_MEDIUM, if ticked { INK } else { MUTED }))
+            for n in 1..lines.len() { para(mut v, "part$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, muted(mut v)) }
+        }
+    }
+}
+
+/// One of an agent's choices, over the full width because it can be long. The one it would take says why.
+priv fn answer_row(mut v: ui.View<Msg>, label: str, number: u64, best: bool, why: str, move msg: Msg) {
     let st = ui.Style { bg: .Some(rgb(v, RAISED)), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) }
-    press(mut v, "choice-$label", label, 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
-        para(mut v, "label", label, face(mut v, 13.0, ui.FACE_MEDIUM, INK))
+    press(mut v, "choice-$label", if best { "$label, recommended${if why.is_empty() { "" } else { ": $why" }}" } else { label.clone() }, 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            para(mut v, "label", label, face(mut v, 13.0, ui.FACE_MEDIUM, INK))
+            if !why.is_empty() { para(mut v, "why", why, muted(mut v)) }
+        }
+        if best { v.text("best", "Recommended", face(mut v, 12.0, ui.FACE_MEDIUM, GREEN)) }
         if number > 0 { v.text("key", "$number", face(mut v, 12.0, ui.FACE_MONO, FAINT)) }
     }
 }

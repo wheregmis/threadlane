@@ -705,6 +705,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if !valid_model(model) { return problem("$model is not a model name.") }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
     let later = verb == "approve" && args[args.len() - 1] == "--later"
+    let only = if verb == "approve" { flag(mut args, "--only") } else { "" }
     if always || later { let _ = args.pop() ?? "" }
     let n = args.len()
     let usage = usage_of(verb)
@@ -818,7 +819,13 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         if verb == "approve" || verb == "decline" {
             if r.request == ASK_REQUEST { return problem("T-${p.tasks[k].id} asks for an answer in words: threadlane reply T-${p.tasks[k].id} TEXT") }
             if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.tasks[k].id}.") }
-            if !answer(mut db, r.id, r.request, verb == "approve", if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.tasks[k].id} has no open question.") }
+            let part: Vec<u64> = []
+            if !only.is_empty() {
+                for n in only.split(",") { part.push(std.json.decode<u64>(n.trim()) ?? 0) }
+                let wrong = if r.request == PLAN_REQUEST { only_problem(std.json.decode<Plan>(r.plan) ?? Plan {}, part) } else { "T-${p.tasks[k].id} does not suggest any tasks." }
+                if !wrong.is_empty() { return problem(wrong) }
+            }
+            if !answer(mut db, r.id, r.request, verb == "approve", if !part.is_empty() { "$ONLY${std.json.encode(part)}" } else if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.tasks[k].id} has no open question.") }
             let _ = ensure_hub(s.home)
             if always { add_rule(mut db, p.id, r.question)? }
             say(if verb == "approve" { "Approved." } else { "Declined." })
