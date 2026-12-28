@@ -237,7 +237,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             let guest = guest_of(s, r.node) > 0
             let night = !r.publish && is_dream(s, p.ids[r.task])
-            if night { prompt = dream_prompt(mut db, s, p, p.ids[r.task])? }
+            if night { prompt = dream_prompt(mut db, s, p, p.ids[r.task], r.id)? }
             if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
             let shelf: Vec<Paper> = if r.publish || guest { [] } else { pages_for(mut db, p.id)? }
             if !r.publish && !guest {

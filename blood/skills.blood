@@ -373,7 +373,15 @@ priv fn offer_card(s: State, mut v: ui.View<Msg>) {
                     }
                     button(mut v, "read", "", if s.skill_open == "new ${k.name}" { "Close" } else { "Read files" }, .Secondary, .OpenSkill("new ${k.name}"))
                 }
-                if s.skill_open == "new ${k.name}" { for n in 0..k.files.len() { v.text("file$n", k.files[n].path, small); prose(mut v, "text$n", if k.files[n].path.ends_with(".md") { k.files[n].text.clone() } else { "```\n${k.files[n].text}\n```" }, text_room(mut v, 780.0, 30.0)) } }
+                if s.skill_open == "new ${k.name}" {
+                    // Exactly as it is: drawn as Markdown, a comment that the agent reads would not show.
+                    let mono = face(mut v, 12.0, ui.FACE_MONO, CODE_INK)
+                    for n in 0..k.files.len() {
+                        v.text("file$n", k.files[n].path, title)
+                        let lines = std.text.lines(k.files[n].text)
+                        for m in 0..lines.len() { para(mut v, "line$n-$m", if lines[m].trim().is_empty() { " " } else { lines[m].clone() }, mono) }
+                    }
+                }
             }
         }
         if !o.left.is_empty() { para(mut v, "left", "Left out: ${std.text.join(o.left, "; ")}", small) }
