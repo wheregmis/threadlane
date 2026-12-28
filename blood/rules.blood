@@ -61,6 +61,27 @@ fn set_mode(mut db: bsqlite.Database, project: u64, mode: u64) needs { std.sys.F
     let _ = run_sql(mut db, "UPDATE projects SET mode = ? WHERE id = ?", [num(mode), num(project)])?
 }
 
+/// Give a CLI or a team member work in this project again, or no more. What it is doing now goes on. Returns why not, or empty.
+fn switch_agent(mut db: bsqlite.Database, s: State, p: Project, name: str, on: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let real = full_name(name)
+    if find_member(s.team, name) is .Some(m) { real = m.name.clone() }
+    let left: Vec<str> = []
+    // The list in memory may be older than a change made elsewhere.
+    let saved = std.json.decode<Vec<str>>(text_at(read_sql(mut db, "SELECT off FROM projects WHERE id = ?", [num(p.id)])?, 0, 0)) ?? []
+    for other in saved { if other != real { left.push(other.clone()) } }
+    if !on {
+        if agent_index(real) >= AGENTS.len() && find_member(s.team, real) is .None { return "There is no agent or team member $name." }
+        left.push(real)
+    }
+    let _ = run_sql(mut db, "UPDATE projects SET off = ? WHERE id = ?", [txt(std.json.encode(left)), num(p.id)])?
+    ""
+}
+
+/// Who of a run's role and CLI is switched off in this project, or empty.
+fn switched_off(p: Project, agent: str, role: str) -> str {
+    if !role.is_empty() && p.off.contains(role) { role.clone() } else if p.off.contains(agent) { agent.clone() } else { "" }
+}
+
 fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let changed = false
     let rows = db.query("SELECT id, project, text FROM rules ORDER BY id")?
@@ -70,16 +91,17 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
         s.rules = move found
         changed = true
     }
-    let modes = db.query("SELECT id, mode, base, paused, name, gone, others FROM projects")?
+    let modes = db.query("SELECT id, mode, base, paused, name, gone, others, off FROM projects")?
     for i in 0..modes.len() {
         for p in mut s.projects {
-            if p.id != num_at(modes, i, 0) || (p.mode == num_at(modes, i, 1) && p.base == text_at(modes, i, 2) && p.paused == (num_at(modes, i, 3) == 1) && p.name == text_at(modes, i, 4) && p.gone_as == num_at(modes, i, 5) && std.json.encode(p.others) == text_at(modes, i, 6)) { continue }
+            if p.id != num_at(modes, i, 0) || (p.mode == num_at(modes, i, 1) && p.base == text_at(modes, i, 2) && p.paused == (num_at(modes, i, 3) == 1) && p.name == text_at(modes, i, 4) && p.gone_as == num_at(modes, i, 5) && std.json.encode(p.others) == text_at(modes, i, 6) && std.json.encode(p.off) == text_at(modes, i, 7)) { continue }
             p.mode = num_at(modes, i, 1)
             p.base = text_at(modes, i, 2)
             p.paused = num_at(modes, i, 3) == 1
             p.name = text_at(modes, i, 4)
             p.gone_as = num_at(modes, i, 5)
             p.others = std.json.decode<Vec<str>>(text_at(modes, i, 6)) ?? []
+            p.off = std.json.decode<Vec<str>>(text_at(modes, i, 7)) ?? []
             changed = true
         }
     }
@@ -148,6 +170,21 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         if !any { para(mut v, "none", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) }
+        v.spacer("space2", .Fixed(1.0), .Fixed(8.0))
+        let title2 = strong(mut v)
+        v.text("who", "Who works here", title2)
+        para(mut v, "whom", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.", quiet)
+        let all: Vec<str> = []
+        for a in AGENTS { all.push(a.clone()) }
+        for m in s.team { all.push(m.name.clone()) }
+        for first in 0..all.len() {
+            if first % 4 != 0 { continue }
+            v.row("who$first", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                for n in first..first + 4 {
+                    if n < all.len() { pill(mut v, "${short_label(all[n], 20)}${if p.off.contains(all[n]) { ": off" } else { "" }}", !p.off.contains(all[n]), .Switch(all[n].clone())) }
+                }
+            }
+        }
         if !s.decided.is_empty() {
             v.spacer("space3", .Fixed(1.0), .Fixed(8.0))
             let title = strong(mut v)

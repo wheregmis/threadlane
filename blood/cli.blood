@@ -67,6 +67,7 @@ const HELP: str = "Threadlane
   threadlane search WORDS                    Find words in tasks, messages and results
   threadlane project [name NAME]             List the projects, or rename this one. NAME can be folder
   threadlane project with FOLDER | without NAME   Let its tasks also work in another repository, or stop that
+  threadlane project off AGENT | on AGENT    Give a CLI or a team member no new work in this project, or work again
   threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
   threadlane tidy DAYS | never               Archive tasks this long after they are done
   threadlane machines [forget NAME]          List machines, or remove one
@@ -633,7 +634,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     }
     if verb == "project" {
         if n == 1 {
-            for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
+            for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}${if p.off.is_empty() { "" } else { "  off: ${std.text.join(p.off, ", ")}" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
             return 0u8
         }
         if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
@@ -641,6 +642,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let wrong = if n == 3 && args[1] == "name" { rename_project(mut db, p.id, if args[2] == "folder" { "" } else { args[2] })? }
             else if n == 3 && args[1] == "with" { link_folder(mut db, p, if args[2].starts_with("/") { args[2].clone() } else { std.path.normalize("$cwd/${args[2]}") })? }
             else if n == 3 && args[1] == "without" { unlink_folder(mut db, s, p, args[2])? }
+            else if n == 3 && (args[1] == "off" || args[1] == "on") { switch_agent(mut db, s, p, args[2], args[1] == "on")? }
             else if n == 2 && args[1] == "archive" { put_project(mut db, p, ARCHIVED)? }
             else if n == 2 && args[1] == "restore" { put_project(mut db, p, 0)? }
             else if n == 2 && args[1] == "delete" { put_project(mut db, p, DELETED)? }

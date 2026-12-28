@@ -156,6 +156,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
     if s.projects[i].gone_as > 0 { return Choice { reason: "This project is archived" } }
     if s.projects[i].paused { return Choice { reason: "This project is paused" } }
+    let off = switched_off(s.projects[i], r.agent, r.role)
+    if !off.is_empty() && !r.publish { return Choice { reason: "$off is switched off in this project" } }
     if r.due > unix_now().to_u64() { return Choice { reason: r.waiting.clone() } }
     if !r.publish && !s.projects[i].turns.contains(r.task) {
         let names = unmet(s.projects[i], r.task)
@@ -234,8 +236,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
                 let installed: Vec<str> = []
-                for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
-                for m in s.team { if installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
+                for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
+                for m in s.team { if !p.off.contains(m.name) && installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
             let guest = guest_of(s, r.node) > 0

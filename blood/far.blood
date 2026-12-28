@@ -404,7 +404,7 @@ priv fn stays_with_window(msg: Msg) -> bool {
 
 priv fn shared_wish(msg: Msg) -> bool {
     match msg {
-        .Run | .Auto | .Resume(_) | .TakeBack(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Period(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Forget(_) | .Always(_, _, _) | .Reply(_, _, _) | .Submit | .OpenFolder => true
+        .Run | .Auto | .Resume(_) | .TakeBack(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Period(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Switch(_) | .Forget(_) | .Always(_, _, _) | .Reply(_, _, _) | .Submit | .OpenFolder => true
         _ => false
     }
 }
