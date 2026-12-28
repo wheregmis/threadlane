@@ -53,7 +53,16 @@ answer replaces them. `threadlane show T-1` prints the same.
 
 ## The Mac app and notifications
 
-`scripts/bundle-blood.sh` builds `blood/Threadlane.app` for macOS 15 or later.
+`scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
+Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
+to the Rust app, and links the terminal command as `threadlane-blood` in
+`~/.local/bin`. **Machines** in the app, or `threadlane update`, looks for a new
+version and installs it. An update must carry the project's signature. The hub
+restarts with it, and running agents continue.
+
+To publish one, raise the version in `package.blood` and `updates.blood`, merge
+it, and run the **Blood** workflow on `main`.
+
 Opened from the Finder, it starts on the project you added last, or asks for a
 folder, and takes the PATH of your login shell so that it finds your agents.
 
@@ -68,8 +77,10 @@ folder or started with `make run`; the Dock count still works there.
 ## Choose a model
 
 Runs use the default model of the agent's CLI. To pick another, open **Default
-model** on the task page, in Chat or in Routines, or add `--model` in the
-terminal. Put an effort level after `#`:
+model** on the task page, in Chat, in Routines or in Team. Type to search, move with
+the arrow keys and press Enter. A model with effort levels has a second list for them.
+In the terminal, add `--model` and put the effort after `#`. `#high` alone keeps the
+default model:
 
 ```sh
 ./blood/threadlane models codex
@@ -93,7 +104,7 @@ the CLI's own message.
 
 ## Give agents a role
 
-**Team** holds agents with a role: a name, instructions, a CLI and a model. Pick one
+**Team** holds agents with a role: a name, instructions, a CLI, a model and an effort. Pick one
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
@@ -106,7 +117,7 @@ limit instead, because only its own CLI knows the conversation.
 The team is the same for every project. In the terminal:
 
 ```sh
-threadlane team add Reviewer claude "Look for bugs. Change nothing." --model opus --backup codex
+threadlane team add Reviewer claude "Look for bugs. Change nothing." --model opus#high --backup codex
 threadlane run T-1 reviewer
 ```
 
