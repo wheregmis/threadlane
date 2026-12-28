@@ -172,7 +172,7 @@ priv fn verdict_mark(words: str) -> (str, u32) {
 priv fn mode_effects(m: u64, lead: bool, plans: bool, paused: bool) -> Vec<(str, str, bool)> {
     let eligible = m == 3 && !paused
     [
-        ("Start the tasks you ask for", if m == 0 { "Each one waits in Inbox. Chat starts at once, except with Antigravity." } else { "Follow-ups and messages too. Team and machine limits apply." }, m > 0 && !paused)
+        ("Start the tasks you ask for", if paused { "This project is paused." } else if m == 0 { "Each one waits in Inbox. Chat starts at once, except with Antigravity." } else { "Follow-ups and messages too. Team and machine limits apply." }, m > 0 && !paused)
         ("Claude reads files and runs commands", if m < 2 { "It asks each time, except for what you always allow below." } else { "Within the machine's file and network limits. A new site may still ask. Use this only for projects you trust." }, m >= 2)
         ("Start work from Chat", if paused { "This project is paused." } else if m < 3 || !lead { "The lead's plans wait in Inbox." } else { "Up to 12 eligible tasks from your message to the lead. Team, machine and worker limits apply." }, eligible && lead)
         ("Start more work from a goal", if paused { "This project is paused." } else if m < 3 || !plans { "Goal plans wait in Inbox." } else { "Up to 12 eligible tasks from a new goal. Team, machine and worker limits apply." }, eligible && plans)
@@ -213,14 +213,16 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
             let box = framed(mut v, 4.0)
             v.col("effects", ui.Box { style: box }) { mut v =>
-                let all = mode_effects(now, auto_enabled(s, p.id, "lead"), auto_enabled(s, p.id, "plans"), p.paused || p.gone_as > 0)
+                let paused = p.paused || p.gone_as > 0
+                let can_lead = auto_enabled(s, p.id, "lead") && lead_of(s, p) is .Some(m) && mode_for(s.team, p, m.name) == 3 && switched_off(p, m.agent, m.name).is_empty()
+                let all = mode_effects(now, can_lead, auto_enabled(s, p.id, "plans"), paused)
                 for n in 0..all.len() {
                     let (name, note, free) = all[n]
                     if n > 0 { rule(mut v, "line$n") }
                     option(mut v, "effect$n", name, note) { mut v =>
                         v.row("answer", ui.Box { w: .Fixed(92.0), align: .Center, gap: 6.0 }) { mut v =>
                             icon(mut v, "icon", if free { "checkmark.circle.fill" } else { "questionmark.circle.fill" }, 12.0, if free { GREEN } else { AMBER })
-                            v.text("words", if free { "May start" } else { "Asks you" }, face(mut v, 13.0, ui.FACE_MEDIUM, SOFT))
+                            v.text("words", if paused && (n == 0 || n == 2 || n == 3) { "Paused" } else if free { "May proceed" } else { "Asks you" }, face(mut v, 13.0, ui.FACE_MEDIUM, SOFT))
                         }
                     }
                 }
