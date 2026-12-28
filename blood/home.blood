@@ -122,11 +122,24 @@ priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, st
     }
 }
 
-/// How long ago something ended, or nothing when that is not known.
+/// How long ago something ended, or nothing when that is not known. Its spaces do not break, so it stays on one line.
 fn ago(now: i64, at: u64) -> str {
     if at == 0 || now == 0 { return "" }
     let gone = now - at.to_i64()
-    if gone < 60 { "just now" } else if gone < 3600 { "${gone / 60} min ago" } else if gone < 86400 { "${gone / 3600} h ago" } else if gone < 172800 { "yesterday" } else { "${gone / 86400} days ago" }
+    if gone < 60 { "just now" } else if gone < 3600 { "${gone / 60} min ago" } else if gone < 86400 { "${gone / 3600} h ago" } else if gone < 172800 { "yesterday" } else { "${gone / 86400} days ago" }
+}
+
+test "Chat opens with whoever the conversation was with" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    s.projects = [Project { tasks: [Task { text: "a", kind: CHAT }, Task { text: "b" }], runs: [Run { task: 0, agent: "Claude", status: DONE }, Run { task: 1, agent: "OpenCode", status: DONE }] }]
+    on(mut s, .Go(.Chat), mut cmds)
+    assert chosen(s) == "Claude"
+    // Someone who has started to write has chosen already.
+    on(mut s, .Agent(0), mut cmds)
+    s.projects[0].draft = "Hi"
+    on(mut s, .Go(.Chat), mut cmds)
+    assert chosen(s) == "Codex"
 }
 
 test "Home lists the latest end of each task, newest first, and leaves out what still runs" {
@@ -135,6 +148,6 @@ test "Home lists the latest end of each task, newest first, and leaves out what 
         Project { tasks: [Task { text: "c" }], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
     assert ended(s, 12) == [(1u64, 0u64), (0u64, 1u64)] && ended(s, 1).len() == 1
-    assert ago(0, 5).is_empty() && ago(100, 0).is_empty() && ago(100, 160) == "just now" && ago(7300, 100) == "2 h ago" && ago(90000, 1) == "yesterday"
+    assert ago(0, 5).is_empty() && ago(100, 0).is_empty() && ago(100, 160) == "just now" && ago(7300, 100) == "2 h ago" && ago(90000, 1) == "yesterday"
     assert plain_line("\n## **Done** with `x`, see [this](https://a.b)") == "Done with x, see this (a.b)"
 }

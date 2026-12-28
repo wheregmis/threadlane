@@ -92,7 +92,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     .Inbox => inbox(s, mut v)
                     .Chat => transcript(s, mut v)
                     .Tasks => if s.task is .Some(k) { task_page(s, k, mut v) } else { board(s, mut v) }
-                    .History => history(s.projects[s.project], mut v)
+                    .History => history(s, mut v)
                     .Machines => machines(s, mut v)
                     .Routines => routines(s, mut v)
                     .Team => team_page(s, mut v)
@@ -121,7 +121,6 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home))
         nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.adding && !s.view.creating, .Go(.Inbox))
         nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.adding && !s.view.creating, .Go(.Team))
-        nav(mut v, "Machines", "desktopcomputer", "Machines", 0, s.nodes.any(|n| busy(s, n)), s.view.page == .Machines && !s.view.adding && !s.view.creating, .Go(.Machines))
         nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
         nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
         space_list(s, mut v)
@@ -148,6 +147,23 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             if !old.is_empty() {
                 nav(mut v, "archived", if s.view.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
                 if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page) && !s.view.adding, .Pick(i)) } }
+            }
+        }
+        let busy_nodes = 0u64
+        for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
+        let here = s.view.page == .Machines && !s.view.adding && !s.view.creating
+        let foot = ui.Style {
+            bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, CARD) }), hover_bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, HOVER) })
+            border_w: 1.0, border: .Some(rgb(v, LINE))
+            radius: 9.0, pad: ui.Insets.xy(10.0, 8.0)
+        }
+        press(mut v, "Machines", "Machines", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 10.0 }, foot, .Go(.Machines)) { mut v =>
+            icon(mut v, "icon", "desktopcomputer", 14.0, if here { BLOOD } else { MUTED })
+            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                let name = strong(mut v)
+                let quiet = meta(mut v)
+                v.text("name", "Machines", name)
+                v.text("state", if busy_nodes > 0 { "$busy_nodes of ${s.nodes.len()} running" } else if s.nodes.len() == 1 { "1 computer" } else { "${s.nodes.len()} computers" }, quiet)
             }
         }
     }

@@ -288,10 +288,8 @@ test "keys open the palette, run its rows and answer only the question on screen
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
         assert s.view.ask == "8-b"
         // A note can be typed right after its button.
-        press_on(mut s, mut scene, mut sh, .Move { x: 0.0, y: 0.0 })
-        let (x, y) = find_label(scene, "Say why", 760.0) ?? { assert false; return }
-        press_on(mut s, mut scene, mut sh, .Down { x, y })
-        press_on(mut s, mut scene, mut sh, .Up { x, y })
+        let card = ui.key("window").child("middle").child("project").child("requests").child("request0-1")
+        press_on(mut s, mut scene, mut sh, .Activate { id: card.child("answer").child("why").child("action") })
         press_on(mut s, mut scene, mut sh, .Commit { text: "Not now" })
         assert s.view.why_for == "8-b" && s.view.why == "Not now"
         // Its answer arrived from elsewhere. The other question opens, and a key pressed now does nothing.

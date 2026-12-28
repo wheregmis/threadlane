@@ -11,7 +11,7 @@ priv fn look(h: Hand, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.Wi
 }
 
 /// The middle of the control with this label, the last one in the window if several share it.
-fn find_label(scene: ui.Scene<Msg>, label: str, high: f32) -> Option<(f32, f32)> {
+priv fn find_label(scene: ui.Scene<Msg>, label: str, high: f32) -> Option<(f32, f32)> {
     let nodes: Vec<ui.engine.A11yNode> = []
     let gone: Vec<u64> = []
     let bytes: Vec<u8> = []
