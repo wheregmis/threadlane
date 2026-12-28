@@ -21,7 +21,7 @@ case "$app" in *.app) ;; *) echo "OUT must end in .app" >&2; exit 2 ;; esac
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp blood/threadlane "$app/Contents/MacOS/threadlane"
-cp crates/threadlane-desktop/resources/Threadlane.icns "$app/Contents/Resources/"
+cp blood/Threadlane.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update Threadlane from a GitHub release.
-#   curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/old/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- 0.1.55      # a specific version
 # Env: THREADLANE_BIN_DIR (default ~/.local/bin), THREADLANE_APP_DIR (macOS, default ~/Applications).
 # On macOS the bin folder is listed in ~/Library/Application Support/Threadlane/cli-dirs for the app.

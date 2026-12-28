@@ -1,0 +1,46 @@
+<p align="center">
+  <img src="blood/icon.png" width="72" alt="">
+</p>
+
+<h1 align="center">Threadlane</h1>
+
+<p align="center">
+  <b>Your coding agents. Your machines. You approve what ships.</b><br>
+  Run Codex, Claude Code, OpenCode and Antigravity as a team, on the Macs and Linux boxes you already own.
+</p>
+
+Threadlane is a desktop app and a terminal command, written in [Blood](https://github.com/anomalyco/blood). You talk to a project's agents in plain words. They propose tasks, and each task runs in its own Git worktree with the agent CLIs and logins you already have. Questions and approvals wait for you in the Inbox.
+
+This version is a beta.
+
+## Install
+
+For Macs with Apple silicon and macOS 15 or later, and for Linux with glibc 2.38 or later on x86_64 or arm64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/blood/install.sh | sh
+```
+
+This installs **Threadlane Blood** and the `threadlane-blood` command. Update it later in **Settings**, or with `threadlane-blood update`. You also need at least one agent CLI (`codex`, `claude`, `opencode2` or `agy`), installed and signed in.
+
+[The guide](blood/README.md) covers [what Linux needs](blood/README.md#install-update-and-notifications), [running tasks](blood/README.md#run-and-resume-a-task), [approvals](blood/README.md#decide-what-needs-your-approval) and [other machines over SSH](blood/README.md#run-over-ssh).
+
+## Develop
+
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), then run these from this folder:
+
+```sh
+make run     # build and start the app
+make check   # type check and lint
+make test
+```
+
+`scripts/bundle-blood.sh` builds the Mac app. [How to publish a release](blood/README.md#install-update-and-notifications).
+
+## The Rust version
+
+Threadlane was first written in Rust. That code is in [`old/`](old/README.md) and is no longer developed. Its last release is [v0.1.84](https://github.com/wheregmis/threadlane/releases/tag/v0.1.84).
+
+## License
+
+[MIT](LICENSE)

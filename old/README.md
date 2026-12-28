@@ -4,12 +4,7 @@
 
 <h1 align="center">Threadlane</h1>
 
-## Developing Threadlane in Blood
-
-Run `make run` with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) installed. Use `make test` for the Blood tests and `make build` for the native binary. See [the Blood app](blood/README.md) for setup and local data.
-
-The Blood desktop dispatches tasks over SSH, resumes native agent sessions and routes approvals to the Inbox. [Set up a remote machine without a shared folder](blood/README.md#run-over-ssh). See [worker setup and permission coverage](blood/README.md). The release instructions and network relay below describe the Rust version during migration.
-
+This is the Rust version of Threadlane. It is no longer developed, and v0.1.84 is its last release. Threadlane is now [written in Blood](../README.md). Its CI and release workflows are removed, so what this page says about them no longer applies. Commands below run from this folder.
 
 <p align="center">
   <b>Your coding agents. Your machines. You approve what ships.</b><br>
@@ -78,7 +73,7 @@ You message a project's **lead** agent in plain words. A **hub** queues the work
 macOS (Apple Silicon) and Linux (x86_64, aarch64):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/old/install.sh | sh
 ```
 
 This installs `threadlane` (and `threadlane-hub`, kept for older scripts) to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). Run the same command again to update to the latest release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
