@@ -301,7 +301,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .DropDraft => drop_draft(mut s)
         .Dream(on) => {
             if !model_ready(mut s) { return }
-            s.view.notice = set_dream(mut db, s, Routine { project: s.projects[i].id, rule: "", agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, on)?
+            let inherited = find_member(s.team, s.view.role) is .Some(m) && m.agent == AGENTS[s.view.agent] && m.model == picked(s)
+            s.view.notice = set_dream(mut db, s, Routine { project: s.projects[i].id, rule: "", agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if inherited { "" } else { picked(s) }, node: s.nodes[s.target].clone() }, on)?
         }
         .LookUp(from) => {
             if from.trim().is_empty() || s.view.offer.busy { return }
