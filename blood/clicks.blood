@@ -156,6 +156,10 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Always allow this command here")
     assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "", "Claude wants to run a command\nnpm test")
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start what I ask for")
+    // Wider letters, as on Linux, push the list under the edge of the smallest window.
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 150.0 })
     assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.rules.is_empty()
     // Notes: write one, remove it, bring it back.
     assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
