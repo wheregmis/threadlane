@@ -107,7 +107,18 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
         waiting_pictures(s, text_room(mut v, CHAT_WIDE, 20.0), mut v)
+        // Keep the editable line in view even when a paste spans many screens.
+        let (start, end) = chat_line(p.draft, chat_field(s, p.draft).selection.caret)
+        let line = body(mut v)
+        if start > 0 {
+            let (prev, _) = chat_line(p.draft, start - 1)
+            v.text_box("previous", p.draft[prev..start - 1], .Fill, .Fixed(20.0), line)
+        }
         talk(s, mut v, "chat-entry", CHAT_BOX, if asked { "Answer ${chosen(s)}…" } else { "Message ${chosen(s)}…" }, p.draft, .Submit) { move value => .Edit(move value) }
+        if end < p.draft.len() {
+            let (_, next) = chat_line(p.draft, end + 1)
+            v.text_box("next", p.draft[end + 1..next], .Fill, .Fixed(20.0), line)
+        }
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
             model_menu(s, mut v)

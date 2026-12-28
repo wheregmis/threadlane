@@ -171,10 +171,27 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && h.s.task is .None
     // Chat.
     assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "To") && tap(mut h, mut db, mut scene, mut sh, "Codex")
-    assert write(mut h, mut db, mut scene, mut sh, "Message Codex…", "Explain this") && tap(mut h, mut db, mut scene, mut sh, "Send")
+    assert write(mut h, mut db, mut scene, mut sh, "Message Codex…", "Explain")
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+    handle(mut h, mut db)
+    assert h.s.projects[0].draft == "Explain\n"
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Commit { text: "this" })
+    handle(mut h, mut db)
+    assert h.s.projects[0].draft == "Explain\nthis"
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Char { ch: 118 }, mods: CMD })
+    assert h.sent.len() == 1 && h.sent[0] is .ChatPaste
+    handle(mut h, mut db)
+    insert_chat(mut h.s, " https://example.org\r\nplease", mut ui.Cmds.new<Msg>())
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Enter, mods: ui.Mods {} })
+    handle(mut h, mut db)
+    assert h.s.projects[0].runs[5].prompt == "Explain\nthis https://example.org\nplease"
     assert h.s.projects[0].runs[5].agent == "Codex" && h.s.projects[0].draft.is_empty()
     // Nobody has read it, so it can come back.
-    assert tap(mut h, mut db, mut scene, mut sh, "Take back") && h.s.projects[0].draft == "Explain this" && !tap(mut h, mut db, mut scene, mut sh, "Take back")
+    assert tap(mut h, mut db, mut scene, mut sh, "Take back") && h.s.projects[0].draft == "Explain\nthis https://example.org\nplease" && !tap(mut h, mut db, mut scene, mut sh, "Take back")
     assert away(h.s.projects[0], h.s.projects[0].tasks.len() - 1) == DELETED
     h.s.projects[0].draft = ""
     // A routine: add, run, pause, resume, remove.
