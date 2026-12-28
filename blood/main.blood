@@ -14,6 +14,7 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 1 && args[0] == "--models" { return save_models() }
         if !args.is_empty() { return command(args) }
         desktop()
     }

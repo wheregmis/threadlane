@@ -8,6 +8,7 @@ namespace threadlane
     review: bool = false
     @std.Json(omit_empty) tree: str = ""
     publish: bool = false
+    @std.Json(omit_empty) model: str = ""
     // Worktrees of the tasks this one builds on.
     @std.Json(omit_empty) bases: Vec<str> = []
 }
@@ -22,7 +23,7 @@ fn turn(t: Ticket, settings: str, cwd: str) -> std.sys.Command {
     let cmd = match t.agent {
         0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
-        1 => std.sys.argv_command(["claude", "--print", "--output-format", "json", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
+        1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
         2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
@@ -35,6 +36,7 @@ fn turn(t: Ticket, settings: str, cwd: str) -> std.sys.Command {
         let deny = denied("\"command(", ")\"")
         for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
     }
+    for a in model_args(t.agent, t.model) { std.sys.arg(mut cmd, a) }
     if !settings.is_empty() {
         std.sys.arg(mut cmd, "--settings")
         std.sys.arg(mut cmd, settings)
@@ -85,7 +87,7 @@ fn unpack(mut reply: Reply, a: u64) {
                 body.push(value(item, "text"))
             }
         }
-        if a == 1 { body.push(value(row, "result")) }
+        if a == 1 && kind == "result" { body.push(value(row, "result")) }
         if a == 2 && kind == "text" {
             let part = row.field("part") ?? continue
             body.push(value(part, "text"))
@@ -102,7 +104,7 @@ fn unpack(mut reply: Reply, a: u64) {
 fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
-    if t.agent >= AGENTS.len() || t.session.starts_with("-") || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     .Some(move t)
 }
@@ -120,7 +122,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
     let question = if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
-        else { "$mode ${AGENTS[t.agent]} on $node in $place?\n${t.prompt}" }
+        else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${t.prompt}" }
     if (t.review || t.publish) && !ask(dir, question, 86400) {
         let halted = std.sys.Fs.exists("$dir/stop") ?? false
         let denied = Reply { status: if halted { "Stopped" } else { "Declined" }, output: if halted { "Stopped before launch." } else { "Denied or expired before launch." } }
@@ -156,7 +158,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     } else { "" }
     let cmd = turn(t, settings, place)
     std.sys.in_dir(mut cmd, place)
-    let reply = supervise(cmd, dir, 7200000000000)
+    let reply = supervise(cmd, dir, t.agent, 7200000000000)
     unpack(mut reply, t.agent)
     if !t.session.is_empty() && !reply.session.is_empty() && t.session != reply.session {
         reply.status = "Session changed"
@@ -245,7 +247,7 @@ test "a process tree is found in any order and leaves others out" {
 }
 
 /// Run an agent until it ends, its time is up, or someone stops it. Ending it ends what it started too.
-fn supervise(cmd: std.sys.Command, dir: str, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) ?? return Reply { status: "Launch failed", output: NO_LAUNCH.clone() }
     let out = std.bytes.Bytes.new()
@@ -254,6 +256,10 @@ fn supervise(cmd: std.sys.Command, dir: str, limit: u64) -> Reply needs { std.sy
     let open = true
     let ended = false
     let status = ""
+    let trail: Vec<str> = []
+    let read = 0u64
+    let shown = ""
+    let last = 0u64
     while status.is_empty() {
         if std.sys.Fs.exists("$dir/stop") ?? false { status = "Stopped" }
         else if std.sys.Clock.now() > until { status = "Timed out" }
@@ -271,6 +277,11 @@ fn supervise(cmd: std.sys.Command, dir: str, limit: u64) -> Reply needs { std.sy
             status = exit_words(x)
             ended = true
         }
+        if std.sys.Clock.now() - last < 1000000000 { continue }
+        last = std.sys.Clock.now()
+        read = follow(out, read, agent, mut trail)
+        let now = trail_text(trail)
+        if now != shown && save_projects("$dir/progress", now) { shown = move now }
     }
     for _ in 0..64u64 {
         let more = child.read_stdout_within(mut out, 0) ?? 0
@@ -288,7 +299,7 @@ fn supervise(cmd: std.sys.Command, dir: str, limit: u64) -> Reply needs { std.sy
 
 test "ending an agent also ends a command in its own process group" {
     provide { std.sys.Host } {
-        let r = supervise(std.sys.argv_command(["/bin/sh", "-c", "set -m; /bin/sleep 41 & echo $$!; wait"]), "/nonexistent", 1000000000)
+        let r = supervise(std.sys.argv_command(["/bin/sh", "-c", "set -m; /bin/sleep 41 & echo $$!; wait"]), "/nonexistent", 0, 1000000000)
         assert r.status == "Timed out"
         let alive = true
         // The system may take a moment to clear it away.
@@ -335,7 +346,7 @@ test "resume flags keep session and follow-up in separate arguments" {
 test "native event streams return the session and final text" {
     let events = [
         "{\"thread_id\":\"x\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}",
-        "{\"session_id\":\"x\",\"result\":\"ok\"}",
+        "{\"session_id\":\"x\",\"type\":\"result\",\"result\":\"ok\"}",
         "{\"sessionID\":\"x\",\"type\":\"text\",\"part\":{\"text\":\"ok\"}}",
         "{\"event\":\"result\",\"conversation_id\":\"x\",\"result\":{\"response\":\"ok\"}}",
     ]

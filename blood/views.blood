@@ -146,6 +146,7 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], "", s.agent == a, .Agent(a)) }
     }
+    model_menu(s, mut v)
     v.col("targets", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Machine", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
@@ -153,6 +154,30 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
             let name = s.nodes[n]
             choice(mut v, name, if n == 0 { "This computer" } else { name.clone() },
                 if busy(s, name) { "Busy" } else { "" }, s.target == n, .Target(n))
+        }
+    }
+}
+
+/// The model for the next run. Closed, it is one line.
+fn model_menu(s: State, mut v: ui.View<Msg>) {
+    v.col("model", ui.Box { gap: 4.0 }) { mut v =>
+        let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER)), radius: 7.0, pad: ui.Insets.xy(8.0, 0.0) }
+        let now = if picked(s).is_empty() { "Default model" } else { picked(s) }
+        press(mut v, "open", "Model, $now", 0u8, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }, st, .ModelMenu) { mut v =>
+            icon(mut v, "icon", "cpu", 12.0, MUTED)
+            let ink = face(mut v, 12.0, ui.FACE_MEDIUM, MUTED)
+            v.text("label", short_label(now, 30), ink)
+            icon(mut v, "arrow", if s.choosing { "chevron.up" } else { "chevron.down" }, 9.0, FAINT)
+        }
+        if !s.choosing { return }
+        entry(mut v, "name", "Type to search", s.picks[s.agent]) { move text => .ModelText(move text) }
+        let rows = suggestions(s)
+        for n in 0..rows.len() {
+            choice(mut v, "pick$n", if rows[n].is_empty() { "Default model" } else { short_label(rows[n], 26) }, "", rows[n] == picked(s), .ModelPick(rows[n].clone()))
+        }
+        if s.agent >= s.catalog.len() || s.catalog[s.agent].is_empty() {
+            let quiet = meta(mut v)
+            para(mut v, "none", "No list from this CLI yet. You can type a model's name.", quiet)
         }
     }
 }
@@ -226,9 +251,12 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
         }
         let side = framed(mut v, 14.0)
-        v.col("options", ui.Box { w: .Fixed(236.0), gap: 16.0, style: side }) { mut v =>
-            pickers(s, mut v)
-            if !p.turns.contains(k) && !lead { order(s, k, mut v) }
+        v.col("options", ui.Box { w: .Fixed(236.0), h: .Fill, gap: 16.0, style: side }) { mut v =>
+            // The choices scroll, so the button below them is always in reach.
+            v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
+                pickers(s, mut v)
+                if !p.turns.contains(k) && !lead { order(s, k, mut v) }
+            }
             if running {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                     ui.kit.spinner(mut v, "spin", 12.0, rgb(BLUE))
@@ -257,6 +285,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let quiet = meta(mut v)
             v.text("agent", if run.publish { "Draft pull request" } else { run.agent.clone() }, name)
             if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${run.node}", quiet) }
+            if !run.model.is_empty() { v.text("model", run.model, quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(j)) }
             chip(mut v, "status", run.status)
@@ -328,6 +357,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     push(mut v)
                     button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
                 }
+                model_menu(s, mut v)
             }
             if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
             if p.turns.is_empty() && p.messages.is_empty() {
@@ -429,6 +459,7 @@ fn routines(s: State, mut v: ui.View<Msg>) {
             push(mut v)
             button(mut v, "Add routine", "plus", "Add", .Primary, .AddRoutine)
         }
+        model_menu(s, mut v)
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     let any = false
@@ -447,7 +478,8 @@ fn routines(s: State, mut v: ui.View<Msg>) {
                     let name = strong(mut v)
                     let quiet = muted(mut v)
                     para(mut v, "title", headline(p.tasks[k], 90), name)
-                    let where = if r.node == "Local" { r.agent.clone() } else { "${r.agent} on ${r.node}" }
+                    let who = agent_words(r.agent, r.model)
+                    let where = if r.node == "Local" { who.clone() } else { "$who on ${r.node}" }
                     para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
                 }
                 chip(mut v, "state", state(p, k))
@@ -495,7 +527,7 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             let quiet = meta(mut v)
             para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet)
-            button(mut v, "Plan", "", "Plan with ${AGENTS[s.agent]}", .Secondary, .Plan)
+            button(mut v, "Plan", "", "Plan with ${agent_words(AGENTS[s.agent], picked(s))}", .Secondary, .Plan)
             button(mut v, "Create", "", "Create task", .Primary, .Submit)
         }
     }

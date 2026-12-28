@@ -9,13 +9,20 @@ fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool
     true
 }
 
+fn model_ready(mut s: State) -> bool {
+    if valid_model(picked(s)) { return true }
+    s.notice = "A model is one name, such as gpt-6 or gpt-6#high. Leave it empty for the default."
+    false
+}
+
 /// Queue the open task in its own worktree. An empty node lets the hub pick the machine.
 fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(k) = s.task else { return }
     let i = s.project
     // A lead reads the checkout and never edits it.
     let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
-    let run = Run { task: k, agent: AGENTS[s.agent], status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree }
+    if !model_ready(mut s) { return }
+    let run = Run { task: k, agent: AGENTS[s.agent], model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree }
     let _ = queue(mut db, mut s, i, k, run)?
 }
 
@@ -28,7 +35,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         s.notice = "Enter a follow-up before resuming."
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
     if queue(mut db, mut s, i, r.task, run)? { s.follow = "" }
 }
 
@@ -49,7 +56,8 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
         s.notice = "Enter a message."
         return
     }
-    let run = Run { task: 0, agent: AGENTS[s.agent], status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone() }
+    if !model_ready(mut s) { return }
+    let run = Run { task: 0, agent: AGENTS[s.agent], model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone() }
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
@@ -99,6 +107,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 s.notice = "Describe what you want to achieve."
                 return
             }
+            if !model_ready(mut s) { return }
             let _ = add_task(mut db, s.projects[i].id, goal, GOAL, [])?
             s.projects[i].task_draft = ""
             let _ = sync(mut db, mut s)?
@@ -108,8 +117,10 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.selected = s.projects[i].tasks[k].clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
+        .ModelMenu => s.catalog = stored_models(s.home)
         .AddRoutine => {
-            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], node: s.nodes[s.target].clone() }, s.routine_text)?
+            if !model_ready(mut s) { return }
+            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], model: picked(s), node: s.nodes[s.target].clone() }, s.routine_text)?
             if s.notice.is_empty() { s.routine_text = "" }
         }
         .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if wake(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
@@ -144,7 +155,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .ModelText(_) | .Scan => {
             let _ = sync(mut db, mut s)?
             return
         }
@@ -199,6 +210,9 @@ fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Proce
     if !select_folder(mut s, cwd) { return 2u8 }
     let ticks = 0u64
     let _ = ensure_hub(s.home)
+    // Each CLI takes seconds to list its models, so another process asks them.
+    let exe = std.sys.Process.self_path() ?? return 2u8
+    let _ = detached(std.sys.argv_command([exe.clone(), "--models"]))
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     while r.next(mut s,

@@ -12,6 +12,7 @@ namespace threadlane
     due: u64 = 0
     next: str = ""
     paused: bool = false
+    @std.Json(omit_empty) model: str = ""
 }
 
 /// Either a fixed interval, or a time on some days of the week.
@@ -101,8 +102,8 @@ fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { s
     let due = next_due(rule, now, now) ?? return "Cannot read this computer's time zone."
     db.transaction_immediate { mut tx =>
         let task = add_task(mut tx, r.project, text.trim(), GOAL, [])?
-        let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            [num(r.project), num(task), txt(r.rule.trim().lower()), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due))])?
+        let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next, model) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            [num(r.project), num(task), txt(r.rule.trim().lower()), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(r.model)])?
     }?
     ""
 }
@@ -111,7 +112,7 @@ fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { s
 fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
-            return enqueue(mut db, r.task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].clone(), approved: true })? != 0
+            return enqueue(mut db, r.task, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].clone(), approved: true })? != 0
         }
     }
     false
@@ -150,11 +151,11 @@ fn find_routine(s: State, id: u64) -> Option<Routine> {
 }
 
 fn load_routines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT id, project, task, rule, agent, node, due, next, paused FROM routines ORDER BY id")?
+    let rows = db.query("SELECT id, project, task, rule, agent, node, due, next, paused, model FROM routines ORDER BY id")?
     let found: Vec<Routine> = []
     for i in 0..rows.len() {
         found.push(Routine { id: num_at(rows, i, 0), project: num_at(rows, i, 1), task: num_at(rows, i, 2), rule: text_at(rows, i, 3),
-            agent: text_at(rows, i, 4), node: text_at(rows, i, 5), due: num_at(rows, i, 6), next: text_at(rows, i, 7), paused: num_at(rows, i, 8) == 1 })
+            agent: text_at(rows, i, 4), node: text_at(rows, i, 5), due: num_at(rows, i, 6), next: text_at(rows, i, 7), paused: num_at(rows, i, 8) == 1, model: text_at(rows, i, 9) })
     }
     if std.json.encode(found) == std.json.encode(s.routines) { return false }
     s.routines = move found

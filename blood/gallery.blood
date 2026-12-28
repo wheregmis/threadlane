@@ -82,12 +82,22 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
         let steps: Vec<Step> = [Step { title: "Add the endpoint", goal: "Stream the audit log as CSV from /audit/export." }
             Step { title: "Test the endpoint", goal: "Cover an empty log and a value with a comma.", agent: "Codex", after: [1] }]
-        g.live[2].question = plan_question(Plan { tasks: steps }, "Claude", "Local")
+        g.live[2].question = plan_question(Plan { tasks: steps }, Run { task: 0, agent: "Claude", status: "", node: "Local" })
         on(mut g, .Task(4), mut cmds)
         shot(g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
         shot(g, dir, "plan", 1240.0, 760.0)
         g.projects[0].id = 1
+        g.catalog = [[Model { id: "gpt-6.3-astra", efforts: ["low", "medium", "high"] }, Model { id: "gpt-6-luna", efforts: ["low"] }]]
+        on(mut g, .Task(2), mut cmds)
+        g.projects[0].runs[3].output = "I'll run the login tests first.\n› npm test -- login\nTwo of them fail, so I'm reading the redirect.\n› cat src/login.ts"
+        on(mut g, .ModelMenu, mut cmds)
+        shot(g, dir, "models", 1240.0, 760.0)
+        shot(g, dir, "models-small", 860.0, 560.0)
+        on(mut g, .ModelPick("gpt-6.3-astra"), mut cmds)
+        navigate(mut g, 1)
+        on(mut g, .ModelMenu, mut cmds)
+        shot(g, dir, "models-chat", 860.0, 560.0)
         g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
         g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false }
             Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]

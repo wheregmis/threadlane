@@ -48,6 +48,25 @@ plan you approved and routines you added start without asking again. A CLI
 requiring a terminal can fail in this noninteractive worker. OpenCode needs
 version 2, installed as `opencode2`.
 
+While an agent works, its task shows its latest messages and steps. The final
+answer replaces them. `threadlane show T-1` prints the same.
+
+## Choose a model
+
+Runs use the default model of the agent's CLI. To pick another, open **Default
+model** on the task page, in Chat or in Routines, or add `--model` in the
+terminal. Put an effort level after `#`:
+
+```sh
+./blood/threadlane models codex
+./blood/threadlane run T-1 codex --model gpt-6-luna#low
+```
+
+Follow-ups, a lead's report and a routine's runs keep their model. Tasks from a
+lead's plan use the lead's model when they use the same agent. The list comes from
+the CLIs on this computer. For another machine you can type any name. The window
+forgets your pick when it closes.
+
 ## Give a goal to a lead
 
 In **New task**, describe what you want and choose **Plan with** your agent, or

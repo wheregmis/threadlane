@@ -73,17 +73,20 @@ fn read_plan(text: str) -> Answer {
 
 fn step_text(t: Step) -> str { if t.goal.trim().is_empty() { t.title.trim() } else { "${t.title.trim()}\n\n${t.goal.trim()}" } }
 
+fn step_agent(t: Step, r: Run) -> str { if t.agent.is_empty() { r.agent.clone() } else { AGENTS[agent_index(t.agent)].clone() } }
+
 /// Everything the approval covers, in words.
-fn plan_question(plan: Plan, own: str, node: str) -> str {
-    let rows: Vec<str> = [if plan.tasks.len() == 1 { "Start this task on $node? It launches without asking again. Pull requests still ask." }
-        else { "Start these ${plan.tasks.len()} tasks on $node? They launch without asking again. Pull requests still ask." }]
+fn plan_question(plan: Plan, r: Run) -> str {
+    let rows: Vec<str> = [if plan.tasks.len() == 1 { "Start this task on ${r.node}? It launches without asking again. Pull requests still ask." }
+        else { "Start these ${plan.tasks.len()} tasks on ${r.node}? They launch without asking again. Pull requests still ask." }]
     for i in 0..plan.tasks.len() {
         let t = plan.tasks[i]
         let wait: Vec<str> = []
         for n in t.after { wait.push("$n") }
-        let who = if t.agent.is_empty() { own } else { AGENTS[agent_index(t.agent)] }
+        let who = step_agent(t, r)
+        let model = if who == r.agent && !r.model.is_empty() { ", ${r.model}" } else { "" }
         let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
-        rows.push("${i + 1}. ${t.title.trim()} ($who$after)")
+        rows.push("${i + 1}. ${t.title.trim()} ($who$model$after)")
         if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }
     }
     std.text.join(rows, "\n")
@@ -99,7 +102,7 @@ fn settle_lead(mut db: bsqlite.Database, r: Run, dir: str, move reply: Reply) ne
         } else if !a.plan.tasks.is_empty() {
             let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
             let _ = run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', output = ?, session = ?, plan = ?, request = '$PLAN_REQUEST', question = ?, job = '', rev = $RUN_REV WHERE id = ? AND live = 1",
-                [txt(a.message), txt(session), txt(std.json.encode(a.plan)), txt(plan_question(a.plan, r.agent, r.node)), num(r.id)])?
+                [txt(a.message), txt(session), txt(std.json.encode(a.plan)), txt(plan_question(a.plan, r)), num(r.id)])?
             discard(dir)
             return
         }
@@ -111,11 +114,12 @@ fn settle_lead(mut db: bsqlite.Database, r: Run, dir: str, move reply: Reply) ne
 fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, ok: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
-        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
+        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
         if rows.is_empty() { return }
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
             let goal = num_at(rows, 0, 1)
+            let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", node: text_at(rows, 0, 3), model: text_at(rows, 0, 5) }
             let ids: Vec<u64> = []
             for t in plan.tasks {
                 let after: Vec<u64> = []
@@ -123,8 +127,10 @@ fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, ok: bool) need
                 let text = step_text(t)
                 let id = add_task(mut tx, num_at(rows, 0, 4), text, TASK, after, goal)?
                 ids.push(id)
-                let agent = if t.agent.is_empty() { text_at(rows, 0, 2) } else { AGENTS[agent_index(t.agent)].clone() }
-                let _ = enqueue(mut tx, id, Run { task: 0, agent, status: "", node: text_at(rows, 0, 3), prompt: text, tree: "*", approved: true })?
+                let agent = step_agent(t, own)
+                // The lead's model fits only its own CLI.
+                let model = if agent == own.agent { own.model.clone() } else { "" }
+                let _ = enqueue(mut tx, id, Run { task: 0, agent, model, status: "", node: own.node.clone(), prompt: text, tree: "*", approved: true })?
             }
         }
         let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0, rev = $RUN_REV WHERE id = ?", [txt(if ok { "Done" } else { "Declined" }), num(run)])?
@@ -185,7 +191,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             lines.push("\nTell the person what was achieved, what failed and what they should check, in a few sentences. Each task's changes are on its own branch, not merged. Propose more tasks only if the goal is not met.\n\n$PLAN_FORM")
             let r = p.runs[j].clone()
             db.transaction_immediate { mut tx =>
-                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true })?
+                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true })?
                 let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1, rev = $TASK_REV WHERE goal = ? AND reported = 0", [num(goal)])?
             }?
             break
@@ -206,8 +212,8 @@ fn board_lines(p: Project, skip: u64) -> str {
 test "a lead's reply is a message, a checked plan, or a reason it cannot be used" {
     let a = read_plan("Two steps.\n```json\n{\"tasks\":[{\"title\":\"Build\",\"goal\":\"Do it\"},{\"title\":\"Test\",\"agent\":\"codex\",\"after\":[1]}]}\n```\n")
     assert a.message == "Two steps." && a.problem.is_empty() && a.plan.tasks.len() == 2
-    let q = plan_question(a.plan, "Claude", "Local")
-    assert q.contains("1. Build (Claude)") && q.contains("2. Test (Codex, after 1)") && q.contains("   Do it")
+    let q = plan_question(a.plan, Run { task: 0, agent: "Claude", model: "opus", status: "", node: "Local" })
+    assert q.contains("1. Build (Claude, opus)") && q.contains("2. Test (Codex, after 1)") && q.contains("   Do it")
     assert read_plan("It retries three times.").plan.tasks.is_empty()
     for bad in ["{\"tasks\":[{\"title\":\"A\",\"after\":[1]}]}", "{\"tasks\":[{\"title\":\" \"}]}", "{\"tasks\":[{\"title\":\"A\",\"agent\":\"Bob\"}]}", "{nope"] {
         let b = read_plan("x\n```json\n$bad\n```")

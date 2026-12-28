@@ -24,6 +24,8 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     @std.Json(omit_empty) plan: str = ""
     // The approved plan covers this run's launch question.
     approved: bool = false
+    // Empty for the CLI's own default.
+    @std.Json(omit_empty) model: str = ""
 }
 
 struct Live {
@@ -202,7 +204,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
                 lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task), routine_note(s, p, r.task))
             }
-            let ticket = Ticket { review: true, bases, agent: agent_index(r.agent), prompt, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish }
+            let ticket = Ticket { review: true, bases, agent: agent_index(r.agent), prompt, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, model: r.model.clone() }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }
@@ -247,13 +249,13 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         return
     }
     if gone {
-        settle(mut db, r, dir, Reply { status: "Worker stopped", output: "The worker ended without a result. Its worktree keeps any edits." })?
+        settle(mut db, r, dir, Reply { status: "Worker stopped", output: "The worker ended without a result. Its worktree keeps any edits.\n\n${r.output}" })?
         return
     }
     if !(std.sys.Fs.exists("$dir/ticket") ?? true) {
         // A missing parent is a mount that is away for now, not a lost job.
         if std.sys.Fs.exists(std.path.parent(dir) ?? "/") ?? false {
-            settle(mut db, r, dir, Reply { status: "Disconnected", output: "The job folder is gone." })?
+            settle(mut db, r, dir, Reply { status: "Disconnected", output: "The job folder is gone.\n\n${r.output}" })?
         }
         return
     }
@@ -262,7 +264,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if since == 0 { let _ = save_projects("$dir/stop", "") }
         // A machine that is away cannot confirm. Give it half a minute.
         else if r.node != "Local" && std.sys.Clock.wall().ns - since > 30000000000 && !offers(s, r.node, agent_index(r.agent)) {
-            settle(mut db, r, dir, Reply { status: "Stopped", output: "${r.node} did not answer, so the agent may still be running there." })?
+            settle(mut db, r, dir, Reply { status: "Stopped", output: "${r.node} did not answer, so the agent may still be running there.\n\n${r.output}" })?
             return
         }
     }
@@ -275,6 +277,10 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
             let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved', rev = $RUN_REV WHERE id = ?", [num(r.id)])?
         }?
         return
+    }
+    let shown = std.sys.Fs.read_text("$dir/progress") ?? ""
+    if !shown.is_empty() && shown != r.output {
+        let _ = run_sql(mut db, "UPDATE runs SET output = ?, rev = $RUN_REV WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
     }
     let status = if !job.request.is_empty() { "Waiting on you" } else if std.sys.Fs.exists("$dir/holding") ?? false { "Approved" }
         else if std.sys.Fs.exists("$dir/claimed") ?? false { "Running" } else { "Queued" }
@@ -398,7 +404,7 @@ fn discard(dir: str) needs { std.sys.Fs } {
     if !name.starts_with(".job-") { return }
     let entries = std.sys.Fs.list(dir) ?? return
     for entry in entries {
-        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" { return }
+        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
 }

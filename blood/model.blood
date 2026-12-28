@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str) }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -46,6 +46,10 @@ struct State {
     selected: str = ""
     home: str = ""
     routines: Vec<Routine> = []
+    // Each CLI's models, and the one picked for each agent.
+    catalog: Vec<Vec<Model>> = []
+    picks: Vec<str> = ["", "", "", ""]
+    choosing: bool = false
     routine_text: str = ""
     routine_when: str = "weekdays 09:00"
     // The newest rows already loaded from the database.
@@ -62,6 +66,7 @@ fn navigate(mut s: State, page: u64) {
     s.task = .None
     s.notice = ""
     s.follow = ""
+    s.choosing = false
 }
 
 fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
@@ -72,7 +77,19 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) => {}
         .RoutineText(value) => { s.notice = ""; s.routine_text = move value }
         .RoutineWhen(value) => { s.notice = ""; s.routine_when = move value }
-        .Agent(a) => s.agent = a
+        .Agent(a) => {
+            s.agent = a
+            s.choosing = false
+        }
+        .ModelMenu => s.choosing = !s.choosing
+        .ModelText(value) => { s.notice = ""; s.picks[s.agent] = move value }
+        .ModelPick(value) => {
+            s.notice = ""
+            // A model with effort levels offers them next.
+            let more = !value.is_empty() && !value.contains("#") && value != s.picks[s.agent]
+            s.picks[s.agent] = move value
+            s.choosing = more && suggestions(s).len() > 2
+        }
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }
             navigate(mut s, 2)

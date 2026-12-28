@@ -1,0 +1,165 @@
+namespace threadlane
+
+/// A model an agent CLI offers. A run names it as `id`, or `id#effort`.
+@derive(std.Json) struct Model {
+    id: str
+    efforts: Vec<str> = []
+}
+
+fn valid_model(name: str) -> bool {
+    if name.len() > 100 || name.starts_with("-") || name.starts_with("#") || name.ends_with("#") { return false }
+    let marks = 0u64
+    for c in name.chars() {
+        if c == '#' { marks += 1 }
+        else if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '[' || c == ']') { return false }
+    }
+    marks < 2
+}
+
+/// The flags that select a model. An empty name leaves the choice to the CLI's own settings.
+fn model_args(agent: u64, name: str) -> Vec<str> {
+    if name.is_empty() { return [] }
+    // OpenCode reads this form itself.
+    if agent == 2 { return ["--model", name.clone()] }
+    let parts = name.split("#")
+    let args: Vec<str> = ["--model", parts[0].clone()]
+    if parts.len() > 1 {
+        if agent == 0 {
+            args.push("-c")
+            args.push("model_reasoning_effort=\"${parts[1]}\"")
+        } else {
+            args.push("--effort")
+            args.push(parts[1].clone())
+        }
+    }
+    move args
+}
+
+/// Codex and Claude list models as JSON, the others one per line.
+fn read_models(agent: u64, raw: str) -> Vec<Model> {
+    let found: Vec<Model> = []
+    let bytes = std.bytes.of_str(raw)
+    let whole = std.json.Cursor.new(bytes.view_of())
+    if agent == 0 {
+        let rows = whole.field("models") ?? return move found
+        while (rows.next_elem() ?? .None) is .Some(row) {
+            if value(row, "visibility") == "list" { found.push(Model { id: value(row, "slug"), efforts: names(row, "supported_reasoning_levels", "effort") }) }
+        }
+    } else if agent == 1 {
+        let outer = whole.field("response") ?? return move found
+        let inner = outer.field("response") ?? return move found
+        let rows = inner.field("models") ?? return move found
+        while (rows.next_elem() ?? .None) is .Some(row) {
+            if value(row, "value") != "default" { found.push(Model { id: value(row, "value"), efforts: names(row, "supportedEffortLevels", "") }) }
+        }
+    } else {
+        for line in std.text.lines(raw) {
+            let id = line.split("\t")[0].trim()
+            // Antigravity separates a name with a tab. OpenCode prints provider/model.
+            if if agent == 3 { line.contains("\t") } else { id.contains("/") } { found.push(Model { id }) }
+        }
+    }
+    let good: Vec<Model> = []
+    for m in found { if !m.id.is_empty() && valid_model(m.id) { good.push(m.clone()) } }
+    move good
+}
+
+fn names(row: std.json.Cursor, list: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = row.field(list) ?? return move out
+    while (rows.next_elem() ?? .None) is .Some(item) {
+        let name = if key.is_empty() { item.as_str() ?? "" } else { value(item, key) }
+        if !name.is_empty() { out.push(name) }
+    }
+    move out
+}
+
+/// Ask a CLI on this computer which models it offers. This starts no agent.
+fn list_models(agent: u64) -> Vec<Model> needs { std.sys.Process, std.sys.Clock } {
+    if agent == 1 { return read_models(1, claude_catalog()) }
+    let cmd = match agent {
+        0 => std.sys.argv_command(["codex", "debug", "models"])
+        2 => std.sys.argv_command(["opencode2", "models"])
+        _ => std.sys.argv_command(["agy", "models"])
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 20000000000)
+    read_models(agent, execute(cmd).output)
+}
+
+/// Claude lists its models in the reply that opens a session. No turn is sent.
+fn claude_catalog() -> str needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.argv_command(["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) ?? return ""
+    defer child.abort()
+    let ask = std.bytes.of_str("{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n")
+    child.write_all(ask.view_of()) ?? return ""
+    let out = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 20000000000
+    while std.sys.Clock.now() < until && out.len() < CAPTURE {
+        if (child.read_stdout_within(mut out, 500000000) ?? 1) == 0 { break }
+        if out.is_empty() || out.byte(out.len() - 1) != 10 { continue }
+        for line in std.text.lines(out.to_str() ?? "") { if line.contains("\"control_response\"") { return line.clone() } }
+    }
+    ""
+}
+
+/// Store every CLI's list for the window, which must not wait for them.
+fn save_models() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let all: Vec<Vec<Model>> = []
+    let installed = installed_agents()
+    for a in 0..AGENTS.len() { all.push(if installed.contains(AGENTS[a]) { list_models(a) } else { [] }) }
+    if save_projects("$home/models.json", std.json.encode(all)) { 0u8 } else { 2u8 }
+}
+
+fn stored_models(home: str) -> Vec<Vec<Model>> needs { std.sys.Fs } {
+    std.json.decode<Vec<Vec<Model>>>(std.sys.Fs.read_text("$home/models.json") ?? "[]") ?? []
+}
+
+/// The model picked for the chosen agent, or empty for the CLI's own default.
+fn picked(s: State) -> str { s.picks[s.agent].trim() }
+
+/// What to offer for the text typed so far: efforts once a model is complete, else matching models.
+fn suggestions(s: State) -> Vec<str> {
+    let rows: Vec<str> = [""]
+    if s.agent >= s.catalog.len() { return move rows }
+    let text = picked(s)
+    let base = text.split("#")[0]
+    for m in s.catalog[s.agent] {
+        if m.id != base || m.efforts.is_empty() { continue }
+        rows.push(m.id.clone())
+        for e in m.efforts { rows.push("${m.id}#$e") }
+        return move rows
+    }
+    for m in s.catalog[s.agent] {
+        if rows.len() < 9 && m.id.lower().contains(text.lower()) { rows.push(m.id.clone()) }
+    }
+    move rows
+}
+
+fn agent_words(agent: str, model: str) -> str { if model.is_empty() { agent.clone() } else { "$agent ($model)" } }
+
+test "model names become each CLI's own flags" {
+    assert std.text.join(model_args(0, "gpt-6#high"), " ") == "--model gpt-6 -c model_reasoning_effort=\"high\""
+    assert std.text.join(model_args(1, "opus#max"), " ") == "--model opus --effort max" && std.text.join(model_args(3, "gemini"), " ") == "--model gemini"
+    assert std.text.join(model_args(2, "opencode/big#low"), " ") == "--model opencode/big#low" && std.text.join(model_args(0, ""), " ").is_empty()
+    for bad in ["-m", "a b", "a#b#c", "a\"b", "#high", "a#", "a;b"] { assert !valid_model(bad) }
+    assert valid_model("") && valid_model("claude-opus[1m]")
+}
+
+test "model lists are read and narrowed while typing" {
+    let codex = read_models(0, "{\"models\":[{\"slug\":\"gpt-6\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},{\"slug\":\"gpt-5\",\"visibility\":\"list\"},{\"slug\":\"secret\",\"visibility\":\"hide\"}]}")
+    let claude = read_models(1, "{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[{\"value\":\"default\"},{\"value\":\"opus\",\"supportedEffortLevels\":[\"low\"]}]}}}")
+    assert codex.len() == 2 && codex[0].efforts.len() == 2 && claude.len() == 1 && claude[0].efforts == ["low"]
+    assert read_models(2, "Loading\nopencode/big\n").len() == 1 && read_models(3, "Fetching...\ngemini-4\tGemini 4\n")[0].id == "gemini-4"
+    let s = State { catalog: [move codex, move claude] }
+    assert suggestions(s) == ["", "gpt-6", "gpt-5"]
+    s.picks[0] = "GPT-5"
+    assert suggestions(s) == ["", "gpt-5"]
+    s.picks[0] = "gpt-6"
+    assert suggestions(s) == ["", "gpt-6", "gpt-6#low", "gpt-6#high"]
+}

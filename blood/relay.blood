@@ -2,7 +2,7 @@ namespace threadlane
 
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
-const RELAY_VERSION: u64 = 3
+const RELAY_VERSION: u64 = 4
 const FRAME_LIMIT: u64 = 1048576
 
 @derive(std.Json) struct Exchange {
@@ -24,6 +24,7 @@ const FRAME_LIMIT: u64 = 1048576
     request: str = ""
     question: str = ""
     result: str = ""
+    progress: str = ""
 }
 
 @derive(std.Json) struct Station {
@@ -112,6 +113,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     u.result = std.sys.Fs.read_text("$dir/result") ?? ""
     if !u.result.is_empty() { return .Some(move u) }
+    u.progress = std.sys.Fs.read_text("$dir/progress") ?? ""
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
     if !job.request.is_empty() {
@@ -210,6 +212,7 @@ fn receive_update(dir: str, u: Update) -> bool needs { std.sys.Fs } {
         }
     }
     if !u.result.is_empty() { return save_projects("$dir/result", u.result) }
+    if !u.progress.is_empty() && (std.sys.Fs.read_text("$dir/progress") ?? "") != u.progress && !save_projects("$dir/progress", short_label(u.progress, 16384)) { return false }
     if u.request.is_empty() { return true }
     if !safe_component(u.request, ".ask-") || u.question.is_empty() { return false }
     let path = "$dir/${u.request}"
@@ -349,6 +352,9 @@ test "remote RPC rejects unattended execution, reattaches by ticket and retains 
         t.prompt = "different prompt"
         let collision = Exchange { node: "host", id: ".job-42", ticket: std.json.encode(t) }
         assert worker_sync(collision, cfg, root, agents).is_none()
+        assert save_projects("$dir/progress", "› ls")
+        let .Some(live) = worker_sync(q, cfg, root, agents) else { assert false; return }
+        assert live.progress == "› ls" && live.result.is_empty()
         let reply = Reply { status: "Done", output: "answer", session: "thread-id" }
         let data = std.json.encode(reply)
         assert save_projects("$dir/result", data)
