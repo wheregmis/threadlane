@@ -130,7 +130,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.notice = set_login(s.home, !s.login)
             s.login = at_login()
         }
-        .ModelMenu => s.catalog = stored_models(s.home)
+        .Menu(_, _) => s.catalog = stored_models(s.home)
         .AddRoutine => {
             if !model_ready(mut s) { return }
             s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, s.routine_text)?
@@ -195,10 +195,11 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .ModelText(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .Scan => {
             let _ = sync(mut db, mut s)?
             return
         }
+        .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut => { return }
         _ => {}
     }
     save_drafts(mut db, s.projects[i])?

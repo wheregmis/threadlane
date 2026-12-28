@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -55,7 +55,7 @@ struct State {
     // Each CLI's models, and the one picked for each agent.
     catalog: Vec<Vec<Model>> = []
     picks: Vec<str> = ["", "", "", ""]
-    choosing: bool = false
+    menu: Menu = Menu {}
     // Agents with a role, the one picked for the next run, and the one being written.
     team: Vec<Member> = []
     rules: Vec<Grant> = []
@@ -82,7 +82,7 @@ fn navigate(mut s: State, page: u64) {
     s.task = .None
     s.notice = ""
     s.follow = ""
-    s.choosing = false
+    s.menu = Menu {}
 }
 
 fn select_project(mut s: State, index: u64) {
@@ -92,7 +92,7 @@ fn select_project(mut s: State, index: u64) {
     navigate(mut s, 2)
 }
 
-fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let i = s.project
     match move msg {
         .Target(n) => s.target = n
@@ -122,14 +122,15 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.member = m.clone()
             }
         }
-        .ModelMenu => s.choosing = !s.choosing
-        .ModelText(value) => { s.notice = ""; s.picks[s.agent] = move value }
-        .ModelPick(value) => {
-            s.notice = ""
-            // A model with effort levels offers them next.
-            let more = !value.is_empty() && !value.contains("#") && value != s.picks[s.agent]
-            s.picks[s.agent] = move value
-            s.choosing = more && suggestions(s).len() > 2
+        .Menu(kind, from) => open_menu(mut s, kind, from, mut cmds)
+        .MenuShut => shut_menu(mut s, mut cmds)
+        .MenuPick(value) => pick_row(mut s, value, mut cmds)
+        .MenuStep(by, high) => step_menu(mut s, by, high)
+        .MenuScroll(top) => s.menu.top = top
+        .MenuText(value) => {
+            s.menu.text = move value
+            s.menu.at = 0
+            s.menu.top = 0.0
         }
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }

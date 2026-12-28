@@ -48,7 +48,7 @@ fn pick_agent(mut s: State, name: str) {
     s.agent = agent_index(r.agent)
     if !r.role.is_empty() { s.picks[s.agent] = r.model.clone() }
     s.role = r.role.clone()
-    s.choosing = false
+    s.menu = Menu {}
 }
 
 /// Add a member, or change the one with this name. Returns what is wrong with it, or empty.
@@ -150,7 +150,7 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         defer bsqlite.Database.close(move db)
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
         add_project(mut db, "/code")?
-        let m = Member { name: "Reviewer", about: "Check it.", agent: "Claude", model: "opus", backup: "Codex" }
+        let m = Member { name: "Reviewer", about: "Check it.", agent: "Claude", model: "opus#high", backup: "Codex" }
         assert save_member(mut db, [], m)?.is_empty()
         for bad in ["", "codex", "two words"] { assert !save_member(mut db, [], Member { name: bad.clone() })?.is_empty() }
         assert !save_member(mut db, [], Member { name: "X", agent: "Codex", backup: "Codex" })?.is_empty()
@@ -159,11 +159,11 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         assert save_member(mut db, load_team(mut db)?, m)?.is_empty() && load_team(mut db)?.len() == 1
         let team = load_team(mut db)?
         let r = cast(team, "REVIEWER", "") ?? { assert false; return }
-        assert r.role == "Reviewer" && r.agent == "Claude" && r.model == "opus" && cast(team, "Bob", "").is_none()
+        assert r.role == "Reviewer" && r.agent == "Claude" && r.model == "opus#high" && cast(team, "Bob", "").is_none()
         assert (cast(team, "codex", "gpt-6") ?? r).role.is_empty()
         // A lead can name the member, and only a known one.
         let a = read_plan("x\n```threadlane\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```", team)
-        assert a.problem.is_empty() && plan_question(a.plan, Run { task: 0, agent: "Codex", status: "", node: "mac" }, team).contains("1. Check (Reviewer (Claude), opus)")
+        assert a.problem.is_empty() && plan_question(a.plan, Run { task: 0, agent: "Codex", status: "", node: "mac" }, team).contains("1. Check (Reviewer (Claude), opus, high effort)")
         let task = add_task(mut db, 1, "Check export", TASK, [])?
         r.node = "mac"
         r.prompt = "Check export"
@@ -172,7 +172,7 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         let s = State { projects: [], home: "/board" }
         hub_step(mut db, mut s)?
         let .Some(first) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert first.agent == 1 && first.model == "opus" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}"
+        assert first.agent == 1 && first.model == "opus#high" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}"
         assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Failed (exit 1)", output: "Limit", session: "c-1", limit: true, wait: 600 }))
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?

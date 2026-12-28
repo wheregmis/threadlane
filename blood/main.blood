@@ -24,6 +24,7 @@ pub fn main() -> u8 {
 fn draw(s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(rgb(BG)) })
     v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
+        menu_shade(s, mut v)
         sidebar(s, mut v)
         let edge = v.style(ui.Style { bg: .Some(rgb(LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })

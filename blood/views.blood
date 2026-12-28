@@ -140,11 +140,6 @@ fn board(s: State, mut v: ui.View<Msg>) {
 
 /// The agent and machine for the next run.
 fn pickers(s: State, mut v: ui.View<Msg>) {
-    // The model list needs the room, so it takes the place of the other choices.
-    if s.choosing {
-        model_menu(s, mut v)
-        return
-    }
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
     v.col("agents", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Agent", quiet)
@@ -152,7 +147,6 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
         for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], "", s.role.is_empty() && s.agent == a, .Agent(a)) }
         for m in s.team { choice(mut v, "team-${m.name}", short_label(m.name, 18), m.agent, s.role == m.name, .Role(m.name.clone())) }
     }
-    model_menu(s, mut v)
     v.col("targets", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Machine", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
@@ -160,30 +154,6 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
             let name = s.nodes[n]
             choice(mut v, name, if n == 0 { "This computer" } else { name.clone() },
                 if busy(s, name) { "Busy" } else { "" }, s.target == n, .Target(n))
-        }
-    }
-}
-
-/// The model for the next run. Closed, it is one line.
-fn model_menu(s: State, mut v: ui.View<Msg>) {
-    v.col("model", ui.Box { gap: 4.0 }) { mut v =>
-        let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER)), radius: 7.0, pad: ui.Insets.xy(8.0, 0.0) }
-        let now = if picked(s).is_empty() { "Default model" } else { picked(s) }
-        press(mut v, "open", "Model, $now", 0u8, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }, st, .ModelMenu) { mut v =>
-            icon(mut v, "icon", "cpu", 12.0, MUTED)
-            let ink = face(mut v, 12.0, ui.FACE_MEDIUM, MUTED)
-            v.text("label", short_label(now, 30), ink)
-            icon(mut v, "arrow", if s.choosing { "chevron.up" } else { "chevron.down" }, 9.0, FAINT)
-        }
-        if !s.choosing { return }
-        entry(mut v, "name", "Type to search", s.picks[s.agent]) { move text => .ModelText(move text) }
-        let rows = suggestions(s)
-        for n in 0..rows.len() {
-            choice(mut v, "pick$n", if rows[n].is_empty() { "Default model" } else { short_label(rows[n], 26) }, "", rows[n] == picked(s), .ModelPick(rows[n].clone()))
-        }
-        if s.agent >= s.catalog.len() || s.catalog[s.agent].is_empty() {
-            let quiet = meta(mut v)
-            para(mut v, "none", "No list from this CLI yet. You can type a model's name.", quiet)
         }
     }
 }
@@ -264,8 +234,9 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             // The choices scroll, so the button below them is always in reach.
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
                 pickers(s, mut v)
-                if !s.choosing && !p.turns.contains(k) && !lead { order(s, k, mut v) }
+                if !p.turns.contains(k) && !lead { order(s, k, mut v) }
             }
+            model_menu(s, mut v, true)
             if running {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                     ui.kit.spinner(mut v, "spin", 12.0, rgb(BLUE))
@@ -294,7 +265,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let quiet = meta(mut v)
             v.text("agent", if run.publish { "Draft pull request" } else { run_name(run) }, name)
             if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${run.node}", quiet) }
-            if !run.model.is_empty() { v.text("model", run.model, quiet) }
+            if !run.model.is_empty() { v.text("model", model_words(run.model), quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(j)) }
             chip(mut v, "status", run.status)
