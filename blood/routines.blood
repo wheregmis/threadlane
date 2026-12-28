@@ -1,0 +1,247 @@
+namespace threadlane
+
+/// A lead's goal that repeats. Every run is a run of `task`, so its history is the task's.
+@derive(std.Json) struct Routine {
+    id: u64 = 0
+    project: u64
+    task: u64 = 0
+    rule: str
+    agent: str
+    node: str
+    // Unix seconds of the next run, and the same in words for the person.
+    due: u64 = 0
+    next: str = ""
+    paused: bool = false
+}
+
+/// Either a fixed interval, or a time on some days of the week.
+struct Rule { every: i64 = 0, days: Vec<bool> = [], minute: i64 = 0 }
+
+const RULE_HELP: str = "Write when it runs, such as daily 09:00, weekdays 17:30, mon,thu 08:00, every 30m or every 2h. The shortest interval is 15 minutes."
+const DAYS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+fn digits(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 4 { return .None }
+    let value = 0i64
+    for n in 0..text.len() {
+        let c = text.byte(n)
+        if c < 48 || c > 57 { return .None }
+        value = value * 10 + (c - 48).to_i64()
+    }
+    .Some(value)
+}
+
+fn read_rule(text: str) -> Option<Rule> {
+    let words: Vec<str> = []
+    for word in text.lower().split(" ") { if !word.is_empty() && word != "at" { words.push(word.clone()) } }
+    if words.len() != 2 { return .None }
+    let last = words[1]
+    if words[0] == "every" {
+        let unit = if last.ends_with("m") { 60i64 } else if last.ends_with("h") { 3600 } else { return .None }
+        let .Some(n) = digits(last[0..last.len() - 1].clone()) else { return .None }
+        let every = n * unit
+        return if every < 900 || every > 604800 { .None } else { .Some(Rule { every }) }
+    }
+    let days = Vec.filled<bool>(7, false)
+    for name in words[0].split(",") {
+        let hit = false
+        for d in 0..7u64 {
+            if name == DAYS[d] || name == "daily" || (name == "weekdays" && d < 5) || (name == "weekends" && d > 4) {
+                days[d] = true
+                hit = true
+            }
+        }
+        if !hit { return .None }
+    }
+    let parts = last.split(":")
+    if parts.len() != 2 || parts[1].len() != 2 { return .None }
+    let .Some(hour) = digits(parts[0].clone()) else { return .None }
+    let .Some(minute) = digits(parts[1].clone()) else { return .None }
+    if hour > 23 || minute > 59 { return .None }
+    .Some(Rule { days, minute: hour * 60 + minute })
+}
+
+fn offset(at: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1000000000 })?
+}
+
+fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// The first time after `now`. Missed times are skipped, so a long pause leads to one run and not many.
+fn next_due(rule: Rule, from: i64, now: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    if rule.every > 0 {
+        if from > now { return from }
+        return from + ((now - from) / rule.every + 1) * rule.every
+    }
+    let today = (now + offset(now)?) / 86400
+    for d in 0..9i64 {
+        // Day 0 of the Unix calendar was a Thursday.
+        if !rule.days[((today + d + 3) % 7).to_u64()] { continue }
+        let wall = (today + d) * 86400 + rule.minute * 60
+        // The clocks may change that day. A time that happens twice counts once, at its first.
+        // One that is skipped moves on by the hour that is missing.
+        let before = wall - offset(wall - 86400)?
+        let after = wall - offset(wall + 86400)?
+        let at = if offset(before)? == wall - before || offset(after)? != wall - after { before } else { after }
+        if at > now { return at }
+    }
+    fail std.sys.io(std.sys.IoKind.NotFound, "no matching day")
+}
+
+fn day_label(at: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at * 1000000000 }) ?? return ""
+    std.time.format_civil(t, "%a %b %d, %H:%M")
+}
+
+/// Add a repeating goal. Returns what is wrong with it, or empty.
+fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if text.trim().is_empty() { return "Describe what the routine should do." }
+    let .Some(rule) = read_rule(r.rule) else { return RULE_HELP }
+    let now = unix_now()
+    let due = next_due(rule, now, now) ?? return "Cannot read this computer's time zone."
+    db.transaction_immediate { mut tx =>
+        let task = add_task(mut tx, r.project, text.trim(), GOAL, [])?
+        let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [num(r.project), num(task), txt(r.rule.trim().lower()), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due))])?
+    }?
+    ""
+}
+
+/// Creating a routine approves the launches of its lead, which only reads. Its plans still ask.
+fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for p in s.projects {
+        if spot(p, r.task) is .Some(k) {
+            return enqueue(mut db, r.task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].clone(), approved: true })? != 0
+        }
+    }
+    false
+}
+
+/// Start what is due. The new time and the run land together, so each time counts once.
+fn fire_routines(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = unix_now()
+    for r in s.routines {
+        if r.paused || r.due.to_i64() > now { continue }
+        let .Some(rule) = read_rule(r.rule) else { continue }
+        let due = next_due(rule, r.due.to_i64(), now) ?? continue
+        db.transaction_immediate { mut tx =>
+            if run_sql(mut tx, "UPDATE routines SET due = ?, next = ? WHERE id = ? AND due = ? AND paused = 0", [num(due.to_u64()), txt(day_label(due)), num(r.id), num(r.due)])? == 1 {
+                // A routine that is still running, or waits for an answer, skips this turn.
+                let _ = wake(mut tx, s, r)?
+            }
+        }?
+    }
+}
+
+fn pause_routine(mut db: bsqlite.Database, r: Routine, paused: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let due = r.due.to_i64()
+    if !paused && read_rule(r.rule) is .Some(rule) { due = next_due(rule, due, unix_now()) ?? due }
+    let _ = run_sql(mut db, "UPDATE routines SET paused = ?, due = ?, next = ? WHERE id = ?", [num(if paused { 1 } else { 0 }), num(due.to_u64()), txt(day_label(due)), num(r.id)])?
+}
+
+/// Remove the schedule. Its task and past runs stay.
+fn drop_routine(mut db: bsqlite.Database, id: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "DELETE FROM routines WHERE id = ?", [num(id)])?
+}
+
+fn find_routine(s: State, id: u64) -> Option<Routine> {
+    for r in s.routines { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+fn load_routines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, project, task, rule, agent, node, due, next, paused FROM routines ORDER BY id")?
+    let found: Vec<Routine> = []
+    for i in 0..rows.len() {
+        found.push(Routine { id: num_at(rows, i, 0), project: num_at(rows, i, 1), task: num_at(rows, i, 2), rule: text_at(rows, i, 3),
+            agent: text_at(rows, i, 4), node: text_at(rows, i, 5), due: num_at(rows, i, 6), next: text_at(rows, i, 7), paused: num_at(rows, i, 8) == 1 })
+    }
+    if std.json.encode(found) == std.json.encode(s.routines) { return false }
+    s.routines = move found
+    true
+}
+
+/// What a routine's lead gets on top of its goal: the last answer, so it can say what is new.
+fn routine_note(s: State, p: Project, k: u64) -> str {
+    for r in s.routines {
+        if r.task != p.ids[k] { continue }
+        let last = ""
+        for run in p.runs { if run.task == k && run.status == "Done" && !run.output.is_empty() { last = run.output.clone() } }
+        let past = if last.is_empty() { " This is its first run." } else { " If nothing changed since your last answer, say so in one sentence. Your last answer was:\n\n${short_label(last, 3000)}" }
+        return "\n\nThis goal repeats (${r.rule}). Answer it directly from the project's files and Git history, and propose tasks only for work that is needed now.$past"
+    }
+    ""
+}
+
+layer Berlin2026: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    // Summer time from 29 March 2026 to 25 October 2026, both at 01:00 UTC.
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if t.ns >= 1774746000000000000 && t.ns < 1792890000000000000 { 7200 } else { 3600 }
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "schedules are read the way people write them" {
+    for good in ["daily 9:00", "Weekdays at 17:30", "mon,wed,sun 00:05", "every 15m", " every  2h ", "weekends 23:59"] { assert read_rule(good).is_some() }
+    for bad in ["", "daily", "daily 24:00", "daily 9:5", "funday 9:00", "every 5m", "every h", "every 200h", "every -1h", "mon, 9:00", "9:00"] { assert read_rule(bad).is_none() }
+}
+
+test "a schedule keeps its local time when the clocks change and skips what it missed" {
+    provide { Berlin2026 } {
+        let .Some(daily) = read_rule("daily 09:00") else { assert false; return }
+        // Saturday 28 March 2026, 09:00 in Berlin is 08:00 UTC. The next day it is 07:00 UTC.
+        assert next_due(daily, 0, 1774684800)? == 1774684800 + 23 * 3600
+        assert next_due(daily, 0, 1774684799)? == 1774684800
+        // 24 October 2026, 09:00 is 07:00 UTC, then 08:00 UTC.
+        assert next_due(daily, 0, 1792825200)? == 1792825200 + 25 * 3600
+        // 02:30 does not exist on 29 March, and happens twice on 25 October.
+        let .Some(night) = read_rule("daily 02:30") else { assert false; return }
+        assert next_due(night, 0, 1774684800)? == 1774747800
+        assert next_due(night, 0, 1792825200)? == 1792888200
+        assert next_due(night, 0, 1792888200)? == 1792888200 + 25 * 3600
+        // The same Saturday to Monday.
+        let .Some(monday) = read_rule("mon 09:00") else { assert false; return }
+        assert next_due(monday, 0, 1774684800)? == 1774684800 + 47 * 3600
+        let .Some(half) = read_rule("every 30m") else { assert false; return }
+        assert next_due(half, 1000, 1000)? == 2800 && next_due(half, 1000, 10000)? == 11800
+    }
+}
+
+test "a due routine runs once, skips while busy and stays quiet when paused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert !add_routine(mut db, Routine { project: 1, rule: "sometimes", agent: "Codex", node: "Local" }, "Look")?.is_empty()
+        assert add_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Look for failing tests")?.is_empty()
+        let s = State { projects: [] }
+        assert sync(mut db, mut s)? && s.routines.len() == 1 && s.projects[0].leads == [0]
+        fire_routines(mut db, s)?
+        assert !sync(mut db, mut s)?
+        // Three hours away from the computer lead to one run.
+        std.sys.Clock.sleep(std.time.seconds(3 * 3600 + 60))
+        let stale = s.clone()
+        fire_routines(mut db, s)?
+        fire_routines(mut db, stale)?
+        assert sync(mut db, mut s)? && s.projects[0].runs.len() == 1 && s.projects[0].runs[0].approved
+        assert s.routines[0].due == 4 * 3600
+        std.sys.Clock.sleep(std.time.seconds(3600))
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && s.routines[0].due == 5 * 3600
+        settle(mut db, s.projects[0].runs[0], "/none", Reply { status: "Done", output: "All green." })?
+        pause_routine(mut db, s.routines[0], true)?
+        let _ = sync(mut db, mut s)?
+        assert routine_note(s, s.projects[0], 0).contains("All green.")
+        std.sys.Clock.sleep(std.time.seconds(7200))
+        fire_routines(mut db, s)?
+        pause_routine(mut db, s.routines[0], false)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && s.routines[0].due == 7 * 3600
+        drop_routine(mut db, 1)?
+        assert sync(mut db, mut s)? && s.routines.is_empty() && s.projects[0].tasks.len() == 1
+    }
+}

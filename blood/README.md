@@ -43,7 +43,8 @@ the original CLI and machine. Keep the same login, checkout and worker name.
 The CLI must still retain that session. The worker flags a changed session ID
 in history. Older runs without a session ID can only start fresh.
 
-All desktop agents wait for launch approval, including resumed turns. A CLI
+All desktop agents wait for launch approval, including resumed turns. Tasks of a
+plan you approved and routines you added start without asking again. A CLI
 requiring a terminal can fail in this noninteractive worker. OpenCode needs
 version 2, installed as `opencode2`.
 
@@ -62,6 +63,29 @@ tasks it waits for.
   once and tells you what happened. It can propose more tasks, which need a new
   approval.
 - Each task's changes stay on its own branch. Nothing is merged for you.
+
+## Routines
+
+A routine gives a lead the same goal on a schedule. Add one in the project's
+**Routines** tab, or in the terminal:
+
+```sh
+./blood/threadlane routine "weekdays 09:00" codex "List what changed since your last answer."
+./blood/threadlane routines
+```
+
+- Write when it runs as `daily 09:00`, `weekdays 17:30`, `weekends 10:00`,
+  `mon,thu 08:00`, `every 30m` or `every 2h`. The shortest interval is 15 minutes.
+  Times follow this computer's time zone, including summer time.
+- Adding a routine approves the launches of its lead, which only reads the
+  project. Work it proposes, and Claude's tool calls, still ask in **Inbox**.
+- Each run sees its last answer, so it can report what is new. The runs are in
+  the routine's task.
+- A run that is still going, or waits for an answer, makes the routine skip its
+  next times. Times missed while the hub was off or the computer slept lead to
+  one run when it is back.
+- Removing a routine keeps its task and history. After a restart of the computer,
+  routines continue once you open Threadlane.
 
 ## Worktrees, changes and pull requests
 

@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 2
+const SCHEMA_VERSION: u64 = 3
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -21,6 +21,7 @@ const SCHEMA_2: [str; 5] = [
     "ALTER TABLE runs ADD COLUMN plan TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE runs ADD COLUMN approved INTEGER NOT NULL DEFAULT 0",
 ]
+const SCHEMA_3: str = "CREATE TABLE routines(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, task INTEGER NOT NULL, rule TEXT NOT NULL, agent TEXT NOT NULL, node TEXT NOT NULL, due INTEGER NOT NULL, next TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0)"
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -58,6 +59,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         let found = num_at(tx.query("PRAGMA user_version")?, 0, 0)
         if found < 1 { for sql in SCHEMA { let _ = tx.exec(sql)? } }
         if found < 2 { for sql in SCHEMA_2 { let _ = tx.exec(sql)? } }
+        if found < 3 { let _ = tx.exec(SCHEMA_3)? }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -205,6 +207,7 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
 /// Load what other processes, or this one, wrote since the last call.
 fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let changed = load_machines(mut db, mut s)?
+    if load_routines(mut db, mut s)? { changed = true }
     // One read transaction, so a run never arrives before its task.
     db.transaction { mut tx =>
         let rows = read_sql(mut tx, "SELECT id, directory, title, draft, task_draft, messages, decision FROM projects WHERE id > ? ORDER BY id", [num(s.seen_project)])?

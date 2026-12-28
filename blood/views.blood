@@ -411,6 +411,55 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// The project's schedules, with a line to add one.
+fn routines(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let box = framed(mut v, 10.0)
+    v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        entry(mut v, "text", "What should ${AGENTS[s.agent]} check or prepare each time?", s.routine_text) { move text => .RoutineText(move text) }
+        v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+        rule(mut v, "rule")
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon(mut v, "clock", "clock", 12.0, MUTED)
+            v.row("when", ui.Box { w: .Fixed(140.0) }) { mut v =>
+                entry(mut v, "when", "weekdays 09:00", s.routine_when) { move text => .RoutineWhen(move text) }
+                v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+            }
+            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.agent == i, .Agent(i)) }
+            push(mut v)
+            button(mut v, "Add routine", "plus", "Add", .Primary, .AddRoutine)
+        }
+    }
+    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    let any = false
+    for r in s.routines { if r.project == p.id { any = true } }
+    if !any {
+        nothing(mut v, "clock.arrow.circlepath", "No routines yet", "${AGENTS[s.agent]} reads the project on a schedule and reports back. It asks before it starts any work. Try daily 09:00, mon,thu 08:00 or every 2h.") { mut _v => }
+        return
+    }
+    v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+        for r in s.routines {
+            if r.project != p.id { continue }
+            let .Some(k) = spot(p, r.task) else { continue }
+            let card = framed(mut v, 12.0)
+            v.row("routine${r.id}", ui.Box { align: .Center, gap: 8.0, style: card }) { mut v =>
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    let name = strong(mut v)
+                    let quiet = muted(mut v)
+                    para(mut v, "title", headline(p.tasks[k], 90), name)
+                    let where = if r.node == "Local" { r.agent.clone() } else { "${r.agent} on ${r.node}" }
+                    para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
+                }
+                chip(mut v, "state", state(p, k))
+                button(mut v, "open", "", "Open", .Secondary, .Task(k))
+                button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id))
+                button(mut v, "pause", "", if r.paused { "Resume" } else { "Pause" }, .Secondary, .Pause(r.id))
+                button(mut v, "drop", "", "Remove", .Quiet, .Drop(r.id))
+            }
+        }
+    }
+}
+
 fn machines(s: State, mut v: ui.View<Msg>) {
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         for i in 0..s.nodes.len() {

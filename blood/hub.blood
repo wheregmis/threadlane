@@ -200,7 +200,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let prompt = if !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
-                lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task))
+                lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task), routine_note(s, p, r.task))
             }
             let ticket = Ticket { review: true, bases, agent: agent_index(r.agent), prompt, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
@@ -269,7 +269,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
     if r.approved && !job.request.is_empty() {
-        // The person approved this launch with the plan. Record it like any answer, for this question only.
+        // The person approved this launch with the plan or the routine. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer) VALUES(?, ?, ?, 'allow')", [num(r.id), txt(job.request), txt(job.question)])?
             let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved', rev = $RUN_REV WHERE id = ?", [num(r.id)])?
@@ -309,6 +309,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     let _ = sync(mut db, mut s)?
     report_goals(mut db, s)?
+    fire_routines(mut db, s)?
     let _ = sync(mut db, mut s)?
     let queue = s.live.clone()
     queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)

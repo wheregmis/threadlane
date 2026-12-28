@@ -30,7 +30,7 @@ const PLAN_FORM: str = "To propose tasks, end your reply with one block in exact
 ```
 `after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
 
-fn lead_prompt(goal: str, agents: Vec<str>, own: str, board: str) -> str {
+fn lead_prompt(goal: str, agents: Vec<str>, own: str, board: str, routine: str) -> str {
     let known = if board.is_empty() { "" } else { "\n\nTasks already on the board, for context only:\n$board" }
     "$goal
 
@@ -39,7 +39,7 @@ You are the lead for this project. The text above is the goal. Read the code as 
 
 $PLAN_FORM
 
-Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks for another. Before the block, say in two or three sentences how you split the work. If the goal is only a question, or too unclear to plan, answer or ask without a block.$known"
+Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks for another. Before the block, say in two or three sentences how you split the work. If the goal is only a question, or too unclear to plan, answer or ask without a block.$routine$known"
 }
 
 fn read_plan(text: str) -> Answer {

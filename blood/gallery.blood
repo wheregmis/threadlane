@@ -87,6 +87,13 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
         shot(g, dir, "plan", 1240.0, 760.0)
+        g.projects[0].id = 1
+        g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
+        g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false }
+            Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]
+        navigate(mut g, 5)
+        shot(g, dir, "routines", 1240.0, 760.0)
+        shot(g, dir, "routines-small", 860.0, 560.0)
         on(mut s, .NewTask, mut cmds)
         shot(s, dir, "new", 1240.0, 760.0)
         on(mut s, .AddFolder, mut cmds)

@@ -14,6 +14,10 @@ const HELP: str = "Threadlane
   threadlane wait T-1                        Wait for the task's run, and fail if it did
   threadlane inbox                           List questions that wait for you
   threadlane approve T-1 | decline T-1       Answer a task's question
+  threadlane routine WHEN AGENT TEXT [--on MACHINE]
+                                             Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
+  threadlane routines                        List this folder's routines
+  threadlane routine run | pause | resume | remove R-1
   threadlane machines [forget NAME]          List machines, or remove one
   threadlane status                          Show the hub and everything in progress
   threadlane hub start | stop                Control the background hub. Running agents continue
@@ -78,7 +82,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "routine", "routines", "machines", "status", "hub"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -105,7 +109,7 @@ fn enter(mut s: State, cwd: str) -> bool {
 fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let verb = args[0].clone()
-    let node = if verb == "run" || verb == "goal" { flag(mut args, "--on") } else { "" }
+    let node = if verb == "run" || verb == "goal" || verb == "routine" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
     let n = args.len()
     let usage = "Run threadlane help to see how to use $verb."
@@ -157,6 +161,53 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         start(mut db, mut s, if node.is_empty() { "Local" } else { node.clone() })?
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued. Approve the lead, then its plan: threadlane inbox")
+        return 0u8
+    }
+    if verb == "routine" {
+        if n == 3 {
+            let name = args[2]
+            let id = std.json.decode<u64>(if name.starts_with("R-") || name.starts_with("r-") { name[2..name.len()].clone() } else { name.clone() }) ?? 0
+            let .Some(r) = find_routine(s, id) else { return problem("There is no routine $name.") }
+            match args[1] {
+                "run" => { if !wake(mut db, s, r)? { return problem("R-$id is still running or waits for your answer.") } }
+                "pause" => pause_routine(mut db, r, true)?
+                "resume" => pause_routine(mut db, r, false)?
+                "remove" => drop_routine(mut db, id)?
+                _ => return problem(usage)
+            }
+            let _ = ensure_hub(s.home)
+            say("Done.")
+            return 0u8
+        }
+        if n != 4 { return problem(usage) }
+        let agent = agent_index(args[2])
+        if agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
+        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        if !enter(mut s, cwd) {
+            add_project(mut db, cwd)?
+            let _ = sync(mut db, mut s)?
+            if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
+        }
+        let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[agent], node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+        if !wrong.is_empty() { return problem(wrong) }
+        let _ = sync(mut db, mut s)?
+        let r = s.routines[s.routines.len() - 1]
+        say("R-${r.id}  Next ${r.next}")
+        return if ensure_hub(s.home) { 0u8 } else { problem("Added, but the hub could not start.") }
+    }
+    if verb == "routines" {
+        if n != 1 { return problem(usage) }
+        let count = 0u64
+        if enter(mut s, cwd) {
+            let p = s.projects[s.project]
+            for r in s.routines {
+                if r.project != p.id { continue }
+                let .Some(k) = spot(p, r.task) else { continue }
+                count += 1
+                say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}  ${describe(p, k)}")
+            }
+        }
+        if count == 0 { say("No routines for $cwd.") }
         return 0u8
     }
     if verb == "tasks" {

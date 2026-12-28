@@ -85,7 +85,7 @@ fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.
 }
 
 /// Apply the messages that change shared work. Everything else only moves around the window.
-fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     match msg {
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
@@ -108,6 +108,13 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs } fa
             s.selected = s.projects[i].tasks[k].clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
+        .AddRoutine => {
+            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], node: s.nodes[s.target].clone() }, s.routine_text)?
+            if s.notice.is_empty() { s.routine_text = "" }
+        }
+        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if wake(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
+        .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
+        .Drop(id) => drop_routine(mut db, id)?
         .After(k) => toggle_after(mut db, mut s, k)?
         .Answer(p, j, path, ok) => {
             if p < s.projects.len() && j < s.projects[p].runs.len() {
@@ -137,7 +144,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs } fa
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .Scan => {
             let _ = sync(mut db, mut s)?
             return
         }
@@ -207,10 +214,10 @@ fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Proce
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }
-            let shared = match msg { .Run | .Auto | .Plan | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
+            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
             ticks += 1
-            // The hub normally outlives this window. Bring it back if it stopped with work left.
-            if shared || (msg is .Tick && !state.live.is_empty() && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
+            // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
+            if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             on(mut state, move msg, mut cmds)
             if state.page == 4 && !state.scanning {
                 update_machines(mut state)

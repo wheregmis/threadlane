@@ -1,6 +1,6 @@
 namespace threadlane
 
-const PAGES: [str; 5] = ["Inbox", "Chat", "Tasks", "Run history", "Machines"]
+const PAGES: [str; 6] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines"]
 const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
 
 pub fn main() -> u8 {
@@ -37,6 +37,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 else if s.page == 1 { transcript(s, mut v) }
                 else if s.page == 3 { history(s.projects[s.project], mut v) }
                 else if s.page == 4 { machines(s, mut v) }
+                else if s.page == 5 { routines(s, mut v) }
                 else if s.task is .Some(k) { task_page(s, k, mut v) }
                 else { board(s, mut v) }
             }
@@ -124,7 +125,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
     }
     v.col("tabs", ui.Box {}) { mut v =>
         v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
-            for i in [2u64, 1, 3] {
+            for i in [2u64, 1, 5, 3] {
                 let here = s.page == i
                 press(mut v, PAGES[i], PAGES[i], if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style {}, .Go(i)) { mut v =>
                     v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
