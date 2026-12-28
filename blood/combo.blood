@@ -221,7 +221,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
-        let from = ui.key("window").child("middle").child("project").child("composer").child("model").child("name")
+        let from = ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("model").child("value").child("model").child("name")
         press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
         assert s.view.menu.kind == MODEL && s.view.menu.from == from.bits
         // The search field has the keyboard, so typing and arrows need no click.
@@ -233,7 +233,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
         press_on(mut s, mut scene, mut sh, .Commit { text: "model-7" })
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert picked(s) == "model-7" && s.view.menu.kind == 0
-        press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("middle").child("project").child("composer").child("model").child("effort").child("open").child("action") })
+        press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("model").child("value").child("model").child("effort").child("open").child("action") })
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
@@ -293,6 +293,26 @@ test "the keyboard goes to the name when the project settings open" {
         assert !s.view.adding
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert s.view.adding
+    }
+}
+
+test "the keyboard goes to the name when the agent dialog opens, and back to its button" {
+    provide { ui.WindowHost } {
+        let s = State { view: View { page: .Team }, team: [Member { name: "Reviewer" }] }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let page = ui.key("window").child("middle").child("project")
+        for (from, name) in [(page.child("part").child("new"), "-2"), (page.child("members").child("member-Reviewer").child("edit"), "Reviewer")] {
+            press_on(mut s, mut scene, mut sh, .Activate { id: from.child("action") })
+            if name == "-2" { press_on(mut s, mut scene, mut sh, .Commit { text: name.clone() }) }
+            assert s.view.member_open && s.view.member.name == name
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+            assert !s.view.member_open
+            press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+            assert s.view.member_open
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        }
     }
 }
 

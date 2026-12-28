@@ -72,7 +72,7 @@ namespace threadlane
     folder: str = ""
     notice: str = ""
     save_error: bool = false
-    // The form on the Team page.
+    // The dialog for an agent of the team.
     member_open: bool = false
     page: Page = .Tasks
     // How the Tasks page shows them: as a board, a list or a graph.
@@ -240,6 +240,7 @@ fn navigate(mut s: State, page: Page) {
     s.view.notice = ""
     s.view.follow = ""
     s.view.managing = false
+    s.view.member_open = false
     s.view.sure = false
     s.view.space_sure = ""
     s.view.merging = Merging {}
@@ -406,13 +407,19 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .MemberMost(n) => s.view.member.most = n
         .MemberMode(mode) => s.view.member.mode = mode
         .EditMember(name) => {
+            // Without a name it opens an empty form, or closes the one that is open.
+            let page = ui.key("window").child("middle").child("project")
+            if name.is_empty() && s.view.member_open {
+                // The button that opened it takes the keyboard back.
+                cmds.focus((if find_member(s.team, s.view.member.name) is .Some(m) { page.child("members").child("member-${m.name}").child("edit") } else { page.child(if s.team.is_empty() { "empty" } else { "part" }).child("new") }).child("action"))
+            } else { cmds.focus(ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("name").child("value").child("field").child("text")) }
+            s.view.notice = ""
+            s.view.member_open = !name.is_empty() || !s.view.member_open
+            s.view.member = Member {}
             if find_member(s.team, name) is .Some(m) {
                 pick_agent(mut s, name)
-                s.view.notice = ""
                 s.view.member = m.clone()
-            } else { s.view.member = Member {} }
-            // Without a name it opens an empty form, or closes the one that is open.
-            s.view.member_open = !name.is_empty() || !s.view.member_open
+            }
         }
         .Palette => {
             let again = s.view.menu.kind == PALETTE
