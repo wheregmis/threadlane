@@ -183,16 +183,22 @@ Claude and OpenCode are limited in two more ways:
 
 - **Reading.** Your home folder is closed, except for the project, your Git settings, the
   agent's own files and the folders of tools such as Node, Rust or Python. SSH keys, shell
-  settings, documents and what you did in other Claude sessions stay closed. Files outside
-  your home folder can still be read, and on a Mac the Keychain can be reached. Variables
-  that look like secrets are left out. OpenCode keeps those that end in `_API_KEY`, because
-  it signs in with them.
+  settings, documents and what you did in other Claude sessions stay closed. So do
+  the clipboard, Spotlight, the iOS Simulator and the Keychain, except for Claude's own
+  sign-in. Files outside your home folder can still be read. Variables that look like secrets
+  are left out, except those ending in `_API_KEY` for OpenCode, because it signs in with them.
+  macOS lets programs see each other's variables, so a key in another program's can be found.
+  Linux keeps other programs out of sight.
 - **The internet.** They reach their AI services, and in tasks also GitHub and the usual package
   registries. For any other site, Inbox asks **Let agents connect to example.com?** Your
-  answer counts for that run, and **Always allow** for the project. Threadlane sees the
-  name of a site and not what is sent there. On a Mac, programs on this computer stay
-  reachable. On Linux they are not, so a test that needs a database or another server has to
-  start it in the same run. A tool that ignores the usual proxy settings has no connection.
+  answer counts for that run, and **Always allow** for the project. Threadlane checks
+  that a connection names the site you allowed, but does not see what is sent there. A tool
+  that ignores the usual proxy settings has no connection.
+  - On a Mac, programs on this computer stay reachable, and others on your network can reach a
+    server that an agent starts. Before macOS 27, Go and newer versions of pip cannot check
+    certificates here, so they cannot download.
+  - On Linux, a run has a network of its own. A test that needs a database or another server
+    has to start it in the same run, and you cannot open a server that an agent starts.
 
 npm, Cargo, pip and similar tools get a cache for each project in
 `~/Library/Caches/threadlane-blood`, or `~/.cache/threadlane-blood` on Linux. You can delete it

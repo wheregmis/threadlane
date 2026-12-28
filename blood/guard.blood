@@ -11,10 +11,13 @@ const SANDBOX: str = "/usr/bin/sandbox-exec"
 // Claude's hook writes its questions in the job folder, and only the hub writes the answers.
 // The home folder is closed for reading, except for what is listed in guarded(). The only way to the internet is the
 // proxy in network.blood, and names are looked up there too, because a lookup can carry data out as well.
-// shortcut: the Keychain stays reachable, because Claude gets its sign-in there. macOS asks before it gives out most other items.
+// Of macOS's own services only a few that look up users and write logs are open. Others would search files, read the
+// clipboard or the Keychain, or connect to the internet for an agent.
+// shortcut: macOS has no rule for who may connect to a server that an agent starts, and lets programs read each other's environment.
 const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleevent-send)(deny lsopen)(deny file-write*)
 (deny network-outbound)
-(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket (subpath (param \"PLACE\"))))
+(deny mach-lookup)(allow mach-lookupSERVICES)
+(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket (subpath (param \"PLACE\"))))PORTS
 (deny file-read-data (subpath (param \"HOME\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (subpath (param \"POOL\")))
 (allow file-read-data (literal (param \"HOME\"))OPEN)
 (deny file-read-dataSHUT)
@@ -27,6 +30,20 @@ const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleev
  (require-all (subpath (param \"POOL\")) (require-not (subpath (param \"PLACE\")))))
 (allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
 (deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
+
+const MAC_SERVICES: [str; 7] = ["com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership", "com.apple.system.logger", "com.apple.logd", "com.apple.system.notification_center", "com.apple.bsd.dirhelper", "com.apple.FSEvents"]
+
+// Go and newer versions of pip check certificates with this one. Since macOS 27 it does not fetch what a certificate
+// points to, tried with a certificate made for it. Older versions may, so there it stays closed and those two cannot connect.
+const TRUST_SERVICE: str = "com.apple.trustd.agent"
+fn trust_open(version: str) -> bool { (std.text.parse_u64(version.trim().split(".")[0]) ?? 0) >= 27 }
+
+/// Close the ports of all proxies except this run's. macOS keeps a port closed after the rule for this computer only when it is written with `tcp` and `*`.
+fn port_rules(port: u64) -> str {
+    let all = ""
+    for n in PROXY_PORT..PROXY_PORT + PROXY_PORTS { all = "$all (remote tcp \"*:$n\")" }
+    if port == 0 { "(deny network-outbound$all)" } else { "(deny network-outbound$all)(allow network-outbound (remote tcp \"localhost:$port\"))" }
+}
 
 // What agents may read in the home folder, besides their copy: tools, and the settings those need.
 const TOOL_PLACES: [str; 67] = ["Library/Application Support/mbx", ".gitconfig", ".gitignore", ".gitignore_global", ".gitattributes", ".config/git", ".agents", ".local/bin", ".local/lib", ".local/share/mise", ".local/share/uv", ".local/share/fnm", ".local/share/pnpm", ".local/share/rtx", ".config/mise"
@@ -100,6 +117,7 @@ test "an agent gets the tools on PATH, and no secrets" {
     }
     for bad in ["NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "db_password", "STRIPE_KEY", "OPENAI_API_KEY"] { assert secret_name(bad, 1) }
     for fine in ["PATH", "ANTHROPIC_API_KEY", "KEYBOARD", "HOME"] { assert !secret_name(fine, 1) }
+    assert trust_open("27.4\n") && !trust_open("26.6.1") && !trust_open("")
     assert !secret_name("OPENAI_API_KEY", 2) && secret_name("NPM_TOKEN", 2)
 }
 
@@ -174,7 +192,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     for path in SECRET_PLACES { shut.push("$home/$path") }
     if agent == 1 {
         let own = std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
-        for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude", "$home/Library/Keychains", "$home/Library/Preferences/com.apple.security.plist"] { open.push(path.clone()) }
+        for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude"] { open.push(path.clone()) }
         for path in CLAUDE_PRIVATE { shut.push("$own/$path") }
     } else { for path in ["$config/opencode", "$state/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode"] { open.push(path.clone()) } }
     if !mac {
@@ -192,6 +210,8 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         return confined(cmd, job, agent_env(agent, port, cache), [open, shut, read, write, closed], port, door)
     }
     let safe = std.sys.argv_command([SANDBOX.clone()])
+    let services = ""
+    for name in MAC_SERVICES { services = "$services (global-name \"$name\")" }
     let lists = ["", ""]
     for (n, paths) in [(0u64, open), (1u64, shut)] {
         for i in 0..paths.len() {
@@ -201,6 +221,9 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
             lists[n] = "${lists[n]} (subpath (param \"L$n-$i\"))"
         }
     }
+    let system = std.sys.argv_command(["/usr/bin/sw_vers", "-productVersion"])
+    system.stdout = .Capture
+    if trust_open(execute(system).output) { services = "$services (global-name \"$TRUST_SERVICE\")" }
     let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", base_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
         ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == "Done" { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
@@ -208,8 +231,11 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         std.sys.arg(mut safe, "-D")
         std.sys.arg(mut safe, "${p.0}=${real_path(p.1)}")
     }
-    for a in ["-p", PROFILE.replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})")] { std.sys.arg(mut safe, a) }
+    for a in ["-p", PROFILE.replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
+    let tools = if agent == 1 { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
     for a in agent_env(agent, port, cache) { std.sys.arg(mut safe, a) }
+    if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
+    for a in ["THREADLANE_PROXY=$port"] { std.sys.arg(mut safe, a) }
     std.sys.arg(mut safe, cmd.program)
     for a in cmd.args { std.sys.arg(mut safe, a) }
     move safe

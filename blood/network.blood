@@ -2,7 +2,8 @@ namespace threadlane
 
 // On a Mac, Claude and OpenCode and all they start reach the internet only through this proxy, because the sandbox
 // closes every other way out. It lets through the hosts below and asks the person about any other one.
-// It sees names and not what is sent, so an agent can still put data into a service that is on the list.
+// It sees names and not what is sent, so an agent can still put data into a service that is on the list. A name
+// is checked against the one the connection itself uses, because servers that share an address answer for both.
 // shortcut: programs on this computer stay reachable, so a proxy of the person's own would be a way around this.
 const AI_HOSTS: [str; 5] = ["anthropic.com", "claude.ai", "claude.com", "opencode.ai", "models.dev"]
 // OpenCode works with the person's own accounts at these.
@@ -18,6 +19,11 @@ const REPORT_HOSTS: [str; 4] = ["datadoghq.com", "sentry.io", "statsig.com", "po
 const HOSTS_ASKED: u64 = 20
 // How many connections are open at once. Another one waits.
 const CONNECTIONS: u64 = 64
+// The proxies of all runs listen here, and the sandbox closes these ports except the run's own.
+const PROXY_PORT: u64 = 47200
+const PROXY_PORTS: u64 = 64
+const ITEM_HEAD: str = "ITEM / HTTP/1.1"
+const HELLO_LIMIT: u64 = 65536
 
 // What every question about a connection starts with. The first line is also its rule.
 const NET_ASK: str = "Let agents connect to "
@@ -25,7 +31,7 @@ const NET_ASK: str = "Let agents connect to "
 /// Which hosts were asked about in this run: 0 while the question is open, 1 allowed, 2 refused.
 priv struct Door { asked: Vec<(str, u8)> = [] }
 
-priv fn listed(hosts: [str], host: str) -> bool {
+fn listed(hosts: [str], host: str) -> bool {
     for h in hosts { if h == host { return true } }
     false
 }
@@ -105,54 +111,236 @@ priv fn refuse(fd: std.os.Fd, status: str, why: str) needs { std.sys.Net } {
     std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text").view_of()) ?? {}
 }
 
-/// Where a request to the proxy goes, and what to send there first. A plain HTTP request is sent on as if the program had connected itself.
-fn proxied(head: str) -> Option<(str, u64, str)> {
-    let end = head.find("\r\n") ?? return .None
-    let words = std.text.split(head[0..end].clone(), " ")
-    if words.len() != 3 { return .None }
+/// One plain HTTP request: where it goes, how it is sent on, and how many bytes follow it.
+struct Way { host: str = "", port: u64 = 0, first: str = "", body: u64 = 0 }
+
+/// Read a request to the proxy, or one inside a connection to `inside` that is already allowed. Anything unusual is refused,
+/// because a server could read it as a request for another host.
+fn proxied(head: str, inside: str = "", port: u64 = 80) -> Option<Way> {
+    let lines = std.text.split(head, "\r\n")
+    let words = std.text.split(lines[0], " ")
+    if words.len() != 3 || !listed(["HTTP/1.1", "HTTP/1.0"], words[2]) || words[0].is_empty() { return .None }
+    for i in 0..words[0].len() { let b = words[0].byte(i); if b < 65 || b > 90 { return .None } }
     if words[0] == "CONNECT" {
+        if !inside.is_empty() { return .None }
         let .Some(at) = host_port(words[1], 443) else { return .None }
-        return .Some((at.0.clone(), at.1, ""))
+        return .Some(Way { host: at.0.clone(), port: at.1 })
     }
-    if !words[1].starts_with("http://") { return .None }
-    let rest = words[1][7..words[1].len()].clone()
-    let slash = rest.find("/") ?? rest.len()
-    let .Some(at) = host_port(rest[0..slash].clone(), 80) else { return .None }
-    let first = "${words[0]} ${if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() }} HTTP/1.1\r\nConnection: close"
-    for line in std.text.split(head[end + 2..head.len()].clone(), "\r\n") {
-        let name = line.lower()
-        // One connection serves one request, because the next one could name another host.
-        if !name.starts_with("connection:") && !name.starts_with("proxy-") { first = "$first\r\n$line" }
+    let way = Way { host: inside.clone(), port }
+    let path = words[1].clone()
+    if path.starts_with("http://") {
+        let rest = path[7..path.len()].clone()
+        let slash = rest.find("/") ?? rest.len()
+        let .Some(at) = host_port(rest[0..slash].clone(), 80) else { return .None }
+        if !inside.is_empty() && (at.0 != inside || at.1 != port) { return .None }
+        way.host = at.0.clone()
+        way.port = at.1
+        path = if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() }
+    } else if inside.is_empty() || !path.starts_with("/") { return .None }
+    // The checked name goes on, not the program's own.
+    way.first = "${words[0]} $path HTTP/1.1\r\nHost: ${if way.port == 80 { way.host.clone() } else { "${way.host}:${way.port}" }}\r\nConnection: close"
+    let sized = false
+    for n in 1..lines.len() {
+        let line = lines[n].clone()
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return .None
+        let name = line[0..colon].lower()
+        if name.is_empty() || line.contains("\r") || line.contains("\n") { return .None }
+        for i in 0..name.len() { let b = name.byte(i); if b <= 32 || b > 126 { return .None } }
+        // shortcut: a body has to say its length. Chunked uploads without encryption are refused.
+        if name == "transfer-encoding" || (name == "content-length" && sized) { return .None }
+        if name == "content-length" {
+            sized = true
+            way.body = std.text.parse_u64(line[colon + 1..line.len()].trim()) ?? return .None
+        }
+        // One connection serves one request.
+        if name == "host" || name == "connection" || name == "keep-alive" || name == "upgrade" || name.starts_with("proxy-") { continue }
+        way.first = "${way.first}\r\n$line"
     }
-    .Some((at.0.clone(), at.1, first))
+    way.first = "${way.first}\r\n\r\n"
+    .Some(way)
 }
 
-priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let got = std.bytes.Bytes.new()
-    let end = 0u64
-    while end == 0 {
-        if (std.sys.Net.recv(fd, mut got) ?? 0) == 0 || got.len() > 65536 { return }
-        for i in 3..got.len() { if end == 0 && got.byte(i) == 10 && got.byte(i - 1) == 13 && got.byte(i - 2) == 10 && got.byte(i - 3) == 13 { end = i - 3 } }
+/// The server name at the start of an encrypted connection.
+enum Hello { More, Bad, Name(str) }
+
+priv fn be(d: [u8], at: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in at..at + n { v = v * 256 + d[i].to_u64() }
+    v
+}
+
+fn hello_name(d: [u8]) -> Hello {
+    // The message can be spread over several records.
+    let all: Vec<u8> = []
+    let at = 0u64
+    loop {
+        if at + 5 > d.len() { return .More }
+        let n = be(d, at + 3, 2)
+        if d[at] != 22 || n == 0 || n > 16384 { return .Bad }
+        if at + 5 + n > d.len() { return .More }
+        for i in at + 5..at + 5 + n { all.push(d[i]) }
+        at += 5 + n
+        if all[0] != 1 { return .Bad }
+        if all.len() >= 4 {
+            let size = 4 + be(all, 1, 3)
+            if size > HELLO_LIMIT { return .Bad }
+            // Nothing else may follow in the same record.
+            if all.len() > size { return .Bad }
+            if all.len() == size { break }
+        }
     }
-    let head = std.bytes.to_str(got.view_of()[0..end + 4]) ?? { refuse(fd, "400 Bad Request", "Threadlane cannot read this request."); return }
-    let .Some(way) = proxied(head) else { refuse(fd, "403 Forbidden", "Threadlane passes on only connections to named hosts."); return }
-    if !may_reach(door, dir, agent, commands, way.0, way.1) { refuse(fd, "403 Forbidden", "Threadlane does not let this run connect to ${way.0}. Work without it, or tell the person why you need it."); return }
-    let found = std.sys.Dns.resolve(way.0) ?? []
+    let end = all.len()
+    let i = 38u64
+    for width in [1u64, 2, 1] {
+        if i + width > end { return .Bad }
+        i += width + be(all, i, width)
+    }
+    if i + 2 > end || i + 2 + be(all, i, 2) != end { return .Bad }
+    i += 2
+    let name = ""
+    let named = false
+    while i < end {
+        if i + 4 > end { return .Bad }
+        let kind = be(all, i, 2)
+        let size = be(all, i + 2, 2)
+        i += 4
+        if i + size > end { return .Bad }
+        // An encrypted name would be the real one.
+        if kind == 65037 { return .Bad }
+        if kind == 0 {
+            if named || size < 5 || be(all, i, 2) != size - 2 || all[i + 2] != 0 || be(all, i + 3, 2) != size - 5 { return .Bad }
+            named = true
+            name = std.text.from_utf8_lossy(all[i + 5..i + size]).lower()
+        }
+        i += size
+    }
+    .Name(name)
+}
+
+/// Where the first empty line is, or the length when there is none yet.
+priv fn head_end(got: std.bytes.Bytes) -> u64 {
+    for i in 3..got.len() { if got.byte(i) == 10 && got.byte(i - 1) == 13 && got.byte(i - 2) == 10 && got.byte(i - 3) == 13 { return i + 1 } }
+    got.len()
+}
+
+/// Read a whole head into `got`, which may already hold a part, and give its length. 0 when there is none.
+priv fn read_head(fd: std.os.Fd, mut got: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    loop {
+        let end = head_end(got)
+        if end >= 4 && got.byte(end - 1) == 10 && got.byte(end - 2) == 13 && got.byte(end - 3) == 10 && got.byte(end - 4) == 13 { return end }
+        if got.len() > HELLO_LIMIT || (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { return 0 }
+    }
+}
+
+/// Pass on `size` bytes after a head that ends at `end`, and no more.
+priv fn pump_body(from: std.os.Fd, to: std.os.Fd, mut got: std.bytes.Bytes, end: u64, size: u64) needs { std.sys.Net } {
+    let left = size
+    let at = end
+    loop {
+        let n = if got.len() - at < left { got.len() - at } else { left }
+        if n > 0 { std.sys.Net.send(to, got.view_of()[at..at + n]) ?? { return } }
+        left -= n
+        if left == 0 { return }
+        got.clear()
+        at = 0
+        if (std.sys.Net.recv(from, mut got) ?? 0) == 0 { return }
+    }
+}
+
+priv fn is_address(host: str) -> bool { let _ = std.sys.IpAddr.parse(host) ?? return false; true }
+
+/// Pass on what a program sends through a connection to `host`, if it is meant for that host.
+priv fn pump_checked(fd: std.os.Fd, up: std.os.Fd, mut got: std.bytes.Bytes, host: str, port: u64) needs { std.sys.Net } {
+    if got.is_empty() && (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { return }
+    let kind = got.byte(0)
+    if kind == 22 {
+        loop {
+            match hello_name(got.view_of()) {
+                .Bad => return
+                .Name(name) => {
+                    // A program leaves the name out when it connects to an address.
+                    if name != host && !(name.is_empty() && is_address(host)) { return }
+                    break
+                }
+                .More => { if got.len() > HELLO_LIMIT * 2 || (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { return } }
+            }
+        }
+    } else {
+        // Another protocol, such as SSH, goes through only on a port that the person was asked about.
+        let web = port == 80 || port == 443
+        if !web && kind >= 65 && kind <= 90 {
+            while !std.text.from_utf8_lossy(got.view_of()).contains("\n") { if got.len() > HELLO_LIMIT || (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { return } }
+            web = std.text.from_utf8_lossy(got.view_of()).contains("HTTP/")
+        }
+        if web {
+            let end = read_head(fd, mut got)
+            if end == 0 { return }
+            let .Some(way) = proxied(std.bytes.to_str(got.view_of()[0..end]) ?? return, host, port) else { return }
+            std.sys.Net.send(up, std.bytes.of_str(way.first).view_of()) ?? { return }
+            pump_body(fd, up, mut got, end, way.body)
+            return
+        }
+    }
+    std.sys.Net.send(up, got.view_of()) ?? { return }
+    pump(fd, up)
+}
+
+/// Whether an address leads back to this computer.
+fn leads_home(ip: std.sys.IpAddr, own: Vec<std.sys.Ipv4Addr>) -> bool {
+    match ip {
+        .V4(a) => a.octets()[0] == 127 || a.octets()[0] == 0 || own.contains(a)
+        .V6(a) => {
+            let b = a.octets()
+            for i in 0..10u64 { if b[i] != 0 { return false } }
+            // An IPv4 address can be written as an IPv6 one.
+            (b[10] == 0 && b[11] == 0) || leads_home(.V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])), own)
+        }
+    }
+}
+
+priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    let end = read_head(fd, mut got)
+    if end == 0 { return }
+    let head = std.bytes.to_str(got.view_of()[0..end]) ?? { refuse(fd, "400 Bad Request", "Threadlane cannot read this request."); return }
+    if agent == 1 && head.starts_with("$ITEM_HEAD\r\nContent-Length: ") {
+        let size = std.text.parse_u64(head["$ITEM_HEAD\r\nContent-Length: ".len()..end - 4]) ?? return
+        while got.len() < end + size { if size > 1048576 || (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { return } }
+        std.sys.Net.send(fd, std.bytes.of_str(answer_item(std.text.from_utf8_lossy(got.view_of()[end..end + size]))).view_of()) ?? {}
+        return
+    }
+    let .Some(way) = proxied(head) else { refuse(fd, "403 Forbidden", "Threadlane passes on only plain requests to named hosts."); return }
+    if !may_reach(door, dir, agent, commands, way.host, way.port) { refuse(fd, "403 Forbidden", "Threadlane does not let this run connect to ${way.host}. Work without it, or tell the person why you need it."); return }
+    let found = std.sys.Dns.resolve(way.host) ?? []
+    let own = std.sys.Net.local_addrs() ?? []
     for text in found {
         let ip = std.sys.IpAddr.parse(text) ?? continue
-        let up = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, way.1.to_u16()), .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
+        // Whoever owns a name decides where it leads. The person allowed a site, not a program on this computer.
+        if !is_address(way.host) && way.host != "localhost" && leads_home(ip, own) { continue }
+        let up = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, way.port.to_u16()), .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
         defer std.sys.Net.close_quiet(move up)
-        if way.2.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n").view_of()) ?? { return } }
-        else { std.sys.Net.send(up, std.bytes.of_str(way.2).view_of()) ?? { return } }
-        if got.len() > end + 4 { std.sys.Net.send(up, got.view_of()[end + 4..got.len()]) ?? { return } }
+        if way.first.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n").view_of()) ?? { return } }
+        else { std.sys.Net.send(up, std.bytes.of_str(way.first).view_of()) ?? { return } }
         scope {
             let back = fork { pump(up, fd) }
-            pump(fd, up)
+            if way.first.is_empty() {
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(got.view_of()[end..got.len()])
+                pump_checked(fd, up, mut rest, way.host, way.port)
+                std.sys.Net.shutdown_write(up) ?? {}
+            } else { pump_body(fd, up, mut got, end, way.body) }
             std.tasks.Task.join_ok(move back)
         }
         return
     }
-    refuse(fd, "502 Bad Gateway", "Threadlane cannot reach ${way.0}.")
+    refuse(fd, "502 Bad Gateway", "Threadlane cannot reach ${way.host}.")
+}
+
+/// Listen on the first free port of the range.
+priv fn open_proxy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    for n in PROXY_PORT..PROXY_PORT + PROXY_PORTS - 1 { return std.sys.Net.listen(std.sys.SocketAddr.localhost(n.to_u16()), std.sys.ListenOptions {}) ?? continue }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost((PROXY_PORT + PROXY_PORTS - 1).to_u16()), std.sys.ListenOptions {})?
 }
 
 /// Run an agent with this proxy as its only way to the internet.
@@ -164,7 +352,7 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
     let nook = std.test.TempDir.with_prefix("threadlane-door-") ?? return Reply { status: "Launch failed", output: "Cannot make a temporary folder." }
     defer nook.close_quiet()
     let socket = if std.sys.Fs.exists(SANDBOX) ?? false { "" } else { "${nook.path()}/net" }
-    let listener = try { if socket.is_empty() { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } else { std.sys.Unix.listen_with_mode(socket, 128, 0o600)? } } catch { std.sys.IoError { .. } => return Reply { status: "Launch failed", output: "Cannot open the connection that this agent's network goes through." } }
+    let listener = try { if socket.is_empty() { open_proxy()? } else { std.sys.Unix.listen_with_mode(socket, 128, 0o600)? } } catch { std.sys.IoError { .. } => return Reply { status: "Launch failed", output: "Cannot open the connection that this agent's network goes through." } }
     defer std.sys.Net.close_quiet(move listener)
     let port = if socket.is_empty() { (std.sys.Net.local_port(listener) ?? 0).to_u64() } else { DOOR_PORT }
     let ready = guarded(cmd, agent, dir, place, root, port, socket)
@@ -197,13 +385,54 @@ test "a run reaches known hosts, and others only through a question" {
     assert known_host(1, true, "github.com", 22) == 0
     assert host_port("Example.COM.:8443", 443) is .Some(a) && a.0 == "example.com" && a.1 == 8443
     for bad in ["", ":443", "a b:1", "x:0", "x:70000", "[::1]:443", "x@y:443"] { assert host_port(bad, 443) is .None }
-    assert proxied("CONNECT a.com:443 HTTP/1.1\r\nHost: b.com\r\n\r\n") is .Some(way) && way.0 == "a.com" && way.2.is_empty()
-    assert proxied("GET http://a.com/x?y HTTP/1.1\r\nHost: a.com\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n") is .Some(got) && got.1 == 80 && got.2 == "GET /x?y HTTP/1.1\r\nConnection: close\r\nHost: a.com\r\n\r\n"
-    assert proxied("GET / HTTP/1.1\r\n\r\n") is .None
+    assert proxied("CONNECT a.com:443 HTTP/1.1\r\nHost: b.com\r\n\r\n") is .Some(way) && way.host == "a.com" && way.port == 443 && way.first.is_empty()
+    assert proxied("GET http://a.com/x?y HTTP/1.1\r\nHost: b.com\r\nAccept: */*\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n") is .Some(got) && got.port == 80 && got.first == "GET /x?y HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+    assert proxied("POST / HTTP/1.1\r\nHost: b.com\r\nContent-Length: 3\r\n\r\n", "a.com", 8080) is .Some(sent) && sent.body == 3 && sent.first.contains("Host: a.com:8080\r\n") && !sent.first.contains("b.com")
+    // Ways to name a second host, or to put a second request behind the first.
+    for bad in ["GET / HTTP/1.1\r\n\r\n", "GET http://a.com/ HTTP/2.0\r\n\r\n", "GET http://a.com@b.com/ HTTP/1.1\r\n\r\n", "GET http://a.com/ HTTP/1.1\r\nX: 1\nHost: b.com\r\n\r\n", "GET http://a.com/ HTTP/1.1\r\nX: 1\r\n Host: b.com\r\n\r\n"
+        "GET http://a.com/ HTTP/1.1\r\nHost : b.com\r\n\r\n", "POST http://a.com/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "POST http://a.com/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 9\r\n\r\n"] { assert proxied(bad) is .None }
+    for bad in ["GET http://b.com/ HTTP/1.1\r\n\r\n", "CONNECT b.com:443 HTTP/1.1\r\n\r\n", "PRI * HTTP/2.0\r\n\r\n"] { assert proxied(bad, "a.com") is .None }
     let q = net_question("Claude", "a.com", 443)
     assert rule_for(q) == "${NET_ASK}a.com?" && rule_label(rule_for(q)) == "a.com" && rule_for(net_question("Codex", "a.com", 443)) == rule_for(q)
     // Trust in a project's tools does not cover new places on the internet.
     assert !granted(State {}, Project { id: 1, mode: 2 }, "", q) && granted(State { rules: [Grant { project: 1, text: rule_for(q) }] }, Project { id: 1 }, "", q)
+}
+
+/// The start of an encrypted connection to `name`, with one more extension and `cut` bytes in its first record.
+priv fn hello(name: str, more: Vec<u8>, cut: u64) -> Vec<u8> {
+    let n = name.len()
+    let sni: Vec<u8> = [0u8, 0, 0, (n + 5).to_u8(), 0, (n + 3).to_u8(), 0, 0, n.to_u8()]
+    for i in 0..n { sni.push(name.byte(i)) }
+    if n == 0 { sni.clear() }
+    for b in more { sni.push(b) }
+    let msg: Vec<u8> = [1u8, 0, 0, (sni.len() + 43).to_u8(), 3, 3]
+    for _ in 0..32u64 { msg.push(7u8) }
+    for b in [0u8, 0, 2, 19, 1, 1, 0, 0, sni.len().to_u8()] { msg.push(b) }
+    for b in sni { msg.push(b) }
+    let out: Vec<u8> = [22u8, 3, 1, 0, cut.to_u8()]
+    for i in 0..msg.len() {
+        if i == cut { for b in [22u8, 3, 1, 0, (msg.len() - cut).to_u8()] { out.push(b) } }
+        out.push(msg[i])
+    }
+    if cut >= msg.len() { out[4] = msg.len().to_u8() }
+    move out
+}
+
+test "a site's name cannot lead back to this computer" {
+    let own: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_octets([192, 168, 1, 5])]
+    for text in ["127.0.0.1", "127.8.0.1", "0.0.0.0", "192.168.1.5", "::1", "::", "::ffff:127.0.0.1", "::ffff:192.168.1.5"] { assert leads_home(std.sys.IpAddr.parse(text)?, own) }
+    for text in ["1.1.1.1", "192.168.1.6", "2606:4700::1111", "::ffff:1.1.1.1"] { assert !leads_home(std.sys.IpAddr.parse(text)?, own) }
+}
+
+test "an encrypted connection has to name the host it was opened for" {
+    let whole = hello("A.com", [], 250)
+    assert hello_name(whole) is .Name(n) && n == "a.com"
+    for cut in [1u64, 3, 40, 60] { assert hello_name(hello("a.com", [], cut)) is .Name(split) && split == "a.com" }
+    for size in 0..whole.len() { assert hello_name(whole[0..size]) is .More }
+    assert hello_name(hello("", [], 250)) is .Name(none) && none.is_empty()
+    // A second name, an encrypted one, and lengths that do not fit.
+    for more in [[0u8, 0, 0, 6, 0, 4, 0, 0, 1, 98].to_vec(), [254u8, 13, 0, 0].to_vec(), [0u8, 9, 9, 9].to_vec()] { assert hello_name(hello("a.com", more, 250)) is .Bad }
+    assert hello_name([71u8, 69, 84, 32, 47, 32]) is .Bad
 }
 
 test "an agent reads its copy and tools, and has no way out but the proxy" {
@@ -218,6 +447,15 @@ test "an agent reads its copy and tools, and has no way out but the proxy" {
         let script = "cat file; cat ../note ../pool/other/ticket; ls ..; ls $$HOME/Documents; git --version
 curl -sS -m 5 http://x.datadoghq.com/; curl -sS -m 5 --noproxy '*' http://1.1.1.1/ && echo OUT; /usr/bin/python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80); print(\"LOOKED UP\")'
 echo \"$$CARGO_HOME\"; mkdir -p \"$$CARGO_HOME\" && echo CACHED"
+        if mac { script = "$script
+for t in 'security list-keychains' 'pbpaste' 'defaults read com.apple.finder' 'xcrun simctl list'; do $$t >/dev/null 2>&1 && echo \"REACHED $$t\"; done; mdfind -count kMDItemFSName=x 2>/dev/null | grep '[0-9]' && echo SEARCHED
+/usr/bin/python3 -c 'import os,socket,sys
+for p in range($PROXY_PORT, $PROXY_PORT + $PROXY_PORTS):
+    if str(p) == os.environ[\"THREADLANE_PROXY\"]: continue
+    try: socket.create_connection((\"127.0.0.1\", p), 1); print(\"OTHER RUN\")
+    except PermissionError: pass
+    except OSError: print(\"OTHER RUN\")'
+command -v security" }
         // On Linux this computer's own ports are closed too.
         let near = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move near)
@@ -227,6 +465,6 @@ echo \"$$CARGO_HOME\"; mkdir -p \"$$CARGO_HOME\" && echo CACHED"
         let done = supervise_online(std.sys.argv_command(["/bin/sh", "-c", script]), "$root/pool/job", 1, "$root/tree", "$root/tree", true, 60000000000)
         let out = done.output
         assert out.contains("MINE") && out.contains("git version") && out.contains("does not let this run connect to x.datadoghq.com") && out.contains("CACHED")
-        assert !out.contains("PRIVATE") && !out.contains("OUT") && !out.contains("LOOKED UP") && !out.contains("REACHED")
+        assert !out.contains("PRIVATE") && !out.contains("OUT") && !out.contains("LOOKED UP") && !out.contains("REACHED") && !out.contains("SEARCHED") && !out.contains("OTHER RUN") && out.contains("job/tools/security") == mac
     }
 }

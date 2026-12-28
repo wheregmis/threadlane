@@ -1,0 +1,96 @@
+namespace threadlane
+
+// Claude keeps its sign-in in the Keychain and asks for it with the command `security`. A program that can reach the
+// Keychain reaches everything in it, such as your GitHub sign-in, so agents cannot. Claude finds this `security`
+// first on its PATH instead. It passes the request to the worker, which answers only for Claude's own items.
+const CLAUDE_ITEM: str = "Claude Code"
+const ITEM_VERBS: [str; 3] = ["find-generic-password", "add-generic-password", "delete-generic-password"]
+
+@derive(std.Json) struct ItemAsk { args: Vec<str> = [], line: str = "" }
+@derive(std.Json) struct ItemReply { code: u64 = 1, out: str = "", err: str = "" }
+
+/// Whether a `security` command names one of Claude's own items, and does nothing else.
+fn claude_item(args: [str]) -> bool {
+    if args.is_empty() || !listed(ITEM_VERBS, args[0]) { return false }
+    let named = 0u64
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "-U" || (flag == "-w" && args[0] == "find-generic-password") { i += 1; continue }
+        if !listed(["-a", "-s", "-X"], flag) || i + 1 == args.len() { return false }
+        if flag == "-s" {
+            named += 1
+            if args[i + 1] != CLAUDE_ITEM && !args[i + 1].starts_with("$CLAUDE_ITEM-") { return false }
+        }
+        i += 2
+    }
+    named == 1
+}
+
+/// The words of a line for `security -i`, which Claude quotes with ". Nothing when it holds anything less plain.
+fn item_words(line: str) -> Vec<str> {
+    let text = line.trim()
+    for i in 0..text.len() { let b = text.byte(i); if b < 32 || b == 92 || b == 39 { return [] } }
+    let parts = std.text.split(text, "\"")
+    if parts.len() % 2 == 0 { return [] }
+    let words: Vec<str> = []
+    for i in 0..parts.len() {
+        if i % 2 == 1 { words.push(parts[i].clone()) }
+        else { for w in std.text.split(parts[i], " ") { if !w.is_empty() { words.push(w.clone()) } } }
+    }
+    move words
+}
+
+/// The worker's side.
+fn answer_item(raw: str) -> str needs { std.sys.Process } {
+    let asked = std.json.decode<ItemAsk>(raw) ?? ItemAsk {}
+    // Claude looks at this to see whether the Keychain is locked.
+    if asked.args == ["show-keychain-info"] { return std.json.encode(ItemReply { code: 0 }) }
+    let typed = asked.args == ["-i"]
+    let words = if typed { item_words(asked.line) } else { asked.args.clone() }
+    if !claude_item(words) { return std.json.encode(ItemReply { code: 44, err: "security: Threadlane gives an agent only Claude's own items.\n" }) }
+    let cmd = if typed { std.sys.argv_command(["/bin/sh", "-c", "printf '%s\\n' \"$$1\" | /usr/bin/security -i", "sh", asked.line.trim()]) } else {
+        let direct = std.sys.argv_command(["/usr/bin/security"])
+        for w in words { std.sys.arg(mut direct, w) }
+        move direct
+    }
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 60000000000
+    let done = std.sys.run_bytes(cmd, 1048576) ?? return std.json.encode(ItemReply {})
+    let code = match done.status { .Code { code: n } => n.to_u64(), _ => 1u64 }
+    std.json.encode(ItemReply { code, out: std.text.from_utf8_lossy(done.stdout.view_of()), err: std.text.from_utf8_lossy(done.stderr.view_of()) })
+}
+
+/// The agent's side, started by the `security` in its job folder.
+fn ask_item(port: u64, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let line = if args == ["-i"] { std.text.from_utf8_lossy((std.sys.Stdio.read_all_bytes(1048576) ?? return 1u8).view_of()) } else { "" }
+    let body = std.json.encode(ItemAsk { args: args.clone(), line })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) ?? return 1u8
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$ITEM_HEAD\r\nContent-Length: ${body.len()}\r\n\r\n$body").view_of()) ?? { return 1u8 }
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
+    let reply = std.json.decode<ItemReply>(std.text.from_utf8_lossy(got.view_of())) ?? ItemReply {}
+    std.sys.Stdio.write_out(reply.out) ?? {}
+    std.sys.Stdio.write_err_bytes(reply.err) ?? {}
+    reply.code.to_u8()
+}
+
+/// Put that `security` in a job's folder, and return the folder for PATH.
+fn item_tools(dir: str, exe: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let tools = "$dir/tools"
+    std.sys.Fs.make_dir_all(tools) ?? {}
+    if exe.contains("'") || !save_projects("$tools/security", "#!/bin/sh\nexec '$exe' --claude-item \"$$@\"\n") { return "" }
+    if execute(std.sys.argv_command(["/bin/chmod", "755", "$tools/security"])).status == "Done" { move tools } else { "" }
+}
+
+test "an agent gets Claude's own Keychain items and no others" {
+    assert claude_item(["find-generic-password", "-a", "me", "-w", "-s", "Claude Code-credentials"])
+    assert claude_item(item_words("add-generic-password -U -a \"me\" -s \"Claude Code-credentials\" -X \"7b7d\"\n"))
+    for line in ["find-generic-password -w -s gh:github.com", "find-generic-password -s \"Claude Codex\" -w", "find-internet-password -s \"Claude Code\"", "find-generic-password -w", "dump-keychain", ""
+        "find-generic-password -s \"Claude Code\" -s other", "find-generic-password -s \"Claude Code\" -l other", "find-generic-password -s \"Claude Code\" /other.keychain", "add-generic-password -s \"Claude Code\" -T /bin/sh -w x"
+        "find-generic-password -s \"Claude Code\"\nfind-generic-password -s other", "find-generic-password -s \"Claude Code", "find-generic-password -s \\\"Claude Code"] { assert !claude_item(item_words(line)) }
+    // Nothing here reaches a real Keychain.
+    let no = std.json.decode<ItemReply>(provide { std.sys.Host } { answer_item("{\"args\":[\"find-generic-password\",\"-w\",\"-s\",\"other\"]}") })?
+    assert no.code == 44 && no.out.is_empty()
+}
