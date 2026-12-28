@@ -159,7 +159,10 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     }
     let agent = agent_index(r.agent)
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
+    if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
+    let only = if r.node.is_empty() { home_of(s, s.projects[i].id) } else { r.node.clone() }
     let full = false
+    let paused = ""
     // Prefer a machine that has the changes this task builds on.
     let order: Vec<str> = []
     if r.task < s.projects[i].after.len() {
@@ -169,15 +172,17 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     }
     for node in s.nodes { order.push(node.clone()) }
     for node in order {
-        if !s.nodes.contains(node) || (!r.node.is_empty() && r.node != node) { continue }
+        if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
         if !offers(s, node, agent) { continue }
+        // Sending a branch to GitHub is something the person asked for, so it goes on.
+        if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { return Choice { reason: "This computer has only ${size_words(s.free)} free" } }
-        // Other machines serve one job at a time. Local workers share slots after their question is answered.
-        if node == "Local" || !busy(s, node) { return Choice { node: node.clone() } }
+        // Local workers share slots after their question is answered.
+        if node == "Local" || taken(s, node, "") < slots_of(s, node) { return Choice { node: node.clone() } }
         full = true
     }
-    let place = if r.node.is_empty() { "any machine" } else { r.node.clone() }
-    Choice { reason: if full { "$place is busy" } else { "${r.agent} is not available on $place" } }
+    let place = if only.is_empty() { "any machine" } else { only.clone() }
+    Choice { reason: if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "$paused is paused" } } else if full { "$place is busy" } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -242,7 +247,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.ids[r.task], r.prompt)}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
-            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone() }
+            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone(), hours: hours_of(s) }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }
@@ -407,9 +412,12 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
     let polled = 0i64
     let fired = 0i64
     let measured = 0i64
+    let awake = 0i64
     loop {
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
+        tell_slots(s)
+        if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {
             first = false
             // A worker that an earlier hub did not get to start. One that did start keeps its claim.

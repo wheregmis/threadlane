@@ -38,7 +38,7 @@ const HELP: str = "Threadlane
   threadlane notes                           List what every agent in this folder is told
   threadlane notes add TEXT | remove N | restore N
   threadlane team                            List agents with a role
-  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust]
+  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust] [--at-once N]
                                              Add one, or change it. The backup takes over at a usage limit.
                                              The mode can only ask more than the project's approvals do
   threadlane team remove NAME
@@ -46,6 +46,11 @@ const HELP: str = "Threadlane
   threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
   threadlane usage [7 | 30 | all]            Show plan limits, tokens and cost for that many days
   threadlane machines [forget NAME]          List machines, or remove one
+  threadlane machines pause | resume NAME    Start nothing new on a machine, or go on. This computer is Local
+  threadlane machines slots NAME N           Choose how many agents a machine runs at once
+  threadlane machines home NAME | any        Run this project's work on one machine
+  threadlane hours N                         Choose how long an agent may take, 1 to 24
+  threadlane awake on | off                  Keep this Mac awake while agents work
   threadlane status                          Show the hub and everything in progress
   threadlane hub start | stop                Control the background hub. Running agents continue
   threadlane hub login on | off              Start the hub when you log in to this computer, or do not
@@ -125,7 +130,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -160,6 +165,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
+    let most = if verb == "team" { flag(mut args, "--at-once") } else { "" }
     let limit = if verb == "team" { flag(mut args, "--mode") } else { "" }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
     let later = verb == "approve" && args[args.len() - 1] == "--later"
@@ -302,13 +308,15 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         }
         if n != 5 || args[1] != "add" { return problem(usage) }
         // Left out, a member keeps its limit, so another change never loosens it.
-        let mode = (find_member(s.team, args[2]) ?? Member {}).mode
+        let old = find_member(s.team, args[2]) ?? Member {}
+        let mode = old.mode
+        let at_once = if most.is_empty() { old.most } else { std.json.decode<u64>(most) ?? return problem(usage) }
         if !limit.is_empty() {
             mode = MODES.len()
             for m in 0..MODES.len() { if MODES[m] == limit { mode = m } }
             if mode == MODES.len() { return problem(usage) }
         }
-        let wrong = save_member(mut db, s.team, Member { mode, name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
+        let wrong = save_member(mut db, s.team, Member { mode, most: at_once, name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
         if !wrong.is_empty() { return problem(wrong) }
         say("Saved ${args[2]}.")
         return 0u8
@@ -488,6 +496,19 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
         return 0u8
     }
+    if verb == "hours" {
+        let hours = if n == 2 { std.json.decode<u64>(args[1]) ?? 0 } else { hours_of(s) }
+        if n > 2 || hours < 1 || hours > 24 { return problem("Choose 1 to 24 hours.") }
+        if n == 2 { set_option(mut db, "hours", "$hours")? }
+        say("An agent may take $hours hour${if hours == 1 { "" } else { "s" }}.")
+        return 0u8
+    }
+    if verb == "awake" {
+        if n != 2 || (args[1] != "on" && args[1] != "off") { return problem(usage) }
+        set_option(mut db, "awake", if args[1] == "on" { "" } else { "off" })?
+        say(if args[1] == "on" { "This Mac stays awake while agents work." } else { "This Mac may sleep while agents work." })
+        return 0u8
+    }
     if verb == "usage" {
         let period = if n == 1 || (n == 2 && args[1] == "7") { 0u64 } else if n == 2 && args[1] == "30" { 1 } else if n == 2 && args[1] == "all" { 2 } else { return problem(usage) }
         let _ = save_limits()
@@ -503,9 +524,27 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             say("Removed ${args[2]}.")
             return 0u8
         }
-        if n != 1 { return problem(usage) }
+        if n == 3 && args[1] == "home" {
+            if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+            if args[2] != "any" && !s.nodes.contains(args[2]) { return problem("There is no machine ${args[2]}.") }
+            set_option(mut db, "machine:${s.projects[s.project].id}", if args[2] == "any" { "" } else { args[2] })?
+            say(if args[2] == "any" { "Work here runs on any machine." } else { "Work here runs on ${args[2]}." })
+            return 0u8
+        }
+        if n > 1 {
+            if n < 3 || !s.nodes.contains(args[2]) { return problem(if n < 3 { usage } else { "There is no machine ${args[2]}." }) }
+            if n == 3 && (args[1] == "pause" || args[1] == "resume") { pause_machine(mut db, args[2], args[1] == "pause")? }
+            else if n == 4 && args[1] == "slots" {
+                let count = std.json.decode<u64>(args[3]) ?? 0
+                if count < 1 || count > 16 { return problem("Choose 1 to 16.") }
+                if !can_share(s, args[2]) { return problem("A machine that shares a folder runs one agent at a time.") }
+                set_option(mut db, "slots:${args[2]}", "$count")?
+            } else { return problem(usage) }
+            say("Done.")
+            return 0u8
+        }
         update_machines(mut s)
-        for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}") }
+        for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}") }
         return 0u8
     }
     // The rest act on one task.

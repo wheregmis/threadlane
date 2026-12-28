@@ -39,7 +39,7 @@ const SCHEMA_13: [str; 2] = ["ALTER TABLE runs ADD COLUMN auto INTEGER NOT NULL 
 // What a routine found when it last ran, so that it can skip a time when nothing changed.
 const SCHEMA_14: [str; 5] = ["ALTER TABLE routines ADD COLUMN now INTEGER NOT NULL DEFAULT 0", "ALTER TABLE routines ADD COLUMN seen TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN ran INTEGER NOT NULL DEFAULT 0", "ALTER TABLE routines ADD COLUMN idle TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN github TEXT NOT NULL DEFAULT ''"]
 // What each run used, see usage.blood, and choices for the hub, see options.blood.
-const SCHEMA_15: [str; 3] = ["ALTER TABLE runs ADD COLUMN used TEXT NOT NULL DEFAULT ''", "ALTER TABLE runs ADD COLUMN at INTEGER NOT NULL DEFAULT 0", "CREATE TABLE options(name TEXT PRIMARY KEY, value TEXT NOT NULL)"]
+const SCHEMA_15: [str; 4] = ["ALTER TABLE team ADD COLUMN most INTEGER NOT NULL DEFAULT 0", "ALTER TABLE runs ADD COLUMN used TEXT NOT NULL DEFAULT ''", "ALTER TABLE runs ADD COLUMN at INTEGER NOT NULL DEFAULT 0", "CREATE TABLE options(name TEXT PRIMARY KEY, value TEXT NOT NULL)"]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -298,6 +298,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
             }
         }
     }?
+    if load_options(mut db, mut s)? { changed = true }
     if load_rules(mut db, mut s)? { changed = true }
     if load_notes(mut db, mut s)? { changed = true }
     if load_pulls(mut db, mut s)? { changed = true }

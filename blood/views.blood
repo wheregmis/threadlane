@@ -169,7 +169,7 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
         for n in 0..s.nodes.len() {
             let name = s.nodes[n]
             choice(mut v, name, if n == 0 { "This computer" } else { name.clone() },
-                if busy(s, name) { "Busy" } else { "" }, s.target == n, .Target(n))
+                if is_paused(s, name) { "Paused" } else if busy(s, name) { "Busy" } else { "" }, s.target == n, .Target(n))
         }
     }
 }
@@ -597,8 +597,13 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                     let way = if i == 0 { "Local" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
                     para(mut v, "agents", "$way · $status", quiet)
                 }
+                if is_paused(s, name) { chip(mut v, "paused", "Paused") }
                 if busy(s, name) { chip(mut v, "state", "Running") }
                 if picked { icon(mut v, "on", "checkmark.circle.fill", 15.0, GREEN) }
+            }
+            if picked {
+                let box = framed(mut v, 14.0)
+                v.col("options$i", ui.Box { style: box, gap: 10.0 }) { mut v => machine_options(s, name, mut v) }
             }
         }
     }

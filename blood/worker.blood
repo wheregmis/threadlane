@@ -21,6 +21,8 @@ namespace threadlane
     @std.Json(omit_empty) base: str = ""
     // What a pull request's title has to start with, if the project has such a rule.
     @std.Json(omit_empty) titles: Vec<str> = []
+    // How long the agent may take.
+    hours: u64 = 2
 }
 
 /// A ticket with a worktree may edit it. Every other run only reads.
@@ -209,10 +211,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }
     }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
+    let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != 1 && t.agent != 2
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), 7200000000000) } else {
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), limit) } else {
         std.sys.in_dir(mut cmd, place)
-        supervise(cmd, dir, t.agent, 7200000000000)
+        supervise(cmd, dir, t.agent, limit)
     }
     unpack(mut reply, t.agent)
     judge(mut reply)
@@ -253,7 +256,7 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
     }
 }
 
-// How many agents run at once on this machine.
+// How many agents run at once on this machine, unless the person chose another number.
 const LOCAL_SLOTS: u64 = 2
 
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
@@ -261,7 +264,7 @@ fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Cl
     let pool = std.path.parent(dir) ?? return .None
     let _ = save_projects("$dir/holding", "")
     while !(std.sys.Fs.exists("$dir/stop") ?? false) {
-        for i in 0..LOCAL_SLOTS {
+        for i in 0..told_slots(pool) {
             let free = std.sys.Fs.try_lock_path("$pool/slot-$i") ?? return .None
             if move free is .Some(held) {
                 std.sys.Fs.remove("$dir/holding") ?? {}

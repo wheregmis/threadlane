@@ -519,8 +519,16 @@ keeps going when the window closes, and there is one per account.
   PATH, so turn it off and on again after you move either. This works on macOS and on
   Linux with systemd. There, `loginctl enable-linger` makes it start with the computer,
   before you log in. A machine that is only a worker over SSH needs no hub.
-- Runs queue instead of being refused. This machine runs two agents at a time.
-  Every question shows in the Inbox at once, and approved runs take turns.
+- Runs queue instead of being refused. This computer runs two agents at a time, and a
+  machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
+  `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
+  approved runs take turns. A machine that shares a folder always runs one.
+- **Pause** a machine in **Machines**, or with `threadlane machines pause NAME`. What
+  runs there goes on, and nothing new starts until you resume it.
+- With more than one machine, **Always run here** keeps a project's work on one of them.
+  A machine you pick for a run still wins. In the terminal: `threadlane machines home NAME`.
+- A Mac does not go to sleep by itself while an agent works. Turn that off in Settings
+  or with `threadlane awake off`. Closing the lid still puts it to sleep.
 - A task added with `--after` starts when the tasks it names are done, and its
   branch includes their changes if they ran on the same machine. If those changes
   conflict, the run ends as **Workspace failed** and names the branch.
@@ -583,7 +591,8 @@ leaves that file alone. A build refuses a database that a newer one has changed.
 
 `THREADLANE_SSH`, `THREADLANE_POOL` and `THREADLANE_WORKERS` add machines, which
 stay known after that. Remove one with `threadlane machines forget NAME`; an open
-SSH link closes when the hub next restarts. An agent has two hours per run and
-its captured output is limited to 16 MiB.
+SSH link closes when the hub next restarts. An agent has two hours per
+run, or 1 to 24 if you change **Longest run** in Settings or use `threadlane hours 4`.
+Its captured output is limited to 16 MiB.
 
 Run `make test`, `make check` and `make build` from the repository root.

@@ -145,6 +145,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
         .Period(n) => { s.period = n; show_usage(mut s) }
+        .Option(name, value) => set_option(mut db, name, value)?
         .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
         .SaveQuiet => {
             let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }

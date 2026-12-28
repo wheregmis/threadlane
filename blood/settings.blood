@@ -70,6 +70,14 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
         option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
             ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
         }
+        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+            button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+        }
+        if std.os.macos() {
+            option(mut v, "awake", "Keep this Mac awake", if stays_awake(s) { "While agents work, it does not go to sleep by itself. Closing the lid still puts it to sleep." } else { "Off. Agents stop while this Mac sleeps." }) { mut v =>
+                button(mut v, "toggle", "", if stays_awake(s) { "Turn off" } else { "Turn on" }, .Secondary, .Option("awake", if stays_awake(s) { "off" } else { "" }))
+            }
+        }
         let hours = hours_text(s.settings)
         option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
             v.row("hours", ui.Box { w: .Fixed(120.0) }) { mut v =>
@@ -81,8 +89,8 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
         option(mut v, "gather", "News notifications", "Finished work and news from GitHub can wait to be shown together. Questions always come at once.") { mut v =>
             ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
         }
-        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
-            button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+        option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
+            v.row("hours", ui.Box { gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
         }
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
             if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }

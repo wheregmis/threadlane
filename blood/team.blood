@@ -9,6 +9,8 @@ namespace threadlane
     @std.Json(omit_empty) backup: str = ""
     // Index in MODES. It can only ask more than the project does.
     mode: u64 = 2
+    // Runs it has at once, or 0 for no limit of its own.
+    most: u64 = 0
 }
 
 const STARTERS: [(str, str); 8] = [
@@ -67,8 +69,8 @@ fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str ne
     let wrong = model_problem(agent_index(m.agent), m.model)
     if !wrong.is_empty() { return wrong }
     let old = find_member(team, name) ?? Member { name: name.clone() }
-    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode",
-        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup), num(m.mode)])?
+    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode, most) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode, most = excluded.most",
+        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup), num(m.mode), num(m.most)])?
     ""
 }
 
@@ -77,9 +79,9 @@ fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs }
 }
 
 fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup, mode FROM team ORDER BY name", [])?
+    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup, mode, most FROM team ORDER BY name", [])?
     let found: Vec<Member> = []
-    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4), mode: num_at(rows, i, 5) }) }
+    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4), mode: num_at(rows, i, 5), most: num_at(rows, i, 6) }) }
     move found
 }
 
@@ -94,7 +96,10 @@ fn mode_for(team: Vec<Member>, p: Project, role: str) -> u64 {
 }
 
 /// A member's limit in words, or empty when it follows the project.
-fn limit_words(m: Member) -> str { match m.mode { 0 => ", asks before every start", 1 => ", asks before it uses a tool", _ => "" } }
+fn limit_words(m: Member) -> str {
+    let most = if m.most > 0 { ", ${m.most} at once" } else { "" }
+    match m.mode { 0 => "$most, asks before every start", 1 => "$most, asks before it uses a tool", _ => most }
+}
 
 /// The CLI that takes over a run that reached its limit. A follow-up stays, because only its own CLI knows the session.
 fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -127,6 +132,11 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
             let quiet = meta(mut v)
             v.text("label", "Asks before:", quiet)
             for n in 0..MODES.len() { pill(mut v, MEMBER_LIMITS[MODES.len() - 1 - n], s.member.mode == MODES.len() - 1 - n, .MemberMode(MODES.len() - 1 - n)) }
+        }
+        v.row("most", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            let quiet = meta(mut v)
+            v.text("label", "Runs at once:", quiet)
+            for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, s.member.most == n, .MemberMost(n)) }
         }
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
