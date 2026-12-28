@@ -359,7 +359,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let quiet = muted(mut v)
             para(mut v, "waiting", run.waiting, quiet)
         }
-        if !run.output.trim().is_empty() { prose(mut v, "output", run.output, text_room(mut v, 0.0, 290.0)) }
+        if !spoken(run).is_empty() { prose(mut v, "output", spoken(run), text_room(mut v, 0.0, 290.0)) }
         if !run.changes.is_empty() { changes(run, j, idle, besides(s, s.projects[s.project]), mut v) }
     }
 }
@@ -450,7 +450,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                             button(mut v, "open", "", "Open ${tag(p, r.task)}", .Quiet, .Task(r.task))
                         }
                         if !r.waiting.is_empty() && r.waiting != SOON { let quiet = muted(mut v); para(mut v, "waiting", r.waiting, quiet) }
-                        if !r.output.trim().is_empty() { prose(mut v, "output", r.output, text_room(mut v, 780.0, 0.0)) }
+                        if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, 780.0, 0.0)) }
                         for at in 0..s.live.len() { if s.live[at].project == s.project && s.live[at].index == i && !s.live[at].request.is_empty() { request_card(s, at, 0, mut v) } }
                     }
                 }

@@ -91,6 +91,14 @@ fn recommended(r: Run) -> (u64, str) {
     (plan.pick, plan.why.trim().clone())
 }
 
+/// What an agent said, without its open question, which has a card of its own.
+fn spoken(r: Run) -> str {
+    let all = r.output.trim().clone()
+    if r.request != ASK_REQUEST { return all }
+    let asked = ask_text(std.json.decode<Plan>(r.plan) ?? return all)
+    if all.ends_with(asked) { all[0..all.len() - asked.len()].trim().clone() } else { all }
+}
+
 /// The choices an open question offers.
 fn choices(r: Run) -> Vec<str> {
     if r.request != ASK_REQUEST { return [] }
@@ -118,7 +126,7 @@ test "an agent's question waits for words, and its suggestions build on its work
         assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
         hub_step(mut db, mut s)?
         let r = s.projects[0].runs[0].clone()
-        assert r.status == "Waiting on you" && r.changes == "a.txt" && choices(r).len() == 2 && s.live[0].question == "Which format?\n- CSV\n- JSON (recommended: Keeps types)"
+        assert r.status == "Waiting on you" && r.changes == "a.txt" && spoken(r) == "Half done." && r.output.contains("Which format?") && choices(r).len() == 2 && s.live[0].question == "Which format?\n- CSV\n- JSON (recommended: Keeps types)"
         // Yes and no do not answer it. Words do, once.
         assert !answer(mut db, r.id, ASK_REQUEST, true)?
         assert reply_to(mut db, task, r, "CSV")? && !reply_to(mut db, task, r, "JSON")?
