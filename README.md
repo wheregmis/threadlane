@@ -13,8 +13,6 @@ Threadlane is a desktop app and a terminal command, written in [Blood](https://g
 
 Set the default and maximum for your space under **Settings → Agent autonomy**. Open **Approvals** in a project to change its mode or turn individual features off. Auto uses your agent quota and can send project data to the configured providers.
 
-This version is a beta.
-
 ## Install
 
 For Macs with Apple silicon and macOS 15 or later, and for Linux with glibc 2.38 or later on x86_64 or arm64:
