@@ -458,12 +458,14 @@ fn hub() -> u8 needs { NoticeSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sy
             let was = mine
             mine = free is .Some(_)
             if move free is .Some(held) { held.release() }
+            if !std.os.macos() && mine != was { if mine { hear_presses(space_of(root_dir(), home)) } else { ignore_presses() } }
             if mine {
                 if !was { take_notices(mut s) }
                 s.settings = stored_settings(home)
                 alert(mut s, space_of(root_dir(), home), looked, false)
             }
         }
+        if mine && !std.os.macos() { if next_press() is .Some(x) { open_for(x) } }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {

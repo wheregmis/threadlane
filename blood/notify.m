@@ -35,7 +35,7 @@ static UNUserNotificationCenter *center(void) {
 @end
 
 // Called before the window opens, because macOS starts the app for a press and then hands it over at once.
-void threadlane_notices_start(void) {
+void threadlane_notices_start(__unused const uint8_t *dir, __unused uint64_t dir_len, __unused const uint8_t *of, __unused uint64_t of_len) {
     static TLPresses *kept;
     @autoreleasepool {
         presses = [NSMutableArray new];

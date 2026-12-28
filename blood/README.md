@@ -101,8 +101,7 @@ On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the
 `install.sh` puts one program at `~/.local/bin/threadlane-blood`: the window, the worker,
 the hub and the terminal commands. It also adds **Threadlane Blood** to the application
 menu. The window needs a Vulkan driver, such as Ubuntu's `mesa-vulkan-drivers`. Choosing
-the first folder from the menu needs `zenity`. Pressing a notification does not open the
-task there yet. GNOME on Wayland draws no title bar for it, so move the window with
+the first folder from the menu needs `zenity`. GNOME on Wayland draws no title bar for it, so move the window with
 Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane-blood`.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
@@ -117,10 +116,14 @@ minutes, and its notification goes away once you answer it anywhere. Click a
 notification to open the Inbox or the failed task. The Dock icon counts what
 waits for you.
 
-On a Mac you can answer in the notification: **Approve once** and **Decline**, the choices an
+You can answer in the notification: **Approve once** and **Decline**, the choices an
 agent offers, or your own words. These buttons appear only when the whole question fits in the
 notification. Otherwise its button opens the question in the app. An answer counts only for the
 question that was shown, and a locked Mac asks you to unlock it first.
+
+On Linux this depends on the desktop. GNOME and KDE show the buttons, and KDE also lets you
+write an answer there. COSMIC shows none, so pressing a notification opens the question. If a window
+is already open, Linux does not bring it to the front. Notifications there need systemd or elogind.
 
 While the window is closed, the hub shows the notifications of each space on this computer,
 and pressing one opens the app. A board linked from another computer shows none then. macOS asks
