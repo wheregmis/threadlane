@@ -360,8 +360,7 @@ fn spot(p: Project, id: u64) -> Option<u64> {
 
 /// Put a loaded run in its project and keep the list of runs in progress in step with it.
 fn place(mut s: State, n: u64, move run: Run) {
-    let j = s.projects[n].runs.len()
-    for x in 0..s.projects[n].runs.len() { if s.projects[n].runs[x].id == run.id { j = x } }
+    let j = run_in(s.projects[n], run.id) ?? s.projects[n].runs.len()
     let live: Vec<Live> = []
     let known = false
     for job in s.live {

@@ -150,7 +150,7 @@ fn several(files: Vec<Changed>, also: Vec<Beside>) -> bool {
 
 /// A run's changed files, each one a way into the review.
 fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>) {
-    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), j * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
+    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), run.id * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
     v.col_rev("changes", themed(v, rev + also.len()), ui.Box {}) { mut v =>
         let d = read_diff(run.changes)
         let added = 0u64
@@ -165,7 +165,7 @@ fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>)
                 counts(mut v, added, removed)
                 push(mut v)
                 if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
-                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(j)) }
+                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(run.id)) }
             }
             missing(run, mut v)
             for n in 0..d.files.len() {

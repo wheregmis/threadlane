@@ -186,11 +186,11 @@ fn respond(s: State, x: Press) -> Option<Msg> {
         let r = s.projects[job.project].runs[job.index]
         let a = ask_alert(s.projects[job.project], r, job)
         if a.id != x.id { continue }
-        if x.act == "reply" && a.reply && !x.text.trim().is_empty() { return .Some(.Reply(job.project, job.index, x.text.clone())) }
+        if x.act == "reply" && a.reply && !x.text.trim().is_empty() { return .Some(.Reply(r.id, x.text.clone())) }
         let n = std.text.parse_u64(x.act) ?? 99
         if n >= a.acts.len() || a.view { return .Some(.AskOpen(ask_id(s, job))) }
-        if job.request == ASK_REQUEST { return .Some(.Reply(job.project, job.index, a.acts[n].clone())) }
-        return .Some(.Answer(job.project, job.index, job.request.clone(), n == 0))
+        if job.request == ASK_REQUEST { return .Some(.Reply(r.id, a.acts[n].clone())) }
+        return .Some(.Answer(r.id, job.request.clone(), n == 0))
     }
     .None
 }
@@ -315,7 +315,7 @@ test "a notification answers only the question it showed in full" {
     let id = announce(mut s, 100).0[0].id.clone()
     let row = read_press("Main/$id\n0\n") ?? Press {}
     assert row.space == "Main" && row.id == id && row.act == "0" && row.text.is_empty()
-    assert std.json.encode(respond(s, row) ?? Msg.Tick) == std.json.encode(Msg.Answer(0, 0, "/j/.ask-1", true)) && std.json.encode(respond(s, Press { id: id.clone(), act: "1" }) ?? Msg.Tick) == std.json.encode(Msg.Answer(0, 0, "/j/.ask-1", false))
+    assert std.json.encode(respond(s, row) ?? Msg.Tick) == std.json.encode(Msg.Answer(7, "/j/.ask-1", true)) && std.json.encode(respond(s, Press { id: id.clone(), act: "1" }) ?? Msg.Tick) == std.json.encode(Msg.Answer(7, "/j/.ask-1", false))
     assert respond(s, Press { id: id.clone() }) is .Some(.AskOpen(_)) && respond(s, Press { id: id.clone(), act: "reply", text: "yes" }) is .Some(.AskOpen(_))
     // Another question took its place.
     s.live[0].question = "Claude wants to run a command\nrm -r ."
@@ -333,5 +333,5 @@ test "a notification answers only the question it showed in full" {
     s.live[0].question = "Which format?\n- CSV\n- JSON"
     let b = ask_alert(s.projects[0], s.projects[0].runs[0], s.live[0])
     assert b.acts == ["CSV", "JSON"] && b.reply && !b.view && b.line == "Which format?"
-    assert std.json.encode(respond(s, Press { id: b.id.clone(), act: "1" }) ?? Msg.Tick) == std.json.encode(Msg.Reply(0, 0, "JSON")) && std.json.encode(respond(s, Press { id: b.id.clone(), act: "reply", text: "XML" }) ?? Msg.Tick) == std.json.encode(Msg.Reply(0, 0, "XML"))
+    assert std.json.encode(respond(s, Press { id: b.id.clone(), act: "1" }) ?? Msg.Tick) == std.json.encode(Msg.Reply(7, "JSON")) && std.json.encode(respond(s, Press { id: b.id.clone(), act: "reply", text: "XML" }) ?? Msg.Tick) == std.json.encode(Msg.Reply(7, "XML"))
 }

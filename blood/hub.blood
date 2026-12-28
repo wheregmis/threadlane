@@ -333,7 +333,13 @@ fn abandoned(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 fn project_of(s: State, run: u64) -> Option<u64> {
-    for i in 0..s.projects.len() { for r in s.projects[i].runs { if r.id == run { return .Some(i) } } }
+    for i in 0..s.projects.len() { if run_in(s.projects[i], run).is_some() { return .Some(i) } }
+    .None
+}
+
+/// The place of a run in this project.
+fn run_in(p: Project, id: u64) -> Option<u64> {
+    for j in 0..p.runs.len() { if p.runs[j].id == id { return .Some(j) } }
     .None
 }
 

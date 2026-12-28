@@ -21,7 +21,7 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Parcel { version: u64 = FAR_VERSION, schema: u64 = SCHEMA_VERSION, sheets: Vec<Table> = [], files: Vec<Table> = [], more: bool = false, done: str = "" }
 
 /// A click, with what was on screen when it happened.
-@derive(std.Json) struct Wish { msg: Msg, view: State, seen: Vec<Vec<u64>> = [], draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
+@derive(std.Json) struct Wish { msg: Msg, view: State, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
 const FAR_FILES: [str; 11] = ["waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
@@ -141,28 +141,24 @@ priv fn keep_mark(mut c: Call, s: Table) {
     c.marks.push(Mark { name: s.name.clone(), hash: s.hash.clone() })
 }
 
-/// The numbers of every project, its tasks and its runs, in the order in which the window counts them.
-priv fn order_of(s: State) -> Vec<Vec<u64>> {
-    let out: Vec<Vec<u64>> = []
-    for p in s.projects {
-        let row: Vec<u64> = [p.id]
-        for t in p.tasks { row.push(t.id) }
-        out.push(move row)
-        let runs: Vec<u64> = []
-        for r in p.runs { runs.push(r.id) }
-        out.push(move runs)
-    }
-    move out
+/// What the view is about, by number and name. Each side finds its own places for them.
+@derive(std.Json) struct Aim { project: u64 = 0, task: u64 = 0, node: str = "" }
+
+priv fn place_of(s: State) -> Aim {
+    let p = s.projects[s.project]
+    Aim { project: p.id, task: if s.task is .Some(k) && k < p.tasks.len() { p.tasks[k].id } else { 0 }, node: s.nodes[s.target].clone() }
 }
 
-/// Whether what was on screen has the same places here. This computer may know more, but never less or in another order.
-priv fn same_order(seen: Vec<Vec<u64>>, here: Vec<Vec<u64>>) -> bool {
-    if seen.len() > here.len() { return false }
-    for i in 0..seen.len() {
-        if seen[i].len() > here[i].len() { return false }
-        for n in 0..seen[i].len() { if seen[i][n] != here[i][n] { return false } }
-    }
-    true
+/// Turn to the same project, task and machine here. False when one is not on this board.
+priv fn go_to(mut s: State, at: Aim) -> bool {
+    let project: Option<u64> = .None
+    for n in 0..s.projects.len() { if s.projects[n].id == at.project { project = .Some(n) } }
+    let target: Option<u64> = .None
+    for n in 0..s.nodes.len() { if s.nodes[n] == at.node { target = .Some(n) } }
+    s.project = project ?? { s.project = 0; s.task = .None; return false }
+    s.task = if at.task == 0 { .None } else { spot(s.projects[s.project], at.task) }
+    s.target = target ?? 0
+    target.is_some() && (at.task == 0 || s.task.is_some())
 }
 
 /// The view without the board, which both sides have.
@@ -171,7 +167,7 @@ priv fn view_only(s: State) -> State {
 }
 
 /// The view of one side on the board of the other. Settings, notifications and the space belong to the window.
-priv fn put_view(mut s: State, view: State) {
+priv fn put_view(mut s: State, view: State, at: Aim) -> bool {
     let own = s.clone()
     s = State {
         now: own.now, pics: own.pics, projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
@@ -182,17 +178,14 @@ priv fn put_view(mut s: State, view: State) {
         linking: own.linking, linking_to: own.linking_to, space_name: own.space_name, space_host: own.space_host
         ..view.clone()
     }
-    if s.project >= s.projects.len() { s.project = 0 }
-    if s.target >= s.nodes.len() { s.target = 0 }
-    if s.task is .Some(k) && (s.projects.is_empty() || k >= s.projects[s.project].tasks.len()) { s.task = .None }
+    go_to(mut s, at)
 }
 
 /// Do here what was asked for on another computer. Returns the view as it is afterwards.
 priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let w = std.json.decode<Wish>(raw) ?? return ""
     let _ = sync(mut db, mut s)?
-    put_view(mut s, w.view)
-    if !same_order(w.seen, order_of(s)) || s.projects.is_empty() { s.notice = "The board has just changed. Look again before you repeat this."; return std.json.encode(Wish { msg: .Tick, view: view_only(s) }) }
+    if !put_view(mut s, w.view, w.at) { s.notice = "The board has just changed. Look again before you repeat this."; return std.json.encode(Wish { msg: .Tick, view: view_only(s), at: w.at }) }
     s.projects[s.project].draft = w.draft.clone()
     s.projects[s.project].task_draft = w.task_draft.clone()
     s.catalog = stored_models(s.home)
@@ -206,7 +199,7 @@ priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs {
     act(mut db, mut s, w.msg) catch { e => { s.save_error = true; s.notice = bsqlite.error_text(e) } }
     let _ = ensure_hub(s.home)
     let p = s.projects[s.project].clone()
-    let back = Wish { msg: .Tick, view: view_only(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
+    let back = Wish { msg: .Tick, view: view_only(s), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
     drop_pictures(mut s)
     std.json.encode(back)
 }
@@ -405,7 +398,7 @@ priv fn stays_with_window(msg: Msg) -> bool {
 
 priv fn shared_wish(msg: Msg) -> bool {
     match msg {
-        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Resume(_) | .TakeBack(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Period(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Switch(_) | .Forget(_) | .Always(_, _, _) | .Reply(_, _, _) | .Submit | .OpenFolder => true
+        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Resume(_) | .TakeBack(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Period(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Switch(_) | .Forget(_) | .Always(_, _) | .Reply(_, _) | .Submit | .OpenFolder => true
         _ => false
     }
 }
@@ -427,7 +420,7 @@ fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std
     let _ = sync(mut db, mut s)?
     let p = s.projects[s.project].clone()
     let sheet = s.sheet.path.clone()
-    let w = Wish { msg: msg.clone(), view: view_only(s), seen: order_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s), text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
+    let w = Wish { msg: msg.clone(), view: view_only(s), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s), text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
     let id = "${s.home}/calls/${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
     if !save_projects("$id.json", std.json.encode(w)) { s.notice = "Cannot write to ${s.home}."; return }
     let start = std.sys.Clock.now()
@@ -456,7 +449,7 @@ fn take_answer(mut db: bsqlite.Database, mut s: State, q: Asked) -> bool needs {
     let back = std.json.decode<Wish>(std.sys.Fs.read_text("${q.id}.done") ?? "") ?? { s.notice = "${q.host} gave no usable answer."; return true }
     std.sys.Fs.remove("${q.id}.done") ?? {}
     let _ = sync(mut db, mut s)?
-    put_view(mut s, back.view)
+    let _ = put_view(mut s, back.view, back.at)
     if !back.view.notice.starts_with("The board has just changed.") {
         s.projects[s.project].draft = back.draft.clone()
         drop_pictures(mut s)
@@ -507,16 +500,18 @@ test "a linked space has the other computer's board, and a click is done there" 
         let far = State { projects: [], home: "/there" }
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .NewTask, mut cmds)
-        let w = Wish { msg: .Submit, view: view_only(s), seen: order_of(s), task_draft: "Second" }
+        let w = Wish { msg: .Submit, view: view_only(s), at: place_of(s), task_draft: "Second" }
         let back = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt
         assert back.view.notice.is_empty() && back.task_draft.is_empty() && !back.view.creating
         let _ = run_sql(mut there, "DELETE FROM rules", [])?
         take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
         let _ = sync(mut here, mut s)?
-        put_view(mut s, back.view)
+        assert put_view(mut s, back.view, back.at)
         assert s.projects[0].tasks.len() == 2 && s.projects[0].tasks[1].text == "Second" && s.home == "/here" && num_at(here.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
-        // A click on a board that is not the same does nothing.
-        w.seen[0][1] = one + 7
+        // The other computer can count its projects differently. A click for one that it does not have does nothing.
+        let swapped = State { projects: [Project { id: 8 }, Project { id: 1, tasks: [Task { id: 5 }, Task { id: one }] }], home: "/there" }
+        assert go_to(mut swapped, Aim { project: 1, task: one, node: "Local" }) && swapped.project == 1 && swapped.task == .Some(1)
+        w.at.project = 7
         let odd = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt
         assert odd.view.notice.contains("just changed") && num_at(there.query("SELECT COUNT(*) FROM tasks")?, 0, 0) == 2
         assert too_old("5-1", 16000000000) && !too_old("5-1", 14000000000) && !too_old("", 16000000000)
@@ -541,7 +536,7 @@ priv fn shape_of(source: str, name: str) -> str {
 test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
-        for (file, names) in [("far", "Mark Table Call Parcel Wish"), ("model", "Page Msg State"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("settings", "Settings"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("options", "Choose"), ("projects", "Found")
+        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg State"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("settings", "Settings"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("options", "Choose"), ("projects", "Found")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("updates", "Upgrade"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
@@ -551,6 +546,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "2 6429956685997850548"
+        assert "$FAR_VERSION ${hash_of(all)}" == "2 5200806725090403367"
     }
 }

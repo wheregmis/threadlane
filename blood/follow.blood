@@ -165,8 +165,8 @@ fn link_buttons(s: State, mut v: ui.View<Msg>) {
 
 fn review_buttons(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
-    if reviewed(p, k) is .Some(j) { button(mut v, "sendback", "", "Send to ${tag(p, p.runs[j].task)}", .Secondary, .SendReview(k)) }
-    else if last_work(p, k) is .Some(j) && p.runs[j].status == DONE && !p.runs[j].changes.is_empty() { button(mut v, "check", if narrow(mut v) { "" } else { "text.magnifyingglass" }, if narrow(mut v) { "Get review" } else { "Let ${reviewer(s)} review it" }, .Quiet, .ReviewWork(k)) }
+    if reviewed(p, k) is .Some(j) { button(mut v, "sendback", "", "Send to ${tag(p, p.runs[j].task)}", .Secondary, .SendReview(p.tasks[k].id)) }
+    else if last_work(p, k) is .Some(j) && p.runs[j].status == DONE && !p.runs[j].changes.is_empty() { button(mut v, "check", if narrow(mut v) { "" } else { "text.magnifyingglass" }, if narrow(mut v) { "Get review" } else { "Let ${reviewer(s)} review it" }, .Quiet, .ReviewWork(p.tasks[k].id)) }
 }
 
 test "a followed thread tells only what is new, and a review goes back to its author" {

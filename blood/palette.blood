@@ -17,7 +17,7 @@ priv fn acts(s: State) -> Vec<Act> {
     let here = project_name(s.projects[i])
     if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.page == .Tasks && !s.creating && !s.adding {
         let last = last_run(s.projects[i], k)
-        if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(j) }) } }
+        if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(s.projects[i].runs[j].id) }) } }
         else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
         if last is .Some(j) && !s.projects[i].runs[j].changes.is_empty() { all.push(Act { symbol: "doc.text", label: "Review changes", detail: tag(s.projects[i], k), msg: .Review(j, 0) }) }
     }
@@ -186,11 +186,12 @@ fn ask_keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Up, ui.Mods {}, .AskStep(-1))
     let job = s.live[n]
     if !s.ask_ready || ask_id(s, job) != s.ask { return }
+    let r = s.projects[job.project].runs[job.index]
     if job.request == ASK_REQUEST {
-        let offered = choices(s.projects[job.project].runs[job.index])
-        for c in 0..offered.len() { if c < 9 { v.key(.Char { ch: 49 + c.to_u32() }, ui.Mods {}, .Reply(job.project, job.index, offered[c].clone())) } }
+        let offered = choices(r)
+        for c in 0..offered.len() { if c < 9 { v.key(.Char { ch: 49 + c.to_u32() }, ui.Mods {}, .Reply(r.id, offered[c].clone())) } }
         return
     }
-    v.key(.Enter, CMD, .Answer(job.project, job.index, job.request.clone(), true))
-    v.key(.Backspace, CMD, .Answer(job.project, job.index, job.request.clone(), false))
+    v.key(.Enter, CMD, .Answer(r.id, job.request.clone(), true))
+    v.key(.Backspace, CMD, .Answer(r.id, job.request.clone(), false))
 }
