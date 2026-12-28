@@ -5,6 +5,7 @@ namespace threadlane
 // `f` fills a shape, and `k` is a line in the background colour over what is under it.
 fn drawing(symbol: str) -> str {
     match symbol {
+        "photo" => "l 2 3 14 3 14 13 2 13 2 3|o 5.5 6.3 1.2|l 2.5 12.5 6.5 8.5 9 11 11 9 13.5 11.5"
         "tray" => "l 2 9 4 3 12 3 14 9 14 13 2 13 2 9 5.5 9 6.5 11 9.5 11 10.5 9 14 9"
         "person.2" => "o 6 5 2.4|a 6 13.5 4.6 180 360|l 1.4 13.5 10.6 13.5|a 10.8 5 2.4 -110 110|a 10.8 13.5 4.2 285 360|l 12.6 13.5 15 13.5"
         "square.grid.2x2" => "l 2 2 6.8 2 6.8 6.8 2 6.8 2 2|l 9.2 2 14 2 14 6.8 9.2 6.8 9.2 2|l 2 9.2 6.8 9.2 6.8 14 2 14 2 9.2|l 9.2 9.2 14 9.2 14 14 9.2 14 9.2 9.2"
@@ -85,7 +86,7 @@ fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32
 }
 
 test "every drawn symbol has whole steps, and unknown ones are left to the library" {
-    for symbol in ["tray", "person.2", "folder.fill", "gauge.with.dots.needle.50percent", "checkmark.circle.fill", "hand.raised.fill", "sparkle", "clock.arrow.circlepath"] {
+    for symbol in ["photo", "tray", "person.2", "folder.fill", "gauge.with.dots.needle.50percent", "checkmark.circle.fill", "hand.raised.fill", "sparkle", "clock.arrow.circlepath"] {
         assert !drawing(symbol).is_empty()
         for step in drawing(symbol).split("|") {
             let words = step.split(" ")

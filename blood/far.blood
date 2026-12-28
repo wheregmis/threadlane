@@ -20,7 +20,7 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Parcel { version: u64 = FAR_VERSION, schema: u64 = SCHEMA_VERSION, sheets: Vec<Table> = [], files: Vec<Table> = [], more: bool = false, done: str = "" }
 
 /// A click, with what was on screen when it happened.
-@derive(std.Json) struct Wish { msg: Msg, view: State, seen: Vec<Vec<u64>> = [], draft: str = "", task_draft: str = "", text: str = "" }
+@derive(std.Json) struct Wish { msg: Msg, view: State, seen: Vec<Vec<u64>> = [], draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
 const FAR_FILES: [str; 11] = ["waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
@@ -69,7 +69,7 @@ priv fn news_for(mut db: bsqlite.Database, home: str, c: Call) -> Parcel needs {
         let tables = tx.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         for i in 0..tables.len() {
             let name = text_at(tables, i, 0)
-            if one_of(["runs", "tasks", "steps"], name) { continue }
+            if one_of(["runs", "tasks", "steps", "images"], name) { continue }
             let sheet = read_sheet(mut tx, name, "ORDER BY rowid", [])?
             sheet.hash = hash_of(std.json.encode(sheet.rows))
             if !c.marks.any(|m| m.name == name && m.hash == sheet.hash) { part.sheets.push(move sheet) }
@@ -166,14 +166,14 @@ priv fn same_order(seen: Vec<Vec<u64>>, here: Vec<Vec<u64>>) -> bool {
 
 /// The view without the board, which both sides have.
 priv fn view_only(s: State) -> State {
-    State { projects: [], live: [], routines: [], pulls: [], team: [], rules: [], notes: [], skills: [], spaces: [], catalog: [], setups: [], clis: [], told: [], held: [], watched: [], ..s.clone() }
+    State { projects: [], live: [], routines: [], pulls: [], team: [], rules: [], notes: [], skills: [], spaces: [], catalog: [], setups: [], clis: [], told: [], held: [], watched: [], pics: [], ..s.clone() }
 }
 
 /// The view of one side on the board of the other. Settings, notifications and the space belong to the window.
 priv fn put_view(mut s: State, view: State) {
     let own = s.clone()
     s = State {
-        projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
+        pics: own.pics, projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
         catalog: own.catalog, setups: own.setups, clis: own.clis, told: own.told, held: own.held, watched: own.watched, badge: own.badge, gathered: own.gathered, options: own.options
         home: own.home, links: own.links, pool: own.pool, nodes: own.nodes, ssh: own.ssh, machines: own.machines, updates: own.updates, space: own.space, settings: own.settings, light: own.light, desktop: own.desktop
         seen_project: own.seen_project, seen_task: own.seen_task, seen_run: own.seen_run, free: own.free, upgrade: own.upgrade, upgrading: own.upgrading, workspace: own.workspace
@@ -193,6 +193,8 @@ priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs {
     s.projects[s.project].draft = w.draft.clone()
     s.projects[s.project].task_draft = w.task_draft.clone()
     s.catalog = stored_models(s.home)
+    s.pics = []
+    bring_back(mut s, w.images)
     if w.msg is .SaveDraft {
         s.sheet.path = "${s.home}/drafts/far-${std.sys.Process.pid()}"
         std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
@@ -201,7 +203,9 @@ priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs {
     act(mut db, mut s, w.msg) catch { e => { s.save_error = true; s.notice = bsqlite.error_text(e) } }
     let _ = ensure_hub(s.home)
     let p = s.projects[s.project].clone()
-    std.json.encode(Wish { msg: .Tick, view: view_only(s), draft: p.draft, task_draft: p.task_draft })
+    let back = Wish { msg: .Tick, view: view_only(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
+    drop_pictures(mut s)
+    std.json.encode(back)
 }
 
 /// The other end: answers calls about one space until the connection closes.
@@ -396,7 +400,7 @@ fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std
     let _ = sync(mut db, mut s)?
     let p = s.projects[s.project].clone()
     let sheet = s.sheet.path.clone()
-    let w = Wish { msg: msg.clone(), view: view_only(s), seen: order_of(s), draft: p.draft, task_draft: p.task_draft, text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
+    let w = Wish { msg: msg.clone(), view: view_only(s), seen: order_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s), text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
     let id = "${s.home}/calls/${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
     if !save_projects("$id.json", std.json.encode(w)) { s.notice = "Cannot write to ${s.home}."; return }
     // shortcut: the window waits for the answer, let it go on if slow connections make that a nuisance.
@@ -409,6 +413,8 @@ fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std
             put_view(mut s, back.view)
             if !back.view.notice.starts_with("The board has just changed.") {
                 s.projects[s.project].draft = back.draft.clone()
+                drop_pictures(mut s)
+                bring_back(mut s, back.images)
                 s.projects[s.project].task_draft = back.task_draft.clone()
             }
             if msg is .SaveDraft { if s.notice.is_empty() { std.sys.Fs.remove(sheet) ?? {} } else { s.sheet.path = move sheet } }

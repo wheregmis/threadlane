@@ -230,10 +230,12 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             let waits = last is .Some(j) && waits_only(p.runs[j])
             if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
                 quoted_chip(s, mut v)
+                waiting_pictures(s, mut v)
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
                     talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.follow, .Resume(j)) { move text => .Follow(move text) }
+                    button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics)
                     button(mut v, "send", "arrow.up", if asked { "Answer" } else { "Resume" }, .Primary, .Resume(j))
                 }
             }
@@ -279,6 +281,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 let quiet = muted(mut v)
                 para(mut v, "archived", if away(p, k) == LATER { "Set aside for later. Move it to the tasks to run it." } else { "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch." }, quiet)
             } else {
+                if last_run(p, k) is .None { waiting_pictures(s, mut v) }
+                button_sized(mut v, "attach", "photo", "Attach images", .Quiet, .Fill, .AddPics)
                 button_sized(mut v, "Run task", "play.fill", if lead { "Plan again" } else { "Run task" }, .Primary, .Fill, .Run)
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
             }
@@ -307,6 +311,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
         else if run.auto { by_itself(mut v, run.prompt) }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
+        if !run.names.is_empty() { let quiet = meta(mut v); para(mut v, "images", picture_words(run.names), quiet) }
         if !run.waiting.is_empty() {
             let quiet = muted(mut v)
             para(mut v, "waiting", run.waiting, quiet)
@@ -346,10 +351,12 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
         v.col("column", ui.Box { h: .Fill, gap: 14.0, max_w: 780.0 }) { mut v =>
             let box = framed(mut v, 10.0)
             v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+                waiting_pictures(s, mut v)
                 talk(s, mut v, "chat-entry", CHAT_BOX, "Message ${chosen(s)} about this project…", p.draft, .Submit) { move value => .Edit(move value) }
                 v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v =>
                     for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.role.is_empty() && s.agent == i, .Agent(i)) }
                     push(mut v)
+                    button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics)
                     button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
                 }
                 team_pills(s, mut v)
@@ -367,6 +374,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     if !p.turns.contains(r.task) || away(p, r.task) > 0 || taken_back(r) { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
                         if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, 780.0, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { said(mut v, r.prompt) }
+                        if !r.names.is_empty() { let quiet = meta(mut v); para(mut v, "images", picture_words(r.names), quiet) }
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             icon(mut v, "icon", "sparkle", 13.0, MUTED)
                             let name = strong(mut v)

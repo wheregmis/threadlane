@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 19
+const SCHEMA_VERSION: u64 = 20
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -50,6 +50,7 @@ const SCHEMA_18: [str; 5] = ["ALTER TABLE projects ADD COLUMN others TEXT NOT NU
     "CREATE TABLE task_pulls(task INTEGER NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL DEFAULT '', words TEXT NOT NULL DEFAULT '', news TEXT NOT NULL DEFAULT '[]', seen TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(task, url))"
     "INSERT INTO task_pulls SELECT task, url, state, words, news, seen FROM pulls", "DROP TABLE pulls", "ALTER TABLE task_pulls RENAME TO pulls"]
 // When each run changed its status. The database keeps it itself, so that no writer can forget to.
+const SCHEMA_20: [str; 3] = ["CREATE TABLE images(id INTEGER PRIMARY KEY, run INTEGER NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL)", "CREATE INDEX images_run ON images(run)", "ALTER TABLE runs ADD COLUMN images TEXT NOT NULL DEFAULT '[]'"]
 const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INTEGER NOT NULL, at INTEGER NOT NULL, what TEXT NOT NULL, live INTEGER NOT NULL)", "CREATE INDEX steps_run ON steps(run)"
     "CREATE TRIGGER run_added AFTER INSERT ON runs WHEN NEW.live = 1 BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"
     "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
@@ -107,6 +108,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 17 { for sql in SCHEMA_17 { let _ = tx.exec(sql)? } }
         if found < 18 { for sql in SCHEMA_18 { let _ = tx.exec(sql)? } }
         if found < 19 { for sql in SCHEMA_19 { let _ = tx.exec(sql)? } }
+        if found < 20 { for sql in SCHEMA_20 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -173,7 +175,10 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run) -> u64 needs { std.sys.F
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
     let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, rev) SELECT ?, ?, 'Queued', ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, $RUN_REV WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
         [num(task), txt(r.agent), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), num(task)])?
-    if made == 0 { 0 } else { db.last_insert_rowid().to_u64() }
+    if made == 0 { return 0 }
+    let id = db.last_insert_rowid().to_u64()
+    store_pictures(mut db, id, r.images)?
+    id
 }
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
@@ -326,7 +331,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                 break
             }
         }
-        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
         for i in 0..runs.len() {
             changed = true
             if num_at(runs, i, 16) > s.seen_run { s.seen_run = num_at(runs, i, 16) }
@@ -337,7 +342,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                     publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
                     waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
                     stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
-                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26) }
+                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [] }
                 place(mut s, n, move run)
                 break
             }

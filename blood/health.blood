@@ -121,7 +121,7 @@ fn retrace(mut db: bsqlite.Database, p: Project, k: u64) -> Vec<str> needs { std
         out.push("Run ${r.id}  ${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}$on${if r.session.is_empty() { "" } else { "  session ${r.session}" }}")
         let all: Vec<Moment> = []
         let rows = read_sql(mut db, "SELECT at, what FROM steps WHERE run = ? ORDER BY id", [num(r.id)])?
-        for i in 0..rows.len() { all.push(Moment { at: num_at(rows, i, 0).to_i64(), text: text_at(rows, i, 1) }) }
+        for i in 0..rows.len() { if !answered(text_at(rows, i, 1)) { all.push(Moment { at: num_at(rows, i, 0).to_i64(), text: text_at(rows, i, 1) }) } }
         // A run from before these were kept.
         if all.is_empty() { all.push(Moment { at: r.at.to_i64(), text: r.status.clone() }) }
         let said = read_sql(mut db, "SELECT at, question, answer, auto FROM decisions WHERE run = ? ORDER BY id", [num(r.id)])?
@@ -139,6 +139,9 @@ priv fn clock_label(at: i64) -> str needs { std.sys.Clock } {
     std.time.format_civil(t, "%b %d %H:%M:%S")
 }
 
+/// A status that only follows an answer, which has a line of its own.
+priv fn answered(what: str) -> bool { one_of(["Approved", "Declining"], what) }
+
 /// The last status change and answer that the feed has shown.
 @derive(Copy) struct Shown { step: u64 = 0, said: u64 = 0 }
 
@@ -151,8 +154,7 @@ fn feed_lines(mut db: bsqlite.Database, s: State, mut from: Shown) -> Vec<str> n
         let .Some(at) = run_spot(s, num_at(rows, i, 1)) else { continue }
         let r = s.projects[at.0].runs[at.1]
         let what = text_at(rows, i, 3)
-        // The answer has a line of its own.
-        if one_of(["Approved", "Declining"], what) { continue }
+        if answered(what) { continue }
         let more = if num_at(rows, i, 4) == 0 { r.output.clone() } else if what == "Waiting on you" { r.question.clone() } else { "" }
         all.push(Moment { at: num_at(rows, i, 2).to_i64(), text: "${feed_name(s, at)}  $what${if r.node.is_empty() { "" } else { " on ${r.node}" }}${if more.trim().is_empty() { "" } else { ": ${headline(more.trim(), 120)}" }}" })
     }

@@ -1,0 +1,163 @@
+namespace threadlane
+
+// Images that go with a message. They wait as files beside the board, are stored with the run they are sent with, and
+// reach the agent as files it can read, on any machine.
+
+const PICTURES: u64 = 8
+const PICTURE_BYTES: u64 = 2097152
+// Models look at less detail than this anyway.
+const PICTURE_SIDE: str = "1600"
+
+@derive(std.Json) struct Pic { name: str, path: str }
+
+/// The kind of image, from its first bytes, or empty.
+priv fn picture_kind(raw: [u8]) -> str {
+    if raw.len < 12 { return "" }
+    if raw[0] == 137 && raw[1] == 80 && raw[2] == 78 && raw[3] == 71 { return "png" }
+    if raw[0] == 255 && raw[1] == 216 && raw[2] == 255 { return "jpg" }
+    if raw[0] == 71 && raw[1] == 73 && raw[2] == 70 && raw[3] == 56 { return "gif" }
+    if raw[0] == 82 && raw[1] == 73 && raw[2] == 70 && raw[3] == 70 && raw[8] == 87 && raw[9] == 69 && raw[10] == 66 && raw[11] == 80 { return "webp" }
+    ""
+}
+
+priv fn picture_file(home: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    std.sys.Fs.make_dir_all("$home/drafts") ?? {}
+    "$home/drafts/image-${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
+}
+
+/// Keep a copy of an image for the next message. Returns what is wrong, or empty.
+fn add_picture(mut s: State, path: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if s.pics.len() >= PICTURES { return "A message can have up to $PICTURES images." }
+    let title = short_label(name.replace("\n", " "), 120)
+    let raw = std.sys.Fs.read_regular_bounded(path, 52428800) ?? return "Cannot read $title, or it is larger than 50 MB."
+    if picture_kind(raw.view_of()).is_empty() { return "$title is not a PNG, JPEG, GIF or WebP image." }
+    let copy = picture_file(s.home)
+    // A screenshot of a large display is several megabytes.
+    if raw.len() > PICTURE_BYTES / 4 && std.os.macos() {
+        let small = execute(std.sys.argv_command(["/usr/bin/sips", "-Z", PICTURE_SIDE.clone(), "-s", "format", "jpeg", path.clone(), "--out", copy.clone()]))
+        if small.status == "Done" { raw = std.sys.Fs.read_regular_bounded(copy, 52428800) ?? raw }
+    }
+    let total = raw.len()
+    for p in s.pics { total += (std.sys.Fs.lstat(p.path) ?? continue).len }
+    if total > PICTURE_BYTES { std.sys.Fs.remove(copy) ?? {}; return "Images can be up to 2 MB in one message. Make $title smaller." }
+    std.sys.Fs.write_atomic(copy, raw.view_of()) ?? return "Cannot write to ${s.home}."
+    s.pics.push(Pic { name: move title, path: move copy })
+    ""
+}
+
+fn drop_picture(mut s: State, n: u64) needs { std.sys.Fs } {
+    let kept: Vec<Pic> = []
+    for i in 0..s.pics.len() { if i == n { std.sys.Fs.remove(s.pics[i].path) ?? {} } else { kept.push(s.pics[i].clone()) } }
+    s.pics = move kept
+}
+
+fn drop_pictures(mut s: State) needs { std.sys.Fs } {
+    for p in s.pics { std.sys.Fs.remove(p.path) ?? {} }
+    s.pics = []
+}
+
+/// The waiting images with what is in them, to be sent.
+fn packed(s: State) -> Vec<Paper> needs { std.sys.Fs } {
+    let out: Vec<Paper> = []
+    for p in s.pics {
+        let raw = std.sys.Fs.read_regular_bounded(p.path, PICTURE_BYTES) ?? continue
+        out.push(Paper { path: p.name.clone(), text: std.enc.base64_str(raw.view_of(), .Standard), coded: true })
+    }
+    move out
+}
+
+/// Images that come back from a run or from another computer wait for the next message again.
+fn bring_back(mut s: State, images: Vec<Paper>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for i in images {
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(i.text).view_of(), .Standard) ?? continue
+        if s.pics.len() >= PICTURES || picture_kind(raw.view_of()).is_empty() { continue }
+        let copy = "${picture_file(s.home)}-${s.pics.len()}"
+        std.sys.Fs.write_atomic(copy, raw.view_of()) ?? continue
+        s.pics.push(Pic { name: i.path.clone(), path: move copy })
+    }
+}
+
+/// Store the images of a run. Call this in the transaction that adds the run, or its agent may start without them.
+fn store_pictures(mut db: bsqlite.Database, run: u64, images: Vec<Paper>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if images.is_empty() { return }
+    let names: Vec<str> = []
+    for i in images {
+        names.push(i.path.clone())
+        let _ = run_sql(mut db, "INSERT INTO images(run, name, data) VALUES(?, ?, ?)", [num(run), txt(i.path), txt(i.text)])?
+    }
+    let _ = run_sql(mut db, "UPDATE runs SET images = ?, rev = $RUN_REV WHERE id = ?", [txt(std.json.encode(names)), num(run)])?
+}
+
+fn pictures_of(mut db: bsqlite.Database, run: u64) -> Vec<Paper> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT name, data FROM images WHERE run = ? ORDER BY id", [num(run)])?
+    let out: Vec<Paper> = []
+    for i in 0..rows.len() { out.push(Paper { path: text_at(rows, i, 0), text: text_at(rows, i, 1), coded: true }) }
+    move out
+}
+
+/// Put a run's images on its shelf. Returns what to tell the agent about them.
+fn hang(images: Vec<Paper>, mut shelf: Vec<Paper>) -> str {
+    if images.is_empty() { return "" }
+    let told = "\n\n---\nImages that came with this message. Look at each one before you answer:"
+    for i in images {
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(i.text).view_of(), .Standard) ?? continue
+        let spot = "images/${shelf.len() + 1}.${picture_kind(raw.view_of())}"
+        told = "$told\n- $SHELF/$spot (${i.path})"
+        shelf.push(Paper { path: move spot, text: i.text.clone(), coded: true })
+    }
+    move told
+}
+
+fn picture_words(names: Vec<str>) -> str { "${if names.len() == 1 { "1 image" } else { "${names.len()} images" }}: ${std.text.join(names, ", ")}" }
+
+/// The images waiting for the next message, above its box.
+fn waiting_pictures(s: State, mut v: ui.View<Msg>) {
+    if s.pics.is_empty() { return }
+    v.col("pictures", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..s.pics.len() {
+            v.row("picture$i", ui.Box { align: .Center, gap: 5.0, h: .Fixed(28.0) }) { mut v =>
+                icon(mut v, "icon", "photo", 12.0, BLUE)
+                let words = muted(mut v)
+                v.text("name", short_label(s.pics[i].name, 32), words)
+                row_button(mut v, "drop", "Remove", "Remove ${s.pics[i].name}", .DropPic(i))
+            }
+        }
+    }
+}
+
+test "images wait for a message, are kept with it, and lie on the agent's shelf" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/job") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Why is this red?", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let raw: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3, 255]
+        std.sys.Fs.write_atomic("/a.png", raw) ?? fail bsqlite.Error.Io
+        assert save_projects("/b.png", "Not an image at all") && add_picture(mut s, "/b.png", "b.png").starts_with("b.png is not") && add_picture(mut s, "/c.png", "c.png").starts_with("Cannot read")
+        assert add_picture(mut s, "/a.png", "a.png").is_empty() && s.pics.len() == 1
+        // The first run shows that the number of a run survives the rows added with it.
+        for n in 0..2u64 {
+            let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "Look", images: if n == 1 { packed(s) } else { [] } })?
+            assert run == n + 1
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE id = ?", [num(run)])?
+        }
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[1].names == ["a.png"] && s.projects[0].runs[0].names.is_empty() && picture_words(["a.png"]) == "1 image: a.png"
+        let shelf: Vec<Paper> = []
+        let t = Ticket { node: "mac", agent: 1, prompt: hang(pictures_of(mut db, 2)?, mut shelf) }
+        t.shelf = move shelf
+        assert lay_out("/job", mut t) && t.prompt.contains("/job/shelf/images/1.png (a.png)")
+        let laid = std.sys.Fs.read_regular_bounded("/job/shelf/images/1.png", 100) ?? fail bsqlite.Error.Io
+        assert laid.len() == 13 && laid.byte(12) == 255
+        let had = s.pics[0].path.clone()
+        drop_pictures(mut s)
+        assert !(std.sys.Fs.exists(had) ?? true)
+        bring_back(mut s, pictures_of(mut db, 2)?)
+        assert s.pics.len() == 1 && s.pics[0].name == "a.png"
+        drop_picture(mut s, 0)
+        assert s.pics.is_empty()
+    }
+}

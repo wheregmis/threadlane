@@ -53,6 +53,7 @@ fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> st
             let _ = run_sql(mut tx, "UPDATE tasks SET title = '' WHERE id = ?", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM pulls WHERE task = ?", [num(id)])?
+            let _ = run_sql(mut tx, "DELETE FROM images WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
             let _ = run_sql(mut tx, "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '', rev = $RUN_REV WHERE task = ?", [num(id)])?
         }
         true

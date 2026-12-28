@@ -17,6 +17,7 @@ const HELP: str = "Threadlane
   threadlane base [BRANCH | current]         Show or set what this folder's tasks start from, such as origin/main
   threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
+    [--image FILE]                           Also for chat and reply: an image that goes with it
   threadlane show T-1                        Show a task's runs, results and changes
   threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
@@ -193,6 +194,17 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let verb = args[0].clone()
     let node = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "chat" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
+    let images: Vec<str> = []
+    if verb == "run" || verb == "chat" || verb == "reply" {
+        for x in 0..args.len() - 1 { if args[x] == "--image" { images.push(if args[x + 1].starts_with("/") { args[x + 1].clone() } else { "$cwd/${args[x + 1]}" }) } }
+        let _ = flag(mut args, "--image")
+    }
+    // Whatever stops this command, its images do not wait for the next one.
+    defer drop_pictures(mut s)
+    for path in images {
+        let wrong = add_picture(mut s, path, std.path.file_name(path) ?? path)
+        if !wrong.is_empty() { return problem(wrong) }
+    }
     let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" || verb == "chat" || verb == "notes" { flag(mut args, "--model") } else { "" }
     let base = if verb == "add" { flag(mut args, "--base") } else { "" }
     if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }

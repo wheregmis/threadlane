@@ -3,7 +3,12 @@ namespace threadlane
 // Files that an agent may read beside the project: long notes and skills. They travel with the run, so a machine keeps
 // nothing of its own and every agent gets the same text.
 
-@derive(std.Json) struct Paper { path: str, text: str }
+@derive(std.Json) struct Paper {
+    path: str
+    text: str
+    // Not text, so it is in Base64.
+    coded: bool = false
+}
 
 // Stands in a prompt for the folder, which only the worker knows.
 const SHELF: str = "threadlane-shelf:"
@@ -35,7 +40,10 @@ fn lay_out(dir: str, mut t: Ticket) -> bool needs { std.sys.Fs, std.sys.Process 
         let file = "$dir/shelf/${p.path}"
         if !safe_path(p.path) { return false }
         std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? return false
-        if !save_projects(file, p.text) { return false }
+        if p.coded {
+            let raw = std.enc.base64_decode_vec(std.bytes.of_str(p.text).view_of(), .Standard) ?? return false
+            std.sys.Fs.write_atomic(file, raw) ?? return false
+        } else if !save_projects(file, p.text) { return false }
     }
     t.prompt = t.prompt.replace(SHELF, "${real_path(dir)}/shelf")
     true

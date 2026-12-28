@@ -6,7 +6,7 @@ fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool
         return false
     }
     clear_wait(mut db, s.projects[i].ids[k])?
-    if enqueue(mut db, s.projects[i].ids[k], r)? == 0 {
+    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].ids[k], r)? }?) == 0 {
         s.notice = "This task already has a run in progress."
         return false
     }
@@ -27,7 +27,8 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
     if !model_ready(mut s) { return }
     let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree, approved: mode_for(s.team, s.projects[i], s.role) > 0 }
-    let _ = queue(mut db, mut s, i, k, run)?
+    run.images = packed(s)
+    if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
 }
 
 /// What starts without a question starts a moment later, see take_back.
@@ -48,12 +49,13 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     }
     let text = "${quotes(s)}${s.follow.trim()}"
     if r.request == ASK_REQUEST {
-        if reply_to(mut db, s.projects[i].ids[r.task], r, text)? { s.follow = ""; s.review = Review {} }
+        if reply_to(mut db, s.projects[i].ids[r.task], r, text, packed(s))? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
         return
     }
     let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
     hold_back(mut run)
-    if queue(mut db, mut s, i, r.task, run)? { s.follow = ""; s.review = Review {} }
+    run.images = packed(s)
+    if queue(mut db, mut s, i, r.task, run)? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
 }
 
 fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -101,7 +103,8 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
         s.projects[i].tasks.len() - 1
     }
     run.task = k
-    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = "" }
+    run.images = packed(s)
+    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = ""; drop_pictures(mut s) }
 }
 
 /// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.
@@ -132,10 +135,12 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
         .Auto => start(mut db, mut s, "")?
         .Resume(j) => resume_run(mut db, mut s, j)?
+        .DropPic(n) => drop_picture(mut s, n)
         .TakeBack(j) => {
             if j >= s.projects[i].runs.len() { return }
             let r = s.projects[i].runs[j].clone()
             if !take_back(mut db, r)? { s.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
+            bring_back(mut s, pictures_of(mut db, r.id)?)
             // Back into the box it came from, above what was written since.
             if s.projects[i].turns.contains(r.task) && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.follow = joined(r.prompt, s.follow) }
         }
@@ -487,6 +492,25 @@ priv fn pick_export(name: str) -> str needs { std.sys.Process, std.sys.Stdio, ui
     paths[0].clone()
 }
 
+/// Images for the next message, or none.
+priv fn pick_pictures() -> Vec<str> needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose images"), prompt: .Some("Attach"), allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "gif", "webp"] }) ?? .None } else { linux_pick(["--title=Choose an image"]) }
+    picked ?? []
+}
+
+/// An image on the clipboard, or image files copied in Finder.
+priv fn paste_picture(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.desktop.Host } {
+    let files = ui.desktop.clipboard_read_files() ?? []
+    for f in files { if s.notice.is_empty() { s.notice = add_picture(mut s, f, std.path.file_name(f) ?? f) } }
+    if !files.is_empty() { return }
+    let .Some(raw) = ui.desktop.clipboard_read_png() ?? .None else { return }
+    let file = "${s.home}/drafts/pasted"
+    std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
+    std.sys.Fs.write_atomic(file, raw) ?? { s.notice = "Cannot write to ${s.home}."; return }
+    s.notice = add_picture(mut s, file, "Pasted image ${s.pics.len() + 1}")
+    std.sys.Fs.remove(file) ?? {}
+}
+
 /// The exported space to add, or empty.
 priv fn pick_import() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
     let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose an exported space"), prompt: .Some("Import") }) ?? .None } else { linux_pick(["--title=Choose an exported space"]) }
@@ -626,6 +650,11 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if !go.is_empty() && state.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.notice = bsqlite.error_text(e) } }
             // Without a folder the new space goes again. The window has no other way to remove it.
             if made && state.space != go && delete_space(root_dir(), go).is_empty() { state.notice = "No folder was chosen, so there is no space $go." }
+            if msg is .AddPics {
+                state.notice = ""
+                for file in pick_pictures() { if state.notice.is_empty() { state.notice = add_picture(mut state, file, std.path.file_name(file) ?? file) } }
+            }
+            if msg is .PastePic { state.notice = ""; paste_picture(mut state) }
             if msg is .ExportSpace(name) {
                 let file = pick_export(name)
                 if !file.is_empty() {

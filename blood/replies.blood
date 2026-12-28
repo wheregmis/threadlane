@@ -61,12 +61,12 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
 }
 
 /// Send the person's answer to the agent that asked. It continues without another approval, in the same session and worktree.
-fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<Paper> = []) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if text.trim().is_empty() { return false }
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at) SELECT id, request, question, ?, 1, ? FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(text.trim()), num(unix_now().to_u64()), num(r.id)])?
         if run_sql(mut tx, "UPDATE runs SET status = 'Done', plan = '', request = '', question = '', live = 0, rev = $RUN_REV WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(r.id)])? == 0 { return false }
-        let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: text.trim(), tree: r.tree.clone(), approved: true }
+        let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: text.trim(), images: images.clone(), tree: r.tree.clone(), approved: true }
         enqueue(mut tx, task, next)? != 0
     }?
 }

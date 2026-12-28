@@ -88,6 +88,8 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
             v.on_key(.Tab, ui.Mods {}, .MentionPick(rows[at].value.clone(), field.bits))
         }
         v.on_key(.Enter, ui.Mods {}, move enter)
+        // The box itself pastes text.
+        if box != TASK_BOX { v.on_key(.Char { ch: 118 }, ui.Mods { cmd: true }, .PastePic) }
         if rows.is_empty() { return }
         let st = v.style(ui.Style {
             overlay: true, blocks_input: true, bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 10.0

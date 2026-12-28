@@ -61,6 +61,11 @@ version 2, installed as `opencode2`.
 While an agent works, its task shows its latest messages and steps. The final
 answer replaces them. `threadlane show T-1` prints the same.
 
+**Attach** adds images to a message, a reply or a task's first run, and Command-V in the box
+pastes one. PNG, JPEG, GIF and WebP work, up to 8 images and 2 MB in one message. A Mac makes
+larger ones smaller first. The agent gets them as files it can read, on any machine. In the
+terminal, add `--image FILE` to `threadlane chat`, `reply` or `run`, once for each image.
+
 **Take back** puts a message back in its box, as long as no agent has read it. A message
 that starts without a question waits three seconds for that. In the terminal:
 `threadlane unsend T-1`.

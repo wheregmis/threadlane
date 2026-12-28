@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 13
+const RELAY_VERSION: u64 = 14
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -95,15 +95,17 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
         if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
         return .Some(move u)
     }
-    let ticket = std.json.decode<Ticket>(q.ticket) ?? return .None
+    // A link sends the ticket once. After that the copy here counts.
+    let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
+    let ticket = std.json.decode<Ticket>(raw) ?? return .None
     if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.session.starts_with("-") { return .None }
     if !(std.sys.Fs.exists(dir) ?? return .None) {
         std.sys.Fs.create_dir(dir) ?? return .None
     }
     if std.sys.Fs.exists("$dir/ticket") ?? return .None {
         let old = std.sys.Fs.read_text("$dir/ticket") ?? return .None
-        if old != q.ticket { return .None }
-    } else if !save_projects("$dir/ticket", q.ticket) { return .None }
+        if old != raw { return .None }
+    } else if !save_projects("$dir/ticket", raw) { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
         if !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg) {
             let err = Reply { status: "Launch failed", output: "Check the worker checkout and CLI installation." }
@@ -240,6 +242,7 @@ fn alive(owner: u64) -> bool needs { std.sys.Process } {
 
 fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let last = 0u64
+    let sent: Vec<str> = []
     while alive(owner) {
         let now = std.sys.Clock.now()
         if last == 0 || now - last > 5000000000 {
@@ -254,6 +257,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
             let dir = "$pool/${entry.name}"
             if std.sys.Fs.exists("$dir/result") ?? true { continue }
             let .Some(msg) = request_for(dir, node, entry.name) else { continue }
+            if sent.contains(entry.name) { msg.ticket = "" }
             if std.json.encode(msg).len() >= FRAME_LIMIT {
                 let err = Reply { status: "Dispatch failed", output: "Task exceeds the SSH relay frame limit." }
                 if !save_projects("$dir/result", std.json.encode(err)) { return }
@@ -261,6 +265,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
             }
             let .Some(u) = rpc(mut child, msg) else { return }
             active = true
+            if !sent.contains(entry.name) { sent.push(entry.name.clone()) }
             if !receive_update(dir, u) { continue }
             if !u.result.is_empty() {
                 let ack = Exchange { node: node.clone(), id: entry.name.clone(), ack: true }
@@ -472,6 +477,6 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "13\nTicket node agent prompt session title asked review tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args\nReply status output session changes error limit wait used windows\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
+        assert std.text.join(rows, "\n") == "14\nTicket node agent prompt session title asked review tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args\nReply status output session changes error limit wait used windows\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
     }
 }
