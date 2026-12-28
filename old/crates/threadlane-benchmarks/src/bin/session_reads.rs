@@ -1,93 +1,113 @@
-//! Compare indexed branch reads with the reference SessionStore implementation.
-//! Run with `cargo run --release -p threadlane-benchmarks --bin session_reads`.
+//! Measures reading an ordered run journal from the hub's in-memory store.
+
 use std::hint::black_box;
-use std::io::Write;
-use std::time::Instant;
-use threadlane_protocol::AgentMessage;
-use threadlane_runtime::harness::{
-    Entry, JsonlStore, Record, ReduceError, SessionStore, SurfaceOperation,
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use threadlane_core::ids::RunId;
+use threadlane_core::model::{
+    EventKind, JournalEntry, MachineTrust, NewEvent, NewMachine, SessionChoice, StartRun, Trust,
 };
+use threadlane_core::store::{InboxStore, MachineStore, OrgStore, SessionStore};
+use threadlane_core::time::{SystemClock, Timestamp};
+use threadlane_store::{Bootstrap, HubDb};
 
-struct ReferenceStore<'a>(&'a JsonlStore);
+const SAMPLES: usize = 10;
+const READS: usize = 10;
+const ENTRIES: i64 = 1_000;
+const NOW: Timestamp = Timestamp::from_millis(1_767_225_600_000);
 
-impl SessionStore for ReferenceStore<'_> {
-    fn session_id(&self) -> &str {
-        self.0.session_id()
-    }
-    fn entries(&self) -> &[Entry] {
-        self.0.entries()
-    }
-    fn records(&self) -> &[Record] {
-        self.0.records()
-    }
-    fn append_entry(&mut self, _: Entry) -> Result<(), ReduceError> {
-        unreachable!()
-    }
-    fn append_record(&mut self, _: Record) -> Result<(), ReduceError> {
-        unreachable!()
+#[hotpath::measure]
+async fn read_journal(db: &HubDb, run_id: RunId) {
+    for _ in 0..READS {
+        black_box(db.journal(run_id).await.expect("read run journal"));
     }
 }
 
-fn sample(store: &impl SessionStore, leaf: &str, limit: usize, iterations: usize) -> f64 {
-    let start = Instant::now();
-    for _ in 0..iterations {
-        black_box(store.branch(Some(black_box(leaf)), black_box(limit)));
-    }
-    start.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64
-}
-
-fn median(mut samples: Vec<f64>) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
-}
-
+#[hotpath::main(percentiles = [50, 95])]
 fn main() {
-    println!("entries,limit,reference_us,indexed_us,speedup");
-    for count in [1_000usize, 10_000, 50_000] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("branch.jsonl");
-        // Fixture creation and journal opening are outside the timed reads.
-        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
-        for index in 0..count {
-            let entry = Entry {
-                id: format!("entry-{index}"),
-                parent_id: index.checked_sub(1).map(|parent| format!("entry-{parent}")),
-                lane: "main".into(),
-                seq: index as u64 + 1,
-                timestamp: 0,
-                message: AgentMessage::user("x".repeat(256), vec![]),
-                surface_op: SurfaceOperation::Append,
-                terminate: false,
-            };
-            serde_json::to_writer(&mut file, &entry).unwrap();
-            file.write_all(b"\n").unwrap();
-        }
-        file.flush().unwrap();
-        let store = JsonlStore::open_read_only(&path).unwrap();
-        let reference = ReferenceStore(&store);
-        let leaf = format!("entry-{}", count - 1);
-        for (limit, iterations) in [(32, 100), (count, 10)] {
-            assert_eq!(
-                store.branch(Some(&leaf), limit),
-                reference.branch(Some(&leaf), limit)
-            );
-            sample(&reference, &leaf, limit, 3);
-            sample(&store, &leaf, limit, 3);
-            let mut old = Vec::new();
-            let mut new = Vec::new();
-            for round in 0..9 {
-                // Alternate order to reduce systematic warm-cache/order bias.
-                if round % 2 == 0 {
-                    old.push(sample(&reference, &leaf, limit, iterations));
-                    new.push(sample(&store, &leaf, limit, iterations));
-                } else {
-                    new.push(sample(&store, &leaf, limit, iterations));
-                    old.push(sample(&reference, &leaf, limit, iterations));
-                }
-            }
-            let old = median(old);
-            let new = median(new);
-            println!("{count},{limit},{old:.2},{new:.2},{:.2}", old / new);
-        }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("start benchmark runtime")
+        .block_on(benchmark());
+}
+
+async fn benchmark() {
+    let db = HubDb::open_in_memory(&Bootstrap::default(), Arc::new(SystemClock))
+        .await
+        .expect("open in-memory database");
+    let project = db.general_project().await.expect("load General project");
+    let machine = db
+        .register_machine(&NewMachine {
+            name: "benchmark".into(),
+            endpoint_id: "benchmark-key".into(),
+            is_hub: false,
+            trust: MachineTrust::Trusted,
+            max_parallel: 1,
+        })
+        .await
+        .expect("register fixture machine");
+    let lease = db
+        .grant_lease(
+            project.lead_lane_id,
+            machine.id,
+            NOW,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("grant fixture lease")
+        .expect("lead lane is free");
+    let inserted = db
+        .insert_event(&NewEvent {
+            project_id: project.id,
+            lane_id: project.lead_lane_id,
+            source: "benchmark".into(),
+            source_event_id: "fixture".into(),
+            kind: EventKind::UserMessage,
+            payload: json!({"text": "Review project updates."}),
+            trust: Trust::User,
+            requested: true,
+            session_ref: None,
+            decision_ref: None,
+            reply_to_ref: None,
+            received_at: NOW,
+        })
+        .await
+        .expect("insert fixture event");
+    let run = db
+        .start_run(
+            &lease,
+            &StartRun {
+                session: SessionChoice::New,
+                agent_id: None,
+                backend: None,
+                model: None,
+                native_session_id: None,
+                events: vec![inserted.id()],
+                started_at: NOW,
+            },
+        )
+        .await
+        .expect("start fixture run");
+    let entries: Vec<_> = (1..=ENTRIES)
+        .map(|seq| JournalEntry {
+            run_id: run.id,
+            seq,
+            at: NOW,
+            entry: json!({"type": "assistant", "text": "x".repeat(256)}),
+        })
+        .collect();
+    db.append_journal(&lease, &entries)
+        .await
+        .expect("seed fixture journal");
+    assert_eq!(
+        db.journal(run.id).await.expect("verify fixture journal"),
+        entries
+    );
+
+    for _ in 0..SAMPLES {
+        read_journal(&db, run.id).await;
     }
 }

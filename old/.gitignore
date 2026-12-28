@@ -1,13 +1,12 @@
-/target
-**/target
-/temp
-.DS_Store
+target
+/.threadlane-dev
+# Left behind by the first Rust app, which was in this folder before.
 .threadlane
 .pi-subagents
-/threadlane-updater.key
-/threadlane-updater.key.pub
-theadline_private_key_password
 .tokensave
-/needle/
 .worktrees/
-/mobile/ios/ThreadlaneMobile.xcodeproj/
+/temp
+/needle/
+dist/
+__pycache__/
+/mobile/

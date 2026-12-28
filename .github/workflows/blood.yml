@@ -1,12 +1,11 @@
 name: Blood
 
-# Drafts are checked too: this takes a few minutes, unlike the Rust checks in ci.yml.
 on:
   pull_request:
-    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/**", "Makefile", ".github/workflows/blood.yml"]
   push:
     branches: [main]
-    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/**", "Makefile", ".github/workflows/blood.yml"]
 
   # Started by hand on main, it also publishes the version in blood/package.blood.
   workflow_dispatch:
