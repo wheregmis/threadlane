@@ -100,6 +100,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         keys.live.push(Live { project: 0, index: 1, dir: "", request: "p", question: "Open a draft pull request from threadlane-blood/T-1-x?" })
         navigate(mut keys, 0)
         shot(keys, dir, "inbox-two", 1240.0, 760.0)
+        keys.projects[1].tasks = ["Rotate the signing keys"]
+        keys.projects[1].ids = [12]
+        keys.projects[1].runs = [Run { id: 40, task: 0, agent: "OpenCode", node: "Local", status: "Done", output: "**Rotated** both keys. The old ones stop working on Friday." }]
+        navigate(mut keys, 9)
+        shot(keys, dir, "home", 1240.0, 760.0)
+        shot(keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)
         shot(keys, dir, "palette", 1240.0, 760.0)
         on(mut keys, .MenuText("export"), mut cmds)

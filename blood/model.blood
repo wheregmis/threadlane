@@ -141,7 +141,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.menu = if again { Menu {} } else { Menu { kind: PALETTE } }
             if !again { cmds.focus(ui.key("window").child("palette").child("back").child("find").child("search")) }
         }
-        .AskOpen(id) => { s.ask = move id; s.ask_ready = false }
+        .AskOpen(id) => { if s.page != 0 { navigate(mut s, 0) }; s.ask = move id; s.ask_ready = false }
         .AskStep(by) => step_ask(mut s, by)
         .Menu(kind, from) => open_menu(mut s, kind, from, mut cmds)
         .MenuShut => shut_menu(mut s, mut cmds)
