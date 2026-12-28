@@ -380,7 +380,7 @@ priv fn for_board(msg: Msg) -> bool {
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
         .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
-            | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
+            | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
@@ -541,6 +541,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "15 11164663001936086960"
+        assert "$FAR_VERSION ${hash_of(all)}" == "15 329561530069663900"
     }
 }

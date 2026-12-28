@@ -535,6 +535,11 @@ test "gallery renders Chat to THREADLANE_GALLERY" {
         own.live.push(Live { project: 0, index: 6, dir: "" })
         on(mut own, .Go(.Chat), mut cmds)
         shot(mut own, dir, "chat-lead", 1240.0, 760.0)
+        shot(mut own, dir, "chat-lead-small", 860.0, 560.0)
+        let rules = own.clone()
+        rules.projects[0].mode = 3
+        on(mut rules, .Go(.Approvals), mut cmds)
+        shot(mut rules, dir, "approvals-lead", 1240.0, 1300.0)
         on(mut own, .Manage, mut cmds)
         shot(mut own, dir, "lead-setting", 1240.0, 760.0)
         shot(mut own, dir, "lead-setting-small", 860.0, 560.0)
