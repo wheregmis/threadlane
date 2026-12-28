@@ -525,6 +525,32 @@ to select a separate SSH config. By default, each end uses its own home
 directory. `THREADLANE_RELAY_HOME` selects a different absolute base on that
 end for the worker config and relay data.
 
+### Update the worker from the desktop
+
+Select the machine in **Machines** and choose **Update Threadlane there**, or run
+`threadlane machines update build-1`. The worker downloads the newest release itself,
+checks its signature and replaces its own program, as in Settings. The two versions do
+not have to match for this. Agents that run there go on. If the worker's version does
+not fit yours, the machine says so instead of **Offline**. An SSH key that may only start
+the relay cannot update. Run `install.sh` there instead.
+
+### Someone else's computer
+
+A machine over SSH that is not yours can be a guest: **Make it a guest** in **Machines**,
+or `threadlane machines guest build-1` in the project's folder. A guest
+
+- works for that one project, and only on tasks that you send to it yourself. A project that
+  always runs there counts as that
+- gets no plans and no chats
+- does not get your notes and pages, the ones agents kept, your skills, or the list of other tasks. It does get
+  the task, its team member's instructions and the tasks that its text names, such as T-7
+- cannot add or remove notes. Its answers are marked as information from outside when
+  another agent reads them.
+
+The guest's owner can read everything you send there, and can change what comes back, so
+read a guest's changes before you use them. Your computer connects to the guest, never the
+other way around. `threadlane machines own build-1` ends it.
+
 ### Disconnects and data
 
 The app checks advertised agents every five seconds. A link reconnects after
@@ -579,7 +605,7 @@ The hub gives each of these workers one job at a time. A shared ticket can be cl
 A queued task stays with its target when a worker goes offline. A crashed
 worker's claimed job is never automatically replayed.
 
-Rebuild every worker when you update the desktop. Each worker uses its own checkout. File changes stay on that machine.
+Update every worker when you update the desktop. Each worker uses its own checkout. File changes stay on that machine.
 For workers without a shared filesystem, use the SSH setup above.
 
 ## The hub

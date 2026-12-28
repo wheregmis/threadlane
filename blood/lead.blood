@@ -144,7 +144,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].ids.len() && is_dream(s, s.projects[i].ids[r.task]) { only_notes(mut a) }
-            note_down(mut db, r, mut reply, mut a)?
+            note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
             if hold(mut db, s, r, dir, reply, a, "Waiting on you")? { return }
@@ -266,7 +266,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 let .Some(k) = spot(home, id) else { ready = false; break }
                 if !at_rest(home, k) || told.contains(id) { ready = false; break }
                 let names = unmet(home, k)
-                let status = if last_work(home, k) is .Some(j) && !home.runs[j].live { "${home.runs[j].status}\n${short_label(home.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
+                let status = if last_work(home, k) is .Some(j) && !home.runs[j].live { "${home.runs[j].status}\n${if guest_of(s, home.runs[j].node) > 0 { GUEST_NOTE } else { "" }}${short_label(home.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
                 lines.push("\n## T-$id ${headline(home.tasks[k], 100)}\nStatus: $status")
             }
             let .Some(j) = lead else { break }

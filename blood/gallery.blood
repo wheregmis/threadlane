@@ -139,6 +139,14 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "copies", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
         shot(mut s, dir, "new-task", 860.0, 560.0)
+        let far = sample()
+        far.page = 4
+        far.target = 1
+        far.updates = ["", "build-1 now has Threadlane 0.2.0. This computer has 0.1.0, and both need the same one."]
+        shot(mut far, dir, "machine", 1240.0, 760.0)
+        far.projects[0].id = 1
+        far.options = [Choose { name: "guest:build-1", value: "1" }]
+        shot(mut far, dir, "guest-small", 860.0, 560.0)
         let at = sample()
         at.team = [Member { name: "Reviewer", agent: "Claude" }]
         navigate(mut at, 1)

@@ -56,7 +56,7 @@ fn dream_prompt(mut db: bsqlite.Database, s: State, p: Project, task: u64) -> st
     let room = DREAM_LIMIT
     for j in day_runs(p, task) {
         let r = p.runs[j]
-        let row = "${tag(p, r.task)} ${headline(p.tasks[r.task], 100)}. ${run_name(r)}, ${r.status.lower()}.\n${if r.auto { "Threadlane" } else { "The person" }} wrote:\n${short_label(r.prompt, 800)}\nThe agent answered:\n${short_label(r.output, 1600)}"
+        let row = "${tag(p, r.task)} ${headline(p.tasks[r.task], 100)}. ${run_name(r)}, ${r.status.lower()}.\n${if r.auto { "Threadlane" } else { "The person" }} wrote:\n${short_label(r.prompt, 800)}\nThe agent answered:\n${if guest_of(s, r.node) > 0 { GUEST_NOTE } else { "" }}${short_label(r.output, 1600)}"
         if row.len() > room { break }
         room -= row.len()
         rows.push(row)

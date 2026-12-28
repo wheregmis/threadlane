@@ -92,7 +92,7 @@ fn past_text(s: State, p: Project, j: u64) -> str {
     for n in 0..j {
         let old = p.runs[j - 1 - n]
         if old.task != r.task || old.publish || old.live || old.output.trim().is_empty() || rows.len() == 3 { continue }
-        rows.push("${run_name(old)}, ${old.status.lower()}. It was asked:\n${short_label(old.prompt, 1000)}\nIt answered:\n${short_label(old.output, 3000)}")
+        rows.push("${run_name(old)}, ${old.status.lower()}. It was asked:\n${short_label(old.prompt, 1000)}\nIt answered:\n${if guest_of(s, old.node) > 0 { GUEST_NOTE } else { "" }}${short_label(old.output, 3000)}")
     }
     if rows.is_empty() { "" } else { "\n\n---\nEarlier sessions on this, newest first. You start a new one, so this is all you know of them. Check what they say against the files:\n\n${std.text.join(rows, "\n\n")}" }
 }
