@@ -415,7 +415,7 @@ fn stamp(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 /// The background process that starts queued runs. One per account, whatever windows are open.
-fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn hub() -> u8 needs { NoticeSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let home = base_dir()
     if home.is_empty() { return 2u8 }
     std.sys.Fs.make_dir_all(home) ?? return 2u8
@@ -441,12 +441,27 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
     let awake = 0i64
     let tidied = 0i64
     let told = ""
+    let looked = 0i64
+    let mine = false
     loop {
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         tell_slots(s)
         let count = "${waiting(s)}"
         if count != told { let _ = save_projects("$home/waiting", count); told = move count }
+        if unix_now() - looked >= 2 {
+            looked = unix_now()
+            // An open window shows notifications itself, also those of the other spaces.
+            let free = std.sys.Fs.try_lock_path("${root_dir()}/window.lock") ?? .None
+            let was = mine
+            mine = free is .Some(_)
+            if move free is .Some(held) { held.release() }
+            if mine {
+                if !was { take_notices(mut s) }
+                s.settings = stored_settings(home)
+                alert(mut s, space_of(root_dir(), home), looked, false)
+            }
+        }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {

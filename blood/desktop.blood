@@ -586,6 +586,7 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     }
     let _ = save_projects("$root/space", found)
     next.page = 9
+    take_notices(mut next)
     next.space = move found
     next.spaces = list_spaces(root)
     // A new space starts with the settings of this one, and the look belongs to the window.
@@ -594,12 +595,21 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     apply_look(mut next)
     let _ = ensure_hub(next.home)
     start_mirrors(root)
-    // What the earlier one waits for is told apart from here on.
     bsqlite.Database.close(std.mem.replace(mut db, move other))
     s = move next
 }
 
-fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+/// None while another window is open.
+priv fn hold_front() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    .Some(std.sys.Fs.lock_path_within("${root_dir()}/window.lock", std.time.seconds(1)) ?? return .None)
+}
+
+fn desktop() -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    // First, because macOS hands over a press on a notification as soon as the app runs.
+    NoticeSys.start()
+    // While this is held, the hubs leave notifications to this window.
+    let front = hold_front()
+    defer { if move front is .Some(held) { held.release() } }
     let s = State { desktop: true }
     let cwd = workspace()
     // Read before an update replaces the file, because Linux then no longer knows its name.
@@ -636,6 +646,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     } }
     if !select_folder(mut s, cwd) { return 2u8 }
     s.settings = stored_settings(s.home)
+    take_notices(mut s)
     s.space = space_of(root_dir(), s.home)
     s.spaces = list_spaces(root_dir())
     if s.spaces.len() > 1 { let _ = save_projects("${root_dir()}/space", s.space) }
@@ -649,6 +660,9 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.font(FACE_ITALIC, ITALIC)
+    // A press on a notification, and whether the window already went to its space for it.
+    let press: Option<Press> = .None
+    let went = false
     while r.next(mut s,
         |state, mut sh| {
             sh.window_with(ui.app.MAIN, "Threadlane", ui.app.WindowSpec { theme: if state.light { .Light } else { .Dark }, ..ui.app.WindowSpec.standard(1240.0, 760.0) })
@@ -656,6 +670,18 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         },
         |_id, state, mut v| draw(state, mut v),
         |mut state, move msg, mut cmds| {
+            let late = false
+            // Taken up like a click here, once no other computer is busy with an earlier one.
+            if msg is .Tick && state.asked is .None {
+                if press is .None { press = next_press(); went = false }
+                if press.clone() is .Some(x) {
+                    if x.space == state.space || went {
+                        press = .None
+                        state.notice = ""
+                        if x.space == state.space { msg = respond(state, x) ?? { late = true; .Go(0) } }
+                    } else { went = true; msg = .Space(x.space.clone()) }
+                }
+            }
             // A click that another computer is still busy with goes on here once it has answered.
             let answered = false
             if state.asked.clone() is .Some(q) {
@@ -726,7 +752,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 if name != state.space { state.notice = ask_space(["delete", name.clone(), "--forever"]).output; state.spaces = list_spaces(root_dir()) }
                 else if state.notice.is_empty() { state.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
-            if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
+            if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
@@ -748,6 +774,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             state.now = unix_now()
             on(mut state, move msg, mut cmds)
+            if late { state.notice = "This question was already answered, or it changed since that notification." }
             if state.offer.busy { state.offer = stored_offer(state.home) }
             if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
                 if state.page == 4 {
