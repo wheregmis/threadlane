@@ -301,7 +301,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             }
             let ticket = Ticket { review: true, title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
-                else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
+                else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
             if !err.is_empty() { settle(mut db, r, dir, Reply { status: NO_START, output: move err })? }
             return
@@ -467,8 +467,14 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     std.sys.Fs.make_dir_all(home) ?? return 2u8
     let began = std.sys.Clock.wall().ns
     // Another hub already does the work, or is just closing.
-    let guard = std.sys.Fs.lock_path_within("$home/hub.lock", std.time.seconds(3)) ?? return 0u8
+    let exe = std.sys.Process.self_path() ?? return 2u8
+    let built = stamp(exe)
+    let name = "$exe $built"
+    // One of another build runs old code, and cannot start anything once its program is gone. Running agents continue.
+    let patience = if replaces(home, name) && save_projects("$home/stop", "") { 15 } else { 3 }
+    let guard = std.sys.Fs.lock_path_within("$home/hub.lock", std.time.seconds(patience)) ?? return 0u8
     defer guard.release()
+    let _ = save_projects("$home/hub", name)
     let db = open_store(home) catch { e => {
         std.sys.Stdio.eprintln("Cannot open $home/threadlane.db: ${bsqlite.error_text(e)}")
         return 2u8
@@ -477,8 +483,6 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     // A leftover from an earlier hub. A newer one is meant for this hub, which stops after its first pass.
     if stamp("$home/stop") < began && (std.sys.Fs.exists("$home/stop") ?? false) { std.sys.Fs.remove("$home/stop") ?? {} }
     let s = State { projects: [], home: home.clone(), links: links_dir() }
-    let exe = std.sys.Process.self_path() ?? return 2u8
-    let built = stamp(exe)
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
@@ -492,6 +496,11 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let looked = 0i64
     let mine = false
     loop {
+        // A hub whose program was removed cannot start anything. The app starts the next one, and work waits until then.
+        if stamp(exe) == 0 {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if stamp(exe) == 0 { return 0u8 }
+        }
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         tell_slots(s)
@@ -560,6 +569,18 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         reap()
         std.sys.Clock.sleep(std.time.millis(if s.live.is_empty() { 500 } else { 250 }))
     }
+}
+
+/// Whether another build's hub runs there. One that left no name is older than this file.
+priv fn replaces(home: str, name: str) -> bool needs { std.sys.Fs } { hub_running(home) && (std.sys.Fs.read_text("$home/hub") ?? "") != name }
+
+/// Start a hub that also takes over from another build's. For a window that opens, not for every click, so two builds do not take turns.
+fn renew_hub(home: str) needs { std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists("$home/far") ?? false { return }
+    let exe = std.sys.Process.self_path() ?? return
+    let cmd = std.sys.argv_command([exe.clone(), "--hub"])
+    std.sys.in_dir(mut cmd, home)
+    let _ = detached(cmd)
 }
 
 fn hub_running(home: str) -> bool needs { std.sys.Fs } {
@@ -683,5 +704,17 @@ test "a message you sent counts as your own yes, and other starts by themselves 
             assert save_projects("$job/result", std.json.encode(Reply { status: "Done", output: "ok" }))
             hub_step(mut db, mut s)?
         }
+    }
+}
+
+test "a hub takes over from another build's, and not from its own" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/board") ?? {}
+        assert !replaces("/board", "/new 2")
+        let guard = std.sys.Fs.lock_path("/board/hub.lock") ?? { assert false; return }
+        defer guard.release()
+        // One from before hubs left their name, then another build's, then its own.
+        assert replaces("/board", "/new 2") && save_projects("/board/hub", "/old 1") && replaces("/board", "/new 2")
+        assert save_projects("/board/hub", "/new 2") && !replaces("/board", "/new 2")
     }
 }

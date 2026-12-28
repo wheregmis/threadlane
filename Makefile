@@ -5,8 +5,9 @@ export BLOOD_CC ?= /usr/bin/clang
 endif
 
 .PHONY: run build check test fetch
-run: fetch
-	cd blood && blood run
+# Not `blood run`: that removes its program afterwards, and the hub still needs it.
+run: build
+	cd blood && ./threadlane
 
 build: fetch
 	cd blood && blood build -o threadlane

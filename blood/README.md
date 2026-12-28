@@ -6,7 +6,8 @@ Install [Blood](https://github.com/anomalyco/blood) 0.0.25. From this folder on 
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=/usr/bin/clang
 blood pkg fetch
-blood run
+blood build -o threadlane
+./threadlane
 ```
 
 On Linux, `make build` needs clang 19 or later and the development packages for

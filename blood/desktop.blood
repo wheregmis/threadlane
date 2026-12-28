@@ -687,7 +687,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     if s.spaces.len() > 1 { let _ = save_projects("${root_dir()}/space", s.space) }
     apply_look(mut s)
     let ticks = 0u64
-    let _ = ensure_hub(s.home)
+    renew_hub(s.home)
     start_mirrors(root_dir())
     // Each CLI takes seconds to list its models, so another process asks them.
     let exe = std.sys.Process.self_path() ?? return 2u8
