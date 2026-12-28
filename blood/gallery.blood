@@ -181,6 +181,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut at, .Follow("/"), mut cmds)
         shot(mut at, dir, "saved-small", 860.0, 560.0)
         navigate(mut at, .Settings)
+        at.options.push(Choose { name: JUDGE, value: "Claude" })
+        at.guesses = [Guess { run: 9, choice: "CSV", own: "JSON", why: "You picked plain files before", question: "Which format?", answer: "CSV", options: ["CSV", "JSON"] }, Guess { run: 8, choice: "Now", own: "Later", question: "Drop the old column now or later?", answer: "Later", options: ["Now", "Later"] }]
         at.view.saved_text = "/tidy Remove code that nothing uses"
         shot(mut at, dir, "saved", 1240.0, 1100.0)
         let plan = sample()
@@ -217,6 +219,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut keys, .Home)
         keys.reads = Reads { all: 1000000 - 8000, known: true }
         keys.fresh = count_new(keys)
+        keys.flags = [Flag { id: 1, project: keys.projects[0].id, task: keys.projects[0].tasks[0].id, who: "Claude", text: "The staging database password is in a public commit from March.", at: 1000000 - 7300 }]
         shot(mut keys, dir, "home", 1240.0, 760.0)
         shot(mut keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)

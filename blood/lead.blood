@@ -35,6 +35,8 @@ const PLAN_LIMIT: u64 = 12
     // The agent has more to do once its GitHub requests are done.
     resume: bool = false
     @std.Json(omit_empty) board: Vec<Change> = []
+    // One line that the person should see on Home.
+    @std.Json(omit_empty) flag: str = ""
     // When the agent wants to go on by itself, and what it does then.
     @std.Json(omit_empty) wake: str = ""
     // Something on GitHub that lets it go on earlier, such as "checks 7".
@@ -74,7 +76,9 @@ $DEED_FORM
 
 $WAKE_FORM
 
-$NOTE_FORM$routine$known"
+$NOTE_FORM
+
+$FLAG_FORM$routine$known"
 }
 
 fn read_plan(text: str, team: Vec<Member>) -> Answer {

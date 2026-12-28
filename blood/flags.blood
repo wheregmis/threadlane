@@ -1,0 +1,104 @@
+namespace threadlane
+
+// Agents can flag something for the person to know, which Home shows with the results and the open questions. An agent has
+// only a few flags, and fewer when the person says that its flags were not important.
+
+@derive(std.Json) struct Flag { id: u64, project: u64, task: u64, who: str, text: str, at: u64 }
+
+const FLAG_OPEN: u64 = 0
+const FLAG_DONE: u64 = 1
+const FLAG_NOISE: u64 = 2
+
+const FLAG_FORM: str = "If you found something the person should know today even if they never open this task, such as a security hole or data at risk, add `\"flag\":\"One short sentence\"` to the block, or use a block with only that. You have two a day at most, and fewer if they turn out not to matter, so do not use it for results or progress."
+
+/// How many flags an agent has, and in how many days, after this many that were not important in the last 30 days.
+priv fn flag_share(noise: u64) -> (u64, i64) { if noise >= 4 { (1u64, 7) } else if noise >= 2 { (1u64, 1) } else { (2u64, 1) } }
+
+priv fn since(now: i64, days: i64) -> bsqlite.OwnedVal { num(if now > days * 86400 { (now - days * 86400).to_u64() } else { 0 }) }
+
+/// Keep an agent's flag, unless it has used up its share. Returns a line about it for the task page, so nothing gets lost.
+fn raise_flag(mut db: bsqlite.Database, project: u64, task: u64, r: Run, said: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let text = headline(said.trim().replace("\n", " "), 240)
+    let now = unix_now()
+    db.transaction_immediate { mut tx =>
+        if !read_sql(mut tx, "SELECT 1 FROM flags WHERE project = ? AND text = ? AND state = $FLAG_OPEN", [num(project), txt(text)])?.is_empty() { return "Flagged before: $text" }
+        let (most, days) = flag_share(num_at(read_sql(mut tx, "SELECT COUNT(*) FROM flags WHERE who = ? AND state = $FLAG_NOISE AND at >= ?", [txt(whose(r)), since(now, 30)])?, 0, 0))
+        if num_at(read_sql(mut tx, "SELECT COUNT(*) FROM flags WHERE who = ? AND at >= ?", [txt(whose(r)), since(now, days)])?, 0, 0) >= most { return "Not shown on Home, because ${whose(r)} has used up its flags for now: $text" }
+        let _ = run_sql(mut tx, "INSERT INTO flags(project, task, who, text, at) VALUES(?, ?, ?, ?, ?)", [num(project), num(task), txt(whose(r)), txt(text), num(now.to_u64())])?
+        "Flagged for you: $text"
+    }?
+}
+
+/// The person has seen a flag, or says that it was not important. Returns false when it is not open.
+fn close_flag(mut db: bsqlite.Database, id: u64, noise: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db, "UPDATE flags SET state = ? WHERE id = ? AND state = $FLAG_OPEN", [num(if noise { FLAG_NOISE } else { FLAG_DONE }), num(id)])? == 1
+}
+
+fn load_flags(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, project, task, who, text, at FROM flags WHERE state = $FLAG_OPEN ORDER BY id DESC")?
+    let found: Vec<Flag> = []
+    for i in 0..rows.len() { found.push(Flag { id: num_at(rows, i, 0), project: num_at(rows, i, 1), task: num_at(rows, i, 2), who: text_at(rows, i, 3), text: text_at(rows, i, 4), at: num_at(rows, i, 5) }) }
+    if std.json.encode(found) == std.json.encode(s.flags) { return false }
+    s.flags = move found
+    true
+}
+
+/// The open flags of projects that are not put away, as flag, project and task.
+fn open_flags(s: State) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0..s.flags.len() { for n in 0..s.projects.len() {
+        if s.projects[n].id == s.flags[i].project && s.projects[n].gone_as == 0 && spot(s.projects[n], s.flags[i].task) is .Some(k) { out.push((i, n, k)) }
+    } }
+    move out
+}
+
+fn flag_rows(s: State, mut v: ui.View<Msg>) {
+    for (i, n, k) in open_flags(s) {
+        let f = s.flags[i]
+        v.row("flag${f.id}", ui.Box { align: .Center, gap: 11.0, pad: ui.Insets.xy(11.0, 8.0) }) { mut v =>
+            icon(mut v, "icon", "info.circle", 13.0, AMBER)
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+                let quiet = meta(mut v)
+                para(mut v, "text", f.text, ink)
+                let when = ago(s.now, f.at)
+                para(mut v, "from", "${f.who} · ${project_name(s.projects[n])}${if when.is_empty() { "" } else { " · $when" }}", quiet)
+            }
+            row_button(mut v, "open", tag(s.projects[n], k), "Open ${tag(s.projects[n], k)}", .Open(n, k))
+            row_button(mut v, "noise", "Not important", "Not important, so ${f.who} may flag less: ${f.text}", .CloseFlag(f.id, true))
+            row_button(mut v, "done", "Done", "Done with: ${f.text}", .CloseFlag(f.id, false))
+        }
+    }
+}
+
+test "an agent has two flags a day, and fewer after some that were not important" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Look around", TASK, [])?
+        let r = Run { task: 0, agent: "Claude", status: "" }
+        assert raise_flag(mut db, 1, task, r, " The key is\npublic. ")? == "Flagged for you: The key is public."
+        assert raise_flag(mut db, 1, task, r, "The key is public.")?.starts_with("Flagged before")
+        assert raise_flag(mut db, 1, task, r, "Two")?.starts_with("Flagged for you")
+        assert raise_flag(mut db, 1, task, r, "Three")?.starts_with("Not shown on Home, because Claude")
+        // Another agent has its own share.
+        assert raise_flag(mut db, 1, task, Run { role: "Reviewer", ..r.clone() }, "Three")?.starts_with("Flagged for you")
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert open_flags(s).len() == 3 && s.flags[2].text == "The key is public."
+        assert close_flag(mut db, s.flags[1].id, true)? && close_flag(mut db, s.flags[2].id, true)? && !close_flag(mut db, s.flags[2].id, false)?
+        assert flag_share(1) == (2u64, 1i64) && flag_share(2) == (1u64, 1i64) && flag_share(4) == (1u64, 7i64)
+        std.sys.Clock.sleep(std.time.seconds(86401))
+        assert raise_flag(mut db, 1, task, r, "Four")?.starts_with("Flagged for you") && raise_flag(mut db, 1, task, r, "Five")?.starts_with("Not shown")
+        let _ = sync(mut db, mut s)?
+        assert open_flags(s).len() == 2
+        // A flag comes out of the reply's block, and the rest of the reply stays.
+        let a = read_plan("All good.\n```threadlane\n{\"flag\":\"Backups fail\"}\n```", [])
+        assert a.problem.is_empty() && a.plan.flag == "Backups fail"
+        let reply = Reply { status: DONE, output: "" }
+        note_down(mut db, s, Run { id: 0, ..r.clone() }, mut reply, mut a)?
+        assert reply.output == "All good.\n\nNot shown on Home, because Claude has used up its flags for now: Backups fail"
+    }
+}

@@ -4,7 +4,7 @@ namespace threadlane
 fn home_page(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     let done = ended(s, 12)
-    if s.live.is_empty() && waiting(s) == 0 && done.is_empty() {
+    if s.live.is_empty() && waiting(s) == 0 && done.is_empty() && open_flags(s).is_empty() {
         nothing(mut v, "house", "Nothing has run yet", "Create a task in a project and run it. Its progress and result show up here.") { mut v =>
             button(mut v, "create", "plus", "New task", .Accent, .NewTask)
         }
@@ -26,6 +26,8 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+        let flags = open_flags(s).len()
+        if flags > 0 { section(mut v, "flags", "Flagged by agents", flags) { mut v => flag_rows(s, mut v) } }
         let busy = 0u64
         for job in s.live { if job.request.is_empty() { busy += 1 } }
         if busy > 0 {
