@@ -731,7 +731,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
-            if msg is .Tick && ticks % 20 == 2 { start_mirrors(root_dir()) }
+            // The process of a window that was just closed may have held the place of this one's.
+            if msg is .Tick && ticks % (if state.asked is .Some(_) { 2 } else { 20 }) == 0 { start_mirrors(root_dir()) }
             if msg is .Tick && ticks % 6 == 1 {
                 let was = has_space(state)
                 state.spaces = list_spaces(root_dir())

@@ -218,6 +218,7 @@ answers stay on the other computer: a click here is done there. It needs the sam
 of Threadlane in `~/.local/bin/threadlane-blood`, and SSH has to know its host key and work
 without asking for a password. Without a connection you can still read the last copy, which
 is kept on this computer. Folders and files that you name are those of the other computer.
+With several projects there, say which one: `threadlane -s desk -C /home/me/app tasks`.
 Linking a second repository and signing in to a CLI open a dialog or a browser, so do those
 over there.
 
