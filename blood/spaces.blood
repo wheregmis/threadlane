@@ -7,7 +7,13 @@ namespace threadlane
 const MAIN: str = "Main"
 
 /// Another board on this computer, and how many things wait for the person there.
-@derive(std.Json) struct Space { name: str, waiting: u64 = 0 }
+@derive(std.Json) struct Space {
+    name: str
+    waiting: u64 = 0
+    // The other computer that has this board, and why it cannot be reached.
+    host: str = ""
+    trouble: str = ""
+}
 
 /// The folder that holds every space.
 fn root_dir() -> str needs { std.sys.Env } {
@@ -30,8 +36,19 @@ fn space_names(root: str) -> Vec<str> needs { std.sys.Fs } {
 
 fn list_spaces(root: str) -> Vec<Space> needs { std.sys.Fs } {
     let out: Vec<Space> = []
-    for name in space_names(root) { out.push(Space { name: name.clone(), waiting: std.json.decode<u64>(std.sys.Fs.read_text("${space_home(root, name)}/waiting") ?? "") ?? 0 }) }
+    for name in space_names(root) {
+        let home = space_home(root, name)
+        let host = match far_of(home) { .Some(f) => f.host.clone(), .None => "" }
+        let trouble = if host.is_empty() { "" } else { std.sys.Fs.read_text("$home/trouble") ?? "" }
+        out.push(Space { name: name.clone(), waiting: std.json.decode<u64>(std.sys.Fs.read_text("$home/waiting") ?? "") ?? 0, host, trouble })
+    }
     move out
+}
+
+/// The space on screen, if its board is on another computer.
+fn linked(s: State) -> Option<Space> {
+    for x in s.spaces { if x.name == s.space && !x.host.is_empty() { return .Some(x.clone()) } }
+    .None
 }
 
 /// Whether the space on screen is still there.
@@ -238,7 +255,14 @@ fn space_list(s: State, mut v: ui.View<Msg>) {
         let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
         v.text("label", "Spaces", quiet)
     }
-    for x in s.spaces { nav(mut v, "space-${x.name}", "square.grid.2x2", short_label(x.name, 19), if x.name == s.space { 0 } else { x.waiting }, false, x.name == s.space, .Space(x.name.clone())) }
+    for x in s.spaces {
+        if x.name == s.linking { continue }
+        let count = if x.name == s.space { 0 } else { x.waiting }
+        if x.host.is_empty() { nav(mut v, "space-${x.name}", "square.grid.2x2", short_label(x.name, 19), count, false, x.name == s.space, .Space(x.name.clone())); continue }
+        // Its name is often the computer's, and then says enough.
+        let place = if x.host == x.name { "" } else { short_label(x.host, 11) }
+        nav(mut v, "space-${x.name}", "desktopcomputer", short_label(x.name, if place.is_empty() { 17 } else { 9 }), count, false, x.name == s.space, .Space(x.name.clone()), place, !x.trouble.is_empty())
+    }
 }
 
 /// What is lost with a space, such as "2 projects, 14 tasks with their results".
@@ -272,14 +296,30 @@ fn space_card(s: State, mut v: ui.View<Msg>) {
             button(mut v, "new", "", "New space", .Secondary, .NewSpace)
             button(mut v, "import", "", "Import from file", .Quiet, .ImportSpace)
         }
+        v.row("link", ui.Box { align: .Center, gap: 8.0, h: .Fixed(34.0) }) { mut v =>
+            if !s.linking.is_empty() {
+                ui.kit.spinner(mut v, "busy", 12.0, rgb(v, BLUE))
+                para(mut v, "words", "Reading the board on ${s.linking_to}…", muted(mut v))
+                v.describe_live_polite()
+                return
+            }
+            let field = inset(mut v)
+            v.row("host", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "host", "Or another computer, by its SSH host name", s.space_host) { move text => .SpaceHost(move text) }
+                v.on_key(.Enter, ui.Mods {}, .LinkSpace)
+            }
+            button(mut v, "go", "", "Link its board", .Secondary, .LinkSpace)
+        }
         for x in s.spaces {
+            if x.name == s.linking { continue }
             rule(mut v, "rule-${x.name}")
+            let far = !x.host.is_empty()
             if s.space_sure == x.name {
                 v.row("sure", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text_box("about", "Delete ${x.name} for good?${if s.space_loss.is_empty() { "" } else { " You lose ${s.space_loss}." }} Your folders and their branches stay.", .Fill, .Hug, body(mut v))
+                    v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.space_loss.is_empty() { "" } else { " You lose ${s.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
                     // Not where Delete was, so that a double click deletes nothing.
-                    button(mut v, "drop", "", "Delete for good", .Secondary, .DropSpace(x.name.clone()))
-                    button(mut v, "keep", "", "Keep space", .Quiet, .AskSpace(""))
+                    button(mut v, "drop", "", if far { "Remove link" } else { "Delete for good" }, .Secondary, .DropSpace(x.name.clone()))
+                    button(mut v, "keep", "", if far { "Keep link" } else { "Keep space" }, .Quiet, .AskSpace(""))
                 }
                 continue
             }
@@ -287,7 +327,12 @@ fn space_card(s: State, mut v: ui.View<Msg>) {
                 let name = body(mut v)
                 let quiet = meta(mut v)
                 v.text("name", short_label(x.name, 40), name)
-                v.text_box("state", if x.name == s.space { "On screen" } else if x.waiting > 0 { "${x.waiting} waiting" } else { " " }, .Fill, .Hug, quiet)
+                let words: Vec<str> = []
+                if far { words.push("on ${x.host}") }
+                if x.name == s.space { words.push(if far { "on screen" } else { "On screen" }) } else if x.waiting > 0 { words.push("${x.waiting} waiting") }
+                v.text_box("state", if words.is_empty() { " " } else { std.text.join(words, " · ") }, .Fill, .Hug, quiet)
+                if !x.trouble.is_empty() { chip(mut v, "trouble", "Not reachable") }
+                if far { row_button(mut v, "unlink", "Unlink", "Unlink ${x.name}", .AskSpace(x.name.clone())); return }
                 row_button(mut v, "export", "Export", "Export ${x.name}", .ExportSpace(x.name.clone()))
                 if x.name != MAIN { row_button(mut v, "delete", "Delete", "Delete ${x.name}", .AskSpace(x.name.clone())) }
             }

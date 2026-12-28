@@ -305,6 +305,27 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.space_sure = "Acme"
         g.space_loss = "2 projects, 14 tasks with their results, 3 notes"
         shot(mut g, dir, "spaces-delete-small", 860.0, 560.0)
+        // A board on another computer: linking it, waiting for a click and without a connection.
+        let near = g.spaces.clone()
+        g.space_sure = ""
+        g.spaces.push(Space { name: "Desk", host: "my-mac" })
+        g.linking = "Studio"
+        g.linking_to = "studio.local"
+        shot(mut g, dir, "spaces-linking", 1240.0, 760.0)
+        g.linking = ""
+        g.space = "Desk"
+        navigate(mut g, 2)
+        g.asked = .Some(Asked { id: "", host: "my-mac", until: 0, msg: .Tick })
+        shot(mut g, dir, "far-waiting-small", 860.0, 560.0)
+        g.asked = .None
+        g.spaces[3].trouble = "Cannot reach my-mac with SSH."
+        shot(mut g, dir, "far-lost", 1240.0, 760.0)
+        g.space_sure = "Desk"
+        g.page = SETTINGS
+        shot(mut g, dir, "spaces-unlink-small", 860.0, 560.0)
+        g.space_sure = ""
+        g.space = MAIN
+        g.spaces = move near
         g.sheet = Draft {}
         navigate(mut g, 4)
         shot(mut g, dir, "nodes", 860.0, 560.0)

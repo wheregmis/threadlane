@@ -200,6 +200,10 @@ threadlane -s desk tasks                  # runs over there
 threadlane space delete desk              # removes only the link
 ```
 
+In the window, type the host under **Spaces** in Settings and press **Link its board**.
+**Unlink** removes only the link. The sidebar names the computer beside the space and warns
+when it cannot be reached. If a click takes longer there, the window says that it waits.
+
 Nothing has to be paired, and nothing new listens on the network. Tasks, agents and your
 answers stay on the other computer: a click here is done there. It needs the same version
 of Threadlane in `~/.local/bin/threadlane-blood`, and SSH has to know its host key and work
