@@ -4,7 +4,7 @@ namespace threadlane
 const MODES: [str; 3] = ["ask", "start", "trust"]
 const MODE_NAMES: [str; 3] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools"]
 const MODE_WORDS: [str; 3] = [
-    "Each task and follow-up waits in Inbox before an agent starts. Sending a message in Chat starts its answer, which only reads. Antigravity asks there too, because it cannot be limited to reading.",
+    "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
     "Claude also reads files and runs commands without asking. On a Mac it asks before it connects to a new site, and most of your home folder stays closed. On Linux its commands can read your other files and use the network. Use this only for projects you trust.",
 ]
