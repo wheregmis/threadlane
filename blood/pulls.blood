@@ -204,7 +204,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
         for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
         let .Some(r) = last else { s.notice = "T-$task has no session to continue."; return }
         let prompt = "Your pull request ${p.url} needs work. Fix what is below in this folder. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${news_text(p)}"
-        let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: s.projects[i].mode > 0 }
+        let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
         if queue(mut db, mut s, i, k, run)? { settle_news(mut db, p)? }
         return
     }

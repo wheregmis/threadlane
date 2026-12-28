@@ -295,7 +295,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
-    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && granted(s, s.projects[i], job.question)
+    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && granted(s, s.projects[i], r.role, job.question)
     if covered || (r.approved && !job.request.is_empty()) {
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>

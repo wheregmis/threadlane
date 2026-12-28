@@ -144,7 +144,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 6)
         shot(g, dir, "team-empty", 1240.0, 760.0)
         g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }
-            Member { name: "Reviewer", about: "You check work that is finished. Report what you find, most serious first, and change nothing.", agent: "Claude", model: "opus#high" }]
+            Member { name: "Reviewer", about: "You check work that is finished. Report what you find, most serious first, and change nothing.", agent: "Claude", model: "opus#high", mode: 1 }]
         shot(g, dir, "team", 1240.0, 760.0)
         shot(g, dir, "team-small", 860.0, 560.0)
         for n in 0..12u64 { g.catalog[0].push(Model { id: "gpt-5.$n", efforts: ["low"] }) }

@@ -16,6 +16,12 @@ fn valid_model(name: str) -> bool {
     marks < 2
 }
 
+/// Why this CLI cannot use a model name, or empty. OpenCode has no flag for an effort alone.
+fn model_problem(agent: u64, name: str) -> str {
+    if !valid_model(name) { return "A model is one name, such as gpt-6 or gpt-6#high. Leave it empty for the default." }
+    if agent == 2 && name.starts_with("#") { "OpenCode needs a model name before the effort, such as opencode/big$name." } else { "" }
+}
+
 /// The flags that select a model. An empty name leaves the choice to the CLI's own settings.
 fn model_args(agent: u64, name: str) -> Vec<str> {
     if name.is_empty() { return [] }
@@ -162,7 +168,7 @@ test "model names become each CLI's own flags" {
     assert std.text.join(model_args(1, "opus#max"), " ") == "--model opus --effort max" && std.text.join(model_args(3, "gemini"), " ") == "--model gemini"
     assert std.text.join(model_args(2, "opencode/big#low"), " ") == "--model opencode/big#low" && std.text.join(model_args(0, ""), " ").is_empty()
     for bad in ["-m", "a b", "a#b#c", "a\"b", "#", "a#", "a;b"] { assert !valid_model(bad) }
-    assert std.text.join(model_args(1, "#max"), " ") == "--effort max" && valid_model("#high")
+    assert std.text.join(model_args(1, "#max"), " ") == "--effort max" && model_problem(1, "#high").is_empty() && !model_problem(2, "#high").is_empty() && model_problem(2, "big#high").is_empty()
     assert valid_model("") && valid_model("claude-opus[1m]")
 }
 

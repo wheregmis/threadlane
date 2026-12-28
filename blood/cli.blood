@@ -25,8 +25,9 @@ const HELP: str = "Threadlane
   threadlane notes                           List what every agent in this folder is told
   threadlane notes add TEXT | remove N | restore N
   threadlane team                            List agents with a role
-  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT]
-                                             Add one, or change it. The backup takes over at a usage limit
+  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust]
+                                             Add one, or change it. The backup takes over at a usage limit.
+                                             The mode can only ask more than the project's approvals do
   threadlane team remove NAME
   threadlane models AGENT                    List the models an agent offers on this computer
   threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
@@ -143,6 +144,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let model = if verb == "run" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
+    let limit = if verb == "team" { flag(mut args, "--mode") } else { "" }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
     if always { let _ = args.pop() ?? "" }
     let n = args.len()
@@ -181,6 +183,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     if verb == "add" || verb == "goal" {
         if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
         if verb == "goal" && !appoint(mut s, args[2], model) { return problem(WHO) }
+        if verb == "goal" && !model_ready(mut s) { return problem(s.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if !enter(mut s, cwd) {
             add_project(mut db, cwd)?
@@ -223,6 +226,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         }
         if n != 4 { return problem(usage) }
         if !appoint(mut s, args[2], model) { return problem(WHO) }
+        if !model_ready(mut s) { return problem(s.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if !enter(mut s, cwd) {
             add_project(mut db, cwd)?
@@ -253,7 +257,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     }
     if verb == "team" {
         if n == 1 {
-            for m in s.team { say("${m.name}  ${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup}" }}  ${headline(m.about, 100)}") }
+            for m in s.team { say("${m.name}  ${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup}" }}${limit_words(m)}  ${headline(m.about, 100)}") }
             if s.team.is_empty() { say("No team yet.") }
             return 0u8
         }
@@ -264,7 +268,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             return 0u8
         }
         if n != 5 || args[1] != "add" { return problem(usage) }
-        let wrong = save_member(mut db, s.team, Member { name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
+        // Left out, a member keeps its limit, so another change never loosens it.
+        let mode = (find_member(s.team, args[2]) ?? Member {}).mode
+        if !limit.is_empty() {
+            mode = MODES.len()
+            for m in 0..MODES.len() { if MODES[m] == limit { mode = m } }
+            if mode == MODES.len() { return problem(usage) }
+        }
+        let wrong = save_member(mut db, s.team, Member { mode, name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
         if !wrong.is_empty() { return problem(wrong) }
         say("Saved ${args[2]}.")
         return 0u8
@@ -423,6 +434,8 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { say(describe(p, c)) } } }
         return 0u8
     }
+    // Whose limit decides whether the new run starts at once.
+    let role = if last_work(p, k) is .Some(j) { p.runs[j].role.clone() } else { "" }
     if verb == "fix" || verb == "dismiss" {
         let .Some(x) = pull_of(s, p.ids[k]) else { return problem("T-${p.ids[k]} has no pull request.") }
         if x.news.is_empty() { return problem("GitHub has no news for T-${p.ids[k]}.") }
@@ -434,7 +447,9 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         fix_pull(mut db, mut s, p.ids[k])?
     } else if verb == "run" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
+        if !model_ready(mut s) { return problem(s.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        role = s.role.clone()
         start(mut db, mut s, node)?
     } else {
         let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
@@ -480,6 +495,9 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.ids[k]} has no session to continue." } else { "T-${p.ids[k]} has no changes to publish." }) }
         if verb == "reply" {
             s.follow = args[2].clone()
+            role = p.runs[x].role.clone()
+            let wrong = model_problem(agent_index(p.runs[x].agent), model)
+            if !wrong.is_empty() { return problem(wrong) }
             if !model.is_empty() { s.projects[at.project].runs[x].model = model.clone() }
             let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
             resume_run(mut db, mut s, x)?
@@ -491,7 +509,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     }
     if !s.notice.is_empty() { return problem(s.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-    say(if p.mode > 0 && verb != "publish" { "Queued." } else { "Queued. Nothing starts until you approve it: threadlane inbox" })
+    say(if mode_for(s.team, p, role) > 0 && verb != "publish" { "Queued." } else { "Queued. Nothing starts until you approve it: threadlane inbox" })
     0u8
 }
 

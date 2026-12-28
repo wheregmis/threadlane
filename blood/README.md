@@ -134,6 +134,10 @@ Each project has an **Approvals** tab with three modes:
 - **Also let Claude use its tools** stops those questions too. Claude's commands can read
   your other files and use the network, so use it only for projects you trust.
 
+An agent with a role can be stricter than the project, never looser. In **Team**, choose
+what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
+Commands you always allow in a project stay allowed.
+
 A lead's plan, any change on GitHub and an agent's question wait for you in every mode.
 
 Agents cannot approve or start work in your name. On macOS the system lets Claude and

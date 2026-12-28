@@ -7,6 +7,8 @@ namespace threadlane
     agent: str = "Codex"
     @std.Json(omit_empty) model: str = ""
     @std.Json(omit_empty) backup: str = ""
+    // Index in MODES. It can only ask more than the project does.
+    mode: u64 = 2
 }
 
 const STARTERS: [(str, str); 3] = [
@@ -57,10 +59,11 @@ fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str ne
     if !valid_label(name) || agent_index(name) < AGENTS.len() { return "Use letters, digits, - or _ for the name, and not the name of a CLI." }
     if agent_index(m.agent) >= AGENTS.len() || (!m.backup.is_empty() && agent_index(m.backup) >= AGENTS.len()) { return "Choose codex, claude, opencode or antigravity." }
     if m.backup.lower() == m.agent.lower() { return "The backup must be another CLI." }
-    if !valid_model(m.model) { return "${m.model} is not a model name." }
+    let wrong = model_problem(agent_index(m.agent), m.model)
+    if !wrong.is_empty() { return wrong }
     let old = find_member(team, name) ?? Member { name: name.clone() }
-    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup) VALUES(?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup",
-        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup)])?
+    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode",
+        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup), num(m.mode)])?
     ""
 }
 
@@ -69,11 +72,24 @@ fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs }
 }
 
 fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup FROM team ORDER BY name", [])?
+    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup, mode FROM team ORDER BY name", [])?
     let found: Vec<Member> = []
-    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4) }) }
+    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4), mode: num_at(rows, i, 5) }) }
     move found
 }
+
+const MEMBER_LIMITS: [str; 3] = ["Every start", "Claude's tools", "As the project says"]
+
+/// The mode for a run: the project's, or a stricter one of the team member who does it.
+fn mode_for(team: Vec<Member>, p: Project, role: str) -> u64 {
+    if role.is_empty() { return p.mode }
+    // Someone who left the team may have had a limit, so ask.
+    let m = find_member(team, role) ?? return 0
+    if m.mode < p.mode { m.mode } else { p.mode }
+}
+
+/// A member's limit in words, or empty when it follows the project.
+fn limit_words(m: Member) -> str { match m.mode { 0 => ", asks before every start", 1 => ", asks before it uses a tool", _ => "" } }
 
 /// The CLI that takes over a run that reached its limit. A follow-up stays, because only its own CLI knows the session.
 fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -102,6 +118,11 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
             pill(mut v, "Wait", s.member.backup.is_empty(), .MemberBackup(""))
             for i in 0..AGENTS.len() { if i != s.agent { pill(mut v, "Use ${AGENTS[i]}", s.member.backup == AGENTS[i], .MemberBackup(AGENTS[i])) } }
         }
+        v.row("limit", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            let quiet = meta(mut v)
+            v.text("label", "Asks before:", quiet)
+            for n in 0..MODES.len() { pill(mut v, MEMBER_LIMITS[MODES.len() - 1 - n], s.member.mode == MODES.len() - 1 - n, .MemberMode(MODES.len() - 1 - n)) }
+        }
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     if s.team.is_empty() {
@@ -120,7 +141,7 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
                     let plain = muted(mut v)
                     v.text("name", m.name, title)
                     if !m.about.is_empty() { para(mut v, "about", short_label(m.about, 240), plain) }
-                    v.text("runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}", quiet)
+                    v.text("runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}", quiet)
                 }
                 button(mut v, "edit", "", "Edit", .Secondary, .EditMember(m.name.clone()))
                 button(mut v, "drop", "", "Remove", .Quiet, .DropMember(m.name.clone()))
@@ -180,4 +201,17 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         let .Some(second) = read_ticket(s.live[0].dir) else { assert false; return }
         assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export${manners(false)}")
     }
+}
+
+test "a team member can ask more than the project, never less" {
+    let team: Vec<Member> = [Member { name: "Careful", mode: 0 }, Member { name: "Builder", mode: 1 }, Member { name: "Free" }]
+    for (role, want) in [("", [0u64, 1, 2]), ("careful", [0u64, 0, 0]), ("Builder", [0u64, 1, 1]), ("Free", [0u64, 1, 2]), ("Gone", [0u64, 0, 0])] {
+        for mode in 0..3u64 { assert mode_for(team, Project { mode }, role) == want[mode] }
+    }
+    let q = "${TOOL_ASK}run a command\nnpm test"
+    let s = State { team: team.clone() }
+    assert granted(s, Project { id: 1, mode: 2 }, "Free", q) && !granted(s, Project { id: 1, mode: 2 }, "Builder", q)
+    // A command the person always allows here stays allowed.
+    s.rules = [Grant { id: 1, project: 1, text: q.clone() }]
+    assert granted(s, Project { id: 1, mode: 2 }, "Builder", q)
 }
