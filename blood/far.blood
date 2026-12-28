@@ -281,6 +281,9 @@ priv fn open_far(f: Far, args: Vec<str>, quiet: bool) -> std.sys.IoChild needs {
     std.sys.spawn_io(ssh_command(f.host, if config.starts_with("/") { config } else { "" }, safe), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: if quiet { .Null } else { .Inherit }, own_group: true, reset_sigpipe: true })?
 }
 
+/// Whether the window has given up on a click. Its file is named after the time.
+priv fn too_old(id: str, now: i64) -> bool { !id.is_empty() && now - (std.json.decode<i64>(id.split("-")[0]) ?? 0) > FAR_WAIT.to_i64() * 1000000000 }
+
 /// Keep the copy of a linked space up to date while the window `owner` is open. With `once`, read it once.
 fn mirror(name: str, owner: u64, once: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let home = space_home(root_dir(), name)
@@ -292,6 +295,7 @@ fn mirror(name: str, owner: u64, once: bool) -> str needs { std.sys.Fs, std.sys.
     defer bsqlite.Database.close(move db)
     let calls = "$home/calls"
     std.sys.Fs.make_dir_all(calls) ?? return "Cannot write to $home."
+    for e in std.sys.Fs.list(calls) ?? [] { if e.name.ends_with(".done") && too_old(e.name, std.sys.Clock.wall().ns) { std.sys.Fs.remove("$calls/${e.name}") ?? {} } }
     // A process before this one has read a part already.
     let c = Call { task: newest(mut db, "tasks") ?? 0, run: newest(mut db, "runs") ?? 0 }
     while once || (alive(owner) && (std.sys.Fs.exists("$home/far") ?? false)) {
@@ -304,6 +308,8 @@ fn mirror(name: str, owner: u64, once: bool) -> str needs { std.sys.Fs, std.sys.
             for e in std.sys.Fs.list(calls) ?? [] { if id.is_empty() && e.name.ends_with(".json") { id = e.name[0..e.name.len() - 5].clone() } }
             c.wish = if id.is_empty() { "" } else { std.sys.Fs.read_text("$calls/$id.json") ?? "" }
             if !id.is_empty() { std.sys.Fs.remove("$calls/$id.json") ?? { c.wish = "" } }
+            // A window that was closed while it waited left this one. Nobody expects it to happen now.
+            if too_old(id, std.sys.Clock.wall().ns) { c.wish = "" }
             let got = call(mut child, c)
             c.wish = ""
             let .Some(p) = got else { ok = false; continue }
@@ -353,11 +359,23 @@ fn link_space(root: str, name: str, f: Far) -> str needs { std.sys.Fs, std.sys.E
     move wrong
 }
 
+const NEED_FOLDER: [str; 6] = ["add", "goal", "chat", "routine", "import", "tasks"]
+
+/// The folder of the only project on a board, or empty.
+fn lone_folder(home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let db = open_store(home) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT directory FROM projects WHERE gone = 0") ?? return ""
+    if rows.len() == 1 { text_at(rows, 0, 0) } else { "" }
+}
+
 /// Run a command on the computer that has the board.
 fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if from_agent() { return problem("An agent cannot use Threadlane's commands.") }
     let all: Vec<str> = ["-s", f.space.clone()]
-    if !folder.is_empty() { all.push("-C"); all.push(folder.clone()) }
+    // Without a folder the other end takes its only project, because SSH starts in the home folder.
+    all.push("-C")
+    all.push(quoted(folder))
     for a in args { all.push(quoted(a)) }
     let config = std.os.env("THREADLANE_SSH_CONFIG") ?? ""
     let cmd = ssh_command(f.host, if config.starts_with("/") { config } else { "" }, all)
@@ -401,7 +419,10 @@ fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std
     if !save_projects("$id.json", std.json.encode(w)) { s.notice = "Cannot write to ${s.home}."; return }
     // shortcut: the window waits for the answer, let it go on if slow connections make that a nuisance.
     let until = std.sys.Clock.now() + FAR_WAIT * 1000000000
+    let again = std.sys.Clock.now() + 1000000000
     while std.sys.Clock.now() < until {
+        // The process of a window that was just closed may have held the place of this one's.
+        if std.sys.Clock.now() > again { start_mirrors(root_dir()); again += 1000000000 }
         if std.sys.Fs.exists("$id.done") ?? false {
             let back = std.json.decode<Wish>(std.sys.Fs.read_text("$id.done") ?? "") ?? { s.notice = "${f.host} gave no usable answer."; return }
             std.sys.Fs.remove("$id.done") ?? {}
@@ -414,11 +435,14 @@ fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std
             if msg is .SaveDraft { if s.notice.is_empty() { std.sys.Fs.remove(sheet) ?? {} } else { s.sheet.path = move sheet } }
             return
         }
+        trouble = std.sys.Fs.read_text("${s.home}/trouble") ?? ""
+        if !trouble.is_empty() { break }
         std.sys.Clock.sleep(std.time.millis(15))
     }
     let unsent = std.sys.Fs.exists("$id.json") ?? false
     if unsent { std.sys.Fs.remove("$id.json") ?? { unsent = false } }
-    s.notice = if unsent { "${f.host} did not answer. Nothing was done." } else { "${f.host} did not answer in time. Look whether it was done before you try again." }
+    if trouble.is_empty() { trouble = "${f.host} did not answer in time." }
+    s.notice = if unsent { "$trouble Nothing was done." } else { "$trouble Look whether it was done before you try again." }
 }
 
 test "a linked space has the other computer's board, and a click is done there" {
@@ -456,6 +480,8 @@ test "a linked space has the other computer's board, and a click is done there" 
         w.seen[0][1] = one + 7
         let odd = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt
         assert odd.view.notice.contains("just changed") && num_at(there.query("SELECT COUNT(*) FROM tasks")?, 0, 0) == 2
+        assert too_old("5-1", 16000000000) && !too_old("5-1", 14000000000) && !too_old("", 16000000000)
+        assert lone_folder("/there") == "/code" && lone_folder("/none").is_empty()
         assert far_trouble(Far { host: "mac" }, 255).contains("SSH")
     }
 }

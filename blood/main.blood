@@ -42,9 +42,10 @@ pub fn main() -> u8 {
         // Before a command only, because text after it is the person's own.
         let asked = ""
         let folder = ""
+        let afar = false
         let at = 0u64
         while at + 1 < args.len() && (args[at] == "-s" || args[at] == "-C") {
-            if args[at] == "-s" { asked = args[at + 1].clone() } else { folder = args[at + 1].clone() }
+            if args[at] == "-s" { asked = args[at + 1].clone() } else { folder = args[at + 1].clone(); afar = true }
             at += 2
         }
         args = args[at..args.len()].to_vec()
@@ -53,6 +54,12 @@ pub fn main() -> u8 {
         let name = pick_space(root, asked, workspace()) ?? return problem("There is no space $asked. Make it with threadlane space new $asked.")
         // Without other spaces nothing changes, also not that the first start takes in an earlier board.
         if !args.is_empty() && args[0] != "space" && far_of(space_home(root, name)) is .Some(f) { return far_command(f, args, folder) }
+        // A command over SSH has a bare PATH, and the hub it may start has to find the agents.
+        if afar { adopt_path(); adopt_setups(false) }
+        if afar && folder.is_empty() {
+            folder = lone_folder(space_home(root, name))
+            if folder.is_empty() && !args.is_empty() && one_of(NEED_FOLDER, args[0]) { return problem("Say which folder there, with -C FOLDER before ${args[0]}. These have a project: threadlane -s SPACE project") }
+        }
         if !folder.is_empty() { set_env("THREADLANE_WORKSPACE", folder) }
         if name != MAIN || base_dir() != root { enter_space(root, name) }
         if !args.is_empty() { return command(args) }
