@@ -216,3 +216,26 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other")
     assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && h.s.projects.len() == 2 && h.s.workspace == "/other"
 }
+
+test "deleting a project takes a second press, and an archived one offers no new work" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 580.0 }
+        add_project(mut db, "/code")?
+        add_project(mut db, "/other")?
+        let _ = sync(mut db, mut h.s)?
+        assert select_folder(mut h.s, "/code")
+        let sh = ui.Window.open(860.0, 580.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 860.0, 580.0)
+        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && tap(mut h, mut db, mut scene, mut sh, "Archive project")
+        assert h.s.projects[0].gone_as == ARCHIVED && h.s.project == 1
+        assert tap(mut h, mut db, mut scene, mut sh, "Archived (1)") && tap(mut h, mut db, mut scene, mut sh, "code") && h.s.project == 0
+        assert !tap(mut h, mut db, mut scene, mut sh, "New task") && !tap(mut h, mut db, mut scene, mut sh, "Pause project")
+        assert tap(mut h, mut db, mut scene, mut sh, "Delete project") && h.s.projects[0].gone_as == ARCHIVED
+        assert tap(mut h, mut db, mut scene, mut sh, "Keep project") && tap(mut h, mut db, mut scene, mut sh, "Delete project")
+        assert tap(mut h, mut db, mut scene, mut sh, "Delete for good") && h.s.projects[0].gone_as == DELETED && h.s.project == 1
+    }
+}

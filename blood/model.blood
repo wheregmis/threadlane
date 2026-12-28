@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { UpdateMachine(str), Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), Hold(bool), HoldAll(bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, ui.Id), MentionShut, BaseText(str), SaveBase }
+enum Msg { UpdateMachine(str), SureDelete(bool), Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), Hold(bool), HoldAll(bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, ui.Id), MentionShut, BaseText(str), SaveBase }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -78,6 +78,8 @@ struct State {
     period: u64 = 0
     // The card for the project itself.
     managing: bool = false
+    // The person pressed "Delete project" once and has to confirm it.
+    sure: bool = false
     // A new note's name and reach, the page that is open with its earlier texts, and a text in the person's editor.
     note_name: str = ""
     note_all: bool = false
@@ -157,6 +159,7 @@ fn navigate(mut s: State, page: u64) {
     s.notice = ""
     s.follow = ""
     s.managing = false
+    s.sure = false
     s.menu = Menu {}
     s.review = Review {}
     s.rewrite = []
@@ -253,6 +256,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CliPath(text) => s.cli_path = move text
         .CliFolder(text) => s.cli_folder = move text
         .Manage => { s.managing = !s.managing; s.project_text = s.projects[i].name.clone() }
+        .SureDelete(on) => s.sure = on
         .OldProjects => s.old_shown = !s.old_shown
         .ProjectText(text) => s.project_text = move text
         .MemberMost(n) => s.member.most = n
@@ -262,7 +266,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 pick_agent(mut s, name)
                 s.notice = ""
                 s.member = m.clone()
-            }
+            } else { s.member = Member {} }
         }
         .Palette => {
             let again = s.menu.kind == PALETTE
@@ -305,6 +309,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .OpenFolder => {}
         .NewTask => {
+            // Nothing runs in an archived project.
+            if s.projects[i].gone_as > 0 { return }
             s.adding = false
             s.selected = ""
             s.task = .None

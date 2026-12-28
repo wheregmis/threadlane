@@ -71,7 +71,8 @@ fn task_card(p: Project, k: u64, mut v: ui.View<Msg>) {
             let worker = worker_line(p, k)
             para(mut v, "meta", if worker.is_empty() { tag(p, k) } else { "${tag(p, k)} · $worker" }, quiet)
             // The lane already says the common statuses.
-            if !(status == "Not started" || status == "Running" || status == "Waiting on you" || status == "Done") { chip(mut v, "state", status) }
+            // The task's page has the exit code. It does not fit on a card in the small window.
+            if !(status == "Not started" || status == "Running" || status == "Waiting on you" || status == "Done") { chip(mut v, "state", if status.starts_with("Failed (") { "Failed" } else { status }) }
         }
     }
 }
@@ -97,8 +98,8 @@ fn board(s: State, mut v: ui.View<Msg>) {
     let later: Vec<u64> = []
     for k in 0..p.tasks.len() { if away(p, k) == 0 { open.push(k) } else if away(p, k) == LATER { later.push(k) } else if away(p, k) == ARCHIVED { old.push(k) } }
     if open.is_empty() && old.is_empty() && later.is_empty() {
-        nothing(mut v, "checklist", "No tasks yet", "Describe a piece of work. An agent does it on its own branch, and you review the result.") { mut v =>
-            button(mut v, "create", "plus", "Create first task", .Accent, .NewTask)
+        nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
+            if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
         }
         return
     }
@@ -109,7 +110,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
         v.text("total", if open.len() == 1 { "1 task" } else { "${open.len()} tasks" }, quiet)
         if !later.is_empty() && s.layout == 0 { button(mut v, "later", "", "${later.len()} for later", .Quiet, .Layout(1)) }
         push(mut v)
-        button(mut v, "hold", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Resume project" } else { "Pause project" }, .Quiet, .Hold(!p.paused))
+        if p.gone_as == 0 { button(mut v, "hold", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Resume project" } else { "Pause project" }, .Quiet, .Hold(!p.paused)) }
         v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
         ui.kit.segments(mut v, "mode", ["Board", "List", "Graph"], s.layout, 195.0, theme(v)) { i => .Layout(i) }
     }

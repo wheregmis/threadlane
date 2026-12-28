@@ -126,30 +126,32 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { gap: 2.0, align: .Center }) { mut v =>
             for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.agent == i, .Agent(i)) }
             push(mut v)
-            button(mut v, "Save", "plus", if find_member(s.team, s.member.name) is .Some(_) { "Save" } else { "Add" }, .Primary, .AddMember)
+            let known = find_member(s.team, s.member.name) is .Some(_)
+            if known { button(mut v, "cancel", "", "Cancel", .Quiet, .EditMember("")) }
+            button(mut v, "Save", if known { "" } else { "plus" }, if known { "Save" } else { "Add" }, .Primary, .AddMember)
         }
         model_menu(s, mut v)
         v.row("backup", ui.Box { gap: 2.0, align: .Center }) { mut v =>
             let quiet = meta(mut v)
-            v.text("label", "At a usage limit:", quiet)
+            v.text_box("label", "At a usage limit", .Fixed(100.0), .Hug, quiet)
             pill(mut v, "Wait", s.member.backup.is_empty(), .MemberBackup(""))
             for i in 0..AGENTS.len() { if i != s.agent { pill(mut v, "Use ${AGENTS[i]}", s.member.backup == AGENTS[i], .MemberBackup(AGENTS[i])) } }
         }
         v.row("limit", ui.Box { gap: 2.0, align: .Center }) { mut v =>
             let quiet = meta(mut v)
-            v.text("label", "Asks before:", quiet)
+            v.text_box("label", "Asks before", .Fixed(100.0), .Hug, quiet)
             for n in 0..MODES.len() { pill(mut v, MEMBER_LIMITS[MODES.len() - 1 - n], s.member.mode == MODES.len() - 1 - n, .MemberMode(MODES.len() - 1 - n)) }
         }
         v.row("most", ui.Box { gap: 2.0, align: .Center }) { mut v =>
             let quiet = meta(mut v)
-            v.text("label", "Runs at once:", quiet)
+            v.text_box("label", "Runs at once", .Fixed(100.0), .Hug, quiet)
             for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, s.member.most == n, .MemberMost(n)) }
         }
         let at = 0u64
         while at < s.skills.len() {
             v.row("skills$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
                 let quiet = meta(mut v)
-                if at == 0 { v.text("label", "Skills:", quiet) }
+                v.text_box("label", if at == 0 { "Skills" } else { " " }, .Fixed(100.0), .Hug, quiet)
                 for n in at..s.skills.len() { if n < at + 4 { pill(mut v, short_label(s.skills[n].name, 24), s.skills[n].everyone || s.member.skills.contains(s.skills[n].name), .MemberSkill(s.skills[n].name.clone())) } }
             }
             at += 4

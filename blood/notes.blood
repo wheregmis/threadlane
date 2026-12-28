@@ -252,7 +252,7 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
     v.row("night", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 4.0, right: 4.0 } }) { mut v =>
         let quiet = muted(mut v)
         v.text_box("about", if night is .Some(r) { "${agent_words(r.agent, r.model)} tidies the notes agents wrote, ${r.rule}. Change the time in Routines." } else { "Each night, ${chosen(s)} can put double notes together, retire wrong ones and suggest rules to you." }, .Fill, .Hug, quiet)
-        button(mut v, "tidy", "", if night is .Some(_) { "Stop tidying" } else { "Tidy every night" }, .Quiet, .Dream(night is .None))
+        button(mut v, "tidy", "", if night is .Some(_) { "Stop tidying" } else { "Tidy every night" }, .Secondary, .Dream(night is .None))
     }
     draft_bar(s, mut v)
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
@@ -295,7 +295,7 @@ priv fn note_card(s: State, n: Note, mut v: ui.View<Msg>) {
                 let quiet = meta(mut v)
                 let plain = muted(mut v)
                 if !n.name.is_empty() { v.text("name", n.name, ink) }
-                if n.name.is_empty() { para(mut v, "text", n.text, ink) } else if !open { para(mut v, "text", headline(n.text, 160), plain) }
+                if n.name.is_empty() { para(mut v, "text", n.text, ink) } else if !open { para(mut v, "text", plain_line(n.text), plain) }
                 v.text("source", "${if n.offered { "Offered after tidying the notes" } else { note_source(n) }}${if n.project == 0 { ", for every project" } else { "" }}", quiet)
             }
             if link { button(mut v, "visit", "", "Open", .Secondary, .Link(n.text.clone())) }
@@ -311,7 +311,7 @@ priv fn note_card(s: State, n: Note, mut v: ui.View<Msg>) {
                 let old = s.note_past[i]
                 v.row("old$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     let quiet = meta(mut v)
-                    v.text_box("when", "Until ${old.when}, from ${if old.task == 0 { "you" } else { "T-${old.task}" }}: ${headline(old.text, 100)}", .Fill, .Hug, quiet)
+                    v.text_box("when", "Until ${old.when}, from ${if old.task == 0 { "you" } else { "T-${old.task}" }}: ${plain_line(old.text)}", .Fill, .Hug, quiet)
                     if !n.removed { button(mut v, "back", "", "Use this version", .Quiet, .RevertPage(n.id, old.id)) }
                 }
             }

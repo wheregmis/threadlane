@@ -555,11 +555,11 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             on(mut state, move msg, mut cmds)
+            if state.offer.busy { state.offer = stored_offer(state.home) }
             if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
                 if state.page == 4 { update_machines(mut state) }
                 state.copies = stored_copies(state.home)
                 if state.page == SETTINGS { show_clis(mut state) }
-                if state.offer.busy { state.offer = stored_offer(state.home) }
                 if state.upgrading {
                     let found = stored_update(state.home)
                     if found.checked { state.upgrade = move found; state.upgrading = false }
