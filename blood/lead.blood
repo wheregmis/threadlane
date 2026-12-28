@@ -109,7 +109,7 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
         let wait: Vec<str> = []
         for n in t.after { wait.push("$n") }
         let by = step_run(t, r, team)
-        let model = if by.model.is_empty() { "" } else { ", ${by.model}" }
+        let model = if by.model.is_empty() { "" } else { ", ${model_words(by.model)}" }
         let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
         rows.push("${i + 1}. ${t.title.trim()} (${run_name(by)}$model$after)")
         if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }

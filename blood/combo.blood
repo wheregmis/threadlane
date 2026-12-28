@@ -1,0 +1,248 @@
+namespace threadlane
+
+/// The open dropdown: which one, what is typed in it, its highlighted row and how far it is scrolled.
+struct Menu {
+    kind: u8 = 0
+    text: str = ""
+    at: u64 = 0
+    top: f32 = 0.0
+    // The button that opened it, which takes the keyboard back.
+    from: ui.Id = ui.NO_KEY
+}
+
+const MODEL: u8 = 1
+const EFFORT: u8 = 2
+const ROW: f32 = 30.0
+
+/// How many rows show at once. The half row at the edge tells there is more.
+priv fn room(rows: u64, high: f32) -> f32 {
+    let most: f32 = if high < 700.0 { 5.5 } else { 8.5 }
+    if rows.to_f32() < most { rows.to_f32() * ROW } else { most * ROW }
+}
+
+/// What the open dropdown offers, as the value each row picks.
+fn offered(s: State) -> Vec<str> {
+    if s.menu.kind == EFFORT {
+        let rows: Vec<str> = [""]
+        for e in efforts_of(s, base_model(picked(s))) { rows.push(e.clone()) }
+        return move rows
+    }
+    let text = s.menu.text.trim().lower()
+    let rows: Vec<str> = []
+    if "default model".contains(text) { rows.push("") }
+    let exact = text.is_empty()
+    if s.agent < s.catalog.len() {
+        for m in s.catalog[s.agent] {
+            if m.id.lower() == text { exact = true }
+            if m.id.lower().contains(text) { rows.push(m.id.clone()) }
+        }
+    }
+    // A model the CLI did not list can still be typed in full.
+    if !exact && valid_model(s.menu.text.trim()) { rows.push(s.menu.text.trim()) }
+    move rows
+}
+
+fn open_menu(mut s: State, kind: u8, from: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    let again = s.menu.kind == kind
+    shut_menu(mut s, mut cmds)
+    if again { return }
+    s.menu = Menu { kind, from }
+    let now = if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) }
+    let rows = offered(s)
+    for n in 0..rows.len() { if rows[n] == now { s.menu.at = n } }
+    // Open with the current choice in view.
+    s.menu.top = s.menu.at.to_f32() * ROW - 2.0 * ROW
+    cmds.focus(from.child("list").child("find").child("search"))
+}
+
+fn shut_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.menu.kind != 0 { cmds.focus(s.menu.from.child("open").child("action")) }
+    s.menu = Menu {}
+}
+
+fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
+    let now = picked(s)
+    s.notice = ""
+    if s.menu.kind == EFFORT { s.picks[s.agent] = with_effort(base_model(now), value) }
+    else {
+        // The effort stays if the new model has it.
+        let kept = effort_of(now)
+        s.picks[s.agent] = with_effort(base_model(value), if value.contains("#") { effort_of(value) } else if efforts_of(s, value).contains(kept) { kept } else { "" })
+    }
+    shut_menu(mut s, mut cmds)
+}
+
+/// Move the highlight and keep it in view.
+fn step_menu(mut s: State, by: i64, high: f32) {
+    let count = offered(s).len()
+    if count == 0 { return }
+    let next = s.menu.at.to_i64() + by
+    s.menu.at = if next < 0 { count - 1 } else if next.to_u64() >= count { 0 } else { next.to_u64() }
+    let seen = room(count, high)
+    let y = s.menu.at.to_f32() * ROW
+    if y < s.menu.top { s.menu.top = y }
+    if y + ROW > s.menu.top + seen { s.menu.top = y + ROW - seen }
+}
+
+priv fn scrolled(s: State, rows: u64, high: f32) -> f32 {
+    let most = rows.to_f32() * ROW - room(rows, high)
+    if s.menu.top < 0.0 { 0.0 } else if s.menu.top > most { most } else { s.menu.top }
+}
+
+priv fn row_label(kind: u8, value: str) -> str {
+    if !value.is_empty() { return value.clone() }
+    if kind == EFFORT { "Default effort" } else { "Default model" }
+}
+
+/// A button that shows the current choice and opens a list over the page, below itself or above.
+priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide: bool) {
+    let open = s.menu.kind == kind
+    let now = if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) }
+    let high = v.height()
+    v.stack(key, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0) }) { mut v =>
+        let from = v.scope_id()
+        let st = ui.Style {
+            bg: .Some(rgb(if open { PICKED } else { RAISED })), hover_bg: .Some(rgb(PICKED)), border_w: 1.0, border: .Some(rgb(0x34343b))
+            radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
+        }
+        press(mut v, "open", "${if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from)) { mut v =>
+            icon(mut v, "icon", if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED)
+            let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if now.is_empty() { MUTED } else { INK })
+            v.text("label", short_label(if kind == EFFORT && !now.is_empty() { "$now effort" } else { row_label(kind, now) }, 26), ink)
+            if wide { push(mut v) }
+            icon(mut v, "arrow", "chevron.up.chevron.down", 9.0, FAINT)
+        }
+        if open { menu_list(s, mut v, now, up, wide, high) }
+    }
+}
+
+priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool, high: f32) {
+    let kind = s.menu.kind
+    let rows = offered(s)
+    let seen = room(rows.len(), high)
+    let top = scrolled(s, rows.len(), high)
+    let tall = seen + 50.0 + if rows.is_empty() { ROW } else { 0.0 }
+    let st = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(0x3a3a42)), radius: 10.0
+        pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
+    })
+    // This box takes no room of its own, so the list hangs out of it over the page.
+    v.col("list", ui.Box { w: if wide { .Fill } else { .Fixed(0.0) }, h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 36.0 } } }) { mut v =>
+        v.col("find", ui.Box { w: if wide { .Fill } else { .Fixed(280.0) }, h: .Fixed(tall), style: st }) { mut v =>
+            entry(mut v, "search", if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.menu.text) { move text => .MenuText(move text) }
+            v.on_key(.Down, ui.Mods {}, .MenuStep(1, high))
+            v.on_key(.Up, ui.Mods {}, .MenuStep(-1, high))
+            v.on_key(.Escape, ui.Mods {}, .MenuShut)
+            v.on_key(.Tab, ui.Mods {}, .MenuShut)
+            if s.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, .MenuPick(rows[s.menu.at].clone())) }
+            rule(mut v, "rule")
+            v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
+            if rows.is_empty() {
+                let quiet = meta(mut v)
+                v.text("none", "  No model matches.", quiet)
+                return
+            }
+            let first = (top / ROW).to_u64()
+            let last = first + (seen / ROW).to_u64() + 2
+            let end = if last > rows.len() { rows.len() } else { last }
+            v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
+                for n in first..end { menu_row(mut v, "row$n", row_label(kind, rows[n]), rows[n] == now, n == s.menu.at, .MenuPick(rows[n].clone())) }
+            }
+            v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+        }
+        if up { v.spacer("above", .Fixed(1.0), .Fixed(30.0)) }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, lit: bool, move msg: Msg) {
+    let st = ui.Style { bg: .Some(if lit { rgb(0x34343b) } else { ui.Color.clear() }), hover_bg: .Some(rgb(0x34343b)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
+    press(mut v, key, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected || lit { INK } else { MUTED })
+        v.text("label", short_label(label, 30), ink)
+        push(mut v)
+        if selected { icon(mut v, "on", "checkmark", 11.0, BLOOD) }
+    }
+}
+
+/// The model and effort for the next run. `tall` stacks them in a narrow panel and opens upward.
+fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
+    let more = efforts_of(s, base_model(picked(s))).len() > 0 || !effort_of(picked(s)).is_empty()
+    if tall {
+        v.col("model", ui.Box { gap: 6.0 }) { mut v =>
+            combo(s, mut v, "name", MODEL, true, true)
+            if more { combo(s, mut v, "effort", EFFORT, true, true) }
+        }
+    } else {
+        v.row("model", ui.Box { gap: 6.0 }) { mut v =>
+            combo(s, mut v, "name", MODEL, false, false)
+            if more { combo(s, mut v, "effort", EFFORT, false, false) }
+        }
+    }
+}
+
+/// While a list is open, a click anywhere else only closes it.
+fn menu_shade(s: State, mut v: ui.View<Msg>) {
+    if s.menu.kind == 0 { return }
+    let (w, h) = (v.width(), v.height())
+    let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    v.stack("shade", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
+        v.rect("out", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+        v.on_click(.MenuShut)
+        v.decorative()
+    }
+}
+
+test "the dropdown is worked from the keyboard, scrolls to its highlight and closes on a click outside" {
+    provide { ui.WindowHost } {
+        let many: Vec<Model> = []
+        for n in 0..30u64 { many.push(Model { id: "model-$n", efforts: ["low", "high"] }) }
+        let s = State { page: 6, catalog: [move many] }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let from = ui.key("window").child("middle").child("project").child("composer").child("model").child("name")
+        press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
+        assert s.menu.kind == MODEL && s.menu.from == from
+        // The search field has the keyboard, so typing and arrows need no click.
+        for _ in 0..12u64 { press_on(mut s, mut scene, mut sh, .Key { key: .Down }) }
+        assert s.menu.at == 12 && s.menu.top > 0.0
+        let low = s.menu.top
+        press_on(mut s, mut scene, mut sh, .Wheel { x: 500.0, y: 400.0, dy: 60.0, precise: true })
+        assert s.menu.top == low + 60.0
+        press_on(mut s, mut scene, mut sh, .Commit { text: "model-7" })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        assert picked(s) == "model-7" && s.menu.kind == 0
+        press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("middle").child("project").child("composer").child("model").child("effort").child("open").child("action") })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Down })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Down })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        assert picked(s) == "model-7#high"
+        for out in [true, false] {
+            press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
+            assert s.menu.kind == MODEL
+            if out {
+                // Over "New task" or the sidebar, a click only closes the list.
+                press_on(mut s, mut scene, mut sh, .Down { x: 110.0, y: 96.0 })
+                press_on(mut s, mut scene, mut sh, .Up { x: 110.0, y: 96.0 })
+            } else { press_on(mut s, mut scene, mut sh, .Key { key: .Escape }) }
+            assert s.menu.kind == 0 && s.page == 6
+        }
+        press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Tick, mut cmds)
+        assert s.menu.kind == MODEL
+        on(mut s, .Agent(1), mut cmds)
+        assert s.menu.kind == 0
+    }
+}
+
+priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: ui.Input) needs { ui.WindowHost } {
+    for _ in 0..3u64 {
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw)
+    }
+    scene.input_with(mut s, ev, |a, mut v| draw(a, mut v), |mut a, move msg, move cmds| {
+        on(mut a, move msg, mut cmds)
+        move cmds
+    })
+}
