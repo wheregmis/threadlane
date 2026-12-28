@@ -114,7 +114,8 @@ fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000
 priv fn known_zone(zone: str) -> bool needs { std.sys.Fs } {
     if zone.is_empty() { return true }
     for part in zone.split("/") { if !valid_label(part) { return false } }
-    let meta = std.sys.Fs.stat("$ZONES/$zone") ?? return false
+    // Linux keeps many zones, such as UTC, as links to others.
+    let meta = std.sys.Fs.stat(std.sys.Fs.resolve("$ZONES/$zone") ?? return false) ?? return false
     meta.kind == .File
 }
 
