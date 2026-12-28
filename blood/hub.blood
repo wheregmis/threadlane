@@ -485,6 +485,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let awake = 0i64
     let tidied = 0i64
     let asked = 0i64
+    let guessed = 0i64
     let told = ""
     let looked = 0i64
     let mine = false
@@ -530,6 +531,10 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if unix_now() - guessed >= 5 && !to_guess(s).is_empty() {
+            guessed = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--guesses"]))
         }
         if waits_outside(s) && unix_now() - asked >= UNTIL_STEP {
             asked = unix_now()

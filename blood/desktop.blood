@@ -183,6 +183,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .ReadAll => read_all(mut s)
         .Merge => start_merge(mut db, mut s)?
+        .CloseFlag(id, noise) => { let _ = close_flag(mut db, id, noise)? }
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }

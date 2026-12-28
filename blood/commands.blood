@@ -622,6 +622,35 @@ priv fn saved_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
     0u8
 }
 
+priv fn flags_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let n = args.len()
+    if n == 3 && (args[1] == "done" || args[1] == "noise") {
+        if !close_flag(mut db, std.json.decode<u64>(args[2]) ?? 0, args[1] == "noise")? { return problem("There is no open flag ${args[2]}.") }
+    } else if n != 1 { return problem(usage_of("flags")) }
+    let _ = sync(mut db, mut s)?
+    let all = open_flags(s)
+    for (i, p, k) in all { say("${s.flags[i].id}  ${project_name(s.projects[p])} ${tag(s.projects[p], k)}  ${s.flags[i].who}: ${s.flags[i].text}") }
+    if all.is_empty() { say("Nothing is flagged.") }
+    0u8
+}
+
+priv fn judge_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let n = args.len()
+    if n > 2 { return problem(usage_of("judge")) }
+    if n == 2 {
+        let a = agent_index(args[1])
+        if a == AGENTS.len() && args[1] != "off" { return problem("The judge is codex, claude, opencode or antigravity.") }
+        set_option(mut db, JUDGE, if a == AGENTS.len() { "" } else { AGENTS[a].clone() })?
+    }
+    let _ = sync(mut db, mut s)?
+    say(if judge_of(s) is .Some(a) { "${AGENTS[a]} guesses your answers. It never answers for you." } else { "No agent guesses your answers." })
+    say(score_words(s))
+    for g in judged(s) { say("  ${guess_line(g)}") }
+    0u8
+}
+
 priv fn hours_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()

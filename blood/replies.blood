@@ -15,7 +15,7 @@ const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not
 ```"
 
 /// What an agent is told after its first message, so it can ask or suggest. A chat needs no form to ask.
-fn manners(chat: bool) -> str { if chat { "\n\n---\nIn this chat you are also the person's lead for this project. Answer questions yourself, from the code when needed, but do not change anything. When they want work done, propose tasks for it.\n\n$PLAN_FORM\n\n$BOARD_FORM\n\n$DEED_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } }
+fn manners(chat: bool) -> str { if chat { "\n\n---\nIn this chat you are also the person's lead for this project. Answer questions yourself, from the code when needed, but do not change anything. When they want work done, propose tasks for it.\n\n$PLAN_FORM\n\n$BOARD_FORM\n\n$DEED_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\n$FLAG_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\n$FLAG_FORM\n\nMost replies need no block." } }
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]
@@ -38,12 +38,15 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
     settle(mut db, r, dir, reply)?
 }
 
-/// Save the notes in a reply, and show them in place of the block.
+/// Save the notes and the flag in a reply, and show them in place of the block.
 fn note_down(mut db: bsqlite.Database, s: State, r: Run, mut reply: Reply, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if a.plan.remember.is_empty() && a.plan.forget.is_empty() && a.plan.pages.is_empty() && a.plan.suggest.is_empty() { return }
+    let flag = a.plan.flag.trim()
+    let notes = !a.plan.remember.is_empty() || !a.plan.forget.is_empty() || !a.plan.pages.is_empty() || !a.plan.suggest.is_empty()
+    if !notes && flag.is_empty() { return }
     let task = num_at(read_sql(mut db, "SELECT task FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
     if num_at(read_sql(mut db, "SELECT COUNT(*) FROM routines WHERE dream = 1 AND task = ?", [num(task)])?, 0, 0) == 0 { a.plan.suggest = [] }
-    a.message = "${a.message}\n\n${if guest_of(s, r.node) > 0 { "It asked to change the project's notes. A guest cannot do that." } else { learn(mut db, task, a.plan)? }}".trim()
+    if notes { a.message = "${a.message}\n\n${if guest_of(s, r.node) > 0 { "It asked to change the project's notes. A guest cannot do that." } else { learn(mut db, task, a.plan)? }}".trim() }
+    if !flag.is_empty() { a.message = "${a.message}\n\n${raise_flag(mut db, num_at(read_sql(mut db, "SELECT project FROM tasks WHERE id = ?", [num(task)])?, 0, 0), task, r, flag)?}".trim() }
     if a.plan.tasks.is_empty() && a.plan.ask.trim().is_empty() && a.plan.board.is_empty() { reply.output = a.message.clone() }
 }
 

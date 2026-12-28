@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 54] = ["saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 56] = ["flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -50,6 +50,8 @@ const HELP: str = "Threadlane
   threadlane notes show N | revert N VERSION Read a page and its earlier versions, or go back to one
   threadlane notes keep N | remove N | restore N   Accept a suggested rule, or remove a note and bring it back
   threadlane notes nightly AGENT | off       Let an agent tidy the notes every night and suggest rules
+  threadlane flags [done N | noise N]        List what agents flagged for you. Noise means it was not important
+  threadlane judge [AGENT | off]             Let an agent guess your answers, and see how often it was right
   threadlane saved [add NAME TEXT | remove NAME]   Messages you use often. Type /NAME in the app to put one in
   threadlane space                           List your spaces. Each has its own projects, notes, team and machines
   threadlane space new NAME                  Make a space
@@ -238,6 +240,8 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         "tidy" => tidy_command(mut db, mut s, move args)?
         "project" => project_command(mut db, mut s, move args, cwd)?
         "clis" => clis_command(mut db, mut s, move args)?
+        "flags" => flags_command(mut db, mut s, move args)?
+        "judge" => judge_command(mut db, mut s, move args)?
         "saved" => saved_command(mut db, mut s, move args)?
         "hours" => hours_command(mut db, mut s, move args)?
         "awake" => awake_command(mut db, move args)?

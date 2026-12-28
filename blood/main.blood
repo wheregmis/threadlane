@@ -26,6 +26,7 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
         if args.len() == 2 && args[0] == "--merge" { return run_merge(args[1]) }
+        if args.len() == 1 && args[0] == "--guesses" { return poll_guesses() }
         if args.len() == 1 && args[0] == "--untils" { return poll_untils() }
         if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
         if args.len() == 2 && args[0] == "--skills" { return save_offer(base_dir(), args[1]) }

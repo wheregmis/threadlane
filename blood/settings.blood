@@ -112,6 +112,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
                 ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
             }
         }
+        judge_card(s, mut v)
         saved_card(s, mut v)
         cli_card(s, mut v)
         space_card(s, mut v)
@@ -138,7 +139,7 @@ priv const KEYS: [(str, str); 8] = [
 ]
 
 /// One setting: its name, what it does and its control.
-priv fn option(mut v: ui.View<Msg>, key: str, name: str, about: str, control: |mut ui.View<Msg>| -> ()) {
+fn option(mut v: ui.View<Msg>, key: str, name: str, about: str, control: |mut ui.View<Msg>| -> ()) {
     v.row(key, ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.all(10.0) }) { mut v =>
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             let title = strong(mut v)
