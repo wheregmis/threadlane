@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run your coding agents as a team on your own machines. Threadlane is an open source desktop app and command line tool.">
+  <meta name="theme-color" content="#111110">
+  <title>Threadlane — Your coding agents. Your machines.</title>
+  <link rel="icon" href="icon.png" type="image/png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="shell navigation">
+    <a class="brand" href="./"><img src="icon.png" width="36" height="36" alt="">threadlane<span class="brand-mark">/</span></a>
+    <nav aria-label="Main navigation">
+      <a href="#workspace">workspace</a><a href="#install">install</a><a href="https://github.com/wheregmis/threadlane">github ↗</a>
+    </nav>
+  </header>
+  <main class="shell" id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-label"><span class="signal" aria-hidden="true"></span> OPEN SOURCE / NATIVE DESKTOP + CLI</div>
+      <h1 id="hero-title">THREADLANE<span>.</span></h1>
+      <div class="hero-grid">
+        <p class="lead">Your coding agents.<br>Your machines.<br><strong>You approve what ships.</strong></p>
+        <div class="hero-detail">
+          <p>Run Codex, Claude Code, OpenCode and Antigravity as one team. Give them work, follow their progress, review the changes.</p>
+          <div class="actions">
+            <a class="button primary" href="https://github.com/wheregmis/threadlane/releases/latest">Download Threadlane ↗</a>
+            <a class="button" href="#install">Install ↓</a>
+          </div>
+          <p class="release-note">macOS (Apple silicon) / Linux (x86-64, arm64)</p>
+        </div>
+      </div>
+    </section>
+    <div class="metadata" aria-label="Project details">
+      <span>01 / DESKTOP &amp; TERMINAL</span><span>02 / LOCAL &amp; SSH</span><span>03 / <a href="https://blood-lang.org/">BUILT WITH BLOOD ↗</a></span>
+    </div>
+    <section class="band" id="workspace" aria-labelledby="workspace-title">
+      <div class="rail"><p class="eyebrow">01 / WORKSPACE</p><h2 id="workspace-title">One team.<br>Different agents.</h2><p>Use the agent CLIs and logins you already have.</p></div>
+      <div class="band-body">
+        <ul class="agents" aria-label="Supported coding agents">
+          <li><span class="agent-index">01</span><b>Codex</b><code>codex</code></li>
+          <li><span class="agent-index">02</span><b>Claude Code</b><code>claude</code></li>
+          <li><span class="agent-index">03</span><b>OpenCode</b><code>opencode2</code></li>
+          <li><span class="agent-index">04</span><b>Antigravity</b><code>agy</code></li>
+        </ul>
+        <a class="text-link" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#run-and-resume-a-task">Run and resume a task ↗</a>
+      </div>
+    </section>
+    <section class="band" aria-labelledby="work-title">
+      <div class="rail"><p class="eyebrow">02 / EXECUTION</p><h2 id="work-title">Work where<br>you want.</h2><p>Use the computer in front of you or connect another machine over SSH.</p></div>
+      <div class="band-body">
+        <div class="technical-panel">
+          <div class="panel-label"><span class="signal" aria-hidden="true"></span> THE SAME WORK, FROM THE TERMINAL</div>
+          <pre><code><span class="code-comment"># connect a space over SSH</span>
+threadlane space link desk my-mac
+
+<span class="code-comment"># see tasks on that machine</span>
+threadlane -s desk tasks</code></pre>
+        </div>
+        <p class="caption">Each task can run in its own Git worktree. Agents use the CLI on the selected machine.</p>
+        <a class="text-link" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#run-over-ssh">Read the SSH guide ↗</a>
+      </div>
+    </section>
+    <section class="band" aria-labelledby="review-title">
+      <div class="rail"><p class="eyebrow">03 / CONTROL</p><h2 id="review-title">From idea<br>to reviewed change.</h2><p>Choose how much autonomy your team has. GitHub writes still need your approval.</p></div>
+      <div class="band-body">
+        <ol class="workflow">
+          <li><span>01</span><div><h3>Chat</h3><p>Talk to the project's lead or choose a team member.</p></div></li>
+          <li><span>02</span><div><h3>Delegate</h3><p>Turn ideas into tasks and see what each agent is working on.</p></div></li>
+          <li><span>03</span><div><h3>Review</h3><p>Inspect diffs, ask for changes, and handle approvals in Inbox.</p></div></li>
+        </ol>
+        <a class="text-link" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#decide-what-needs-your-approval">How approvals work ↗</a>
+      </div>
+    </section>
+    <section class="band install" id="install" aria-labelledby="install-title">
+      <div class="rail"><p class="eyebrow">04 / INSTALL</p><h2 id="install-title">Get Threadlane.</h2><p>Install the native application and command. You'll need at least one installed, signed-in agent CLI.</p></div>
+      <div class="band-body">
+        <div class="technical-panel">
+          <div class="panel-label">TERMINAL / INSTALL</div>
+          <pre><code>curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/blood/install.sh | sh</code></pre>
+        </div>
+        <dl class="platforms"><div><dt>macOS</dt><dd>Apple silicon, macOS 15 or later</dd></div><div><dt>Linux</dt><dd>x86-64 or arm64, glibc 2.38 or later</dd></div></dl>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/wheregmis/threadlane/releases/latest">Get Threadlane ↗</a>
+          <a class="button" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#install-update-and-notifications">Installation guide ↗</a>
+        </div>
+        <aside class="legacy" aria-labelledby="legacy-title">
+          <h3 id="legacy-title">Legacy Rust + GPUI</h3>
+          <p>The original Rust application is no longer developed. Windows is not supported by the current Blood release. The last Rust release, v0.1.84, lists its available packages; check the installation guide before migrating.</p>
+          <div class="legacy-links"><a href="https://github.com/wheregmis/threadlane/releases/tag/v0.1.84">Legacy release ↗</a><a href="https://github.com/wheregmis/threadlane/tree/main/old">Legacy source ↗</a></div>
+        </aside>
+      </div>
+    </section>
+  </main>
+  <footer class="shell">
+    <a class="brand" href="./"><img src="icon.png" width="26" height="26" alt="">threadlane<span class="brand-mark">/</span></a>
+    <p>Built in the open. Made for the work.</p>
+    <div><a href="https://github.com/wheregmis/threadlane/issues">issues ↗</a><a href="https://github.com/wheregmis/threadlane/blob/main/LICENSE">MIT license ↗</a></div>
+  </footer>
+</body>
+</html>

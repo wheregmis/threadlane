@@ -121,7 +121,10 @@ fn board(s: State, mut v: ui.View<Msg>) {
     v.row("modes", ui.Box { align: .Center, h: .Fixed(30.0) }) { mut v =>
         let quiet = muted(mut v)
         v.text("total", if open.len() == 1 { "1 task" } else { "${open.len()} tasks" }, quiet)
-        if !later.is_empty() && s.view.layout == 0 { button(mut v, "later", "", "${later.len()} for later", .Quiet, .Layout(1)) }
+        if s.view.layout == 0 {
+            if !later.is_empty() { button(mut v, "later", "", "${later.len()} for later", .Quiet, .Layout(1)) }
+            if !old.is_empty() { button(mut v, "archived", "archivebox", "${old.len()} archived", .Quiet, .Layout(1)) }
+        }
         push(mut v)
         if p.gone_as == 0 { button(mut v, "hold", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Resume project" } else { "Pause project" }, .Quiet, .Hold(!p.paused)) }
         v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
@@ -752,3 +755,21 @@ test "a new checkout renders an empty state and newly created cards are actionab
 }
 
 test "a task's headline is its first line with words" { assert headline("\n  First line\nSecond", 40) == "First line" }
+
+
+test "archived tasks are discoverable from a board with no active tasks" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State { projects: [Project { tasks: [Task { id: 1, text: "Archived task", gone: ARCHIVED }] }] }
+    let cmds = ui.Cmds.new<Msg>()
+    let body = ui.key("window").child("middle").child("project")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(body.child("modes").child("archived").child("action")).is_some()
+    assert w.control(body.child("modes").child("later").child("action")).is_none()
+    on(mut s, .Layout(1), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(body.child("list").child("task0").child("action")).is_some()
+    assert w.control(body.child("modes").child("archived").child("action")).is_none()
+}

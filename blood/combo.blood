@@ -29,12 +29,13 @@ fn room(rows: u64, high: f32) -> f32 {
 
 /// What the open dropdown offers, as the value each row picks.
 fn offered(s: State) -> Vec<str> {
+    let text = s.view.menu.text.trim().lower()
     if s.view.menu.kind == EFFORT {
-        let rows: Vec<str> = [""]
-        for e in efforts_of(s, base_model(picked(s))) { rows.push(e.clone()) }
+        let rows: Vec<str> = []
+        if "default effort".contains(text) { rows.push("") }
+        for e in efforts_of(s, base_model(picked(s))) { if e.lower().contains(text) { rows.push(e.clone()) } }
         return move rows
     }
-    let text = s.view.menu.text.trim().lower()
     let rows: Vec<str> = []
     if s.view.menu.kind == PLACE {
         for name in s.nodes { if place_label(name).lower().contains(text) { rows.push(name.clone()) } }
@@ -168,7 +169,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
     // This box takes no room of its own, so the list hangs out of it over the page.
     v.col("list", ui.Box { w: if wide { .Fill } else { .Fixed(0.0) }, h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 36.0 } } }) { mut v =>
         v.col("find", ui.Box { w: if wide { .Fill } else { .Fixed(280.0) }, h: .Fixed(tall), style: st }) { mut v =>
-            entry(mut v, "search", if kind == RUNNER { "Who does it?" } else if kind == PLACE { "Which machine?" } else if kind == TALK_TO { "Who do you want to talk to?" } else if kind == LEADER { "Who leads this project?" } else if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
+            entry(mut v, "search", if kind == RUNNER { "Who does it?" } else if kind == PLACE { "Which machine?" } else if kind == TALK_TO { "Who do you want to talk to?" } else if kind == LEADER { "Who leads this project?" } else if kind == EFFORT { "Search efforts" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
             v.on_key(.Down, ui.Mods {}, .MenuStep(1, high))
             v.on_key(.Up, ui.Mods {}, .MenuStep(-1, high))
             v.on_key(.Escape, ui.Mods {}, .MenuShut)
@@ -178,7 +179,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
             v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
             if rows.is_empty() {
                 let quiet = meta(mut v)
-                v.text("none", if kind == PLACE { "  No machine has this name." } else if kind == TALK_TO || kind == LEADER || kind == RUNNER { "  Nobody has this name." } else { "  No model matches." }, quiet)
+                v.text("none", if kind == PLACE { "  No machine has this name." } else if kind == TALK_TO || kind == LEADER || kind == RUNNER { "  Nobody has this name." } else if kind == EFFORT { "  No effort matches." } else { "  No model matches." }, quiet)
                 return
             }
             let first = (top / ROW).to_u64()
@@ -263,8 +264,9 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert picked(s) == "model-7" && s.view.menu.kind == 0
         press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("model").child("value").child("model").child("effort").child("open").child("action") })
-        press_on(mut s, mut scene, mut sh, .Key { key: .Down })
-        press_on(mut s, mut scene, mut sh, .Key { key: .Down })
+        // Typing in the effort menu must narrow the list, not silently pick Default.
+        press_on(mut s, mut scene, mut sh, .Commit { text: "HIGH" })
+        assert offered(s) == ["high"]
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert picked(s) == "model-7#high"
         for out in [true, false] {

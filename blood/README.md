@@ -36,14 +36,15 @@ boards from the three-slot preview retain their saved content.
 
 **Chat** is a conversation with a project's lead, who answers your questions and
 proposes tasks for the rest of the team. Your team gets a member called **Lead** by
-itself, on an agent CLI that is installed. Change it in **Team**, or choose
+itself, on an agent CLI that is installed, with a second one as its backup if there is one. Change it in **Team**, or choose
 another member or nobody under **Project settings → Project lead**, or with
 `threadlane project lead NAME`. You can also pick another member in the message box.
 Everyone answers with the model and effort set in **Team**. Without a team, pick a CLI, which uses its default model. A message is not a task
 and stays off the board. When there is work to do, the agent proposes tasks. Once
 you approve them, they show up below its answer with their state, and open from there.
 Each agent keeps its own conversation per machine, and does not see what another one
-said. The **+** in the message box archives the conversation with the chosen agent and
+said. After 40 answers, or sooner when they are long, the agent goes on in a new session
+that gets the latest messages. The chat you see stays the same. The **+** in the message box archives the conversation with the chosen agent and
 starts a new one. The page follows new messages until you scroll up. Older local
 messages stay visible and are never sent automatically.
 You can send more while an answer is being written. Those messages wait, go in
@@ -317,8 +318,14 @@ can give each task to the member that fits. The plan you approve names them.
 
 A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
 over at once in the same worktree, with the same instructions and its own default
-model. You approved the run already, so it does not ask again. A follow-up waits for the
-limit instead, because only its own CLI knows the conversation.
+model. You approved the run already, so it does not ask again. A follow-up on a task waits
+for the limit instead, because only its own CLI knows the conversation.
+
+Chat goes on with the backup too. It gets the latest messages, the project's notes and the
+board, and answers in the same chat until the limit resets. Then the member's own CLI has
+it again. If a member without a backup reaches a limit, choose one in **Team**, and the
+waiting message goes to it at once. Antigravity asks before it takes over a chat, because
+it has no read-only switch.
 
 A member can have a limit on how many runs it has at once. The next ones wait.
 
@@ -355,9 +362,16 @@ Each project's **Approvals** tab offers four modes.
   In Chat, the project's lead likewise starts up to 12 tasks when it answers
   a message you wrote, and reports once when they have ended. **Stop all** below its
   answer stops them and their reviews without a report. Mixed plans and later
-  proposals still go to Inbox. Eligible tasks that
-  finish with changes get a separate read-only review. Sending findings
-  back is manual. Delegated runs use quota and have no automatic retry
+  proposals still go to Inbox.
+  The lead also hears when one of these tasks fails, asks something or gets review
+  findings. It can answer an agent from your message, the notes or the code, and
+  send work back up to two times for each message of yours. What it says to them is in Chat.
+  It also hears once when a task has waited 45 minutes without being able to start, or its
+  agent has shown nothing new for that long. No model runs to find that out.
+  A question that it leaves alone waits in Inbox. Tasks you start yourself do not
+  wake it. Eligible tasks that
+  finish with changes get a separate read-only review. For goals and tasks of
+  your own, sending findings back is manual. Delegated runs use quota and have no automatic retry
   or backup CLI.
 
 In **Approvals → Automatic work in this project**, each feature can be

@@ -536,6 +536,14 @@ test "gallery renders Chat to THREADLANE_GALLERY" {
         on(mut own, .Go(.Chat), mut cmds)
         shot(mut own, dir, "chat-lead", 1240.0, 760.0)
         shot(mut own, dir, "chat-lead-small", 860.0, 560.0)
+        let news = own.clone()
+        let _ = news.projects[0].runs.pop()?
+        let _ = news.projects[0].runs.pop()?
+        let _ = news.live.pop()?
+        let _ = news.live.pop()?
+        news.projects[0].runs.push(Run { id: 45, at: 1000000 - 60, task: 6, agent: "Claude", role: LEAD, node: "Local", status: DONE, session: "c", auto: true, prompt: "${NEWS}T-9 asks something, the review of T-8 found something.\n\n## T-9", output: "Both could be settled from what you wrote. The page shows what is left out of five, and the wait has to stay under 5 minutes after the last failure too.\n\nAnswered T-9:\n> Show \"2 of 5 left\". The person asked for five attempts and for what is left.\n\nSent T-8 back to Engineer (Codex):\n> queue.ts:41 doubles the wait once more after the cap. Apply the cap last and test it." })
+        on(mut news, .Go(.Chat), mut cmds)
+        shot(mut news, dir, "chat-news", 1240.0, 760.0)
         let rules = own.clone()
         rules.projects[0].mode = 3
         on(mut rules, .Go(.Approvals), mut cmds)
