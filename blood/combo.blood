@@ -311,3 +311,32 @@ test "every card of the graph can be clicked" {
         }
     }
 }
+
+test "one click quotes one changed line and Shift extends it" {
+    provide { ui.WindowHost } {
+        let s = State { page: 2, task: .Some(0) }
+        s.projects[0] = Project { directory: "/code/web", tasks: ["a"], ids: [1] }
+        s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", session: "s", changes: "diff --git a/x b/x\n@@ -1,1 +1,3 @@\n a\n+b\n+c" }]
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Review(0, 0), mut cmds)
+        press_on(mut s, mut scene, mut sh, .Down { x: 800.0, y: 390.0 })
+        press_on(mut s, mut scene, mut sh, .Up { x: 800.0, y: 390.0 })
+        assert s.review.marked.len() == 1
+        on(mut s, .Mark(3, true), mut cmds)
+        assert s.review.marked.len() == 3
+        // VoiceOver activates the row itself, and gets the same as a click.
+        let nodes: Vec<ui.engine.A11yNode> = []
+        let gone: Vec<u64> = []
+        let bytes: Vec<u8> = []
+        let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+        let text = bytes.view_of()
+        for n in nodes {
+            let label = std.bytes.to_str(text[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+            if n.role == 7u8 && label == "Added: c" { press_on(mut s, mut scene, mut sh, .Activate { id: ui.Id { bits: n.id } }) }
+        }
+        assert s.review.marked == [1, 2]
+    }
+}

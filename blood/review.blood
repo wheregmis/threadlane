@@ -247,16 +247,31 @@ priv fn diff_row(mut v: ui.View<Msg>, n: u64, r: Row, marked: bool) {
         .Note => (MUTED, ui.Color.clear())
         .Same => (MUTED, ui.Color.clear())
     }
-    let st = v.style(ui.Style { bg: .Some(if marked { wash(v, BG, BLUE, 0.30) } else { fill }), hover_bg: .Some(if marked { wash(v, BG, BLUE, 0.36) } else { wash(v, BG, BLUE, 0.16) }), pad: ui.Insets.xy(0.0, 1.0) })
-    v.row("row$n", ui.Box { style: st }) { mut v =>
-        let quiet = v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, align: .Right }, color: .Some(rgb(v, if marked { INK } else { DIM })) })
-        v.text_box("no", if r.no == 0 { " " } else { "${r.no}" }, .Fixed(44.0), .Hug, quiet)
-        let mono = face(mut v, 12.0, ui.FACE_MONO, ink)
-        v.text_box("sign", match r.side { .Added => "+", .Removed => "−", _ => " " }, .Fixed(22.0), .Hug, v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, align: .Center }, color: .Some(rgb(v, ink)) }))
-        para(mut v, "text", if r.text.is_empty() { " " } else { r.text.replace("\t", "    ") }, mono)
+    let edge = ui.Insets.xy(0.0, 1.0)
+    let st = v.style(ui.Style { bg: .Some(if marked { wash(v, BG, BLUE, 0.30) } else { fill }), hover_bg: .Some(if marked { wash(v, BG, BLUE, 0.36) } else { wash(v, BG, BLUE, 0.16) }), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+    if r.side == .Note {
+        v.row("row$n", ui.Box { style: v.style(ui.Style { pad: edge }) }) { mut v => diff_line(mut v, r, marked, ink) }
+        return
     }
-    if r.side == .Note { return }
-    v.on_input { move e => match e.kind { .Down { button, clicks: _ } => if button is .Left { .Send(.Mark(n, e.mods.shift)) } else { .Pass }, _ => .Pass } }
+    v.stack("row$n", ui.Box {}) { mut v =>
+        let said = match r.side { .Added => "Added: ${r.text}", .Removed => "Removed: ${r.text}", .Hunk => "Whole part ${r.text}", _ => "Line: ${r.text}" }
+        v.button_box("action", said, .Fill, .Fill, st, .Mark(n, false))
+        v.describe(if marked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        // VoiceOver presses the button. The mouse comes through here, because only this knows about Shift.
+        v.on_input { move e => match e.kind { .Down { button, clicks: _ } => if button is .Left { .Send(.Mark(n, e.mods.shift)) } else { .Pass }, _ => .Pass } }
+        v.row("face", ui.Box { style: v.style(ui.Style { pad: edge }) }) { mut v =>
+            v.decorative()
+            diff_line(mut v, r, marked, ink)
+        }
+    }
+}
+
+priv fn diff_line(mut v: ui.View<Msg>, r: Row, marked: bool, ink: u32) {
+    let quiet = v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, align: .Right }, color: .Some(rgb(v, if marked { INK } else { DIM })) })
+    v.text_box("no", if r.no == 0 { " " } else { "${r.no}" }, .Fixed(44.0), .Hug, quiet)
+    let mono = face(mut v, 12.0, ui.FACE_MONO, ink)
+    v.text_box("sign", match r.side { .Added => "+", .Removed => "−", _ => " " }, .Fixed(22.0), .Hug, v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, align: .Center }, color: .Some(rgb(v, ink)) }))
+    para(mut v, "text", if r.text.is_empty() { " " } else { r.text.replace("\t", "    ") }, mono)
 }
 
 /// What the next reply quotes, with a way to drop it.
