@@ -220,7 +220,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                     let (name, note, free) = all[n]
                     if n > 0 { rule(mut v, "line$n") }
                     option(mut v, "effect$n", name, note) { mut v =>
-                        v.row("answer", ui.Box { w: .Fixed(92.0), align: .Center, gap: 6.0 }) { mut v =>
+                        v.row("answer", ui.Box { w: .Fixed(116.0), align: .Center, gap: 6.0 }) { mut v =>
                             icon(mut v, "icon", if free { "checkmark.circle.fill" } else { "questionmark.circle.fill" }, 12.0, if free { GREEN } else { AMBER })
                             v.text("words", if paused && (n == 0 || n == 2 || n == 3) { "Paused" } else if free { "May proceed" } else { "Asks you" }, face(mut v, 13.0, ui.FACE_MEDIUM, SOFT))
                         }
