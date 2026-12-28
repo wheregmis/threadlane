@@ -106,6 +106,13 @@ fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.
     set_after(mut db, p.ids[k], kept)?
 }
 
+fn own_process(verb: str, arg: str) -> bool needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command([exe.clone(), verb.clone()])
+    if !arg.is_empty() { std.sys.arg(mut cmd, arg) }
+    detached(cmd)
+}
+
 /// Apply the messages that change shared work. Everything else only moves around the window.
 fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
@@ -136,16 +143,33 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
             if page == USAGE {
                 show_usage(mut s)
-                let exe = std.sys.Process.self_path() ?? return
-                let _ = detached(std.sys.argv_command([exe.clone(), "--limits"]))
+                let _ = own_process("--limits", "")
             }
-            if page == SETTINGS { s.login = at_login(); s.quiet_text = hours_text(s.settings) }
+            if page == SETTINGS {
+                s.login = at_login()
+                s.quiet_text = hours_text(s.settings)
+                s.setups = stored_setups(s.home)
+                show_setup(mut s)
+                show_clis(mut s)
+                s.catalog = stored_models(s.home)
+                let _ = own_process("--clis", "")
+            }
         }
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
         .Period(n) => { s.period = n; show_usage(mut s) }
         .Option(name, value) => set_option(mut db, name, value)?
+        .UpdateCli(a) => {
+            if in_use(s, a) { s.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
+            if own_process("--update-cli", AGENTS[a]) { s.renewal = Renewal { agent: AGENTS[a] }; let _ = save_projects("${s.home}/cli-update.json", std.json.encode(s.renewal)) }
+        }
+        .SignIn(a) => { if own_process("--sign-in", AGENTS[a]) { s.notice = "${AGENTS[a]} opens your browser. Sign in there." } }
+        .SaveCli => {
+            s.notice = save_setup(s.home, s.agent, Setup { path: s.cli_path.trim(), folder: s.cli_folder.trim() })
+            s.setups = stored_setups(s.home)
+            if s.notice.is_empty() { let _ = own_process("--clis", "") }
+        }
         .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
         .SaveQuiet => {
             let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }
@@ -370,6 +394,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     // The Finder and install.sh's Linux launcher start the app in the root folder, which is nobody's project.
     if cwd == "/" {
         adopt_path()
+        adopt_setups(false)
         if !s.projects.is_empty() { cwd = s.projects[s.projects.len() - 1].directory.clone() }
         else {
             let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
@@ -426,6 +451,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
                 if state.page == 4 { update_machines(mut state) }
                 state.copies = stored_copies(state.home)
+                if state.page == SETTINGS { show_clis(mut state) }
                 if state.upgrading {
                     let found = stored_update(state.home)
                     if found.checked { state.upgrade = move found; state.upgrading = false }

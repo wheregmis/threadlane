@@ -143,9 +143,11 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut plan, dir, "graph", 1240.0, 760.0)
         shot(mut plan, dir, "graph-small", 860.0, 560.0)
         let keys = sample()
+        keys.clis = [Cli { version: "0.167.0", latest: "0.180.0", signed: "yes" }, Cli { version: "2.1.358", latest: "2.1.358", signed: "no" }, Cli { version: "2.4.1", latest: "2.6.7" }, Cli {}]
         navigate(mut keys, SETTINGS)
         shot(mut keys, dir, "settings", 1240.0, 760.0)
         shot(mut keys, dir, "settings-small", 860.0, 560.0)
+        shot(mut keys, dir, "settings-tall", 1240.0, 1300.0)
         keys.live.push(Live { project: 0, index: 1, dir: "", request: "p", question: "Open a draft pull request from threadlane-blood/T-1-x?" })
         navigate(mut keys, 0)
         shot(mut keys, dir, "inbox-two", 1240.0, 760.0)

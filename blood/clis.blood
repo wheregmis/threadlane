@@ -1,0 +1,217 @@
+namespace threadlane
+
+// The agent CLIs on this computer: their versions and updates, and what Threadlane starts them with.
+
+/// What the person set for a CLI, in a file, because every process reads it when it starts.
+@derive(std.Json) struct Setup {
+    // A folder to look in for the program first.
+    @std.Json(omit_empty) path: str = ""
+    // A folder for its settings and sign-in, apart from the ones the person uses.
+    @std.Json(omit_empty) folder: str = ""
+}
+
+@derive(std.Json) struct Cli {
+    @std.Json(omit_empty) version: str = ""
+    @std.Json(omit_empty) latest: str = ""
+    // "yes", "no" or empty when the CLI does not say.
+    @std.Json(omit_empty) signed: str = ""
+}
+
+/// How the last update went. `agent` is a name while it runs.
+@derive(std.Json) struct Renewal { @std.Json(omit_empty) agent: str = "", @std.Json(omit_empty) words: str = "" }
+
+const PACKAGES: [str; 4] = ["@openai/codex", "@anthropic-ai/claude-code", "@opencode/cli", ""]
+const FOLDER_VARS: [str; 4] = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "", ""]
+
+fn stored_setups(home: str) -> Vec<Setup> needs { std.sys.Fs } {
+    let all = std.json.decode<Vec<Setup>>(std.sys.Fs.read_text("$home/cli-setup.json") ?? "[]") ?? []
+    while all.len() < AGENTS.len() { all.push(Setup {}) }
+    move all
+}
+
+/// Apply it to this process and what it starts. The hub and the window leave the folders out, because their workers
+/// read them again and would otherwise inherit an old one.
+fn adopt_setups(folders: bool) needs { std.sys.Fs, std.sys.Env, Setenv } {
+    let home = base_dir()
+    if home.is_empty() { return }
+    let all = stored_setups(home)
+    for a in 0..AGENTS.len() {
+        let path = std.os.env("PATH") ?? ""
+        if !all[a].path.is_empty() && !path.starts_with("${all[a].path}:") { set_env("PATH", "${all[a].path}:$path") }
+        if folders && !all[a].folder.is_empty() && !FOLDER_VARS[a].is_empty() { set_env(FOLDER_VARS[a], all[a].folder) }
+    }
+}
+
+priv fn set_env(name: str, text: str) needs { Setenv } {
+    provide { std.mem.Arena } {
+        let key = std.ffi.CStr.from_str(name) ?? return
+        let value = std.ffi.CStr.from_str(text) ?? return
+        let _ = Setenv.set(key, value, 1i32)
+    }
+}
+
+/// Store where a CLI is, or an own folder for its sign-in. Returns what is wrong.
+fn save_setup(home: str, a: u64, next: Setup) -> str needs { std.sys.Fs } {
+    for dir in [next.path.clone(), next.folder.clone()] { if !dir.is_empty() && (!dir.starts_with("/") || dir.contains(":") || dir.contains("\n")) { return "Write a whole path, such as /opt/tools/bin." } }
+    if !next.path.is_empty() && !(std.sys.Fs.exists("${next.path}/${BINS[a]}") ?? false) { return "There is no ${BINS[a]} in ${next.path}." }
+    if !next.folder.is_empty() {
+        if FOLDER_VARS[a].is_empty() { return "${AGENTS[a]} cannot use another folder for its sign-in." }
+        if !(std.sys.Fs.exists(next.folder) ?? false) { std.sys.Fs.make_dir_all(next.folder) ?? return "Cannot create ${next.folder}." }
+    }
+    let all = stored_setups(home)
+    all[a] = Setup { path: next.path.clone(), folder: next.folder.clone() }
+    if save_projects("$home/cli-setup.json", std.json.encode(all)) { "" } else { "Could not save this setting." }
+}
+
+/// The version in text such as `codex-cli 0.167.0`.
+fn version_in(text: str) -> str {
+    for word in text.trim().replace("\n", " ").split(" ") {
+        let bare = if word.starts_with("v") { word[1..word.len()].clone() } else { word.clone() }
+        if !version_parts(bare).is_empty() { return move bare }
+    }
+    ""
+}
+
+priv fn ask_cli(args: Vec<str>, seconds: u64) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    // Not in a project, whose settings could change what a CLI does.
+    std.sys.in_dir(mut cmd, "/")
+    std.sys.timeout(mut cmd, seconds * 1000000000)
+    execute(cmd)
+}
+
+/// Look at every CLI. Slow, so it runs in a process of its own.
+fn check_clis() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let installed = installed_agents()
+    let all: Vec<Cli> = []
+    for a in 0..AGENTS.len() {
+        let c = Cli {}
+        if installed.contains(AGENTS[a]) {
+            c.version = version_in(ask_cli([BINS[a], "--version"], 20).output)
+            if !PACKAGES[a].is_empty() {
+                let raw = ask_cli(["/usr/bin/curl", "--fail", "--silent", "--proto", "=https", "--max-time", "10", "https://registry.npmjs.org/${PACKAGES[a]}/latest"], 12).output
+                let bytes = std.bytes.of_str(raw)
+                c.latest = version_in(value(std.json.Cursor.new(bytes.view_of()), "version"))
+            }
+            c.signed = match a {
+                0 => if ask_cli(["codex", "login", "status"], 20).status == "Done" { "yes" } else { "no" }
+                1 => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
+                _ => ""
+            }
+        }
+        all.push(move c)
+    }
+    if save_projects("$home/clis.json", std.json.encode(all)) { 0u8 } else { 2u8 }
+}
+
+fn stored_clis(home: str) -> Vec<Cli> needs { std.sys.Fs } {
+    let all = std.json.decode<Vec<Cli>>(std.sys.Fs.read_text("$home/clis.json") ?? "[]") ?? []
+    while all.len() < AGENTS.len() { all.push(Cli {}) }
+    move all
+}
+
+fn stored_renewal(home: str) -> Renewal needs { std.sys.Fs } { std.json.decode<Renewal>(std.sys.Fs.read_text("$home/cli-update.json") ?? "{}") ?? Renewal {} }
+
+/// Let a CLI update itself, the way it was installed. Returns how that went.
+fn update_cli(home: str, a: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    let _ = save_projects("$home/cli-update.json", std.json.encode(Renewal { agent: AGENTS[a] }))
+    let before = version_in(ask_cli([BINS[a], "--version"], 20).output)
+    let done = ask_cli([BINS[a], if a == 2 { "upgrade" } else { "update" }], 600)
+    let after = version_in(ask_cli([BINS[a], "--version"], 20).output)
+    let words = if done.status != "Done" { "${AGENTS[a]} could not update: ${last_line(done.output)}" }
+        else if newer(after, before) { "${AGENTS[a]} is now version $after." }
+        else { "${AGENTS[a]} still has version $after. If a newer one is out, update it the way you installed it." }
+    let _ = own_process("--clis", "")
+    let _ = save_projects("$home/cli-update.json", std.json.encode(Renewal { words: words.clone() }))
+    move words
+}
+
+/// Whether a run on this computer uses the CLI, so that an update could pull it away.
+fn in_use(s: State, a: u64) -> bool {
+    for job in s.live {
+        let r = s.projects[job.project].runs[job.index]
+        if r.agent == AGENTS[a] && r.node == "Local" && !job.dir.is_empty() && !r.publish { return true }
+    }
+    false
+}
+
+/// Start the CLI's own sign-in, which opens a browser. Threadlane sees nothing of it.
+fn sign_in(a: u64) -> bool needs { std.sys.Process } { ask_cli(if a == 0 { ["codex", "login"] } else { ["claude", "auth", "login"] }, 600).status == "Done" }
+
+fn cli_words(c: Cli) -> str {
+    if c.version.is_empty() { return "Not found on this computer" }
+    let sign = match c.signed { "yes" => ", signed in", "no" => ", not signed in", _ => "" }
+    if newer(c.latest, c.version) { "Version ${c.version}$sign. ${c.latest} is out" } else { "Version ${c.version}$sign${if c.latest.is_empty() { "" } else { ", the newest" }}" }
+}
+
+fn show_clis(mut s: State) needs { std.sys.Fs } {
+    s.clis = stored_clis(s.home)
+    s.renewal = stored_renewal(s.home)
+}
+
+/// Fill the fields of the card with what is set for the chosen CLI.
+fn show_setup(mut s: State) {
+    if s.agent >= s.setups.len() { return }
+    s.cli_path = s.setups[s.agent].path.clone()
+    s.cli_folder = s.setups[s.agent].folder.clone()
+}
+
+/// The card on the Settings page.
+fn cli_card(s: State, mut v: ui.View<Msg>) {
+    if s.clis.len() < AGENTS.len() { return }
+    let box = framed(mut v, 14.0)
+    v.col("clis", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        let title = strong(mut v)
+        let quiet = muted(mut v)
+        v.text("name", "Agent CLIs on this computer", title)
+        for a in 0..AGENTS.len() {
+            v.row("cli$a", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
+                let ink = body(mut v)
+                v.text_box("name", AGENTS[a], .Fixed(90.0), .Hug, ink)
+                v.text_box("version", if s.renewal.agent == AGENTS[a] { "Updating…" } else { cli_words(s.clis[a]) }, .Fill, .Hug, quiet)
+                if s.clis[a].signed == "no" { button(mut v, "sign", "", "Sign in to ${AGENTS[a]}", .Secondary, .SignIn(a)) }
+                if s.renewal.agent.is_empty() && !s.clis[a].version.is_empty() && (s.clis[a].latest.is_empty() || newer(s.clis[a].latest, s.clis[a].version)) { button(mut v, "update", "", "Update ${AGENTS[a]}", .Secondary, .UpdateCli(a)) }
+            }
+        }
+        if !s.renewal.words.is_empty() { para(mut v, "went", s.renewal.words, quiet) }
+        rule(mut v, "rule")
+        v.row("agents", ui.Box { gap: 2.0, align: .Center }) { mut v => for a in 0..AGENTS.len() { pill(mut v, AGENTS[a], s.agent == a, .Agent(a)) } }
+        let usual = option_of(s, "model:${AGENTS[s.agent]}")
+        v.row("model", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("about", if usual.is_empty() { "New runs use the model from ${AGENTS[s.agent]}'s own settings." } else { "New runs use $usual unless you pick another model." }, .Fill, .Hug, quiet)
+            model_menu(s, mut v)
+            if picked(s) != usual { button(mut v, "usual", "", "Use by default", .Secondary, .Option("model:${AGENTS[s.agent]}", picked(s))) }
+        }
+        v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("about", "Folder with ${BINS[s.agent]}", .Fixed(180.0), .Hug, quiet)
+            entry(mut v, "path", "Found by itself", s.cli_path) { move text => .CliPath(move text) }
+            v.on_key(.Enter, ui.Mods {}, .SaveCli)
+        }
+        if !FOLDER_VARS[s.agent].is_empty() {
+            v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("about", "Own settings and sign-in in", .Fixed(180.0), .Hug, quiet)
+                entry(mut v, "folder", "The same as in your terminal", s.cli_folder) { move text => .CliFolder(move text) }
+                v.on_key(.Enter, ui.Mods {}, .SaveCli)
+            }
+        }
+        v.row("foot", ui.Box { align: .Center }) { mut v =>
+            v.text_box("about", "Changes count from the next run. A follow-up needs the sign-in folder its session began in.", .Fill, .Hug, quiet)
+            button(mut v, "save", "", "Save folders", .Secondary, .SaveCli)
+        }
+    }
+}
+
+test "versions are read, and a CLI updates only when something newer came" {
+    assert version_in("codex-cli 0.167.0\n") == "0.167.0" && version_in("2.1.358 (Claude Code)") == "2.1.358" && version_in("opencode v2.4.1") == "2.4.1" && version_in("none").is_empty()
+    assert cli_words(Cli { version: "1.2.3", latest: "1.3.0", signed: "no" }) == "Version 1.2.3, not signed in. 1.3.0 is out" && cli_words(Cli { version: "1.2.3", latest: "1.2.3" }) == "Version 1.2.3, the newest"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tools") ?? {}
+        assert save_setup("/tools", 0, Setup { path: "tools" }).starts_with("Write") && save_setup("/tools", 0, Setup { path: "/tools" }).starts_with("There is no codex")
+        assert save_projects("/tools/codex", "x") && save_setup("/tools", 0, Setup { path: "/tools", folder: "/own" }).is_empty()
+        assert stored_setups("/tools")[0].folder == "/own" && stored_setups("/tools")[1].path.is_empty() && !save_setup("/tools", 3, Setup { folder: "/own" }).is_empty()
+    }
+}

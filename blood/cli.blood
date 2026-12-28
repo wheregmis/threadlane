@@ -49,6 +49,10 @@ const HELP: str = "Threadlane
   threadlane machines pause | resume NAME    Start nothing new on a machine, or go on. This computer is Local
   threadlane machines slots NAME N           Choose how many agents a machine runs at once
   threadlane machines home NAME | any        Run this project's work on one machine
+  threadlane clis [update AGENT]             Show the agent CLIs' versions, or update one
+  threadlane clis model AGENT MODEL | none   Use a model for every new run that names none
+  threadlane clis path AGENT DIR | none      Look for a CLI in this folder first
+  threadlane clis folder AGENT DIR | none    Give Codex or Claude its own settings and sign-in here
   threadlane hours N                         Choose how long an agent may take, 1 to 24
   threadlane awake on | off                  Keep this Mac awake while agents work
   threadlane status                          Show the hub and everything in progress
@@ -130,7 +134,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -494,6 +498,41 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
         }
         if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
+        return 0u8
+    }
+    if verb == "clis" {
+        if n == 1 {
+            let _ = own_process("--clis", "")
+            // The answers come from other programs and the network. Show what is known when they take too long.
+            let before = stamp("${s.home}/clis.json")
+            for _ in 0..40u64 { if stamp("${s.home}/clis.json") == before { std.sys.Clock.sleep(std.time.millis(250)) } }
+            let all = stored_clis(s.home)
+            let setups = stored_setups(s.home)
+            for a in 0..AGENTS.len() {
+                let model = option_of(s, "model:${AGENTS[a]}")
+                say("${AGENTS[a]}  ${cli_words(all[a])}${if model.is_empty() { "" } else { "  model $model" }}${if setups[a].path.is_empty() { "" } else { "  from ${setups[a].path}" }}${if setups[a].folder.is_empty() { "" } else { "  own folder ${setups[a].folder}" }}")
+            }
+            return 0u8
+        }
+        let a = if n > 2 { agent_index(args[2]) } else { AGENTS.len() }
+        if a >= AGENTS.len() { return problem(usage) }
+        if n == 3 && args[1] == "update" {
+            if in_use(s, a) { return problem("Wait until ${AGENTS[a]}'s runs on this computer end, then update it.") }
+            say(update_cli(s.home, a))
+            return 0u8
+        }
+        if n != 4 { return problem(usage) }
+        let to = if args[3] == "none" { "" } else { args[3].clone() }
+        let old = stored_setups(s.home)
+        let wrong = match args[1] {
+            "path" => save_setup(s.home, a, Setup { path: to.clone(), folder: old[a].folder.clone() })
+            "folder" => save_setup(s.home, a, Setup { path: old[a].path.clone(), folder: to.clone() })
+            "model" => model_problem(a, to)
+            _ => usage.clone()
+        }
+        if !wrong.is_empty() { return problem(wrong) }
+        if args[1] == "model" { set_option(mut db, "model:${AGENTS[a]}", to)? }
+        say("Done.")
         return 0u8
     }
     if verb == "hours" {

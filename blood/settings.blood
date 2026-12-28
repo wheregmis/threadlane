@@ -92,6 +92,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
         option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
             v.row("hours", ui.Box { gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
         }
+        cli_card(s, mut v)
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
             if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
         }

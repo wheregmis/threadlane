@@ -108,7 +108,8 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
         press(mut v, "open", "${if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from)) { mut v =>
             icon(mut v, "icon", if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED)
             let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if now.is_empty() { MUTED } else { INK })
-            v.text("label", short_label(if kind == EFFORT && !now.is_empty() { "$now effort" } else { row_label(kind, now) }, 26), ink)
+            let usual = if kind == MODEL && picked(s).is_empty() { option_of(s, "model:${AGENTS[s.agent]}") } else { "" }
+            v.text("label", short_label(if kind == EFFORT && !now.is_empty() { "$now effort" } else if !usual.is_empty() { "Default, $usual" } else { row_label(kind, now) }, 26), ink)
             if wide { push(mut v) }
             icon(mut v, "arrow", "chevron.up.chevron.down", 9.0, FAINT)
         }

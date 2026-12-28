@@ -130,6 +130,30 @@ lead's plan use the lead's model when they use the same agent. The list comes fr
 the CLIs on this computer. For another machine you can type any name. The window
 forgets your pick when it closes.
 
+## Set up the agent CLIs
+
+**Settings** lists the agent CLIs on this computer with their version, whether you are
+signed in, and a newer version if npm's registry has one. **Update** runs the CLI's own
+update command, and waits until no run here uses it. **Sign in** starts the CLI's own
+sign-in in your browser. Threadlane never sees your password.
+
+For each CLI you can also choose:
+
+- a default model for new runs that name none,
+- the folder its program is in, if Threadlane finds the wrong one or none,
+- for Codex and Claude, a folder of its own for settings and sign-in. Use this to run
+  agents with another account than your terminal. A follow-up needs the folder that its
+  session began in.
+
+In the terminal:
+
+```sh
+threadlane clis
+threadlane clis update codex
+threadlane clis model claude opus#high
+threadlane clis folder codex ~/.codex-work
+```
+
 ## When an agent hits a limit or an outage
 
 A run that reaches a usage limit keeps its place and continues when the limit
@@ -166,6 +190,8 @@ A member can have a backup CLI. When a new run reaches a usage limit, the backup
 over at once in the same worktree, with the same instructions and its own default
 model. You approved the run already, so it does not ask again. A follow-up waits for the
 limit instead, because only its own CLI knows the conversation.
+
+A member can have a limit on how many runs it has at once. The next ones wait.
 
 The team is the same for every project. In the terminal:
 
