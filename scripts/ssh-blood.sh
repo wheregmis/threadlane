@@ -2,7 +2,8 @@
 # Run on an isolated Linux runner. Only the temporary key can start this relay.
 set -euo pipefail
 cd "$(dirname "$0")/../blood"
-root=$(mktemp -d)
+# StrictModes checks each parent of the authorized key up to the login home.
+root=$(mktemp -d "$HOME/.threadlane-ssh.XXXXXXXX")
 trap 'if [[ -n ${server:-} ]]; then kill "$server" 2>/dev/null || true; fi; rm -rf "$root"' EXIT
 for name in host client; do
   ssh-keygen -q -t ed25519 -N '' -f "$root/$name"
