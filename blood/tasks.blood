@@ -34,7 +34,7 @@ fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str nee
 /// Give a run that no machine has started to another agent. The person's rules decide again whether it asks.
 fn assign(mut db: bsqlite.Database, team: Vec<Member>, p: Project, run: Run, to: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let node = if to.node.is_empty() { run.node.clone() } else { to.node.clone() }
-    run_sql(mut db, "UPDATE runs SET agent = ?, role = ?, model = ?, node = ?, approved = ?, waiting = '', due = 0, tries = 0, delegated = '' WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
+    run_sql(mut db, "UPDATE runs SET agent = ?, role = ?, model = ?, node = ?, approved = ?, waiting = '', due = 0, tries = 0, delegated = CASE WHEN delegated = 'work' THEN '' ELSE delegated END WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
         [txt(to.agent), txt(to.role), txt(to.model), txt(node), num(if run.approved && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 1
 }
 
@@ -64,6 +64,8 @@ fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> st
         if gone == DELETED {
             let _ = run_sql(mut tx, "UPDATE tasks SET title = '' WHERE id = ?", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
+            let _ = run_sql(mut tx, "DELETE FROM guesses WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
+            let _ = run_sql(mut tx, "DELETE FROM flags WHERE task = ?", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM pulls WHERE task = ?", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM images WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
             let _ = run_sql(mut tx, "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '' WHERE task = ?", [num(id)])?
@@ -121,7 +123,7 @@ fn copies_words(c: Copies) -> str {
 
 /// Look at the copies, and remove those of archived tasks (`archived`) or of every task that is not running (`idle`).
 /// The branch stays, so a later run makes the copy again. Only files that Git ignores are lost.
-fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let s = State { projects: [], home: home.clone() }
     let _ = sync(mut db, mut s)?
     let c = Copies { checked: true }

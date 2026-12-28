@@ -87,12 +87,12 @@ fn secret_name(name: str, agent: u64) -> bool {
 }
 
 /// Arguments for `env`: which variables go, and what tools need to use the proxy and the cache.
-priv fn agent_env(agent: u64, port: u64, cache: str) -> Vec<str> needs { std.sys.Env } {
+priv fn agent_env(agent: u64, port: u64, cache: str, delegated: bool) -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = ["/usr/bin/env"]
     for raw in std.os.environ_bytes() {
         let pair = std.text.from_utf8_lossy(raw.view_of())
         let name = pair[0..pair.find("=") ?? pair.len()].clone()
-        if secret_name(name, agent) { args.push("-u"); args.push(name) }
+        if secret_name(name, agent) || (delegated && (name == "GITHUB_TOKEN" || name.starts_with("AWS_") || (name.ends_with("_API_KEY") && name != "ANTHROPIC_API_KEY" && name != "OPENAI_API_KEY"))) { args.push("-u"); args.push(name) }
     }
     if port > 0 {
         for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] { args.push("$name=http://127.0.0.1:$port") }
@@ -102,7 +102,8 @@ priv fn agent_env(agent: u64, port: u64, cache: str) -> Vec<str> needs { std.sys
     for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
     // The person's own file can hold a token, so it is closed.
     args.push("npm_config_userconfig=$cache/npmrc")
-    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other") }
+    // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
+    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other"); args.push("CLAUDE_CODE_ENABLE_TASKS=0") }
     move args
 }
 
@@ -162,7 +163,7 @@ fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 /// `also` has copies of other repositories. If the run may only read (`edit` is false), `root` and `also` are the person's own folders.
-fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true, delegated: bool = false) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let home = std.os.env("HOME") ?? "/"
     let job = real_path(dir)
@@ -213,7 +214,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         for path in hooked { closed.push(path.clone()) }
         // The password of OpenCode's background service, which could run something outside.
         for path in ["$state/opencode", "$config/opencode/service.json"] { shut.push(path.clone()) }
-        return confined(cmd, job, agent_env(agent, port, cache), [open, shut, read, write, closed], port, door)
+        return confined(cmd, job, agent_env(agent, port, cache, delegated), [open, shut, read, write, closed], port, door)
     }
     let safe = std.sys.argv_command([SANDBOX.clone()])
     let services = ""
@@ -251,7 +252,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     }
     for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
     let tools = if agent == CLAUDE { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
-    for a in agent_env(agent, port, cache) { std.sys.arg(mut safe, a) }
+    for a in agent_env(agent, port, cache, delegated) { std.sys.arg(mut safe, a) }
     if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
     for a in ["THREADLANE_PROXY=$port"] { std.sys.arg(mut safe, a) }
     std.sys.arg(mut safe, cmd.program)

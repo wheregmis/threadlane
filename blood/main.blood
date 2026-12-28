@@ -24,6 +24,10 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--hub" { return hub() }
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
+        if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
+        if args.len() == 2 && args[0] == "--merge" { return run_merge(args[1]) }
+        if args.len() == 1 && args[0] == "--guesses" { return poll_guesses() }
+        if args.len() == 1 && args[0] == "--untils" { return poll_untils() }
         if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
         if args.len() == 2 && args[0] == "--skills" { return save_offer(base_dir(), args[1]) }
         if args.len() == 1 && args[0] == "--clis" { return check_clis() }
@@ -92,7 +96,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     .Inbox => inbox(s, mut v)
                     .Chat => transcript(s, mut v)
                     .Tasks => if s.task is .Some(k) { task_page(s, k, mut v) } else { board(s, mut v) }
-                    .History => history(s.projects[s.project], mut v)
+                    .History => history(s, mut v)
                     .Machines => machines(s, mut v)
                     .Routines => routines(s, mut v)
                     .Team => team_page(s, mut v)
@@ -101,6 +105,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     .Home => home_page(s, mut v)
                     .Settings => settings_page(s, mut v)
                     .Usage => usage_page(s, mut v)
+                    .Pulls => opens_page(s, mut v)
                 } }
             }
         }
@@ -118,12 +123,14 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.text("name", "Threadlane", name)
         }
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
-        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home))
+        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home), "", false, s.fresh)
         nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.adding && !s.view.creating, .Go(.Inbox))
+        nav(mut v, "Pulls", "arrow.triangle.pull", "Pull requests", 0, false, s.view.page == .Pulls && !s.view.adding && !s.view.creating, .Go(.Pulls))
         nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.adding && !s.view.creating, .Go(.Team))
         nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
         nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
         space_list(s, mut v)
+        going_list(s, mut v)
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -153,11 +160,12 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
         let here = s.view.page == .Machines && !s.view.adding && !s.view.creating
         let foot = ui.Style {
-            bg: .Some(rgb(v, if here { PICKED } else { CARD })), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE))
+            bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, CARD) }), hover_bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, HOVER) })
+            border_w: 1.0, border: .Some(rgb(v, LINE))
             radius: 9.0, pad: ui.Insets.xy(10.0, 8.0)
         }
-        press(mut v, "Machines", "Machines", 0u8, ui.Box { align: .Center, gap: 10.0 }, foot, .Go(.Machines)) { mut v =>
-            icon(mut v, "icon", "desktopcomputer", 14.0, MUTED)
+        press(mut v, "Machines", "Machines", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 10.0 }, foot, .Go(.Machines)) { mut v =>
+            icon(mut v, "icon", "desktopcomputer", 14.0, if here { BLOOD } else { MUTED })
             v.col("words", ui.Box { gap: 1.0 }) { mut v =>
                 let name = strong(mut v)
                 let quiet = meta(mut v)
@@ -166,6 +174,61 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+/// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
+fn going(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for turn in 0..3u64 {
+        for n in 0..s.live.len() {
+            let r = s.projects[s.live[n].project].runs[s.live[n].index]
+            let place = if !s.live[n].request.is_empty() { 0u64 } else if r.status == QUEUED { 2 } else { 1 }
+            if place == turn { out.push(n) }
+        }
+    }
+    move out
+}
+
+/// How long something has gone on, as short as a sidebar needs.
+fn lasted(now: i64, since: u64) -> str {
+    if since == 0 || now == 0 { return "" }
+    let gone = now - since.to_i64()
+    if gone < 60 { "now" } else if gone < 3600 { "${gone / 60}m" } else if gone < 86400 { "${gone / 3600}h" } else { "${gone / 86400}d" }
+}
+
+/// Work that needs the person or runs, one click away from every page.
+priv fn going_list(s: State, mut v: ui.View<Msg>) {
+    let all = going(s)
+    if all.is_empty() { return }
+    v.spacer("going gap", .Fixed(1.0), .Fixed(12.0))
+    v.row("going", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0 } }) { mut v =>
+        let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+        v.text("label", "In progress", quiet)
+    }
+    // The projects below keep some room in a low window.
+    let most = if v.height() < 700.0 { 2u64 } else { 6 }
+    for at in 0..all.len() {
+        if at == most { break }
+        let job = s.live[all[at]]
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        let here = s.view.page == .Tasks && s.project == job.project && s.task == .Some(r.task)
+        let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
+        let when = lasted(s.now, r.since)
+        let name = headline(p.tasks[r.task].text, 80)
+        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, .Open(job.project, r.task)) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
+                let (symbol, color) = tone(r.status)
+                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
+            }
+            // What the row's padding, mark, gaps and time leave of its 200 points.
+            let room = 144.0 - (if when.is_empty() { 0.0 } else { v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 9.0 })
+            v.text("title", fitted(mut v, name, ui.Font.sized(13.0, ui.FACE_REGULAR), room), face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
+            push(mut v)
+            if !when.is_empty() { v.text("when", when, meta(mut v)) }
+        }
+    }
+    if all.len() > most { nav(mut v, "going more", "ellipsis", "${all.len() - most} more", 0, false, false, .Go(.Home)) }
 }
 
 fn header(s: State, mut v: ui.View<Msg>) {
@@ -177,6 +240,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             else if s.view.page == .Inbox { ("Inbox", "Agents wait here until you answer.") }
             else if s.view.page == .Home { ("Home", if linked(s) is .Some(x) { "What needs you, runs and finished on ${x.host}." } else { "What needs you, what is running and what finished, in every project." }) }
             else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "How Threadlane looks and starts on this computer." }) }
+            else if s.view.page == .Pulls { ("Pull requests", "The open ones of every project on GitHub.") }
             else if s.view.page == .Usage { ("Usage", "What agents used, in every project.") }
             else if s.view.page == .Team { ("Team", "Agents with a role, for every project.") }
             else { ("Machines", "The selected machine runs the next task.") }
@@ -186,6 +250,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
                 v.describe_heading()
                 v.text("detail", detail, quiet)
             }
+            if s.view.page == .Pulls && !s.view.adding && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
             if s.view.adding || s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
         }
         return
@@ -236,16 +301,18 @@ fn banners(s: State, mut v: ui.View<Msg>) {
     if s.view.save_error { banner(mut v, "error", "exclamationmark.triangle.fill", RED, "Could not save changes to disk.", "", .Refresh) }
     if linked(s) is .Some(x) && !x.trouble.is_empty() { banner(mut v, "lost", "exclamationmark.triangle.fill", AMBER, "${x.trouble} This is the last copy of its board. You can read it, and change it once the connection is back.", "", .Refresh) }
     // The other pages show it themselves, beside what it is about.
-    let quiet = s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
+    let quiet = s.view.page == .Pulls || s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
     if quiet && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.view.page == .Machines { "" } else { "See copies" }, .Go(.Machines)) }
-    if s.view.page == .Inbox || s.view.page == .Home || s.view.page == .Usage || s.view.page == .Settings || s.view.adding || s.view.creating { return }
-    for job in s.live {
-        if job.request.is_empty() { continue }
-        let run = s.projects[job.project].runs[job.index]
-        banner(mut v, "approval", "hand.raised.fill", AMBER, "${run.agent} is waiting for your answer in ${project_name(s.projects[job.project])}.", "Open Inbox", .Go(.Inbox))
-        break
-    }
+}
+
+test "the sidebar puts work that waits before work that runs or is queued" {
+    let s = State {}
+    s.projects[0].tasks = [Task { text: "a" }, Task { text: "b" }, Task { text: "c" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Codex", status: QUEUED }, Run { task: 1, agent: "Codex", status: RUNNING }, Run { task: 2, agent: "Codex", status: WAITING }]
+    s.live = [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "" }, Live { project: 0, index: 2, dir: "", request: "r" }]
+    assert going(s) == [2u64, 1, 0]
+    assert lasted(0, 5).is_empty() && lasted(100, 90) == "now" && lasted(400, 100) == "5m" && lasted(7300, 0).is_empty() && lasted(7300, 50) == "2h"
 }
 
 test "render and navigate the desktop shell" {

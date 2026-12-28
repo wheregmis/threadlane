@@ -57,6 +57,10 @@ const TIMED_OUT: str = "Timed out"
     // What it used, and when its last answer came.
     used: Used = Used {}
     at: u64 = 0
+    // While it is live, when it came into the state it is in.
+    since: u64 = 0
+    // The checklist its agent keeps.
+    @std.Json(omit_empty) todo: Vec<Todo> = []
     // The names of the images that came with the prompt, and on a run that is being added what is in them.
     @std.Json(omit_empty) names: Vec<str> = []
     @std.Json(omit_empty) images: Vec<Paper> = []
@@ -82,6 +86,7 @@ const TIMED_OUT: str = "Timed out"
     // What the turn used, and how full the plan's limits are.
     used: Used = Used {}
     @std.Json(omit_empty) windows: Vec<Window> = []
+    @std.Json(omit_empty) todo: Vec<Todo> = []
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -175,7 +180,7 @@ struct Choice { node: str = "", reason: str = "" }
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
-    if !r.delegated.is_empty() && (r.node != "Local" || r.agent != "Codex") { return Choice { reason: "Delegated work requires local Codex" } }
+    if !r.delegated.is_empty() && !can_delegate(s, s.projects[i], r) { return Choice { reason: "Delegation paused. Check approval limits and worker settings or reassign the task." } }
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
     if s.projects[i].gone_as > 0 { return Choice { reason: "This project is archived" } }
     if s.projects[i].paused { return Choice { reason: "This project is paused" } }
@@ -257,13 +262,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
-            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { r.prompt.clone() } else {
+            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
                 for m in s.team { if !p.off.contains(m.name) && installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
-            let guest = guest_of(s, r.node) > 0
+            let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
             if night { prompt = dream_prompt(mut db, s, p, p.tasks[r.task].id, r.id)? }
             if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
@@ -289,7 +294,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
             }
             // What Threadlane wrote itself says already how the tasks stand.
-            if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
+            if !r.publish && !r.auto && !advisory(r.delegated) { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
             let also = besides(s, p)
@@ -355,6 +360,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
+        save_todo(mut db, r, reply.todo)?
         if r.delegated.is_empty() && postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
@@ -382,8 +388,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
-    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && granted(s, s.projects[i], r.role, job.question)
-    let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start Codex ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
+    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
+    let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
     if !r.stop && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
@@ -392,6 +398,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         }?
         return
     }
+    save_todo(mut db, r, todo_of(std.sys.Fs.read_text("$dir/todo") ?? ""))?
     let shown = std.sys.Fs.read_text("$dir/progress") ?? ""
     if !shown.is_empty() && shown != r.output {
         let _ = run_sql(mut db, "UPDATE runs SET output = ? WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
@@ -430,13 +437,14 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     let _ = sync(mut db, mut s)?
     report_goals(mut db, s)?
+    forward_news(mut db, s)?
     let _ = sync(mut db, mut s)?
     let queue = s.live.clone()
     queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)
     for job in queue {
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
-        if !r.job.is_empty() || (!r.plan.is_empty() && !r.publish) { continue }
+        if !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
         dispatch(mut db, s, job.project, job.index)?
         let _ = sync(mut db, mut s)?
     }
@@ -481,6 +489,8 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let measured = 0i64
     let awake = 0i64
     let tidied = 0i64
+    let asked = 0i64
+    let guessed = 0i64
     let told = ""
     let looked = 0i64
     let mine = false
@@ -526,6 +536,14 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if unix_now() - guessed >= 5 && !to_guess(s).is_empty() {
+            guessed = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--guesses"]))
+        }
+        if waits_outside(s) && unix_now() - asked >= UNTIL_STEP {
+            asked = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--untils"]))
         }
         for node in s.ssh {
             if linked.contains(node) { continue }
@@ -579,7 +597,7 @@ fn discard(dir: str) needs { std.sys.Fs } {
     if !name.starts_with(".job-") { return }
     let entries = std.sys.Fs.list(dir) ?? return
     for entry in entries {
-        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "shelf" { return }
+        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "todo" && entry.name != "shelf" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
 }

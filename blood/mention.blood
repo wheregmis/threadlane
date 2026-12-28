@@ -1,15 +1,15 @@
 namespace threadlane
 
-/// The word after an "@" that is being typed: in which box, where it starts and ends, and the highlighted row.
-@derive(std.Json) struct Mention { box: u8 = 0, start: u64 = 0, end: u64 = 0, word: str = "", at: u64 = 0 }
+/// The word after an "@", or after a "/" that starts the text, while it is typed: in which box, where it starts and ends, and the highlighted row.
+@derive(std.Json) struct Mention { box: u8 = 0, saved: bool = false, start: u64 = 0, end: u64 = 0, word: str = "", at: u64 = 0 }
 
 const CHAT_BOX: u8 = 1
 const TASK_BOX: u8 = 2
 const REPLY_BOX: u8 = 3
 const MENTION_ROWS: u64 = 6
 
-/// What a row puts in: a task's tag, or "@" and the agent to pick.
-priv struct Named { value: str, label: str, detail: str }
+/// What a row puts in: a task's tag, "@" and the agent to pick, or "/" and the saved message.
+struct Named { value: str, label: str, detail: str }
 
 /// Finds the mention a change of text leaves open. What was typed ends where the old and new text agree again.
 fn seek_mention(box: u8, old: str, now: str) -> Mention {
@@ -24,17 +24,21 @@ fn seek_mention(box: u8, old: str, now: str) -> Mention {
     let end = if front + same >= short { front + b.len() - short } else { b.len() - same }
     let start = end
     while start > 0 && b[start - 1] > 32 { start -= 1 }
-    if start == end || b[start] != 64 { return Mention {} }
+    if start == end || (b[start] != 64 && !(b[start] == 47 && start == 0)) { return Mention {} }
     let word = std.bytes.to_str(b[start + 1..end]) ?? return Mention {}
-    Mention { box, start, end, word: word.lower() }
+    Mention { box, saved: b[start] == 47, start, end, word: word.lower() }
 }
 
 /// The tasks and agents that fit the word, newest tasks first. A reply goes to its own agent, so it offers only tasks.
-priv fn named(s: State) -> Vec<Named> {
+fn named(s: State) -> Vec<Named> {
     let p = s.projects[s.project]
     let word = s.view.mention.word
     let tasks: Vec<Named> = []
     let agents: Vec<Named> = []
+    if s.view.mention.saved {
+        for name in saved_names(s) { if name.contains(word) && tasks.len() < MENTION_ROWS { tasks.push(Named { value: "/$name", label: "/$name", detail: headline(saved_text(s, name), 40) }) } }
+        return move tasks
+    }
     for m in 0..p.tasks.len() {
         let k = p.tasks.len() - 1 - m
         if away(p, k) > 0 || tasks.len() == MENTION_ROWS { continue }
@@ -67,8 +71,9 @@ fn pick_mention(mut s: State, value: str) {
     let old = match m.box { CHAT_BOX => s.projects[i].draft.clone(), TASK_BOX => s.projects[i].task_draft.clone(), _ => s.view.follow.clone() }
     if m.box == 0 || m.end > old.len() || m.start > m.end { return }
     let agent = value.starts_with("@")
-    let after = if agent || old[m.end..].starts_with(" ") { "" } else { " " }
-    let text = "${old[..m.start]}${if agent { "" } else { value }}$after${old[m.end..]}"
+    let put = if m.saved { saved_text(s, value[1..].clone()) } else { value }
+    let after = if agent || m.saved || old[m.end..].starts_with(" ") { "" } else { " " }
+    let text = "${old[..m.start]}${if agent { "" } else { put }}$after${old[m.end..]}"
     if agent { pick_agent(mut s, "${value[1..]}") }
     match m.box { CHAT_BOX => s.projects[i].draft = move text, TASK_BOX => s.projects[i].task_draft = move text, _ => s.view.follow = move text }
 }
@@ -101,7 +106,7 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
                     let lit = n == s.view.mention.at || (n == 0 && s.view.mention.at >= rows.len())
                     let look = ui.Style { bg: .Some(if lit { rgb(v, EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, EDGE)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
                     press(mut v, "row$n", "${rows[n].label}, ${rows[n].detail}", if lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 9.0 }, look, .MentionPick(rows[n].value.clone(), field.bits)) { mut v =>
-                        icon(mut v, "icon", if rows[n].value.starts_with("@") { "sparkle" } else { "checklist" }, 11.0, MUTED)
+                        icon(mut v, "icon", if s.view.mention.saved { "text.quote" } else if rows[n].value.starts_with("@") { "sparkle" } else { "checklist" }, 11.0, MUTED)
                         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
                         let quiet = meta(mut v)
                         v.text("label", rows[n].label, ink)

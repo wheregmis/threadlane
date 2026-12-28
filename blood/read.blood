@@ -1,0 +1,100 @@
+namespace threadlane
+
+// Which results the person has seen. Each window's computer keeps this for itself, also for a linked board, so opening a
+// result never waits for another computer.
+
+/// Every result up to a time, and these runs after it.
+@derive(std.Json) struct Reads { all: u64 = 0, runs: Vec<u64> = [], known: bool = false }
+
+/// The run whose result the person can still find new, if this task has one. Work for a goal is left out, because its
+/// lead reports on all of it, except for answers to the person's own follow-ups.
+priv fn result_of(p: Project, k: u64) -> Option<u64> {
+    if p.gone_as > 0 || away(p, k) > 0 { return .None }
+    let j = last_run(p, k) ?? return .None
+    let r = p.runs[j]
+    // The person ended the others, and knows.
+    if r.live || r.at == 0 || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { return .None }
+    if p.tasks[k].goal > 0 {
+        let first = true
+        for n in 0..j { if p.runs[n].task == k { first = false } }
+        if first { return .None }
+    }
+    .Some(j)
+}
+
+priv fn new_to(reads: Reads, r: Run) -> bool { reads.known && r.at > reads.all && !reads.runs.contains(r.id) }
+
+fn is_new(s: State, p: Project, k: u64) -> bool { if result_of(p, k) is .Some(j) { new_to(s.reads, p.runs[j]) } else { false } }
+
+fn count_new(s: State) -> u64 {
+    let n = 0u64
+    for p in s.projects { for k in 0..p.tasks.len() { if is_new(s, p, k) { n += 1 } } }
+    n
+}
+
+/// The runs whose results are on screen now.
+priv fn in_view(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.view.adding || s.view.creating { return move out }
+    let p = s.projects[s.project]
+    for k in 0..p.tasks.len() {
+        let shown = if s.view.page == .Chat { p.tasks[k].kind == CHAT } else { s.view.page == .Tasks && s.task == .Some(k) }
+        if shown && is_new(s, p, k) && result_of(p, k) is .Some(j) { out.push(p.runs[j].id) }
+    }
+    move out
+}
+
+fn stored_reads(home: str) -> Reads needs { std.sys.Fs } { std.json.decode<Reads>(std.sys.Fs.read_text("$home/read.json") ?? "{}") ?? Reads {} }
+
+priv fn keep_reads(mut s: State, next: Reads) needs { std.sys.Fs } {
+    // Kept in memory even if the disk is full, so the dot does not come back at once.
+    let _ = save_projects("${s.home}/read.json", std.json.encode(next))
+    s.reads = next.clone()
+}
+
+/// Every result so far counts as read. On a board that was never shown here, that is where it starts.
+fn read_all(mut s: State) needs { std.sys.Fs } {
+    let last = s.reads.all
+    for p in s.projects { for r in p.runs { if !r.live && r.at > last { last = r.at } } }
+    keep_reads(mut s, Reads { all: last, known: true })
+}
+
+/// Count what is on screen as read. Only something the person does calls this, because a window can be open with nobody there.
+fn read_shown(mut s: State) needs { std.sys.Fs } {
+    if !s.reads.known { read_all(mut s) }
+    let seen = in_view(s)
+    if seen.is_empty() { return }
+    let next = s.reads.clone()
+    for id in seen { next.runs.push(id) }
+    keep_reads(mut s, next)
+    // The list starts again whenever nothing is left.
+    if count_new(s) == 0 { read_all(mut s) }
+}
+
+test "a result is new until its task or chat is opened, or all are marked as read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/board") ?? { assert false }
+        let s = State { home: "/board" }
+        s.projects = [Project { tasks: [Task { id: 1, text: "a" }, Task { id: 2, text: "b", kind: CHAT }, Task { id: 3, text: "c", goal: 9 }]
+            runs: [Run { id: 1, at: 50, task: 0, agent: "Codex", status: DONE }] }]
+        // What was there before is not new.
+        read_shown(mut s)
+        assert count_new(s) == 0
+        for r in [Run { id: 2, at: 60, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 3, at: 61, task: 1, agent: "Codex", status: DONE }, Run { id: 4, at: 62, task: 2, agent: "Codex", status: DONE }] { s.projects[0].runs.push(r.clone()) }
+        assert count_new(s) == 2 && !is_new(s, s.projects[0], 2)
+        s.projects[0].runs.push(Run { id: 5, at: 63, task: 2, agent: "Codex", status: DONE })
+        assert count_new(s) == 3
+        s.view.page = .Tasks
+        s.task = .Some(0)
+        read_shown(mut s)
+        assert count_new(s) == 2 && stored_reads("/board").runs == [2]
+        s.view.page = .Chat
+        read_shown(mut s)
+        assert count_new(s) == 1 && is_new(s, s.projects[0], 2)
+        read_all(mut s)
+        assert count_new(s) == 0 && stored_reads("/board").all == 63 && stored_reads("/board").runs.is_empty()
+        // One the person stopped is no news.
+        s.projects[0].runs.push(Run { id: 6, at: 70, task: 0, agent: "Codex", status: STOPPED })
+        assert count_new(s) == 0
+    }
+}

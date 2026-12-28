@@ -2,7 +2,7 @@ namespace threadlane
 
 /// A board, an approval, a finished run with a diff and a chat, for looking at every screen.
 priv fn sample() -> State {
-    let s = State { workspace: "/Users/you/code/web", nodes: ["Local", "build-1"], ssh: ["build-1"], machines: ["Codex, Claude", "Codex, Claude, OpenCode"] }
+    let s = State { now: 1000000, workspace: "/Users/you/code/web", nodes: ["Local", "build-1"], ssh: ["build-1"], machines: ["Codex, Claude", "Codex, Claude, OpenCode"] }
     let p = Project { directory: "/Users/you/code/web", others: ["/Users/you/code/api"] }
     p.tasks = [
         Task { id: 1, text: "Add a CSV export to the audit log page" }
@@ -14,13 +14,13 @@ priv fn sample() -> State {
         Task { id: 7, text: "Explain how the job queue retries", kind: CHAT }
     ]
     p.runs = [
-        Run { task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
-        Run { task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
+        Run { at: 1000000 - 7500, task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
+        Run { at: 1000000 - 300, task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", todo: [Todo { text: "Read the audit log page and its query", state: 2 }, Todo { text: "Add the export button", state: 2 }, Todo { text: "Add the /audit/export endpoint", state: 2 }, Todo { text: "Check that commas and quotes are escaped", state: 2 }, Todo { text: "Write a test for an empty log" }], tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
             output: "Added the export button and the `/audit/export` endpoint.\n\nThe endpoint streams rows, so a large log does not load into memory. I added tests for an empty log and for a value that contains a comma."
             changes: " src/audit/export.ts | 14 ++++++++++++++\n 1 file changed, 12 insertions(+), 2 deletions(-)\ndiff --git a/src/audit/export.ts b/src/audit/export.ts\n@@ -1,4 +1,8 @@\n import { rows } from './rows'\n-export function dump() {\n+export async function* dump() {\n+  yield header.join(',')\n+  for await (const row of rows()) yield csv(row)\n }" }
-        Run { task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
-        Run { task: 2, agent: "Codex", node: "build-1", status: RUNNING, prompt: p.tasks[2].text.clone() }
-        Run { task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
+        Run { at: 1000000 - 95000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
+        Run { since: 1000000 - 260, task: 2, agent: "Codex", node: "build-1", status: RUNNING, todo: [Todo { text: "Find where the session cookie is read", state: 2 }, Todo { text: "Move the clock in the test to a Monday", state: 1 }, Todo { text: "Run the login tests ten times" }], prompt: p.tasks[2].text.clone() }
+        Run { since: 1000000 - 4000, task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
         Run { task: 1, agent: "Codex", status: QUEUED, waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }
     ]
     s.projects = [move p, Project { directory: "/Users/you/code/api" }, Project { directory: "/Users/you/code/infra" }]
@@ -130,6 +130,11 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             }
             break
         }
+        s.choices = [Decided { task: 1, when: "Mon Dec 28, 09:12", words: "Answered \"CSV\": Which format should the export use?" }]
+        for size in ["", "-small"] {
+            on(mut s, .Task(0), mut cmds)
+            shot(mut s, dir, "summary$size", if size == "-small" { 860.0 } else { 1240.0 }, if size == "-small" { 560.0 } else { 760.0 })
+        }
         on(mut s, .Task(0), mut cmds)
         s.free = 6100000
         s.projects[0].tasks[0].text = "Export the audit log\nStream it, and escape quotes."
@@ -171,6 +176,15 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut at, .Task(0), mut cmds)
         on(mut at, .Follow("Do it like @re"), mut cmds)
         shot(mut at, dir, "mention-small", 860.0, 560.0)
+        at.options = [Choose { name: "saved:ship", value: "Run all tests, then open a draft pull request and tell me what changed" }, Choose { name: "saved:standup", value: "What changed since yesterday?" }]
+        at.view.follow = ""
+        on(mut at, .Follow("/"), mut cmds)
+        shot(mut at, dir, "saved-small", 860.0, 560.0)
+        navigate(mut at, .Settings)
+        at.options.push(Choose { name: JUDGE, value: "Claude" })
+        at.guesses = [Guess { run: 9, choice: "CSV", own: "JSON", why: "You picked plain files before", question: "Which format?", answer: "CSV", options: ["CSV", "JSON"] }, Guess { run: 8, choice: "Now", own: "Later", question: "Drop the old column now or later?", answer: "Later", options: ["Now", "Later"] }]
+        at.view.saved_text = "/tidy Remove code that nothing uses"
+        shot(mut at, dir, "saved", 1240.0, 1100.0)
         let plan = sample()
         for (k, after) in [(1u64, [1u64, 3].to_vec()), (3, [1u64].to_vec()), (4, [2u64, 4].to_vec()), (5, [2u64].to_vec())] { plan.projects[0].tasks[k].after = after.clone() }
         navigate(mut plan, .Tasks)
@@ -203,6 +217,9 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         keys.projects[1].tasks = [Task { id: 12, text: "Rotate the signing keys" }]
         keys.projects[1].runs = [Run { id: 40, task: 0, agent: "OpenCode", node: "Local", status: "Done", output: "**Rotated** both keys. The old ones stop working on Friday." }]
         navigate(mut keys, .Home)
+        keys.reads = Reads { all: 1000000 - 8000, known: true }
+        keys.fresh = count_new(keys)
+        keys.flags = [Flag { id: 1, project: keys.projects[0].id, task: keys.projects[0].tasks[0].id, who: "Claude", text: "The staging database password is in a public commit from March.", at: 1000000 - 7300 }]
         shot(mut keys, dir, "home", 1240.0, 760.0)
         shot(mut keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)
@@ -223,12 +240,14 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.live[2].request = PLAN_REQUEST
         shot(mut g, dir, "plan", 1240.0, 760.0)
         shot(mut g, dir, "plan-small", 860.0, 560.0)
+        on(mut g, .Include(2), mut cmds)
+        shot(mut g, dir, "plan-part", 1240.0, 760.0)
         g.live[2].request = move was_path
         let wanted = Plan { github: [Deed { act: "pull_request", title: "Add a CSV export to the audit log", text: "Streams the log from /audit/export.\n\nTested with an empty log and with commas in values." }, Deed { act: "comment", number: 41, text: "The export is ready for a first look." }, Deed { act: "merge", number: 40, method: "squash" }] }
         let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
         g.live[2].question = "Do this on GitHub in you/web from Local?\n${deeds_text(wanted.github, pinned)}"
         shot(mut g, dir, "github", 1240.0, 760.0)
-        on(mut g, .Why(g.live[2].request.clone()), mut cmds)
+        on(mut g, .Why(ask_id(g, g.live[2])), mut cmds)
         shot(mut g, dir, "decline", 860.0, 560.0)
         let done = Run { id: 90, task: 0, agent: "Codex", status: "Done", node: "Local", publish: true, plan: std.json.encode(wanted), prompt: deeds_text(wanted.github), output: "${PULL_LINE}https://github.com/you/web/pull/42\nCommented: https://github.com/you/web/issues/41#issuecomment-1\nMerged #40." }
         g.projects[0].runs.push(move done)
@@ -236,7 +255,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "github-task", 1240.0, 760.0)
         let _ = g.projects[0].runs.pop()?
         navigate(mut g, .Inbox)
-        let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"] }
+        let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"], pick: 1, why: "The page already hides internal IDs, so nothing new becomes visible." }
         let at = g.live[2].index
         let kept = (g.live[2].clone(), g.projects[g.live[2].project].runs[at].clone())
         let (was, before) = kept
@@ -245,6 +264,15 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[was.project].runs[at].request = ASK_REQUEST
         g.projects[was.project].runs[at].plan = std.json.encode(asked)
         shot(mut g, dir, "ask", 860.0, 560.0)
+        on(mut g, .Why(ask_id(g, g.live[2])), mut cmds)
+        shot(mut g, dir, "ask-words", 1240.0, 760.0)
+        on(mut g, .Task(3), mut cmds)
+        shot(mut g, dir, "ask-task", 1240.0, 760.0)
+        g.projects[0].tasks[3].kind = CHAT
+        navigate(mut g, .Chat)
+        shot(mut g, dir, "ask-chat", 1240.0, 760.0)
+        g.projects[0].tasks[3].kind = 0
+        navigate(mut g, .Inbox)
         g.projects[was.project].runs[at] = before.clone()
         g.live[2] = was.clone()
         g.projects[0].id = 1
@@ -290,6 +318,21 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let spent = g.clone()
         for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
         spent.view.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
+        let opens = sample()
+        opens.opens = [OpenRepo { project: 1, dir: "/web", repo: "acme/web", ways: ["squash", "merge", "rebase"], rows: [
+            OpenPull { review: "APPROVED", ..sample_open(41, "Add a CSV export to the audit log page", "ana") }
+            sample_open(44, "Rotate the signing keys", "bo")
+            OpenPull { checks: "2 of 9 checks failed", failed: 2, ..sample_open(39, "Upgrade the date picker", "ana") }
+            OpenPull { review: "CHANGES_REQUESTED", conflict: true, ..sample_open(36, "Move sessions to Redis", "cleo") }
+            OpenPull { checks: "4 of 9 checks running", busy: 4, ..sample_open(45, "Write tests for the export endpoint", "ana") }
+            OpenPull { draft: true, ..sample_open(46, "Try a smaller session cookie", "bo") }
+        ] }, OpenRepo { project: 2, dir: "/api", repo: "acme/api", problem: "Could not resolve to a Repository" }]
+        navigate(mut opens, .Pulls)
+        shot(mut opens, dir, "pulls", 1240.0, 900.0)
+        ask_merge(mut opens, "https://github.com/acme/web/pull/41", "")
+        opens.opens[0].rows[1].doing = "Merged"
+        opens.opens[0].rows[2].trouble = "GitHub did not merge it: Required status check \"test\" is failing."
+        shot(mut opens, dir, "pulls-ask-small", 860.0, 560.0)
         navigate(mut spent, .Usage)
         spent.view.figures = [Figure { name: "Runs that ended", value: "42: 36 done, 4 failed, 2 stopped or declined" }, Figure { name: "An agent worked for", value: "6 min, at most 1 h 12 min" }, Figure { name: "Your answer took", value: "3 min, at most 9 h 20 min" }]
         shot(mut spent, dir, "usage", 1240.0, 760.0)
@@ -396,3 +439,5 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "folder", 1240.0, 760.0)
     }
 }
+
+priv fn sample_open(n: u64, move title: str, move author: str) -> OpenPull { OpenPull { number: n, title, url: "https://github.com/acme/web/pull/$n", author, head: "4f1c2aa9", base: "main", checks: "checks passed" } }

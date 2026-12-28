@@ -1,0 +1,155 @@
+namespace threadlane
+
+/// One line of the checklist an agent keeps while it works.
+@derive(std.Json) struct Todo { text: str, state: u64 = 0 }
+
+const TODO_UNDERWAY: u64 = 1
+const TODO_DONE: u64 = 2
+const TODO_MOST: u64 = 40
+
+/// Take over the checklist in one event of an agent's stream. Each one holds the whole list.
+fn read_todo(line: str, agent: u64, mut list: Vec<Todo>) {
+    if !line.contains("todo") { return }
+    let bytes = std.bytes.of_str(line)
+    let row = std.json.Cursor.new(bytes.view_of())
+    if agent == CODEX {
+        let item = row.field("item") ?? return
+        if value(item, "type") == "todo_list" { take_todo(item.field("items") ?? return, "text", mut list) }
+    } else if agent == CLAUDE && value(row, "type") == "assistant" {
+        let message = row.field("message") ?? return
+        let parts = message.field("content") ?? return
+        while (parts.next_elem() ?? .None) is .Some(part) {
+            if value(part, "name") != "TodoWrite" { continue }
+            let input = part.field("input") ?? continue
+            take_todo(input.field("todos") ?? continue, "content", mut list)
+        }
+    } else if agent == OPENCODE {
+        let part = row.field("part") ?? return
+        if value(part, "tool") != "todowrite" { return }
+        let state = part.field("state") ?? return
+        let input = state.field("input") ?? return
+        take_todo(input.field("todos") ?? return, "content", mut list)
+    }
+}
+
+priv fn take_todo(move rows: std.json.Cursor, key: str, mut list: Vec<Todo>) {
+    list.clear()
+    while (rows.next_elem() ?? .None) is .Some(x) {
+        let how = value(x, "status")
+        let text = headline(value(x, key), 160)
+        if text.is_empty() || how == "cancelled" || list.len() == TODO_MOST { continue }
+        list.push(Todo { text, state: if how == "completed" || (x.bool_or("completed", false) ?? false) { TODO_DONE } else if how == "in_progress" { TODO_UNDERWAY } else { 0 } })
+    }
+}
+
+/// A checklist that a worker wrote.
+fn todo_of(raw: str) -> Vec<Todo> {
+    let list = std.json.decode<Vec<Todo>>(raw) ?? []
+    let out: Vec<Todo> = []
+    for x in list { if out.len() < TODO_MOST { out.push(Todo { text: headline(x.text, 160), state: x.state }) } }
+    move out
+}
+
+fn save_todo(mut db: bsqlite.Database, r: Run, list: Vec<Todo>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if list.is_empty() || std.json.encode(list) == std.json.encode(r.todo) { return }
+    let _ = run_sql(mut db, "UPDATE runs SET todo = ? WHERE id = ? AND live = 1", [txt(std.json.encode(list)), num(r.id)])?
+}
+
+/// Load what the person decided for the open task.
+fn load_choices(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(k) = s.task else { return false }
+    if s.project >= s.projects.len() || k >= s.projects[s.project].tasks.len() { return false }
+    let found = decisions(mut db, s.projects[s.project].id, s.projects[s.project].tasks[k].id)?
+    if std.json.encode(found) == std.json.encode(s.choices) { return false }
+    s.choices = move found
+    true
+}
+
+/// Where a task stands: its agent's checklist, what the person decided, and the files it changed.
+fn summary(s: State, k: u64, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let newest: Option<u64> = .None
+    let plan: Option<u64> = .None
+    let work: Option<u64> = .None
+    for j in 0..p.runs.len() {
+        if p.runs[j].task != k || taken_back(p.runs[j]) { continue }
+        newest = .Some(j)
+        if !p.runs[j].todo.is_empty() { plan = .Some(j) }
+        if !p.runs[j].changes.is_empty() { work = .Some(j) }
+    }
+    let chosen: Vec<u64> = []
+    for n in 0..s.choices.len() { if s.choices[n].task == p.tasks[k].id && chosen.len() < 3 { chosen.push(n) } }
+    // The newest run shows its own files right below.
+    if plan is .None && chosen.is_empty() && (work is .None || work == newest) { return }
+    let card = framed(mut v, 14.0)
+    v.col("summary", ui.Box { gap: 10.0, style: card }) { mut v =>
+        let name = strong(mut v)
+        let quiet = meta(mut v)
+        let ink = body(mut v)
+        if plan is .Some(j) {
+            let list = p.runs[j].todo
+            let done = 0u64
+            for x in list { if x.state == TODO_DONE { done += 1 } }
+            v.row("plan", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("name", "Checklist", name)
+                v.describe_heading()
+                v.text("count", "$done of ${list.len()} done", quiet)
+            }
+            v.col("steps", ui.Box { gap: 7.0 }) { mut v =>
+                for n in 0..list.len() {
+                    let x = list[n]
+                    v.row("step$n", ui.Box { align: .Start, gap: 9.0 }) { mut v =>
+                        // An agent that ended leaves its last step as it was.
+                        if x.state == TODO_UNDERWAY && p.runs[j].status == RUNNING { v.row("spin", ui.Box { w: .Fixed(17.0) }) { mut v => ui.kit.spinner(mut v, "spin", 13.0, rgb(v, BLUE)) } }
+                        else { icon(mut v, "icon", if x.state == TODO_DONE { "checkmark.circle.fill" } else { "circle" }, 13.0, if x.state == TODO_DONE { GREEN } else { FAINT }) }
+                        para(mut v, "text", x.text, if x.state == TODO_DONE { muted(mut v) } else { ink })
+                    }
+                }
+            }
+        }
+        if !chosen.is_empty() {
+            if plan is .Some(_) { rule(mut v, "rule") }
+            v.text("decided", "Decisions", name)
+            v.describe_heading()
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v =>
+                for n in chosen {
+                    v.row("choice$n", ui.Box { align: .Start, gap: 12.0 }) { mut v =>
+                        para(mut v, "words", s.choices[n].words, ink)
+                        v.text("when", s.choices[n].when, quiet)
+                    }
+                }
+            }
+        }
+        if work is .Some(j) {
+            if plan is .Some(_) || !chosen.is_empty() { rule(mut v, "rule2") }
+            let d = read_diff(p.runs[j].changes)
+            let added = 0u64
+            let removed = 0u64
+            for f in d.files { added += f.added; removed += f.removed }
+            v.row("files", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("name", if d.files.len() == 1 { "1 changed file" } else { "${d.files.len()} changed files" }, name)
+                counts(mut v, added, removed)
+                push(mut v)
+                if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
+            }
+        }
+    }
+}
+
+test "each agent's checklist is read, and the newest one counts" {
+    let lines = [
+        "{\"type\":\"item.updated\",\"item\":{\"id\":\"i\",\"type\":\"todo_list\",\"items\":[{\"text\":\"Read\",\"completed\":true},{\"text\":\"Write\",\"completed\":false}]}}",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"TodoWrite\",\"input\":{\"todos\":[{\"content\":\"Read\",\"status\":\"completed\",\"activeForm\":\"Reading\"},{\"content\":\"Write\",\"status\":\"in_progress\"}]}}]}}",
+        "{\"type\":\"tool_use\",\"part\":{\"tool\":\"todowrite\",\"state\":{\"input\":{\"todos\":[{\"content\":\"Read\",\"status\":\"completed\"},{\"content\":\"Write\",\"status\":\"pending\"},{\"content\":\"No\",\"status\":\"cancelled\"}]}}}}",
+    ]
+    for a in 0..3u64 {
+        let list: Vec<Todo> = [Todo { text: "old" }]
+        read_todo(lines[a], a, mut list)
+        read_todo("{\"type\":\"other\",\"text\":\"todo\"}", a, mut list)
+        assert list.len() == 2 && list[0].text == "Read" && list[0].state == TODO_DONE && list[1].state == (if a == CLAUDE { TODO_UNDERWAY } else { 0 })
+        let trail: Vec<str> = []
+        note(lines[a], a, mut trail)
+        assert trail.is_empty() && todo_of(std.json.encode(list)).len() == 2
+    }
+    assert todo_of("nonsense").is_empty()
+}

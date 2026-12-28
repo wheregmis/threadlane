@@ -138,10 +138,13 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // An agent's question takes a choice, or typed words.
     for (n, words) in [(2u64, false), (3, true)] {
         run_sql(mut db, "UPDATE runs SET status = '$WAITING', job = '', session = 's-1', request = 'ask', question = 'Which format?', plan = ? WHERE id = ?", [txt(std.json.encode(Plan { ask: "Which format?", options: ["CSV", "JSON"] })), num(n)])?
+        // A question in a conversation is answered right there.
+        let kind = if words { 0 } else { CHAT }
+        run_sql(mut db, "UPDATE tasks SET chat = ? WHERE id = (SELECT task FROM runs WHERE id = ?)", [num(kind), num(n)])?
         let _ = sync(mut db, mut h.s)?
-        assert tap(mut h, mut db, mut scene, mut sh, "Inbox")
+        if words { assert tap(mut h, mut db, mut scene, mut sh, "Inbox") } else { assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Chat") }
         if words {
-            assert tap(mut h, mut db, mut scene, mut sh, "Write an answer") && h.s.task == .Some(0)
+            assert tap(mut h, mut db, mut scene, mut sh, "Answer in your own words")
             assert write(mut h, mut db, mut scene, mut sh, "Answer Claude…", "Both") && tap(mut h, mut db, mut scene, mut sh, "Answer")
         } else { assert tap(mut h, mut db, mut scene, mut sh, "JSON") }
         let now = h.s.projects[0].runs[n]
@@ -254,13 +257,16 @@ test "deleting a space first says what will be lost" {
         let other = open_store("$root/spaces/Acme")?
         defer bsqlite.Database.close(move other)
         add_project(mut other, "/client")?
-        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 760.0 }
-        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 1500.0 }
+        let sh = ui.Window.open(1240.0, 1500.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
-        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 1500.0)
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.view.space_sure == "Acme" && h.s.view.space_loss == "1 project"
         assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.view.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
+        // A message that is used often is saved by typing it with its name.
+        assert write(mut h, mut db, mut scene, mut sh, "/ship Run all tests, then open a draft pull request", "/ship Run all tests") && tap(mut h, mut db, mut scene, mut sh, "Save /ship")
+        assert h.s.view.saved_text.is_empty() && num_at(db.query("SELECT COUNT(*) FROM options WHERE name = 'saved:ship' AND value = 'Run all tests'")?, 0, 0) == 1
         // A board on another computer is only unlinked, and nothing can be pressed while a click waits for it.
         h.s.spaces.push(Space { name: "Desk", host: "my-mac" })
         h.s.view.space_sure = "Desk"

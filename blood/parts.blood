@@ -73,6 +73,18 @@ fn meta(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 12.0, ui.FACE_REGULAR, 
 fn strong(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 13.0, ui.FACE_SEMIBOLD, INK) }
 
 /// Text that fills its container and wraps at the edge.
+/// As much of a text as fits on one line of this width.
+fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${text[0..end].trim()}…"
+        if v.measure_text(cut, font) <= room { return cut }
+    }
+    ""
+}
+
 fn para(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) { v.text_box(key, text, .Fill, .Hug, style) }
 
 /// A clickable surface. A real button underneath owns the name, focus and press, and `body` is drawn over it.
@@ -138,13 +150,13 @@ fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Ki
 }
 
 /// A full-width sidebar row. `count` is what needs the person there.
-priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, running: bool, selected: bool, move msg: Msg, place: str = "", lost: bool = false) {
+priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, running: bool, selected: bool, move msg: Msg, place: str = "", lost: bool = false, fresh: u64 = 0) {
     let st = ui.Style {
         bg: .Some(if selected { wash(v, SIDE, BLOOD, 0.20) } else { ui.Color.clear() })
         hover_bg: .Some(if selected { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, RAISED) })
         radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
     }
-    let spoken = "$label${if place.is_empty() { "" } else { " on $place" }}${if lost { ", not reachable" } else { "" }}${if count > 0 { ", $count waiting for you" } else { "" }}"
+    let spoken = "$label${if place.is_empty() { "" } else { " on $place" }}${if lost { ", not reachable" } else { "" }}${if count > 0 { ", $count waiting for you" } else if fresh > 0 { ", $fresh new" } else { "" }}"
     press(mut v, key, spoken, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(32.0), align: .Center, gap: 9.0 }, st, move msg) { mut v =>
         icon(mut v, "icon", symbol, 13.0, if selected { BLOOD } else { MUTED })
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { SOFT })
@@ -152,9 +164,19 @@ priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, 
         if !place.is_empty() { v.text("place", place, meta(mut v)) }
         push(mut v)
         if lost { icon(mut v, "lost", "exclamationmark.triangle.fill", 11.0, AMBER) }
+        if fresh > 0 {
+            dot(mut v)
+            v.text("fresh", "$fresh", meta(mut v))
+        }
         if count > 0 { badge(mut v, count) }
         else if running { ui.kit.spinner(mut v, "running", 11.0, rgb(v, BLUE)) }
     }
+}
+
+/// Marks something the person has not seen.
+fn dot(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(v, BLOOD)), radius: 3.5 })
+    v.rect("new", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: st })
 }
 
 fn badge(mut v: ui.View<Msg>, count: u64) {
@@ -171,7 +193,7 @@ fn tone(status: str) -> (str, u32) {
         "Paused" => ("pause.fill", MUTED)
         "Guest" => ("person.2", MUTED)
         "Running" | "Approved" | "Declining" => ("play.fill", BLUE)
-        "Waiting on you" => ("hand.raised.fill", AMBER)
+        "Waiting on you" => ("questionmark.circle.fill", AMBER)
         "Done" => ("checkmark", GREEN)
         _ => ("exclamationmark.triangle.fill", RED)
     }

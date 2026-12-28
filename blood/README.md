@@ -321,22 +321,44 @@ Each project has an **Approvals** tab with four modes:
 - **Also let Claude use its tools** stops those questions too. Claude
   still asks before it connects to a new site. Use it only for projects you trust.
 
-- **Delegate local Codex work** includes the previous permissions. In a trusted
-  project, use `threadlane approvals auto` to let a new local Codex goal start
-  its first plan of up to 12 tasks. Mixed plans, other machines, other agents,
-  cross-project steps and subsequent plans still need approval. Each eligible
-  local Codex task that finishes with changes gets a read-only review in a
-  separate copy. Findings stay on the board. Sending them back is manual.
-  These runs use your quota and depend on Codex sandboxing. Use a CLI with
-  `--ignore-user-config` and `--ignore-rules` support. Delegated runs have no
-  automatic retry or backup CLI. This does not isolate private files from reads.
+- **Delegate work automatically** includes Trust. In a trusted project,
+  `threadlane approvals auto` lets a new goal start its first plan of up to
+  12 tasks. The plan must stay on the same worker and in this project.
+  Mixed plans and later proposals still go to Inbox. Eligible tasks that
+  finish with changes get a separate read-only review. Sending findings
+  back is manual. Delegated runs use quota and have no automatic retry
+  or backup CLI.
 
 Set a maximum in Approvals or with `threadlane approvals ceiling start` for
 every project in this space. Choose `ask`, `start`, `trust` or `auto`. The default
 ceiling is `auto`, while each project still defaults to `ask`. Lowering the ceiling
 does not interrupt running agents. Team members default to `trust` and must
-opt in with `--mode auto` to participate. If a Reviewer profile exists, automatic
-reviews require that profile to use local Codex and allow Auto.
+opt in with `--mode auto` to participate. A configured Reviewer must also
+allow Auto and support read-only runs.
+
+Auto starts with local Codex only. Two additional switches in Approvals are
+off by default. Use the following commands in the project folder.
+
+- `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
+  an SSH worker pinned to this project in Machines. Guest machines and
+  shared-folder workers are excluded. Codex needs `--ignore-user-config` and
+  `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
+  proxy limited to listed model endpoints over HTTPS. This can block package
+  downloads and custom providers. Codex and Antigravity rely on their own
+  sandboxes. Antigravity can do work but cannot act as the read-only reviewer.
+  Use trusted checkouts and accounts only. A provider can receive project
+  data, and these settings do not guarantee isolation from all private files.
+- `threadlane approvals news on` sends each batch of GitHub news to a new
+  read-only task for the original agent. An unassigned follow or an agent
+  without a read-only mode uses the Lead profile or Codex. The update is
+  marked seen when queued. The reply cannot trigger actions. Use `off` in
+  place of `on` to disable either switch.
+
+**Run with whole team** or `threadlane run T-1 --team [--on MACHINE]` gives
+the original task to the first enabled member and an independent copy to
+each other enabled member. Copies keep the starting branch, dependencies
+and goal. Each member keeps its own model and approval limit. This explicit
+assignment works in all modes. The results are separate branches.
 
 An agent with a role can be stricter than the project, never looser. In **Team**, choose
 what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.

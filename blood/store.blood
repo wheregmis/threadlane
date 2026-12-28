@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 24
+const SCHEMA_VERSION: u64 = 28
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -56,6 +56,12 @@ const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INT
     "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
 const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAULT '[]'"
 const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEFAULT 0"
+// The practice judge's guesses, one for each question an agent asked.
+const SCHEMA_27: str = "CREATE TABLE guesses(run INTEGER PRIMARY KEY, choice TEXT NOT NULL, own TEXT NOT NULL, why TEXT NOT NULL, options TEXT NOT NULL)"
+const SCHEMA_26: str = "CREATE TABLE flags(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, task INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0)"
+// Each repository's open pull requests, as JSON, because they are only shown and always read again as a whole.
+const SCHEMA_25: str = "CREATE TABLE open_pulls(project INTEGER NOT NULL, dir TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project, dir))"
+const SCHEMA_24: str = "ALTER TABLE runs ADD COLUMN todo TEXT NOT NULL DEFAULT ''"
 // Every added or changed task and run gets the next number, so that `sync` finds what is new. The database counts
 // them itself. A row that a linked computer sent keeps the number it came with.
 const SCHEMA_23: [str; 6] = ["CREATE TABLE revs(id INTEGER PRIMARY KEY)", "INSERT INTO revs SELECT MAX((SELECT COALESCE(MAX(rev), 0) FROM tasks), (SELECT COALESCE(MAX(rev), 0) FROM runs))"
@@ -119,7 +125,22 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 21 { let _ = tx.exec(SCHEMA_21)? }
         if found < 22 { let _ = tx.exec(SCHEMA_22)? }
         if found < 23 { for sql in SCHEMA_23 { let _ = tx.exec(sql)? } }
-        if found < 24 { let _ = tx.exec("ALTER TABLE runs ADD COLUMN delegated TEXT NOT NULL DEFAULT ''")? }
+        if found < 24 { let _ = tx.exec(SCHEMA_24)? }
+        if found < 25 { let _ = tx.exec(SCHEMA_25)? }
+        if found < 26 { let _ = tx.exec(SCHEMA_26)? }
+        if found < 27 { let _ = tx.exec(SCHEMA_27)? }
+        if found < 28 {
+            // The first delegation draft also used version 24, for delegated instead of todo.
+            let cols = tx.query("PRAGMA table_info(runs)")?
+            let todo = false
+            let delegated = false
+            for i in 0..cols.len() {
+                if text_at(cols, i, 1) == "todo" { todo = true }
+                if text_at(cols, i, 1) == "delegated" { delegated = true }
+            }
+            if !todo { let _ = tx.exec(SCHEMA_24)? }
+            if !delegated { let _ = tx.exec("ALTER TABLE runs ADD COLUMN delegated TEXT NOT NULL DEFAULT ''")? }
+        }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -198,7 +219,7 @@ fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str 
     if request.is_empty() || request == ASK_REQUEST { return false }
     db.transaction_immediate { mut tx =>
         let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at) SELECT id, request, question, ?, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
-            [txt(if ok && note == "later" { "later" } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
+            [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
         if made == 1 {
             let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ? WHERE id = ?",
                 [txt(if ok { APPROVED } else { DECLINING }), num(run)])?
@@ -298,7 +319,7 @@ fn load_machines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
 }
 
 /// Load what other processes, or this one, wrote since the last call.
-fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let changed = load_machines(mut db, mut s)?
     if load_routines(mut db, mut s)? { changed = true }
     let team = load_team(mut db)?
@@ -329,7 +350,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                 break
             }
         }
-        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, delegated FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
         for i in 0..runs.len() {
             changed = true
             if num_at(runs, i, 16) > s.seen_run { s.seen_run = num_at(runs, i, 16) }
@@ -339,8 +360,8 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                     session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
                     publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
                     waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
-                    delegated: text_at(runs, i, 28), stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
-                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [] }
+                    delegated: text_at(runs, i, 30), stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
+                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)) }
                 place(mut s, n, move run)
                 break
             }
@@ -351,6 +372,10 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
     if load_pulls(mut db, mut s)? { changed = true }
+    if load_opens(mut db, mut s)? { changed = true }
+    if load_flags(mut db, mut s)? { changed = true }
+    if load_guesses(mut db, mut s)? { changed = true }
+    if load_choices(mut db, mut s)? { changed = true }
     changed
 }
 
@@ -470,3 +495,24 @@ test "an earlier board is imported once with its sessions and chats" {
     }
 }
 
+
+test "a task's page has its checklist and only what the person decided" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Export", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Claude", status: "" })?
+        for (q, a, auto) in [("Start Claude on Local in a worktree of /code?\nExport", "allow", 0u64), ("Start these 2 tasks on Local? They launch without asking again.", "allow", 0), ("Which format?", "CSV", 0), ("Claude wants to run a command\nls", "allow", 1)] {
+            let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, 'x', ?, ?, 100, ?)", [num(id), txt(q), txt(a), num(auto)])?
+        }
+        save_todo(mut db, Run { id, task: 0, agent: "", status: "" }, [Todo { text: "Read", state: TODO_DONE }])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert s.choices.is_empty() && s.projects[0].runs[0].todo.len() == 1
+        s.task = .Some(0)
+        assert sync(mut db, mut s)? && s.choices.len() == 2 && s.choices[0].words.starts_with("Answered \"CSV\"")
+        assert decisions(mut db, 1)?.len() == 4
+    }
+}

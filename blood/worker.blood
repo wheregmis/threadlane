@@ -32,7 +32,7 @@ namespace threadlane
 
 /// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
 fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
-    let edit = !t.tree.is_empty() && t.delegated != "review"
+    let edit = !t.tree.is_empty() && !advisory(t.delegated)
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
     let seen = open.clone()
@@ -40,7 +40,7 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
     let cmd = match t.agent {
         CODEX => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
-        CLAUDE => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
+        CLAUDE => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash,TodoWrite" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
         OPENCODE => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, seen)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
@@ -171,7 +171,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
     if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
-    if !t.delegated.is_empty() && (t.delegated != "review" && t.delegated != "work" || !t.review || t.agent != 0 || t.node != "Local" || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
+    if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
@@ -238,6 +238,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
                 return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
             }
         } else {
+            if !t.delegated.is_empty() {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation requires a Git worktree." })) { 0u8 } else { 2u8 }
+            }
             t.tree = ""
             note = "Not a Git checkout, so the agent ran read-only.\n"
         }
@@ -251,9 +254,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
     let open: Vec<str> = [memory_dir()]
     if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
+    let edit = !root.is_empty() && !advisory(t.delegated)
     let settings = if t.agent == CLAUDE && t.review {
         let exe = own_path()
-        hook_settings(exe, dir, !root.is_empty(), open, also)
+        hook_settings(exe, dir, edit, open, also)
     } else { "" }
     let cmd = turn(t, settings, place, open, also)
     if t.agent == CLAUDE || t.agent == OPENCODE {
@@ -263,7 +267,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), limit, also) } else {
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, !t.delegated.is_empty()) } else {
         std.sys.in_dir(mut cmd, place)
         supervise(cmd, dir, t.agent, limit)
     }
@@ -273,7 +277,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.status = "Session changed"
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() && t.delegated != "review" { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
@@ -369,6 +373,8 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let ended = false
     let status = ""
     let trail: Vec<str> = []
+    let todo: Vec<Todo> = []
+    let listed = ""
     let kept = std.bytes.Bytes.new()
     let shown = ""
     let last = 0u64
@@ -392,7 +398,9 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
         collect_questions(dir)
         if std.sys.Clock.now() - last < 1000000000 { continue }
         last = std.sys.Clock.now()
-        follow(mut out, mut kept, agent, mut trail)
+        follow(mut out, mut kept, agent, mut trail, mut todo)
+        let list = if todo.is_empty() { "" } else { std.json.encode(todo) }
+        if list != listed && save_projects("$dir/todo", list) { listed = move list }
         let now = trail_text(trail)
         if now != shown && save_projects("$dir/progress", now) { shown = move now }
     }
@@ -405,12 +413,12 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let left: Vec<u64> = if ended { [] } else { family(child.pid().to_u64()) }
     child.abort()
     for pid in left { std.sys.Process.kill(pid, 9) ?? {} }
-    follow(mut out, mut kept, agent, mut trail)
+    follow(mut out, mut kept, agent, mut trail, mut todo)
     keep_draft(mut kept, trail)
     kept.push_bytes(out.view_of())
     let text = std.text.from_utf8_lossy(kept.view_of())
-    if status == DONE && !text.is_empty() { return Reply { status, output: text.clone() } }
-    Reply { status, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
+    if status == DONE && !text.is_empty() { return Reply { status, output: text.clone(), todo } }
+    Reply { status, todo, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
 }
 
 test "ending an agent also ends a command in its own process group" {

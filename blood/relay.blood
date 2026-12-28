@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 16
+const RELAY_VERSION: u64 = 17
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -27,6 +27,7 @@ const FRAME_LIMIT: u64 = 16777216
     question: str = ""
     result: str = ""
     progress: str = ""
+    todo: str = ""
 }
 
 @derive(std.Json) struct Station {
@@ -118,6 +119,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     u.result = std.sys.Fs.read_text("$dir/result") ?? ""
     if !u.result.is_empty() { return .Some(move u) }
     u.progress = std.sys.Fs.read_text("$dir/progress") ?? ""
+    u.todo = std.sys.Fs.read_text("$dir/todo") ?? ""
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
     if !job.request.is_empty() {
@@ -225,6 +227,7 @@ fn receive_update(dir: str, u: Update) -> bool needs { std.sys.Fs } {
     }
     if !u.result.is_empty() { return save_projects("$dir/result", u.result) }
     if !u.progress.is_empty() && (std.sys.Fs.read_text("$dir/progress") ?? "") != u.progress && !save_projects("$dir/progress", short_label(u.progress, PROGRESS_LIMIT)) { return false }
+    if !u.todo.is_empty() && u.todo.len() < PROGRESS_LIMIT && (std.sys.Fs.read_text("$dir/todo") ?? "") != u.todo && !save_projects("$dir/todo", u.todo) { return false }
     if u.request.is_empty() { return true }
     if !safe_component(u.request, ".ask-") || u.question.is_empty() { return false }
     let path = "$dir/${u.request}"
@@ -477,6 +480,6 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "16\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
+        assert std.text.join(rows, "\n") == "17\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
     }
 }

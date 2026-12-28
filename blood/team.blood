@@ -114,23 +114,22 @@ fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 }
 
 fn team_page(s: State, mut v: ui.View<Msg>) {
+    let form = s.view.member_open
     v.row("part", ui.Box { gap: 2.0 }) { mut v =>
         pill(mut v, "Agents", !s.view.skills_shown, .Skills(false))
         pill(mut v, "Skills", s.view.skills_shown, .Skills(true))
+        push(mut v)
+        if !s.view.skills_shown && !form && !s.team.is_empty() { button(mut v, "new", "plus", "Add agent", .Secondary, .EditMember("")) }
     }
     if s.view.skills_shown { skills_page(s, mut v); return }
     let box = framed(mut v, 12.0)
-    v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+    if form { v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
         entry(mut v, "name", "Name, such as Reviewer", s.view.member.name) { move text => .MemberName(move text) }
         entry(mut v, "about", "What it does and how. It reads this before each task.", s.view.member.about) { move text => .MemberAbout(move text) }
         v.on_key(.Enter, ui.Mods {}, .AddMember)
         rule(mut v, "rule")
         v.row("foot", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.agent == i, .Agent(i)) }
-            push(mut v)
-            let known = find_member(s.team, s.view.member.name) is .Some(_)
-            if known { button(mut v, "cancel", "", "Cancel", .Quiet, .EditMember("")) }
-            button(mut v, "Save", if known { "" } else { "plus" }, if known { "Save" } else { "Add" }, .Primary, .AddMember)
+            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.agent == i, .Agent(i), AGENTS[i]) }
         }
         model_menu(s, mut v)
         v.row("backup", ui.Box { gap: 2.0, align: .Center }) { mut v =>
@@ -158,11 +157,18 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
             }
             at += 4
         }
-    }
+        v.row("end", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            let known = find_member(s.team, s.view.member.name) is .Some(_)
+            button(mut v, "cancel", "", "Cancel", .Quiet, .EditMember(""))
+            button(mut v, "Save", if known { "" } else { "plus" }, if known { "Save" } else { "Add" }, .Primary, .AddMember)
+        }
+    } }
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.team.is_empty() {
+        if form { return }
         nothing(mut v, "person.2", "No team yet", "Give an agent a role once, then pick it for tasks, chat and routines. A lead can hand it work too.") { mut v =>
             button(mut v, "starters", "plus", "Add starter agents", .Secondary, .Starters)
+            button(mut v, "new", "", "Add your own", .Quiet, .EditMember(""))
         }
         return
     }
@@ -170,6 +176,7 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
         for m in s.team {
             let card = framed(mut v, 14.0)
             v.row("member-${m.name}", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
+                portrait(mut v, "face", m.name, 40.0)
                 v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                     let title = strong(mut v)
                     let quiet = meta(mut v)
@@ -190,7 +197,7 @@ fn team_pills(s: State, mut v: ui.View<Msg>) {
     let at = 0u64
     while at < s.team.len() {
         v.row("team$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            for n in at..s.team.len() { if n < at + 4 { pill(mut v, short_label(s.team[n].name, 20), s.view.role == s.team[n].name, .Role(s.team[n].name.clone())) } }
+            for n in at..s.team.len() { if n < at + 4 { pill(mut v, short_label(s.team[n].name, 20), s.view.role == s.team[n].name, .Role(s.team[n].name.clone()), if narrow(mut v) { "" } else { s.team[n].name.clone() }) } }
         }
         at += 4
     }

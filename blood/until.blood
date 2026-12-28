@@ -1,0 +1,170 @@
+namespace threadlane
+
+// An agent can stop until something on GitHub is done. The hub looks with `gh`, so no model runs while it waits.
+const UNTIL_STEP: i64 = 60
+// How long it waits when the agent names no time.
+const UNTIL_MOST: str = "1d"
+
+/// The kind and the number or name in a wait such as "checks 7" or "release v1.2", or nothing.
+priv fn read_until(text: str) -> Option<(str, str)> {
+    let parts = text.trim().split(" ")
+    if parts.len() != 2 { return .None }
+    let name = parts[1].clone()
+    if one_of(["checks", "merged", "run"], parts[0]) {
+        if name.starts_with("#") { name = name[1..].clone() }
+        let n = std.json.decode<u64>(name) ?? return .None
+        if n == 0 { return .None }
+        return .Some((parts[0].clone(), "$n"))
+    }
+    if parts[0] == "release" && valid_ref(name) { .Some((parts[0].clone(), move name)) } else { .None }
+}
+
+/// How long a plan's wait lasts at most, or empty when it has none.
+fn wake_of(plan: Plan) -> str { if plan.wake.is_empty() && !plan.until.is_empty() { UNTIL_MOST } else { plan.wake.clone() } }
+
+/// Why a plan's wait for something outside cannot be used, or empty.
+fn until_problem(plan: Plan) -> str {
+    if plan.until.is_empty() || read_until(plan.until).is_some() { "" } else { "It wants to wait for ${short_label(plan.until, 40)}. It can wait for checks 7, merged 7, run 123 or release v1.0." }
+}
+
+/// What it waits for, in words.
+fn until_words(until: str) -> str {
+    let (kind, name) = read_until(until) ?? return ""
+    match kind { "checks" => "the checks of #$name", "merged" => "#$name to be merged", "run" => "workflow run $name", _ => "the release $name" }
+}
+
+/// The plan of a run that waits for something outside.
+priv fn until_of(r: Run) -> Option<Plan> {
+    if !waits_only(r) || r.plan.is_empty() { return .None }
+    let plan = std.json.decode<Plan>(r.plan) ?? return .None
+    if plan.until.is_empty() { .None } else { .Some(plan) }
+}
+
+/// Whether a run's plan only says what it waits for, so nothing in it needs the person.
+fn holds_until(r: Run) -> bool {
+    if r.plan.is_empty() { return false }
+    let plan = std.json.decode<Plan>(r.plan) ?? return false
+    !plan.until.is_empty()
+}
+
+fn waits_outside(s: State) -> bool needs { std.sys.Clock } {
+    for p in s.projects {
+        if p.gone_as > 0 { continue }
+        for r in p.runs { if r.due.to_i64() > unix_now() && until_of(r).is_some() { return true } }
+    }
+    false
+}
+
+/// What GitHub's answer means: how it ended, or empty while it goes on.
+priv fn until_done(kind: str, name: str, raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let whole = std.json.Cursor.new(bytes.view_of())
+    let state = read(raw, "state")
+    match kind {
+        "checks" => {
+            let n = count_checks(whole)
+            if state == "MERGED" || state == "CLOSED" { "#$name is ${state.lower()}. Its checks: ${check_words(n)}." }
+            // Right after a push there are none yet.
+            else if n.total == 0 || n.busy > 0 { "" }
+            else { "The checks of #$name have ended: ${check_words(n)}." }
+        }
+        "merged" => if state == "MERGED" { "#$name was merged." } else if state == "CLOSED" { "#$name was closed without being merged." } else { "" }
+        "run" => if read(raw, "status") == "completed" { "Workflow run $name ended: ${short_label(read(raw, "conclusion"), 40)}." } else { "" }
+        _ => if read(raw, "tagName") == name && !(whole.bool_or("isDraft", true) ?? true) { "The release $name is out." } else { "" }
+    }
+}
+
+/// Look once at everything that agents wait for. A process of its own, because GitHub can be slow.
+fn poll_untils() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let lock = std.sys.Fs.try_lock_path("$home/untils.lock") ?? return 2u8
+    let .Some(guard) = move lock else { return 0u8 }
+    defer guard.release()
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let s = State { projects: [], home }
+    let _ = sync(mut db, mut s) ?? return 2u8
+    check_untils(mut db, s) ?? return 2u8
+    0u8
+}
+
+fn check_untils(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    for p in s.projects {
+        if p.gone_as > 0 { continue }
+        for r in p.runs {
+            if r.due.to_i64() <= unix_now() { continue }
+            let .Some(plan) = until_of(r) else { continue }
+            let (kind, name) = read_until(plan.until) ?? continue
+            let args: Vec<str> = match kind {
+                "run" => ["run", "view", name.clone(), "--json", "status,conclusion"]
+                "release" => ["release", "view", name.clone(), "--json", "tagName,isDraft"]
+                _ => ["pr", "view", name.clone(), "--json", "state,statusCheckRollup"]
+            }
+            let got = gh(p.directory, args)
+            let end = if got.status == DONE { until_done(kind, name, got.output) } else { "" }
+            // A release that is not there yet is what it waits for, not a problem.
+            let trouble = got.status != DONE && !(kind == "release" && got.output.contains("not found"))
+            let words = "${wait_words(plan.until, r.due.to_i64())}${if trouble { " Cannot look now: ${if got.status == NO_START { "gh, the GitHub CLI, is not installed." } else { headline(gh_reason(got.output), 120) }}" } else { "" }}"
+            // The person may have written in the meantime. Then this run is over.
+            if !end.is_empty() {
+                let _ = run_sql(mut db, "UPDATE runs SET due = ?, waiting = '', plan = '', prompt = ? WHERE id = ? AND live = 1 AND job = '' AND tries = 0", [num(unix_now().to_u64()), txt("$end\n\n${until_text(plan)}"), num(r.id)])?
+            } else if words != r.waiting {
+                let _ = run_sql(mut db, "UPDATE runs SET waiting = ? WHERE id = ? AND live = 1 AND job = '' AND tries = 0", [txt(words), num(r.id)])?
+            }
+        }
+    }
+}
+
+fn until_text(plan: Plan) -> str { if plan.text.trim().is_empty() { "Go on." } else { plan.text.trim() } }
+
+fn wait_words(until: str, due: i64) -> str needs { std.sys.Clock } {
+    if until.is_empty() { "Goes on by itself ${day_label(due)}." } else { "Waits for ${until_words(until)}, until ${day_label(due)} at the latest." }
+}
+
+/// What the agent reads when it goes on. A plan that is still there means that only its time came.
+fn wake_prompt(r: Run) -> str {
+    let plan = std.json.decode<Plan>(r.plan) ?? Plan {}
+    if r.publish || plan.until.is_empty() { r.prompt.clone() } else { "The time you gave has passed. You waited for ${until_words(plan.until)}, which was not done when Threadlane last looked.\n\n${r.prompt}" }
+}
+
+test "an agent waits for GitHub without a model, and goes on with how it ended" {
+    for bad in ["checks", "checks x", "checks 0", "checks 7 8", "release --web", "release ../x", "build 7", ""] { assert read_until(bad).is_none() }
+    assert until_words("checks #7") == "the checks of #7" && until_words("release v1.2") == "the release v1.2"
+    assert !read_plan("x\n```threadlane\n{\"until\":\"deploy 3\"}\n```", []).problem.is_empty() && !read_plan("x\n```threadlane\n{\"until\":\"run 3\",\"ask\":\"Which?\"}\n```", []).problem.is_empty()
+    let busy = "{\"state\":\"OPEN\",\"statusCheckRollup\":[{\"name\":\"a\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\"}]}"
+    let bad = "{\"state\":\"OPEN\",\"statusCheckRollup\":[{\"name\":\"a\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]}"
+    assert until_done("checks", "7", busy).is_empty() && until_done("checks", "7", "{\"state\":\"OPEN\",\"statusCheckRollup\":[]}").is_empty() && until_done("checks", "7", bad) == "The checks of #7 have ended: 1 of 1 checks failed."
+    assert until_done("merged", "7", busy).is_empty() && until_done("merged", "7", "{\"state\":\"MERGED\"}") == "#7 was merged."
+    assert until_done("run", "3", "{\"status\":\"in_progress\",\"conclusion\":\"\"}").is_empty() && until_done("run", "3", "{\"status\":\"completed\",\"conclusion\":\"success\"}").contains("success")
+    assert until_done("release", "v1", "{\"tagName\":\"v1\",\"isDraft\":true}").is_empty() && !until_done("release", "v1", "{\"tagName\":\"v1\",\"isDraft\":false}").is_empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Ship it", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "go", tree: "a", approved: true })?
+        let _ = sync(mut db, mut s)?
+        settle_turn(mut db, s, s.projects[0].runs[0], "/none", Reply { status: "Done", output: "Pushed.\n```threadlane\n{\"until\":\"checks 7\",\"text\":\"Report\"}\n```", session: "s-1" })?
+        hub_step(mut db, mut s)?
+        let r = s.projects[0].runs[1].clone()
+        assert r.live && r.job.is_empty() && r.due == unix_now().to_u64() + 86400 && r.waiting.starts_with("Waits for the checks of #7") && r.prompt == "Report" && waits_outside(s)
+        // Nothing answers here, so it goes on waiting and says why.
+        check_untils(mut db, s)?
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[1].waiting.contains("Cannot look now") && s.projects[0].runs[1].job.is_empty()
+        // The time comes, and the same session goes on although its plan is still there.
+        let _ = run_sql(mut db, "UPDATE runs SET due = 0 WHERE live = 1", [])?
+        let _ = sync(mut db, mut s)?
+        assert !waits_outside(s)
+        hub_step(mut db, mut s)?
+        let .Some(t) = read_ticket(s.projects[0].runs[1].job) else { assert false; return }
+        assert t.prompt.contains("has passed") && t.prompt.contains("Report")
+    }
+}
