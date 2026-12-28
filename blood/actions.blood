@@ -1,0 +1,282 @@
+namespace threadlane
+
+// What an agent may ask for on GitHub. It never acts itself: the worker shows the exact text and does it after a yes.
+const DEED_LIMIT: u64 = 10
+const DEED_FAILED: str = "GitHub request failed"
+const PULL_LINE: str = "Draft pull request: "
+const MERGES: [str; 3] = ["merge", "squash", "rebase"]
+
+/// One change on GitHub.
+@derive(std.Json) struct Deed {
+    // pull_request, comment, issue, ready, merge, close, label or tag.
+    act: str = ""
+    number: u64 = 0
+    @std.Json(omit_empty) title: str = ""
+    @std.Json(omit_empty) text: str = ""
+    @std.Json(omit_empty) method: str = ""
+    @std.Json(omit_empty) labels: Vec<str> = []
+    @std.Json(omit_empty) remove: Vec<str> = []
+    @std.Json(omit_empty) tag: str = ""
+    // The branch or commit a tag goes on.
+    @std.Json(omit_empty) at: str = ""
+}
+
+const DEED_FORM: str = "If the work needs a change on GitHub, do not make it yourself. Ask for it by ending your reply with one block in exactly this form. The person sees all of it and decides, and it is done in this order:
+```threadlane
+{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
+```
+The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7} and {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"}. A block holds a question, tasks or GitHub requests, never two of them."
+const PULL_FORM: str = " To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}."
+
+/// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
+fn deeds_problem(deeds: Vec<Deed>) -> str {
+    if deeds.len() > DEED_LIMIT { return "It asks for more than $DEED_LIMIT changes on GitHub." }
+    for d in deeds {
+        let numbered = one_of(["comment", "ready", "merge", "close", "label"], d.act)
+        if !numbered && !one_of(["pull_request", "issue", "tag"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
+        if numbered && d.number == 0 { return "A ${d.act} request has no number." }
+        if (d.act == "pull_request" || d.act == "issue") && (d.title.trim().is_empty() || d.title.contains("\n")) { return "A ${d.act} request needs a title of one line." }
+        if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
+        if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
+        if d.act == "label" && d.labels.is_empty() && d.remove.is_empty() { return "A label request names no labels." }
+        for names in [d.labels.clone(), d.remove.clone()] { for x in names { if x.trim().is_empty() || x.contains(",") || x.contains("\n") || x.contains("\"") { return "A label request has a name that cannot be used." } } }
+        if d.act == "tag" && (!valid_ref(d.tag) || (!d.at.is_empty() && !valid_ref(d.at))) { return "A tag request has a name that cannot be used." }
+    }
+    ""
+}
+
+/// A branch, tag or commit that is safe in an address and as an argument.
+priv fn valid_ref(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with("-") || name.starts_with("/") || name.contains("..") { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/') { return false }
+    }
+    true
+}
+
+priv fn merge_method(d: Deed) -> str { if d.method.is_empty() { "merge" } else { d.method.clone() } }
+
+/// One request in words, with everything that will be sent. `about` is what GitHub says about its target.
+fn deed_words(d: Deed, about: str = "") -> str {
+    let on = if about.is_empty() { "#${d.number}" } else { "#${d.number} $about" }
+    let line = match d.act {
+        "pull_request" => "Push the task's branch and open a draft pull request, or update the one it has: ${d.title}"
+        "comment" => "Comment on $on:"
+        "issue" => "Open an issue: ${d.title}"
+        "ready" => "Mark $on ready for review"
+        "merge" => "Merge $on (${merge_method(d)})"
+        "close" => "Close $on"
+        "label" => {
+            let parts: Vec<str> = []
+            if !d.labels.is_empty() { parts.push("add ${std.text.join(d.labels, ", ")}") }
+            if !d.remove.is_empty() { parts.push("remove ${std.text.join(d.remove, ", ")}") }
+            "Labels on $on: ${std.text.join(parts, "; ")}"
+        }
+        _ => "Create the tag ${d.tag} at ${if about.is_empty() { if d.at.is_empty() { "the default branch" } else { d.at.clone() } } else { about.clone() }}"
+    }
+    if one_of(["pull_request", "comment", "issue"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
+}
+
+fn deeds_text(deeds: Vec<Deed>, about: Vec<str> = []) -> str {
+    let rows: Vec<str> = []
+    for i in 0..deeds.len() { rows.push("${i + 1}. ${deed_words(deeds[i], if i < about.len() { about[i].clone() } else { "" })}") }
+    std.text.join(rows, "\n")
+}
+
+/// End the agent's run and queue what it asked for, as a run that waits for the person. Both land together.
+fn hand_over(mut db: bsqlite.Database, r: Run, dir: str, move reply: Reply, a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let words = deeds_text(a.plan.github)
+    reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
+    db.transaction_immediate { mut tx =>
+        let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1", [num(r.id)])?, 0, 0)
+        if task != 0 {
+            finish(mut tx, r, reply)?
+            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true })?
+            let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
+        }
+    }?
+    discard(dir)
+}
+
+/// What a queued GitHub run was asked to do. Empty for the button that opens a draft pull request.
+fn deeds_of(r: Run) -> Vec<Deed> {
+    if !r.publish || r.plan.is_empty() { return [] }
+    let plan = std.json.decode<Plan>(r.plan) ?? return []
+    plan.github.clone()
+}
+
+fn publish_name(r: Run) -> str { if r.plan.is_empty() { "Draft pull request" } else { "GitHub request" } }
+
+/// The pull request a run opened, or empty.
+fn opened_pull(output: str) -> str {
+    for line in std.text.lines(output) {
+        let url = if line.starts_with(PULL_LINE) { line[PULL_LINE.len()..line.len()].trim() } else { output.trim() }
+        if !pull_path(url).is_empty() { return url }
+    }
+    ""
+}
+
+/// What one target is now, in words, or the reason GitHub gave.
+struct Seen { about: str = "", sha: str = "", pull: bool = false, problem: str = "" }
+
+/// `gh` prints GitHub's raw answer first and says what went wrong last.
+priv fn gh_reason(output: str) -> str {
+    let last = ""
+    for line in std.text.lines(output) { if !line.trim().is_empty() { last = short_label(line.trim(), 200) } }
+    move last
+}
+
+priv fn has(row: std.json.Cursor, key: str) -> bool {
+    let _ = row.field(key) ?? return false
+    true
+}
+
+priv fn see(dir: str, repo: str, d: Deed) -> Seen needs { std.sys.Process } {
+    if d.act == "issue" || d.act == "pull_request" { return Seen {} }
+    if d.act == "tag" {
+        let at = if d.at.is_empty() { "HEAD" } else { d.at.clone() }
+        let r = gh(dir, ["api", "repos/$repo/commits/$at", "--jq", ".sha"])
+        if r.status != "Done" { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
+        return Seen { about: "${if d.at.is_empty() { "the default branch" } else { at }}, commit ${r.output}", sha: r.output.clone() }
+    }
+    let known = gh(dir, ["api", "repos/$repo/issues/${d.number}"])
+    if known.status != "Done" { return Seen { problem: "Cannot find #${d.number}: ${gh_reason(known.output)}" } }
+    let bytes = std.bytes.of_str(known.output)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let pull = has(row, "pull_request")
+    let s = Seen { pull, about: "\"${headline(value(row, "title"), 200)}\"" }
+    if (d.act == "merge" || d.act == "ready") && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
+    if d.act == "merge" {
+        let head = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.sha + \" \" + .base.ref"])
+        let gap = if head.status == "Done" { head.output.find(" ") ?? 0 } else { 0 }
+        if gap == 0 { return Seen { problem: "Cannot read #${d.number}: ${gh_reason(head.output)}" } }
+        s.sha = head.output[0..gap].clone()
+        s.about = "${s.about} into ${head.output[gap + 1..head.output.len()]}, at commit ${s.sha}"
+    }
+    move s
+}
+
+/// Everything a yes will do, read from GitHub just before asking.
+struct Request { repo: str = "", seen: Vec<Seen> = [], question: str = "", problem: str = "" }
+
+fn prepare_deeds(dir: str, t: Ticket) -> Request needs { std.sys.Process } {
+    let bad = deeds_problem(t.deeds)
+    if !bad.is_empty() { return Request { problem: move bad } }
+    let named = gh(dir, ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+    if named.status != "Done" { return Request { problem: "Cannot tell which GitHub repository this is: ${gh_reason(named.output)}" } }
+    let q = Request { repo: named.output.clone() }
+    let about: Vec<str> = []
+    for d in t.deeds {
+        if d.act == "pull_request" && t.tree.is_empty() { return Request { problem: "Only a task with its own branch can open a pull request." } }
+        let s = see(dir, q.repo, d)
+        if !s.problem.is_empty() { return Request { problem: s.problem.clone() } }
+        about.push(s.about.clone())
+        q.seen.push(move s)
+    }
+    q.question = "Do this on GitHub in ${q.repo} from ${t.node}?\n${deeds_text(t.deeds, about)}"
+    move q
+}
+
+/// Do what was approved, in order, and stop at the first failure.
+fn perform(home: str, dir: str, t: Ticket, q: Request) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let rows: Vec<str> = []
+    for i in 0..t.deeds.len() {
+        let d = t.deeds[i]
+        let r = do_deed(home, dir, t, q, i)
+        if r.status != "Done" {
+            rows.push("Failed: ${deed_words(d).lines()[0]}\n${gh_reason(r.output)}")
+            if i + 1 < t.deeds.len() { rows.push("The rest was not done:\n${deeds_text(t.deeds[i + 1..t.deeds.len()].to_vec())}") }
+            return Reply { status: DEED_FAILED, output: std.text.join(rows, "\n") }
+        }
+        rows.push(match d.act {
+            "pull_request" => "$PULL_LINE${r.output}"
+            "comment" => "Commented: ${r.output}"
+            "issue" => "Opened an issue: ${r.output}"
+            "ready" => "Marked #${d.number} ready for review."
+            "merge" => "Merged #${d.number}."
+            "close" => "Closed #${d.number}."
+            "label" => "Changed the labels on #${d.number}."
+            _ => "Created the tag ${d.tag}."
+        })
+    }
+    Reply { status: "Done", output: std.text.join(rows, "\n") }
+}
+
+priv fn do_deed(home: str, dir: str, t: Ticket, q: Request, i: u64) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let d = t.deeds[i]
+    let at = "repos/${q.repo}"
+    match d.act {
+        "pull_request" => publish(home, t, d.title, d.text)
+        "comment" => gh(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"])
+        "issue" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
+        "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.repo.clone()])
+        "merge" => {
+            // GitHub refuses another commit by itself, but not another base branch.
+            if see(dir, q.repo, d).about != q.seen[i].about { return Reply { status: DEED_FAILED, output: "The pull request changed after you were asked, so it was not merged." } }
+            gh(dir, ["api", "-X", "PUT", "$at/pulls/${d.number}/merge", "-f", "sha=${q.seen[i].sha}", "-f", "merge_method=${merge_method(d)}", "--jq", ".message"])
+        }
+        "close" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=closed", "--jq", ".state"])
+        "label" => {
+            // The API would create a label that does not exist. These commands refuse it.
+            let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.repo.clone()]
+            if !d.labels.is_empty() { args.push("--add-label"); args.push(std.text.join(d.labels, ",")) }
+            if !d.remove.is_empty() { args.push("--remove-label"); args.push(std.text.join(d.remove, ",")) }
+            gh(dir, args)
+        }
+        _ => gh(dir, ["api", "$at/git/refs", "-f", "ref=refs/tags/${d.tag}", "-f", "sha=${q.seen[i].sha}", "--jq", ".ref"])
+    }
+}
+
+test "GitHub requests are checked and shown in full" {
+    let a = read_plan("Ready.\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"One\\nTwo\"},{\"act\":\"merge\",\"number\":7,\"method\":\"squash\"},{\"act\":\"tag\",\"tag\":\"v1\"}]}\n```", [])
+    assert a.message == "Ready." && a.problem.is_empty()
+    assert deeds_text(a.plan.github, ["\"Fix\"", "\"Fix\" into main, at commit abc", ""]) == "1. Comment on #7 \"Fix\":\n   One\n   Two\n2. Merge #7 \"Fix\" into main, at commit abc (squash)\n3. Create the tag v1 at the default branch"
+    for bad in ["{\"act\":\"delete\"}", "{\"act\":\"comment\",\"text\":\"x\"}", "{\"act\":\"comment\",\"number\":7}", "{\"act\":\"issue\",\"title\":\" \"}", "{\"act\":\"merge\",\"number\":7,\"method\":\"--admin\"}", "{\"act\":\"label\",\"number\":7}", "{\"act\":\"label\",\"number\":7,\"labels\":[\"a,b\"]}", "{\"act\":\"tag\",\"tag\":\"-x\"}", "{\"act\":\"tag\",\"tag\":\"v1\",\"at\":\"../../x\"}"] {
+        let b = read_plan("x\n```threadlane\n{\"github\":[$bad]}\n```", [])
+        assert !b.problem.is_empty() && b.plan.github.is_empty()
+    }
+    assert !read_plan("x\n```threadlane\n{\"ask\":\"Which?\",\"github\":[{\"act\":\"close\",\"number\":7}]}\n```", []).problem.is_empty()
+    assert opened_pull("Commented: https://github.com/a/b/pull/7\n${PULL_LINE}https://github.com/a/b/pull/8") == "https://github.com/a/b/pull/8"
+    assert opened_pull("https://github.com/a/b/pull/7\n") == "https://github.com/a/b/pull/7" && opened_pull("Commented: https://github.com/a/b/pull/7").is_empty()
+}
+
+test "a GitHub request ends the agent's run and waits, in every mode" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects("/pool/worker-mac", std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let _ = run_sql(mut db, "UPDATE projects SET mode = 2", [])?
+        let s = State { projects: [], home: "/board" }
+        // A task has a branch to push. A lead has none, but can still ask.
+        for kind in [TASK, GOAL] {
+            let task = add_task(mut db, 1, "Add export", kind, [])?
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "Add export", tree: if kind == TASK { "*" } else { "" } })?
+            hub_step(mut db, mut s)?
+            let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
+            assert t.prompt.contains("\"github\"") && t.prompt.contains("\"pull_request\"") == (kind == TASK)
+            let asked = Reply { status: "Done", output: "Done.\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Hi\"}]}\n```", session: "s-1", changes: "a.txt" }
+            assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
+            hub_step(mut db, mut s)?
+            hub_step(mut db, mut s)?
+            let runs = s.projects[0].runs.clone()
+            let work = runs[runs.len() - 2].clone()
+            assert work.status == "Done" && work.output == "Done." && work.session == "s-1" && runs[runs.len() - 1].publish
+            let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
+            assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
+            // Its question waits, although this project approves everything else.
+            std.sys.Fs.make_dir_all("${s.live[0].dir}/.ask-1") ?? fail bsqlite.Error.Io
+            assert save_projects("${s.live[0].dir}/.ask-1/question", "Do this on GitHub in a/b from mac?\n1. Comment")
+            hub_step(mut db, mut s)?
+            hub_step(mut db, mut s)?
+            assert s.live[0].request.contains(".ask-1") && !(std.sys.Fs.exists("${s.live[0].dir}/.ask-1/answer") ?? true)
+            assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Declined", output: "" }))
+            hub_step(mut db, mut s)?
+            assert s.live.is_empty()
+        }
+    }
+}

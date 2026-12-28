@@ -292,14 +292,15 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             icon(mut v, "icon", if run.publish { "arrow.triangle.pull" } else { "sparkle" }, 13.0, MUTED)
             let name = strong(mut v)
             let quiet = meta(mut v)
-            v.text("agent", if run.publish { "Draft pull request" } else { run_name(run) }, name)
+            v.text("agent", if run.publish { publish_name(run) } else { run_name(run) }, name)
             if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${run.node}", quiet) }
             if !run.model.is_empty() { v.text("model", run.model, quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(j)) }
             chip(mut v, "status", run.status)
         }
-        if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
+        if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt) } }
+        else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
         if !run.waiting.is_empty() {
             let quiet = muted(mut v)
             para(mut v, "waiting", run.waiting, quiet)
@@ -380,12 +381,12 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     let r = p.runs[i]
                     if !p.turns.contains(r.task) { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
-                        said(mut v, r.prompt)
+                        if r.publish { prose(mut v, "asked", r.prompt) } else { said(mut v, r.prompt) }
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             icon(mut v, "icon", "sparkle", 13.0, MUTED)
                             let name = strong(mut v)
                             let quiet = meta(mut v)
-                            v.text("agent", run_name(r), name)
+                            v.text("agent", if r.publish { publish_name(r) } else { run_name(r) }, name)
                             if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
                             if r.status != "Done" { chip(mut v, "state", r.status) }
                             push(mut v)
@@ -618,7 +619,7 @@ fn history(p: Project, mut v: ui.View<Msg>) {
             let run = p.runs[j]
             if run.task >= p.tasks.len() { continue }
             let st = ui.Style { hover_bg: .Some(rgb(CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
-            let name = if run.publish { "Draft pull request: ${headline(p.tasks[run.task], 70)}" } else { headline(p.tasks[run.task], 90) }
+            let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task], 70)}" } else { headline(p.tasks[run.task], 90) }
             press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)
                 let small = meta(mut v)

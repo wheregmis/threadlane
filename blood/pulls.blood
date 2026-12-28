@@ -121,10 +121,10 @@ fn settle_news(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { b
 
 /// Add the pull requests that tasks have opened since the last look.
 fn find_pulls(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT task, output FROM runs WHERE publish = 1 AND status = 'Done' AND task NOT IN (SELECT task FROM pulls) ORDER BY id")?
+    let rows = db.query("SELECT task, output FROM runs WHERE publish = 1 AND live = 0 AND task NOT IN (SELECT task FROM pulls) ORDER BY id")?
     for i in 0..rows.len() {
-        let url = text_at(rows, i, 1).trim()
-        if !pull_path(url).is_empty() { let _ = run_sql(mut db, "INSERT OR REPLACE INTO pulls(task, url) VALUES(?, ?)", [num(num_at(rows, i, 0)), txt(url)])? }
+        let url = opened_pull(text_at(rows, i, 1))
+        if !url.is_empty() { let _ = run_sql(mut db, "INSERT OR REPLACE INTO pulls(task, url) VALUES(?, ?)", [num(num_at(rows, i, 0)), txt(url)])? }
     }
 }
 
@@ -165,7 +165,7 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
 fn has_pulls(s: State) -> bool {
     for p in s.projects {
         for r in p.runs {
-            if !r.publish || r.status != "Done" || pull_path(r.output.trim()).is_empty() { continue }
+            if !r.publish || r.live || opened_pull(r.output).is_empty() { continue }
             let known = pull_of(s, p.ids[r.task])
             if known is .Some(x) && (x.state == "MERGED" || x.state == "CLOSED") { continue }
             return true

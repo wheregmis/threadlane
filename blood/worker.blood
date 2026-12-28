@@ -12,6 +12,8 @@ namespace threadlane
     review: bool = false
     @std.Json(omit_empty) tree: str = ""
     publish: bool = false
+    // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
+    @std.Json(omit_empty) deeds: Vec<Deed> = []
     @std.Json(omit_empty) model: str = ""
     // Worktrees of the tasks this one builds on.
     @std.Json(omit_empty) bases: Vec<str> = []
@@ -145,19 +147,26 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
+    let home = std.os.env("HOME") ?? return 2u8
+    let kept = tree_path(home, t.tree)
+    let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
+    let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(at, t) }
+    if !wanted.problem.is_empty() {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
+    }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
+    let question = if !t.deeds.is_empty() { wanted.question.clone() } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
-    if (t.review || t.publish) && !ask(dir, question, 86400) {
+    if (t.review || t.publish || !t.deeds.is_empty()) && !ask(dir, question, 86400) {
         let halted = std.sys.Fs.exists("$dir/stop") ?? false
         let denied = Reply { status: if halted { "Stopped" } else { "Declined" }, output: if halted { "Stopped before launch." } else { "Denied or expired before launch." } }
         if save_projects("$dir/result", std.json.encode(denied)) { return 0u8 }
         return 2u8
     }
-    let home = std.os.env("HOME") ?? return 2u8
-    if t.publish {
-        return if save_projects("$dir/result", std.json.encode(publish(home, t))) { 0u8 } else { 2u8 }
+    if t.publish || !t.deeds.is_empty() {
+        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt) } else { perform(home, at, t, wanted) }
+        return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
     defer { if move slot is .Some(held) { held.release() } }

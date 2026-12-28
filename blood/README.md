@@ -57,7 +57,10 @@ answer replaces them. `threadlane show T-1` prints the same.
 Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
 to the Rust app, and links the terminal command as `threadlane-blood` in
 `~/.local/bin`. **Machines** in the app, or `threadlane update`, looks for a new
-version and installs it. An update must carry the project's signature. The hub
+version and installs it. Both check the project's signature. `install.sh` only
+compares the download with the checksum in the same GitHub release, because a
+Mac has no built-in tool for this kind of signature, so use the app or
+`threadlane update` once it is installed. The hub
 restarts with it, and running agents continue.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
@@ -129,7 +132,7 @@ Each project has an **Approvals** tab with three modes:
 - **Also let Claude use its tools** stops those questions too. Claude's commands can read
   your other files and use the network, so use it only for projects you trust.
 
-A lead's plan, a draft pull request and an agent's question wait for you in every mode.
+A lead's plan, any change on GitHub and an agent's question wait for you in every mode.
 
 Agents cannot approve or start work in your name. On macOS the system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
@@ -224,6 +227,21 @@ has. `gh` must be signed in on the machine that ran the task.
 | Claude | Edits files itself. Each shell command waits in the Inbox |
 | OpenCode | Edits and runs commands. Paths outside the worktree are refused |
 | Antigravity | Edits and runs commands in its terminal sandbox |
+
+### Changes on GitHub that agents ask for
+
+An agent can ask to open its draft pull request, comment, open an issue, change labels,
+mark a pull request ready, merge or close it, or create a tag. Inbox shows the repository,
+the full text and the targets' titles, and one approval covers the whole list. In the
+terminal, use `threadlane approve T-1` or `threadlane decline T-1`.
+
+- The machine that ran the agent does it, with the `gh` login there. The agent gets no
+  access itself, and hears the result only if you tell it.
+- A merge names its commit and base branch. If either changed after you were asked, it
+  is not merged.
+- The list is done in order and stops at the first failure. The task shows what was done
+  and what was not.
+- Chats and leads can ask too, except for a pull request, because they have no branch.
 
 Claude, OpenCode and Antigravity also start with rules that refuse `git push`
 and the `gh` commands that change something. Those rules catch the plain

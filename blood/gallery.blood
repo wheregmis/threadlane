@@ -87,6 +87,16 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
         shot(g, dir, "plan", 1240.0, 760.0)
+        let wanted = Plan { github: [Deed { act: "pull_request", title: "Add a CSV export to the audit log", text: "Streams the log from /audit/export.\n\nTested with an empty log and with commas in values." }, Deed { act: "comment", number: 41, text: "The export is ready for a first look." }, Deed { act: "merge", number: 40, method: "squash" }] }
+        let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
+        g.live[2].question = "Do this on GitHub in you/web from Local?\n${deeds_text(wanted.github, pinned)}"
+        shot(g, dir, "github", 1240.0, 760.0)
+        let done = Run { id: 90, task: 0, agent: "Codex", status: "Done", node: "Local", publish: true, plan: std.json.encode(wanted), prompt: deeds_text(wanted.github), output: "${PULL_LINE}https://github.com/you/web/pull/42\nCommented: https://github.com/you/web/issues/41#issuecomment-1\nMerged #40." }
+        g.projects[0].runs.push(move done)
+        on(mut g, .Task(0), mut cmds)
+        shot(g, dir, "github-task", 1240.0, 760.0)
+        let _ = g.projects[0].runs.pop()?
+        navigate(mut g, 0)
         let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"] }
         let at = g.live[2].index
         let kept = (g.live[2].clone(), g.projects[g.live[2].project].runs[at].clone())

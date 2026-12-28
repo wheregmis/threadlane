@@ -1,6 +1,6 @@
 namespace threadlane
 
-// How much a project may do without asking. Pushing a branch and a lead's plan always ask.
+// How much a project may do without asking. Changes on GitHub and a lead's plan always ask.
 const MODES: [str; 3] = ["ask", "start", "trust"]
 const MODE_NAMES: [str; 3] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools"]
 const MODE_WORDS: [str; 3] = [
@@ -97,7 +97,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         let quiet = muted(mut v)
-        para(mut v, "always", "A lead's plan, a draft pull request and an agent's question always wait for you.", quiet)
+        para(mut v, "always", "A lead's plan, anything on GitHub and an agent's question always wait for you.", quiet)
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
         let title = strong(mut v)
         v.text("rules", "Always allowed here", title)

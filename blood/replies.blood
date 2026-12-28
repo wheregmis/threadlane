@@ -14,7 +14,7 @@ const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not
 ```"
 
 /// What an agent is told after its first message, so it can ask or suggest. A chat needs no form to ask.
-fn manners(chat: bool) -> str { if chat { "\n\n---\n$SUGGEST_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } }
+fn manners(chat: bool) -> str { if chat { "\n\n---\n$SUGGEST_FORM\n\n$DEED_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } }
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]
@@ -26,9 +26,10 @@ fn ask_text(plan: Plan) -> str {
 fn settle_turn(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     if reply.status == "Done" && !r.publish {
         let a = read_plan(reply.output, team)
-        if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent suggested tasks, but they could not be used. ${a.problem}" }
+        if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
             note_down(mut db, r, mut reply, mut a)?
+            if !a.plan.github.is_empty() { hand_over(mut db, r, dir, move reply, a)?; return }
             if hold(mut db, team, r, dir, reply, a, "Done")? { return }
         }
     }

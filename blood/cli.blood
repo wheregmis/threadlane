@@ -414,7 +414,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if pull_of(s, p.ids[k]) is .Some(x) { say("${x.url}  ${x.words}") }
         for r in p.runs {
             if r.task != k { continue }
-            say("\n${if r.publish { "Draft pull request" } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}")
+            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${r.prompt}") }
             if !r.question.is_empty() { say(r.question) }
             if !r.output.is_empty() { say(r.output) }

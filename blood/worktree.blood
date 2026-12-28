@@ -1,8 +1,9 @@
 namespace threadlane
 
-// Direct forms of shared effects. The draft pull request goes through the Inbox instead.
-const DENIED: [str; 17] = ["git push", "gh pr create", "gh pr merge", "gh pr close", "gh pr review", "gh pr edit",
-    "gh pr comment", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "pkill", "killall"]
+// Direct forms of shared effects. These go through the Inbox instead.
+const DENIED: [str; 26] = ["git push", "gh pr create", "gh pr merge", "gh pr close", "gh pr review", "gh pr edit",
+    "gh pr comment", "gh pr ready", "gh pr reopen", "gh issue create", "gh issue comment", "gh issue close", "gh issue reopen", "gh issue edit", "gh issue delete",
+    "gh label", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "pkill", "killall"]
 
 fn denied(before: str, after: str) -> str {
     let rows: Vec<str> = []
@@ -79,7 +80,7 @@ fn subject(prompt: str) -> str {
 }
 
 /// Push the task branch and open its draft, or update the pull request it already has.
-fn publish(home: str, t: Ticket) -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn publish(home: str, t: Ticket, title: str, text: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, t.tree)
     if t.tree.is_empty() || !(std.sys.Fs.exists("$path/.git") ?? false) {
         return Reply { status: "Publish failed", output: "The task worktree is missing on this machine." }
@@ -89,7 +90,7 @@ fn publish(home: str, t: Ticket) -> Reply needs { std.sys.Process, std.sys.Fs } 
     if pushed.status != "Done" { return Reply { status: "Publish failed", output: pushed.output.clone() } }
     let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
     if known.status == "Done" { return move known }
-    let made = gh(path, ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(t.prompt), "--body", t.prompt.clone()])
+    let made = gh(path, ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(title), "--body", text.clone()])
     if made.status != "Done" { made.status = "Publish failed" }
     move made
 }

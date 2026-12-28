@@ -23,6 +23,7 @@ const PLAN_LIMIT: u64 = 12
     // Notes for the project to add, and the numbers of ones to retire.
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
+    @std.Json(omit_empty) github: Vec<Deed> = []
 }
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
@@ -50,6 +51,8 @@ $PLAN_FORM
 Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks for another, or an agent with a role in parentheses fits the task better. Name an agent without its role. Before the block, say in two or three sentences how you split the work. If the goal is only a question, answer it without a block.
 
 $ASK_FORM
+
+$DEED_FORM
 
 $NOTE_FORM$routine$known"
 }
@@ -79,6 +82,9 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
         if t.title.trim().is_empty() { problem = "Task ${i + 1} in the plan has no title." }
         if !t.agent.is_empty() && cast(team, t.agent, "").is_none() { problem = "The plan names an unknown agent, ${short_label(t.agent, 40)}." }
         for n in t.after { if n == 0 || n > i { problem = "Task ${i + 1} in the plan waits for a task that does not come before it." } }
+    }
+    if !plan.github.is_empty() {
+        problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
     if !problem.is_empty() { plan = Plan {} }
     Answer { message, plan, problem }
@@ -120,6 +126,7 @@ fn settle_lead(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, mo
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
             note_down(mut db, r, mut reply, mut a)?
+            if !a.plan.github.is_empty() { hand_over(mut db, r, dir, move reply, a)?; return }
             if hold(mut db, team, r, dir, reply, a, "Waiting on you")? { return }
         }
     }
@@ -198,7 +205,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             for j in 0..p.runs.len() {
                 if p.runs[j].task != g { continue }
                 if p.runs[j].live { ready = false }
-                lead = .Some(j)
+                if !p.runs[j].publish { lead = .Some(j) }
             }
             let lines: Vec<str> = ["The tasks from your plan have ended. Results:"]
             for id in children {

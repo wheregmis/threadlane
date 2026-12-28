@@ -168,7 +168,7 @@ fn routine_note(s: State, p: Project, k: u64) -> str {
     for r in s.routines {
         if r.task != p.ids[k] { continue }
         let last = ""
-        for run in p.runs { if run.task == k && run.status == "Done" && !run.output.is_empty() { last = run.output.clone() } }
+        for run in p.runs { if run.task == k && !run.publish && run.status == "Done" && !run.output.is_empty() { last = run.output.clone() } }
         let past = if last.is_empty() { " This is its first run." } else { " If nothing changed since your last answer, say so in one sentence. Your last answer was:\n\n${short_label(last, 3000)}" }
         return "\n\nThis goal repeats (${r.rule}). Answer it directly from the project's files and Git history, and propose tasks only for work that is needed now.$past"
     }
