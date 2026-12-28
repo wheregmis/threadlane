@@ -21,7 +21,10 @@ const HELP: str = "Threadlane
   threadlane show T-1                        Show a task's runs, results and changes
   threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
-  threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside
+  threadlane follow LINK [T-1] | unfollow LINK   Hear about a pull request or issue on GitHub, in a task of its own or in T-1
+  threadlane review T-1 | LINK [AGENT]       Let an agent review finished work, or a pull request of this project
+  threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside.
+                                             For a finished review, fix sends it to the agent whose work it is about
   threadlane unsend T-1                      Take back your last message, as long as no agent has read it
   threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
@@ -165,7 +168,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -285,6 +288,36 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         start(mut db, mut s, if node.is_empty() { "Local" } else { node.clone() })?
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued. Approve the lead, then its plan: threadlane inbox")
+        return 0u8
+    }
+    if verb == "follow" || verb == "unfollow" || (verb == "review" && n > 1 && !thread_url(args[1]).is_empty()) {
+        if n < 2 || n > (if verb == "unfollow" { 2 } else { 3 }) { return problem(usage) }
+        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+        let i = s.project
+        if verb == "unfollow" {
+            let count = 0u64
+            for x in s.pulls { if x.follow && x.url == thread_url(args[1]) && spot(s.projects[i], x.task) is .Some(_) && unfollow(mut db, x.task, x.url)? { count += 1 } }
+            if count == 0 { return problem("Nothing here follows ${args[1]}.") }
+            say("Done.")
+            return 0u8
+        }
+        if verb == "review" {
+            let id = review_pull(mut db, mut s, i, args[1], if n == 3 { args[2].clone() } else { "" })?
+            if id == 0 { return problem(s.notice) }
+            if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
+            say("Queued as T-$id.")
+            return 0u8
+        }
+        let task = 0u64
+        if n == 3 {
+            let .Some(at) = locate(s, args[2]) else { return problem("There is no task ${args[2]}.") }
+            if at.project != i { return problem("${args[2]} belongs to another folder.") }
+            task = s.projects[i].ids[at.task]
+        }
+        let (wrong, id) = follow_thread(mut db, s, i, args[1], task)?
+        if !wrong.is_empty() { return problem(wrong) }
+        if !ensure_hub(s.home) { return problem("Followed, but the hub could not start.") }
+        say("T-$id follows ${thread_name(thread_url(args[1]))}. News comes to the inbox.")
         return 0u8
     }
     if verb == "routine" {
@@ -764,7 +797,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let last = last_run(p, k)
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || (verb == "decline" && n == 3) { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
     if verb == "history" {
         say(describe(p, k))
         for line in retrace(mut db, p, k)? { say(line) }
@@ -806,7 +839,16 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     }
     // Whose limit decides whether the new run starts at once.
     let role = if last_work(p, k) is .Some(j) { p.runs[j].role.clone() } else { "" }
-    if verb == "fix" || verb == "dismiss" {
+    if verb == "review" {
+        let id = review_task(mut db, mut s, at.project, k, if n == 3 { args[2].clone() } else { "" })?
+        if id == 0 { return problem(s.notice) }
+        if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
+        say("Queued as T-$id.")
+        return 0u8
+    }
+    if verb == "fix" && reviewed(p, k) is .Some(_) {
+        if !send_review(mut db, mut s, at.project, k)? { return problem(s.notice) }
+    } else if verb == "fix" || verb == "dismiss" {
         let open = pulls_of(s, p.ids[k])
         if open.is_empty() { return problem("T-${p.ids[k]} has no pull request.") }
         if open.all(|x| x.news.is_empty()) { return problem("GitHub has no news for T-${p.ids[k]}.") }

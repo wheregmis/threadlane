@@ -27,6 +27,18 @@ fn branch(tree: str) -> str { "threadlane-blood/$tree" }
 
 fn tree_path(home: str, tree: str) -> str { "$home/.threadlane-worktrees/$tree" }
 
+// What a review compares with, in Git's settings for its branch.
+const REVIEW_BASE: str = "threadlane-review-base"
+
+/// Get the code of pull request `number` and what it goes into. Empty when that worked.
+priv fn fetch_pull(cwd: str, number: str) -> (str, str) needs { std.sys.Process } {
+    let into = gh(cwd, ["pr", "view", number.clone(), "--json", "baseRefName", "--jq", ".baseRefName"])
+    if into.status != "Done" || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
+    let got = git(cwd, ["fetch", "--quiet", "origin", "+refs/pull/$number/head:refs/threadlane/pull/$number", "+refs/heads/${into.output}:refs/remotes/origin/${into.output}"])
+    if got.status != "Done" { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
+    ("", git(cwd, ["rev-parse", "refs/remotes/origin/${into.output}"]).output)
+}
+
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
 fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, tree)
@@ -39,7 +51,13 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
         // Offline, the last known state of the branch is still a good start.
         let _ = git(cwd, ["fetch", "--quiet", "origin", "+refs/heads/${base[7..base.len()]}:refs/remotes/$base"])
     }
-    let start = if base.is_empty() { "HEAD" } else { base.clone() }
+    let into = ""
+    if known.status != "Done" && base.starts_with("pull/") {
+        let (wrong, found) = fetch_pull(cwd, base[5..base.len()])
+        if !wrong.is_empty() { return Reply { status: "Workspace failed", output: move wrong } }
+        into = move found
+    }
+    let start = if base.is_empty() { "HEAD" } else if base.starts_with("pull/") { "refs/threadlane/$base" } else { base.clone() }
     if known.status != "Done" && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != "Done" {
         return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
     }
@@ -47,6 +65,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
         else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), start.clone()]) }
     if made.status != "Done" { return Reply { status: "Workspace failed", output: made.output.clone() } }
     if known.status == "Done" || (bases.is_empty() && base.is_empty()) { return Reply { status: "Done", output: move path } }
+    if into.is_empty() { into = git(path, ["rev-parse", "HEAD"]).output }
     // Start from the work of the tasks this one waited for.
     for other in bases {
         let from = branch(other)
@@ -59,6 +78,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     // The task's own changes are counted from here, not from the checkout.
     let head = git(path, ["rev-parse", "HEAD"])
     let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
+    if !into.is_empty() { let _ = git(cwd, ["config", "branch.$name.$REVIEW_BASE", into.clone()]) }
     Reply { status: "Done", output: move path }
 }
 
@@ -212,7 +232,7 @@ priv fn publish_one(p: Part, t: Ticket, base: str, title: str, text: str) -> Rep
     let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
     if known.status == "Done" { return move known }
     let args: Vec<str> = ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(title), "--body", text.clone()]
-    if !base.is_empty() { args.push("--base"); args.push(if base.starts_with("origin/") { base[7..base.len()].clone() } else { base.clone() }) }
+    if !base.is_empty() && !base.starts_with("pull/") { args.push("--base"); args.push(if base.starts_with("origin/") { base[7..base.len()].clone() } else { base.clone() }) }
     gh(path, args)
 }
 

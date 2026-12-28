@@ -147,6 +147,9 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "copies", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
         shot(mut s, dir, "new-task", 860.0, 560.0)
+        s.projects[s.project].task_draft = "https://github.com/you/web/pull/31"
+        shot(mut s, dir, "new-link", 860.0, 560.0)
+        s.projects[s.project].task_draft = ""
         let far = sample()
         far.page = 4
         far.target = 1
@@ -288,7 +291,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut spent, dir, "usage", 1240.0, 760.0)
         shot(mut spent, dir, "usage-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
-        g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }]
+        g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }, Pull { task: 1, url: "https://github.com/other/lib/issues/3", state: "OPEN", words: "Open", follow: true }]
         navigate(mut g, 0)
         shot(mut g, dir, "pull-inbox", 1240.0, 760.0)
         on(mut g, .Task(0), mut cmds)

@@ -525,8 +525,21 @@ the Inbox, once each:
 
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
 result, then choose **Open draft pull request** again to push it. **Dismiss** sets the news
-aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`. Only pull requests
-that Threadlane opened on github.com are read.
+aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
+
+To hear about any other pull request or issue on github.com, paste its link as a new task and
+choose **Follow it**, or run `threadlane follow LINK`. You get what is new after that, and
+hear when it is merged or closed. A comment from someone without write access is mentioned,
+but not shown.
+
+### Reviews
+
+**Let Claude review it** on a finished task starts a second agent on a copy of the work. The
+team member named Reviewer does it, if you have one. When the review is done, **Send to T-1**
+hands it to the agent who did the work. For a pull request in the project's own repository,
+paste its link as a new task and choose the same button. The agent gets the code, and asks
+you before it comments on GitHub. In a terminal: `threadlane review T-1` or
+`threadlane review LINK`, and `threadlane fix T-2` to send the review back.
 
 ## Run over SSH
 

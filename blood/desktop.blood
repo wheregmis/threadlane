@@ -370,6 +370,20 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 let _ = reply_to(mut db, s.projects[p].ids[r.task], r, text)?
             }
         }
+        .FollowLink => {
+            let (wrong, _) = follow_thread(mut db, s, i, s.projects[i].task_draft, 0)?
+            if !wrong.is_empty() { s.notice = move wrong; return }
+            s.projects[i].task_draft = ""
+            navigate(mut s, 2)
+        }
+        .Unfollow(task, url) => { let _ = unfollow(mut db, task, url)? }
+        .ReviewLink(url) => {
+            if review_pull(mut db, mut s, i, url, "")? == 0 { return }
+            if thread_url(s.projects[i].task_draft) == url { s.projects[i].task_draft = "" }
+            navigate(mut s, 2)
+        }
+        .ReviewWork(k) => { if k < s.projects[i].ids.len() && review_task(mut db, mut s, i, k, "")? != 0 { navigate(mut s, 2) } }
+        .SendReview(k) => { if k < s.projects[i].ids.len() && send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].after[k][0]) ?? k) } }
         .Submit => {
             if s.creating {
                 let title = s.projects[i].task_draft.trim()
@@ -728,7 +742,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 else if state.notice.is_empty() { state.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
-            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }

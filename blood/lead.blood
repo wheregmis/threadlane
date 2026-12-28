@@ -86,9 +86,10 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     }
     if !found { return Answer { message: move whole, plan: Plan {} } }
     let rest = whole[at..whole.len()].clone()
-    let end = rest.find("```") ?? rest.len()
+    // A comment for GitHub can hold code blocks of its own, but in JSON they never begin a line.
+    let end = rest.find("\n```") ?? rest.find("```") ?? rest.len()
     let message = whole[0..start].trim()
-    let plan = std.json.decode<Plan>(rest[0..end].trim()) ?? return Answer { message, plan: Plan {}, problem: "The plan was not valid JSON." }
+    let plan = std.json.decode<Plan>(rest[0..end].trim()) ?? std.json.decode<Plan>(rest[0..rest.find("```") ?? rest.len()].trim()) ?? return Answer { message, plan: Plan {}, problem: "The plan was not valid JSON." }
     let problem = ""
     for o in plan.options { if o.trim().is_empty() || o.contains("\n") { problem = "A choice in its question is not one line." } }
     if plan.tasks.len() > PLAN_LIMIT { problem = "The plan has more than $PLAN_LIMIT tasks." }

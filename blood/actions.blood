@@ -571,6 +571,10 @@ test "GitHub requests are checked and shown in full" {
         let b = read_plan("x\n```threadlane\n{\"github\":[$bad]}\n```", [])
         assert !b.problem.is_empty() && b.plan.github.is_empty()
     }
+    for close in ["\n```", "\n```\nDone.", "```", ""] {
+        let c = read_plan("x\n```threadlane\n{\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"${if close == "```" { "Use this" } else { "Use this:\\n```python\\nx = 1\\n```" }}\"}]}$close", [])
+        assert c.problem == (if close.is_empty() { "The plan was not valid JSON." } else { "" }) && c.plan.github.len() == (if close.is_empty() { 0 } else { 1 })
+    }
     assert !read_plan("x\n```threadlane\n{\"ask\":\"Which?\",\"github\":[{\"act\":\"close\",\"number\":7}]}\n```", []).problem.is_empty()
     assert std.text.join(opened_pulls("Commented: https://github.com/a/b/pull/7\n${PULL_LINE}https://github.com/a/b/pull/8\n${PULL_LINE}https://github.com/a/c/pull/9"), " ") == "https://github.com/a/b/pull/8 https://github.com/a/c/pull/9"
     assert opened_pulls("https://github.com/a/b/pull/7\nhttps://github.com/a/c/pull/1\n").len() == 2 && opened_pulls("Commented: https://github.com/a/b/pull/7").is_empty()

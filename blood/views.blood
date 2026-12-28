@@ -671,8 +671,10 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
         rule(mut v, "rule")
         v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             let quiet = meta(mut v)
-            para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet)
-            button(mut v, "Plan", "", "Plan with ${agent_words(chosen(s), picked(s))}", .Secondary, .Plan)
+            let link = !thread_url(s.projects[s.project].task_draft).is_empty()
+            if link { push(mut v) } else { para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet) }
+            link_buttons(s, mut v)
+            if !link { button(mut v, "Plan", "", "Plan with ${agent_words(chosen(s), picked(s))}", .Secondary, .Plan) }
             button(mut v, "Create", "", "Create task", .Accent, .Submit)
         }
     }
