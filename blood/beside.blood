@@ -54,20 +54,26 @@ fn beside_words(parts: Vec<Part>, edit: bool) -> str {
     "\n\n---\nThis project covers more repositories than this folder. ${if edit { "Each path below is this task's own copy, on a branch of its own. Change them if the work needs it" } else { "You can read them at these paths, and every task gets a copy of each to change" }}:\n${std.text.join(rows, "\n")}\nA pull_request request opens one pull request for each repository that changed. Any other GitHub request is about this folder's repository, unless you add \"repo\" with a name from this list to it."
 }
 
-/// Link a folder to a project. Returns why not, or empty.
-fn link_folder(mut db: bsqlite.Database, p: Project, folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bsqlite.Error } {
-    if p.others.len() >= OTHERS_MOST { return "A project can have $OTHERS_MOST other repositories." }
+/// The whole repository at `folder`, for a project that has the folders `have`, its own first. Or why it cannot have it.
+fn other_repo(have: Vec<str>, folder: str) -> (str, str) needs { std.sys.Env, std.sys.Process } {
+    if have.len() > OTHERS_MOST { return ("", "A project can have $OTHERS_MOST other repositories.") }
     let top = git(folder, ["rev-parse", "--show-toplevel"])
-    if top.status != DONE { return "$folder is not a Git repository." }
-    if top.output != real_path(folder) { return "Link the whole repository, which is ${top.output}." }
-    if "${real_path(std.os.env("HOME") ?? "/")}/".starts_with("${top.output}/") { return "$folder holds your home folder, so agents cannot have it." }
-    if git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != DONE { return "$folder has no commit yet." }
+    if top.status != DONE { return ("", "$folder is not a Git repository.") }
+    if top.output != real_path(folder) { return ("", "Add the whole repository, which is ${top.output}.") }
+    if "${real_path(std.os.env("HOME") ?? "/")}/".starts_with("${top.output}/") { return ("", "$folder holds your home folder, so agents cannot have it.") }
+    if git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != DONE { return ("", "$folder has no commit yet.") }
     let where = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
     let own = git(top.output, where.to_vec()).output
-    for dir in [p.directory.clone()] { if git(dir, where.to_vec()).output == own { return "This project already works in that repository." } }
-    for dir in p.others { if git(dir, where.to_vec()).output == own { return "That repository is linked already." } }
+    for dir in have { if git(dir, where.to_vec()).output == own { return ("", "This project has that repository already.") } }
+    (top.output.clone(), "")
+}
+
+/// Link a folder to a project. Returns why not, or empty.
+fn link_folder(mut db: bsqlite.Database, p: Project, folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bsqlite.Error } {
+    let (top, wrong) = other_repo(folders_of(p), folder)
+    if !wrong.is_empty() { return move wrong }
     let others = p.others.clone()
-    others.push(top.output.clone())
+    others.push(move top)
     let _ = run_sql(mut db, "UPDATE projects SET others = ? WHERE id = ?", [txt(std.json.encode(others)), num(p.id)])?
     ""
 }

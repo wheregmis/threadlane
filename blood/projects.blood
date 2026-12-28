@@ -4,12 +4,76 @@ namespace threadlane
 
 const TIDY_DAYS: [u64; 4] = [0, 1, 7, 30]
 
+priv fn name_problem(name: str) -> str { if name.len() > 80 || name.contains("\n") { "Use a name of up to 80 characters." } else { "" } }
+
 fn rename_project(mut db: bsqlite.Database, project: u64, name: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let to = name.trim()
-    if to.len() > 80 || to.contains("\n") { return "Use a name of up to 80 characters." }
+    if !name_problem(to).is_empty() { return name_problem(to) }
     let _ = run_sql(mut db, "UPDATE projects SET name = ? WHERE id = ?", [txt(to), num(project)])?
     ""
 }
+
+/// Add folders to the list in the open dialog. The first can be any folder, the others are whole repositories.
+fn take_folders(mut s: State, paths: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if paths.is_empty() { return }
+    let wrong = ""
+    for path in paths {
+        s.view.notice = ""
+        let dir = chosen_folder(mut s, path)
+        if !dir.is_empty() && !s.view.folders.is_empty() { let (top, why) = other_repo(s.view.folders, dir); dir = move top; s.view.notice = move why }
+        if dir.is_empty() { wrong = s.view.notice.clone() } else { s.view.folders.push(move dir) }
+    }
+    if wrong.is_empty() { s.view.folder = "" }
+    s.view.notice = move wrong
+}
+
+/// A path still in the field counts too. Returns false when it cannot be used.
+fn take_typed(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.view.folder.trim().is_empty() { return true }
+    take_folders(mut s, [s.view.folder.clone()])
+    s.view.notice.is_empty()
+}
+
+/// Make another folder in the dialog the main one. The one before it must then be a whole repository.
+fn lead_with(mut s: State, n: u64) needs { std.sys.Env, std.sys.Process } {
+    if n == 0 || n >= s.view.folders.len() { return }
+    let to = s.view.folders[n].clone()
+    let (top, wrong) = other_repo([to.clone()], s.view.folders[0])
+    s.view.notice = move wrong
+    if !s.view.notice.is_empty() { return }
+    s.view.folders[0] = move top
+    let rest = without(s.view.folders, n)
+    s.view.folders = [move to]
+    for dir in rest { s.view.folders.push(dir.clone()) }
+}
+
+priv fn rest_of(folders: Vec<str>) -> str { std.json.encode(folders[1..folders.len()].to_vec()) }
+
+/// Add a project that works in these folders, the main one first. Returns why not, or empty.
+fn make_project(mut db: bsqlite.Database, s: State, name: str, folders: Vec<str>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if folders.is_empty() { return "Add a repository first." }
+    let to = name.trim()
+    if !name_problem(to).is_empty() { return name_problem(to) }
+    // Commands find the project by its main folder.
+    for p in s.projects { if p.gone_as == 0 && p.title.is_empty() && p.directory == folders[0] { return "${folders[0]} is already the main repository of ${project_name(p)}. ${if folders.len() > 1 { "Make another one the main one, or change" } else { "Add another one, or change" }} that project in its settings." } }
+    add_project(mut db, folders[0])?
+    // An archived project that comes back this way keeps what was not filled in.
+    let _ = run_sql(mut db, "UPDATE projects SET name = CASE WHEN ?1 = '' THEN name ELSE ?1 END, others = CASE WHEN ?2 = '[]' THEN others ELSE ?2 END WHERE directory = ?3 AND title = '' AND gone = 0", [txt(to), txt(rest_of(folders)), txt(folders[0])])?
+    ""
+}
+
+/// Give a project another name and other repositories. Its main folder stays, because its tasks' copies come from there.
+fn change_project(mut db: bsqlite.Database, p: Project, name: str, folders: Vec<str>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let to = name.trim()
+    if !name_problem(to).is_empty() { return name_problem(to) }
+    // The field starts with the folder's name, which is not kept as a name of its own.
+    if to == plain_name(p) { to = "" }
+    let _ = run_sql(mut db, "UPDATE projects SET name = ?, others = ? WHERE id = ?", [txt(to), txt(rest_of(folders)), num(p.id)])?
+    ""
+}
+
+/// What a project is called without a name of its own.
+priv fn plain_name(p: Project) -> str { project_name(Project { name: "", ..p.clone() }) }
 
 /// Archive a project (ARCHIVED), bring it back (0), or delete an archived one (DELETED). Returns what is in the way.
 fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -133,30 +197,87 @@ fn project_card(s: State, mut v: ui.View<Msg>) {
 /// The settings of the open project, over its page.
 fn project_dialog(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
-    if !s.view.managing || p.gone_as > 0 || s.view.adding || s.view.creating || shared_page(s.view.page) { return }
-    sheet(mut v, "settings", 440.0, 20.0, .Manage) { mut v =>
-        v.text("title", "Project settings", face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
-        v.describe_heading()
-        v.spacer("above", .Fixed(1.0), .Fixed(16.0))
-        v.text("label", "Name", muted(mut v))
-        v.spacer("between", .Fixed(1.0), .Fixed(6.0))
-        let field = inset(mut v)
-        v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
-            // Without a name of its own, a project goes by its folder's.
-            entry(mut v, "name", project_name(Project { name: "", ..p.clone() }), s.view.project_text) { move text => .ProjectText(move text) }
-            v.on_key(.Enter, ui.Mods {}, .SaveProject)
-        }
-        if !s.view.notice.is_empty() {
-            v.spacer("over", .Fixed(1.0), .Fixed(10.0))
-            para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
-        }
-        v.spacer("below", .Fixed(1.0), .Fixed(20.0))
+    if !s.view.managing || p.gone_as > 0 || s.view.creating || shared_page(s.view.page) { return }
+    sheet(mut v, "settings", 520.0, 20.0, .Manage) { mut v =>
+        project_fields(s, mut v, "Project settings", plain_name(p), .SaveProject)
         v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             button(mut v, "archive", "archivebox", "Archive project", .Quiet, .PutProject(ARCHIVED))
             push(mut v)
             button(mut v, "cancel", "", "Cancel", .Secondary, .Manage)
-            button(mut v, "save", "", "Rename", .Primary, .SaveProject)
+            button(mut v, "save", "", "Save", .Primary, .SaveProject)
         }
+    }
+}
+
+/// The dialog that adds a project, over any page.
+fn new_project(s: State, mut v: ui.View<Msg>) {
+    if !s.view.adding { return }
+    sheet(mut v, "new-project", 520.0, 20.0, .AddFolder) { mut v =>
+        project_fields(s, mut v, "New project", if s.view.folders.is_empty() { "Project name" } else { plain_name(Project { directory: s.view.folders[0].clone() }) }, .MakeProject)
+        v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            push(mut v)
+            button(mut v, "cancel", "", "Cancel", .Secondary, .AddFolder)
+            button(mut v, "create", "", "Create project", .Primary, .MakeProject)
+        }
+    }
+}
+
+/// What both dialogs ask for: a name and repositories. `usual` is the name it has without one.
+priv fn project_fields(s: State, mut v: ui.View<Msg>, title: str, usual: str, done: Msg) {
+    let all = s.view.folders
+    v.text("title", title, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+    v.describe_heading()
+    v.spacer("above", .Fixed(1.0), .Fixed(16.0))
+    v.text("label", "Name", muted(mut v))
+    v.spacer("between", .Fixed(1.0), .Fixed(6.0))
+    let field = inset(mut v)
+    v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+        entry(mut v, "name", usual, s.view.project_text) { move text => .ProjectText(move text) }
+        v.on_key(.Enter, ui.Mods {}, done.clone())
+    }
+    v.spacer("then", .Fixed(1.0), .Fixed(16.0))
+    v.text("repos", "Repositories", muted(mut v))
+    v.spacer("under", .Fixed(1.0), .Fixed(6.0))
+    if !all.is_empty() {
+        // What the rest of the dialog leaves in a low window, also with a message of three lines.
+        let room = v.height() * 0.86 - 366.0
+        let tall = all.len().to_f32() * 44.0
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed(if tall > room { room } else { tall }) }) { mut v =>
+            for n in 0..all.len() { repo_row(s, mut v, n) }
+        }
+        v.spacer("after", .Fixed(1.0), .Fixed(6.0))
+    }
+    v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.row("path", ui.Box { w: .Fill, style: field }) { mut v =>
+            entry(mut v, "path", "/absolute/path/to/repository", s.view.folder) { move text => .Folder(move text) }
+            v.on_key(.Enter, ui.Mods {}, .AddRepos([s.view.folder.clone()]))
+        }
+        if !s.view.folder.trim().is_empty() { button(mut v, "take", "", "Add", .Secondary, .AddRepos([s.view.folder.clone()])) }
+        // Only the computer that has the board can show its folders.
+        else if linked(s) is .None { button(mut v, "choose", "folder", "Choose folders", .Secondary, .AddRepos([])) }
+    }
+    v.spacer("beneath", .Fixed(1.0), .Fixed(8.0))
+    para(mut v, "about", if all.len() > 1 { "Every task gets a copy of each. Chat runs in the main one, and other machines have only that one." } else { "One is enough. With more, every task can change all of them." }, meta(mut v))
+    if !s.view.notice.is_empty() {
+        v.spacer("over", .Fixed(1.0), .Fixed(10.0))
+        para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
+    }
+    v.spacer("below", .Fixed(1.0), .Fixed(20.0))
+}
+
+priv fn repo_row(s: State, mut v: ui.View<Msg>, n: u64) {
+    let dir = s.view.folders[n]
+    let name = std.path.file_name(dir) ?? dir.clone()
+    v.row("repo$n", ui.Box { h: .Fixed(44.0), gap: 10.0, align: .Center }) { mut v =>
+        icon(mut v, "icon", "folder", 14.0, MUTED)
+        v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            v.text("name", short_label(name, 36), body(mut v))
+            v.text("dir", fitted(mut v, dir, ui.Font.sized(12.0, ui.FACE_REGULAR), 270.0), meta(mut v))
+        }
+        if s.view.folders.len() > 1 {
+            if n == 0 { v.text("main", "Main", muted(mut v)) } else if s.view.adding { row_button(mut v, "lead", "Make main", "Make $name main", .MainRepo(n)) }
+        }
+        if n > 0 || s.view.adding { row_button(mut v, "drop", "Remove", "Remove $name", .DropRepo(n)) }
     }
 }
 
@@ -188,6 +309,54 @@ test "a project is renamed, archived, brought back and deleted, and its folder c
         let _ = sync(mut db, mut s)?
         assert s.projects.len() == 2 && s.projects[0].tasks[0].text.is_empty() && s.projects[0].runs[0].output.is_empty() && s.notes.is_empty() && search_work(s, "export").is_empty()
         assert select_folder(mut s, "/code") && s.project == 1
+    }
+}
+
+test "a new project takes a name and several repositories, and its settings change them" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-project-")?
+        defer tmp.close_quiet()
+        let home = real_path(tmp.path())
+        for name in ["web", "api", "docs"] {
+            std.sys.Fs.make_dir_all("$home/$name")?
+            for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git("$home/$name", args).status == DONE }
+        }
+        for name in ["board", "plain"] { std.sys.Fs.make_dir_all("$home/$name")? }
+        let db = open_store("$home/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/board")?
+        let s = State { projects: [], home: "$home/board", view: View { adding: true, project_text: " Shop " } }
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .MakeProject)?
+        assert s.view.notice.starts_with("Add a repository") && s.projects.len() == 1
+        // A folder that is no repository can only be the main one, and one that cannot be added leaves out nothing else.
+        act(mut db, mut s, .AddRepos(["$home/plain", "$home/web"]))?
+        act(mut db, mut s, .MainRepo(1))?
+        assert s.view.folders == ["$home/plain", "$home/web"] && s.view.notice.contains("not a Git")
+        on(mut s, .DropRepo(0), mut ui.Cmds.new<Msg>())
+        act(mut db, mut s, .AddRepos(["$home/web", "$home/plain", "$home/api"]))?
+        assert s.view.folders == ["$home/web", "$home/api"] && s.view.notice.contains("not a Git")
+        act(mut db, mut s, .MainRepo(1))?
+        assert s.view.folders == ["$home/api", "$home/web"] && s.view.notice.is_empty()
+        // A path still in the field is added too.
+        s.view.folder = "$home/docs"
+        act(mut db, mut s, .MakeProject)?
+        assert s.projects.len() == 2 && s.workspace == "$home/api" && !s.view.adding
+        assert project_name(s.projects[1]) == "Shop" && s.projects[1].others == ["$home/web", "$home/docs"]
+        assert make_project(mut db, s, "Again", ["$home/api"])?.contains("of Shop") && make_project(mut db, s, "x".repeat(81), ["$home/web"])?.contains("80")
+        navigate(mut s, .Tasks)
+        on(mut s, .Manage, mut ui.Cmds.new<Msg>())
+        assert s.view.folders.len() == 3
+        on(mut s, .DropRepo(1), mut ui.Cmds.new<Msg>())
+        assert s.projects[1].others.len() == 2
+        act(mut db, mut s, .SaveProject)?
+        assert !s.view.managing && project_name(s.projects[1]) == "Shop" && s.projects[1].others == ["$home/docs"]
+        // An archived project that is added again by its main folder keeps its name and repositories.
+        assert put_project(mut db, s.projects[1], ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert make_project(mut db, s, "", ["$home/api"])?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.projects.len() == 2 && s.projects[1].gone_as == 0 && project_name(s.projects[1]) == "Shop" && s.projects[1].others.len() == 1
     }
 }
 

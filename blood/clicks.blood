@@ -241,8 +241,10 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // The remaining pages and a second folder.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Turn on")
-    assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other")
-    assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && h.s.projects.len() == 2 && h.s.workspace == "/other"
+    // The dialog leaves the page behind it as it is.
+    assert tap(mut h, mut db, mut scene, mut sh, "New project") && h.s.view.page == .Settings && write(mut h, mut db, mut scene, mut sh, "Project name", "Shop")
+    assert write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other") && tap(mut h, mut db, mut scene, mut sh, "Add") && h.s.view.folders == ["/other"]
+    assert tap(mut h, mut db, mut scene, mut sh, "Create project") && h.s.projects.len() == 2 && h.s.workspace == "/other" && project_name(h.s.projects[1]) == "Shop" && !h.s.view.adding
 }
 
 test "deleting a project takes a second press, and an archived one offers no new work" {
@@ -296,16 +298,16 @@ test "the project settings open over the page with the name filled in, and close
             assert !h.s.view.managing && h.s.view.page == .Tasks
         }
         // The name that was there already is not saved as one of its own.
-        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && tap(mut h, mut db, mut scene, mut sh, "Rename") && !h.s.view.managing
+        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && tap(mut h, mut db, mut scene, mut sh, "Save") && !h.s.view.managing
         let _ = sync(mut db, mut h.s)?
         assert h.s.projects[0].name.is_empty() && tap(mut h, mut db, mut scene, mut sh, "Project settings")
         on(mut h.s, .ProjectText("Shop"), mut ui.Cmds.new<Msg>())
-        assert tap(mut h, mut db, mut scene, mut sh, "Rename") && !h.s.view.managing
+        assert tap(mut h, mut db, mut scene, mut sh, "Save") && !h.s.view.managing
         let _ = sync(mut db, mut h.s)?
         assert project_name(h.s.projects[0]) == "Shop"
         assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.project_text == "Shop"
         on(mut h.s, .ProjectText("x".repeat(81)), mut ui.Cmds.new<Msg>())
-        assert tap(mut h, mut db, mut scene, mut sh, "Rename") && h.s.view.managing && !h.s.view.notice.is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.view.managing && !h.s.view.notice.is_empty()
         // Archived from somewhere else, the project takes its dialog along.
         assert put_project(mut db, h.s.projects[0], ARCHIVED)?.is_empty()
         let _ = sync(mut db, mut h.s)?

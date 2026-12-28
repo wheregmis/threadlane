@@ -444,8 +444,14 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut s, .NewTask, mut cmds)
         shot(mut s, dir, "new", 1240.0, 760.0)
         on(mut s, .AddFolder, mut cmds)
+        shot(mut s, dir, "new-project", 1240.0, 760.0)
+        s.view.project_text = "Web shop"
+        s.view.folders = ["/Users/you/code/web", "/Users/you/code/api", "/Users/you/code/infra"]
+        shot(mut s, dir, "new-project-filled", 1240.0, 760.0)
+        for name in ["docs", "design-system-with-a-long-name", "mobile"] { s.view.folders.push("/Users/you/Documents/clients/acme/repositories/$name") }
+        s.view.folder = "/Users/you/code/missing"
         s.view.notice = "Cannot access /Users/you/code/missing."
-        shot(mut s, dir, "folder", 1240.0, 760.0)
+        shot(mut s, dir, "new-project-small", 860.0, 560.0)
     }
 }
 
