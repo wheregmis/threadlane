@@ -94,7 +94,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if p.tasks.is_empty() {
         nothing(mut v, "checklist", "No tasks yet", "Describe a piece of work. An agent does it on its own branch, and you review the result.") { mut v =>
-            button(mut v, "create", "plus", "Create first task", .Primary, .NewTask)
+            button(mut v, "create", "plus", "Create first task", .Accent, .NewTask)
         }
         return
     }
@@ -563,7 +563,7 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
             let quiet = meta(mut v)
             para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet)
             button(mut v, "Plan", "", "Plan with ${agent_words(chosen(s), picked(s))}", .Secondary, .Plan)
-            button(mut v, "Create", "", "Create task", .Primary, .Submit)
+            button(mut v, "Create", "", "Create task", .Accent, .Submit)
         }
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }

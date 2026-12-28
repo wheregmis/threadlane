@@ -1,6 +1,7 @@
 namespace threadlane
 
-// One neutral palette. Colour is kept for state: blue runs, amber needs you, green is done, red failed.
+// One neutral palette with Blood's crimson for the brand, what is selected and making a task.
+// Other colour is kept for state: blue runs, amber needs you, green is done, red failed.
 const BG: u32 = 0x0b0b0d
 const SIDE: u32 = 0x111114
 const CARD: u32 = 0x151518
@@ -11,12 +12,13 @@ const LINE: u32 = 0x28282e
 const INK: u32 = 0xf4f4f5
 const MUTED: u32 = 0xa1a1aa
 const FAINT: u32 = 0x85858f
+const BLOOD: u32 = 0xdc1f3a
 const BLUE: u32 = 0x60a5fa
 const AMBER: u32 = 0xfbbf24
 const GREEN: u32 = 0x4ade80
 const RED: u32 = 0xf87171
 
-@derive(Copy) enum Kind { Primary, Secondary, Quiet }
+@derive(Copy) enum Kind { Accent, Primary, Secondary, Quiet }
 
 fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
@@ -71,6 +73,7 @@ fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, mo
 
 fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
     let (bg, hover, edge, color) = match kind {
+        .Accent => (rgb(BLOOD), rgb(0xc01a32), rgb(BLOOD), INK)
         .Primary => (rgb(INK), rgb(0xd4d4d8), rgb(INK), BG)
         .Secondary => (rgb(RAISED), rgb(PICKED), rgb(0x34343b), INK)
         .Quiet => (ui.Color.clear(), rgb(HOVER), ui.Color.clear(), MUTED)
@@ -89,12 +92,12 @@ fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Ki
 /// A full-width sidebar row. `count` is what needs the person there.
 priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, running: bool, selected: bool, move msg: Msg) {
     let st = ui.Style {
-        bg: .Some(if selected { rgb(PICKED) } else { ui.Color.clear() })
-        hover_bg: .Some(if selected { rgb(PICKED) } else { rgb(RAISED) })
+        bg: .Some(if selected { wash(SIDE, BLOOD, 0.20) } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { wash(SIDE, BLOOD, 0.20) } else { rgb(RAISED) })
         radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
     }
     press(mut v, key, if count > 0 { "$label, $count waiting for you" } else { label.clone() }, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(32.0), align: .Center, gap: 9.0 }, st, move msg) { mut v =>
-        icon(mut v, "icon", symbol, 13.0, if selected { INK } else { MUTED })
+        icon(mut v, "icon", symbol, 13.0, if selected { BLOOD } else { MUTED })
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { 0xd4d4d8 })
         v.text("label", label, ink)
         push(mut v)
@@ -140,7 +143,7 @@ priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: b
     press(mut v, key, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let on = if many { "checkmark.square.fill" } else { "largecircle.fill.circle" }
         let off = if many { "square" } else { "circle" }
-        icon(mut v, "icon", if selected { on } else { off }, 12.0, if selected { INK } else { FAINT })
+        icon(mut v, "icon", if selected { on } else { off }, 12.0, if selected { BLOOD } else { FAINT })
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
         v.text("label", label, ink)
         push(mut v)
@@ -177,7 +180,7 @@ fn nothing(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, next: |mut
 /// Threadlane's mark, three lanes on a stem.
 fn mark(mut v: ui.View<Msg>) {
     v.canvas_static("mark", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
-        let st = ui.canvas.StrokeStyle { width: 2.4, ink: rgb(INK) }
+        let st = ui.canvas.StrokeStyle { width: 2.4, ink: rgb(BLOOD) }
         c.line(ui.canvas.Pt { x: 2.0, y: 4.0 }, ui.canvas.Pt { x: 16.0, y: 4.0 }, st)
         c.line(ui.canvas.Pt { x: 4.0, y: 8.5 }, ui.canvas.Pt { x: 14.0, y: 8.5 }, st)
         c.line(ui.canvas.Pt { x: 9.0, y: 13.0 }, ui.canvas.Pt { x: 13.0, y: 13.0 }, st)
