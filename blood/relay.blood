@@ -344,6 +344,8 @@ fn route(s: State, name: str) -> str {
 }
 
 fn links_dir() -> str needs { std.sys.Env } {
+    // Each space has its own machines.
+    if base_dir() != root_dir() { return "${base_dir()}/links" }
     let base = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? "")
     if base.starts_with("/") { "$base/.threadlane-links" } else { "" }
 }

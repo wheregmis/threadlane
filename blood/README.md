@@ -150,6 +150,26 @@ threadlane project archive
 threadlane tidy 7
 ```
 
+## Keep work apart with spaces
+
+A space is a board of its own, for a client or for private work: its own projects, tasks,
+notes, team, machines, rules and CLI sign-in folders. Make one in **Settings**, and switch
+in the sidebar, which also shows how many things wait in each. A notification tells you
+when another space needs you. All spaces share this computer's run slots, and an agent in
+one cannot read the board of another.
+
+```sh
+threadlane space new work
+threadlane -s work add "Draft the proposal"   # in a folder that work should have
+threadlane space export work work.tlspace
+threadlane space import work.tlspace          # on the other computer
+```
+
+Without `-s`, a command works in the space that has this folder, or else in the one you
+looked at last. An export holds your prompts, results and rules, so keep it private, and
+import only a file that you exported yourself. Routines in it start paused, machines are
+linked anew, and each project's folder has to be at the same place as before.
+
 ## Set up the agent CLIs
 
 **Settings** lists the agent CLIs on this computer with their version, whether you are

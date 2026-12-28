@@ -42,7 +42,7 @@ fn adopt_setups(folders: bool) needs { std.sys.Fs, std.sys.Env, Setenv } {
     }
 }
 
-priv fn set_env(name: str, text: str) needs { Setenv } {
+fn set_env(name: str, text: str) needs { Setenv } {
     provide { std.mem.Arena } {
         let key = std.ffi.CStr.from_str(name) ?? return
         let value = std.ffi.CStr.from_str(text) ?? return

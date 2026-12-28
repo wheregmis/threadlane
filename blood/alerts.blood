@@ -35,6 +35,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
             open.push(Alert { id: "pull-${x.task}-${x.news.len()}", title: "${project_name(p)}: news from GitHub", body: "${task_name(p, k)}\n${short_label(x.words, 300)}" })
         }
     }
+    for x in s.spaces { if x.name != s.space && x.waiting > 0 { open.push(Alert { id: "space-${x.name}", title: x.name.clone(), body: if x.waiting == 1 { "Something waits for you there." } else { "${x.waiting} things wait for you there." } }) } }
     let post: Vec<Alert> = []
     let told: Vec<Told> = []
     for a in open {
@@ -72,6 +73,8 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
     (move post, move gone)
 }
 
+priv fn is_question(id: str) -> bool { id.starts_with("run-") || id.starts_with("space-") }
+
 // More than this at once become one notification.
 const TOGETHER: u64 = 3
 
@@ -89,9 +92,9 @@ fn pace(mut s: State, post: Vec<Alert>, gone: Vec<str>, now: i64, minute: u64) -
     let open = now - s.gathered >= gather
     let show: Vec<Alert> = []
     let wait: Vec<Alert> = []
-    for a in held { if quiet || (!open && !a.id.starts_with("run-")) { wait.push(a.clone()) } else { show.push(a.clone()) } }
+    for a in held { if quiet || (!open && !is_question(a.id)) { wait.push(a.clone()) } else { show.push(a.clone()) } }
     s.held = move wait
-    for a in show { if !a.id.starts_with("run-") { s.gathered = now } }
+    for a in show { if !is_question(a.id) { s.gathered = now } }
     if show.len() <= TOGETHER { return move show }
     let lines: Vec<str> = []
     for a in show { lines.push("${a.title}: ${headline(a.body, 60)}") }
@@ -104,6 +107,7 @@ fn open_alert(s: State, id: str) -> Msg {
         let task = std.json.decode<u64>(id[4..id.len()].clone()) ?? 0
         for i in 0..s.projects.len() { if spot(s.projects[i], task) is .Some(k) { return .Open(i, k) } }
     }
+    if id.starts_with("space-") { return .Space(id[6..id.len()].clone()) }
     .Go(0)
 }
 
@@ -115,7 +119,7 @@ priv fn notify_linux(a: Alert) needs { std.sys.Process } {
 
 /// Outside an app bundle, macOS shows no notifications and every call here fails. The Dock badge still works.
 fn alert(mut s: State, now: i64) -> Option<Msg> needs { std.sys.Clock, ui.desktop.Host, std.sys.Process } {
-    let count = waiting(s)
+    let count = waiting(s) + elsewhere(s)
     if count != s.badge {
         s.badge = count
         ui.desktop.set_dock_badge(if count == 0 { .None } else { .Some("$count") }) ?? {}

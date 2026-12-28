@@ -37,6 +37,12 @@ pub fn main() -> u8 {
         }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
         if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
+        let asked = flag(mut args, "-s")
+        let root = root_dir()
+        if root.is_empty() { return 2u8 }
+        let name = pick_space(root, asked, workspace()) ?? return problem("There is no space $asked. Make it with threadlane space new $asked.")
+        // Without other spaces nothing changes, also not that the first start takes in an earlier board.
+        if name != MAIN || base_dir() != root { enter_space(root, name) }
         if !args.is_empty() { return command(args) }
         desktop()
     }
@@ -94,6 +100,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         nav(mut v, "Team", "person.2", "Team", 0, false, s.page == 6 && !s.adding && !s.creating, .Go(6))
         nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.page == USAGE && !s.adding && !s.creating, .Go(USAGE))
         nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.page == SETTINGS && !s.adding && !s.creating, .Go(SETTINGS))
+        space_list(s, mut v)
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)

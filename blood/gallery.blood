@@ -275,6 +275,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 8)
         g.notes = [Note { id: 1, project: 1, text: "Use pnpm, not npm." }, Note { id: 2, project: 1, text: "The login tests need Redis on port 6380, or they time out after a minute.", task: 3 }, Note { id: 3, project: 1, text: "Staging runs Node 18.", task: 2, removed: true }]
         shot(mut g, dir, "notes", 860.0, 560.0)
+        g.space = "Work"
+        g.spaces = [Space { name: MAIN, waiting: 1 }, Space { name: "Acme" }, Space { name: "Work" }]
         g.notes.push(Note { id: 4, project: 1, name: "Release steps", text: "# Release\n\n1. Run the tests.\n2. Tag the commit.", task: 1 })
         g.notes.push(Note { id: 5, project: 0, text: "Answer in short sentences." })
         g.notes.push(Note { id: 6, project: 1, text: "Name the file first, then a colon (T-2, T-3)", task: 7, offered: true })

@@ -224,7 +224,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     let system = std.sys.argv_command(["/usr/bin/sw_vers", "-productVersion"])
     system.stdout = .Capture
     if trust_open(execute(system).output) { services = "$services (global-name \"$TRUST_SERVICE\")" }
-    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", base_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
+    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
         ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == "Done" { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
@@ -274,7 +274,7 @@ priv fn confined(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>
         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", AGENT_MARK.clone(), "1"] { args.push(a.clone()) }
     let empty: Vec<str> = []
     if home != "/" { empty.push(home.clone()) }
-    for path in [base_dir(), links_dir(), (std.path.parent(job) ?? job).clone()] { if (std.sys.Fs.exists(path) ?? false) && real_path(path) != "/" { empty.push(real_path(path)) } }
+    for path in [root_dir(), links_dir(), (std.path.parent(job) ?? job).clone()] { if (std.sys.Fs.exists(path) ?? false) && real_path(path) != "/" { empty.push(real_path(path)) } }
     for path in empty { for a in ["--tmpfs", path.clone()] { args.push(a.clone()) } }
     for (n, how) in [(0u64, "--ro-bind"), (1u64, "hide"), (2u64, "--ro-bind"), (3u64, "--bind"), (4u64, "--ro-bind")] {
         // The project may hold Threadlane's own folders.

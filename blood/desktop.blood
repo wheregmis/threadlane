@@ -264,7 +264,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .DropSkill(name) => { let _ = drop_skill(mut db, name)? }
         .Login => {
-            s.notice = set_login(s.home, !s.login)
+            s.notice = set_login(root_dir(), !s.login)
             s.login = at_login()
         }
         .Menu(_, _) => s.catalog = stored_models(s.home)
@@ -360,7 +360,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
             // The effort choice needs the list before anything is opened.
             if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
             let _ = sync(mut db, mut s)?
@@ -442,6 +442,45 @@ priv fn linux_folder() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdi
     .Some([answer.output.trim()])
 }
 
+/// The folder of a first project, or empty.
+priv fn pick_folder() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
+    let .Some(paths) = picked else { return "" }
+    if paths.is_empty() { "" } else { std.path.normalize(paths[0]) }
+}
+
+/// Show another space in this window. An empty one needs a folder first, and without that nothing changes.
+priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.desktop.Host } fails { bsqlite.Error } {
+    let root = root_dir()
+    let found = find_space(root, name) ?? { s.notice = "There is no space $name."; return }
+    if found == s.space { return }
+    enter_space(root, found)
+    let next = State { desktop: true, light: s.light, login: s.login, page: 9 }
+    let other = open_board("", mut next) catch { e => { enter_space(root, s.space); fail e } }
+    let first = ""
+    for p in next.projects { if p.gone_as == 0 && !p.directory.is_empty() { first = p.directory.clone() } }
+    if first.is_empty() {
+        first = pick_folder()
+        if !first.is_empty() { add_project(mut other, first) ?? { first = "" }; let _ = sync(mut other, mut next) ?? false }
+    }
+    if first.is_empty() || !select_folder(mut next, first) {
+        bsqlite.Database.close(move other)
+        enter_space(root, s.space)
+        s.notice = "A space needs a project folder. $found is still empty."
+        return
+    }
+    let _ = save_projects("$root/space", found)
+    next.page = 9
+    next.space = move found
+    next.spaces = list_spaces(root)
+    next.settings = stored_settings(next.home)
+    apply_look(mut next)
+    let _ = ensure_hub(next.home)
+    // What the earlier one waits for is told apart from here on.
+    bsqlite.Database.close(std.mem.replace(mut db, move other))
+    s = move next
+}
+
 fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
     let s = State { desktop: true }
     let cwd = workspace()
@@ -459,10 +498,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         // The project added last.
         for p in s.projects { if p.gone_as == 0 && !p.directory.is_empty() { cwd = p.directory.clone() } }
         if cwd == "/" {
-            let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
-            let .Some(paths) = picked else { return 0u8 }
-            if paths.is_empty() { return 0u8 }
-            cwd = std.path.normalize(paths[0])
+            cwd = pick_folder()
+            if cwd.is_empty() { return 0u8 }
         }
     }
     try {
@@ -474,6 +511,9 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     } }
     if !select_folder(mut s, cwd) { return 2u8 }
     s.settings = stored_settings(s.home)
+    s.space = space_of(root_dir(), s.home)
+    s.spaces = list_spaces(root_dir())
+    if s.spaces.len() > 1 { let _ = save_projects("${root_dir()}/space", s.space) }
     apply_look(mut s)
     let ticks = 0u64
     let _ = ensure_hub(s.home)
@@ -501,11 +541,16 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }
+            let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim() } else { "" }
+            if !go.is_empty() { state.notice = "" }
+            if msg is .NewSpace && find_space(root_dir(), go) is .None { state.notice = new_space(root_dir(), go) }
+            if !go.is_empty() && state.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.notice = bsqlite.error_text(e) } }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
+            if msg is .Tick && ticks % 6 == 1 { state.spaces = list_spaces(root_dir()) }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }

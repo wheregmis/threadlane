@@ -41,6 +41,12 @@ const HELP: str = "Threadlane
   threadlane notes show N | revert N VERSION Read a page and its earlier versions, or go back to one
   threadlane notes keep N | remove N | restore N   Accept a suggested rule, or remove a note and bring it back
   threadlane notes nightly AGENT | off       Let an agent tidy the notes every night and suggest rules
+  threadlane space                           List your spaces. Each has its own projects, notes, team and machines
+  threadlane space new NAME                  Make a space
+  threadlane space export NAME FILE          Write a space to a file, for another computer
+  threadlane space import FILE [NAME]        Add a space that you exported yourself
+  threadlane space delete NAME --forever     Delete a space
+  threadlane -s NAME [COMMAND]               Work in this space. Otherwise the folder decides, or the space shown last
   threadlane skills                          List your skills and who has them
   threadlane skills look FOLDER | LINK       Read skills in a folder, or one on GitHub, before you add them
   threadlane skills add                      Add the skills you just looked at
@@ -150,15 +156,16 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
         return if asked { 0u8 } else { 2u8 }
     }
     if from_agent() { return problem("An agent cannot use Threadlane's commands. Ask or suggest tasks at the end of your reply instead.") }
-    let s = State {}
     let cwd = workspace()
+    if args[0] == "space" { return space_command(root_dir(), args, cwd) }
+    let s = State {}
     let db = open_board(cwd, mut s) catch { e => return problem("Cannot open the Threadlane database: ${bsqlite.error_text(e)}") }
     defer bsqlite.Database.close(move db)
     obey(mut db, mut s, args.clone(), cwd) catch { e => problem("The database refused the change: ${bsqlite.error_text(e)}") }
@@ -197,7 +204,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let usage = "Run threadlane help to see how to use $verb."
     if verb == "hub" {
         if n == 3 && args[1] == "login" && (args[2] == "on" || args[2] == "off") {
-            let wrong = set_login(s.home, args[2] == "on")
+            let wrong = set_login(root_dir(), args[2] == "on")
             if !wrong.is_empty() { return problem(wrong) }
             say(if args[2] == "on" { "The hub starts when you log in." } else { "The hub no longer starts when you log in." })
             return 0u8
@@ -209,11 +216,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             return 0u8
         }
         if args[1] != "stop" { return problem(usage) }
-        if !hub_running(s.home) {
-            say("The hub is not running.")
-            return 0u8
+        let any = false
+        for name in space_names(root_dir()) {
+            let home = space_home(root_dir(), name)
+            if !hub_running(home) { continue }
+            any = true
+            if !stop_hub(home) { return problem("The hub did not stop within 10 seconds.") }
         }
-        if !stop_hub(s.home) { return problem("The hub did not stop within 10 seconds.") }
+        if !any { say("The hub is not running."); return 0u8 }
         say("The hub stopped. Running agents continue, and the next hub collects their results.")
         return 0u8
     }

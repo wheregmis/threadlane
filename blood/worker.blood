@@ -282,12 +282,15 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
 const LOCAL_SLOTS: u64 = 2
 
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
-fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.path.parent(dir) ?? return .None
+    // The spaces of this computer share its turns.
+    let turns = if pool == "${base_dir()}/jobs" { "${root_dir()}/jobs" } else { pool.clone() }
+    std.sys.Fs.make_dir_all(turns) ?? {}
     let _ = save_projects("$dir/holding", "")
     while !(std.sys.Fs.exists("$dir/stop") ?? false) {
         for i in 0..told_slots(pool) {
-            let free = std.sys.Fs.try_lock_path("$pool/slot-$i") ?? return .None
+            let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
             if move free is .Some(held) {
                 std.sys.Fs.remove("$dir/holding") ?? {}
                 return .Some(move held)
