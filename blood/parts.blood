@@ -156,6 +156,8 @@ fn tone(status: str) -> (str, u32) {
     match status {
         "Not started" | "Archived" | "Later" => ("circle.dashed", MUTED)
         "Queued" => ("clock", MUTED)
+        "Paused" => ("pause.fill", MUTED)
+        "Guest" => ("person.2", MUTED)
         "Running" | "Approved" | "Declining" => ("play.fill", BLUE)
         "Waiting on you" => ("hand.raised.fill", AMBER)
         "Done" => ("checkmark", GREEN)
