@@ -9,13 +9,15 @@ const ASK_FORM: str = "If you cannot go on without a decision from the person, s
 ```
 `pick` is the number of the choice you would take, starting at 1, and `why` is your reason. Leave both out if you have no preference."
 
+const TODO_FORM: str = "For work of three or more steps, keep a checklist, which the person sees while you work. Use your checklist tool if you have one. Otherwise write the whole list in a message when you start and again after each step, with `- [ ]` or `- [x]` before each step."
+
 const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not start it. Suggest it by ending your reply with one block in exactly this form:
 ```threadlane
 {\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\"}]}
 ```"
 
 /// What an agent is told after its first message, so it can ask or suggest. A chat needs no form to ask.
-fn manners(chat: bool) -> str { if chat { "\n\n---\nIn this chat you are also the person's lead for this project. Answer questions yourself, from the code when needed, but do not change anything. When they want work done, propose tasks for it.\n\n$PLAN_FORM\n\n$BOARD_FORM\n\n$DEED_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\n$FLAG_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\n$FLAG_FORM\n\nMost replies need no block." } }
+fn manners(chat: bool) -> str { if chat { "\n\n---\nIn this chat you are also the person's lead for this project. Answer questions yourself, from the code when needed, but do not change anything. When they want work done, propose tasks for it.\n\n$PLAN_FORM\n\n$BOARD_FORM\n\n$DEED_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\n$FLAG_FORM\n\nMost replies need no block." } else { "\n\n---\n$TODO_FORM\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\n$FLAG_FORM\n\nMost replies need no block." } }
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]

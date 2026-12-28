@@ -42,6 +42,8 @@ const PLAN_LIMIT: u64 = 12
     // Something on GitHub that lets it go on earlier, such as "checks 7".
     @std.Json(omit_empty) until: str = ""
     @std.Json(omit_empty) text: str = ""
+    // Threadlane writes this one: the numbers of the tasks that came of the plan.
+    @std.Json(omit_empty) made: Vec<u64> = []
 }
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
@@ -222,6 +224,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
         let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
         if rows.is_empty() { return }
+        let made: Vec<u64> = []
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
             if said != "later" { changes = plan.board.clone() }
@@ -240,6 +243,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 let other: Option<u64> = if t.project.is_empty() { .None } else { named_project(s, t.project) }
                 let id = add_task(mut tx, if other is .Some(n) { s.projects[n].id } else { num_at(rows, 0, 4) }, text, if other.is_some() { GOAL } else { TASK }, after, goal)?
                 ids.push(id)
+                made.push(id)
                 if said == "later" { let _ = run_sql(mut tx, "UPDATE tasks SET gone = $LATER WHERE id = ?", [num(id)])? }
                 if other.is_some() {
                     let r = step_run(t, own, team)
@@ -259,7 +263,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
             }
             if !unwanted.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = ltrim(output || ?, char(10)) WHERE id = ?", [txt("\n\n$UNWANTED${std.text.join(unwanted, "; ")}"), num(run)])? }
         }
-        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { DONE } else { DECLINED }), num(run)])?
+        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = ?, live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { DONE } else { DECLINED }), txt(if made.is_empty() { "" } else { std.json.encode(Plan { made }) }), num(run)])?
         // The reason goes back to the same session, so the agent can propose something better.
         if !refusal(said).is_empty() && !text_at(rows, 0, 8).is_empty() {
             let _ = enqueue(mut tx, num_at(rows, 0, 1), Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), approved: true
@@ -441,6 +445,8 @@ test "one approval starts a plan, and its lead hears back once" {
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?
         let p = s.projects[0].clone()
+        // The run remembers what came of it, and Chat shows those tasks below its words.
+        assert made_by(p.runs[0]) == [p.tasks[1].id, p.tasks[2].id]
         assert p.tasks.len() == 3 && p.tasks[2].after == [p.tasks[1].id] && p.runs.len() == 3 && state(p, 0) == "Running"
         // The first launch question is covered by the plan. A later one is not.
         let dir = p.runs[1].job.clone()

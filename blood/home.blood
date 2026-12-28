@@ -112,7 +112,7 @@ fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, act: str = "",
 
 priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, status: str, when: str, move msg: Msg, fresh: bool = false) {
     let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 8.0) }
-    let name = headline(p.tasks[k].text, 90)
+    let name = headline(topic(p, k), 90)
     press(mut v, key, "${project_name(p)}, $name, $status${if fresh { ", new" } else { "" }}", 0u8, ui.Box { align: .Center, gap: 11.0 }, st, move msg) { mut v =>
         // The section says the rest of what its colour means.
         let (symbol, color) = tone(status)
@@ -121,7 +121,7 @@ priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, st
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             let quiet = meta(mut v)
             para(mut v, "title", name, title)
-            para(mut v, "detail", short_label("${project_name(p)} · ${tag(p, k)} · $detail", 110), quiet)
+            para(mut v, "detail", short_label("${project_name(p)} · ${called(p, k)} · $detail", 110), quiet)
         }
         if color == RED { v.text("state", status, face(mut v, 12.0, ui.FACE_MEDIUM, RED)) }
         if !when.is_empty() { v.text("when", when, meta(mut v)) }

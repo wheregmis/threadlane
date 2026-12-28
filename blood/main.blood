@@ -212,10 +212,10 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         let job = s.live[all[at]]
         let p = s.projects[job.project]
         let r = p.runs[job.index]
-        let here = s.view.page == .Tasks && s.project == job.project && s.task == .Some(r.task)
+        let here = s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) })
         let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
         let when = lasted(s.now, r.since)
-        let name = headline(p.tasks[r.task].text, 80)
+        let name = headline(topic(p, r.task), 80)
         press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, .Open(job.project, r.task)) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)

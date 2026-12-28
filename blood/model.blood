@@ -5,7 +5,7 @@ namespace threadlane
 // What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
 // a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
 // TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
-@derive(std.Json) enum Msg { CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase }
+@derive(std.Json) enum Msg { CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
 @derive(std.Json) struct Task {
     id: u64 = 0
     text: str = ""
@@ -137,6 +137,10 @@ namespace threadlane
     why: str = ""
     decided: Vec<Decided> = []
     base_text: str = ""
+    // The person scrolled up in Chat, so new words do not move the page. The mark tells whether there are any.
+    back: bool = false
+    jump: bool = false
+    talk: str = ""
     // Agents' copies of projects.
     copies: Copies = Copies {}
     // The agent with a role that is picked for the next run, and the one being written.
@@ -268,16 +272,25 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.view.mention = seek_mention(REPLY_BOX, s.view.follow, value)
             s.view.follow = move value
         }
-        .Tick => settle_ask(mut s)
+        .Tick => {
+            settle_ask(mut s)
+            if s.view.page != .Chat { return }
+            let mark = talk_mark(s)
+            if mark != s.view.talk && !s.view.back { show_latest(mut s) }
+            s.view.talk = move mark
+        }
+        .Latest => { show_latest(mut s) }
+        .ReadBack => s.view.back = true
         .SpaceHost(value) => { s.view.notice = ""; s.space_host = move value }
-        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .CloseFlag(_, _) | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Switch(_) | .Always(_, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
+        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .CloseFlag(_, _) | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Switch(_) | .Always(_, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
+        .Submit => { if s.view.page == .Chat && s.view.notice.is_empty() { show_latest(mut s) } }
         .Why(request) => {
             s.view.why = ""
             s.view.why_for = if s.view.why_for == request { "" } else { move request }
             for job in s.live {
                 if ask_id(s, job) != s.view.why_for { continue }
                 let page = ui.key("window").child("middle").child("project")
-                let cards = if s.view.page == .Inbox { page.child("requests") } else { page.child("task").child("main").child("history") }
+                let cards = if s.view.page == .Inbox { page.child("requests") } else if s.view.page == .Chat { chat_column().child("talk").child("thread").child("turn${job.index}") } else { page.child("task").child("main").child("history") }
                 cmds.focus(cards.child("request${job.project}-${job.index}").child("reason").child("text"))
             }
         }
@@ -300,6 +313,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Open(at, k) => {
             if at >= s.projects.len() || k >= s.projects[at].tasks.len() { return }
             select_project(mut s, at)
+            if s.projects[at].tasks[k].kind == CHAT && away(s.projects[at], k) == 0 { on(mut s, .Go(.Chat), mut cmds); return }
             s.task = .Some(k)
             s.view.selected = s.projects[at].tasks[k].text.clone()
         }
@@ -385,12 +399,17 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Unmark => s.view.review.marked = []
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }
+            if s.projects[i].tasks[k].kind == CHAT && away(s.projects[i], k) == 0 { on(mut s, .Go(.Chat), mut cmds); return }
             navigate(mut s, .Tasks)
             s.task = .Some(k)
             s.view.selected = s.projects[i].tasks[k].text.clone()
         }
         .Go(page) => {
             navigate(mut s, page)
+            if page == .Chat {
+                show_latest(mut s)
+                cmds.focus(chat_column().child("composer").child("chat-entry").child("text"))
+            }
             // A conversation goes on with whoever it was with.
             if page == .Chat && s.projects[i].draft.is_empty() {
                 let p = s.projects[i]

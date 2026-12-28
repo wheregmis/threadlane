@@ -109,7 +109,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
     let open: Vec<u64> = []
     let old: Vec<u64> = []
     let later: Vec<u64> = []
-    for k in 0..p.tasks.len() { if away(p, k) == 0 { open.push(k) } else if away(p, k) == LATER { later.push(k) } else if away(p, k) == ARCHIVED { old.push(k) } }
+    for k in 0..p.tasks.len() { if away(p, k) == 0 { if p.tasks[k].kind != CHAT { open.push(k) } } else if away(p, k) == LATER { later.push(k) } else if away(p, k) == ARCHIVED { old.push(k) } }
     if open.is_empty() && old.is_empty() && later.is_empty() {
         nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
             if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
@@ -256,7 +256,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
             }
             // Where the reply was written, because the cards below can be long.
-            else if running && last_run(p, k) is .Some(j) && !p.runs[j].session.is_empty() { unread_strip(s, p.runs[j], j, mut v) }
+            else if running && last_run(p, k) is .Some(j) && !p.runs[j].session.is_empty() { unread_strip(s, p.runs[j], mut v) }
             // Without a reply box they go with the next run.
             else if away(p, k) == 0 && !running && !reviewing && !s.pics.is_empty() {
                 let quiet = muted(mut v)
@@ -366,24 +366,27 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
 }
 
 /// Shown below a message until an agent reads it, because its writer has only seconds for a second thought.
-priv fn unread_strip(s: State, r: Run, j: u64, mut v: ui.View<Msg>) {
-    if !unread(r) { return }
+fn unread_words(s: State, r: Run) -> str {
     let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
     let left = r.due.to_i64() - s.now
     // The clock of another computer can differ, and then no number is better than a wrong one.
-    let words = if !r.request.is_empty() { "Waits for your approval. $who has not read it." }
+    if !r.request.is_empty() { "Waits for your approval. $who has not read it." }
         else if r.due > 0 && left > 0 && left <= HOLD_BACK.to_i64() { "$who reads this in $left second${if left == 1 { "" } else { "s" }}." }
         else { "$who has not read this yet." }
+}
+
+priv fn unread_strip(s: State, r: Run, mut v: ui.View<Msg>) {
+    if !unread(r) { return }
     let st = v.style(ui.Style { bg: .Some(wash(v, BG, BLUE, 0.12)), border_w: 1.0, border: .Some(wash(v, BG, BLUE, 0.45)), radius: 9.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } })
     v.row("unread", ui.Box { align: .Center, gap: 9.0, style: st }) { mut v =>
         icon(mut v, "icon", "clock", 13.0, BLUE)
-        v.text_box("words", words, .Fill, .Hug, body(mut v))
+        v.text_box("words", unread_words(s, r), .Fill, .Hug, body(mut v))
         button(mut v, "back", "", "Take back", .Secondary, .TakeBack(r.id))
     }
 }
 
 /// Why a turn started that the person did not ask for.
-priv fn by_itself(mut v: ui.View<Msg>, text: str) {
+fn by_itself(mut v: ui.View<Msg>, text: str) {
     let quiet = muted(mut v)
     para(mut v, "auto", headline(text, 160), quiet)
 }
@@ -404,62 +407,6 @@ fn text_room(mut v: ui.View<Msg>, max: f32, less: f32) -> f32 {
     let page = v.width() - 277.0
     let room = (if max > 0.0 && page > max { max } else { page }) - less
     if room < 120.0 { 120.0 } else { room }
-}
-
-fn transcript(s: State, mut v: ui.View<Msg>) {
-    let p = s.projects[s.project]
-    v.row("page", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-        v.col("column", ui.Box { h: .Fill, gap: 14.0, max_w: 780.0 }) { mut v =>
-            let box = framed(mut v, 10.0)
-            v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
-                waiting_pictures(s, text_room(mut v, 780.0, 20.0), mut v)
-                talk(s, mut v, "chat-entry", CHAT_BOX, "Message ${chosen(s)} about this project…", p.draft, .Submit) { move value => .Edit(move value) }
-                v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                    for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.role.is_empty() && s.view.agent == i, .Agent(i), AGENTS[i]) }
-                }
-                team_pills(s, mut v)
-                v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    model_menu(s, mut v)
-                    button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics)
-                    button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
-                }
-            }
-            if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
-            if !p.tasks.any(|t| t.kind == CHAT) && p.messages.is_empty() {
-                nothing(mut v, "bubble.left.and.bubble.right", "Ask about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here.${if asks_first(s) { " You approve each message in Inbox." } else { "" }}") { mut _v => }
-                return
-            }
-            v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
-                for n in 0..p.runs.len() {
-                    let i = p.runs.len() - 1 - n
-                    let r = p.runs[i]
-                    if p.tasks[r.task].kind != CHAT || away(p, r.task) > 0 || taken_back(r) { continue }
-                    v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
-                        if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, 780.0, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { said(mut v, r.prompt) }
-                        sent_pictures(mut v, r.names)
-                        unread_strip(s, r, i, mut v)
-                        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                            if r.publish { icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED) } else { portrait(mut v, "face", whose(r), 26.0) }
-                            let name = strong(mut v)
-                            let quiet = meta(mut v)
-                            v.text("agent", if r.publish { publish_name(r) } else { run_name(r) }, name)
-                            if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
-                            if r.status != DONE { chip(mut v, "state", r.status) }
-                            let when = if r.live { "" } else { ago(s.now, r.at) }
-                            if !when.is_empty() { v.text("when", when, quiet) }
-                            push(mut v)
-                            button(mut v, "open", "", "Open ${tag(p, r.task)}", .Quiet, .Task(r.task))
-                        }
-                        if !r.waiting.is_empty() && r.waiting != SOON { let quiet = muted(mut v); para(mut v, "waiting", r.waiting, quiet) }
-                        if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, 780.0, 0.0)) }
-                        for at in 0..s.live.len() { if s.live[at].project == s.project && s.live[at].index == i && !s.live[at].request.is_empty() { request_card(s, at, 0, mut v) } }
-                    }
-                }
-                let quiet = muted(mut v)
-                for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
-            }
-        }
-    }
 }
 
 /// `who` adds the face of that agent.
@@ -512,7 +459,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
             let quiet = muted(mut v)
-            v.text("words", if many == 0 { "${worker(run)} is waiting for you" } else { "${project_name(s.projects[i])} · ${tag(s.projects[i], run.task)} · ${worker(run)}" }, quiet)
+            v.text("words", if many == 0 { "${worker(run)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run)}" }, quiet)
         }
         let lines = std.text.lines(job.question)
         let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
@@ -630,7 +577,7 @@ priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
         let quiet = meta(mut v)
         v.text("title", short_label(title, 70), ink)
         push(mut v)
-        v.text("where", "${project_name(p)} · ${tag(p, run.task)}", quiet)
+        v.text("where", "${project_name(p)} · ${called(p, run.task)}", quiet)
     }
 }
 
@@ -836,11 +783,11 @@ fn history(s: State, mut v: ui.View<Msg>) {
             let run = p.runs[j]
             if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
             let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
-            let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else { headline(p.tasks[run.task].text, 90) }
+            let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }
             press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)
                 let small = meta(mut v)
-                v.text_box("id", tag(p, run.task), .Fixed(44.0), .Hug, small)
+                v.text_box("id", called(p, run.task), .Fixed(44.0), .Hug, small)
                 v.text_box("task", name, .Fill, .Hug, ink)
                 let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
