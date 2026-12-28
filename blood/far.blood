@@ -253,7 +253,7 @@ fn far_trouble(f: Far, code: i64) -> str {
         6 => "${f.host} has no space ${f.space} of its own."
         7 => "Threadlane on ${f.host} cannot open its database."
         2 | 8 => "Threadlane on ${f.host} is another version. Update both to the same one."
-        127 => "Threadlane is not installed on ${f.host} as ~/$WORKER_PROGRAM."
+        127 => "Threadlane is not installed on ${f.host}. Run its install.sh there."
         255 => "Cannot reach ${f.host} with SSH."
         _ => "The connection to ${f.host} ended."
     }

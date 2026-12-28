@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Blood app and wraps it as "blood/Threadlane Blood.app". macOS shows
+# Builds the Blood app and wraps it as "blood/Threadlane.app". macOS shows
 # notifications only from an app bundle.
 #
 #   scripts/bundle-blood.sh
@@ -8,8 +8,9 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+# Kept from when the app was called Threadlane Blood, so that macOS sees the same app.
 id="${BUNDLE_ID:-dev.threadlane.blood}"
-app="${OUT:-blood/Threadlane Blood.app}"
+app="${OUT:-blood/Threadlane.app}"
 # Without an identity, macOS may ask for notification permission again after a rebuild.
 sign="${SIGN:--}"
 version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' blood/package.blood)
@@ -30,7 +31,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key>
     <string>$id</string>
     <key>CFBundleName</key>
-    <string>Threadlane Blood</string>
+    <string>Threadlane</string>
     <key>CFBundleIconFile</key>
     <string>Threadlane.icns</string>
     <key>CFBundleExecutable</key>

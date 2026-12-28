@@ -91,22 +91,26 @@ the light and dark theme, starting at login, updates and all shortcuts.
 
 ## Install, update and notifications
 
-`scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
-`blood/install.sh` installs the latest release in `~/Applications`, next
-to the Rust app, and links the terminal command as `threadlane-blood` in
-`~/.local/bin`. **Settings** in the app, or `threadlane update`, looks for a new
+`scripts/bundle-blood.sh` builds `blood/Threadlane.app` for macOS 15 or later.
+`blood/install.sh` installs the latest release in `~/Applications` and links the
+terminal command as `threadlane` in `~/.local/bin`. The Rust app uses the same names, so
+the script stops and says what to remove if it finds that one. **Settings** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's signature. `install.sh` only
 compares the download with the checksum in the same GitHub release, because
 systems have no built-in tool for this kind of signature, so use the app or
-`threadlane-blood update` once it is installed. The hub
+`threadlane update` once it is installed. The hub
 restarts with it, and running agents continue.
 
 On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
-`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the window, the worker,
-the hub and the terminal commands. It also adds **Threadlane Blood** to the application
+`install.sh` puts one program in `~/.local/bin`, with the command `threadlane`: the window, the worker,
+the hub and the terminal commands. It also adds **Threadlane** to the application
 menu. The window needs a Vulkan driver, such as Ubuntu's `mesa-vulkan-drivers`. Choosing
 folders in a dialog needs `zenity`; you can also type their paths. GNOME on Wayland draws no title bar for it, so move the window with
-Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane-blood`.
+Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane`.
+
+Up to version 0.2.0 the app was called Threadlane Blood and its command `threadlane-blood`.
+An update from inside such a version keeps those two names. Run `install.sh` once to change them.
+Your board stays in `~/.threadlane-blood`, and `threadlane-blood` still works.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
 it, and run the **Blood** workflow on `main`.
@@ -235,7 +239,7 @@ when it cannot be reached. If a click takes longer there, the window says that i
 
 Nothing has to be paired, and nothing new listens on the network. Tasks, agents and your
 answers stay on the other computer: a click here is done there. It needs the same version
-of Threadlane in `~/.local/bin/threadlane-blood`, and SSH has to know its host key and work
+of Threadlane, installed with `install.sh`, and SSH has to know its host key and work
 without asking for a password. Without a connection you can still read the last copy, which
 is kept on this computer. Folders and files that you name are those of the other computer.
 With several projects there, say which one: `threadlane -s desk -C /home/me/app tasks`.
@@ -636,8 +640,8 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 blood/threadlane "$HOME/.local/bin/threadlane-blood"
 ```
 
-The name matters: the desktop starts exactly this file. `~/.local/bin/threadlane` is the
-Rust app's command.
+The name matters: the desktop starts exactly this file. `install.sh` makes it too, beside
+the `threadlane` command.
 
 Create `~/.threadlane-worker.json` on the worker with its alias and absolute
 checkout path. For example
@@ -882,6 +886,9 @@ Run `make test`, `make check` and `make build` from the repository root.
 workflow signs the builds and publishes them as the latest release on GitHub, with a tag such as `v0.2.0`.
 Merging alone publishes nothing. The workflow also updates the `blood` prerelease, the only place where
 the beta, 0.1.0, looks for updates.
+
+Each archive is there twice. Version 0.2.0 and earlier look for files with `Threadlane-Blood` in their
+names, so the workflow also publishes those, with a manifest of their own.
 
 The Rust app looks at the latest release too. Each release therefore carries the signed update file of
 v0.1.84, its last version, so that it stays there and shows no error.
