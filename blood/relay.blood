@@ -134,7 +134,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     .Some(move u)
 }
 
-fn relay_stdio(node: str) -> u8 needs { Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
@@ -161,6 +161,7 @@ fn relay_stdio(node: str) -> u8 needs { Setenv, std.sys.Env, std.sys.Fs, std.sys
         }
         // After an update the desktop connects again, to the new version.
         if stamp(exe) != built { return 5u8 }
+        reap()
         let line = buf.to_str() ?? return 2u8
         let q = std.json.decode<Exchange>(line) ?? return 2u8
         let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }

@@ -57,7 +57,7 @@ fn figures(mut db: bsqlite.Database, s: State, since: i64, now: i64) -> Vec<Figu
         out.push(Figure { name: "A run waited to start for", value: middle(mut start) })
         if !answer.is_empty() { out.push(Figure { name: "Your answer took", value: middle(mut answer) }) }
     }
-    let said = read_sql(mut db, "SELECT COUNT(*), COALESCE(SUM(auto), 0), COALESCE(SUM(CASE WHEN answer = 'allow' OR answer = 'later' THEN 0 ELSE 1 END), 0) FROM decisions WHERE at >= ?", [from])?
+    let said = read_sql(mut db, "SELECT COUNT(*), COALESCE(SUM(auto), 0), COALESCE(SUM(CASE WHEN request != '$ASK_REQUEST' AND answer LIKE 'deny%' THEN 1 ELSE 0 END), 0) FROM decisions WHERE at >= ?", [from])?
     if num_at(said, 0, 0) > 0 { out.push(Figure { name: "Questions answered", value: "${num_at(said, 0, 0)}: ${num_at(said, 0, 1)} by your settings, ${num_at(said, 0, 2)} declined" }) }
     let waits = 0u64
     let queued = 0u64
@@ -224,6 +224,9 @@ test "each change of a run is kept, and adds up to figures and a history" {
         let lines = feed_lines(mut db, s, mut from)?
         assert lines.len() == 3 && lines[1].ends_with("code  T-1  Claude  Approved: Start Claude?") && lines[2].ends_with("Done on Local") && feed_lines(mut db, s, mut from)?.is_empty()
         assert database_problems(mut db)?.is_empty()
+        // An answer in words, or to a part of a plan, is no refusal.
+        for (q, said) in [(ASK_REQUEST, "CSV"), (PLAN_REQUEST, "${ONLY}[1]"), ("y", "${DENY_NOTE}No")] { let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, at) VALUES(1, ?, 'Which?', ?, 4600)", [txt(q), txt(said)])? }
+        assert figures(mut db, s, 4500, 5000)?[0].value == "3: 0 by your settings, 1 declined"
         // The number of a new run is its own, not that of the row that the database adds for it.
         assert enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "Queued", node: "Local" })? == 2
         let _ = db.exec("DELETE FROM tasks")?

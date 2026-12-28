@@ -453,7 +453,7 @@ fn stamp(path: str) -> i64 needs { std.sys.Fs } {
 /// Clear the programs that `detached` started and that ended. The system keeps each until its parent asks, and a hub runs for weeks.
 /// It takes any child, so call it only while nothing else here waits for one.
 // shortcut: the window does not do this, because it starts only a few. Add it there if they add up.
-priv fn reap() needs { std.sys.ProcSys } {
+fn reap() needs { std.sys.ProcSys } {
     let status = std.sys.SpawnStatus { value: 0 }
     loop { if (std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG) ?? 0) <= 0 { return } }
 }
