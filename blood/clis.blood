@@ -99,8 +99,8 @@ fn check_clis() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
                 c.latest = version_in(value(std.json.Cursor.new(bytes.view_of()), "version"))
             }
             c.signed = match a {
-                0 => if ask_cli(["codex", "login", "status"], 20).status == "Done" { "yes" } else { "no" }
-                1 => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
+                CODEX => if ask_cli(["codex", "login", "status"], 20).status == DONE { "yes" } else { "no" }
+                CLAUDE => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
                 _ => ""
             }
         }
@@ -121,9 +121,9 @@ fn stored_renewal(home: str) -> Renewal needs { std.sys.Fs } { std.json.decode<R
 fn update_cli(home: str, a: u64) -> str needs { std.sys.Fs, std.sys.Process } {
     let _ = save_projects("$home/cli-update.json", std.json.encode(Renewal { agent: AGENTS[a] }))
     let before = version_in(ask_cli([BINS[a], "--version"], 20).output)
-    let done = ask_cli([BINS[a], if a == 2 { "upgrade" } else { "update" }], 600)
+    let done = ask_cli([BINS[a], if a == OPENCODE { "upgrade" } else { "update" }], 600)
     let after = version_in(ask_cli([BINS[a], "--version"], 20).output)
-    let words = if done.status != "Done" { "${AGENTS[a]} could not update: ${last_line(done.output)}" }
+    let words = if done.status != DONE { "${AGENTS[a]} could not update: ${last_line(done.output)}" }
         else if newer(after, before) { "${AGENTS[a]} is now version $after." }
         else { "${AGENTS[a]} still has version $after. If a newer one is out, update it the way you installed it." }
     let _ = own_process("--clis", "")
@@ -141,7 +141,7 @@ fn in_use(s: State, a: u64) -> bool {
 }
 
 /// Start the CLI's own sign-in, which opens a browser. Threadlane sees nothing of it.
-fn sign_in(a: u64) -> bool needs { std.sys.Process } { ask_cli(if a == 0 { ["codex", "login"] } else { ["claude", "auth", "login"] }, 600).status == "Done" }
+fn sign_in(a: u64) -> bool needs { std.sys.Process } { ask_cli(if a == CODEX { ["codex", "login"] } else { ["claude", "auth", "login"] }, 600).status == DONE }
 
 fn cli_words(c: Cli) -> str {
     if c.version.is_empty() { return "Not found on this computer" }
@@ -151,14 +151,14 @@ fn cli_words(c: Cli) -> str {
 
 fn show_clis(mut s: State) needs { std.sys.Fs } {
     s.clis = stored_clis(s.home)
-    s.renewal = stored_renewal(s.home)
+    s.view.renewal = stored_renewal(s.home)
 }
 
 /// Fill the fields of the card with what is set for the chosen CLI.
 fn show_setup(mut s: State) {
-    if s.agent >= s.setups.len() { return }
-    s.cli_path = s.setups[s.agent].path.clone()
-    s.cli_folder = s.setups[s.agent].folder.clone()
+    if s.view.agent >= s.setups.len() { return }
+    s.view.cli_path = s.setups[s.view.agent].path.clone()
+    s.view.cli_folder = s.setups[s.view.agent].folder.clone()
 }
 
 /// The card on the Settings page.
@@ -173,34 +173,34 @@ fn cli_card(s: State, mut v: ui.View<Msg>) {
             v.row("cli$a", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                 let ink = body(mut v)
                 v.text_box("name", AGENTS[a], .Fixed(90.0), .Hug, ink)
-                v.text_box("version", if s.renewal.agent == AGENTS[a] { "Updating…" } else { cli_words(s.clis[a]) }, .Fill, .Hug, quiet)
+                v.text_box("version", if s.view.renewal.agent == AGENTS[a] { "Updating…" } else { cli_words(s.clis[a]) }, .Fill, .Hug, quiet)
                 if s.clis[a].signed == "no" { button(mut v, "sign", "", "Sign in to ${AGENTS[a]}", .Secondary, .SignIn(a)) }
-                if s.renewal.agent.is_empty() && !s.clis[a].version.is_empty() && (s.clis[a].latest.is_empty() || newer(s.clis[a].latest, s.clis[a].version)) { button(mut v, "update", "", "Update ${AGENTS[a]}", .Secondary, .UpdateCli(a)) }
+                if s.view.renewal.agent.is_empty() && !s.clis[a].version.is_empty() && (s.clis[a].latest.is_empty() || newer(s.clis[a].latest, s.clis[a].version)) { button(mut v, "update", "", "Update ${AGENTS[a]}", .Secondary, .UpdateCli(a)) }
             }
         }
-        if !s.renewal.words.is_empty() { para(mut v, "went", s.renewal.words, quiet) }
+        if !s.view.renewal.words.is_empty() { para(mut v, "went", s.view.renewal.words, quiet) }
         rule(mut v, "rule")
-        v.row("agents", ui.Box { gap: 2.0, align: .Center }) { mut v => for a in 0..AGENTS.len() { pill(mut v, AGENTS[a], s.agent == a, .Agent(a)) } }
-        let usual = option_of(s, "model:${AGENTS[s.agent]}")
+        v.row("agents", ui.Box { gap: 2.0, align: .Center }) { mut v => for a in 0..AGENTS.len() { pill(mut v, AGENTS[a], s.view.agent == a, .Agent(a)) } }
+        let usual = option_of(s, "model:${AGENTS[s.view.agent]}")
         v.row("model", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("about", if usual.is_empty() { "New runs use the model from ${AGENTS[s.agent]}'s own settings." } else { "New runs use $usual unless you pick another model." }, .Fill, .Hug, quiet)
+            v.text_box("about", if usual.is_empty() { "New runs use the model from ${AGENTS[s.view.agent]}'s own settings." } else { "New runs use $usual unless you pick another model." }, .Fill, .Hug, quiet)
             v.row("menus", ui.Box { w: .Hug }) { mut v => model_menu(s, mut v) }
-            if picked(s) != usual { button(mut v, "usual", "", "Use by default", .Secondary, .Option("model:${AGENTS[s.agent]}", picked(s))) }
+            if picked(s) != usual { button(mut v, "usual", "", "Use by default", .Secondary, .Option("model:${AGENTS[s.view.agent]}", picked(s))) }
         }
         v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("about", "Folder with ${BINS[s.agent]}", .Fixed(180.0), .Hug, quiet)
+            v.text_box("about", "Folder with ${BINS[s.view.agent]}", .Fixed(180.0), .Hug, quiet)
             let field = inset(mut v)
             v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
-                entry(mut v, "path", "Found by itself", s.cli_path) { move text => .CliPath(move text) }
+                entry(mut v, "path", "Found by itself", s.view.cli_path) { move text => .CliPath(move text) }
                 v.on_key(.Enter, ui.Mods {}, .SaveCli)
             }
         }
-        if !FOLDER_VARS[s.agent].is_empty() {
+        if !FOLDER_VARS[s.view.agent].is_empty() {
             v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text_box("about", "Own settings and sign-in in", .Fixed(180.0), .Hug, quiet)
                 let field = inset(mut v)
                 v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
-                    entry(mut v, "folder", "The same as in your terminal", s.cli_folder) { move text => .CliFolder(move text) }
+                    entry(mut v, "folder", "The same as in your terminal", s.view.cli_folder) { move text => .CliFolder(move text) }
                     v.on_key(.Enter, ui.Mods {}, .SaveCli)
                 }
             }

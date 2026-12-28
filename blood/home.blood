@@ -2,7 +2,7 @@ namespace threadlane
 
 /// What needs the person, what is running and what ended lately, in every project.
 fn home_page(s: State, mut v: ui.View<Msg>) {
-    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     let done = ended(s, 12)
     if s.live.is_empty() && waiting(s) == 0 && done.is_empty() {
         nothing(mut v, "house", "Nothing has run yet", "Create a task in a project and run it. Its progress and result show up here.") { mut v =>
@@ -18,11 +18,11 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
                     let lines = std.text.lines(job.question)
-                    event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { lines[0].clone() }, "Waiting on you", .AskOpen(ask_id(s, job)))
+                    event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { lines[0].clone() }, WAITING, .AskOpen(ask_id(s, job)))
                 }
                 for x in s.pulls {
                     if x.news.is_empty() { continue }
-                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.url}", s.projects[n], k, "News from GitHub", "Waiting on you", .Open(n, k)) } }
+                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.url}", s.projects[n], k, "News from GitHub", WAITING, .Open(n, k)) } }
                 }
             }
         }
@@ -106,7 +106,7 @@ fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.
 
 priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, status: str, move msg: Msg) {
     let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 8.0) }
-    let name = headline(p.tasks[k], 90)
+    let name = headline(p.tasks[k].text, 90)
     press(mut v, key, "${project_name(p)}, $name, $status", 0u8, ui.Box { align: .Center, gap: 14.0 }, st, move msg) { mut v =>
         v.col("words", ui.Box { gap: 3.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
@@ -120,8 +120,8 @@ priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, st
 
 test "Home lists the latest end of each task, newest first, and leaves out what still runs" {
     let s = State {}
-    s.projects = [Project { tasks: ["a", "b"], runs: [Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 5, task: 0, agent: "Codex", status: "Done" }, Run { id: 6, task: 1, agent: "Codex", status: "Running", live: true }] }
-        Project { tasks: ["c"], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
+    s.projects = [Project { tasks: [Task { text: "a" }, Task { text: "b" }], runs: [Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 5, task: 0, agent: "Codex", status: "Done" }, Run { id: 6, task: 1, agent: "Codex", status: "Running", live: true }] }
+        Project { tasks: [Task { text: "c" }], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
     assert ended(s, 12) == [(1u64, 0u64), (0u64, 1u64)] && ended(s, 1).len() == 1
     assert plain_line("\n## **Done** with `x`, see [this](https://a.b)") == "Done with x, see this (a.b)"

@@ -1,5 +1,8 @@
 namespace threadlane
 
+// Every command. A test keeps this list and the help text the same.
+const COMMANDS: [str; 53] = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+
 const HELP: str = "Threadlane
 
   threadlane                                 Open the desktop app
@@ -144,7 +147,7 @@ fn full_name(name: str) -> str { if agent_index(name) < AGENTS.len() { AGENTS[ag
 fn appoint(mut s: State, name: str, model: str) -> bool {
     if cast(s.team, name, "").is_none() { return false }
     pick_agent(mut s, name)
-    if s.role.is_empty() || !model.is_empty() { s.picks[s.agent] = model.clone() }
+    if s.view.role.is_empty() || !model.is_empty() { s.view.picks[s.view.agent] = model.clone() }
     true
 }
 
@@ -165,12 +168,11 @@ fn describe(p: Project, k: u64) -> str {
         let names = unmet(p, k)
         if !names.is_empty() { detail = "  (Waits for $names)" }
     }
-    "T-${p.ids[k]}  $state$detail  ${short_label(subject(p.tasks[k]), 72)}"
+    "T-${p.tasks[k].id}  $state$detail  ${short_label(subject(p.tasks[k].text), 72)}"
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
-    if !known.contains(args[0]) {
+    if !one_of(COMMANDS, args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
         return if asked { 0u8 } else { 2u8 }
@@ -195,11 +197,11 @@ fn enter(mut s: State, cwd: str) -> bool {
     }
 }
 
+priv fn usage_of(verb: str) -> str { "Run threadlane help to see how to use $verb." }
+
 fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let verb = args[0].clone()
-    let node = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "chat" { flag(mut args, "--on") } else { "" }
-    let after = if verb == "add" { flag(mut args, "--after") } else { "" }
     let images: Vec<str> = []
     if verb == "run" || verb == "chat" || verb == "reply" {
         for x in 0..args.len() - 1 { if args[x] == "--image" { images.push(if args[x + 1].starts_with("/") { args[x + 1].clone() } else { "$cwd/${args[x + 1]}" }) } }
@@ -211,739 +213,43 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let wrong = add_picture(mut s, path, std.path.file_name(path) ?? path)
         if !wrong.is_empty() { return problem(wrong) }
     }
-    let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" || verb == "chat" || verb == "notes" { flag(mut args, "--model") } else { "" }
-    let base = if verb == "add" { flag(mut args, "--base") } else { "" }
-    if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }
-    if !valid_model(model) { return problem("$model is not a model name.") }
-    let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
-    let most = if verb == "team" { flag(mut args, "--at-once") } else { "" }
-    let limit = if verb == "team" { flag(mut args, "--mode") } else { "" }
-    let skills = if verb == "team" { flag(mut args, "--skills") } else { "" }
-    let all = verb == "notes" && args[args.len() - 1] == "--all"
-    if all { let _ = args.pop() ?? "" }
-    let always = verb == "approve" && args[args.len() - 1] == "--always"
-    let later = verb == "approve" && args[args.len() - 1] == "--later"
-    if always || later { let _ = args.pop() ?? "" }
-    let n = args.len()
-    let usage = "Run threadlane help to see how to use $verb."
-    if verb == "hub" {
-        if n == 3 && args[1] == "login" && (args[2] == "on" || args[2] == "off") {
-            let wrong = set_login(root_dir(), args[2] == "on")
-            if !wrong.is_empty() { return problem(wrong) }
-            say(if args[2] == "on" { "The hub starts when you log in." } else { "The hub no longer starts when you log in." })
-            return 0u8
-        }
-        if n != 2 { return problem(usage) }
-        if args[1] == "start" {
-            if !ensure_hub(s.home) { return problem("Cannot start the hub.") }
-            say("The hub is running.")
-            return 0u8
-        }
-        if args[1] != "stop" { return problem(usage) }
-        let any = false
-        for name in space_names(root_dir()) {
-            let home = space_home(root_dir(), name)
-            if !hub_running(home) { continue }
-            any = true
-            if !stop_hub(home) { return problem("The hub did not stop within 10 seconds.") }
-        }
-        if !any { say("The hub is not running."); return 0u8 }
-        say("The hub stopped. Running agents continue, and the next hub collects their results.")
-        return 0u8
+    match verb {
+        "hub" => hub_command(mut s, move args)
+        "update" => update_command(mut s, move args)
+        "add" | "goal" => add_command(mut db, mut s, verb, move args, cwd)?
+        "follow" | "unfollow" => follow_command(mut db, mut s, verb, move args, cwd)?
+        "routine" => routine_command(mut db, mut s, move args, cwd)?
+        "routines" => routines_command(mut s, move args, cwd)
+        "team" => team_command(mut db, mut s, move args)?
+        "notes" => notes_command(mut db, mut s, move args, cwd)?
+        "skills" => skills_command(mut db, mut s, move args, cwd)?
+        "approvals" => approvals_command(mut db, mut s, move args, cwd)?
+        "models" => models_command(move args)
+        "import" => import_command(mut db, mut s, move args, cwd)?
+        "base" => base_command(mut db, mut s, move args, cwd)?
+        "pause" | "resume" => pause_command(mut db, mut s, verb, move args, cwd)?
+        "chat" => chat_command(mut db, mut s, move args, cwd)?
+        "decisions" => decisions_command(mut db, mut s, move args, cwd)?
+        "copies" => copies_command(mut s, move args)
+        "tasks" => tasks_command(mut s, move args, cwd)
+        "status" | "inbox" => status_command(mut s, verb, move args)
+        "search" => search_command(mut s, move args)
+        "tidy" => tidy_command(mut db, mut s, move args)?
+        "project" => project_command(mut db, mut s, move args, cwd)?
+        "clis" => clis_command(mut db, mut s, move args)?
+        "hours" => hours_command(mut db, mut s, move args)?
+        "awake" => awake_command(mut db, move args)?
+        "usage" => usage_command(mut db, mut s, move args)?
+        "feed" => feed_command(mut db, mut s, move args)?
+        "check" => check_command(mut db, mut s, move args)?
+        "machines" => machines_command(mut db, mut s, move args, cwd)?
+        "review" => if args.len() > 1 && !thread_url(args[1]).is_empty() { follow_command(mut db, mut s, verb, move args, cwd)? } else { task_command(mut db, mut s, verb, move args)? }
+        _ => task_command(mut db, mut s, verb, move args)?
     }
-    if verb == "update" {
-        if n != 1 && !(n == 2 && args[1] == "check") { return problem(usage) }
-        let found = update(s.home, n == 1)
-        if !found.problem.is_empty() { return problem(found.problem) }
-        say(if found.installed { "Version ${found.version} is installed. Quit and open Threadlane to use it." }
-            else if found.version.is_empty() { "Version $VERSION is the newest." }
-            else { "Version ${found.version} is available. Install it with threadlane update." })
-        return 0u8
-    }
-    if verb == "add" || verb == "goal" {
-        if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
-        if verb == "goal" && !appoint(mut s, args[2], model) { return problem(WHO) }
-        if verb == "goal" && !model_ready(mut s) { return problem(s.notice) }
-        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        // An archived project comes back when it gets new work.
-        if enter(mut s, cwd) && s.projects[s.project].gone_as > 0 { add_project(mut db, s.projects[s.project].directory)? }
-        if !enter(mut s, cwd) {
-            add_project(mut db, cwd)?
-            let _ = sync(mut db, mut s)?
-            if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
-        }
-        let i = s.project
-        let ids: Vec<u64> = []
-        for name in after.split(",") {
-            if name.trim().is_empty() { continue }
-            let .Some(at) = locate(s, name.trim()) else { return problem("There is no task $name.") }
-            if at.project != i { return problem("$name belongs to another folder.") }
-            ids.push(s.projects[i].ids[at.task])
-        }
-        let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids)?
-        if !base.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET base = ?, rev = $TASK_REV WHERE id = ?", [txt(base), num(id)])? }
-        say("T-$id")
-        if verb == "add" { return 0u8 }
-        let _ = sync(mut db, mut s)?
-        s.task = spot(s.projects[i], id)
-        start(mut db, mut s, if node.is_empty() { "Local" } else { node.clone() })?
-        if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-        say("Queued. Approve the lead, then its plan: threadlane inbox")
-        return 0u8
-    }
-    if verb == "follow" || verb == "unfollow" || (verb == "review" && n > 1 && !thread_url(args[1]).is_empty()) {
-        if n < 2 || n > (if verb == "unfollow" { 2 } else { 3 }) { return problem(usage) }
-        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        let i = s.project
-        if verb == "unfollow" {
-            let count = 0u64
-            for x in s.pulls { if x.follow && x.url == thread_url(args[1]) && spot(s.projects[i], x.task) is .Some(_) && unfollow(mut db, x.task, x.url)? { count += 1 } }
-            if count == 0 { return problem("Nothing here follows ${args[1]}.") }
-            say("Done.")
-            return 0u8
-        }
-        if verb == "review" {
-            let id = review_pull(mut db, mut s, i, args[1], if n == 3 { args[2].clone() } else { "" })?
-            if id == 0 { return problem(s.notice) }
-            if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-            say("Queued as T-$id.")
-            return 0u8
-        }
-        let task = 0u64
-        if n == 3 {
-            let .Some(at) = locate(s, args[2]) else { return problem("There is no task ${args[2]}.") }
-            if at.project != i { return problem("${args[2]} belongs to another folder.") }
-            task = s.projects[i].ids[at.task]
-        }
-        let (wrong, id) = follow_thread(mut db, s, i, args[1], task)?
-        if !wrong.is_empty() { return problem(wrong) }
-        if !ensure_hub(s.home) { return problem("Followed, but the hub could not start.") }
-        say("T-$id follows ${thread_name(thread_url(args[1]))}. News comes to the inbox.")
-        return 0u8
-    }
-    if verb == "routine" {
-        if (n == 4 || n == 5) && args[1] == "edit" {
-            let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
-            let .Some(r) = find_routine(s, id) else { return problem("There is no routine ${args[2]}.") }
-            let text = if n == 5 { args[4].clone() } else { "" }
-            if n == 4 { for p in s.projects { if spot(p, r.task) is .Some(k) { text = p.tasks[k].clone() } } }
-            r.rule = args[3].clone()
-            if !model.is_empty() { r.model = model.clone() }
-            if !node.is_empty() { r.node = node.clone() }
-            if !s.nodes.contains(r.node) { return problem("There is no machine ${r.node}.") }
-            let wrong = change_routine(mut db, s, r, text)?
-            if !wrong.is_empty() { return problem(wrong) }
-            let _ = sync(mut db, mut s)?
-            if find_routine(s, id) is .Some(now) { say("R-$id  Next ${now.next}") }
-            return 0u8
-        }
-        if n == 3 {
-            let name = args[2]
-            let id = std.json.decode<u64>(if name.starts_with("R-") || name.starts_with("r-") { name[2..name.len()].clone() } else { name.clone() }) ?? 0
-            let .Some(r) = find_routine(s, id) else { return problem("There is no routine $name.") }
-            match args[1] {
-                "run" => { if !run_routine(mut db, s, r)? { return problem("R-$id is still running or waits for your answer.") } }
-                "pause" => pause_routine(mut db, r, true)?
-                "resume" => pause_routine(mut db, r, false)?
-                "remove" => drop_routine(mut db, id)?
-                _ => return problem(usage)
-            }
-            let _ = ensure_hub(s.home)
-            say("Done.")
-            return 0u8
-        }
-        if n != 4 { return problem(usage) }
-        if !appoint(mut s, args[2], model) { return problem(WHO) }
-        if !model_ready(mut s) { return problem(s.notice) }
-        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        if !enter(mut s, cwd) {
-            add_project(mut db, cwd)?
-            let _ = sync(mut db, mut s)?
-            if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
-        }
-        let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
-        if !wrong.is_empty() { return problem(wrong) }
-        let _ = sync(mut db, mut s)?
-        let r = s.routines[s.routines.len() - 1]
-        say("R-${r.id}  Next ${r.next}")
-        return if ensure_hub(s.home) { 0u8 } else { problem("Added, but the hub could not start.") }
-    }
-    if verb == "routines" {
-        if n != 1 { return problem(usage) }
-        let count = 0u64
-        if enter(mut s, cwd) {
-            let p = s.projects[s.project]
-            for r in s.routines {
-                if r.project != p.id { continue }
-                let .Some(k) = spot(p, r.task) else { continue }
-                count += 1
-                say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${describe(p, k)}")
-            }
-        }
-        if count == 0 { say("No routines for $cwd.") }
-        return 0u8
-    }
-    if verb == "team" {
-        if n == 1 {
-            for m in s.team { say("${m.name}  ${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup}" }}${limit_words(m)}  ${headline(m.about, 100)}") }
-            if s.team.is_empty() { say("No team yet.") }
-            return 0u8
-        }
-        if n == 3 && args[1] == "remove" {
-            let .Some(m) = find_member(s.team, args[2]) else { return problem("There is no ${args[2]} in your team.") }
-            let _ = drop_member(mut db, m.name)?
-            say("Removed ${m.name}.")
-            return 0u8
-        }
-        if n != 5 || args[1] != "add" { return problem(usage) }
-        // Left out, a member keeps its limit, so another change never loosens it.
-        let old = find_member(s.team, args[2]) ?? Member {}
-        let mode = old.mode
-        let at_once = if most.is_empty() { old.most } else { std.json.decode<u64>(most) ?? return problem(usage) }
-        if !limit.is_empty() {
-            mode = MODES.len()
-            for m in 0..MODES.len() { if MODES[m] == limit { mode = m } }
-            if mode == MODES.len() { return problem(usage) }
-        }
-        let given = old.skills.clone()
-        if !skills.is_empty() {
-            given = []
-            if skills != "none" { for name in skills.split(",") { let k = find_skill(s.skills, name) ?? return problem("There is no skill $name."); given.push(k.name.clone()) } }
-        }
-        let wrong = save_member(mut db, s.team, Member { mode, most: at_once, skills: given, name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
-        if !wrong.is_empty() { return problem(wrong) }
-        say("Saved ${args[2]}.")
-        return 0u8
-    }
-    if verb == "notes" {
-        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        let project = s.projects[s.project].id
-        let place = if all { 0 } else { project }
-        if n >= 3 && args[1] == "add" {
-            if n != 3 || !add_note(mut db, place, 0, args[2], NOTE_SHOWN)? { return problem("That note is empty or already there.") }
-        } else if n == 4 && args[1] == "write" {
-            let text = if args[3].starts_with("https://") { args[3].clone() } else { std.sys.Fs.read_text(std.path.resolve(args[3]) ?? args[3].clone()) ?? return problem("Cannot read ${args[3]}.") }
-            let wrong = save_page(mut db, place, 0, Page { name: args[2].clone(), text })?
-            if !wrong.is_empty() { return problem(wrong) }
-        } else if n == 2 && args[1] == "off" {
-            let _ = set_dream(mut db, s, Routine { project, rule: "", agent: "", node: "" }, false)?
-            say("The notes are no longer tidied every night.")
-            return 0u8
-        } else if n == 3 && args[1] == "nightly" {
-            let who = cast(s.team, args[2], model) ?? return problem("There is no agent ${args[2]}.")
-            let wrong = set_dream(mut db, s, Routine { project, rule: "", agent: who.agent.clone(), role: who.role.clone(), model: who.model.clone(), node: "Local" }, true)?
-            if !wrong.is_empty() { return problem(wrong) }
-            say("${args[2]} tidies the notes, $DREAM_RULE. See threadlane routines to change the time.")
-            return if ensure_hub(s.home) { 0u8 } else { problem("Saved, but the hub could not start.") }
-        } else if n >= 3 {
-            let note = find_note(s, std.json.decode<u64>(args[2]) ?? 0) ?? return problem("There is no note ${args[2]}.")
-            if note.project != 0 && note.project != project { return problem("Note ${args[2]} is in another project.") }
-            if n == 3 && args[1] == "show" {
-                say(page_text(mut db, note.id)?)
-                for v in versions(mut db, note.id)? { say("\nVersion ${v.id}, until ${v.when}: ${headline(v.text, 100)}") }
-                return 0u8
-            }
-            if n == 4 && args[1] == "revert" {
-                let wrong = revert_page(mut db, note, std.json.decode<u64>(args[3]) ?? 0)?
-                if !wrong.is_empty() { return problem(wrong) }
-            } else if n != 3 || (args[1] != "remove" && args[1] != "restore" && args[1] != "keep") { return problem(usage) }
-            else if !keep_note(mut db, note.project, note.id, args[1] != "remove")? { return problem("Nothing to change for note ${args[2]}.") }
-        } else if n != 1 { return problem(usage) }
-        let _ = sync(mut db, mut s)?
-        let any = false
-        for x in s.notes {
-            if (x.project != project && x.project != 0) || x.removed { continue }
-            any = true
-            say("${x.id}  ${if x.offered { "Suggested" } else { note_source(x) }}${if x.project == 0 { ", every project" } else { "" }}  ${if x.name.is_empty() { x.text.clone() } else { "${x.name}: ${headline(x.text, 100)}" }}")
-        }
-        if !any { say("No notes.") }
-        return 0u8
-    }
-    if verb == "skills" {
-        if n == 1 {
-            for k in s.skills { say("${k.name}  for ${users_of(s, k)}  ${headline(k.about, 100)}${if k.source.is_empty() { "" } else { "\n    ${k.source} ${short_rev(k.rev)}" }}") }
-            if s.skills.is_empty() { say("No skills yet.") }
-            return 0u8
-        }
-        if n == 3 && (args[1] == "look" || args[1] == "update") {
-            let from = if args[1] == "look" { args[2].clone() } else { (find_skill(s.skills, args[2]) ?? return problem("There is no skill ${args[2]}.")).source }
-            if from.is_empty() { return problem("You wrote ${args[2]} yourself. Change it with threadlane skills write.") }
-            if !from.contains("://") && !from.starts_with("/") && !from.starts_with("~") { from = std.path.normalize("$cwd/$from") }
-            let o = look_up(s.home, from)
-            if !save_projects("${s.home}/skill-offer.json", std.json.encode(o)) { return problem("Cannot write to ${s.home}.") }
-            if !o.problem.is_empty() { return problem(o.problem) }
-            say("${o.source}${if o.rev.is_empty() { "" } else { "\nCommit ${o.rev}" }}${if o.license.is_empty() { "" } else { ", license ${o.license}" }}")
-            for k in o.skills {
-                say("\n${k.name}  ${offer_words(s.skills, k)}\n${k.about}")
-                for f in k.files { say("\n--- ${k.name}/${f.path}\n${f.text}") }
-            }
-            for x in o.left { say("Left out: $x") }
-            say("\nAn agent will do what these say. To add exactly these files, run threadlane skills add.")
-            return 0u8
-        }
-        if n == 2 && args[1] == "add" { say(take_skills(mut db, stored_offer(s.home))?); return 0u8 }
-        if n == 5 && args[1] == "write" {
-            let text = std.sys.Fs.read_text(std.path.resolve(args[4]) ?? args[4].clone()) ?? return problem("Cannot read ${args[4]}.")
-            let wrong = save_skill(mut db, args[2], args[3], text)?
-            if !wrong.is_empty() { return problem(wrong) }
-            say("Saved ${args[2]}.")
-            return 0u8
-        }
-        if n != 3 { return problem(usage) }
-        let k = find_skill(s.skills, args[2]) ?? return problem("There is no skill ${args[2]}.")
-        let done = match args[1] { "remove" => drop_skill(mut db, k.name)?, "everyone" => share_skill(mut db, k.name, true)?, "chosen" => share_skill(mut db, k.name, false)?, _ => return problem(usage) }
-        say(if done { "Done." } else { "Nothing changed." })
-        return 0u8
-    }
-    if verb == "approvals" {
-        if n > 3 { return problem(usage) }
-        if n == 3 && args[1] == "ceiling" {
-            let valid = false
-            for name in MODES { if name == args[2] { valid = true } }
-            if !valid { return problem(usage) }
-            set_option(mut db, "ceiling", args[2])?
-            say("Space approval ceiling set to ${args[2]}.")
-            return 0u8
-        }
-        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        let id = s.projects[s.project].id
-        if n == 3 {
-            if args[1] != "remove" || !drop_rule(mut db, id, std.json.decode<u64>(args[2]) ?? 0)? { return problem("There is no rule ${args[2]}.") }
-        } else if n == 2 {
-            let mode = MODES.len()
-            for m in 0..MODES.len() { if MODES[m] == args[1] { mode = m } }
-            if mode == MODES.len() { return problem(usage) }
-            set_mode(mut db, id, mode)?
-        }
-        let _ = sync(mut db, mut s)?
-        let mode = s.projects[s.project].mode
-        say("${MODE_NAMES[mode]}. Space ceiling: ${MODES[approval_ceiling(s)]}. ${MODE_WORDS[mode]}")
-        for r in s.rules { if r.project == id { say("${r.id}  ${rule_label(r.text)}") } }
-        return 0u8
-    }
-    if verb == "models" {
-        if n != 2 { return problem(usage) }
-        let agent = agent_index(args[1])
-        if agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
-        let found = list_models(agent)
-        if found.is_empty() { return problem("${AGENTS[agent]} did not list any models.") }
-        for m in found { say(if m.efforts.is_empty() { m.id.clone() } else { "${m.id}  ${std.text.join(m.efforts, ", ")}" }) }
-        return 0u8
-    }
-    if verb == "import" {
-        if n > 3 { return problem(usage) }
-        let names: Vec<str> = []
-        if n > 1 { names.push(args[1].clone()) }
-        else { for entry in std.sys.Fs.list(old_spaces()) ?? [] { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } } }
-        if names.is_empty() { return problem("There are no spaces in ${old_spaces()}. Give the folder that has hub.db.") }
-        // The copy holds everything the original does, so it stays in the private folder and is always deleted.
-        let copy = std.test.TempDir.new_in(s.home, ".import-") ?? return problem("Cannot write to ${s.home}.")
-        defer copy.close_quiet()
-        for name in names {
-            let from = if name.starts_with("/") { name.clone() } else { "${old_spaces()}/$name" }
-            let to = "${copy.path()}/${std.path.file_name(from) ?? "space"}"
-            std.sys.Fs.make_dir_all(to) ?? return problem("Cannot write to ${s.home}.")
-            let wrong = copy_space(from, to)
-            if !wrong.is_empty() { return problem(wrong) }
-            let old = bsqlite.Database.open_rw_trusted("$to/hub.db") catch { e => return problem("Cannot read the copy of $from: ${bsqlite.error_text(e)}") }
-            defer bsqlite.Database.close(move old)
-            let found = old_projects(mut old) catch { e => return problem("$from is not a database this app can read: ${bsqlite.error_text(e)}") }
-            if n < 3 {
-                say(name)
-                for p in found { say("  ${p.1}") }
-                continue
-            }
-            let pick = 0u64
-            for p in found { if p.1.lower() == args[2].trim().lower() { pick = p.0 } }
-            if pick == 0 { return problem("There is no project ${args[2]} in $name. List them with: threadlane import $name") }
-            if !enter(mut s, cwd) {
-                add_project(mut db, cwd)?
-                let _ = sync(mut db, mut s)?
-                if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
-            }
-            let p = s.projects[s.project]
-            for line in bring(mut db, mut old, pick, p.id, memory_dir(), std.path.file_name(from) ?? "space")? { say(line) }
-            say("Imported into ${p.directory}. The Rust app's data was only read.")
-        }
-        if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }
-        return 0u8
-    }
-    if verb == "base" {
-        if n > 2 { return problem(usage) }
-        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        let p = s.projects[s.project]
-        if n == 2 {
-            let wrong = set_base(mut db, p.id, args[1])?
-            if !wrong.is_empty() { return problem(wrong) }
-        }
-        let now = if n == 2 { if args[1] == "current" { "" } else { args[1].clone() } } else { p.base.clone() }
-        say("Tasks in ${p.directory} start from ${if now.is_empty() { "the folder's current commit" } else { now }}.")
-        return 0u8
-    }
-    if verb == "pause" || verb == "resume" {
-        if n > 2 || (n == 2 && args[1] != "all") { return problem(usage) }
-        if n == 1 && !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        for i in 0..s.projects.len() { if n == 2 || i == s.project { set_paused(mut db, s.projects[i].id, verb == "pause")? } }
-        let _ = ensure_hub(s.home)
-        say(if verb == "pause" { "Paused. Running agents finish, and nothing new starts." } else { "Resumed." })
-        return 0u8
-    }
-    if verb == "chat" {
-        if n != 3 { return problem(usage) }
-        if !appoint(mut s, args[2], model) { return problem(WHO) }
-        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        if !enter(mut s, cwd) {
-            add_project(mut db, cwd)?
-            let _ = sync(mut db, mut s)?
-            if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
-        }
-        let i = s.project
-        for x in 0..s.nodes.len() { if s.nodes[x] == node { s.target = x } }
-        // The window's unsent message stays as it is.
-        s.projects[i].draft = args[1].clone()
-        send_chat(mut db, mut s)?
-        if !s.notice.is_empty() { return problem(s.notice) }
-        let _ = sync(mut db, mut s)?
-        for job in s.live { if job.project == i && s.projects[i].turns.contains(s.projects[i].runs[job.index].task) { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
-        return if ensure_hub(s.home) { 0u8 } else { problem("Queued, but the hub could not start.") }
-    }
-    if verb == "decisions" {
-        if n != 1 { return problem(usage) }
-        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        let rows = decisions(mut db, s.projects[s.project].id)?
-        for d in rows { say("${if d.when.is_empty() { "" } else { "${d.when}  " }}T-${d.task}  ${d.words}") }
-        if rows.is_empty() { say("Nothing has been decided here yet.") }
-        return 0u8
-    }
-    if verb == "copies" {
-        if n > 2 || (n == 2 && args[1] != "clean") { return problem(usage) }
-        if sweep_now(if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
-        say(copies_words(stored_copies(s.home)))
-        return 0u8
-    }
-    if verb == "tasks" {
-        let all = n == 2 && args[1] == "--all"
-        if n != 1 && !all { return problem(usage) }
-        if !enter(mut s, cwd) {
-            say("No tasks for $cwd.")
-            return 0u8
-        }
-        let p = s.projects[s.project]
-        let count = 0u64
-        for k in 0..p.tasks.len() {
-            if p.turns.contains(k) || away(p, k) == DELETED || (away(p, k) > 0 && !all) { continue }
-            count += 1
-            say(describe(p, k))
-        }
-        if count == 0 { say("No tasks for ${p.directory}.") }
-        return 0u8
-    }
-    if verb == "status" || verb == "inbox" {
-        if n != 1 { return problem(usage) }
-        if verb == "status" { say(if hub_running(s.home) { "The hub is running." } else { "The hub is not running." }) }
-        let count = 0u64
-        for job in s.live {
-            let p = s.projects[job.project]
-            let r = p.runs[job.index]
-            if verb == "inbox" && job.request.is_empty() { continue }
-            count += 1
-            say(describe(p, r.task))
-            if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
-        }
-        for x in s.pulls {
-            if x.news.is_empty() { continue }
-            count += 1
-            say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
-        }
-        if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
-        return 0u8
-    }
-    if verb == "search" {
-        if n < 2 { return problem(usage) }
-        let words = args.clone()
-        let _ = words.remove(0) ?? ""
-        let hits = search_work(s, std.text.join(words, " "))
-        for f in hits { say("${tag(s.projects[f.project], f.task)}  ${project_name(s.projects[f.project])}  ${f.line}") }
-        if hits.is_empty() { say("Nothing found.") }
-        return 0u8
-    }
-    if verb == "tidy" {
-        let days = if n == 2 { if args[1] == "never" { 0 } else { std.json.decode<u64>(args[1]) ?? return problem(usage) } } else { return problem(usage) }
-        if days > 3650 { return problem("Choose up to 3650 days.") }
-        set_option(mut db, "tidy", if days == 0 { "" } else { "$days" })?
-        say(if days == 0 { "Finished tasks stay on the board." } else { "Tasks are archived $days day${if days == 1 { "" } else { "s" }} after they are done." })
-        return 0u8
-    }
-    if verb == "project" {
-        if n == 1 {
-            for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}${if p.off.is_empty() { "" } else { "  off: ${std.text.join(p.off, ", ")}" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
-            return 0u8
-        }
-        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-        let p = s.projects[s.project]
-        let wrong = if n == 3 && args[1] == "name" { rename_project(mut db, p.id, if args[2] == "folder" { "" } else { args[2] })? }
-            else if n == 3 && args[1] == "with" { link_folder(mut db, p, if args[2].starts_with("/") { args[2].clone() } else { std.path.normalize("$cwd/${args[2]}") })? }
-            else if n == 3 && args[1] == "without" { unlink_folder(mut db, s, p, args[2])? }
-            else if n == 3 && (args[1] == "off" || args[1] == "on") { switch_agent(mut db, s, p, args[2], args[1] == "on")? }
-            else if n == 2 && args[1] == "archive" { put_project(mut db, p, ARCHIVED)? }
-            else if n == 2 && args[1] == "restore" { put_project(mut db, p, 0)? }
-            else if n == 2 && args[1] == "delete" { put_project(mut db, p, DELETED)? }
-            else { usage.clone() }
-        if !wrong.is_empty() { return problem(wrong) }
-        if args[1] == "archive" || args[1] == "delete" { sweep_later("archived") }
-        say("Done.")
-        return 0u8
-    }
-    if verb == "clis" {
-        if n == 1 {
-            let _ = own_process("--clis", "")
-            // The answers come from other programs and the network. Show what is known when they take too long.
-            let before = stamp("${s.home}/clis.json")
-            for _ in 0..40u64 { if stamp("${s.home}/clis.json") == before { std.sys.Clock.sleep(std.time.millis(250)) } }
-            let all = stored_clis(s.home)
-            let setups = stored_setups(s.home)
-            for a in 0..AGENTS.len() {
-                let model = option_of(s, "model:${AGENTS[a]}")
-                say("${AGENTS[a]}  ${cli_words(all[a])}${if model.is_empty() { "" } else { "  model $model" }}${if setups[a].path.is_empty() { "" } else { "  from ${setups[a].path}" }}${if setups[a].folder.is_empty() { "" } else { "  own folder ${setups[a].folder}" }}")
-            }
-            return 0u8
-        }
-        let a = if n > 2 { agent_index(args[2]) } else { AGENTS.len() }
-        if a >= AGENTS.len() { return problem(usage) }
-        if n == 3 && args[1] == "update" {
-            if in_use(s, a) { return problem("Wait until ${AGENTS[a]}'s runs on this computer end, then update it.") }
-            say(update_cli(s.home, a))
-            return 0u8
-        }
-        if n != 4 { return problem(usage) }
-        let to = if args[3] == "none" { "" } else { args[3].clone() }
-        let old = stored_setups(s.home)
-        let wrong = match args[1] {
-            "path" => save_setup(s.home, a, Setup { path: to.clone(), folder: old[a].folder.clone() })
-            "folder" => save_setup(s.home, a, Setup { path: old[a].path.clone(), folder: to.clone() })
-            "model" => model_problem(a, to)
-            _ => usage.clone()
-        }
-        if !wrong.is_empty() { return problem(wrong) }
-        if args[1] == "model" { set_option(mut db, "model:${AGENTS[a]}", to)? }
-        say("Done.")
-        return 0u8
-    }
-    if verb == "hours" {
-        let hours = if n == 2 { std.json.decode<u64>(args[1]) ?? 0 } else { hours_of(s) }
-        if n > 2 || hours < 1 || hours > 24 { return problem("Choose 1 to 24 hours.") }
-        if n == 2 { set_option(mut db, "hours", "$hours")? }
-        say("An agent may take $hours hour${if hours == 1 { "" } else { "s" }}.")
-        return 0u8
-    }
-    if verb == "awake" {
-        if n != 2 || (args[1] != "on" && args[1] != "off") { return problem(usage) }
-        set_option(mut db, "awake", if args[1] == "on" { "" } else { "off" })?
-        say(if args[1] == "on" { "This Mac stays awake while agents work." } else { "This Mac may sleep while agents work." })
-        return 0u8
-    }
-    if verb == "usage" {
-        let period = if n == 1 || (n == 2 && args[1] == "7") { 0u64 } else if n == 2 && args[1] == "30" { 1 } else if n == 2 && args[1] == "all" { 2 } else { return problem(usage) }
-        let _ = save_limits()
-        say(use_report(s, period))
-        let all = figures(mut db, s, use_since(period), unix_now())?
-        if !all.is_empty() { say("\nHow runs went") }
-        for f in all { say("  ${f.name}  ${f.value}") }
-        return 0u8
-    }
-    if verb == "feed" {
-        if n != 1 { return problem(usage) }
-        return feed(mut db, mut s)?
-    }
-    if verb == "check" {
-        if n != 1 { return problem(usage) }
-        return check_all(mut db, mut s)?
-    }
-    if verb == "machines" {
-        if n == 3 && args[1] == "forget" {
-            for job in s.live {
-                if s.projects[job.project].runs[job.index].node == args[2] { return problem("${args[2]} still has a run in progress.") }
-            }
-            if run_sql(mut db, "DELETE FROM machines WHERE node = ?", [txt(args[2])])? == 0 { return problem("There is no machine ${args[2]}.") }
-            say("Removed ${args[2]}.")
-            return 0u8
-        }
-        if n == 3 && args[1] == "home" {
-            if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-            if args[2] != "any" && !s.nodes.contains(args[2]) { return problem("There is no machine ${args[2]}.") }
-            set_option(mut db, "machine:${s.projects[s.project].id}", if args[2] == "any" { "" } else { args[2] })?
-            say(if args[2] == "any" { "Work here runs on any machine." } else { "Work here runs on ${args[2]}." })
-            return 0u8
-        }
-        if n > 1 {
-            if n < 3 || !s.nodes.contains(args[2]) { return problem(if n < 3 { usage } else { "There is no machine ${args[2]}." }) }
-            if n == 3 && args[1] == "own" { set_option(mut db, "guest:${args[2]}", "")? }
-            else if n == 3 && (args[1] == "update" || args[1] == "guest") {
-                if !s.ssh.contains(args[2]) { return problem("${args[2]} is not a machine over SSH.") }
-                if args[1] == "update" { say(update_machine(args[2])); return 0u8 }
-                if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
-                set_option(mut db, "guest:${args[2]}", "${s.projects[s.project].id}")?
-            }
-            else if n == 3 && (args[1] == "pause" || args[1] == "resume") { pause_machine(mut db, args[2], args[1] == "pause")? }
-            else if n == 4 && args[1] == "slots" {
-                let count = std.json.decode<u64>(args[3]) ?? 0
-                if count < 1 || count > 16 { return problem("Choose 1 to 16.") }
-                if !can_share(s, args[2]) { return problem("A machine that shares a folder runs one agent at a time.") }
-                set_option(mut db, "slots:${args[2]}", "$count")?
-            } else { return problem(usage) }
-            say("Done.")
-            return 0u8
-        }
-        update_machines(mut s)
-        for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
-        return 0u8
-    }
-    // The rest act on one task.
-    if n < 2 { return problem(usage) }
-    let .Some(at) = locate(s, args[1]) else { return problem("There is no task ${args[1]}.") }
-    let p = s.projects[at.project].clone()
-    let k = at.task
-    let last = last_run(p, k)
-    s.project = at.project
-    s.task = .Some(k)
-    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
-    if verb == "history" {
-        say(describe(p, k))
-        for line in retrace(mut db, p, k)? { say(line) }
-        return 0u8
-    }
-    if verb == "show" {
-        say(describe(p, k))
-        say(p.tasks[k])
-        for x in pulls_of(s, p.ids[k]) { say("${x.url}  ${x.words}") }
-        for r in p.runs {
-            if r.task != k { continue }
-            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
-            if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
-            if !r.question.is_empty() { say(r.question) }
-            if !r.output.is_empty() { say(r.output) }
-            if !r.changes.is_empty() { say(r.changes) }
-        }
-        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) != DELETED { say(describe(p, c)) } } }
-        return 0u8
-    }
-    if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" || verb == "later" {
-        let wrong = if verb == "edit" { edit_task(mut db, p, k, args[2])? }
-            else { put_away(mut db, s, at.project, k, if verb == "archive" { ARCHIVED } else if verb == "delete" { DELETED } else if verb == "later" { LATER } else { 0 })? }
-        if !wrong.is_empty() { return problem(wrong) }
-        if verb == "archive" || verb == "delete" { sweep_later("archived") }
-        say("Done.")
-        return 0u8
-    }
-    if away(p, k) > 0 { return problem("T-${p.ids[k]} is not on the board. Bring it back with: threadlane restore T-${p.ids[k]}") }
-    if verb == "assign" {
-        if !appoint(mut s, args[2], model) { return problem(WHO) }
-        if !model_ready(mut s) { return problem(s.notice) }
-        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        let .Some(j) = last else { return problem("T-${p.ids[k]} has no run to give away. Start it with: threadlane run T-${p.ids[k]} ${args[2]}") }
-        if !assign(mut db, s.team, p, p.runs[j], Run { task: k, agent: AGENTS[s.agent], status: "", node: node.clone(), role: s.role.clone(), model: picked(s) })? { return problem("T-${p.ids[k]} has already started. Stop it, then run it with another agent.") }
-        let _ = ensure_hub(s.home)
-        say("Done.")
-        return 0u8
-    }
-    // Whose limit decides whether the new run starts at once.
-    let role = if last_work(p, k) is .Some(j) { p.runs[j].role.clone() } else { "" }
-    if verb == "review" {
-        let id = review_task(mut db, mut s, at.project, k, if n == 3 { args[2].clone() } else { "" })?
-        if id == 0 { return problem(s.notice) }
-        if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-        say("Queued as T-$id.")
-        return 0u8
-    }
-    if verb == "fix" && reviewed(p, k) is .Some(_) {
-        if !send_review(mut db, mut s, at.project, k)? { return problem(s.notice) }
-    } else if verb == "fix" || verb == "dismiss" {
-        let open = pulls_of(s, p.ids[k])
-        if open.is_empty() { return problem("T-${p.ids[k]} has no pull request.") }
-        if open.all(|x| x.news.is_empty()) { return problem("GitHub has no news for T-${p.ids[k]}.") }
-        if verb == "dismiss" {
-            for x in open { settle_news(mut db, x)? }
-            say("Dismissed.")
-            return 0u8
-        }
-        fix_pull(mut db, mut s, p.ids[k])?
-    } else if verb == "run" {
-        if !appoint(mut s, args[2], model) { return problem(WHO) }
-        if !model_ready(mut s) { return problem(s.notice) }
-        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        role = s.role.clone()
-        start(mut db, mut s, node)?
-    } else {
-        let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
-        let r = p.runs[j]
-        if verb == "unsend" {
-            if !r.live { return problem("T-${p.ids[k]} has no message to take back.") }
-            if !take_back(mut db, r)? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.ids[k]}") }
-            let _ = ensure_hub(s.home)
-            say("Taken back:\n${r.prompt}")
-            return 0u8
-        }
-        if verb == "stop" {
-            if !stop_run(mut db, r.id)? { return problem("T-${p.ids[k]} has nothing to stop.") }
-            let _ = ensure_hub(s.home)
-            say("Stopping. The agent's edits stay in its worktree.")
-            return 0u8
-        }
-        if verb == "wait" {
-            let _ = ensure_hub(s.home)
-            let asked = ""
-            loop {
-                let now = s.projects[at.project].runs[j]
-                if !now.live {
-                    say("${now.status}\n${now.output}")
-                    return if now.status == "Done" { 0u8 } else { 1u8 }
-                }
-                if !now.request.is_empty() && now.request != asked {
-                    asked = now.request.clone()
-                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane ${if now.request == ASK_REQUEST { "reply T-${p.ids[k]} TEXT" } else { "approve T-${p.ids[k]}" }}")
-                }
-                std.sys.Clock.sleep(std.time.millis(500))
-                let _ = sync(mut db, mut s)?
-            }
-        }
-        if verb == "approve" || verb == "decline" {
-            if r.request == ASK_REQUEST { return problem("T-${p.ids[k]} asks for an answer in words: threadlane reply T-${p.ids[k]} TEXT") }
-            if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.ids[k]}.") }
-            if !answer(mut db, r.id, r.request, verb == "approve", if later { if r.request != PLAN_REQUEST { return problem("T-${p.ids[k]} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.ids[k]} has no open question.") }
-            let _ = ensure_hub(s.home)
-            if always { add_rule(mut db, p.id, r.question)? }
-            say(if verb == "approve" { "Approved." } else { "Declined." })
-            return 0u8
-        }
-        // Follow the newest run that has what the command needs, past a failed or declined one.
-        let from: Option<u64> = .None
-        for x in 0..p.runs.len() {
-            let old = p.runs[x]
-            if old.task == k && (if verb == "reply" { !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
-        }
-        let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.ids[k]} has no session to continue." } else { "T-${p.ids[k]} has no changes to publish." }) }
-        if verb == "reply" {
-            s.follow = args[2].clone()
-            role = p.runs[x].role.clone()
-            let wrong = model_problem(agent_index(p.runs[x].agent), model)
-            if !wrong.is_empty() { return problem(wrong) }
-            if !model.is_empty() { s.projects[at.project].runs[x].model = model.clone() }
-            let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
-            resume_run(mut db, mut s, x)?
-            if asked && s.follow.is_empty() {
-                say("Answered. T-${p.ids[k]} continues.")
-                return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
-            }
-        } else { publish_run(mut db, mut s, x)? }
-    }
-    if !s.notice.is_empty() { return problem(s.notice) }
-    if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-    say(if mode_for(s.team, p, role) > 0 && verb != "publish" { "Queued." } else { "Queued. Nothing starts until you approve it: threadlane inbox" })
-    0u8
 }
 
 test "task names, flags and folders resolve the way people type them" {
-    let s = State { projects: [Project { directory: "/code", ids: [4], tasks: ["a"] }, Project { directory: "/other", ids: [7, 9], tasks: ["b", "c"] }] }
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 4, text: "a" }] }, Project { directory: "/other", tasks: [Task { id: 7, text: "b" }, Task { id: 9, text: "c" }] }] }
     let .Some(at) = locate(s, "T-9") else { assert false; return }
     assert at.project == 1 && at.task == 1
     assert locate(s, "7").is_some() && locate(s, "T-5").is_none() && locate(s, "T-").is_none() && locate(s, "-1").is_none()
@@ -952,4 +258,17 @@ test "task names, flags and folders resolve the way people type them" {
     assert agent_index("codex") == 0 && agent_index("nope") == AGENTS.len()
     assert enter(mut s, "/other/src/deep") && s.project == 1
     assert !enter(mut s, "/elsewhere")
+}
+
+test "the help text and the list of commands are the same" {
+    let shown = ""
+    for line in std.text.lines(HELP) {
+        if !line.starts_with("  threadlane ") { continue }
+        let text = line[13..line.len()].trim()
+        let word = text.split(" ")[0]
+        // The first line opens the app, and -s goes before a command.
+        if word != "Open" && word != "-s" { assert one_of(COMMANDS, word) }
+        shown = "$shown$line\n"
+    }
+    for word in COMMANDS { assert shown.contains("threadlane $word ") || shown.contains("| $word ") }
 }

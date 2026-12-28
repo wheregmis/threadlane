@@ -122,12 +122,12 @@ fn github_spot(link: str) -> Option<Source> {
 
 priv fn from_github(home: str, spot: Source, mut o: Offer) needs { std.sys.Process } {
     let commit = gh(home, ["api", "repos/${spot.repo}/commits/${spot.at}", "--jq", ".sha"])
-    if commit.status != "Done" || commit.output.len() != 40 { o.problem = "GitHub does not show ${spot.repo} at ${spot.at}: ${headline(commit.output, 200)}"; return }
+    if commit.status != DONE || commit.output.len() != 40 { o.problem = "GitHub does not show ${spot.repo} at ${spot.at}: ${headline(commit.output, 200)}"; return }
     o.rev = commit.output.clone()
     o.license = gh(home, ["api", "repos/${spot.repo}", "--jq", ".license.spdx_id // \"\""]).output
     let tree = gh(home, ["api", "repos/${spot.repo}/git/trees/${o.rev}?recursive=1", "--jq", "(if .truncated then \"cut\" else \"whole\" end), (.tree[] | select(.type == \"blob\") | [.sha, (.size | tostring), .mode, .path] | join(\" \"))"])
     let rows = std.text.lines(tree.output)
-    if tree.status != "Done" || rows.is_empty() { o.problem = "Cannot list the files of ${spot.repo}: ${headline(tree.output, 200)}"; return }
+    if tree.status != DONE || rows.is_empty() { o.problem = "Cannot list the files of ${spot.repo}: ${headline(tree.output, 200)}"; return }
     if rows[0] == "cut" { o.problem = "${spot.repo} has too many files for GitHub to list."; return }
     let found: Vec<(str, u64, str, str)> = []
     let paths: Vec<str> = []
@@ -152,7 +152,7 @@ priv fn from_github(home: str, spot: Source, mut o: Offer) needs { std.sys.Proce
         size += len
         if size > SHELF_LIMIT * 2 || files.len() >= SKILL_FILES * 3 { o.problem = "It is larger than ${SHELF_LIMIT / 524288} MB or ${SKILL_FILES * 3} files. Link to one of its folders."; return }
         let text = gh(home, ["api", "-H", "Accept: application/vnd.github.raw", "repos/${spot.repo}/git/blobs/$sha"])
-        if text.status != "Done" { o.problem = "Cannot read $path from GitHub: ${headline(text.output, 200)}"; return }
+        if text.status != DONE { o.problem = "Cannot read $path from GitHub: ${headline(text.output, 200)}"; return }
         if text.output.contains("\u{FFFD}") || text.output.contains("\0") { o.left.push("$path: it is not text"); continue }
         files.push(Paper { path: path.clone(), text: "${text.output}\n" })
     }
@@ -300,24 +300,24 @@ fn skills_page(s: State, mut v: ui.View<Msg>) {
             v.row("from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 let field = inset(mut v)
                 v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
-                    entry(mut v, "source", "A folder on GitHub, such as https://github.com/owner/repo/tree/main/skills, or on this computer", s.skill_from) { move text => .SkillFrom(move text) }
-                    v.on_key(.Enter, ui.Mods {}, .LookUp(s.skill_from.clone()))
+                    entry(mut v, "source", "A folder on GitHub, such as https://github.com/owner/repo/tree/main/skills, or on this computer", s.view.skill_from) { move text => .SkillFrom(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .LookUp(s.view.skill_from.clone()))
                 }
-                button(mut v, "look", "", if s.offer.busy { "Reading…" } else { "Look at it" }, .Secondary, .LookUp(s.skill_from.clone()))
+                button(mut v, "look", "", if s.view.offer.busy { "Reading…" } else { "Look at it" }, .Secondary, .LookUp(s.view.skill_from.clone()))
             }
             rule(mut v, "rule")
             v.row("own", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 let field = inset(mut v)
-                v.row("name", ui.Box { w: .Fixed(180.0), style: field }) { mut v => entry(mut v, "name", "Or your own: its name", s.skill_name) { move text => .SkillName(move text) } }
-                v.row("about", ui.Box { w: .Fill, style: field }) { mut v => entry(mut v, "about", "When an agent should use it", s.skill_about) { move text => .SkillAbout(move text) } }
-                button(mut v, "write", "", "Write in your editor", .Secondary, .WriteSkill("", s.skill_name.clone(), s.skill_about.clone()))
+                v.row("name", ui.Box { w: .Fixed(180.0), style: field }) { mut v => entry(mut v, "name", "Or your own: its name", s.view.skill_name) { move text => .SkillName(move text) } }
+                v.row("about", ui.Box { w: .Fill, style: field }) { mut v => entry(mut v, "about", "When an agent should use it", s.view.skill_about) { move text => .SkillAbout(move text) } }
+                button(mut v, "write", "", "Write in your editor", .Secondary, .WriteSkill("", s.view.skill_name.clone(), s.view.skill_about.clone()))
             }
         }
         draft_bar(s, mut v)
-        if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
-        if !s.offer.problem.is_empty() { banner(mut v, "wrong", "info.circle", AMBER, s.offer.problem, "", .Refresh) }
-        if !s.offer.skills.is_empty() { offer_card(s, mut v) }
-        if s.skills.is_empty() && s.offer.skills.is_empty() {
+        if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+        if !s.view.offer.problem.is_empty() { banner(mut v, "wrong", "info.circle", AMBER, s.view.offer.problem, "", .Refresh) }
+        if !s.view.offer.skills.is_empty() { offer_card(s, mut v) }
+        if s.skills.is_empty() && s.view.offer.skills.is_empty() {
             v.text_box("none", "No skills yet. A skill tells an agent how you want one kind of work done, such as a review or a release. Every agent CLI can use it, on every machine.", .Fill, .Hug, quiet)
         }
         for k in s.skills {
@@ -331,7 +331,7 @@ fn skills_page(s: State, mut v: ui.View<Msg>) {
                         para(mut v, "about", short_label(k.about, 240), quiet)
                         para(mut v, "from", "${origin(k)}. For ${users_of(s, k)}.", small)
                     }
-                    button(mut v, "read", "", if s.skill_open == k.name { "Close" } else { "Read" }, .Secondary, .OpenSkill(k.name.clone()))
+                    button(mut v, "read", "", if s.view.skill_open == k.name { "Close" } else { "Read" }, .Secondary, .OpenSkill(k.name.clone()))
                 }
                 v.row("tools", ui.Box { gap: 2.0, align: .Center }) { mut v =>
                     pill(mut v, "Chosen agents", !k.everyone, .ShareSkill(k.name.clone(), false))
@@ -341,14 +341,14 @@ fn skills_page(s: State, mut v: ui.View<Msg>) {
                     else { button(mut v, "update", "", "Look for a newer version", .Quiet, .LookUp(k.source.clone())) }
                     button(mut v, "drop", "", "Remove", .Quiet, .DropSkill(k.name.clone()))
                 }
-                if s.skill_open == k.name { prose(mut v, "text", s.skill_text, text_room(mut v, 780.0, 30.0)) }
+                if s.view.skill_open == k.name { prose(mut v, "text", s.view.skill_text, text_room(mut v, 780.0, 30.0)) }
             }
         }
     }
 }
 
 priv fn offer_card(s: State, mut v: ui.View<Msg>) {
-    let o = s.offer
+    let o = s.view.offer
     let card = framed(mut v, 12.0)
     v.col("offer", ui.Box { style: card, gap: 8.0 }) { mut v =>
         let title = strong(mut v)
@@ -371,9 +371,9 @@ priv fn offer_card(s: State, mut v: ui.View<Msg>) {
                         para(mut v, "about", k.about, quiet)
                         para(mut v, "files", "${offer_words(s.skills, k)}. Files: ${short_label(std.text.join(names, ", "), 400)}", small)
                     }
-                    button(mut v, "read", "", if s.skill_open == "new ${k.name}" { "Close" } else { "Read files" }, .Secondary, .OpenSkill("new ${k.name}"))
+                    button(mut v, "read", "", if s.view.skill_open == "new ${k.name}" { "Close" } else { "Read files" }, .Secondary, .OpenSkill("new ${k.name}"))
                 }
-                if s.skill_open == "new ${k.name}" {
+                if s.view.skill_open == "new ${k.name}" {
                     // Exactly as it is: drawn as Markdown, a comment that the agent reads would not show.
                     let mono = face(mut v, 12.0, ui.FACE_MONO, CODE_INK)
                     for n in 0..k.files.len() {

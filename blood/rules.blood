@@ -187,12 +187,12 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             for a in AGENTS { choice(mut v, a, a, if p.off.contains(a) { "Off" } else { "" }, !p.off.contains(a), .Switch(a.clone()), true) }
             for m in s.team { choice(mut v, "team-${m.name}", m.name, if p.off.contains(m.name) { "Off" } else if p.off.contains(m.agent) { "Waits, ${m.agent} is off" } else { m.agent.clone() }, !p.off.contains(m.name), .Switch(m.name.clone()), true) }
         }
-        if !s.decided.is_empty() {
+        if !s.view.decided.is_empty() {
             v.spacer("space3", .Fixed(1.0), .Fixed(8.0))
             let title = strong(mut v)
             v.text("history", "Decisions", title)
-            for n in 0..s.decided.len() {
-                let d = s.decided[n]
+            for n in 0..s.view.decided.len() {
+                let d = s.view.decided[n]
                 v.row("decided$n", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(4.0, 5.0) }) { mut v =>
                     let quiet = muted(mut v)
                     let ink = body(mut v)

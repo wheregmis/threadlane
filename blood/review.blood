@@ -80,15 +80,15 @@ priv fn span_of(part: str) -> (u64, u64) {
 }
 
 fn open_review(mut s: State, run: u64, file: u64) {
-    if s.review.run != run { s.review = Review { run } }
-    s.review.open = true
-    s.review.file = file
+    if s.view.review.run != run { s.view.review = Review { run } }
+    s.view.review.open = true
+    s.view.review.file = file
 }
 
 /// Marks one row, or every row since the last marked one. A hunk's header marks the hunk.
 fn mark_row(mut s: State, row: u64, extend: bool) {
-    if s.review.run >= s.projects[s.project].runs.len() { return }
-    let d = read_diff(s.projects[s.project].runs[s.review.run].changes)
+    if s.view.review.run >= s.projects[s.project].runs.len() { return }
+    let d = read_diff(s.projects[s.project].runs[s.view.review.run].changes)
     if row >= d.rows.len() { return }
     let from = row
     let to = row + 1
@@ -96,26 +96,26 @@ fn mark_row(mut s: State, row: u64, extend: bool) {
         from = row + 1
         while to < d.rows.len() && d.rows[to].side != .Hunk && !d.files.any(|f| f.first == to) { to += 1 }
     } else if extend {
-        if s.review.anchor < row { from = s.review.anchor } else { to = s.review.anchor + 1 }
+        if s.view.review.anchor < row { from = s.view.review.anchor } else { to = s.view.review.anchor + 1 }
     }
-    let on = extend || !s.review.marked.contains(from)
+    let on = extend || !s.view.review.marked.contains(from)
     let kept: Vec<u64> = []
-    for m in s.review.marked { if m < from || m >= to { kept.push(m) } }
+    for m in s.view.review.marked { if m < from || m >= to { kept.push(m) } }
     if on { for n in from..to { if n < d.rows.len() && d.rows[n].side != .Hunk && d.rows[n].side != .Note { kept.push(n) } } }
     kept.sort()
-    s.review.marked = move kept
-    s.review.anchor = row
+    s.view.review.marked = move kept
+    s.view.review.anchor = row
 }
 
 /// The marked rows as text that goes in front of the reply, with the file and lines each came from.
 fn quotes(s: State) -> str {
-    if s.review.marked.is_empty() || s.review.run >= s.projects[s.project].runs.len() { return "" }
-    let d = read_diff(s.projects[s.project].runs[s.review.run].changes)
+    if s.view.review.marked.is_empty() || s.view.review.run >= s.projects[s.project].runs.len() { return "" }
+    let d = read_diff(s.projects[s.project].runs[s.view.review.run].changes)
     let out = ""
     for f in d.files {
         let last: Option<u64> = .None
         for n in f.first..f.end {
-            if !s.review.marked.contains(n) { continue }
+            if !s.view.review.marked.contains(n) { continue }
             let r = d.rows[n]
             // Rows that touch make one quote.
             if last != .Some(n - 1) || n == 0 {
@@ -150,7 +150,7 @@ fn several(files: Vec<Changed>, also: Vec<Beside>) -> bool {
 
 /// A run's changed files, each one a way into the review.
 fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>) {
-    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), j * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
+    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), run.id * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
     v.col_rev("changes", themed(v, rev + also.len()), ui.Box {}) { mut v =>
         let d = read_diff(run.changes)
         let added = 0u64
@@ -165,7 +165,7 @@ fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>)
                 counts(mut v, added, removed)
                 push(mut v)
                 if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
-                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(j)) }
+                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(run.id)) }
             }
             missing(run, mut v)
             for n in 0..d.files.len() {
@@ -205,10 +205,10 @@ fn tail_label(path: str, limit: u64) -> str {
 
 /// Every changed file on the left and one of them on the right.
 fn review_pane(s: State, mut v: ui.View<Msg>) {
-    let run = s.projects[s.project].runs[s.review.run]
+    let run = s.projects[s.project].runs[s.view.review.run]
     let d = read_diff(run.changes)
     if d.files.is_empty() { return }
-    let at = if s.review.file < d.files.len() { s.review.file } else { 0 }
+    let at = if s.view.review.file < d.files.len() { s.view.review.file } else { 0 }
     let f = d.files[at]
     let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, clip_children: true })
     v.row("review", ui.Box { h: .Fill, style: well }) { mut v =>
@@ -220,7 +220,7 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
             }
             rule(mut v, "rule")
             v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-                for n in 0..d.files.len() { file_row(mut v, "pick$n", d.files[n], n == at, .Review(s.review.run, n)) }
+                for n in 0..d.files.len() { file_row(mut v, "pick$n", d.files[n], n == at, .Review(s.view.review.run, n)) }
             }
         }
         let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
@@ -232,8 +232,8 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
                 counts(mut v, f.added, f.removed)
                 push(mut v)
                 if d.files.len() > 1 {
-                    ui.kit.icon_button(mut v, "prev", "Previous file", "chevron.up", .Sm, .Ghost, theme(v), .Review(s.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
-                    ui.kit.icon_button(mut v, "next", "Next file", "chevron.down", .Sm, .Ghost, theme(v), .Review(s.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
+                    ui.kit.icon_button(mut v, "prev", "Previous file", "chevron.up", .Sm, .Ghost, theme(v), .Review(s.view.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
+                    ui.kit.icon_button(mut v, "next", "Next file", "chevron.down", .Sm, .Ghost, theme(v), .Review(s.view.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
                 }
                 button(mut v, "close", "", "Close", .Quiet, .CloseReview)
             }
@@ -247,15 +247,15 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
 
 priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
     // The rows are many and rarely change, so they are built again only when one is marked.
-    let seen = std.json.encode(s.review.marked)
-    let rev = std.hash.wyhash(std.bytes.of_str(seen).view_of(), std.hash.wyhash(std.bytes.of_str(s.projects[s.project].runs[s.review.run].changes).view_of(), f.first * 65536 + v.width().to_u64()))
+    let seen = std.json.encode(s.view.review.marked)
+    let rev = std.hash.wyhash(std.bytes.of_str(seen).view_of(), std.hash.wyhash(std.bytes.of_str(s.projects[s.project].runs[s.view.review.run].changes).view_of(), f.first * 65536 + v.width().to_u64()))
     v.col_rev("all", themed(v, rev), ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
         let end = if f.end - f.first > FILE_ROWS { f.first + FILE_ROWS } else { f.end }
         if end < f.end {
             let note = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, AMBER)), pad: ui.Insets.xy(14.0, 8.0) })
             para(mut v, "long", "Only the first $FILE_ROWS of ${f.end - f.first} lines are shown.", note)
         }
-        for n in f.first..end { diff_row(mut v, n, d.rows[n], s.review.marked.contains(n)) }
+        for n in f.first..end { diff_row(mut v, n, d.rows[n], s.view.review.marked.contains(n)) }
         if end < f.end {
             let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(14.0, 8.0) })
             para(mut v, "more", "${f.end - end} more lines. Open the file in the task's copy to read them.", quiet)
@@ -300,12 +300,12 @@ priv fn diff_line(mut v: ui.View<Msg>, r: Row, marked: bool, ink: u32) {
 
 /// What the next reply quotes, with a way to drop it.
 fn quoted_chip(s: State, mut v: ui.View<Msg>) {
-    if s.review.marked.is_empty() && !s.review.open { return }
+    if s.view.review.marked.is_empty() && !s.view.review.open { return }
     v.row("quoted", ui.Box { align: .Center, gap: 8.0, h: .Fixed(28.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         icon(mut v, "icon", "text.quote", 12.0, BLUE)
         let words = muted(mut v)
-        if s.review.marked.is_empty() { v.text("hint", "Click a line to quote it, Shift-click for several, or a grey header for its whole part.", words); return }
-        v.text("words", if s.review.marked.len() == 1 { "1 line quoted in your reply" } else { "${s.review.marked.len()} lines quoted in your reply" }, words)
+        if s.view.review.marked.is_empty() { v.text("hint", "Click a line to quote it, Shift-click for several, or a grey header for its whole part.", words); return }
+        v.text("words", if s.view.review.marked.len() == 1 { "1 line quoted in your reply" } else { "${s.view.review.marked.len()} lines quoted in your reply" }, words)
         button(mut v, "clear", "", "Clear", .Quiet, .Unmark)
     }
 }
@@ -324,11 +324,11 @@ test "a diff is read by file with line numbers, and marked lines are quoted with
     mark_row(mut s, 3, true)
     assert quotes(s) == "a.sql, line 11 (removed):\n> --- old note\n> +++ new note\n\n"
     mark_row(mut s, 2, false)
-    assert s.review.marked == [3]
+    assert s.view.review.marked == [3]
     // The hunk's header marks all of it and stops before the next file.
     mark_row(mut s, 0, false)
-    assert s.review.marked == [1, 2, 3, 4]
+    assert s.view.review.marked == [1, 2, 3, 4]
     mark_row(mut s, 0, false)
-    assert s.review.marked.is_empty()
+    assert s.view.review.marked.is_empty()
     assert tail_label("src/audit/export.ts", 9) == "…export.ts"
 }

@@ -58,10 +58,10 @@ fn beside_words(parts: Vec<Part>, edit: bool) -> str {
 fn link_folder(mut db: bsqlite.Database, p: Project, folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bsqlite.Error } {
     if p.others.len() >= OTHERS_MOST { return "A project can have $OTHERS_MOST other repositories." }
     let top = git(folder, ["rev-parse", "--show-toplevel"])
-    if top.status != "Done" { return "$folder is not a Git repository." }
+    if top.status != DONE { return "$folder is not a Git repository." }
     if top.output != real_path(folder) { return "Link the whole repository, which is ${top.output}." }
     if "${real_path(std.os.env("HOME") ?? "/")}/".starts_with("${top.output}/") { return "$folder holds your home folder, so agents cannot have it." }
-    if git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != "Done" { return "$folder has no commit yet." }
+    if git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != DONE { return "$folder has no commit yet." }
     let where = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
     let own = git(top.output, where.to_vec()).output
     for dir in [p.directory.clone()] { if git(dir, where.to_vec()).output == own { return "This project already works in that repository." } }

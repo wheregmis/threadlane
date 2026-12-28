@@ -13,8 +13,8 @@ const PROGRESS_LIMIT: u64 = 32768
 fn note(line: str, agent: u64, mut trail: Vec<str>) {
     let bytes = std.bytes.of_str(line)
     let row = std.json.Cursor.new(bytes.view_of())
-    let kind = value(row, if agent == 3 { "event" } else { "type" })
-    if agent == 0 {
+    let kind = value(row, if agent == ANTIGRAVITY { "event" } else { "type" })
+    if agent == CODEX {
         let item = row.field("item") ?? return
         let what = value(item, "type")
         if kind == "item.started" && what == "command_execution" { step(mut trail, bare(value(item, "command"))) }
@@ -23,13 +23,13 @@ fn note(line: str, agent: u64, mut trail: Vec<str>) {
             let rows = item.field("changes") ?? return
             while (rows.next_elem() ?? .None) is .Some(change) { step(mut trail, "Edit ${value(change, "path")}") }
         }
-    } else if agent == 1 && kind == "stream_event" {
+    } else if agent == CLAUDE && kind == "stream_event" {
         let event = row.field("event") ?? return
         let delta = event.field("delta") ?? return
         if value(delta, "type") != "text_delta" { return }
         if trail.is_empty() || !trail[trail.len() - 1].starts_with(DRAFT) { trail.push(DRAFT.clone()) }
         trail[trail.len() - 1].push(value(delta, "text"))
-    } else if agent == 1 && kind == "assistant" {
+    } else if agent == CLAUDE && kind == "assistant" {
         let message = row.field("message") ?? return
         let parts = message.field("content") ?? return
         while (parts.next_elem() ?? .None) is .Some(part) {
@@ -38,14 +38,14 @@ fn note(line: str, agent: u64, mut trail: Vec<str>) {
             if value(part, "type") == "text" { add(mut trail, value(part, "text")) }
             if value(part, "type") == "tool_use" { step(mut trail, "${value(part, "name")} ${target(part, "input")}") }
         }
-    } else if agent == 2 {
+    } else if agent == OPENCODE {
         let part = row.field("part") ?? return
         if kind == "text" { add(mut trail, value(part, "text")) }
         if kind == "tool_use" {
             let state = part.field("state") ?? return
             step(mut trail, "${value(part, "tool")} ${target(state, "input")}")
         }
-    } else if agent == 3 && kind == "step_update" {
+    } else if agent == ANTIGRAVITY && kind == "step_update" {
         let update = row.field("step_update") ?? return
         if value(update, "step_type") == "tool" && value(update, "state") == "ACTIVE" {
             let info = update.field("tool_info") ?? return
@@ -92,7 +92,7 @@ fn follow(mut out: std.bytes.Bytes, mut kept: std.bytes.Bytes, agent: u64, mut t
         if out.byte(n) != 10 { continue }
         let line = std.bytes.to_str(out.view_of()[at..n]) ?? ""
         note(line, agent, mut trail)
-        if agent != 1 || !line.starts_with("{\"type\":\"stream_event\"") { kept.push_bytes(out.view_of()[at..n + 1]) }
+        if agent != CLAUDE || !line.starts_with("{\"type\":\"stream_event\"") { kept.push_bytes(out.view_of()[at..n + 1]) }
         at = n + 1
     }
     out.consume(at)

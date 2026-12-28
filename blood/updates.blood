@@ -58,7 +58,7 @@ fn signed(data: [u8], signature: str, key: str) -> bool {
 /// Download to a file. Only https, also after a redirect.
 fn download(url: str, to: str, seconds: u64) -> bool needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/usr/bin/curl", "--fail", "--silent", "--location", "--proto", "=https", "--max-time", "$seconds", "--max-filesize", "200000000", "--output", to.clone(), url.clone()])
-    execute(cmd).status == "Done"
+    execute(cmd).status == DONE
 }
 
 /// The app bundle this program runs from, or empty.
@@ -111,15 +111,15 @@ fn replace_app(app: str, dir: str) -> Result<str, str> needs { std.sys.Fs, std.s
     let bytes = std.sys.Fs.read(zip) ?? return .Err("Cannot read the download.")
     if std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != want { return .Err("The download does not match the signed release, so nothing was installed.") }
     if !mac {
-        if execute(std.sys.argv_command(["tar", "-xzf", zip.clone(), "-C", dir.clone(), "threadlane-blood"])).status != "Done" { return .Err("Cannot unpack version ${m.version}.") }
+        if execute(std.sys.argv_command(["tar", "-xzf", zip.clone(), "-C", dir.clone(), "threadlane-blood"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
         // It also fails here if this system lacks a library that the new version needs.
-        if execute(std.sys.argv_command(["$dir/threadlane-blood", "--version"])).status != "Done" { return .Err("Version ${m.version} does not start on this machine, so nothing was installed.") }
+        if execute(std.sys.argv_command(["$dir/threadlane-blood", "--version"])).status != DONE { return .Err("Version ${m.version} does not start on this machine, so nothing was installed.") }
         std.sys.Fs.rename("$dir/threadlane-blood", app) ?? return .Err("Cannot replace $app.")
         return .Ok(m.version.clone())
     }
-    if execute(std.sys.argv_command(["/usr/bin/ditto", "-x", "-k", zip.clone(), "$dir/new"])).status != "Done" { return .Err("Cannot unpack version ${m.version}.") }
+    if execute(std.sys.argv_command(["/usr/bin/ditto", "-x", "-k", zip.clone(), "$dir/new"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
     let fresh = "$dir/new/Threadlane Blood.app"
-    if execute(std.sys.argv_command(["/usr/bin/codesign", "--verify", "--strict", fresh.clone()])).status != "Done" { return .Err("The new app is damaged, so nothing was installed.") }
+    if execute(std.sys.argv_command(["/usr/bin/codesign", "--verify", "--strict", fresh.clone()])).status != DONE { return .Err("The new app is damaged, so nothing was installed.") }
     std.sys.Fs.exchange(fresh, app) ?? return .Err("Cannot replace $app.")
     .Ok(m.version.clone())
 }

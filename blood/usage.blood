@@ -17,7 +17,6 @@ namespace threadlane
 @derive(std.Json) struct Window { name: str = "", percent: u64 = 0, resets: i64 = 0 }
 @derive(std.Json) struct Limits { at: i64 = 0, windows: Vec<Window> = [] }
 
-const USAGE: u64 = 11
 const PERIODS: [str; 3] = ["7 days", "30 days", "All time"]
 const PERIOD_DAYS: [i64; 3] = [7, 30, 0]
 
@@ -25,11 +24,11 @@ fn dollars(value: f64) -> u64 { if value > 0.0 && value < 1000000.0 { (value * 1
 
 /// Take what one line of a CLI's output says about usage.
 fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
-    if agent == 0 && kind == "turn.completed" {
+    if agent == CODEX && kind == "turn.completed" {
         let u = row.field("usage") ?? return
         reply.used = Used { input: u.u64_or("input_tokens", 0) ?? 0, output: u.u64_or("output_tokens", 0) ?? 0, cached: u.u64_or("cached_input_tokens", 0) ?? 0 }
     }
-    if agent == 1 && kind == "result" {
+    if agent == CLAUDE && kind == "result" {
         reply.used.cost = dollars(row.f64_or("total_cost_usd", 0.0) ?? 0.0)
         let u = row.field("usage") ?? return
         let cached = u.u64_or("cache_read_input_tokens", 0) ?? 0
@@ -37,7 +36,7 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         reply.used.output = u.u64_or("output_tokens", 0) ?? 0
         reply.used.cached = cached
     }
-    if agent == 1 && kind == "rate_limit_event" {
+    if agent == CLAUDE && kind == "rate_limit_event" {
         let info = row.field("rate_limit_info") ?? return
         let all = info.field("unifiedWindows") ?? return
         let found: Vec<Window> = []
@@ -47,7 +46,7 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         }
         reply.windows = move found
     }
-    if agent == 2 && kind == "step_finish" {
+    if agent == OPENCODE && kind == "step_finish" {
         let part = row.field("part") ?? return
         reply.used.cost += dollars(part.f64_or("cost", 0.0) ?? 0.0)
         let t = part.field("tokens") ?? return
@@ -58,7 +57,7 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         reply.used.output += (t.u64_or("output", 0) ?? 0) + (t.u64_or("reasoning", 0) ?? 0)
         reply.used.cached += cached
     }
-    if agent == 3 && kind == "result" {
+    if agent == ANTIGRAVITY && kind == "result" {
         let result = row.field("result") ?? return
         let u = result.field("usage") ?? return
         reply.used = Used { input: u.u64_or("input_tokens", 0) ?? 0, output: u.u64_or("output_tokens", 0) ?? 0, cached: u.u64_or("cache_read_tokens", 0) ?? 0 }
@@ -72,8 +71,8 @@ priv fn rise(now: u64, before: u64) -> u64 { if before <= now { now - before } e
 
 /// What one turn used. Codex counts the tokens of the whole session, and Claude its cost.
 fn turn_use(agent: u64, now: Used, before: Used) -> Used {
-    if agent == 0 { return Used { input: rise(now.input, before.input), output: rise(now.output, before.output), cached: rise(now.cached, before.cached) } }
-    if agent == 1 { return Used { cost: rise(now.cost, before.cost), ..now } }
+    if agent == CODEX { return Used { input: rise(now.input, before.input), output: rise(now.output, before.output), cached: rise(now.cached, before.cached) } }
+    if agent == CLAUDE { return Used { cost: rise(now.cost, before.cost), ..now } }
     now
 }
 
@@ -91,7 +90,7 @@ fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { s
         if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
         spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
     }
-    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ?, rev = $RUN_REV WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
 }
 
 fn token_words(n: u64) -> str {
@@ -122,7 +121,7 @@ fn group_use(s: State, by: u64, since: i64) -> Vec<Group> {
         let p = s.projects[i]
         for r in p.runs {
             if r.used.input + r.used.output + r.used.cost == 0 || r.at.to_i64() < since || r.task >= p.tasks.len() { continue }
-            let name = match by { 0 => agent_words(run_name(r), r.model), 1 => project_name(p), _ => "${tag(p, r.task)} ${headline(p.tasks[r.task], 70)}" }
+            let name = match by { 0 => agent_words(run_name(r), r.model), 1 => project_name(p), _ => "${tag(p, r.task)} ${headline(p.tasks[r.task].text, 70)}" }
             let hit = false
             for g in mut out {
                 if g.name != name || (by > 0 && g.project != i) || (by == 2 && g.task != r.task) { continue }
@@ -150,9 +149,9 @@ fn use_since(period: u64) -> i64 needs { std.sys.Clock } {
 }
 
 fn show_usage(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
-    s.use_now = unix_now()
-    s.use_from = use_since(s.period)
-    s.limits = stored_limits(s.home)
+    s.view.use_now = unix_now()
+    s.view.use_from = use_since(s.view.period)
+    s.view.limits = stored_limits(s.home)
 }
 
 fn group_line(g: Group) -> str {
@@ -213,43 +212,43 @@ fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } 
 }
 
 fn usage_page(s: State, mut v: ui.View<Msg>) {
-    let agents = group_use(s, 0, s.use_from)
+    let agents = group_use(s, 0, s.view.use_from)
     v.row("period", ui.Box { align: .Center }) { mut v =>
         let title = strong(mut v)
         v.text("total", if agents.is_empty() { "No usage recorded" } else { use_words(total_use(agents)) }, title)
         push(mut v)
-        ui.kit.segments(mut v, "periods", PERIODS, s.period, 270.0, theme(v)) { n => .Period(n) }
+        ui.kit.segments(mut v, "periods", PERIODS, s.view.period, 270.0, theme(v)) { n => .Period(n) }
     }
     v.scroll("usage", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
         let any = false
-        for l in s.limits { if !l.windows.is_empty() { any = true } }
+        for l in s.view.limits { if !l.windows.is_empty() { any = true } }
         if any {
             section(mut v, "limits", "Plan limits", 0) { mut v =>
-                for a in 0..s.limits.len() {
-                    for w in s.limits[a].windows { limit_row(mut v, "limit$a-${w.name}", AGENTS[a], w, s.use_now) }
+                for a in 0..s.view.limits.len() {
+                    for w in s.view.limits[a].windows { limit_row(mut v, "limit$a-${w.name}", AGENTS[a], w, s.view.use_now) }
                 }
             }
         }
-        if !s.figures.is_empty() {
+        if !s.view.figures.is_empty() {
             section(mut v, "figures", "How runs went", 0) { mut v =>
-                for n in 0..s.figures.len() {
+                for n in 0..s.view.figures.len() {
                     v.row("figure$n", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
                         let ink = body(mut v)
                         let small = meta(mut v)
-                        v.text_box("name", s.figures[n].name, .Fill, .Hug, ink)
-                        v.text("value", s.figures[n].value, small)
+                        v.text_box("name", s.view.figures[n].name, .Fill, .Hug, ink)
+                        v.text("value", s.view.figures[n].value, small)
                     }
                 }
             }
         }
         for by in 0..3u64 {
-            let groups = group_use(s, by, s.use_from)
+            let groups = group_use(s, by, s.view.use_from)
             if groups.is_empty() { continue }
             section(mut v, "group$by", ["Agents", "Projects", "Tasks that used the most"][by], 0) { mut v =>
                 for n in 0..groups.len() {
                     if n >= 10 { break }
                     let g = groups[n]
-                    let msg: Msg = match by { 0 => .Go(6), 1 => .Pick(g.project), _ => .Open(g.project, g.task) }
+                    let msg: Msg = match by { 0 => .Go(.Team), 1 => .Pick(g.project), _ => .Open(g.project, g.task) }
                     let st = ui.Style { hover_bg: .Some(rgb(v, RAISED)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 9.0) }
                     press(mut v, "row$n", "${g.name}, ${group_line(g)}", 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
                         let ink = body(mut v)

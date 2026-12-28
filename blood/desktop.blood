@@ -2,21 +2,21 @@ namespace threadlane
 
 fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
-        s.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
+        s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
-    clear_wait(mut db, s.projects[i].ids[k])?
-    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].ids[k], r)? }?) == 0 {
-        s.notice = "This task already has a run in progress."
+    clear_wait(mut db, s.projects[i].tasks[k].id)?
+    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r)? }?) == 0 {
+        s.view.notice = "This task already has a run in progress."
         return false
     }
-    s.notice = ""
+    s.view.notice = ""
     true
 }
 
 fn model_ready(mut s: State) -> bool {
-    s.notice = model_problem(s.agent, picked(s))
-    s.notice.is_empty()
+    s.view.notice = model_problem(s.view.agent, picked(s))
+    s.view.notice.is_empty()
 }
 
 /// Queue the open task in its own worktree. An empty node lets the hub pick the machine.
@@ -24,9 +24,9 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     let .Some(k) = s.task else { return }
     let i = s.project
     // A lead reads the checkout and never edits it.
-    let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
+    let tree = if s.projects[i].tasks[k].kind == GOAL { "" } else { "*" }
     if !model_ready(mut s) { return }
-    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree, approved: mode_for(s.team, s.projects[i], s.role) > 0 }
+    let run = Run { task: k, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.view.role) > 0 }
     run.images = packed(s)
     if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
 }
@@ -43,19 +43,19 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     if j >= s.projects[i].runs.len() { return }
     let r = s.projects[i].runs[j].clone()
     if s.task != .Some(r.task) || r.session.is_empty() { return }
-    if s.follow.trim().is_empty() {
-        s.notice = "Enter a follow-up before resuming."
+    if s.view.follow.trim().is_empty() {
+        s.view.notice = "Enter a follow-up before resuming."
         return
     }
-    let text = "${quotes(s)}${s.follow.trim()}"
+    let text = "${quotes(s)}${s.view.follow.trim()}"
     if r.request == ASK_REQUEST {
-        if reply_to(mut db, s.projects[i].ids[r.task], r, text, packed(s))? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
+        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s))? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
     hold_back(mut run)
     run.images = packed(s)
-    if queue(mut db, mut s, i, r.task, run)? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
+    if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
 }
 
 fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -64,11 +64,11 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.F
     let r = s.projects[i].runs[j].clone()
     if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
     let rule = title_prefixes(s, s.projects[i].id)
-    if !title_fits(rule, subject(s.projects[i].tasks[r.task])) {
-        s.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
+    if !title_fits(rule, subject(s.projects[i].tasks[r.task].text)) {
+        s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: "Queued", node: r.node.clone(), prompt: s.projects[i].tasks[r.task].clone(), tree: r.tree.clone(), publish: true }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: s.projects[i].tasks[r.task].text.clone(), tree: r.tree.clone(), publish: true }
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
 
@@ -77,19 +77,19 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
     let p = s.projects[i].clone()
     let text = p.draft.trim()
     if text.is_empty() {
-        s.notice = "Enter a message."
+        s.view.notice = "Enter a message."
         return
     }
     if !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone(), approved: mode_for(s.team, p, s.role) > 0 }
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: mode_for(s.team, p, s.view.role) > 0 }
     hold_back(mut run)
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || !p.turns.contains(r.task) { continue }
+        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
         if r.live && !waits_only(r) {
-            s.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
+            s.view.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
             return
         }
         if r.session.is_empty() { continue }
@@ -111,11 +111,11 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
 fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(k) = s.task else { return }
     let p = s.projects[s.project]
-    if other >= k || k >= p.ids.len() { return }
+    if other >= k || k >= p.tasks.len() { return }
     let kept: Vec<u64> = []
-    for id in p.after[k] { if id != p.ids[other] { kept.push(id) } }
-    if kept.len() == p.after[k].len() { kept.push(p.ids[other]) }
-    set_after(mut db, p.ids[k], kept)?
+    for id in p.tasks[k].after { if id != p.tasks[other].id { kept.push(id) } }
+    if kept.len() == p.tasks[k].after.len() { kept.push(p.tasks[other].id) }
+    set_after(mut db, p.tasks[k].id, kept)?
 }
 
 priv fn joined(first: str, then: str) -> str { if then.trim().is_empty() { first.clone() } else { "$first\n\n$then" } }
@@ -134,22 +134,22 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
     match msg {
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
         .Auto => start(mut db, mut s, "")?
-        .Resume(j) => resume_run(mut db, mut s, j)?
+        .Resume(id) => resume_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
         .DropPic(n) => drop_picture(mut s, n)
-        .TakeBack(j) => {
-            if j >= s.projects[i].runs.len() { return }
+        .TakeBack(id) => {
+            let j = run_in(s.projects[i], id) ?? return
             let r = s.projects[i].runs[j].clone()
-            if !take_back(mut db, r)? { s.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
+            if !take_back(mut db, r)? { s.view.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
             bring_back(mut s, pictures_of(mut db, r.id)?)
             // Back into the box it came from, above what was written since.
-            if s.projects[i].turns.contains(r.task) && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.follow = joined(r.prompt, s.follow) }
+            if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.view.follow = joined(r.prompt, s.view.follow) }
         }
-        .Publish(j) => publish_run(mut db, mut s, j)?
-        .Stop(j) => { if j < s.projects[i].runs.len() { let _ = stop_run(mut db, s.projects[i].runs[j].id)? } }
+        .Publish(id) => publish_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .Stop(id) => { let _ = stop_run(mut db, id)? }
         .Plan => {
             let goal = s.projects[i].task_draft.trim()
-            if !s.creating || goal.is_empty() {
-                s.notice = "Describe what you want to achieve."
+            if !s.view.creating || goal.is_empty() {
+                s.view.notice = "Describe what you want to achieve."
                 return
             }
             if !model_ready(mut s) { return }
@@ -157,22 +157,22 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.projects[i].task_draft = ""
             let _ = sync(mut db, mut s)?
             let k = s.projects[i].tasks.len() - 1
-            navigate(mut s, 2)
+            navigate(mut s, .Tasks)
             s.task = .Some(k)
-            s.selected = s.projects[i].tasks[k].clone()
+            s.view.selected = s.projects[i].tasks[k].text.clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
         .Go(page) => {
-            if page == 4 { sweep_later("look") }
-            if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
-            if page == USAGE {
+            if page == .Machines { sweep_later("look") }
+            if page == .Approvals { s.view.decided = decisions(mut db, s.projects[i].id)? }
+            if page == .Usage {
                 show_usage(mut s)
-                s.figures = figures(mut db, s, s.use_from, s.use_now)?
+                s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?
                 let _ = own_process("--limits", "")
             }
-            if page == SETTINGS {
-                s.login = at_login()
-                s.quiet_text = hours_text(s.settings)
+            if page == .Settings {
+                s.view.login = at_login()
+                s.view.quiet_text = hours_text(s.settings)
                 s.setups = stored_setups(s.home)
                 show_setup(mut s)
                 show_clis(mut s)
@@ -183,22 +183,22 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
-        .Period(n) => { s.period = n; show_usage(mut s); s.figures = figures(mut db, s, s.use_from, s.use_now)? }
+        .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)? }
         .Option(name, value) => set_option(mut db, name, value)?
-        .UpdateMachine(node) => { if own_process("--update-machine", node) { s.notice = "" } }
+        .UpdateMachine(node) => { if own_process("--update-machine", node) { s.view.notice = "" } }
         .UpdateCli(a) => {
-            if in_use(s, a) { s.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
-            if own_process("--update-cli", AGENTS[a]) { s.renewal = Renewal { agent: AGENTS[a] }; let _ = save_projects("${s.home}/cli-update.json", std.json.encode(s.renewal)) }
+            if in_use(s, a) { s.view.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
+            if own_process("--update-cli", AGENTS[a]) { s.view.renewal = Renewal { agent: AGENTS[a] }; let _ = save_projects("${s.home}/cli-update.json", std.json.encode(s.view.renewal)) }
         }
-        .SignIn(a) => { if own_process("--sign-in", AGENTS[a]) { s.notice = "${AGENTS[a]} opens your browser. Sign in there." } }
+        .SignIn(a) => { if own_process("--sign-in", AGENTS[a]) { s.view.notice = "${AGENTS[a]} opens your browser. Sign in there." } }
         .SaveCli => {
-            s.notice = save_setup(s.home, s.agent, Setup { path: s.cli_path.trim(), folder: s.cli_folder.trim() })
+            s.view.notice = save_setup(s.home, s.view.agent, Setup { path: s.view.cli_path.trim(), folder: s.view.cli_folder.trim() })
             s.setups = stored_setups(s.home)
-            if s.notice.is_empty() { let _ = own_process("--clis", "") }
+            if s.view.notice.is_empty() { let _ = own_process("--clis", "") }
         }
         .SaveProject => {
-            s.notice = rename_project(mut db, s.projects[i].id, s.project_text)?
-            if s.notice.is_empty() { s.managing = false }
+            s.view.notice = rename_project(mut db, s.projects[i].id, s.view.project_text)?
+            if s.view.notice.is_empty() { s.view.managing = false }
         }
         .PutProject(gone) => {
             let wrong = put_project(mut db, s.projects[i], gone)?
@@ -207,97 +207,97 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 next_project(mut s)
                 if gone > 0 { sweep_later("archived") }
             }
-            s.notice = move wrong
+            s.view.notice = move wrong
         }
         .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
         .SaveQuiet => {
-            let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }
-            if keep_settings(mut s, Settings { quiet_from: hours.0, quiet_to: hours.1, ..s.settings }) { s.quiet_text = hours_text(s.settings) }
+            let .Some(hours) = read_hours(s.view.quiet_text) else { s.view.notice = "Write quiet hours such as 22:00-07:00."; return }
+            if keep_settings(mut s, Settings { quiet_from: hours.0, quiet_to: hours.1, ..s.settings }) { s.view.quiet_text = hours_text(s.settings) }
         }
-        .Sweep => { s.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
+        .Sweep => { s.view.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
         .SaveTask => {
             let .Some(k) = s.task else { return }
-            if s.rewrite.is_empty() { return }
-            s.notice = edit_task(mut db, s.projects[i], k, std.text.join(s.rewrite, "\n"))?
-            if s.notice.is_empty() { s.rewrite = [] }
+            if s.view.rewrite.is_empty() { return }
+            s.view.notice = edit_task(mut db, s.projects[i], k, std.text.join(s.view.rewrite, "\n"))?
+            if s.view.notice.is_empty() { s.view.rewrite = [] }
         }
-        .PutAway(k, gone) => {
-            if k >= s.projects[i].tasks.len() { return }
-            let wrong = put_away(mut db, s, i, k, gone)?
+        .PutAway(id, gone) => {
+            let wrong = put_away(mut db, s, i, spot(s.projects[i], id) ?? return, gone)?
             // The task leaves the board, so its page would show nothing that can be done.
-            if wrong.is_empty() && gone > 0 { navigate(mut s, 2); sweep_later("archived") }
-            s.notice = move wrong
+            if wrong.is_empty() && gone > 0 { navigate(mut s, .Tasks); sweep_later("archived") }
+            s.view.notice = move wrong
         }
         .SaveBase => {
-            s.notice = set_base(mut db, s.projects[i].id, s.base_text)?
-            if s.notice.is_empty() { s.base_text = "" }
+            s.view.notice = set_base(mut db, s.projects[i].id, s.view.base_text)?
+            if s.view.notice.is_empty() { s.view.base_text = "" }
         }
-        .LinkFolder(folder) => { if !folder.is_empty() { s.notice = link_folder(mut db, s.projects[i], folder)? } }
+        .LinkFolder(folder) => { if !folder.is_empty() { s.view.notice = link_folder(mut db, s.projects[i], folder)? } }
         .AskSpace(name) => {
-            s.notice = ""
-            s.space_loss = if name.is_empty() { "" } else { space_holds(space_home(root_dir(), name))? }
-            s.space_sure = name.clone()
+            s.view.notice = ""
+            s.view.space_loss = if name.is_empty() { "" } else { space_holds(space_home(root_dir(), name))? }
+            s.view.space_sure = name.clone()
         }
-        .Unlink(name) => s.notice = unlink_folder(mut db, s, s.projects[i], name)?
-        .Assign(j) => {
-            if j >= s.projects[i].runs.len() || !model_ready(mut s) { return }
-            let to = Run { task: 0, agent: AGENTS[s.agent], status: "", role: s.role.clone(), model: picked(s) }
-            if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.notice = "It has already started. Stop it, then run it with another agent." }
+        .Unlink(name) => s.view.notice = unlink_folder(mut db, s, s.projects[i], name)?
+        .Assign(id) => {
+            let j = run_in(s.projects[i], id) ?? return
+            if !model_ready(mut s) { return }
+            let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
+            if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
         .FixPull(task) => fix_pull(mut db, mut s, task)?
         .SkipNews(url) => { for p in s.pulls { if p.url == url { settle_news(mut db, p)? } } }
         .AddNote => {
-            let project = if s.note_all { 0 } else { s.projects[i].id }
-            if !s.note_name.trim().is_empty() { s.notice = save_page(mut db, project, 0, Page { name: s.note_name.clone(), text: s.note.clone() })? }
-            else if !add_note(mut db, project, 0, s.note, NOTE_SHOWN)? { return }
-            if s.notice.is_empty() { s.note = ""; s.note_name = "" }
+            let project = if s.view.note_all { 0 } else { s.projects[i].id }
+            if !s.view.note_name.trim().is_empty() { s.view.notice = save_page(mut db, project, 0, NotePage { name: s.view.note_name.clone(), text: s.view.note.clone() })? }
+            else if !add_note(mut db, project, 0, s.view.note, NOTE_SHOWN)? { return }
+            if s.view.notice.is_empty() { s.view.note = ""; s.view.note_name = "" }
         }
         .KeepNote(id, kept) => { if find_note(s, id) is .Some(n) { let _ = keep_note(mut db, n.project, id, kept)? } }
         .OpenNote(id) => {
-            s.note_open = if s.note_open == id { 0 } else { id }
-            s.note_full = page_text(mut db, s.note_open)?
-            s.note_past = versions(mut db, s.note_open)?
+            s.view.note_open = if s.view.note_open == id { 0 } else { id }
+            s.view.note_full = page_text(mut db, s.view.note_open)?
+            s.view.note_past = versions(mut db, s.view.note_open)?
         }
         .RevertPage(id, version) => {
-            if find_note(s, id) is .Some(n) { s.notice = revert_page(mut db, n, version)? }
-            s.note_full = page_text(mut db, id)?
-            s.note_past = versions(mut db, id)?
+            if find_note(s, id) is .Some(n) { s.view.notice = revert_page(mut db, n, version)? }
+            s.view.note_full = page_text(mut db, id)?
+            s.view.note_past = versions(mut db, id)?
         }
         .EditPage(id) => { if find_note(s, id) is .Some(n) { start_draft(mut s, Draft { name: n.name.clone(), project: n.project }, page_text(mut db, id)?) } }
-        .WritePage => start_draft(mut s, Draft { name: s.note_name.trim(), project: if s.note_all { 0 } else { s.projects[i].id } }, "")
+        .WritePage => start_draft(mut s, Draft { name: s.view.note_name.trim(), project: if s.view.note_all { 0 } else { s.projects[i].id } }, "")
         .SaveDraft => {
             save_draft(mut db, mut s)?
-            if s.notice.is_empty() { s.note_name = ""; s.note_open = 0; s.skill_name = ""; s.skill_about = "" }
+            if s.view.notice.is_empty() { s.view.note_name = ""; s.view.note_open = 0; s.view.skill_name = ""; s.view.skill_about = "" }
         }
         .DropDraft => drop_draft(mut s)
         .Dream(on) => {
             if !model_ready(mut s) { return }
-            s.notice = set_dream(mut db, s, Routine { project: s.projects[i].id, rule: "", agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, on)?
+            s.view.notice = set_dream(mut db, s, Routine { project: s.projects[i].id, rule: "", agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, on)?
         }
         .LookUp(from) => {
-            if from.trim().is_empty() || s.offer.busy { return }
-            s.offer = Offer { busy: true, source: from.trim() }
-            if !save_projects("${s.home}/skill-offer.json", std.json.encode(s.offer)) || !own_process("--skills", from) { s.offer = Offer { problem: "Could not start reading it." } }
+            if from.trim().is_empty() || s.view.offer.busy { return }
+            s.view.offer = Offer { busy: true, source: from.trim() }
+            if !save_projects("${s.home}/skill-offer.json", std.json.encode(s.view.offer)) || !own_process("--skills", from) { s.view.offer = Offer { problem: "Could not start reading it." } }
         }
-        .DropOffer => s.offer = Offer {}
+        .DropOffer => s.view.offer = Offer {}
         .TakeSkills => {
-            s.notice = take_skills(mut db, s.offer)?
-            s.offer = Offer {}
-            s.skill_from = ""
+            s.view.notice = take_skills(mut db, s.view.offer)?
+            s.view.offer = Offer {}
+            s.view.skill_from = ""
         }
         .OpenSkill(name) => {
-            s.skill_open = if s.skill_open == name { "" } else { name.clone() }
-            s.skill_text = main_file(skill_files(mut db, s.skill_open)?)
+            s.view.skill_open = if s.view.skill_open == name { "" } else { name.clone() }
+            s.view.skill_text = main_file(skill_files(mut db, s.view.skill_open)?)
         }
         .ShareSkill(name, all) => { let _ = share_skill(mut db, name, all)? }
         .WriteSkill(old, name, about) => {
-            if !valid_label(name.trim().lower().replace(" ", "-")) || about.trim().is_empty() { s.notice = "Give the skill a name of letters, digits and dashes, and say when to use it."; return }
+            if !valid_label(name.trim().lower().replace(" ", "-")) || about.trim().is_empty() { s.view.notice = "Give the skill a name of letters, digits and dashes, and say when to use it."; return }
             start_draft(mut s, Draft { name: name.trim(), about: about.trim(), skill: true }, main_file(skill_files(mut db, old)?))
         }
         .DropSkill(name) => { let _ = drop_skill(mut db, name)? }
         .Login => {
-            s.notice = set_login(root_dir(), !s.login)
-            s.login = at_login()
+            s.view.notice = set_login(root_dir(), !s.view.login)
+            s.view.login = at_login()
         }
         .Menu(_, _) => s.catalog = stored_models(s.home)
         .Upgrade => {
@@ -308,93 +308,92 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .AddRoutine => {
             if !model_ready(mut s) { return }
-            let r = Routine { id: s.routine_edit, project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }
-            s.notice = if find_routine(s, s.routine_edit) is .Some(old) {
+            let r = Routine { id: s.view.routine_edit, project: s.projects[i].id, rule: s.view.routine_when.clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }
+            s.view.notice = if find_routine(s, s.view.routine_edit) is .Some(old) {
                 r.task = old.task
-                change_routine(mut db, s, r, s.routine_text)?
-            } else { add_routine(mut db, r, s.routine_text)? }
-            if s.notice.is_empty() { s.routine_text = ""; s.routine_edit = 0 }
+                change_routine(mut db, s, r, s.view.routine_text)?
+            } else { add_routine(mut db, r, s.view.routine_text)? }
+            if s.view.notice.is_empty() { s.view.routine_text = ""; s.view.routine_edit = 0 }
         }
         .AddMember => {
-            let m = s.member.clone()
-            m.agent = AGENTS[s.agent].clone()
+            let m = s.view.member.clone()
+            m.agent = AGENTS[s.view.agent].clone()
             m.model = picked(s)
-            s.notice = save_member(mut db, s.team, m)?
-            if s.notice.is_empty() { s.member = Member {} }
+            s.view.notice = save_member(mut db, s.team, m)?
+            if s.view.notice.is_empty() { s.view.member = Member {} }
         }
         .DropMember(name) => {
             let _ = drop_member(mut db, name)?
-            if s.role == name { s.role = "" }
+            if s.view.role == name { s.view.role = "" }
         }
-        .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.agent] })? } }
-        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
+        .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.view.agent] })? } }
+        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.view.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => drop_routine(mut db, id)?
-        .After(k) => toggle_after(mut db, mut s, k)?
-        .Answer(p, j, path, ok) => {
-            if p < s.projects.len() && j < s.projects[p].runs.len() {
-                let _ = answer(mut db, s.projects[p].runs[j].id, path, ok)?
+        .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
+        .Answer(id, path, ok) => { let _ = answer(mut db, id, path, ok)? }
+        .Refuse(id, path) => {
+            if !s.view.why.trim().is_empty() {
+                let _ = answer(mut db, id, path, false, s.view.why)?
+                s.view.why = ""
+                s.view.why_for = ""
             }
         }
-        .Refuse(p, j, path) => {
-            if p < s.projects.len() && j < s.projects[p].runs.len() && !s.why.trim().is_empty() {
-                let _ = answer(mut db, s.projects[p].runs[j].id, path, false, s.why)?
-                s.why = ""
-                s.why_for = ""
-            }
-        }
-        .Save(p, j) => { if p < s.projects.len() && j < s.projects[p].runs.len() { let _ = answer(mut db, s.projects[p].runs[j].id, PLAN_REQUEST, true, "later")? } }
-        .Never(p, j) => {
-            if p < s.projects.len() && j < s.projects[p].runs.len() {
-                let r = s.projects[p].runs[j]
-                let titles: Vec<str> = []
-                for t in (std.json.decode<Plan>(r.plan) ?? Plan {}).tasks { titles.push(t.title.trim()) }
-                if answer(mut db, r.id, PLAN_REQUEST, false)? { let _ = add_note(mut db, s.projects[p].id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
-            }
+        .Save(id) => { let _ = answer(mut db, id, PLAN_REQUEST, true, "later")? }
+        .Never(id) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            let p = s.projects[n]
+            let titles: Vec<str> = []
+            for t in (std.json.decode<Plan>(p.runs[j].plan) ?? Plan {}).tasks { titles.push(t.title.trim()) }
+            if answer(mut db, id, PLAN_REQUEST, false)? { let _ = add_note(mut db, p.id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
         }
         .Hold(paused) => set_paused(mut db, s.projects[i].id, paused)?
         .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Switch(name) => { let _ = switch_agent(mut db, s, s.projects[i], name, s.projects[i].off.contains(name))? }
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
-        .Always(p, j, path) => {
-            if p < s.projects.len() && j < s.projects[p].runs.len() {
-                let r = s.projects[p].runs[j]
-                // The rule covers the question that was on screen, and only if it is still the open one.
-                if answer(mut db, r.id, path, true)? { add_rule(mut db, s.projects[p].id, r.question)? }
-            }
+        .Always(id, path) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            // The rule covers the question that was on screen, and only if it is still the open one.
+            if answer(mut db, id, path, true)? { add_rule(mut db, s.projects[n].id, s.projects[n].runs[j].question)? }
         }
-        .Reply(p, j, text) => {
-            if p < s.projects.len() && j < s.projects[p].runs.len() {
-                let r = s.projects[p].runs[j]
-                let _ = reply_to(mut db, s.projects[p].ids[r.task], r, text)?
-            }
+        .Reply(id, text) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            let p = s.projects[n]
+            let r = p.runs[j]
+            let _ = reply_to(mut db, p.tasks[r.task].id, r, text)?
         }
         .FollowLink => {
             let (wrong, _) = follow_thread(mut db, s, i, s.projects[i].task_draft, 0)?
-            if !wrong.is_empty() { s.notice = move wrong; return }
+            if !wrong.is_empty() { s.view.notice = move wrong; return }
             s.projects[i].task_draft = ""
-            navigate(mut s, 2)
+            navigate(mut s, .Tasks)
         }
         .Unfollow(task, url) => { let _ = unfollow(mut db, task, url)? }
         .ReviewLink(url) => {
             if review_pull(mut db, mut s, i, url, "")? == 0 { return }
             if thread_url(s.projects[i].task_draft) == url { s.projects[i].task_draft = "" }
-            navigate(mut s, 2)
+            navigate(mut s, .Tasks)
         }
-        .ReviewWork(k) => { if k < s.projects[i].ids.len() && review_task(mut db, mut s, i, k, "")? != 0 { navigate(mut s, 2) } }
-        .SendReview(k) => { if k < s.projects[i].ids.len() && send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].after[k][0]) ?? k) } }
+        .ReviewWork(id) => { if review_task(mut db, mut s, i, spot(s.projects[i], id) ?? return, "")? != 0 { navigate(mut s, .Tasks) } }
+        .SendReview(id) => {
+            let k = spot(s.projects[i], id) ?? return
+            if send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) }
+        }
         .Submit => {
-            if s.creating {
+            if s.view.creating {
                 let title = s.projects[i].task_draft.trim()
                 if title.is_empty() {
-                    s.notice = "Enter a task description."
+                    s.view.notice = "Enter a task description."
                     return
                 }
                 let _ = add_task(mut db, s.projects[i].id, title, TASK, [])?
                 s.projects[i].task_draft = ""
-                navigate(mut s, 2)
-            } else if s.page == 1 { send_chat(mut db, mut s)? }
+                navigate(mut s, .Tasks)
+            } else if s.view.page == .Chat { send_chat(mut db, mut s)? }
         }
         .OpenFolder => {
             let path = chosen_folder(mut s)
@@ -403,8 +402,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let _ = sync(mut db, mut s)?
             if select_folder(mut s, path) {
                 s.target = 0
-                s.folder = ""
-                navigate(mut s, 2)
+                s.view.folder = ""
+                navigate(mut s, .Tasks)
             }
         }
         .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
@@ -485,8 +484,8 @@ priv fn linux_pick(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, 
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
     let answer = execute(cmd)
-    if answer.status == "Launch failed" { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
-    if answer.status != "Done" || !answer.output.starts_with("/") { return .None }
+    if answer.status == NO_START { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
+    if answer.status != DONE || !answer.output.starts_with("/") { return .None }
     .Some([answer.output.trim()])
 }
 
@@ -516,13 +515,13 @@ priv fn pick_pictures() -> Vec<str> needs { std.sys.Process, std.sys.Stdio, ui.d
 /// An image on the clipboard, or image files copied in Finder.
 priv fn paste_picture(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.desktop.Host } {
     let files = ui.desktop.clipboard_read_files() ?? []
-    for f in files { if s.notice.is_empty() { s.notice = add_picture(mut s, f, std.path.file_name(f) ?? f) } }
+    for f in files { if s.view.notice.is_empty() { s.view.notice = add_picture(mut s, f, std.path.file_name(f) ?? f) } }
     if !files.is_empty() { return }
     let .Some(raw) = ui.desktop.clipboard_read_png() ?? .None else { return }
     let file = "${s.home}/drafts/pasted"
     std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
-    std.sys.Fs.write_atomic(file, raw) ?? { s.notice = "Cannot write to ${s.home}."; return }
-    s.notice = add_picture(mut s, file, "Pasted image ${s.pics.len() + 1}")
+    std.sys.Fs.write_atomic(file, raw) ?? { s.view.notice = "Cannot write to ${s.home}."; return }
+    s.view.notice = add_picture(mut s, file, "Pasted image ${s.pics.len() + 1}")
     std.sys.Fs.remove(file) ?? {}
 }
 
@@ -535,7 +534,7 @@ priv fn pick_import() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.
 
 /// What `threadlane space …` answers. Another process does it, because this one has a board open.
 priv fn ask_space(args: Vec<str>) -> Reply needs { std.sys.Process } {
-    let exe = std.sys.Process.self_path() ?? return Reply { status: "Launch failed", output: "Could not start threadlane." }
+    let exe = std.sys.Process.self_path() ?? return Reply { status: NO_START, output: "Could not start threadlane." }
     let cmd = std.sys.argv_command([exe.clone(), "space"])
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
@@ -568,7 +567,7 @@ priv fn end_link(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     std.sys.Fs.remove(told) ?? {}
     s.spaces = list_spaces(root_dir())
     let there = s.spaces.any(|x| x.name == s.linking)
-    s.notice = if there { "Linked ${s.linking}. What you do there is done on ${s.linking_to}." } else { words.trim().clone() }
+    s.view.notice = if there { "Linked ${s.linking}. What you do there is done on ${s.linking_to}." } else { words.trim().clone() }
     if there { s.space_name = ""; s.space_host = "" }
     s.linking = ""
 }
@@ -576,17 +575,17 @@ priv fn end_link(mut s: State) needs { std.sys.Fs, std.sys.Env } {
 /// Show another space in this window. An empty one needs a folder first, and without that nothing changes.
 priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.desktop.Host } fails { bsqlite.Error } {
     let root = root_dir()
-    let found = find_space(root, name) ?? { s.notice = "There is no space $name."; return }
+    let found = find_space(root, name) ?? { s.view.notice = "There is no space $name."; return }
     if found == s.space { return }
     enter_space(root, found)
-    let next = State { desktop: true, light: s.light, login: s.login, page: 9 }
+    let next = State { view: View { login: s.view.login, page: .Home }, desktop: true, light: s.light }
     let other = open_board("", mut next) catch { e => { enter_space(root, s.space); fail e } }
     let first = ""
     for p in next.projects { if p.gone_as == 0 && !p.directory.is_empty() { first = p.directory.clone() } }
     if first.is_empty() && far_of(next.home) is .Some(f) {
         bsqlite.Database.close(move other)
         enter_space(root, s.space)
-        s.notice = "The board on ${f.host} has no project yet. Add one there first."
+        s.view.notice = "The board on ${f.host} has no project yet. Add one there first."
         return
     }
     if first.is_empty() {
@@ -596,11 +595,11 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     if first.is_empty() || !select_folder(mut next, first) {
         bsqlite.Database.close(move other)
         enter_space(root, s.space)
-        s.notice = "A space needs a project folder. $found is still empty."
+        s.view.notice = "A space needs a project folder. $found is still empty."
         return
     }
     let _ = save_projects("$root/space", found)
-    next.page = 9
+    next.view.page = .Home
     take_notices(mut next)
     next.space = move found
     next.spaces = list_spaces(root)
@@ -693,8 +692,8 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 if press.clone() is .Some(x) {
                     if x.space == state.space || went {
                         press = .None
-                        state.notice = ""
-                        if x.space == state.space { msg = respond(state, x) ?? { late = true; .Go(0) } }
+                        state.view.notice = ""
+                        if x.space == state.space { msg = respond(state, x) ?? { late = true; .Go(.Inbox) } }
                     } else { went = true; msg = .Space(x.space.clone()) }
                 }
             }
@@ -702,42 +701,42 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             let answered = false
             if state.asked.clone() is .Some(q) {
                 if msg is .Asked {
-                    let over = take_answer(mut db, mut state, q) catch { e => { state.asked = .None; state.notice = bsqlite.error_text(e); true } }
+                    let over = take_answer(mut db, mut state, q) catch { e => { state.asked = .None; state.view.notice = bsqlite.error_text(e); true } }
                     if !over { cmds.after(std.time.millis(100), .Asked); return }
                     answered = true
                     msg = q.msg.clone()
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
             let waited = state.asked is .Some(_)
-            if msg is .Scan { state.scanning = false }
-            state.save_error = false
+            if msg is .Scan { state.view.scanning = false }
+            state.view.save_error = false
             if msg is .Link(url) {
-                if std.os.macos() { ui.desktop.open_url(url) ?? { state.notice = "Could not open $url." } }
+                if std.os.macos() { ui.desktop.open_url(url) ?? { state.view.notice = "Could not open $url." } }
                 // Messages from agents hold these links, so only web pages open.
-                else if !(url.starts_with("https://") || url.starts_with("http://")) || !detached(std.sys.argv_command(["xdg-open", url.clone()])) { state.notice = "Could not open $url." }
+                else if !(url.starts_with("https://") || url.starts_with("http://")) || !detached(std.sys.argv_command(["xdg-open", url.clone()])) { state.view.notice = "Could not open $url." }
             }
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
             let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
             if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
-                state.save_error = true
-                state.notice = bsqlite.error_text(e)
+                state.view.save_error = true
+                state.view.notice = bsqlite.error_text(e)
             } } }
             if !waited && state.asked is .Some(_) { cmds.after(std.time.millis(50), .Asked); return }
             let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim().replace(" ", "-") } else { "" }
-            if !go.is_empty() { state.notice = "" }
+            if !go.is_empty() { state.view.notice = "" }
             let made = msg is .NewSpace && find_space(root_dir(), go) is .None
-            if made { state.notice = new_space(root_dir(), go) }
-            made = made && state.notice.is_empty()
-            if !go.is_empty() && state.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.notice = bsqlite.error_text(e) } }
+            if made { state.view.notice = new_space(root_dir(), go) }
+            made = made && state.view.notice.is_empty()
+            if !go.is_empty() && state.view.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.view.notice = bsqlite.error_text(e) } }
             // Without a folder the new space goes again. The window has no other way to remove it.
-            if made && state.space != go && delete_space(root_dir(), go).is_empty() { state.notice = "No folder was chosen, so there is no space $go." }
+            if made && state.space != go && delete_space(root_dir(), go).is_empty() { state.view.notice = "No folder was chosen, so there is no space $go." }
             if msg is .AddPics {
-                state.notice = ""
-                for file in pick_pictures() { if state.notice.is_empty() { state.notice = add_picture(mut state, file, std.path.file_name(file) ?? file) } }
+                state.view.notice = ""
+                for file in pick_pictures() { if state.view.notice.is_empty() { state.view.notice = add_picture(mut state, file, std.path.file_name(file) ?? file) } }
             }
-            if msg is .PastePic { state.notice = ""; paste_picture(mut state) }
-            if msg is .LinkSpace { state.notice = begin_link(mut state) }
+            if msg is .PastePic { state.view.notice = ""; paste_picture(mut state) }
+            if msg is .LinkSpace { state.view.notice = begin_link(mut state) }
             if msg is .Tick && !state.linking.is_empty() { end_link(mut state) }
             if msg is .ExportSpace(name) {
                 let file = pick_export(name)
@@ -745,9 +744,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     // The dialog asked about replacing a file, so an older export stays until the new one is whole.
                     let part = "$file.${std.sys.Process.pid()}"
                     let r = ask_space(["export", name.clone(), part.clone()])
-                    let kept = r.status == "Done"
+                    let kept = r.status == DONE
                     if kept { std.sys.Fs.rename(part, file) ?? { kept = false; std.sys.Fs.remove(part) ?? {} } }
-                    state.notice = if kept { "Exported $name to $file. Keep it private: it holds your prompts, results and rules." } else if r.status == "Done" { "Cannot write $file." } else { r.output.clone() }
+                    state.view.notice = if kept { "Exported $name to $file. Keep it private: it holds your prompts, results and rules." } else if r.status == DONE { "Cannot write $file." } else { r.output.clone() }
                 }
             }
             if msg is .ImportSpace {
@@ -757,22 +756,22 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     let called = state.space_name.trim().replace(" ", "-")
                     if !called.is_empty() { args.push(called) }
                     let r = ask_space(args)
-                    state.notice = r.output.replace("Choose another name.", "Type another name beside New space, then import again.")
-                    if r.status == "Done" { state.space_name = ""; state.spaces = list_spaces(root_dir()) }
+                    state.view.notice = r.output.replace("Choose another name.", "Type another name beside New space, then import again.")
+                    if r.status == DONE { state.space_name = ""; state.spaces = list_spaces(root_dir()) }
                 }
             }
             if msg is .DropSpace(name) {
-                state.space_sure = ""
+                state.view.space_sure = ""
                 // The board on screen is closed first.
-                if name == state.space { open_space(mut db, mut state, MAIN) catch { e => state.notice = bsqlite.error_text(e) } }
-                if name != state.space { state.notice = ask_space(["delete", name.clone(), "--forever"]).output; state.spaces = list_spaces(root_dir()) }
-                else if state.notice.is_empty() { state.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
+                if name == state.space { open_space(mut db, mut state, MAIN) catch { e => state.view.notice = bsqlite.error_text(e) } }
+                if name != state.space { state.view.notice = ask_space(["delete", name.clone(), "--forever"]).output; state.spaces = list_spaces(root_dir()) }
+                else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
-            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
-            if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
+            if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
             // The process of a window that was just closed may have held the place of this one's.
             if msg is .Tick && ticks % (if state.asked is .Some(_) { 2 } else { 20 }) == 0 { start_mirrors(root_dir()) }
             if msg is .Tick && ticks % 6 == 1 {
@@ -781,8 +780,8 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 // A command deleted the space on screen. What is written here from now on would be lost.
                 if was && !has_space(state) {
                     let gone = state.space.clone()
-                    open_space(mut db, mut state, MAIN) catch { e => state.notice = bsqlite.error_text(e) }
-                    if state.notice.is_empty() { state.notice = "The space $gone was deleted." }
+                    open_space(mut db, mut state, MAIN) catch { e => state.view.notice = bsqlite.error_text(e) }
+                    if state.view.notice.is_empty() { state.view.notice = "The space $gone was deleted." }
                 }
             }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
@@ -790,17 +789,17 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             state.now = unix_now()
             on(mut state, move msg, mut cmds)
-            if late { state.notice = "This question was already answered, or it changed since that notification." }
-            if state.offer.busy { state.offer = stored_offer(state.home) }
-            if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
-                if state.page == 4 {
+            if late { state.view.notice = "This question was already answered, or it changed since that notification." }
+            if state.view.offer.busy { state.view.offer = stored_offer(state.home) }
+            if (state.view.page == .Machines || state.view.page == .Settings) && !state.view.scanning {
+                if state.view.page == .Machines {
                     if away is .Some(_) {
                         let told = std.json.decode<Vec<Vec<str>>>(std.sys.Fs.read_text("${state.home}/machines.json") ?? "") ?? []
                         if told.len() == 2 { state.machines = told[0].clone(); state.updates = told[1].clone() }
                     } else { update_machines(mut state) }
                 }
-                state.copies = stored_copies(state.home)
-                if state.page == SETTINGS { show_clis(mut state) }
+                state.view.copies = stored_copies(state.home)
+                if state.view.page == .Settings { show_clis(mut state) }
                 if state.upgrading {
                     let found = stored_update(state.home)
                     if found.checked { state.upgrade = move found; state.upgrading = false }
@@ -811,7 +810,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; $again", installed.clone()]))
                     cmds.quit()
                 }
-                state.scanning = true
+                state.view.scanning = true
                 cmds.after(std.time.seconds(2), .Scan)
             }
         }) {}
@@ -834,32 +833,32 @@ test "the window queues work, keeps one chat session and orders tasks" {
             on(mut s, .Edit(title.clone()), mut cmds)
             act(mut db, mut s, .Submit)?
         }
-        assert s.projects[0].tasks.len() == 2 && !s.creating && s.projects[0].task_draft.is_empty()
+        assert s.projects[0].tasks.len() == 2 && !s.view.creating && s.projects[0].task_draft.is_empty()
         on(mut s, .Task(1), mut cmds)
-        act(mut db, mut s, .After(0))?
+        act(mut db, mut s, .After(1))?
         assert unmet(s.projects[0], 1) == "T-1"
         act(mut db, mut s, .Run)?
         assert active(s, 1) && s.projects[0].runs[0].tree == "*"
         act(mut db, mut s, .Run)?
-        assert s.projects[0].runs.len() == 1 && !s.notice.is_empty()
-        act(mut db, mut s, .After(0))?
+        assert s.projects[0].runs.len() == 1 && !s.view.notice.is_empty()
+        act(mut db, mut s, .After(1))?
         assert unmet(s.projects[0], 1).is_empty()
         settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
         let _ = sync(mut db, mut s)?
-        act(mut db, mut s, .Publish(0))?
+        act(mut db, mut s, .Publish(1))?
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
         // Chat: the second message waits for the first answer, then resumes that session.
-        on(mut s, .Go(1), mut cmds)
+        on(mut s, .Go(.Chat), mut cmds)
         on(mut s, .Edit("Explain this checkout"), mut cmds)
         act(mut db, mut s, .Submit)?
-        assert s.projects[0].turns == [2] && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
+        assert s.projects[0].tasks[2].kind == CHAT && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
         on(mut s, .Edit("Follow up"), mut cmds)
         act(mut db, mut s, .Submit)?
         assert s.projects[0].runs.len() == 3 && s.projects[0].draft == "Follow up"
         settle(mut db, Run { id: 3, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "A desktop app.", session: "chat-1" })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Submit)?
-        assert s.projects[0].turns.len() == 1 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
+        assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
         // Lines marked in the review go in front of the reply.
         settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?
         let _ = sync(mut db, mut s)?
@@ -867,8 +866,8 @@ test "the window queues work, keeps one chat session and orders tasks" {
         on(mut s, .Review(0, 0), mut cmds)
         on(mut s, .Mark(1, false), mut cmds)
         on(mut s, .Follow("Why?"), mut cmds)
-        act(mut db, mut s, .Resume(0))?
-        assert s.projects[0].runs[4].prompt == "x, line 1:\n> +x\n\nWhy?" && s.follow.is_empty() && !s.review.open
+        act(mut db, mut s, .Resume(1))?
+        assert s.projects[0].runs[4].prompt == "x, line 1:\n> +x\n\nWhy?" && s.view.follow.is_empty() && !s.view.review.open
         // Another folder is its own project, and opening it twice does not add it twice.
         for path in ["/code/missing", "/code/next", "/code/", "/code/next/"] {
             on(mut s, .AddFolder, mut cmds)

@@ -32,14 +32,14 @@ fn dream_of(s: State, project: u64) -> Option<Routine> {
 /// The runs that ended and that no finished tidying has read, newest first. One may end while a tidying works, so its
 /// number does not say this.
 priv fn day_runs(mut db: bsqlite.Database, p: Project, task: u64) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT r.id FROM runs r JOIN runs d ON d.id = r.tidied WHERE d.task = ? AND d.status = 'Done'", [num(task)])?
+    let rows = read_sql(mut db, "SELECT r.id FROM runs r JOIN runs d ON d.id = r.tidied WHERE d.task = ? AND d.status = '$DONE'", [num(task)])?
     let read: Vec<u64> = []
     for i in 0..rows.len() { read.push(num_at(rows, i, 0)) }
     let out: Vec<u64> = []
     for n in 0..p.runs.len() {
         let j = p.runs.len() - 1 - n
         let r = p.runs[j]
-        if p.ids[r.task] != task && !r.live && !r.publish && away(p, r.task) != DELETED && !read.contains(r.id) { out.push(j) }
+        if p.tasks[r.task].id != task && !r.live && !r.publish && away(p, r.task) != DELETED && !read.contains(r.id) { out.push(j) }
     }
     move out
 }
@@ -47,7 +47,7 @@ priv fn day_runs(mut db: bsqlite.Database, p: Project, task: u64) -> Vec<u64> ne
 /// Changes only when a run ended or the person changed a note, so a quiet day costs nothing.
 fn dream_mark(s: State, p: Project, task: u64) -> str {
     let parts: Vec<str> = []
-    for r in p.runs { if p.ids[r.task] != task && !r.live && !r.publish { parts.push("${r.id}") } }
+    for r in p.runs { if p.tasks[r.task].id != task && !r.live && !r.publish { parts.push("${r.id}") } }
     for n in s.notes { if n.project == p.id && n.task == 0 { parts.push("${n.id} ${n.removed} ${n.text}") } }
     let all = std.bytes.of_str(std.json.encode(parts))
     std.enc.hex_str(std.crypto.sha256(all.view_of()))
@@ -58,7 +58,7 @@ fn dream_prompt(mut db: bsqlite.Database, s: State, p: Project, task: u64, run: 
     let room = DREAM_LIMIT
     for j in day_runs(mut db, p, task)? {
         let r = p.runs[j]
-        let row = "${tag(p, r.task)} ${headline(p.tasks[r.task], 100)}. ${run_name(r)}, ${r.status.lower()}.\n${if r.auto { "Threadlane" } else { "The person" }} wrote:\n${short_label(r.prompt, 800)}\nThe agent answered:\n${if guest_of(s, r.node) > 0 { GUEST_NOTE } else { "" }}${short_label(r.output, 1600)}"
+        let row = "${tag(p, r.task)} ${headline(p.tasks[r.task].text, 100)}. ${run_name(r)}, ${r.status.lower()}.\n${if r.auto { "Threadlane" } else { "The person" }} wrote:\n${short_label(r.prompt, 800)}\nThe agent answered:\n${if guest_of(s, r.node) > 0 { GUEST_NOTE } else { "" }}${short_label(r.output, 1600)}"
         if row.len() > room { break }
         room -= row.len()
         rows.push(row)

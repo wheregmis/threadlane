@@ -32,7 +32,7 @@ fn see_image(tree: str, d: Deed, mut s: Seen) needs { std.sys.Process, std.sys.F
     let .Some(raw) = read_image(tree, d.file) else { s.problem = "${d.file} is not a PNG, JPEG, GIF or WebP image of up to 10 MB under $IMAGES_DIR/ in the task's folder."; return }
     // The name GitHub gives to exactly these bytes.
     let sum = git(tree, ["hash-object", "--no-filters", "--", d.file.clone()])
-    if sum.status != "Done" { s.problem = "Cannot read ${d.file}."; return }
+    if sum.status != DONE { s.problem = "Cannot read ${d.file}."; return }
     s.sha = sum.output.clone()
     s.about = "${if s.about.is_empty() { "" } else { "${s.about}, " }}from $tree/${d.file}, ${raw.len() / 1024 + 1} KB. It stays on a branch of its own, ${image_branch(s.sha)}, for everyone who can read the repository"
 }
@@ -49,24 +49,24 @@ fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64) -> Reply nee
     if !save_projects(body, "{\"encoding\":\"base64\",\"content\":\"${std.enc.base64_str(raw.view_of(), .Standard)}\"}") { return Reply { status: DEED_FAILED, output: "Cannot write to $tree." } }
     let at = "repos/$repo"
     let blob = gh(tree, ["api", "$at/git/blobs", "--input", body.clone(), "--jq", ".sha"])
-    if blob.status != "Done" { return move blob }
+    if blob.status != DONE { return move blob }
     // Nothing shows it yet, and GitHub drops what nothing refers to.
     if blob.output != sha { return move gone }
     let name = "image.${picture_kind(raw.view_of())}"
     if !save_projects(body, "{\"tree\":[{\"path\":\"$name\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"$sha\"}]}") { return Reply { status: DEED_FAILED, output: "Cannot write to $tree." } }
     let dir = gh(tree, ["api", "$at/git/trees", "--input", body.clone(), "--jq", ".sha"])
-    if dir.status != "Done" { return move dir }
+    if dir.status != DONE { return move dir }
     let commit = gh(tree, ["api", "$at/git/commits", "-f", "message=Image for #$number", "-f", "tree=${dir.output}", "--jq", ".sha"])
-    if commit.status != "Done" { return move commit }
+    if commit.status != DONE { return move commit }
     let made = gh(tree, ["api", "$at/git/refs", "-f", "ref=refs/heads/${image_branch(sha)}", "-f", "sha=${commit.output}", "--jq", ".ref"])
     // The same image was sent before. Its branch keeps it.
-    if made.status != "Done" {
+    if made.status != DONE {
         let old = gh(tree, ["api", "$at/git/ref/heads/${image_branch(sha)}", "--jq", ".object.sha"])
-        if old.status != "Done" { return move made }
+        if old.status != DONE { return move made }
         commit = move old
     }
     let home = gh(tree, ["api", at.clone(), "--jq", ".html_url"])
-    if home.status != "Done" { return move home }
+    if home.status != DONE { return move home }
     let words = headline(d.text.replace("[", "(").replace("]", ")"), 200)
     gh(tree, ["api", "$at/issues/$number/comments", "-f", "body=![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)", "--jq", ".html_url"])
 }
@@ -110,14 +110,14 @@ priv fn has_key(text: str) -> bool {
 fn see_report(dir: str, own: Vec<str>, d: Deed, mut s: Seen) needs { std.sys.Process, std.sys.Env } {
     for name in own { if name.lower() == d.to.lower() { s.problem = "${d.to} belongs to this project. Use the issue act for it."; return } }
     let r = gh(dir, ["api", "repos/${d.to}", "--jq", "[.full_name, (.private | tostring), (.has_issues | tostring), (.archived | tostring)] | join(\" \")"])
-    if r.status != "Done" { s.problem = "Cannot find ${d.to}: ${gh_reason(r.output)}"; return }
+    if r.status != DONE { s.problem = "Cannot find ${d.to}: ${gh_reason(r.output)}"; return }
     let cells = r.output.split(" ")
     if cells.len() != 4 || cells[2] != "true" || cells[3] == "true" { s.problem = "${d.to} takes no issues."; return }
     let all = "${d.title}\n${d.text}"
     if has_key(all) { s.problem = "The issue for ${d.to} holds what looks like a key or a password. Take it out."; return }
     let names: Vec<str> = [std.path.file_name(dir) ?? "", std.os.env("HOME") ?? "", std.os.env("USER") ?? "", branch("")]
     for name in own { names.push(name.clone()); let parts = name.split("/"); names.push(parts[parts.len() - 1].clone()) }
-    for key in ["user.name", "user.email"] { let set = git(dir, ["config", key.clone()]); if set.status == "Done" { names.push(set.output.clone()) } }
+    for key in ["user.name", "user.email"] { let set = git(dir, ["config", key.clone()]); if set.status == DONE { names.push(set.output.clone()) } }
     let told = telling(all, names)
     if !told.is_empty() && !d.keep { s.problem = "The issue for ${d.to} is for readers who do not know this project, and it names ${std.text.join(told, ", ")}. Leave that out. Only if the person asked for it, add \"keep\":true."; return }
     s.repo = cells[0].clone()

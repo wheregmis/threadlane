@@ -148,7 +148,7 @@ fn export_space(root: str, name: str, file: str) -> str needs { std.sys.Fs, std.
     let args: Vec<str> = ["-czf", file.clone(), "-C", home.clone(), "threadlane.db"]
     for x in ["threadlane.db-wal", "memory"] { if std.sys.Fs.exists("$home/$x") ?? false { args.push(x.clone()) } }
     let made = tar(args)
-    if made.status == "Done" { return "" }
+    if made.status == DONE { return "" }
     std.sys.Fs.remove(file) ?? {}
     "Cannot write $file: ${headline(made.output, 200)}"
 }
@@ -170,7 +170,7 @@ fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.
     if !valid_label(name) { return "Use letters, digits and dashes for the name of a space." }
     if find_space(root, name) is .Some(_) { return "There is already a space $name. Choose another name." }
     let inside = tar(["-tzf", file.clone()])
-    if inside.status != "Done" { return "Cannot read $file." }
+    if inside.status != DONE { return "Cannot read $file." }
     let whole = false
     for line in std.text.lines(inside.output) {
         if !from_export(line) { return "$file is not an exported space." }
@@ -180,7 +180,7 @@ fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.
     let temp = "$root/spaces/.import-${std.sys.Process.pid()}"
     std.sys.Fs.make_dir_all("$root/spaces") ?? return "Cannot make a folder in $root."
     std.sys.Fs.create_dir_mode(temp, 448u32) ?? return "Cannot make a folder in $root."
-    let wrong = if tar(["-xzf", file.clone(), "-C", temp.clone()]).status != "Done" { "Cannot unpack $file." } else if !plain_files(temp) { "$file is not an exported space." }
+    let wrong = if tar(["-xzf", file.clone(), "-C", temp.clone()]).status != DONE { "Cannot unpack $file." } else if !plain_files(temp) { "$file is not an exported space." }
         else { settle_import(temp) catch { e => "The database in $file cannot be used: ${bsqlite.error_text(e)}" } }
     if wrong.is_empty() { std.sys.Fs.rename(temp, space_home(root, name)) ?? { wrong = "Cannot add the space." } }
     if !wrong.is_empty() { std.sys.Fs.remove_tree(temp) ?? {} }
@@ -191,7 +191,7 @@ fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.
 priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    for sql in ["DELETE FROM machines", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = 'Stopped', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
+    for sql in ["DELETE FROM machines", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
     ""
 }
 
@@ -314,9 +314,9 @@ fn space_card(s: State, mut v: ui.View<Msg>) {
             if x.name == s.linking { continue }
             rule(mut v, "rule-${x.name}")
             let far = !x.host.is_empty()
-            if s.space_sure == x.name {
+            if s.view.space_sure == x.name {
                 v.row("sure", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.space_loss.is_empty() { "" } else { " You lose ${s.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
+                    v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.view.space_loss.is_empty() { "" } else { " You lose ${s.view.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
                     // Not where Delete was, so that a double click deletes nothing.
                     button(mut v, "drop", "", if far { "Remove link" } else { "Delete for good" }, .Secondary, .DropSpace(x.name.clone()))
                     button(mut v, "keep", "", if far { "Keep link" } else { "Keep space" }, .Quiet, .AskSpace(""))

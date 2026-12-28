@@ -33,44 +33,44 @@ const REVIEW_BASE: str = "threadlane-review-base"
 /// Get the code of pull request `number` and what it goes into. Empty when that worked.
 priv fn fetch_pull(cwd: str, number: str) -> (str, str) needs { std.sys.Process } {
     let into = gh(cwd, ["pr", "view", number.clone(), "--json", "baseRefName", "--jq", ".baseRefName"])
-    if into.status != "Done" || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
+    if into.status != DONE || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
     let got = git(cwd, ["fetch", "--quiet", "origin", "+refs/pull/$number/head:refs/threadlane/pull/$number", "+refs/heads/${into.output}:refs/remotes/origin/${into.output}"])
-    if got.status != "Done" { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
+    if got.status != DONE { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
     ("", git(cwd, ["rev-parse", "refs/remotes/origin/${into.output}"]).output)
 }
 
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
 fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, tree)
-    if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: "Done", output: move path } }
+    if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: DONE, output: move path } }
     std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
     let name = branch(tree)
     let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
     let _ = git(cwd, ["worktree", "prune"])
-    if known.status != "Done" && base.starts_with("origin/") {
+    if known.status != DONE && base.starts_with("origin/") {
         // Offline, the last known state of the branch is still a good start.
         let _ = git(cwd, ["fetch", "--quiet", "origin", "+refs/heads/${base[7..base.len()]}:refs/remotes/$base"])
     }
     let into = ""
-    if known.status != "Done" && base.starts_with("pull/") {
+    if known.status != DONE && base.starts_with("pull/") {
         let (wrong, found) = fetch_pull(cwd, base[5..base.len()])
         if !wrong.is_empty() { return Reply { status: "Workspace failed", output: move wrong } }
         into = move found
     }
     let start = if base.is_empty() { "HEAD" } else if base.starts_with("pull/") { "refs/threadlane/$base" } else { base.clone() }
-    if known.status != "Done" && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != "Done" {
+    if known.status != DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != DONE {
         return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
     }
-    let made = if known.status == "Done" { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
+    let made = if known.status == DONE { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
         else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), start.clone()]) }
-    if made.status != "Done" { return Reply { status: "Workspace failed", output: made.output.clone() } }
-    if known.status == "Done" || (bases.is_empty() && base.is_empty()) { return Reply { status: "Done", output: move path } }
+    if made.status != DONE { return Reply { status: "Workspace failed", output: made.output.clone() } }
+    if known.status == DONE || (bases.is_empty() && base.is_empty()) { return Reply { status: DONE, output: move path } }
     if into.is_empty() { into = git(path, ["rev-parse", "HEAD"]).output }
     // Start from the work of the tasks this one waited for.
     for other in bases {
         let from = branch(other)
-        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$from"]).status != "Done" { continue }
-        if git(path, ["merge", "--quiet", "--no-edit", "--no-verify", from.clone()]).status == "Done" { continue }
+        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$from"]).status != DONE { continue }
+        if git(path, ["merge", "--quiet", "--no-edit", "--no-verify", from.clone()]).status == DONE { continue }
         let _ = git(cwd, ["worktree", "remove", "--force", "--", path.clone()])
         let _ = git(cwd, ["branch", "-D", "--", name.clone()])
         return Reply { status: "Workspace failed", output: "The tasks this one waits for changed the same lines. Merge their branches yourself, or let one of them wait for the other.\nConflict in $from." }
@@ -79,16 +79,16 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     let head = git(path, ["rev-parse", "HEAD"])
     let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
     if !into.is_empty() { let _ = git(cwd, ["config", "branch.$name.$REVIEW_BASE", into.clone()]) }
-    Reply { status: "Done", output: move path }
+    Reply { status: DONE, output: move path }
 }
 
 /// Commit what the agent left on the task's branches and describe them against the checkouts.
 fn checkpoint(mut reply: Reply, parts: Vec<Part>, prompt: str) needs { std.sys.Process } {
     for p in parts {
         let added = git(p.path, ["add", "-A", "--", ".", ":(exclude,top)$IMAGES_DIR"])
-        let saved = if git(p.path, ["diff", "--cached", "--quiet"]).status == "Done" { move added }
+        let saved = if git(p.path, ["diff", "--cached", "--quiet"]).status == DONE { move added }
             else { git(p.path, ["commit", "--quiet", "--no-verify", "-m", subject(prompt)]) }
-        if saved.status == "Done" { continue }
+        if saved.status == DONE { continue }
         reply.status = "Checkpoint failed"
         reply.output = "The work is uncommitted in ${p.path}.\n${saved.output}\n${reply.output}"
         return
@@ -109,17 +109,17 @@ fn changes_of(parts: Vec<Part>) -> str needs { std.sys.Process } {
     for p in parts {
         let head = git(p.cwd, ["rev-parse", "HEAD"])
         let base = git(p.path, ["config", "--get", "branch.${branch(std.path.file_name(p.path) ?? "")}.threadlane-base"])
-        if base.status != "Done" { base = git(p.path, ["merge-base", "HEAD", head.output]) }
-        if base.status != "Done" { return "${LEFT_OUT}Git cannot tell where this branch began." }
+        if base.status != DONE { base = git(p.path, ["merge-base", "HEAD", head.output]) }
+        if base.status != DONE { return "${LEFT_OUT}Git cannot tell where this branch began." }
         let sum = git(p.path, ["diff", "--shortstat", base.output.clone(), "HEAD"])
-        if sum.status == "Done" && sum.output.is_empty() { continue }
+        if sum.status == DONE && sum.output.is_empty() { continue }
         let under = if p.name.is_empty() { "" } else { "${p.name}/" }
         let args: Vec<str> = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/$under", "--dst-prefix=b/$under", "--patch", base.output, "HEAD"]
         // The summary fits only at the start of the whole text.
         if texts.is_empty() && under.is_empty() { args.insert(8, "--stat") ?? {} }
         let diff = git(p.path, args)
         // Git fails here when the change is larger than Threadlane reads.
-        if diff.status != "Done" { return "$LEFT_OUT${sum.output}" }
+        if diff.status != DONE { return "$LEFT_OUT${sum.output}" }
         texts.push(diff.output.clone())
         count += std.json.decode<u64>(sum.output.split(" ")[0]) ?? 0
         total = sum.output.clone()
@@ -213,7 +213,7 @@ fn publish(home: str, t: Ticket, title: str, text: str, parts: Vec<Part> = []) -
         let base = if p.name.is_empty() { t.base.clone() } else { "" }
         for b in t.also { if b.name == p.name { base = b.base.clone() } }
         let made = publish_one(p, t, base, title, "$text${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")
-        if made.status != "Done" {
+        if made.status != DONE {
             // Those that are open stay known.
             let open = ""
             for url in urls { open = "$open$PULL_LINE$url\n" }
@@ -221,16 +221,16 @@ fn publish(home: str, t: Ticket, title: str, text: str, parts: Vec<Part> = []) -
         }
         urls.push(made.output.clone())
     }
-    Reply { status: "Done", output: std.text.join(urls, "\n") }
+    Reply { status: DONE, output: std.text.join(urls, "\n") }
 }
 
 priv fn publish_one(p: Part, t: Ticket, base: str, title: str, text: str) -> Reply needs { std.sys.Process } {
     let path = p.path.clone()
     let name = branch(t.tree)
     let pushed = git(path, ["push", "--quiet", "origin", "HEAD:refs/heads/$name"])
-    if pushed.status != "Done" { return move pushed }
+    if pushed.status != DONE { return move pushed }
     let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
-    if known.status == "Done" { return move known }
+    if known.status == DONE { return move known }
     let args: Vec<str> = ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(title), "--body", text.clone()]
     if !base.is_empty() && !base.starts_with("pull/") { args.push("--base"); args.push(if base.starts_with("origin/") { base[7..base.len()].clone() } else { base.clone() }) }
     gh(path, args)

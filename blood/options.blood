@@ -64,7 +64,7 @@ fn guest_refuses(s: State, node: str, p: Project, r: Run, only: str) -> str {
     let mine = guest_of(s, node)
     if mine == 0 { return "" }
     if mine != p.id { return "$node is a guest for another project" }
-    if !r.publish && (p.leads.contains(r.task) || p.turns.contains(r.task)) { return "$node is a guest, so it gets tasks but no plans or chats" }
+    if !r.publish && (p.tasks[r.task].kind == GOAL || p.tasks[r.task].kind == CHAT) { return "$node is a guest, so it gets tasks but no plans or chats" }
     if only != node { return "$node is a guest, so it only gets tasks that you send there" }
     ""
 }
@@ -180,7 +180,7 @@ test "choices decide where and how much runs" {
         // Zero keeps those that already wait from starting too.
         assert is_paused(s, "Local") && told_slots("/board/jobs") == 0
         s.projects[0].runs = [Run { task: 0, agent: "Codex", status: "Running", node: "Local", role: "Reviewer" }, Run { task: 0, agent: "Codex", status: "Queued", role: "Reviewer" }]
-        s.projects[0].tasks = ["One"]
+        s.projects[0].tasks = [Task { text: "One" }]
         s.live = [Live { project: 0, index: 0, dir: "/board/jobs/.job-1" }, Live { project: 0, index: 1, dir: "" }]
         assert taken(s, "Local", "") == 1 && taken(s, "", "Reviewer") == 1
         // Only this computer's own check needs an installed CLI, so another machine stands in for it.
@@ -205,9 +205,9 @@ test "choices decide where and how much runs" {
         assert choose(s, 0, 1).reason.contains("only gets tasks that you send") && guests(s) == ["mac"]
         s.projects[0].runs[1].node = "mac"
         assert choose(s, 0, 1).node == "mac"
-        s.projects[0].turns = [0]
+        s.projects[0].tasks[0].kind = CHAT
         assert choose(s, 0, 1).reason.contains("no plans or chats")
-        s.projects[0].turns = []
+        s.projects[0].tasks[0].kind = TASK
         set_option(mut db, "guest:mac", "2")?
         let _ = sync(mut db, mut s)?
         assert choose(s, 0, 1).reason.contains("another project")
