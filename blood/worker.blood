@@ -52,6 +52,8 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
         let deny = denied("\"command(", ")\"")
         for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
     }
+    // Codex offers its checklist only when asked to, since 0.152.
+    if edit && t.agent == CODEX { for a in ["-c", "tools.update_plan.enabled=true"] { std.sys.arg(mut cmd, a) } }
     if edit && t.agent == CODEX && !also.is_empty() { for a in ["-c", "sandbox_workspace_write.writable_roots=${std.json.encode(also)}"] { std.sys.arg(mut cmd, a) } }
     if t.agent == CLAUDE || t.agent == ANTIGRAVITY { for path in also { std.sys.arg(mut cmd, "--add-dir"); std.sys.arg(mut cmd, path) } }
     for a in model_args(t.agent, t.model) { std.sys.arg(mut cmd, a) }
@@ -504,6 +506,7 @@ test "only a ticket with a worktree can edit, and never pushes by itself" {
         let grant = ["workspace-write", "Edit,Write,Bash", "\"*\":\"allow\"", "proceed-in-sandbox"]
         assert edit.contains(grant[a]) && !read.contains(grant[a])
         if a > 0 { assert edit.contains("git push") }
+        if a == CODEX { assert edit.contains("tools.update_plan.enabled=true") }
     }
 }
 
