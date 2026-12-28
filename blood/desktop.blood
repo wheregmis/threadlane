@@ -34,12 +34,13 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         s.notice = "Enter a follow-up before resuming."
         return
     }
+    let text = "${quotes(s)}${s.follow.trim()}"
     if r.request == ASK_REQUEST {
-        if reply_to(mut db, s.projects[i].ids[r.task], r, s.follow)? { s.follow = "" }
+        if reply_to(mut db, s.projects[i].ids[r.task], r, text)? { s.follow = ""; s.review = Review {} }
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
-    if queue(mut db, mut s, i, r.task, run)? { s.follow = "" }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
+    if queue(mut db, mut s, i, r.task, run)? { s.follow = ""; s.review = Review {} }
 }
 
 fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -370,7 +371,7 @@ test "the window queues work, keeps one chat session and orders tasks" {
         assert s.projects[0].runs.len() == 1 && !s.notice.is_empty()
         act(mut db, mut s, .After(0))?
         assert unmet(s.projects[0], 1).is_empty()
-        settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "+x" })?
+        settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Publish(0))?
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
@@ -386,6 +387,15 @@ test "the window queues work, keeps one chat session and orders tasks" {
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Submit)?
         assert s.projects[0].turns.len() == 1 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
+        // Lines marked in the review go in front of the reply.
+        settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?
+        let _ = sync(mut db, mut s)?
+        on(mut s, .Task(1), mut cmds)
+        on(mut s, .Review(0, 0), mut cmds)
+        on(mut s, .Mark(1, false), mut cmds)
+        on(mut s, .Follow("Why?"), mut cmds)
+        act(mut db, mut s, .Resume(0))?
+        assert s.projects[0].runs[4].prompt == "x, line 1:\n> +x\n\nWhy?" && s.follow.is_empty() && !s.review.open
         // Another folder is its own project, and opening it twice does not add it twice.
         for path in ["/code/missing", "/code/next", "/code/", "/code/next/"] {
             on(mut s, .AddFolder, mut cmds)

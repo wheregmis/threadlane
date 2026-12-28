@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -56,6 +56,7 @@ struct State {
     catalog: Vec<Vec<Model>> = []
     picks: Vec<str> = ["", "", "", ""]
     menu: Menu = Menu {}
+    review: Review = Review {}
     // Agents with a role, the one picked for the next run, and the one being written.
     team: Vec<Member> = []
     rules: Vec<Grant> = []
@@ -85,6 +86,7 @@ fn navigate(mut s: State, page: u64) {
     s.notice = ""
     s.follow = ""
     s.menu = Menu {}
+    s.review = Review {}
 }
 
 fn select_project(mut s: State, index: u64) {
@@ -140,6 +142,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.menu.at = 0
             s.menu.top = 0.0
         }
+        .Review(run, file) => open_review(mut s, run, file)
+        .CloseReview => s.review.open = false
+        .Mark(row, extend) => mark_row(mut s, row, extend)
+        .Unmark => s.review.marked = []
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }
             navigate(mut s, 2)

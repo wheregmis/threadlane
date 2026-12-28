@@ -69,6 +69,16 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut rich, .Task(0), mut cmds)
         shot(rich, dir, "rich", 1240.0, 760.0)
         shot(rich, dir, "rich-small", 860.0, 560.0)
+        rich.projects[0].runs[1].changes = "${rich.projects[0].runs[1].changes}\ndiff --git a/src/audit/export.test.ts b/src/audit/export.test.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/audit/export.test.ts\n@@ -0,0 +1,2 @@\n+test('an empty log has only the header', async () => {})\n+\ndiff --git a/src/components/audit/ExportButtonWithALongName.tsx b/src/components/audit/ExportButtonWithALongName.tsx\n--- a/x\n+++ b/x\n@@ -3 +3 @@\n-old\n+new"
+        shot(rich, dir, "files", 1240.0, 760.0)
+        on(mut rich, .Review(1, 0), mut cmds)
+        on(mut rich, .Mark(3, false), mut cmds)
+        on(mut rich, .Mark(5, true), mut cmds)
+        shot(rich, dir, "review", 1240.0, 760.0)
+        shot(rich, dir, "review-small", 860.0, 560.0)
+        on(mut rich, .Review(1, 1), mut cmds)
+        on(mut rich, .Unmark, mut cmds)
+        shot(rich, dir, "review-long", 1240.0, 760.0)
         navigate(mut rich, 1)
         shot(rich, dir, "rich-chat", 1240.0, 760.0)
         for i in 0..PAGES.len() {

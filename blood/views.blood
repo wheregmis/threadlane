@@ -186,6 +186,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     let running = active(s, k)
     let lead = p.leads.contains(k)
     let task = p.tasks[k]
+    let reviewing = s.review.open && s.review.run < p.runs.len() && p.runs[s.review.run].task == k && !p.runs[s.review.run].changes.is_empty()
     v.row("task", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
@@ -204,6 +205,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             for j in 0..p.runs.len() { if p.runs[j].task == k && !p.runs[j].session.is_empty() { last = .Some(j) } }
             let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
             if (!running || asked) && last is .Some(j) {
+                quoted_chip(s, mut v)
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
@@ -212,6 +214,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                     button(mut v, "send", "arrow.up", if asked { "Answer" } else { "Resume" }, .Primary, .Resume(j))
                 }
             }
+            if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
                 if k < p.ids.len() && pull_of(s, p.ids[k]) is .Some(x) { pull_card(s, x, "", mut v) }
                 if name != task.trim() { prose(mut v, "brief", task, text_room(mut v, 0.0, 260.0)) }
@@ -229,6 +232,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
             }
         }
+        // Reading changes takes the room of the choices for the next run.
+        if reviewing { return }
         let side = framed(mut v, 14.0)
         v.col("options", ui.Box { w: .Fixed(236.0), h: .Fill, gap: 16.0, style: side }) { mut v =>
             // The choices scroll, so the button below them is always in reach.
@@ -572,51 +577,6 @@ fn history(p: Project, mut v: ui.View<Msg>) {
                 v.text_box("task", name, .Fill, .Hug, ink)
                 v.text("details", worker(run), small)
                 v.row("slot", ui.Box { w: .Fixed(130.0) }) { mut v => chip(mut v, "state", run.status) }
-            }
-        }
-    }
-}
-
-fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
-    let rows = std.text.lines(run.changes)
-    let added = 0u64
-    let removed = 0u64
-    for row in rows {
-        if row.starts_with("+") && !row.starts_with("+++") { added += 1 }
-        if row.starts_with("-") && !row.starts_with("---") { removed += 1 }
-    }
-    let well = v.style(ui.Style { bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 8.0, clip_children: true })
-    v.col("changes", ui.Box { style: well }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
-            icon(mut v, "icon", "arrow.triangle.branch", 12.0, MUTED)
-            let name = face(mut v, 12.0, ui.FACE_MONO, INK)
-            let plus = face(mut v, 12.0, ui.FACE_MEDIUM, GREEN)
-            let minus = face(mut v, 12.0, ui.FACE_MEDIUM, RED)
-            v.text("branch", branch(run.tree), name)
-            v.text("added", "+$added", plus)
-            v.text("removed", "−$removed", minus)
-            push(mut v)
-            if idle { button(mut v, "publish", "arrow.triangle.pull", "Open draft pull request", .Secondary, .Publish(j)) }
-        }
-        rule(mut v, "rule")
-        v.col("diff", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
-            let shown = if rows.len() > 150 { 150u64 } else { rows.len() }
-            for n in 0..shown {
-                let row = rows[n]
-                if row.starts_with("index ") || row.starts_with("--- ") || row.starts_with("+++ ") { continue }
-                let (ink, fill) = if row.starts_with("diff --git") { (INK, rgb(CARD)) }
-                    else if row.starts_with("+") { (0xbbf7d0u32, wash(BG, GREEN, 0.12)) }
-                    else if row.starts_with("-") { (0xfecacau32, wash(BG, RED, 0.12)) }
-                    else { (FAINT, ui.Color.clear()) }
-                let st = v.style(ui.Style { bg: .Some(fill), pad: ui.Insets.xy(12.0, 1.0) })
-                v.row("diff$n", ui.Box { style: st }) { mut v =>
-                    let mono = face(mut v, 12.0, ui.FACE_MONO, ink)
-                    para(mut v, "text", if row.is_empty() { " " } else { row.clone() }, mono)
-                }
-            }
-            if shown < rows.len() {
-                let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(MUTED)), pad: ui.Insets.xy(12.0, 6.0) })
-                para(mut v, "more", "${rows.len() - shown} more lines in ~/.threadlane-worktrees/${run.tree} on ${run.node}", quiet)
             }
         }
     }
