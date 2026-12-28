@@ -1,0 +1,143 @@
+namespace threadlane
+
+// Two requests that put something on GitHub which the task's branch does not hold: an image on a pull request, and an
+// issue in a repository that is not this project's. The person sees each one and decides.
+
+// Agents save images here. Nothing in it is committed.
+const IMAGES_DIR: str = ".threadlane-images"
+const IMAGE_LIMIT: u64 = 10485760
+
+/// "owner/name" on GitHub.
+fn outside_repo(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len() != 2 || name.len() > 140 { return false }
+    for p in parts {
+        if p.is_empty() || p.starts_with("-") || p == "." || p == ".." { return false }
+        for c in p.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') { return false } }
+    }
+    true
+}
+
+/// The image that a request names, or nothing. A link in the folder must not lead to another file of the person.
+priv fn read_image(tree: str, file: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if !safe_path(file) || !file.starts_with("$IMAGES_DIR/") { return .None }
+    let real = std.sys.Fs.resolve("$tree/$file") ?? return .None
+    if !real.starts_with("${std.sys.Fs.resolve(tree) ?? return .None}/$IMAGES_DIR/") { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(real, IMAGE_LIMIT) ?? return .None
+    if picture_kind(raw.view_of()).is_empty() { return .None }
+    .Some(move raw)
+}
+
+fn see_image(tree: str, d: Deed, mut s: Seen) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(raw) = read_image(tree, d.file) else { s.problem = "${d.file} is not a PNG, JPEG, GIF or WebP image of up to 10 MB under $IMAGES_DIR/ in the task's folder."; return }
+    // The name GitHub gives to exactly these bytes.
+    let sum = git(tree, ["hash-object", "--no-filters", "--", d.file.clone()])
+    if sum.status != DONE { s.problem = "Cannot read ${d.file}."; return }
+    s.sha = sum.output.clone()
+    s.about = "${if s.about.is_empty() { "" } else { "${s.about}, " }}from $tree/${d.file}, ${raw.len() / 1024 + 1} KB. It stays on a branch of its own, ${image_branch(s.sha)}, for everyone who can read the repository"
+}
+
+priv fn image_branch(sha: str) -> str { "threadlane-assets/${sha[0..if sha.len() < 12 { sha.len() } else { 12 }]}" }
+
+/// Put the image on its own branch and show it in a comment on pull request `number`.
+fn post_image(tree: str, repo: str, d: Deed, sha: str, number: u64) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let gone = Reply { status: DEED_FAILED, output: "${d.file} changed after you were asked, so it was not sent." }
+    let .Some(raw) = read_image(tree, d.file) else { return move gone }
+    let tmp = std.test.TempDir.new_in("$tree/$IMAGES_DIR", "send-") ?? return Reply { status: DEED_FAILED, output: "Cannot write to $tree." }
+    defer tmp.close() ?? {}
+    let body = "${tmp.path()}/body"
+    if !save_projects(body, "{\"encoding\":\"base64\",\"content\":\"${std.enc.base64_str(raw.view_of(), .Standard)}\"}") { return Reply { status: DEED_FAILED, output: "Cannot write to $tree." } }
+    let at = "repos/$repo"
+    let blob = gh(tree, ["api", "$at/git/blobs", "--input", body.clone(), "--jq", ".sha"])
+    if blob.status != DONE { return move blob }
+    // Nothing shows it yet, and GitHub drops what nothing refers to.
+    if blob.output != sha { return move gone }
+    let name = "image.${picture_kind(raw.view_of())}"
+    if !save_projects(body, "{\"tree\":[{\"path\":\"$name\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"$sha\"}]}") { return Reply { status: DEED_FAILED, output: "Cannot write to $tree." } }
+    let dir = gh(tree, ["api", "$at/git/trees", "--input", body.clone(), "--jq", ".sha"])
+    if dir.status != DONE { return move dir }
+    let commit = gh(tree, ["api", "$at/git/commits", "-f", "message=Image for #$number", "-f", "tree=${dir.output}", "--jq", ".sha"])
+    if commit.status != DONE { return move commit }
+    let made = gh(tree, ["api", "$at/git/refs", "-f", "ref=refs/heads/${image_branch(sha)}", "-f", "sha=${commit.output}", "--jq", ".ref"])
+    // The same image was sent before. Its branch keeps it.
+    if made.status != DONE {
+        let old = gh(tree, ["api", "$at/git/ref/heads/${image_branch(sha)}", "--jq", ".object.sha"])
+        if old.status != DONE { return move made }
+        commit = move old
+    }
+    let home = gh(tree, ["api", at.clone(), "--jq", ".html_url"])
+    if home.status != DONE { return move home }
+    let words = headline(d.text.replace("[", "(").replace("]", ")"), 200)
+    gh(tree, ["api", "$at/issues/$number/comments", "-f", "body=![${if words.is_empty() { "Screenshot" } else { words }}](${home.output}/blob/${commit.output}/$name?raw=true)", "--jq", ".html_url"])
+}
+
+/// The number at the end of a pull request's address.
+fn pull_number(url: str) -> u64 {
+    let parts = url.trim().split("/")
+    std.json.decode<u64>(parts[parts.len() - 1]) ?? 0
+}
+
+priv fn in_word(b: u8) -> bool { b >= 48 && b <= 57 || b >= 97 && b <= 122 || b == 95 }
+
+/// What in a text gives this project away, each once. `names` are the project's own.
+priv fn telling(text: str, names: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    let low = text.lower()
+    for name in names {
+        let want = name.trim().lower()
+        if want.len() < 3 || found.contains(name) { continue }
+        let from = 0u64
+        while from + want.len() <= low.len() {
+            let at = from + (low[from..low.len()].find(want) ?? break)
+            let end = at + want.len()
+            if (at == 0 || !in_word(low.byte(at - 1))) && (end == low.len() || !in_word(low.byte(end))) { found.push(name.trim()); break }
+            from = end
+        }
+    }
+    for i in 0..low.len() {
+        if low[i..low.len()].starts_with("t-") && (i == 0 || !in_word(low.byte(i - 1)) && low.byte(i - 1) != 45) && i + 2 < low.len() && low.byte(i + 2) >= 48 && low.byte(i + 2) <= 57 { found.push("a task number such as T-${low[i + 2..i + 3]}"); break }
+    }
+    move found
+}
+
+/// Whether a text holds what looks like a key or a password.
+priv fn has_key(text: str) -> bool {
+    for mark in ["-----BEGIN ", "ghp_", "gho_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "AKIA", "xoxb-", "xoxp-", "glpat-", "AIza"] { if text.contains(mark) { return true } }
+    false
+}
+
+/// Look at a repository outside the project, and at what an issue there would tell its readers.
+fn see_report(dir: str, own: Vec<str>, d: Deed, mut s: Seen) needs { std.sys.Process, std.sys.Env } {
+    for name in own { if name.lower() == d.to.lower() { s.problem = "${d.to} belongs to this project. Use the issue act for it."; return } }
+    let r = gh(dir, ["api", "repos/${d.to}", "--jq", "[.full_name, (.private | tostring), (.has_issues | tostring), (.archived | tostring)] | join(\" \")"])
+    if r.status != DONE { s.problem = "Cannot find ${d.to}: ${gh_reason(r.output)}"; return }
+    let cells = r.output.split(" ")
+    if cells.len() != 4 || cells[2] != "true" || cells[3] == "true" { s.problem = "${d.to} takes no issues."; return }
+    let all = "${d.title}\n${d.text}"
+    if has_key(all) { s.problem = "The issue for ${d.to} holds what looks like a key or a password. Take it out."; return }
+    let names: Vec<str> = [std.path.file_name(dir) ?? "", std.os.env("HOME") ?? "", std.os.env("USER") ?? "", branch("")]
+    for name in own { names.push(name.clone()); let parts = name.split("/"); names.push(parts[parts.len() - 1].clone()) }
+    for key in ["user.name", "user.email"] { let set = git(dir, ["config", key.clone()]); if set.status == DONE { names.push(set.output.clone()) } }
+    let told = telling(all, names)
+    if !told.is_empty() && !d.keep { s.problem = "The issue for ${d.to} is for readers who do not know this project, and it names ${std.text.join(told, ", ")}. Leave that out. Only if the person asked for it, add \"keep\":true."; return }
+    s.repo = cells[0].clone()
+    s.about = "${if cells[1] == "true" { "a private repository" } else { "a public repository" }} outside this project${if told.is_empty() { "" } else { ". The text names ${std.text.join(told, ", ")}" }}"
+}
+
+test "an issue elsewhere gives nothing away, and only a request's own image is sent" {
+    for good in ["tokio-rs/tokio", "a/b.js", "A_1/x-y"] { assert outside_repo(good) }
+    for bad in ["", "tokio", "a/b/c", "-a/b", "a/..", "a/b?x", "a b/c", "https://github.com/a/b"] { assert !outside_repo(bad) }
+    let names: Vec<str> = ["shop", "me/shop", "/Users/me", "me@example.com", "ab"]
+    assert telling("The parser fails on empty input. See ab and workshops, RFC-T-1x", names).is_empty()
+    assert std.text.join(telling("In Shop, /Users/me/x fails.\nFrom T-12", names), "|") == "shop|/Users/me|a task number such as T-1"
+    assert has_key("token ghp_abc") && !has_key("Use a token")
+    assert pull_number("https://github.com/a/b/pull/12") == 12 && pull_number("nothing") == 0
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tree/$IMAGES_DIR") ?? { assert false }
+        let raw: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3, 255]
+        for file in ["/tree/$IMAGES_DIR/a.png", "/tree/b.png"] { std.sys.Fs.write_atomic(file, raw) ?? { assert false } }
+        assert save_projects("/tree/$IMAGES_DIR/c.png", "The person's own words")
+        assert read_image("/tree", "$IMAGES_DIR/a.png") is .Some(_)
+        for bad in ["b.png", "$IMAGES_DIR/../b.png", "$IMAGES_DIR/c.png", "$IMAGES_DIR/none.png"] { assert read_image("/tree", bad) is .None }
+    }
+}

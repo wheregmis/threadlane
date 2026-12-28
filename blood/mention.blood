@@ -1,0 +1,141 @@
+namespace threadlane
+
+/// The word after an "@", or after a "/" that starts the text, while it is typed: in which box, where it starts and ends, and the highlighted row.
+@derive(std.Json) struct Mention { box: u8 = 0, saved: bool = false, start: u64 = 0, end: u64 = 0, word: str = "", at: u64 = 0 }
+
+const CHAT_BOX: u8 = 1
+const TASK_BOX: u8 = 2
+const REPLY_BOX: u8 = 3
+const MENTION_ROWS: u64 = 6
+
+/// What a row puts in: a task's tag, "@" and the agent to pick, or "/" and the saved message.
+struct Named { value: str, label: str, detail: str }
+
+/// Finds the mention a change of text leaves open. What was typed ends where the old and new text agree again.
+fn seek_mention(box: u8, old: str, now: str) -> Mention {
+    let a = std.bytes.of_str(old).view_of()
+    let b = std.bytes.of_str(now).view_of()
+    let same = 0u64
+    while same < a.len() && same < b.len() && a[a.len() - 1 - same] == b[b.len() - 1 - same] { same += 1 }
+    let front = 0u64
+    while front < a.len() && front < b.len() && a[front] == b[front] { front += 1 }
+    // Repeated letters fit in more than one place. The last one is where a person types.
+    let short = if a.len() < b.len() { a.len() } else { b.len() }
+    let end = if front + same >= short { front + b.len() - short } else { b.len() - same }
+    let start = end
+    while start > 0 && b[start - 1] > 32 { start -= 1 }
+    if start == end || (b[start] != 64 && !(b[start] == 47 && start == 0)) { return Mention {} }
+    let word = std.bytes.to_str(b[start + 1..end]) ?? return Mention {}
+    Mention { box, saved: b[start] == 47, start, end, word: word.lower() }
+}
+
+/// The tasks and agents that fit the word, newest tasks first. A reply goes to its own agent, so it offers only tasks.
+fn named(s: State) -> Vec<Named> {
+    let p = s.projects[s.project]
+    let word = s.view.mention.word
+    let tasks: Vec<Named> = []
+    let agents: Vec<Named> = []
+    if s.view.mention.saved {
+        for name in saved_names(s) { if name.contains(word) && tasks.len() < MENTION_ROWS { tasks.push(Named { value: "/$name", label: "/$name", detail: headline(saved_text(s, name), 40) }) } }
+        return move tasks
+    }
+    for m in 0..p.tasks.len() {
+        let k = p.tasks.len() - 1 - m
+        if away(p, k) > 0 || p.tasks[k].kind == CHAT || tasks.len() == MENTION_ROWS { continue }
+        let own = s.view.mention.box == REPLY_BOX && s.task == .Some(k)
+        if !own && "${tag(p, k)} ${headline(p.tasks[k].text, 200)}".lower().contains(word) { tasks.push(Named { value: tag(p, k), label: headline(p.tasks[k].text, 40), detail: "${tag(p, k)} · ${state(p, k)}" }) }
+    }
+    if s.view.mention.box != REPLY_BOX {
+        for m in s.team { if m.name.lower().contains(word) { agents.push(Named { value: "@${m.name}", label: m.name.clone(), detail: m.agent.clone() }) } }
+        for a in AGENTS { if a.lower().contains(word) { agents.push(Named { value: "@$a", label: a.clone(), detail: "Agent" }) } }
+    }
+    // Neither kind crowds out the other.
+    let half = MENTION_ROWS / 2
+    let more = if agents.len() < half { MENTION_ROWS - agents.len() } else { half }
+    let out: Vec<Named> = []
+    for t in tasks { if out.len() < more { out.push(Named { value: t.value.clone(), label: t.label.clone(), detail: t.detail.clone() }) } }
+    for a in agents { if out.len() < MENTION_ROWS { out.push(Named { value: a.value.clone(), label: a.label.clone(), detail: a.detail.clone() }) } }
+    move out
+}
+
+fn step_mention(mut s: State, by: i64) {
+    let count = named(s).len().to_i64()
+    if count > 0 { s.view.mention.at = ((s.view.mention.at.to_i64() + by + count) % count).to_u64() }
+}
+
+/// Puts the picked task in place of the word. Picking an agent instead makes it the one who gets this text.
+fn pick_mention(mut s: State, value: str) {
+    let i = s.project
+    let m = s.view.mention.clone()
+    s.view.mention = Mention {}
+    let old = match m.box { CHAT_BOX => s.projects[i].draft.clone(), TASK_BOX => s.projects[i].task_draft.clone(), _ => s.view.follow.clone() }
+    if m.box == 0 || m.end > old.len() || m.start > m.end { return }
+    let agent = value.starts_with("@")
+    let put = if m.saved { saved_text(s, value[1..].clone()) } else { value }
+    let after = if agent || m.saved || old[m.end..].starts_with(" ") { "" } else { " " }
+    let text = "${old[..m.start]}${if agent { "" } else { put }}$after${old[m.end..]}"
+    if agent { pick_agent(mut s, "${value[1..]}") }
+    match m.box { CHAT_BOX => s.projects[i].draft = move text, TASK_BOX => s.projects[i].task_draft = move text, _ => s.view.follow = move text }
+}
+
+/// A text box in which "@" offers tasks and agents. Enter sends `enter` unless a row is highlighted.
+fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str, move enter: Msg, send: |move str| -> Msg) {
+    v.stack(key, ui.Box { h: .Fixed(34.0) }) { mut v =>
+        let field = v.scope_id().child("text")
+        let rows = if s.view.mention.box == box { named(s) } else { [] }
+        entry(mut v, "text", hint, value, send)
+        if !rows.is_empty() {
+            v.on_key(.Down, ui.Mods {}, .MentionStep(1))
+            v.on_key(.Up, ui.Mods {}, .MentionStep(-1))
+            v.on_key(.Escape, ui.Mods {}, .MentionShut)
+            let at = if s.view.mention.at < rows.len() { s.view.mention.at } else { 0 }
+            v.on_key(.Enter, ui.Mods {}, .MentionPick(rows[at].value.clone(), field.bits))
+            v.on_key(.Tab, ui.Mods {}, .MentionPick(rows[at].value.clone(), field.bits))
+        }
+        v.on_key(.Enter, ui.Mods {}, move enter)
+        // The box itself pastes text.
+        if box != TASK_BOX { v.on_key(.Char { ch: 118 }, ui.Mods { cmd: true }, .PastePic) }
+        if rows.is_empty() { return }
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: true, bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 10.0
+            pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
+        })
+        // The message box of Chat stands at the bottom of the window, so its list opens above it.
+        let up = box == CHAT_BOX
+        v.col("list", ui.Box { w: .Fixed(0.0), h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 38.0 } } }) { mut v =>
+            v.col("rows", ui.Box { w: .Fixed(440.0), h: .Fixed(rows.len().to_f32() * ROW + 10.0), style: st }) { mut v =>
+                for n in 0..rows.len() {
+                    let lit = n == s.view.mention.at || (n == 0 && s.view.mention.at >= rows.len())
+                    let look = ui.Style { bg: .Some(if lit { rgb(v, EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, EDGE)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
+                    press(mut v, "row$n", "${rows[n].label}, ${rows[n].detail}", if lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 9.0 }, look, .MentionPick(rows[n].value.clone(), field.bits)) { mut v =>
+                        icon(mut v, "icon", if s.view.mention.saved { "text.quote" } else if rows[n].value.starts_with("@") { "sparkle" } else { "checklist" }, 11.0, MUTED)
+                        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+                        let quiet = meta(mut v)
+                        v.text("label", rows[n].label, ink)
+                        push(mut v)
+                        v.text("detail", rows[n].detail, quiet)
+                    }
+                }
+            }
+            if up { v.spacer("above", .Fixed(1.0), .Fixed(30.0)) }
+        }
+    }
+}
+
+test "a mention is found where the text changed and replaced by what was picked" {
+    let m = seek_mention(TASK_BOX, "Fix like @ex please", "Fix like @exp please")
+    assert m.box == TASK_BOX && m.start == 9 && m.end == 13 && m.word == "exp"
+    assert seek_mention(TASK_BOX, "a@", "a@b").box == 0 && seek_mention(TASK_BOX, "@a", "@a ").box == 0
+    assert seek_mention(TASK_BOX, "@o", "@oo").word == "oo" && seek_mention(TASK_BOX, "é @", "é @é").word == "é"
+    let s = State { view: View { page: .Chat }, team: [Member { name: "Reviewer", agent: "Claude" }] }
+    s.projects[0].tasks = [Task { id: 4, text: "Fix export" }, Task { id: 9, text: "Test it" }]
+    s.projects[0].draft = "Fix like @exp please"
+    s.view.mention = seek_mention(CHAT_BOX, "Fix like @ex please", "Fix like @exp please")
+    assert named(s).len() == 1
+    pick_mention(mut s, "T-4")
+    assert s.projects[0].draft == "Fix like T-4 please" && s.view.mention.box == 0
+    s.projects[0].draft = "@rev"
+    s.view.mention = seek_mention(CHAT_BOX, "@re", "@rev")
+    pick_mention(mut s, named(s)[0].value)
+    assert s.view.role == "Reviewer" && s.projects[0].draft.is_empty()
+}

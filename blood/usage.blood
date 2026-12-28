@@ -1,0 +1,335 @@
+namespace threadlane
+
+// What runs cost. Each CLI reports it at the end of a turn, in its own way.
+@derive(std.Json, Copy) struct Used {
+    // Tokens read and written. `cached` is the part of `input` that was cheaper because the CLI sent it before.
+    input: u64 = 0
+    output: u64 = 0
+    cached: u64 = 0
+    // Millionths of a dollar. Codex and Antigravity do not say.
+    cost: u64 = 0
+}
+
+/// What a run used, and the last report as it came, because some reports count the whole session.
+@derive(std.Json, Copy) struct Spent { sum: Used = Used {}, raw: Used = Used {} }
+
+/// How much of a plan's limit is used, such as Claude's five hours.
+@derive(std.Json) struct Window { name: str = "", percent: u64 = 0, resets: i64 = 0 }
+@derive(std.Json) struct Limits { at: i64 = 0, windows: Vec<Window> = [] }
+
+const PERIODS: [str; 3] = ["7 days", "30 days", "All time"]
+const PERIOD_DAYS: [i64; 3] = [7, 30, 0]
+
+fn dollars(value: f64) -> u64 { if value > 0.0 && value < 1000000.0 { (value * 1000000.0 + 0.5).to_u64() } else { 0 } }
+
+/// Take what one line of a CLI's output says about usage.
+fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
+    if agent == CODEX && kind == "turn.completed" {
+        let u = row.field("usage") ?? return
+        reply.used = Used { input: u.u64_or("input_tokens", 0) ?? 0, output: u.u64_or("output_tokens", 0) ?? 0, cached: u.u64_or("cached_input_tokens", 0) ?? 0 }
+    }
+    if agent == CLAUDE && kind == "result" {
+        reply.used.cost = dollars(row.f64_or("total_cost_usd", 0.0) ?? 0.0)
+        let u = row.field("usage") ?? return
+        let cached = u.u64_or("cache_read_input_tokens", 0) ?? 0
+        reply.used.input = (u.u64_or("input_tokens", 0) ?? 0) + (u.u64_or("cache_creation_input_tokens", 0) ?? 0) + cached
+        reply.used.output = u.u64_or("output_tokens", 0) ?? 0
+        reply.used.cached = cached
+    }
+    if agent == CLAUDE && kind == "rate_limit_event" {
+        let info = row.field("rate_limit_info") ?? return
+        let all = info.field("unifiedWindows") ?? return
+        let found: Vec<Window> = []
+        for (key, name) in [("five_hour", "5 hours"), ("seven_day", "Week")] {
+            let w = all.field(key) ?? continue
+            found.push(Window { name: name.clone(), percent: percent((w.f64_or("utilization", 0.0) ?? 0.0) * 100.0), resets: (w.u64_or("resetsAt", 0) ?? 0).to_i64() })
+        }
+        reply.windows = move found
+    }
+    if agent == OPENCODE && kind == "step_finish" {
+        let part = row.field("part") ?? return
+        reply.used.cost += dollars(part.f64_or("cost", 0.0) ?? 0.0)
+        let t = part.field("tokens") ?? return
+        let cached = 0u64
+        let written = 0u64
+        if (try t.field("cache")) is .Ok(c) { cached = c.u64_or("read", 0) ?? 0; written = c.u64_or("write", 0) ?? 0 }
+        reply.used.input += (t.u64_or("input", 0) ?? 0) + cached + written
+        reply.used.output += (t.u64_or("output", 0) ?? 0) + (t.u64_or("reasoning", 0) ?? 0)
+        reply.used.cached += cached
+    }
+    if agent == ANTIGRAVITY && kind == "result" {
+        let result = row.field("result") ?? return
+        let u = result.field("usage") ?? return
+        reply.used = Used { input: u.u64_or("input_tokens", 0) ?? 0, output: u.u64_or("output_tokens", 0) ?? 0, cached: u.u64_or("cache_read_tokens", 0) ?? 0 }
+    }
+}
+
+priv fn percent(value: f64) -> u64 { if value <= 0.0 { 0 } else if value >= 100.0 { 100 } else { (value + 0.5).to_u64() } }
+
+/// The rise since the last report, or all of it when the count started again.
+priv fn rise(now: u64, before: u64) -> u64 { if before <= now { now - before } else { now } }
+
+/// What one turn used. Codex counts the tokens of the whole session, and Claude its cost.
+fn turn_use(agent: u64, now: Used, before: Used) -> Used {
+    if agent == CODEX { return Used { input: rise(now.input, before.input), output: rise(now.output, before.output), cached: rise(now.cached, before.cached) } }
+    if agent == CLAUDE { return Used { cost: rise(now.cost, before.cost), ..now } }
+    now
+}
+
+fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.output + b.output, cached: a.cached + b.cached, cost: a.cost + b.cost } }
+
+/// Add a turn to its run. A run has more than one when it was tried again or asked something.
+fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let agent = agent_index(r.agent)
+    if !reply.windows.is_empty() && r.node == "Local" { let _ = save_projects("$home/plan-$agent.json", std.json.encode(Limits { at: unix_now(), windows: reply.windows.clone() })) }
+    let now = reply.used
+    let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
+    if now.input + now.output + now.cost > 0 {
+        let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+        let last = Spent {}
+        if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
+        spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
+    }
+    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+}
+
+fn token_words(n: u64) -> str {
+    if n >= 10000000 { return "${n / 1000000}M" }
+    if n >= 1000000 { return "${n / 1000000}.${n % 1000000 / 100000}M" }
+    if n >= 1000 { "${n / 1000}k" } else { "$n" }
+}
+
+fn money_words(micros: u64) -> str {
+    let cents = (micros + 5000) / 10000
+    if micros > 0 && cents == 0 { return "under $$0.01" }
+    "$$${cents / 100}.${two((cents % 100).to_i64())}"
+}
+
+/// Such as `1.2M tokens, $0.40`, or empty when the CLI did not say.
+fn use_words(u: Used) -> str {
+    let tokens = if u.input + u.output > 0 { "${token_words(u.input + u.output)} tokens" } else { "" }
+    if u.cost == 0 { return move tokens }
+    if tokens.is_empty() { money_words(u.cost) } else { "$tokens, ${money_words(u.cost)}" }
+}
+
+struct Group { name: str, runs: u64 = 0, used: Used = Used {}, project: u64 = 0, task: u64 = 0 }
+
+/// Runs since a time, added up by agent (0), project (1) or task (2), with the most expensive first.
+fn group_use(s: State, by: u64, since: i64) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for i in 0..s.projects.len() {
+        let p = s.projects[i]
+        for r in p.runs {
+            if r.used.input + r.used.output + r.used.cost == 0 || r.at.to_i64() < since || r.task >= p.tasks.len() { continue }
+            let name = match by { 0 => agent_words(run_name(r), r.model), 1 => project_name(p), _ => "${called(p, r.task)} ${headline(topic(p, r.task), 70)}" }
+            let hit = false
+            for g in mut out {
+                if g.name != name || (by > 0 && g.project != i) || (by == 2 && g.task != r.task) { continue }
+                hit = true
+                g.runs += 1
+                g.used = both(g.used, r.used)
+            }
+            if !hit { out.push(Group { name: move name, runs: 1, used: r.used, project: i, task: r.task }) }
+        }
+    }
+    // Not every CLI gives a price, so tokens decide.
+    out.sort_by_key(|g| 0xFFFFFFFFFFFF - g.used.input - g.used.output)
+    move out
+}
+
+fn total_use(groups: Vec<Group>) -> Used {
+    let sum = Used {}
+    for g in groups { sum = both(sum, g.used) }
+    sum
+}
+
+fn use_since(period: u64) -> i64 needs { std.sys.Clock } {
+    let days = PERIOD_DAYS[if period < PERIODS.len() { period } else { 0 }]
+    if days == 0 { 0 } else { unix_now() - days * 86400 }
+}
+
+fn show_usage(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.view.use_now = unix_now()
+    s.view.use_from = use_since(s.view.period)
+    s.view.limits = stored_limits(s.home)
+}
+
+fn group_line(g: Group) -> str {
+    let words = use_words(g.used)
+    "$words, ${g.runs} run${if g.runs == 1 { "" } else { "s" }}"
+}
+
+/// The limits each CLI last reported. Codex answers when asked, Claude says it with every run.
+fn stored_limits(home: str) -> Vec<Limits> needs { std.sys.Fs } {
+    let all: Vec<Limits> = []
+    for a in 0..AGENTS.len() { all.push(std.json.decode<Limits>(std.sys.Fs.read_text("$home/plan-$a.json") ?? "{}") ?? Limits {}) }
+    move all
+}
+
+fn read_codex_limits(raw: str) -> Vec<Window> {
+    let out: Vec<Window> = []
+    let bytes = std.bytes.of_str(raw)
+    let result = std.json.Cursor.new(bytes.view_of()).field("result") ?? return move out
+    let limits = result.field("rateLimits") ?? return move out
+    for key in ["primary", "secondary"] {
+        let w = limits.field(key) ?? continue
+        let minutes = w.u64_or("windowDurationMins", 0) ?? continue
+        if minutes == 0 { continue }
+        let name = if minutes == 10080 { "Week" } else if minutes % 1440 == 0 { "${minutes / 1440} days" } else { "${minutes / 60} hours" }
+        out.push(Window { name: move name, percent: percent(w.f64_or("usedPercent", 0.0) ?? 0.0), resets: (w.u64_or("resetsAt", 0) ?? 0).to_i64() })
+    }
+    move out
+}
+
+/// Ask Codex for its limits, with its own login. A process of its own, because it goes over the network.
+fn save_limits() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let raw = converse(["codex", "app-server"], "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"threadlane\",\"version\":\"$VERSION\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n", "\"id\":2,")
+    let windows = read_codex_limits(raw)
+    if windows.is_empty() { return 1u8 }
+    if save_projects("$home/plan-0.json", std.json.encode(Limits { at: unix_now(), windows })) { 0u8 } else { 2u8 }
+}
+
+/// What the terminal prints.
+fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let lines: Vec<str> = []
+    let limits = stored_limits(s.home)
+    for a in 0..limits.len() {
+        for w in limits[a].windows { if w.resets > unix_now() { lines.push("${AGENTS[a]}, ${w.name.lower()}: ${w.percent}% used, resets ${day_label(w.resets)}") } }
+    }
+    if !lines.is_empty() { lines.push("") }
+    let since = use_since(period)
+    let agents = group_use(s, 0, since)
+    lines.push("${PERIODS[period]}: ${if agents.is_empty() { "nothing recorded" } else { use_words(total_use(agents)) }}")
+    for by in 0..3u64 {
+        let groups = group_use(s, by, since)
+        if groups.is_empty() { continue }
+        lines.push("\n${["Agents", "Projects", "Tasks"][by]}")
+        for n in 0..groups.len() { if n < 10 { lines.push("  ${groups[n].name}  ${group_line(groups[n])}") } }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn usage_page(s: State, mut v: ui.View<Msg>) {
+    let agents = group_use(s, 0, s.view.use_from)
+    v.row("period", ui.Box { align: .Center }) { mut v =>
+        let title = strong(mut v)
+        v.text("total", if agents.is_empty() { "No usage recorded" } else { use_words(total_use(agents)) }, title)
+        push(mut v)
+        ui.kit.segments(mut v, "periods", PERIODS, s.view.period, 270.0, theme(v)) { n => .Period(n) }
+    }
+    v.scroll("usage", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
+        let any = false
+        for l in s.view.limits { if !l.windows.is_empty() { any = true } }
+        if any {
+            section(mut v, "limits", "Plan limits", 0) { mut v =>
+                for a in 0..s.view.limits.len() {
+                    for w in s.view.limits[a].windows { limit_row(mut v, "limit$a-${w.name}", AGENTS[a], w, s.view.use_now) }
+                }
+            }
+        }
+        if !s.view.figures.is_empty() {
+            section(mut v, "figures", "How runs went", 0) { mut v =>
+                for n in 0..s.view.figures.len() {
+                    v.row("figure$n", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
+                        let ink = body(mut v)
+                        let small = meta(mut v)
+                        v.text_box("name", s.view.figures[n].name, .Fill, .Hug, ink)
+                        v.text("value", s.view.figures[n].value, small)
+                    }
+                }
+            }
+        }
+        for by in 0..3u64 {
+            let groups = group_use(s, by, s.view.use_from)
+            if groups.is_empty() { continue }
+            section(mut v, "group$by", ["Agents", "Projects", "Tasks that used the most"][by], 0) { mut v =>
+                for n in 0..groups.len() {
+                    if n >= 10 { break }
+                    let g = groups[n]
+                    let msg: Msg = match by { 0 => .Go(.Team), 1 => .Pick(g.project), _ => .Open(g.project, g.task) }
+                    let st = ui.Style { hover_bg: .Some(rgb(v, RAISED)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 9.0) }
+                    press(mut v, "row$n", "${g.name}, ${group_line(g)}", 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
+                        let ink = body(mut v)
+                        let small = meta(mut v)
+                        if by == 0 { portrait(mut v, "face", g.name, 20.0) }
+                        v.text_box("name", g.name, .Fill, .Hug, ink)
+                        v.text("used", group_line(g), small)
+                    }
+                }
+            }
+        }
+        let quiet = meta(mut v)
+        para(mut v, "about", "Claude and OpenCode report a price, which is what the API would charge, also when you have a plan. Codex and Antigravity report only tokens. Runs from before this page existed are not counted.", quiet)
+    }
+}
+
+priv fn limit_row(mut v: ui.View<Msg>, key: str, agent: str, w: Window, now: i64) {
+    v.row(key, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
+        let ink = body(mut v)
+        let small = meta(mut v)
+        // A window that has ended since the last run starts from nothing.
+        let used = if w.resets > now { w.percent } else { 0u64 }
+        v.text_box("name", "$agent, ${w.name.lower()}", .Fill, .Hug, ink)
+        let back = v.style(ui.Style { bg: .Some(rgb(v, LINE)), radius: 3.0 })
+        let front = v.style(ui.Style { bg: .Some(rgb(v, if used >= 90 { RED } else if used >= 70 { AMBER } else { GREEN })), radius: 3.0 })
+        v.row("bar", ui.Box { w: .Fixed(160.0), h: .Fixed(6.0), style: back }) { mut v =>
+            if used > 0 { v.rect("used", ui.Box { w: .Fixed(1.6 * used.to_f32()), h: .Fixed(6.0), style: front }) }
+        }
+        v.text_box("words", "$used% used${if w.resets > now { ", resets in ${span_words(w.resets - now)}" } else { "" }}", .Fixed(190.0), .Hug, small)
+    }
+}
+
+fn span_words(seconds: i64) -> str {
+    if seconds >= 172800 { "${seconds / 86400} days" } else if seconds >= 7200 { "${seconds / 3600} hours" } else { "${seconds / 60 + 1} min" }
+}
+
+test "each CLI's report is read, and session totals count once" {
+    let codex = Reply { status: "Done", output: "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":49542,\"cached_input_tokens\":24761,\"output_tokens\":10}}" }
+    unpack(mut codex, 0)
+    assert codex.used.input == 49542 && codex.used.cached == 24761
+    let turn = turn_use(0, codex.used, Used { input: 24764, output: 5 })
+    assert turn.input == 24778 && turn.output == 5 && turn_use(0, Used { input: 5 }, Used { input: 9 }).input == 5
+    let claude = Reply { status: "Done", output: "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"unifiedWindows\":{\"five_hour\":{\"utilization\":0.04,\"resetsAt\":1798459800},\"seven_day\":{\"utilization\":0.996,\"resetsAt\":1798794000}}}}\n{\"type\":\"result\",\"result\":\"ok\",\"total_cost_usd\":0.0058,\"usage\":{\"input_tokens\":2,\"cache_creation_input_tokens\":74,\"cache_read_input_tokens\":53479,\"output_tokens\":4}}" }
+    unpack(mut claude, 1)
+    assert claude.used.input == 53555 && claude.used.cost == 5800 && claude.windows.len() == 2 && claude.windows[0].percent == 4 && claude.windows[1].percent == 100
+    assert turn_use(1, claude.used, Used { input: 9, cost: 5000 }).cost == 800 && turn_use(1, claude.used, Used { input: 9 }).input == 53555
+    let open = Reply { status: "Done", output: "{\"type\":\"step_finish\",\"part\":{\"cost\":0.001,\"tokens\":{\"input\":10,\"output\":2,\"reasoning\":1,\"cache\":{\"read\":5,\"write\":0}}}}\n{\"type\":\"step_finish\",\"part\":{\"cost\":0.001,\"tokens\":{\"input\":1,\"output\":1}}}" }
+    unpack(mut open, 2)
+    assert open.used.input == 16 && open.used.output == 4 && open.used.cached == 5 && open.used.cost == 2000
+    let agy = Reply { status: "Done", output: "{\"event\":\"result\",\"result\":{\"response\":\"ok\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}" }
+    unpack(mut agy, 3)
+    assert agy.used.input == 7 && agy.used.output == 3
+    let limits = read_codex_limits("{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":12,\"windowDurationMins\":10080,\"resetsAt\":9},\"secondary\":null}}}")
+    assert limits.len() == 1 && limits[0].name == "Week" && limits[0].percent == 12
+    assert use_words(Used { input: 1200000, output: 50000, cost: 404000 }) == "1.2M tokens, $$0.40" && money_words(3) == "under $$0.01" && use_words(Used {}).is_empty()
+}
+
+test "a run adds up its turns, and a follow-up counts only its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "One", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        for (raw, more) in [(100u64, false), (150u64, true)] {
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: if more { "t" } else { "" }, prompt: "x" })?
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+            let reply = Reply { status: "Done", output: "ok", session: "t", used: Used { input: raw } }
+            note_use(mut db, "/board", r, reply)?
+            finish(mut db, r, reply)?
+        }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        assert p.runs[0].used.input == 100 && p.runs[1].used.input == 50
+        // The same run goes on after a question.
+        note_use(mut db, "/board", p.runs[1], Reply { status: "Done", output: "ok", session: "t", used: Used { input: 180 } })?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[1].used.input == 80
+        let groups = group_use(s, 2, 0)
+        assert groups.len() == 1 && groups[0].runs == 2 && groups[0].used.input == 180 && group_use(s, 0, 9999999999).is_empty()
+    }
+}

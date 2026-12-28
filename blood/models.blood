@@ -1,0 +1,205 @@
+namespace threadlane
+
+/// A model an agent CLI offers. A run names it as `id`, or `id#effort`, or `#effort` for the default model.
+@derive(std.Json) struct Model {
+    id: str
+    efforts: Vec<str> = []
+}
+
+fn valid_model(name: str) -> bool {
+    if name.len() > 100 || name.starts_with("-") || name.ends_with("#") { return false }
+    let marks = 0u64
+    for c in name.chars() {
+        if c == '#' { marks += 1 }
+        else if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '[' || c == ']') { return false }
+    }
+    marks < 2
+}
+
+/// Why this CLI cannot use a model name, or empty. OpenCode has no flag for an effort alone.
+fn model_problem(agent: u64, name: str) -> str {
+    if !valid_model(name) { return "A model is one name, such as gpt-6 or gpt-6#high. Leave it empty for the default." }
+    if agent == OPENCODE && name.starts_with("#") { "OpenCode needs a model name before the effort, such as opencode/big$name." } else { "" }
+}
+
+/// The flags that select a model. An empty name leaves the choice to the CLI's own settings.
+fn model_args(agent: u64, name: str) -> Vec<str> {
+    if name.is_empty() { return [] }
+    // OpenCode reads this form itself.
+    if agent == OPENCODE { return ["--model", name.clone()] }
+    let parts = name.split("#")
+    let args: Vec<str> = if parts[0].is_empty() { [] } else { ["--model", parts[0].clone()] }
+    if parts.len() > 1 {
+        if agent == CODEX {
+            args.push("-c")
+            args.push("model_reasoning_effort=\"${parts[1]}\"")
+        } else {
+            args.push("--effort")
+            args.push(parts[1].clone())
+        }
+    }
+    move args
+}
+
+/// Codex and Claude list models as JSON, the others one per line.
+fn read_models(agent: u64, raw: str) -> Vec<Model> {
+    let found: Vec<Model> = []
+    let bytes = std.bytes.of_str(raw)
+    let whole = std.json.Cursor.new(bytes.view_of())
+    if agent == CODEX {
+        let rows = whole.field("models") ?? return move found
+        while (rows.next_elem() ?? .None) is .Some(row) {
+            if value(row, "visibility") == "list" { found.push(Model { id: value(row, "slug"), efforts: names(row, "supported_reasoning_levels", "effort") }) }
+        }
+    } else if agent == CLAUDE {
+        let outer = whole.field("response") ?? return move found
+        let inner = outer.field("response") ?? return move found
+        let rows = inner.field("models") ?? return move found
+        while (rows.next_elem() ?? .None) is .Some(row) {
+            if value(row, "value") != "default" { found.push(Model { id: value(row, "value"), efforts: names(row, "supportedEffortLevels", "") }) }
+        }
+    } else {
+        for line in std.text.lines(raw) {
+            let id = line.split("\t")[0].trim()
+            // Antigravity separates a name with a tab. OpenCode prints provider/model.
+            if if agent == ANTIGRAVITY { line.contains("\t") } else { id.contains("/") } { found.push(Model { id }) }
+        }
+    }
+    let good: Vec<Model> = []
+    for m in found { if !m.id.is_empty() && valid_model(m.id) { good.push(m.clone()) } }
+    move good
+}
+
+fn names(row: std.json.Cursor, list: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = row.field(list) ?? return move out
+    while (rows.next_elem() ?? .None) is .Some(item) {
+        let name = if key.is_empty() { item.as_str() ?? "" } else { value(item, key) }
+        if !name.is_empty() { out.push(name) }
+    }
+    move out
+}
+
+/// Ask a CLI on this computer which models it offers. This starts no agent.
+fn list_models(agent: u64) -> Vec<Model> needs { std.sys.Process, std.sys.Clock } {
+    if agent == CLAUDE { return read_models(CLAUDE, claude_catalog()) }
+    let cmd = match agent {
+        CODEX => std.sys.argv_command(["codex", "debug", "models"])
+        OPENCODE => std.sys.argv_command(["opencode2", "models"])
+        _ => std.sys.argv_command(["agy", "models"])
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 20000000000)
+    read_models(agent, execute(cmd).output)
+}
+
+/// Claude lists its models in the reply that opens a session. No turn is sent.
+fn claude_catalog() -> str needs { std.sys.Process, std.sys.Clock } {
+    converse(["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
+        "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n", "\"control_response\"")
+}
+
+/// Write to a program and return the first line of its answer that contains `mark`.
+fn converse(args: Vec<str>, say: str, mark: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.argv_command(args)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) ?? return ""
+    defer child.abort()
+    let ask = std.bytes.of_str(say)
+    child.write_all(ask.view_of()) ?? return ""
+    let out = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 20000000000
+    while std.sys.Clock.now() < until && out.len() < CAPTURE {
+        if (child.read_stdout_within(mut out, 500000000) ?? 1) == 0 { break }
+        if out.is_empty() || out.byte(out.len() - 1) != 10 { continue }
+        for line in std.text.lines(out.to_str() ?? "") { if line.contains(mark) { return line.clone() } }
+    }
+    ""
+}
+
+/// Store every CLI's list for the window, which must not wait for them.
+fn save_models() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let all: Vec<Vec<Model>> = []
+    let installed = installed_agents()
+    for a in 0..AGENTS.len() { all.push(if installed.contains(AGENTS[a]) { list_models(a) } else { [] }) }
+    if save_projects("$home/models.json", std.json.encode(all)) { 0u8 } else { 2u8 }
+}
+
+fn stored_models(home: str) -> Vec<Vec<Model>> needs { std.sys.Fs } {
+    std.json.decode<Vec<Vec<Model>>>(std.sys.Fs.read_text("$home/models.json") ?? "[]") ?? []
+}
+
+/// The model picked for the chosen agent, or empty for the CLI's own default.
+fn picked(s: State) -> str { s.view.picks[s.view.agent].trim() }
+
+fn base_model(name: str) -> str { name.split("#")[0].clone() }
+
+fn effort_of(name: str) -> str {
+    let parts = name.split("#")
+    if parts.len() > 1 { parts[1].clone() } else { "" }
+}
+
+fn with_effort(base: str, effort: str) -> str { if effort.is_empty() { base.clone() } else { "$base#$effort" } }
+
+/// The efforts a model takes. The CLI's own default could be any of its models, so it gets those they all share.
+fn efforts_of(s: State, base: str) -> Vec<str> {
+    if s.view.agent >= s.catalog.len() { return [] }
+    let shared: Vec<str> = []
+    let any = false
+    for m in s.catalog[s.view.agent] {
+        if m.id == base { return m.efforts.clone() }
+        if m.efforts.is_empty() { continue }
+        if !any { shared = m.efforts.clone() }
+        any = true
+        let kept: Vec<str> = []
+        for e in shared { if m.efforts.contains(e) { kept.push(e.clone()) } }
+        shared = move kept
+    }
+    if base.is_empty() { shared } else { [] }
+}
+
+/// A model in words, such as "gpt-6, high effort".
+fn model_words(name: str) -> str {
+    let (base, effort) = (base_model(name), effort_of(name))
+    if effort.is_empty() { base } else if base.is_empty() { "$effort effort" } else { "$base, $effort effort" }
+}
+
+fn agent_words(agent: str, model: str) -> str { if model.is_empty() { agent.clone() } else { "$agent (${model_words(model)})" } }
+
+test "model names become each CLI's own flags" {
+    assert std.text.join(model_args(0, "gpt-6#high"), " ") == "--model gpt-6 -c model_reasoning_effort=\"high\""
+    assert std.text.join(model_args(1, "opus#max"), " ") == "--model opus --effort max" && std.text.join(model_args(3, "gemini"), " ") == "--model gemini"
+    assert std.text.join(model_args(2, "opencode/big#low"), " ") == "--model opencode/big#low" && std.text.join(model_args(0, ""), " ").is_empty()
+    for bad in ["-m", "a b", "a#b#c", "a\"b", "#", "a#", "a;b"] { assert !valid_model(bad) }
+    assert std.text.join(model_args(1, "#max"), " ") == "--effort max" && model_problem(1, "#high").is_empty() && !model_problem(2, "#high").is_empty() && model_problem(2, "big#high").is_empty()
+    assert valid_model("") && valid_model("claude-opus[1m]")
+}
+
+test "model lists are read and narrowed while typing" {
+    let codex = read_models(0, "{\"models\":[{\"slug\":\"gpt-6\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},{\"slug\":\"gpt-5\",\"visibility\":\"list\"},{\"slug\":\"secret\",\"visibility\":\"hide\"}]}")
+    let claude = read_models(1, "{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[{\"value\":\"default\"},{\"value\":\"opus\",\"supportedEffortLevels\":[\"low\"]}]}}}")
+    assert codex.len() == 2 && codex[0].efforts.len() == 2 && claude.len() == 1 && claude[0].efforts == ["low"]
+    assert read_models(2, "Loading\nopencode/big\n").len() == 1 && read_models(3, "Fetching...\ngemini-4\tGemini 4\n")[0].id == "gemini-4"
+    let s = State { view: View { menu: Menu { kind: MODEL } }, catalog: [move codex, move claude] }
+    assert offered(s) == ["", "gpt-6", "gpt-5"]
+    s.view.menu.text = "GPT-5"
+    assert offered(s) == ["gpt-5"]
+    s.view.menu.text = "gpt-7"
+    assert offered(s) == ["gpt-7"]
+    // An effort stays with a new model only if that model has it.
+    let cmds = ui.Cmds.new<Msg>()
+    s.view.menu = Menu { kind: EFFORT }
+    s.view.picks[0] = "gpt-6"
+    assert offered(s) == ["", "low", "high"]
+    pick_row(mut s, "high", mut cmds)
+    assert picked(s) == "gpt-6#high" && s.view.menu.kind == 0 && model_words(picked(s)) == "gpt-6, high effort"
+    s.view.menu.kind = MODEL
+    pick_row(mut s, "", mut cmds)
+    assert picked(s) == "#high"
+    s.view.menu.kind = MODEL
+    pick_row(mut s, "gpt-5", mut cmds)
+    assert picked(s) == "gpt-5"
+}

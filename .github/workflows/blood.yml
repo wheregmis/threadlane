@@ -1,0 +1,139 @@
+name: Blood
+
+# Drafts are checked too: this takes a few minutes, unlike the Rust checks in ci.yml.
+on:
+  pull_request:
+    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+  push:
+    branches: [main]
+    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+
+  # Started by hand on main, it also publishes the version in blood/package.blood.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Keep in step with `toolchain` in blood/package.blood.
+  BLOOD_VERSION: 0.0.25
+  BLOOD_CC: /usr/bin/clang
+  WGPU_VERSION: 29.0.1.1
+
+jobs:
+  check:
+    name: Build, test and lint on ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            wgpu: x86_64
+            wgpu_sha256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            wgpu: aarch64
+            wgpu_sha256: 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
+            sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server
+          # The test of what agents may write needs bubblewrap, which Ubuntu does not let start by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+          # The window's renderer. Blood reads headers only from system folders, and only the static library
+          # goes there, so that it ends up inside the program.
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v$WGPU_VERSION/wgpu-linux-${{ matrix.wgpu }}-release.zip"
+          echo "${{ matrix.wgpu_sha256 }}  $RUNNER_TEMP/wgpu.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.platform }}.tar.gz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+        working-directory: blood
+      - run: blood lint
+        working-directory: blood
+      - run: blood test
+        working-directory: blood
+      - name: Pack the Mac app
+        if: runner.os == 'macOS'
+        run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane Blood.app" package
+      - name: Pack the Linux program
+        if: runner.os == 'Linux'
+        run: make build && scripts/pack-blood.sh blood/threadlane package
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: blood-${{ matrix.platform }}
+          path: package
+          if-no-files-found: error
+      - name: Use the built program
+        working-directory: blood
+        run: |
+          export THREADLANE_BLOOD_HOME="$RUNNER_TEMP/board"
+          mkdir "$THREADLANE_BLOOD_HOME"
+          ./threadlane add "Check the build"
+          ./threadlane tasks | grep "Check the build"
+
+      - name: Check pinned SSH relay and rejected peers
+        if: runner.os == 'Linux'
+        run: bash scripts/ssh-blood.sh
+
+  release:
+    name: Sign and publish
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # The signer is a tool, not shipped code.
+      - run: cargo install --locked cargo-packager --version 0.11.8
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: blood-*
+          merge-multiple: true
+          path: package
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: source
+      - run: source/scripts/pack-blood.sh --manifest package
+      - name: Sign and publish
+        working-directory: package
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cargo packager signer sign threadlane-blood-update.json
+          # A prerelease, so that the Rust app's updater and installer never see it as the latest.
+          gh release view blood >/dev/null 2>&1 ||
+            gh release create blood --prerelease --target "$GITHUB_SHA" --title "Threadlane Blood" --notes "The Blood version of Threadlane for Macs with Apple silicon and for Linux. See blood/README.md."
+          # The archives go first and are never replaced, so the manifest always names a complete download.
+          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz
+          gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber

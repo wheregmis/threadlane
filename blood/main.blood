@@ -1,0 +1,370 @@
+namespace threadlane
+
+const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Setenv, NoticeSys } {
+        let args = std.os.args()
+        // The hub opens the window with this on Linux.
+        let pressed = ""
+        if args.len() == 2 && args[0] == "--pressed" { pressed = args[1].clone(); args = [] }
+        if args.is_empty() || !args[0].starts_with("--claude-") { adopt_setups(!args.is_empty() && listed(["--threadlane-worker", "--relay-job", "--serve", "--limits", "--models", "--clis", "--update-cli", "--sign-in"], args[0])) }
+        if args.len() == 2 && args[0] == "--threadlane-worker" { return work(args[1], "Local", std.path.resolve(".") ?? ".") }
+        if args.len() > 1 && args[0] == "--claude-item" {
+            let asked: Vec<str> = []
+            for i in 1..args.len() { asked.push(args[i].clone()) }
+            return ask_item(std.text.parse_u64(std.os.env("THREADLANE_PROXY") ?? "") ?? return 1u8, asked)
+        }
+        if args.len() == 2 && args[0] == "--claude-hook" { return claude_hook(args[1]) }
+        if args.len() == 2 && args[0] == "--connect" { return connect(args[1], 0) }
+        if args.len() == 3 && args[0] == "--ssh-link" { return connect(args[1], std.json.decode<u64>(args[2]) ?? return 2u8) }
+        if args.len() == 2 && args[0] == "--relay-stdio" { return relay_stdio(args[1]) }
+        if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
+        if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
+        if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
+        if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
+        if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
+        if args.len() == 2 && args[0] == "--merge" { return run_merge(args[1]) }
+        if args.len() == 1 && args[0] == "--guesses" { return poll_guesses() }
+        if args.len() == 1 && args[0] == "--untils" { return poll_untils() }
+        if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
+        if args.len() == 2 && args[0] == "--skills" { return save_offer(base_dir(), args[1]) }
+        if args.len() == 1 && args[0] == "--clis" { return check_clis() }
+        if args.len() == 2 && args[0] == "--update-cli" && agent_index(args[1]) < AGENTS.len() { let _ = update_cli(base_dir(), agent_index(args[1])); return 0u8 }
+        if args.len() == 2 && args[0] == "--sign-in" && agent_index(args[1]) < 2 { let _ = sign_in(agent_index(args[1])); return check_clis() }
+        if args.len() == 1 && args[0] == "--limits" { return save_limits() }
+        if args.len() == 1 && args[0] == "--models" { return save_models() }
+        if args.len() == 1 && (args[0] == "--check-update" || args[0] == "--install-update") {
+            let found = update(base_dir(), args[0] == "--install-update")
+            // Another computer may have asked over SSH.
+            say(std.json.encode(found))
+            return if found.problem.is_empty() { 0u8 } else { 1u8 }
+        }
+        if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
+        if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
+        if args.len() == 2 && args[0] == "--board" { return serve_board(args[1]) }
+        if args.len() == 3 && args[0] == "--mirror" { let _ = mirror(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, false); return 0u8 }
+        // Before a command only, because text after it is the person's own.
+        let asked = ""
+        let folder = ""
+        let afar = false
+        let at = 0u64
+        while at + 1 < args.len() && (args[at] == "-s" || args[at] == "-C") {
+            if args[at] == "-s" { asked = args[at + 1].clone() } else { folder = args[at + 1].clone(); afar = true }
+            at += 2
+        }
+        args = args[at..args.len()].to_vec()
+        let root = root_dir()
+        if root.is_empty() { return 2u8 }
+        let name = pick_space(root, asked, workspace()) ?? return problem("There is no space $asked. Make it with threadlane space new $asked.")
+        // Without other spaces nothing changes, also not that the first start takes in an earlier board.
+        if !args.is_empty() && args[0] != "space" && far_of(space_home(root, name)) is .Some(f) { return far_command(f, args, folder) }
+        // A command over SSH has a bare PATH, and the hub it may start has to find the agents.
+        if afar { adopt_path(); adopt_setups(false) }
+        if afar && folder.is_empty() {
+            folder = lone_folder(space_home(root, name))
+            if folder.is_empty() && !args.is_empty() && one_of(NEED_FOLDER, args[0]) { return problem("Say which folder there, with -C FOLDER before ${args[0]}. These have a project: threadlane -s SPACE project") }
+        }
+        if !folder.is_empty() { set_env("THREADLANE_WORKSPACE", folder) }
+        if name != MAIN || base_dir() != root { enter_space(root, name) }
+        if !args.is_empty() { return command(args) }
+        desktop(pressed)
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if s.light { PAPER } else { BG }, 1.0)) })
+    v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
+        shortcuts(s, mut v)
+        menu_shade(s, mut v)
+        palette(s, mut v)
+        sidebar(s, mut v)
+        waiting_for(s, mut v)
+        let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+        // Boards use the whole width. Pages that are read keep one line length.
+        let reading = s.view.adding || s.view.creating || shared_page(s.view.page)
+        v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 16.0, max_w: if reading { 836.0 } else { 0.0 }, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 20.0 } }) { mut v =>
+                header(s, mut v)
+                banners(s, mut v)
+                if !s.view.adding && !s.view.creating && !shared_page(s.view.page) { project_card(s, mut v) }
+                if s.view.adding { folder_form(s, mut v) }
+                else if s.view.creating { task_form(s, mut v) }
+                else { match s.view.page {
+                    .Inbox => inbox(s, mut v)
+                    .Chat => transcript(s, mut v)
+                    .Tasks => if s.task is .Some(k) { task_page(s, k, mut v) } else { board(s, mut v) }
+                    .History => history(s, mut v)
+                    .Machines => machines(s, mut v)
+                    .Routines => routines(s, mut v)
+                    .Team => team_page(s, mut v)
+                    .Approvals => approvals_page(s, mut v)
+                    .Notes => notes_page(s, mut v)
+                    .Home => home_page(s, mut v)
+                    .Settings => settings_page(s, mut v)
+                    .Usage => usage_page(s, mut v)
+                    .Pulls => opens_page(s, mut v)
+                } }
+            }
+        }
+    }
+}
+
+fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(rgb(v, SIDE)), pad: ui.Insets.all(10.0) })
+    v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
+        // The window buttons sit over this corner on a Mac.
+        v.spacer("traffic", .Fixed(1.0), .Fixed(if std.os.macos() { 24.0 } else { 2.0 }))
+        v.row("brand", ui.Box { align: .Center, gap: 9.0, h: .Fixed(32.0), pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            mark(mut v)
+            let name = face(mut v, 16.0, ui.FACE_BOLD, INK)
+            v.text("name", "Threadlane", name)
+        }
+        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
+        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home), "", false, s.fresh)
+        nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.adding && !s.view.creating, .Go(.Inbox))
+        nav(mut v, "Pulls", "arrow.triangle.pull", "Pull requests", 0, false, s.view.page == .Pulls && !s.view.adding && !s.view.creating, .Go(.Pulls))
+        nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.adding && !s.view.creating, .Go(.Team))
+        nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
+        nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
+        space_list(s, mut v)
+        going_list(s, mut v)
+        v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
+        v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
+            let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+            v.text("label", "Projects", quiet)
+            push(mut v)
+            ui.kit.icon_button(mut v, "add", "Open folder", "plus", .Sm, .Ghost, theme(v), .AddFolder)
+        }
+        v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
+            let old: Vec<u64> = []
+            for i in 0..s.projects.len() {
+                if s.projects[i].gone_as > 0 { if s.projects[i].gone_as == ARCHIVED { old.push(i) }; continue }
+                let count = 0u64
+                let running = false
+                for job in s.live {
+                    if job.project != i { continue }
+                    if job.request.is_empty() { running = true } else { count += 1 }
+                }
+                let here = s.project == i && (s.view.creating || (!shared_page(s.view.page) && !s.view.adding))
+                nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
+            }
+            if !old.is_empty() {
+                nav(mut v, "archived", if s.view.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
+                if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page) && !s.view.adding, .Pick(i)) } }
+            }
+        }
+        let busy_nodes = 0u64
+        for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
+        let here = s.view.page == .Machines && !s.view.adding && !s.view.creating
+        let foot = ui.Style {
+            bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, CARD) }), hover_bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, HOVER) })
+            border_w: 1.0, border: .Some(rgb(v, LINE))
+            radius: 9.0, pad: ui.Insets.xy(10.0, 8.0)
+        }
+        press(mut v, "Machines", "Machines", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 10.0 }, foot, .Go(.Machines)) { mut v =>
+            icon(mut v, "icon", "desktopcomputer", 14.0, if here { BLOOD } else { MUTED })
+            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                let name = strong(mut v)
+                let quiet = meta(mut v)
+                v.text("name", "Machines", name)
+                v.text("state", if busy_nodes > 0 { "$busy_nodes of ${s.nodes.len()} running" } else if s.nodes.len() == 1 { "1 computer" } else { "${s.nodes.len()} computers" }, quiet)
+            }
+        }
+    }
+}
+
+/// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
+fn going(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for turn in 0..3u64 {
+        for n in 0..s.live.len() {
+            let r = s.projects[s.live[n].project].runs[s.live[n].index]
+            let place = if !s.live[n].request.is_empty() { 0u64 } else if r.status == QUEUED { 2 } else { 1 }
+            if place == turn { out.push(n) }
+        }
+    }
+    move out
+}
+
+/// How long something has gone on, as short as a sidebar needs.
+fn lasted(now: i64, since: u64) -> str {
+    if since == 0 || now == 0 { return "" }
+    let gone = now - since.to_i64()
+    if gone < 60 { "now" } else if gone < 3600 { "${gone / 60}m" } else if gone < 86400 { "${gone / 3600}h" } else { "${gone / 86400}d" }
+}
+
+/// Work that needs the person or runs, one click away from every page.
+priv fn going_list(s: State, mut v: ui.View<Msg>) {
+    let all = going(s)
+    if all.is_empty() { return }
+    v.spacer("going gap", .Fixed(1.0), .Fixed(12.0))
+    v.row("going", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0 } }) { mut v =>
+        let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+        v.text("label", "In progress", quiet)
+    }
+    // The projects below keep some room in a low window.
+    let most = if v.height() < 700.0 { 2u64 } else { 6 }
+    for at in 0..all.len() {
+        if at == most { break }
+        let job = s.live[all[at]]
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        let here = s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) })
+        let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
+        let when = lasted(s.now, r.since)
+        let name = headline(topic(p, r.task), 80)
+        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, .Open(job.project, r.task)) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
+                let (symbol, color) = tone(r.status)
+                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
+            }
+            // What the row's padding, mark, gaps and time leave of its 200 points.
+            let room = 144.0 - (if when.is_empty() { 0.0 } else { v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 9.0 })
+            v.text("title", fitted(mut v, name, ui.Font.sized(13.0, ui.FACE_REGULAR), room), face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
+            push(mut v)
+            if !when.is_empty() { v.text("when", when, meta(mut v)) }
+        }
+    }
+    if all.len() > most { nav(mut v, "going more", "ellipsis", "${all.len() - most} more", 0, false, false, .Go(.Home)) }
+}
+
+fn header(s: State, mut v: ui.View<Msg>) {
+    let title = face(mut v, 22.0, ui.FACE_BOLD, INK)
+    let quiet = muted(mut v)
+    if s.view.adding || s.view.creating || shared_page(s.view.page) {
+        let (name, detail) = if s.view.adding { ("Open a project", "Add a folder on this computer to the sidebar.") }
+            else if s.view.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
+            else if s.view.page == .Inbox { ("Inbox", "Agents wait here until you answer.") }
+            else if s.view.page == .Home { ("Home", if linked(s) is .Some(x) { "What needs you, runs and finished on ${x.host}." } else { "What needs you, what is running and what finished, in every project." }) }
+            else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "How Threadlane looks and starts on this computer." }) }
+            else if s.view.page == .Pulls { ("Pull requests", "The open ones of every project on GitHub.") }
+            else if s.view.page == .Usage { ("Usage", "What agents used, in every project.") }
+            else if s.view.page == .Team { ("Team", "Agents with a role, for every project.") }
+            else { ("Machines", "The selected machine runs the next task.") }
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("name", name, title)
+                v.describe_heading()
+                v.text("detail", detail, quiet)
+            }
+            if s.view.page == .Pulls && !s.view.adding && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
+            if s.view.adding || s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
+        }
+        return
+    }
+    v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("name", short_label(project_name(s.projects[s.project]), 40), title)
+            v.describe_heading()
+            v.text("path", if linked(s) is .Some(x) { "On ${x.host}: ${short_label(s.workspace, 64)}" } else { short_label(s.workspace, 80) }, quiet)
+        }
+        if s.projects[s.project].gone_as > 0 { return }
+        ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
+        button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
+    }
+    v.col("tabs", ui.Box {}) { mut v =>
+        v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
+            for page in PROJECT_PAGES {
+                let here = s.view.page == page
+                let name = page_words(page).0
+                press(mut v, name, name, if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style { bg: .Some(ui.Color.clear()) }, .Go(page)) { mut v =>
+                    v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED })
+                        v.text("label", name, ink)
+                        let line = v.style(ui.Style { bg: .Some(if here { rgb(v, BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
+                        v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
+                    }
+                }
+            }
+        }
+        rule(mut v, "rule")
+    }
+}
+
+fn banner(mut v: ui.View<Msg>, key: str, symbol: str, color: u32, text: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(wash(v, BG, color, 0.10)), border_w: 1.0, border: .Some(wash(v, BG, color, 0.35))
+        radius: 9.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 }
+    })
+    v.row(key, ui.Box { align: .Center, gap: 9.0, style: st }) { mut v =>
+        icon(mut v, "icon", symbol, 12.0, color)
+        let ink = body(mut v)
+        para(mut v, "text", text, ink)
+        if !label.is_empty() { button(mut v, "go", "", label, .Secondary, move msg) }
+    }
+}
+
+fn banners(s: State, mut v: ui.View<Msg>) {
+    if s.view.save_error { banner(mut v, "error", "exclamationmark.triangle.fill", RED, "Could not save changes to disk.", "", .Refresh) }
+    if linked(s) is .Some(x) && !x.trouble.is_empty() { banner(mut v, "lost", "exclamationmark.triangle.fill", AMBER, "${x.trouble} This is the last copy of its board. You can read it, and change it once the connection is back.", "", .Refresh) }
+    // The other pages show it themselves, beside what it is about.
+    let quiet = s.view.page == .Pulls || s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
+    if quiet && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.view.page == .Machines { "" } else { "See copies" }, .Go(.Machines)) }
+}
+
+test "the sidebar puts work that waits before work that runs or is queued" {
+    let s = State {}
+    s.projects[0].tasks = [Task { text: "a" }, Task { text: "b" }, Task { text: "c" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Codex", status: QUEUED }, Run { task: 1, agent: "Codex", status: RUNNING }, Run { task: 2, agent: "Codex", status: WAITING }]
+    s.live = [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "" }, Live { project: 0, index: 2, dir: "", request: "r" }]
+    assert going(s) == [2u64, 1, 0]
+    assert lasted(0, 5).is_empty() && lasted(100, 90) == "now" && lasted(400, 100) == "5m" && lasted(7300, 0).is_empty() && lasted(7300, 50) == "2h"
+}
+
+test "render and navigate the desktop shell" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State {}
+    for page in PAGES {
+        navigate(mut s, page)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.control(ui.key("window").child("sidebar").child("Inbox").child("action")).is_some()
+    }
+}
+
+test "agent detail offers Run and keeps results tied to the original project" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    s.projects[0].tasks.push(Task { text: "Check tests" })
+    on(mut s, .Task(0), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(ui.key("window").child("middle").child("project").child("task").child("options").child("Run task").child("action")).is_some()
+    s.projects[0].runs.push(Run { task: 0, status: "Running", agent: "Codex" })
+    s.live.push(Live { project: 0, index: 0, dir: "unused" })
+    s.projects.push(Project {})
+    on(mut s, .Pick(1), mut cmds)
+    assert s.task.is_none()
+    // A project opens on Chat, its first tab. A link to a task still opens the task, and an archived project its tasks.
+    assert s.view.page == .Chat && PROJECT_PAGES[0] == .Chat && PROJECT_PAGES[1] == .Tasks
+    on(mut s, .Open(0, 0), mut cmds)
+    assert s.view.page == .Tasks && s.task == .Some(0)
+    s.projects[1].gone_as = ARCHIVED
+    on(mut s, .Pick(1), mut cmds)
+    assert s.view.page == .Tasks && s.task.is_none()
+    assert s.live[0].project == 0
+    assert latest(s.projects[0], 0) == "Running"
+}
+
+test "Inbox renders a live permission request from a different project" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State {}
+    s.projects.push(Project {})
+    s.projects[1].tasks.push(Task { text: "Review" })
+    s.projects[1].runs.push(Run { task: 0, status: "Waiting on you", agent: "Claude", node: "mac" })
+    s.live.push(Live { project: 1, index: 0, dir: "/tmp/test", request: "/tmp/test/.ask-1", question: "Read notes?" })
+    navigate(mut s, .Inbox)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let buttons = ui.key("window").child("middle").child("project").child("requests").child("request1-0").child("answer")
+    assert w.control(buttons.child("Approve once").child("action")).is_some()
+    assert w.control(buttons.child("Decline").child("action")).is_some()
+}

@@ -1,0 +1,296 @@
+namespace threadlane
+
+// The Pull requests page: every open one of the projects' repositories on GitHub, and a button that merges it.
+
+/// An open pull request as `gh` last listed it.
+@derive(std.Json) struct OpenPull {
+    number: u64 = 0
+    title: str = ""
+    url: str = ""
+    author: str = ""
+    draft: bool = false
+    head: str = ""
+    base: str = ""
+    checks: str = ""
+    failed: u64 = 0
+    busy: u64 = 0
+    review: str = ""
+    conflict: bool = false
+    // What became of the person's click on Merge.
+    doing: str = ""
+    trouble: str = ""
+}
+
+/// One repository of a project, with the ways it lets the person merge.
+@derive(std.Json) struct OpenRepo { project: u64 = 0, dir: str = "", repo: str = "", ways: Vec<str> = [], rows: Vec<OpenPull> = [], problem: str = "" }
+
+/// The merge that the person is asked about, as it was when they pressed the button.
+@derive(std.Json) struct Merging { url: str = "", head: str = "", base: str = "", way: str = "" }
+
+const MERGING: str = "Merging…"
+const MERGED: str = "Merged"
+// shortcut: the newest 50 of a repository, read more pages when a project has that many open.
+const OPEN_MOST: u64 = 50
+
+/// Read the answer to `gh pr list`.
+priv fn read_opens(raw: str) -> Vec<OpenPull> {
+    let out: Vec<OpenPull> = []
+    for row in open_rows(raw) {
+        let bytes = std.bytes.of_str(row)
+        let whole = std.json.Cursor.new(bytes.view_of())
+        let n = count_checks(whole)
+        out.push(OpenPull { number: whole.u64_or("number", 0) ?? 0, title: headline(read(row, "title"), 200), url: read(row, "url"), author: who(row, "author"), draft: whole.bool_or("isDraft", false) ?? false
+            head: read(row, "headRefOid"), base: read(row, "baseRefName"), checks: check_words(n), failed: n.failed.len(), busy: n.busy, review: read(row, "reviewDecision"), conflict: read(row, "mergeable") == "CONFLICTING" })
+    }
+    move out
+}
+
+/// The ways to merge that a repository allows, the person's usual one first. None without the right to merge.
+priv fn read_ways(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !one_of(["ADMIN", "MAINTAIN", "WRITE"], read(raw, "viewerPermission")) { return move out }
+    let bytes = std.bytes.of_str(raw)
+    let whole = std.json.Cursor.new(bytes.view_of())
+    let usual = read(raw, "viewerDefaultMergeMethod").lower()
+    for turn in [true, false] { for way in MERGES { if (way == usual) == turn && (whole.bool_or("${way}${if way == "merge" { "Commit" } else { "Merge" }}Allowed", false) ?? false) { out.push(way.clone()) } } }
+    move out
+}
+
+/// 0 when it can be merged, 1 when it needs work, 2 when it waits for checks, a review or its author.
+priv fn stage(o: OpenPull) -> u64 {
+    if o.draft { 2 } else if o.conflict || o.failed > 0 || o.review == "CHANGES_REQUESTED" { 1 }
+    else if o.busy > 0 || o.review == "REVIEW_REQUIRED" { 2 } else { 0 }
+}
+
+/// Its review, checks and conflicts in one line.
+priv fn open_words(o: OpenPull) -> str {
+    let parts: Vec<str> = []
+    if o.draft { parts.push("Draft") }
+    match o.review { "APPROVED" => parts.push("Approved"), "CHANGES_REQUESTED" => parts.push("Changes requested"), "REVIEW_REQUIRED" => parts.push("Needs a review"), _ => {} }
+    parts.push(if parts.is_empty() { "${o.checks[0..1].upper()}${o.checks[1..]}" } else { o.checks.clone() })
+    if o.conflict { parts.push("has conflicts") }
+    std.text.join(parts, ", ")
+}
+
+fn load_opens(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT data FROM open_pulls ORDER BY project, dir")?
+    let found: Vec<OpenRepo> = []
+    for i in 0..rows.len() { found.push(std.json.decode<OpenRepo>(text_at(rows, i, 0)) ?? continue) }
+    if std.json.encode(found) == std.json.encode(s.opens) { return false }
+    s.opens = move found
+    true
+}
+
+priv fn keep_open(mut db: bsqlite.Database, x: OpenRepo) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "INSERT INTO open_pulls(project, dir, data) VALUES(?, ?, ?) ON CONFLICT(project, dir) DO UPDATE SET data = excluded.data", [num(x.project), txt(x.dir), txt(std.json.encode(x))])?
+}
+
+/// List every project's open pull requests. A process of its own, because GitHub can be slow.
+fn poll_opens() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let lock = std.sys.Fs.try_lock_path("$home/opens.lock") ?? return 2u8
+    let .Some(guard) = move lock else { return 0u8 }
+    defer guard.release()
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let s = State { projects: [], home }
+    let _ = sync(mut db, mut s) ?? return 2u8
+    list_opens(mut db, s) ?? return 2u8
+    0u8
+}
+
+fn list_opens(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let kept: Vec<str> = []
+    for p in s.projects {
+        if p.gone_as > 0 { continue }
+        let dirs: Vec<str> = [p.directory.clone()]
+        for b in besides(s, p) { dirs.push(b.dir.clone()) }
+        for dir in dirs {
+            if !git(dir, ["remote", "-v"]).output.contains("github") { continue }
+            kept.push("${p.id} $dir")
+            let x = OpenRepo { project: p.id, dir: dir.clone() }
+            let about = gh(dir, ["repo", "view", "--json", "nameWithOwner,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"])
+            if about.status == DONE {
+                x.repo = read(about.output, "nameWithOwner")
+                x.ways = read_ways(about.output)
+                let got = gh(dir, ["pr", "list", "--repo", x.repo.clone(), "--state", "open", "--limit", "$OPEN_MOST", "--json", "number,title,url,author,isDraft,headRefOid,baseRefName,statusCheckRollup,reviewDecision,mergeable"])
+                if got.status == DONE { x.rows = read_opens(got.output) } else { x.problem = gh_reason(got.output) }
+            } else { x.problem = if about.status == NO_START { "gh, the GitHub CLI, is not installed." } else { gh_reason(about.output) } }
+            keep_open(mut db, x)?
+        }
+    }
+    for x in s.opens { if !kept.contains("${x.project} ${x.dir}") { let _ = run_sql(mut db, "DELETE FROM open_pulls WHERE project = ? AND dir = ?", [num(x.project), txt(x.dir)])? } }
+}
+
+/// The place of an open pull request, as repository and row.
+priv fn find_open(s: State, url: str) -> Option<(u64, u64)> {
+    for n in 0..s.opens.len() { for m in 0..s.opens[n].rows.len() { if s.opens[n].rows[m].url == url { return .Some((n, m)) } } }
+    .None
+}
+
+/// Ask about a merge, or change how it is done. What is merged stays what the person saw first.
+fn ask_merge(mut s: State, url: str, way: str) {
+    let (n, m) = find_open(s, url) ?? { s.view.merging = Merging {}; return }
+    let x = s.opens[n]
+    if x.ways.is_empty() { return }
+    if s.view.merging.url != url { s.view.merging = Merging { url: url.clone(), head: x.rows[m].head.clone(), base: x.rows[m].base.clone(), way: x.ways[0].clone() } }
+    if x.ways.contains(way) { s.view.merging.way = way.clone() }
+}
+
+/// Note what became of a merge on its row.
+priv fn note_merge(mut db: bsqlite.Database, url: str, doing: str, trouble: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let s = State { projects: [] }
+        let _ = load_opens(mut tx, mut s)?
+        for x in mut s.opens {
+            let hit = false
+            for o in mut x.rows { if o.url == url { o.doing = doing.clone(); o.trouble = trouble.clone(); hit = true } }
+            if hit { keep_open(mut tx, x)? }
+        }
+    }?
+}
+
+/// The person's yes. Another process does it, so that the window does not wait for GitHub.
+fn start_merge(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let m = s.view.merging.clone()
+    s.view.merging = Merging {}
+    let (n, k) = find_open(s, m.url) ?? { s.view.notice = "That pull request is no longer in the list."; return }
+    let o = s.opens[n].rows[k]
+    if o.doing == MERGING || o.doing == MERGED { return }
+    if o.head != m.head || o.base != m.base { s.view.notice = "#${o.number} changed after you looked at it, so it was not merged."; return }
+    if !s.opens[n].ways.contains(m.way) { return }
+    note_merge(mut db, m.url, MERGING, "")?
+    if !own_process("--merge", std.json.encode(m)) { note_merge(mut db, m.url, "", "Could not start the merge.")? }
+}
+
+fn run_merge(raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    // An agent never merges by itself. It asks, and the person sees that question.
+    if from_agent() { return 2u8 }
+    let m = std.json.decode<Merging>(raw) ?? return 2u8
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let wrong = merge_now(home, m)
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    note_merge(mut db, m.url, if wrong.is_empty() { MERGED } else { "" }, wrong) ?? return 2u8
+    if wrong.is_empty() { 0u8 } else { 1u8 }
+}
+
+/// Merge exactly what the person saw. Returns what went wrong, or empty.
+priv fn merge_now(dir: str, m: Merging) -> str needs { std.sys.Process } {
+    let path = pull_path(m.url)
+    if path.is_empty() || !one_of(MERGES, m.way) || m.head.is_empty() { return "This pull request cannot be merged from here." }
+    // GitHub refuses another commit by itself, but not another base branch.
+    let now = gh(dir, ["pr", "view", m.url.clone(), "--json", "state,headRefOid,baseRefName"])
+    if now.status != DONE { return "Cannot read it: ${gh_reason(now.output)}" }
+    if read(now.output, "state") != "OPEN" { return "It is ${read(now.output, "state").lower()} already." }
+    if read(now.output, "headRefOid") != m.head || read(now.output, "baseRefName") != m.base { return "It changed after you looked at it, so it was not merged. Refresh the list first." }
+    let done = gh(dir, ["api", "-X", "PUT", "repos/$path/merge", "-f", "sha=${m.head}", "-f", "merge_method=${m.way}", "--jq", ".message"])
+    if done.status == DONE { "" } else { "GitHub did not merge it: ${gh_reason(done.output)}" }
+}
+
+fn opens_page(s: State, mut v: ui.View<Msg>) {
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    // Two projects can be the same repository.
+    let (known, rows): (Vec<str>, Vec<(u64, u64)>) = ([], [])
+    for n in 0..s.opens.len() { for m in 0..s.opens[n].rows.len() {
+        let url = s.opens[n].rows[m].url
+        if !known.contains(url) { known.push(url.clone()); rows.push((n, m)) }
+    } }
+    let bad = s.opens.any(|x| !x.problem.is_empty())
+    if rows.is_empty() && !bad {
+        nothing(mut v, "arrow.triangle.pull", "No open pull requests", "The open ones of your projects on GitHub show up here a few seconds after you open this page, with their review, checks and conflicts.") { mut v =>
+            button(mut v, "look", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls))
+        }
+        return
+    }
+    v.scroll("opens", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
+        for (at, name) in [(0u64, "Ready to merge"), (1, "Needs work"), (2, "Waiting")] {
+            let count = 0u64
+            for (n, m) in rows { if stage(s.opens[n].rows[m]) == at { count += 1 } }
+            if count == 0 { continue }
+            section(mut v, "stage$at", name, count) { mut v =>
+                for (n, m) in rows { if stage(s.opens[n].rows[m]) == at { open_row(s, s.opens[n], s.opens[n].rows[m], mut v) } }
+            }
+        }
+        for x in s.opens {
+            if x.problem.is_empty() { continue }
+            banner(mut v, "bad${x.project}-${x.dir}", "exclamationmark.triangle.fill", AMBER, "Cannot list ${if x.repo.is_empty() { std.path.file_name(x.dir) ?? x.dir } else { x.repo.clone() }}: ${headline(x.problem, 200)}", "", .Refresh)
+        }
+    }
+}
+
+priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
+    let color = if o.doing == MERGED || (o.doing.is_empty() && stage(o) == 0) { GREEN } else if stage(o) == 1 { RED } else { MUTED }
+    let asked = s.view.merging.url == o.url
+    v.col("open-${o.url}", ui.Box { gap: 10.0, pad: ui.Insets.xy(11.0, 9.0) }) { mut v =>
+        v.row("row", ui.Box { align: .Center, gap: 11.0 }) { mut v =>
+            icon(mut v, "icon", "arrow.triangle.pull", 14.0, color)
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+                let quiet = meta(mut v)
+                para(mut v, "title", o.title, title)
+                para(mut v, "about", "${x.repo} #${o.number} by ${o.author}, into ${o.base}", quiet)
+                para(mut v, "state", if o.doing.is_empty() { open_words(o) } else { o.doing.clone() }, face(mut v, 12.0, ui.FACE_MEDIUM, color))
+            }
+            for n in 0..s.projects.len() { for t in s.pulls {
+                if t.url == o.url && !t.follow && spot(s.projects[n], t.task) is .Some(k) && away(s.projects[n], k) == 0 { row_button(mut v, "task$n-$k", tag(s.projects[n], k), "Open ${tag(s.projects[n], k)}", .Open(n, k)) }
+            } }
+            row_button(mut v, "visit", "Open", "Open #${o.number} on GitHub", .Link(o.url.clone()))
+            if o.doing.is_empty() && !o.draft && !o.conflict && !x.ways.is_empty() && !asked { button(mut v, "merge", "", "Merge", if stage(o) == 0 { .Primary } else { .Secondary }, .AskMerge(o.url.clone(), "")) }
+        }
+        if !o.trouble.is_empty() { para(mut v, "trouble", o.trouble, face(mut v, 12.0, ui.FACE_REGULAR, RED)) }
+        if !asked { return }
+        let m = s.view.merging
+        let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
+        v.col("ask", ui.Box { gap: 10.0, style: well }) { mut v =>
+            para(mut v, "words", "Merge #${o.number} into ${m.base}, at commit ${m.head[0..if m.head.len() < 7 { m.head.len() } else { 7 }]}?${if stage(o) == 0 { "" } else { " It is not ready: ${open_words(o)}." }}", body(mut v))
+            v.row("act", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if x.ways.len() > 1 { for way in x.ways { pill(mut v, match way { "merge" => "Merge commit", "squash" => "Squash", _ => "Rebase" }, m.way == way, .AskMerge(o.url.clone(), way.clone())) } }
+                push(mut v)
+                button(mut v, "no", "", "Cancel", .Quiet, .AskMerge("", ""))
+                button(mut v, "yes", "", "Merge now", .Primary, .Merge)
+            }
+        }
+    }
+}
+
+test "open pull requests are sorted by what they need, and only what was seen is merged" {
+    let raw = "[{\"number\":7,\"title\":\"Add export\",\"url\":\"https://github.com/a/b/pull/7\",\"author\":{\"login\":\"ana\"},\"isDraft\":false,\"headRefOid\":\"abc1234def\",\"baseRefName\":\"main\",\"reviewDecision\":\"APPROVED\",\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":[{\"name\":\"t\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}
+,{\"number\":8,\"title\":\"Two\",\"url\":\"https://github.com/a/b/pull/8\",\"author\":{\"login\":\"bo\"},\"isDraft\":false,\"headRefOid\":\"b\",\"baseRefName\":\"main\",\"reviewDecision\":\"\",\"mergeable\":\"CONFLICTING\",\"statusCheckRollup\":[]}
+,{\"number\":9,\"title\":\"Three\",\"url\":\"https://github.com/a/b/pull/9\",\"author\":{\"login\":\"bo\"},\"isDraft\":true,\"headRefOid\":\"c\",\"baseRefName\":\"main\",\"reviewDecision\":\"REVIEW_REQUIRED\",\"mergeable\":\"UNKNOWN\",\"statusCheckRollup\":[]}]"
+    let rows = read_opens(raw)
+    assert rows.len() == 3 && stage(rows[0]) == 0 && stage(rows[1]) == 1 && stage(rows[2]) == 2
+    assert open_words(rows[0]) == "Approved, checks passed" && open_words(rows[1]) == "No checks, has conflicts" && open_words(rows[2]) == "Draft, Needs a review, no checks"
+    let about = "\"viewerDefaultMergeMethod\":\"SQUASH\",\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":false}"
+    assert read_ways("{\"viewerPermission\":\"WRITE\",$about") == ["squash", "merge"] && read_ways("{\"viewerPermission\":\"READ\",$about").is_empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let x = OpenRepo { project: 1, dir: "/code", repo: "a/b", ways: ["squash", "merge"], rows: move rows }
+        keep_open(mut db, x)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        ask_merge(mut s, "https://github.com/a/b/pull/7", "")
+        assert s.view.merging.way == "squash" && s.view.merging.head == "abc1234def"
+        // A push after the question is not merged, also when the way is picked again.
+        x.rows[0].head = "new"
+        keep_open(mut db, x)?
+        let _ = sync(mut db, mut s)?
+        ask_merge(mut s, "https://github.com/a/b/pull/7", "merge")
+        assert s.view.merging.way == "merge" && s.view.merging.head == "abc1234def"
+        start_merge(mut db, mut s)?
+        let _ = sync(mut db, mut s)?
+        assert s.view.notice.contains("changed after you looked") && s.opens[0].rows[0].doing.is_empty()
+        note_merge(mut db, "https://github.com/a/b/pull/7", MERGED, "")?
+        let _ = sync(mut db, mut s)?
+        assert s.opens[0].rows[0].doing == MERGED && s.opens[0].rows[1].doing.is_empty()
+        // Nothing here is on GitHub any more.
+        list_opens(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.opens.is_empty()
+    }
+}

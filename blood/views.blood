@@ -1,0 +1,836 @@
+namespace threadlane
+
+fn short_label(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let end = value.floor_char_boundary(limit)
+    "${value[0..end]}…"
+}
+
+/// A task that never ran has no status of its own, so it must not read as waiting for a machine.
+fn state(p: Project, k: u64) -> str {
+    // A goal is not done while tasks from its plan are.
+    if p.tasks[k].kind == GOAL && latest(p, k) == DONE {
+        for run in p.runs { if run.live && run.task < p.tasks.len() && p.tasks[run.task].goal == p.tasks[k].id { return RUNNING } }
+    }
+    if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
+}
+
+/// The task's number, the same one the terminal commands use.
+fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" } else { "T-${k + 1}" } }
+
+fn column(status: str) -> u64 {
+    match status {
+        "Running" | "Approved" | "Declining" => 1u64
+        "Done" => 3
+        "Queued" | "Not started" => 0
+        _ => 2
+    }
+}
+
+/// Whether this task already has a run in progress.
+fn active(s: State, k: u64) -> bool {
+    for job in s.live {
+        if job.project == s.project && s.projects[job.project].runs[job.index].task == k { return true }
+    }
+    false
+}
+
+/// Who ran it, naming the machine only when it is another one.
+fn worker(run: Run) -> str {
+    if run.node.is_empty() || run.node == "Local" { return run_name(run) }
+    "${run_name(run)} on ${run.node}"
+}
+
+/// The first line of a prompt, for places that name a task.
+fn headline(prompt: str, limit: u64) -> str {
+    for line in std.text.lines(prompt) { if !line.trim().is_empty() { return short_label(line.trim(), limit) } }
+    ""
+}
+
+fn worker_line(p: Project, k: u64) -> str {
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.task == k && !taken_back(r) { return worker(r) }
+    }
+    ""
+}
+
+fn task_card(p: Project, k: u64, now: i64, mut v: ui.View<Msg>) {
+    let card = ui.Style {
+        bg: .Some(rgb(v, SHEET)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, EDGE))
+        radius: 9.0, pad: ui.Insets.all(12.0)
+    }
+    let status = state(p, k)
+    let name = headline(p.tasks[k].text, 110)
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
+        v.col("lines", ui.Box { gap: 8.0 }) { mut v =>
+            let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+            para(mut v, "title", name, title)
+            let quiet = meta(mut v)
+            let worker = worker_line(p, k)
+            let when = ended_ago(p, k, now)
+            para(mut v, "meta", "${tag(p, k)}${if worker.is_empty() { "" } else { " · $worker" }}${if when.is_empty() { "" } else { " · $when" }}", quiet)
+            // The lane already says the common statuses.
+            // The task's page has the exit code. It does not fit on a card in the small window.
+            if !(status == "Not started" || status == RUNNING || status == WAITING || status == DONE) { chip(mut v, "state", if status.starts_with("Failed (") { "Failed" } else { status }) }
+        }
+    }
+}
+
+/// When the task's last run ended, or nothing while one is under way.
+fn ended_ago(p: Project, k: u64, now: i64) -> str {
+    if last_run(p, k) is .Some(j) && !p.runs[j].live && column(state(p, k)) != 1 { ago(now, p.runs[j].at) } else { "" }
+}
+
+fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool = false) {
+    let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let status = state(p, k)
+    let name = headline(p.tasks[k].text, 90)
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
+        let quiet = meta(mut v)
+        let title = body(mut v)
+        v.text_box("id", tag(p, k), .Fixed(44.0), .Hug, quiet)
+        v.text_box("title", name, .Fill, .Hug, title)
+        run_columns(mut v, worker_line(p, k), ended_ago(p, k, now), status, tight)
+    }
+}
+
+/// The end of a row in a list of tasks or runs, in columns that line up from row to row.
+priv fn run_columns(mut v: ui.View<Msg>, who: str, when: str, status: str, tight: bool = false) {
+    let quiet = meta(mut v)
+    let small = tight || narrow(mut v)
+    v.text_box("who", short_label(who, if small { 19 } else { 26 }), .Fixed(if small { 120.0 } else { 160.0 }), .Hug, quiet)
+    if !small { v.text_box("when", if when.is_empty() { " " } else { when.clone() }, .Fixed(84.0), .Hug, quiet) }
+    v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
+}
+
+fn board(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let open: Vec<u64> = []
+    let old: Vec<u64> = []
+    let later: Vec<u64> = []
+    for k in 0..p.tasks.len() { if away(p, k) == 0 { if p.tasks[k].kind != CHAT { open.push(k) } } else if away(p, k) == LATER { later.push(k) } else if away(p, k) == ARCHIVED { old.push(k) } }
+    if open.is_empty() && old.is_empty() && later.is_empty() {
+        nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
+            if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
+        }
+        return
+    }
+    let count = [0u64, 0, 0, 0]
+    for k in open { count[column(state(p, k))] += 1 }
+    v.row("modes", ui.Box { align: .Center, h: .Fixed(30.0) }) { mut v =>
+        let quiet = muted(mut v)
+        v.text("total", if open.len() == 1 { "1 task" } else { "${open.len()} tasks" }, quiet)
+        if !later.is_empty() && s.view.layout == 0 { button(mut v, "later", "", "${later.len()} for later", .Quiet, .Layout(1)) }
+        push(mut v)
+        if p.gone_as == 0 { button(mut v, "hold", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Resume project" } else { "Pause project" }, .Quiet, .Hold(!p.paused)) }
+        v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+        ui.kit.segments(mut v, "mode", ["Board", "List", "Graph"], s.view.layout, 195.0, theme(v)) { i => .Layout(i) }
+    }
+    if p.paused { banner(mut v, "paused", "pause.fill", AMBER, "This project is paused. Running agents finish, and nothing new starts.", "", .Refresh) }
+    if s.view.layout == 2 { graph(p, mut v); return }
+    if s.view.layout == 1 {
+        v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            for n in 0..open.len() { task_row(p, open[open.len() - 1 - n], s.now, mut v) }
+            if !later.is_empty() {
+                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+                v.row("later", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Later", quiet) }
+                for n in 0..later.len() { task_row(p, later[later.len() - 1 - n], s.now, mut v) }
+            }
+            if !old.is_empty() {
+                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+                v.row("archived", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Archived", quiet) }
+                for n in 0..old.len() { task_row(p, old[old.len() - 1 - n], s.now, mut v) }
+            }
+        }
+        return
+    }
+    let lane = v.style(ui.Style { bg: .Some(rgb(v, LANE)), radius: 11.0, pad: ui.Insets.all(8.0) })
+    v.row("lanes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        for i in 0..4u64 {
+            v.col(LANES[i], ui.Box { w: .Fill, h: .Fill, style: lane, gap: 8.0 }) { mut v =>
+                v.row("title", ui.Box { align: .Center, gap: 7.0, h: .Fixed(28.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    let dot = v.style(ui.Style { bg: .Some(rgb(v, [MUTED, BLUE, AMBER, GREEN][i])), radius: 4.0 })
+                    v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+                    let name = strong(mut v)
+                    let quiet = meta(mut v)
+                    v.text("lane", LANES[i], name)
+                    v.text("count", "${count[i]}", quiet)
+                }
+                if count[i] == 0 { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet."][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
+                v.scroll("cards", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+                    for n in 0..open.len() {
+                        let k = open[open.len() - 1 - n]
+                        if column(state(p, k)) == i { task_card(p, k, s.now, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The agent and machine for the next run.
+fn pickers(s: State, mut v: ui.View<Msg>) {
+    let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+    let off = s.projects[s.project].off.clone()
+    v.col("agents", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("label", "Agent", quiet)
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], if off.contains(AGENTS[a]) { "Off here" } else { "" }, s.view.role.is_empty() && s.view.agent == a, .Agent(a)) }
+        for m in s.team { choice(mut v, "team-${m.name}", short_label(m.name, 18), if off.contains(m.name) || off.contains(m.agent) { "Off here" } else { m.agent.clone() }, s.view.role == m.name, .Role(m.name.clone())) }
+    }
+    v.col("targets", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("label", "Machine", quiet)
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        for n in 0..s.nodes.len() {
+            let name = s.nodes[n]
+            choice(mut v, name, if n == 0 { "This computer" } else { name.clone() },
+                if is_paused(s, name) { "Paused" } else if busy(s, name) { "Busy" } else { "" }, s.target == n, .Target(n))
+        }
+    }
+}
+
+/// Earlier tasks the open one can wait for, newest first.
+// shortcut: shows the last six, add a search when boards get long. `threadlane add --after` takes any task.
+fn order(s: State, k: u64, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    if k >= p.tasks.len() { return }
+    let rows: Vec<u64> = []
+    for n in 0..k {
+        let other = k - 1 - n
+        let picked = p.tasks[k].after.contains(p.tasks[other].id)
+        if picked || (rows.len() < 6 && away(p, other) == 0 && p.tasks[other].kind != CHAT) { rows.push(other) }
+    }
+    if rows.is_empty() { return }
+    let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+    v.col("after", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("label", "Start after", quiet)
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        for other in rows {
+            let picked = p.tasks[k].after.contains(p.tasks[other].id)
+            choice(mut v, "after$other", short_label("${tag(p, other)} ${headline(p.tasks[other].text, 40)}", if finished(p, other) { 14 } else { 20 }), if finished(p, other) { "Done" } else { "" }, picked, .After(p.tasks[other].id), true)
+        }
+    }
+}
+
+/// Whether a task and its options have to share little room.
+fn narrow(mut v: ui.View<Msg>) -> bool { v.width() < 1000.0 }
+
+fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let running = active(s, k)
+    let lead = p.tasks[k].kind == GOAL
+    let task = p.tasks[k].text
+    let reviewing = s.view.review.open && s.view.review.run < p.runs.len() && p.runs[s.view.review.run].task == k && !p.runs[s.view.review.run].changes.is_empty()
+    v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 10.0 } else { 24.0 } }) { mut v =>
+        v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(.Tasks)) }
+                else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
+                let quiet = muted(mut v)
+                v.text("id", tag(p, k), quiet)
+                chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { state(p, k) })
+                task_tools(s, k, running, mut v)
+            }
+            let title = face(mut v, 19.0, ui.FACE_SEMIBOLD, INK)
+            let name = headline(task, 180)
+            if s.view.rewrite.is_empty() {
+                para(mut v, "title", name, title)
+                v.describe_heading()
+            } else { task_editor(s, mut v) }
+            if !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+            // One reply box continues the newest session. Older ones resume from their own row.
+            let last: Option<u64> = .None
+            for j in 0..p.runs.len() { if p.runs[j].task == k && !p.runs[j].session.is_empty() && !taken_back(p.runs[j]) { last = .Some(j) } }
+            let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
+            let waits = last is .Some(j) && waits_only(p.runs[j])
+            if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
+                quoted_chip(s, mut v)
+                waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
+                let box = framed(mut v, 8.0)
+                v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
+                    let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
+                    talk(s, mut v, "follow", REPLY_BOX, if asked { "Answer $who…" } else { "Ask $who for a change…" }, s.view.follow, .Resume(p.runs[j].id)) { move text => .Follow(move text) }
+                    button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics)
+                    button(mut v, "send", "arrow.up", if asked { "Answer" } else { "Resume" }, .Primary, .Resume(p.runs[j].id))
+                }
+            }
+            // Where the reply was written, because the cards below can be long.
+            else if running && last_run(p, k) is .Some(j) && !p.runs[j].session.is_empty() { unread_strip(s, p.runs[j], mut v) }
+            // Without a reply box they go with the next run.
+            else if away(p, k) == 0 && !running && !reviewing && !s.pics.is_empty() {
+                let quiet = muted(mut v)
+                v.text("with", "These go with the next run:", quiet)
+                waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
+            }
+            if reviewing { review_pane(s, mut v); return }
+            v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+                for at in 0..s.live.len() { if s.live[at].project == s.project && !s.live[at].request.is_empty() && p.runs[s.live[at].index].task == k { request_card(s, at, 0, mut v) } }
+                summary(s, k, mut v)
+                if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
+                let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
+                if s.view.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
+                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, s.now, mut v, true) } } }
+                let any = false
+                for n in 0..p.runs.len() {
+                    let j = p.runs.len() - 1 - n
+                    if p.runs[j].task != k || taken_back(p.runs[j]) { continue }
+                    any = true
+                    run_card(s, j, !running && last != .Some(j), !running, mut v)
+                }
+                if !any {
+                    let quiet = muted(mut v)
+                    para(mut v, "none", if k < p.tasks.len() && pulls_of(s, p.tasks[k].id).any(|x| x.follow) { "What is new on GitHub appears here and in Inbox. Run this task only if an agent should work on it." } else { "This task has not run yet. Choose an agent and a machine, then run it." }, quiet)
+                }
+            }
+        }
+        // Reading changes takes the room of the choices for the next run.
+        if reviewing { return }
+        let side = framed(mut v, 14.0)
+        v.col("options", ui.Box { w: .Fixed(if narrow(mut v) { 206.0 } else { 236.0 }), h: .Fill, gap: 16.0, style: side }) { mut v =>
+            // The choices scroll, so the button below them is always in reach.
+            v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
+                pickers(s, mut v)
+                if p.tasks[k].kind != CHAT && !lead { order(s, k, mut v) }
+                if narrow(mut v) { run_policy(s, lead, mut v) }
+            }
+            rule(mut v, "foot")
+            model_menu(s, mut v, true)
+            if running {
+                v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE))
+                    let quiet = muted(mut v)
+                    // The small window has no room for this beside "Stopping…", and the title's badge says it too.
+                    if !narrow(mut v) { v.text("label", if state(p, k) == RUNNING { "In progress" } else { state(p, k) }, quiet) }
+                    push(mut v)
+                    if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(p.runs[j].id)) }
+                }
+                if last_run(p, k) is .Some(j) { give_button(s, j, mut v) }
+            } else if away(p, k) > 0 {
+                let quiet = muted(mut v)
+                para(mut v, "archived", if away(p, k) == LATER { "Set aside for later. Move it to the tasks to run it." } else { "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch." }, quiet)
+            } else {
+                // The reply box has its own button for them.
+                if !p.runs.any(|r| r.task == k && !r.session.is_empty() && !taken_back(r)) { button_sized(mut v, "attach", "photo", "Attach images", .Quiet, .Fill, .AddPics) }
+                button_sized(mut v, "Run task", "play.fill", if last_run(p, k) is .None { "Run task" } else if lead { "Plan again" } else { "Run again" }, .Primary, .Fill, .Run)
+                if !lead && !s.team.is_empty() { button_sized(mut v, "all", "", "Run with whole team", .Secondary, .Fill, .RunTeam) }
+                if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
+            }
+            // In the small window it scrolls, so the choices keep their room.
+            if !narrow(mut v) { run_policy(s, lead, mut v) }
+        }
+    }
+}
+
+/// Whether whoever is chosen waits for a yes before the next run.
+fn asks_first(s: State) -> bool { mode_for(s.team, s.projects[s.project], s.view.role) == 0 }
+
+priv fn run_policy(s: State, lead: bool, mut v: ui.View<Msg>) {
+    let quiet = meta(mut v)
+    para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "${if asks_first(s) { "You approve the launch first." } else { "It starts at once." }} The agent works on its own branch, in a separate copy of the project." }, quiet)
+}
+
+priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<Msg>) {
+    let run = s.projects[s.project].runs[j]
+    let card = framed(mut v, 14.0)
+    v.col("run$j", ui.Box { gap: 10.0, style: card }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if run.publish { icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED) } else { portrait(mut v, "face", whose(run), 22.0) }
+            let name = strong(mut v)
+            let quiet = meta(mut v)
+            v.text("agent", if run.publish { publish_name(run) } else { run_name(run) }, name)
+            if run.node != "Local" && !run.node.is_empty() { v.text("where", "on ${run.node}", quiet) }
+            if !run.model.is_empty() { v.text("model", model_words(run.model), quiet) }
+            push(mut v)
+            if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id)) }
+            let when = if run.live { "" } else { ago(s.now, run.at) }
+            if !when.is_empty() { v.text("when", when, quiet) }
+            chip(mut v, "status", run.status)
+        }
+        if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
+        else if run.auto { by_itself(mut v, run.prompt) }
+        else if run.prompt.ends_with(REVIEW_FORM) { by_itself(mut v, "Asked to check the work and to change nothing.") }
+        else if run.prompt.starts_with(REVIEW_BACK) { 
+            let well = v.style(ui.Style { bg: .Some(rgb(v, PICKED)), radius: 11.0, pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("asked", ui.Box { style: well }) { mut v => prose(mut v, "text", run.prompt, text_room(mut v, 0.0, 314.0)) }
+        }
+        else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task].text { said(mut v, run.prompt) }
+        sent_pictures(mut v, run.names)
+        if !run.waiting.is_empty() && run.waiting != SOON {
+            let quiet = muted(mut v)
+            para(mut v, "waiting", run.waiting, quiet)
+        }
+        if !spoken(run).is_empty() { prose(mut v, "output", spoken(run), text_room(mut v, 0.0, 290.0)) }
+        if !run.changes.is_empty() { changes(run, j, idle, besides(s, s.projects[s.project]), mut v) }
+    }
+}
+
+/// Shown below a message until an agent reads it, because its writer has only seconds for a second thought.
+fn unread_words(s: State, r: Run) -> str {
+    let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+    let left = r.due.to_i64() - s.now
+    // The clock of another computer can differ, and then no number is better than a wrong one.
+    if !r.request.is_empty() { "Waits for your approval. $who has not read it." }
+        else if r.due > 0 && left > 0 && left <= HOLD_BACK.to_i64() { "$who reads this in $left second${if left == 1 { "" } else { "s" }}." }
+        else { "$who has not read this yet." }
+}
+
+priv fn unread_strip(s: State, r: Run, mut v: ui.View<Msg>) {
+    if !unread(r) { return }
+    let st = v.style(ui.Style { bg: .Some(wash(v, BG, BLUE, 0.12)), border_w: 1.0, border: .Some(wash(v, BG, BLUE, 0.45)), radius: 9.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } })
+    v.row("unread", ui.Box { align: .Center, gap: 9.0, style: st }) { mut v =>
+        icon(mut v, "icon", "clock", 13.0, BLUE)
+        v.text_box("words", unread_words(s, r), .Fill, .Hug, body(mut v))
+        button(mut v, "back", "", "Take back", .Secondary, .TakeBack(r.id))
+    }
+}
+
+/// Why a turn started that the person did not ask for.
+fn by_itself(mut v: ui.View<Msg>, text: str) {
+    let quiet = muted(mut v)
+    para(mut v, "auto", headline(text, 160), quiet)
+}
+
+/// What the person wrote, set apart from the agent's words.
+fn said(mut v: ui.View<Msg>, text: str) {
+    let bubble = v.style(ui.Style { bg: .Some(rgb(v, PICKED)), radius: 11.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.row("said", ui.Box { justify: .End }) { mut v =>
+        v.col("bubble", ui.Box { w: .Hug, max_w: 520.0, style: bubble }) { mut v =>
+            let ink = body(mut v)
+            v.text("text", text.trim(), ink)
+        }
+    }
+}
+
+/// The room text has on a page that is `max` wide at most, inside `less` of padding and side panels.
+fn text_room(mut v: ui.View<Msg>, max: f32, less: f32) -> f32 {
+    let page = v.width() - 277.0
+    let room = (if max > 0.0 && page > max { max } else { page }) - less
+    if room < 120.0 { 120.0 } else { room }
+}
+
+/// `who` adds the face of that agent.
+fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg, who: str = "") {
+    let st = ui.Style {
+        bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0)
+    }
+    press(mut v, label, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }, st, move msg) { mut v =>
+        if !who.is_empty() { portrait(mut v, "face", who, 18.0) }
+        let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
+        v.text("label", label, ink)
+    }
+}
+
+fn inbox(s: State, mut v: ui.View<Msg>) {
+    let waiting = false
+    for job in s.live { if !job.request.is_empty() { waiting = true } }
+    for p in s.pulls { if !p.news.is_empty() { waiting = true } }
+    if !waiting {
+        nothing(mut v, "tray", "Nothing needs you", "Agents ask here before they start, run a command or open a pull request, and when they need a decision.") { mut _v => }
+        return
+    }
+    let many = 0u64
+    for job in s.live { if !job.request.is_empty() { many += 1 } }
+    if s.view.menu.kind == 0 { ask_keys(s, mut v) }
+    v.scroll("requests", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+        for at in 0..s.live.len() {
+            let job = s.live[at]
+            if job.request.is_empty() { continue }
+            // One question is open at a time, so what a key answers is always on screen in full.
+            if open_ask(s) == .Some(at) { request_card(s, at, many, mut v) } else { ask_line(s, job, mut v) }
+        }
+        for x in s.pulls {
+            if x.news.is_empty() { continue }
+            for p in s.projects { if spot(p, x.task) is .Some(k) { pull_card(s, x, "${project_name(p)} · ${tag(p, k)} · ${headline(p.tasks[k].text, 50)}", mut v) } }
+        }
+    }
+}
+
+/// An open question with everything that can answer it. Without `many` it stands on its task's page, where the reply box takes words.
+fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
+    let job = s.live[at]
+    let i = job.project
+    let j = job.index
+    let run = s.projects[i].runs[j]
+    let name = ask_id(s, job)
+    let writing = s.view.why_for == name
+    let card = framed(mut v, 16.0)
+    v.col("request$i-$j", ui.Box { style: card, gap: 12.0 }) { mut v =>
+        v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
+            let quiet = muted(mut v)
+            v.text("words", if many == 0 { "${worker(run)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run)}" }, quiet)
+        }
+        let lines = std.text.lines(job.question)
+        let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
+        if !lines.is_empty() { para(mut v, "title", ask_title(lines[0]), title) }
+        // The rows below already show an agent's choices.
+        let offered = choices(run)
+        let shown = !offered.is_empty() && lines.len() == offered.len() + 1
+        // A plan with several tasks has a row for each, to tick only some.
+        let (steps, rest) = plan_rows(if job.request == PLAN_REQUEST { job.question.clone() } else { "" })
+        let cleared = cleared_of(s, job)
+        if steps.len() > 1 {
+            v.col("steps", ui.Box { gap: 6.0 }) { mut v => for n in 0..steps.len() { step_row(mut v, steps[n], n + 1, !cleared.contains(n + 1)) } }
+            for n in 0..rest.len() { para(mut v, "rest$n", if rest[n].is_empty() { " " } else { rest[n].clone() }, face(mut v, 12.0, ui.FACE_MONO, SOFT)) }
+        } else if lines.len() > 1 && !shown {
+            // Approving runs exactly this text, so show all of it unformatted.
+            let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
+            v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
+                let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
+                for n in 1..lines.len() { para(mut v, "part$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
+            }
+        }
+        if job.request == ASK_REQUEST {
+            let (pick, why) = recommended(run)
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
+            if pick > 0 { hint(mut v, "Another choice is saved in Notes, so later agents know.") }
+            if many == 0 { return }
+            if writing {
+                let box = framed(mut v, 8.0)
+                v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
+                    entry(mut v, "text", "Answer ${run_name(run)}…", s.view.why) { move text => .WhyText(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .Reply(run.id, s.view.why.clone()))
+                    button(mut v, "cancel", "", "Cancel", .Quiet, .Why(name.clone()))
+                    button(mut v, "send", "arrow.up", "Answer", .Primary, .Reply(run.id, s.view.why.clone()))
+                }
+                return
+            }
+            v.row("words", ui.Box { align: .Center }) { mut v =>
+                button(mut v, "write", "pencil", if offered.is_empty() { "Write an answer" } else { "Answer in your own words" }, .Secondary, .Why(name.clone()))
+                push(mut v)
+                if !offered.is_empty() { hint(mut v, if offered.len() == 1 { "Press 1 to answer" } else { "Press 1 to ${if offered.len() > 9 { 9 } else { offered.len() }} to answer" }) }
+            }
+            return
+        }
+        v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+            if approval(s, job) is .Some(yes) { button(mut v, "Approve once", "checkmark", if cleared.is_empty() { "Approve once" } else { "Approve ${steps.len() - cleared.len()} of ${steps.len()}" }, .Primary, yes.clone()) }
+            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, job.request.clone(), false))
+            button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
+            if job.request == PLAN_REQUEST && cleared.is_empty() && run.plan.contains("\"title\"") {
+                push(mut v)
+                button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
+                button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))
+            }
+            if !rule_for(job.question).is_empty() {
+                push(mut v)
+                button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, job.request.clone()))
+            }
+        }
+        if writing {
+            let box = framed(mut v, 8.0)
+            v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
+                entry(mut v, "text", "Tell the agent what to do instead…", s.view.why) { move text => .WhyText(move text) }
+                v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, job.request.clone()))
+                button(mut v, "send", "", "Decline with this note", .Primary, .Refuse(run.id, job.request.clone()))
+            }
+        } else if many > 0 { hint(mut v, "⌘↩ approves, ⌘⌫ declines${if many > 1 { ", ↑ and ↓ move between questions" } else { "" }}") }
+    }
+}
+
+/// A question's first line without what goes without saying on this computer.
+fn ask_title(line: str) -> str {
+    if !line.starts_with("Start ") && !line.starts_with("Resume ") { return line.clone() }
+    line.replace(" on Local in ", " in ").replace(" in a worktree of ", " in its own copy of ")
+}
+
+/// One task of a plan with everything its approval covers. Pressing it ticks or clears it.
+priv fn step_row(mut v: ui.View<Msg>, lines: Vec<str>, number: u64, ticked: bool) {
+    let st = ui.Style { bg: .Some(rgb(v, if ticked { RAISED } else { CARD })), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) }
+    press(mut v, "step$number", lines[0], if ticked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { gap: 10.0 }, st, .Include(number)) { mut v =>
+        icon(mut v, "tick", if ticked { "checkmark.square.fill" } else { "square" }, 13.0, if ticked { BLOOD } else { FAINT })
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            para(mut v, "title", lines[0], face(mut v, 13.0, ui.FACE_MEDIUM, if ticked { INK } else { MUTED }))
+            for n in 1..lines.len() { para(mut v, "part$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, muted(mut v)) }
+        }
+    }
+}
+
+/// One of an agent's choices, over the full width because it can be long. The one it would take says why.
+priv fn answer_row(mut v: ui.View<Msg>, label: str, number: u64, best: bool, why: str, move msg: Msg) {
+    let st = ui.Style { bg: .Some(rgb(v, RAISED)), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) }
+    press(mut v, "choice-$label", if best { "$label, recommended${if why.is_empty() { "" } else { ": $why" }}" } else { label.clone() }, 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            para(mut v, "label", label, face(mut v, 13.0, ui.FACE_MEDIUM, INK))
+            if !why.is_empty() { para(mut v, "why", why, muted(mut v)) }
+        }
+        if best { v.text("best", "Recommended", face(mut v, 12.0, ui.FACE_MEDIUM, GREEN)) }
+        if number > 0 { v.text("key", "$number", face(mut v, 12.0, ui.FACE_MONO, FAINT)) }
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, words: str) {
+    let quiet = meta(mut v)
+    v.text("hint", key_names(words, std.os.macos()), quiet)
+}
+
+/// A question that waits behind the open one.
+priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
+    let p = s.projects[job.project]
+    let run = p.runs[job.index]
+    let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0) }
+    let lines = std.text.lines(job.question)
+    let title = if lines.is_empty() { "" } else { ask_title(lines[0]) }
+    press(mut v, "line${job.project}-${job.index}", title, 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
+        icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+        let quiet = meta(mut v)
+        v.text("title", short_label(title, 70), ink)
+        push(mut v)
+        v.text("where", "${project_name(p)} · ${called(p, run.task)}", quiet)
+    }
+}
+
+fn routines(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let box = framed(mut v, 10.0)
+    v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        entry(mut v, "text", "What should ${chosen(s)} check or prepare each time?", s.view.routine_text) { move text => .RoutineText(move text) }
+        v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+        rule(mut v, "rule")
+        v.row("schedule", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            icon(mut v, "clock", "clock", 12.0, MUTED)
+            let field = inset(mut v)
+            let wide = if narrow(mut v) { 240.0 } else { 310.0 }
+            v.row("when", ui.Box { w: .Fixed(wide), style: field }) { mut v =>
+                entry(mut v, "when", "weekdays 09:00", s.view.routine_when) { move text => .RoutineWhen(move text) }
+                v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+            }
+            let hint = meta(mut v)
+            para(mut v, "hint", "Or mon,thu 08:00, monthly 1 09:00, every 2h. A time zone can follow, such as Europe/Berlin.", hint)
+        }
+        v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v => for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.role.is_empty() && s.view.agent == i, .Agent(i), AGENTS[i]) } }
+        team_pills(s, mut v)
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            model_menu(s, mut v)
+            if s.view.routine_edit > 0 { button(mut v, "cancel", "", "Cancel", .Quiet, .EditRoutine(0)) }
+            button(mut v, "Add routine", if s.view.routine_edit > 0 { "" } else { "plus" }, if s.view.routine_edit > 0 { "Save" } else { "Add" }, .Primary, .AddRoutine)
+        }
+    }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    let any = false
+    for r in s.routines { if r.project == p.id { any = true } }
+    if !any {
+        nothing(mut v, "clock.arrow.circlepath", "No routines yet", "${AGENTS[s.view.agent]} reads the project on a schedule and reports back. It asks before it starts any work. When nothing changed in the project or on GitHub, it skips that time.") { mut _v => }
+        return
+    }
+    v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+        for r in s.routines {
+            if r.project != p.id { continue }
+            let .Some(k) = spot(p, r.task) else { continue }
+            let editing = s.view.routine_edit == r.id
+            let card = v.style(ui.Style { bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(if editing { wash(v, CARD, BLOOD, 0.6) } else { rgb(v, LINE) }), radius: 10.0, pad: ui.Insets.all(12.0) })
+            let small = narrow(mut v)
+            v.col("routine${r.id}", ui.Box { gap: 10.0, style: card }) { mut v =>
+                v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    portrait(mut v, "face", if r.role.is_empty() { r.agent } else { r.role }, 28.0)
+                    v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        let name = strong(mut v)
+                        let quiet = muted(mut v)
+                        para(mut v, "title", headline(p.tasks[k].text, 90), name)
+                        let who = agent_words(if r.role.is_empty() { r.agent } else { r.role }, r.model)
+                        let where = if r.node == "Local" { who.clone() } else { "$who on ${r.node}" }
+                        para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
+                        if !r.idle.is_empty() { para(mut v, "idle", "Nothing new ${r.idle}, not run", quiet) }
+                    }
+                    if last_run(p, k) is .Some(_) { chip(mut v, "state", state(p, k)) }
+                    if !small { routine_buttons(r, k, editing, mut v) }
+                }
+                if small { routine_buttons(r, k, editing, mut v) }
+            }
+        }
+    }
+}
+
+priv fn routine_buttons(r: Routine, k: u64, editing: bool, mut v: ui.View<Msg>) {
+    v.row("buttons", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        button(mut v, "open", "", "Open", .Secondary, .Task(k))
+        button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id))
+        if editing { button(mut v, "edit", "", "Stop editing", .Quiet, .EditRoutine(0)) } else { button(mut v, "edit", "", "Edit", .Quiet, .EditRoutine(r.id)) }
+        button(mut v, "pause", "", if r.paused { "Resume" } else { "Pause" }, .Quiet, .Pause(r.id))
+        button(mut v, "drop", "", "Remove", .Quiet, .Drop(r.id))
+    }
+}
+
+fn upgrade_words(s: State) -> str {
+    if s.upgrading { return if s.upgrade.version.is_empty() { "Checking…" } else { "Installing version ${s.upgrade.version}…" } }
+    if !s.upgrade.problem.is_empty() { return s.upgrade.problem.clone() }
+    if !s.upgrade.version.is_empty() { return "Version ${s.upgrade.version} is available. Running agents continue while Threadlane restarts." }
+    if s.upgrade.checked { "This is the newest version." } else { "Updates are checked against the project's signature before they are installed." }
+}
+
+fn machines(s: State, mut v: ui.View<Msg>) {
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        for i in 0..s.nodes.len() {
+            let name = s.nodes[i]
+            let picked = s.target == i
+            let status = if i < s.machines.len() { s.machines[i].clone() } else { "Checking…" }
+            let st = ui.Style {
+                bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(if picked { wash(v, CARD, BLOOD, 0.6) } else { rgb(v, LINE) })
+                radius: 10.0, pad: ui.Insets.all(14.0)
+            }
+            press(mut v, "node$i", "$name, $status", if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Target(i)) { mut v =>
+                icon(mut v, "icon", if i == 0 { "laptopcomputer" } else { "server.rack" }, 20.0, if status == "Offline" { FAINT } else { INK })
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    let title = face(mut v, 14.0, ui.FACE_SEMIBOLD, INK)
+                    let quiet = muted(mut v)
+                    v.text("name", if i == 0 { "This computer" } else { name.clone() }, title)
+                    let way = if i == 0 { "Local" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
+                    para(mut v, "agents", "$way · $status", quiet)
+                }
+                if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }
+                if is_paused(s, name) { chip(mut v, "paused", "Paused") }
+                if busy(s, name) { chip(mut v, "state", RUNNING) }
+                icon(mut v, "on", if picked { "largecircle.fill.circle" } else { "circle" }, 14.0, if picked { BLOOD } else { FAINT })
+            }
+            if picked {
+                let box = framed(mut v, 14.0)
+                v.col("options$i", ui.Box { style: box, gap: 10.0 }) { mut v => machine_options(s, name, mut v) }
+            }
+        }
+        let box = framed(mut v, 14.0)
+        v.row("copies", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title = strong(mut v)
+                let quiet = muted(mut v)
+                v.text("name", "Tasks' copies of projects", title)
+                para(mut v, "about", "${copies_words(s.view.copies)}${if s.free > 0 { " This computer has ${size_words(s.free)} free." } else { "" }}", quiet)
+            }
+            if s.view.copies.checked && s.view.copies.count > 0 { button(mut v, "sweep", "", "Remove unused", .Secondary, .Sweep) }
+        }
+    }
+}
+
+fn task_form(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 12.0)
+    v.col("composer", ui.Box { style: box, gap: 12.0 }) { mut v =>
+        talk(s, mut v, "task-entry", TASK_BOX, "What should the agent do?", s.projects[s.project].task_draft, .Submit) { move value => .Edit(move value) }
+        rule(mut v, "rule")
+        v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            let quiet = meta(mut v)
+            let link = !thread_url(s.projects[s.project].task_draft).is_empty()
+            if !link { para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet) }
+            link_buttons(s, mut v)
+            if !link { button(mut v, "Plan", "", "Plan with ${agent_words(chosen(s), picked(s))}", .Secondary, .Plan) }
+            button(mut v, "Create", "", "Create task", .Accent, .Submit)
+        }
+    }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    v.scroll("where", ui.Box { h: .Fill, w: .Fill }) { mut v => task_places(s, mut v) }
+}
+
+/// Where this project's tasks start and which other repositories they get.
+priv fn task_places(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let others = besides(s, p)
+    let card = framed(mut v, 12.0)
+    v.col("places", ui.Box { style: card, gap: 8.0 }) { mut v =>
+        let quiet = muted(mut v)
+        v.row("base", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Tasks start from", .Fixed(110.0), .Hug, quiet)
+            let field = inset(mut v)
+            v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "name", if p.base.is_empty() { "The folder's current commit, or a branch such as origin/main" } else { "${p.base}, or type current for the folder's commit" }, s.view.base_text) { move text => .BaseText(move text) }
+                v.on_key(.Enter, ui.Mods {}, .SaveBase)
+            }
+            if !s.view.base_text.trim().is_empty() { button(mut v, "save", "", "Set branch", .Secondary, .SaveBase) }
+        }
+        rule(mut v, "rule")
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "They work in", .Fixed(110.0), .Hug, quiet)
+            v.text_box("own", if others.is_empty() { "${project_name(p)} only" } else { project_name(p) }, .Fill, .Hug, body(mut v))
+            button(mut v, "add", "plus", "Add repository", .Quiet, .LinkFolder(""))
+        }
+        for b in others {
+            v.row("other-${b.name}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("label", " ", .Fixed(110.0), .Hug, quiet)
+                v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                    v.text("name", b.name, body(mut v))
+                    para(mut v, "dir", b.dir, meta(mut v))
+                }
+                row_button(mut v, "drop", "Remove", "Remove ${b.name}", .Unlink(b.name.clone()))
+            }
+        }
+        if !others.is_empty() && s.nodes.len() > 1 { para(mut v, "here", "On another machine, a task has only ${project_name(p)}.", meta(mut v)) }
+    }
+}
+
+fn folder_form(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 10.0)
+    v.row("path", ui.Box { style: box, gap: 10.0, align: .Center }) { mut v =>
+        icon(mut v, "icon", "folder", 14.0, MUTED)
+        entry(mut v, "folder", "/absolute/path/to/repository", s.view.folder) { move text => .Folder(move text) }
+        v.on_key(.Enter, ui.Mods {}, .OpenFolder)
+        button(mut v, "Open folder", "", "Open folder", .Primary, .OpenFolder)
+    }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "exclamationmark.triangle.fill", RED, s.view.notice, "", .Refresh) }
+}
+
+fn history(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    if p.runs.is_empty() {
+        nothing(mut v, "clock.arrow.circlepath", "No runs yet", "Every time an agent works on a task or answers in Chat, the run is listed here.") { mut _v => }
+        return
+    }
+    let done = 0u64
+    for run in p.runs { if run.status == DONE { done += 1 } }
+    let quiet = muted(mut v)
+    v.text("summary", "${p.runs.len()} runs · $done done", quiet)
+    v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for n in 0..p.runs.len() {
+            let j = p.runs.len() - 1 - n
+            let run = p.runs[j]
+            if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
+            let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+            let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }
+            press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
+                let ink = body(mut v)
+                let small = meta(mut v)
+                v.text_box("id", called(p, run.task), .Fixed(44.0), .Hug, small)
+                v.text_box("task", name, .Fill, .Hug, ink)
+                let used = use_words(run.used)
+                if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
+                run_columns(mut v, worker(run), if run.live { "" } else { ago(s.now, run.at) }, run.status)
+            }
+        }
+    }
+}
+
+test "a new checkout renders an empty state and newly created cards are actionable in every lane" {
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = State {}
+    s.projects[0].directory = "/dev/threadlane"
+    let cmds = ui.Cmds.new<Msg>()
+    let body = ui.key("window").child("middle").child("project")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(body.child("empty").child("create").child("action")).is_some()
+    let left = 0.0f32
+    for i in 0..4u64 {
+        s.projects[0].tasks.push(Task { text: "Run check $i" })
+        if i > 0 {
+            s.projects[0].runs.push(Run { task: i, agent: "Claude", node: "Local", status: LANES[i] })
+        }
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for i in 0..4u64 {
+        let id = body.child("lanes").child(LANES[i]).child("cards").child("task$i").child("action")
+        assert w.control(id).is_some()
+        let .Some(rect) = w.rect_of(id) else { assert false; return }
+        assert rect.w > 100.0 && rect.h > 20.0
+        assert rect.x > left && rect.x + rect.w <= 1240.0
+        assert rect.y >= 0.0 && rect.y < 760.0
+        left = rect.x
+    }
+    on(mut s, .Layout(1), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(body.child("list").child("task3").child("action")).is_some()
+    on(mut s, .Task(3), mut cmds)
+    assert s.view.selected == "Run check 3"
+}
+
+test "a task's headline is its first line with words" { assert headline("\n  First line\nSecond", 40) == "First line" }

@@ -1,0 +1,486 @@
+namespace threadlane
+
+// One request and one response in flight on an authenticated SSH channel.
+// Only the desktop supplies a ticket. Neither peer supplies paths to the other.
+// Raise this whenever a worker of an earlier build would do something else with the same ticket.
+const RELAY_VERSION: u64 = 17
+// Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
+const FRAME_LIMIT: u64 = 16777216
+
+@derive(std.Json) struct Exchange {
+    version: u64 = RELAY_VERSION
+    node: str
+    id: str = ""
+    ticket: str = ""
+    request: str = ""
+    answer: str = ""
+    ack: bool = false
+    stop: bool = false
+}
+
+@derive(std.Json) struct Update {
+    version: u64 = RELAY_VERSION
+    node: str
+    id: str
+    installed: Vec<str> = []
+    request: str = ""
+    question: str = ""
+    result: str = ""
+    progress: str = ""
+    todo: str = ""
+}
+
+@derive(std.Json) struct Station {
+    node: str
+    workspace: str
+}
+
+fn ssh_label(node: str) -> bool {
+    valid_label(node) && !node.starts_with("-")
+}
+
+fn safe_component(name: str, prefix: str) -> bool {
+    if !name.starts_with(prefix) || name.len() <= prefix.len() || name.len() > 160 { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') { return false }
+    }
+    !name.contains("..")
+}
+
+fn valid_exchange(q: Exchange, node: str) -> bool {
+    if q.version != RELAY_VERSION || q.node != node { return false }
+    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() }
+    if !safe_component(q.id, ".job-") { return false }
+    if q.ack { return q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() }
+    if q.answer.is_empty() { return q.request.is_empty() }
+    safe_component(q.request, ".ask-") && valid_answer(q.answer)
+}
+
+fn installed_agents() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let agents: Vec<str> = []
+    for i in 0..AGENTS.len() {
+        if std.sys.which(BINS[i], .AllowScripts) is .Some(_) { agents.push(AGENTS[i].clone()) }
+    }
+    move agents
+}
+
+fn detached(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        detached: true, own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) ?? return false
+    let result = child.detach()
+    match move result {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            c.abort()
+            false
+        }
+    }
+}
+
+fn launch_remote(dir: str, cfg: Station) -> bool needs { std.sys.Process } {
+    let exe = own_path()
+    let cmd = std.sys.argv_command([exe.clone(), "--relay-job", dir.clone(), cfg.node.clone(), cfg.workspace.clone()])
+    std.sys.in_dir(mut cmd, cfg.workspace)
+    detached(cmd)
+}
+
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
+    if !valid_exchange(q, cfg.node) { return .None }
+    let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
+    if q.id.is_empty() { return .Some(move u) }
+    let dir = "$root/${q.id}"
+    if q.ack {
+        if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
+        return .Some(move u)
+    }
+    // A link sends the ticket once. After that the copy here counts.
+    let raw = if q.ticket.is_empty() { std.sys.Fs.read_text("$dir/ticket") ?? return .None } else { q.ticket.clone() }
+    let ticket = std.json.decode<Ticket>(raw) ?? return .None
+    if !ticket.review || ticket.node != cfg.node || ticket.agent >= AGENTS.len() || ticket.session.starts_with("-") { return .None }
+    if !(std.sys.Fs.exists(dir) ?? return .None) {
+        std.sys.Fs.create_dir(dir) ?? return .None
+    }
+    if std.sys.Fs.exists("$dir/ticket") ?? return .None {
+        let old = std.sys.Fs.read_text("$dir/ticket") ?? return .None
+        if old != raw { return .None }
+    } else if !save_projects("$dir/ticket", raw) { return .None }
+    if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
+        if !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg) {
+            let err = Reply { status: NO_START, output: "Check the worker checkout and CLI installation." }
+            u.result = std.json.encode(err)
+            if !save_projects("$dir/result", u.result) { return .None }
+            return .Some(move u)
+        }
+    }
+    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
+    u.result = std.sys.Fs.read_text("$dir/result") ?? ""
+    if !u.result.is_empty() { return .Some(move u) }
+    u.progress = std.sys.Fs.read_text("$dir/progress") ?? ""
+    u.todo = std.sys.Fs.read_text("$dir/todo") ?? ""
+    let job = Live { project: 0, index: 0, dir: dir.clone() }
+    pending(mut job)
+    if !job.request.is_empty() {
+        let token = std.path.file_name(job.request) ?? return .None
+        if token == q.request && !q.answer.is_empty() {
+            if !save_projects("${job.request}/answer", q.answer) { return .None }
+        } else {
+            u.request = token.clone()
+            u.question = job.question.clone()
+        }
+    }
+    .Some(move u)
+}
+
+fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !ssh_label(node) { return 2u8 }
+    let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
+    if !home.starts_with("/") { return 2u8 }
+    let raw = std.sys.Fs.read_text("$home/.threadlane-worker.json") ?? return NOT_SET_UP
+    let cfg = std.json.decode<Station>(raw) ?? return NOT_SET_UP
+    if cfg.node != node || !cfg.workspace.starts_with("/") { return NOT_SET_UP }
+    let root = "$home/.threadlane-jobs"
+    if !(std.sys.Fs.exists(root) ?? return 2u8) { std.sys.Fs.create_dir_mode(root, 448u32) ?? return 2u8 }
+    let lock = std.sys.Fs.try_lock_path("$root/link") ?? return 4u8
+    // An earlier link that has not noticed its end yet.
+    let .Some(guard) = move lock else { return 4u8 }
+    defer guard.release()
+    // A command over SSH gets a bare PATH, often without ~/.local/bin, where Claude and Codex install themselves.
+    adopt_path()
+    let installed = installed_agents()
+    let exe = std.sys.Fs.resolve(own_path()) ?? own_path()
+    let built = stamp(exe)
+    loop {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            if (std.sys.Stdio.read_in(mut buf) ?? return 2u8) == 0 { return 0u8 }
+            if buf.len() > FRAME_LIMIT { return 2u8 }
+            if buf.byte(buf.len() - 1) == 10 { break }
+        }
+        // After an update the desktop connects again, to the new version.
+        if stamp(exe) != built { return 5u8 }
+        reap()
+        let line = buf.to_str() ?? return 2u8
+        let q = std.json.decode<Exchange>(line) ?? return 2u8
+        let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
+        let frame = std.bytes.of_str("${std.json.encode(u)}\n")
+        if frame.len() > FRAME_LIMIT { return 2u8 }
+        std.sys.Stdio.write_out_no_sigpipe(frame.view_of()) ?? return 2u8
+    }
+}
+
+fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.sys.Clock } {
+    let frame = std.bytes.of_str("${std.json.encode(msg)}\n")
+    if frame.len() > FRAME_LIMIT { return .None }
+    child.write_all(frame.view_of()) ?? return .None
+    // A large change can take a while on a slow line. SSH itself notices a dead one sooner.
+    let until = std.sys.Clock.now() + 60000000000
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        let got = child.read_stdout_within(mut buf, until - now) ?? return .None
+        if got == 0 || buf.len() > FRAME_LIMIT { return .None }
+        if buf.byte(buf.len() - 1) == 10 { break }
+    }
+    let text = buf.to_str() ?? return .None
+    let update = std.json.decode<Update>(text) ?? return .None
+    if update.version != RELAY_VERSION || update.node != msg.node || update.id != msg.id { return .None }
+    if !update.request.is_empty() && !safe_component(update.request, ".ask-") { return .None }
+    .Some(move update)
+}
+
+// A response refers to the current request token. Never transfer a decision
+// from a previous question, even when the hub restarts between tool calls.
+fn request_for(dir: str, node: str, id: str) -> Option<Exchange> needs { std.sys.Fs } {
+    let .Some(t) = read_ticket(dir) else { return .None }
+    if t.node != node || !t.review { return .None }
+    let msg = Exchange { node: node.clone(), id: id.clone(), ticket: std.json.encode(t), stop: std.sys.Fs.exists("$dir/stop") ?? false }
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    for entry in entries {
+        if !safe_component(entry.name, ".ask-") { continue }
+        let answer = std.sys.Fs.read_text("$dir/${entry.name}/answer") ?? continue
+        if valid_answer(answer) {
+            msg.request = entry.name.clone()
+            msg.answer = move answer
+            break
+        }
+    }
+    .Some(move msg)
+}
+
+fn receive_update(dir: str, u: Update) -> bool needs { std.sys.Fs } {
+    if !safe_component(u.id, ".job-") || !(std.sys.Fs.exists("$dir/ticket") ?? false) { return false }
+    if !(std.sys.Fs.exists("$dir/claimed") ?? true) {
+        if !claim(dir) { return false }
+    }
+    if !u.result.is_empty() {
+        let reply = std.json.decode<Reply>(u.result) ?? return false
+        if !u.request.is_empty() || reply.session.starts_with("-") { return false }
+    }
+    let entries = std.sys.Fs.list(dir) ?? return false
+    for entry in entries {
+        if safe_component(entry.name, ".ask-") && entry.name != u.request {
+            std.sys.Fs.remove_tree("$dir/${entry.name}") ?? return false
+        }
+    }
+    if !u.result.is_empty() { return save_projects("$dir/result", u.result) }
+    if !u.progress.is_empty() && (std.sys.Fs.read_text("$dir/progress") ?? "") != u.progress && !save_projects("$dir/progress", short_label(u.progress, PROGRESS_LIMIT)) { return false }
+    if !u.todo.is_empty() && u.todo.len() < PROGRESS_LIMIT && (std.sys.Fs.read_text("$dir/todo") ?? "") != u.todo && !save_projects("$dir/todo", u.todo) { return false }
+    if u.request.is_empty() { return true }
+    if !safe_component(u.request, ".ask-") || u.question.is_empty() { return false }
+    let path = "$dir/${u.request}"
+    std.sys.Fs.make_dir_all(path) ?? return false
+    let old = std.sys.Fs.read_text("$path/question") ?? ""
+    if !old.is_empty() { return old == u.question }
+    save_projects("$path/question", u.question)
+}
+
+fn alive(owner: u64) -> bool needs { std.sys.Process } {
+    if owner == 0 { return true }
+    std.sys.Process.kill(owner, 0) ?? return false
+    true
+}
+
+fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let last = 0u64
+    let sent: Vec<str> = []
+    while alive(owner) {
+        let now = std.sys.Clock.now()
+        if last == 0 || now - last > 5000000000 {
+            let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
+            if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
+            last = now
+        }
+        let entries = std.sys.Fs.list(pool) ?? return
+        let active = false
+        for entry in entries {
+            if !safe_component(entry.name, ".job-") { continue }
+            let dir = "$pool/${entry.name}"
+            if std.sys.Fs.exists("$dir/result") ?? true { continue }
+            let .Some(msg) = request_for(dir, node, entry.name) else { continue }
+            if sent.contains(entry.name) { msg.ticket = "" }
+            if std.json.encode(msg).len() >= FRAME_LIMIT {
+                let err = Reply { status: "Dispatch failed", output: "Task exceeds the SSH relay frame limit." }
+                if !save_projects("$dir/result", std.json.encode(err)) { return }
+                continue
+            }
+            let .Some(u) = rpc(mut child, msg) else { return }
+            active = true
+            if !sent.contains(entry.name) { sent.push(entry.name.clone()) }
+            if !receive_update(dir, u) { continue }
+            if !u.result.is_empty() {
+                let ack = Exchange { node: node.clone(), id: entry.name.clone(), ack: true }
+                if rpc(mut child, ack) is .None { return }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(if active { 250 } else { 750 }))
+    }
+}
+
+// Not "threadlane", which is the Rust app's command and may be there too.
+const WORKER_PROGRAM: str = ".local/bin/threadlane-blood"
+// How the program there ends without a usable setup. It ends with 2 when it does not understand this computer.
+const NOT_SET_UP: u8 = 3
+
+/// Why a link ended, for the Machines page. Empty when the machine is only away.
+fn trouble_words(code: i64) -> str {
+    match code {
+        2 => "Has another version of Threadlane. Both need the same one"
+        3 => "Its ~/.threadlane-worker.json is missing or names another machine"
+        127 => "Threadlane is not installed there"
+        _ => ""
+    }
+}
+
+fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(["/usr/bin/ssh", "-T", "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+        "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+        "-o", "RequestTTY=no"])
+    if !config.is_empty() {
+        std.sys.arg(mut cmd, "-F")
+        std.sys.arg(mut cmd, config)
+    }
+    for arg in ["--", node.clone(), WORKER_PROGRAM.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    move cmd
+}
+
+fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !ssh_label(node) { return 2u8 }
+    let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
+    if !home.starts_with("/") { return 2u8 }
+    let config = std.os.env("THREADLANE_SSH_CONFIG") ?? ""
+    if !config.is_empty() && !config.starts_with("/") { return 2u8 }
+    let pool = "$home/.threadlane-links/$node"
+    std.sys.Fs.make_dir_all(pool) ?? return 2u8
+    let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(8)) ?? return 2u8
+    defer guard.release()
+    while alive(owner) {
+        let cmd = ssh_command(node, config, ["--relay-stdio", node.clone()])
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
+            own_group: true, reset_sigpipe: true
+        }
+        let child = std.sys.spawn_io(cmd, opts) ?? return 2u8
+        if owner == 0 {
+            std.sys.Stdio.write_out("Connecting to $node…\n") ?? {
+                child.abort()
+                return 2u8
+            }
+        }
+        sync_link(mut child, pool, node, owner)
+        let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => trouble_words(n.to_i64()), _ => "" }
+        child.abort()
+        if (std.sys.Fs.read_text("$pool/trouble") ?? "") != why { let _ = save_projects("$pool/trouble", why) }
+        if std.sys.Fs.exists(stamp_path(pool, node)) ?? false {
+            std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8
+        }
+        if owner == 0 {
+            std.sys.Stdio.write_out("SSH link closed. Check host, worker configuration and version. Retrying…\n") ?? return 2u8
+        }
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+    0u8
+}
+
+fn route(s: State, name: str) -> str {
+    if s.ssh.contains(name) { "${s.links}/$name" } else { s.pool.clone() }
+}
+
+fn links_dir() -> str needs { std.sys.Env } {
+    // Each space has its own machines.
+    if base_dir() != root_dir() { return "${base_dir()}/links" }
+    let base = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? "")
+    if base.starts_with("/") { "$base/.threadlane-links" } else { "" }
+}
+
+/// Install the newest release on a machine over SSH. It takes the release's own checks there, and does not need the
+/// two versions to understand each other. Returns how that went.
+fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pool = "${links_dir()}/$node"
+    if !ssh_label(node) || !pool.starts_with("/") { return "Only a machine over SSH can be updated from here." }
+    std.sys.Fs.make_dir_all(pool) ?? return "Cannot write to $pool."
+    let _ = save_projects("$pool/update", "Updating Threadlane there…")
+    let cmd = ssh_command(node, std.os.env("THREADLANE_SSH_CONFIG") ?? "", ["--install-update"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 900000000000)
+    let words = update_answer(node, execute(cmd))
+    let _ = save_projects("$pool/update", words)
+    move words
+}
+
+/// What the other machine said about its update, in words.
+fn update_answer(node: str, r: Reply) -> str {
+    for line in std.text.lines(r.output) {
+        let found = std.json.decode<Upgrade>(line) ?? continue
+        if !found.checked { continue }
+        if !found.problem.is_empty() { return "$node could not update: ${short_label(found.problem, 400)}" }
+        if !found.installed { return "$node already has the newest version." }
+        if version_parts(found.version).is_empty() { continue }
+        return "$node now has Threadlane ${found.version}.${if found.version == VERSION { "" } else { " This computer has $VERSION, and both need the same one." }}"
+    }
+    if r.status == "Failed (exit 127)" { return "Threadlane is not installed on $node. Run install.sh there once." }
+    if r.status == "Failed (exit 255)" { return "Cannot reach $node: ${short_label(last_line(r.output), 200)}" }
+    // A key that may only start work gets no further.
+    if r.status == TIMED_OUT { "$node did not finish the update in 15 minutes." } else { "$node did not answer. If its SSH key may only start work, run install.sh there." }
+}
+
+fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.machines.clear()
+    s.updates.clear()
+    for name in s.nodes {
+        s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
+        let installed = if name == "Local" { installed_agents() }
+            else { roster(route(s, name), name) ?? {
+                let why = if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/trouble") ?? "" } else { "" }
+                s.machines.push(if why.is_empty() { "Offline" } else { why })
+                continue
+            } }
+        let label = if installed.is_empty() { "No agent CLIs found" } else { std.text.join(installed, ", ") }
+        s.machines.push(move label)
+    }
+}
+
+test "remote RPC rejects unattended execution, reattaches by ticket and retains output until acknowledged" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let root = "/spool"
+        let dir = "$root/.job-42"
+        std.sys.Fs.make_dir_all(dir) ?? { assert false; return }
+        let t = Ticket { node: "host", agent: 0, prompt: "run" }
+        let q = Exchange { node: "host", id: ".job-42", ticket: std.json.encode(t) }
+        let agents: Vec<str> = ["Codex"]
+        assert worker_sync(q, cfg, root, agents).is_none()
+        t.review = true
+        q.ticket = std.json.encode(t)
+        assert claim(dir)
+        assert worker_sync(q, cfg, root, agents).is_some()
+        t.prompt = "different prompt"
+        let collision = Exchange { node: "host", id: ".job-42", ticket: std.json.encode(t) }
+        assert worker_sync(collision, cfg, root, agents).is_none()
+        assert save_projects("$dir/progress", "› ls")
+        let .Some(live) = worker_sync(q, cfg, root, agents) else { assert false; return }
+        assert live.progress == "› ls" && live.result.is_empty()
+        let reply = Reply { status: "Done", output: "answer", session: "thread-id" }
+        let data = std.json.encode(reply)
+        assert save_projects("$dir/result", data)
+        for _ in 0..2u64 {
+            let .Some(r) = worker_sync(q, cfg, root, agents) else { assert false; return }
+            assert r.result == data
+        }
+        let ack = Exchange { node: "host", id: ".job-42", ack: true }
+        assert worker_sync(ack, cfg, root, agents).is_some()
+        assert !(std.sys.Fs.exists(dir) ?? true)
+    }
+}
+
+priv fn told(out: str, status: str) -> str { update_answer("build", Reply { status: status.clone(), output: out.clone() }) }
+
+test "another machine's update is told in words, whatever it answers" {
+    assert told("motd\n${std.json.encode(Upgrade { checked: true, installed: true, version: "9.0.0" })}\n", "Done").contains("9.0.0. This computer has")
+    assert told(std.json.encode(Upgrade { checked: true }), "Done").contains("already") && told(std.json.encode(Upgrade { checked: true, problem: "No disk." }), "Failed (exit 1)").ends_with("No disk.")
+    // A key that is limited to the relay ends without a word.
+    assert told("", "Done").contains("install.sh") && told("sh: not found", "Failed (exit 127)").contains("not installed") && told("", "Failed (exit 255)").starts_with("Cannot reach")
+}
+
+test "network and mounted machines use separate directories" {
+    let s = State { pool: "/mount", links: "/local", ssh: ["server"] }
+    assert route(s, "server") == "/local/server"
+    assert route(s, "other") == "/mount"
+    assert !ssh_label("-F")
+    assert !ssh_label("host;pwd")
+    assert !ssh_label("root@host")
+    assert ssh_label("build_2")
+}
+
+priv fn field_names(source: str, name: str) -> str {
+    let names: Vec<str> = [name.clone()]
+    let inside = false
+    for line in std.text.lines(source) {
+        if line.contains("struct $name {") { inside = true; continue }
+        if !inside { continue }
+        if line == "}" { break }
+        let row = line.replace("@std.Json(omit_empty)", "").trim()
+        if row.starts_with("//") { continue }
+        let end = row.find(":") ?? continue
+        names.push(row[0..end].clone())
+    }
+    std.text.join(names, " ")
+}
+
+test "a change to what workers receive comes with a new version" {
+    provide { std.sys.Host } {
+        let rows: Vec<str> = ["$RELAY_VERSION"]
+        for (file, name) in [("worker", "Ticket"), ("actions", "Deed"), ("hub", "Reply"), ("relay", "Exchange"), ("relay", "Update")] {
+            rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
+        }
+        // If this fails, raise RELAY_VERSION, then write the new version and fields here.
+        assert std.text.join(rows, "\n") == "17\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+    }
+}

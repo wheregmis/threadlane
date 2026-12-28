@@ -1,0 +1,86 @@
+namespace threadlane
+
+// Starting the hub when the person logs in, so routines continue after a restart. macOS reads a launch agent,
+// and Linux a systemd user service.
+const LOGIN_LABEL: str = "dev.threadlane.blood"
+const UNIT: str = "threadlane-blood.service"
+
+fn on_mac() -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/System/Library/LaunchAgents") ?? false }
+
+fn login_file() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.os.env("HOME") ?? return ""
+    if !home.starts_with("/") { return "" }
+    if on_mac() { "$home/Library/LaunchAgents/$LOGIN_LABEL.plist" } else { "${std.os.env("XDG_CONFIG_HOME") ?? "$home/.config"}/systemd/user/$UNIT" }
+}
+
+fn at_login() -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(login_file()) ?? false }
+
+fn xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// The job macOS reads at login. It gets this PATH, because the usual one there does not have the agent CLIs.
+fn login_job(exe: str, home: str, path: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>Label</key><string>$LOGIN_LABEL</string>
+<key>ProgramArguments</key><array><string>${xml(exe)}</string><string>--hub</string></array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(path)}</string><key>THREADLANE_BLOOD_HOME</key><string>${xml(home)}</string></dict>
+<key>RunAtLoad</key><true/>
+<key>AbandonProcessGroup</key><true/>
+</dict></plist>
+"
+}
+
+/// Text for a quoted value in a systemd unit.
+fn unit_text(text: str) -> str { text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("\n", "\\n") }
+
+/// The service systemd starts at login. Agents outlive the hub, so stopping it ends only the hub itself.
+fn login_unit(exe: str, home: str, path: str) -> str {
+    // The colon keeps a dollar sign in the path as it is.
+    "[Unit]
+Description=Threadlane hub
+
+[Service]
+ExecStart=:\"${unit_text(exe)}\" --hub
+Environment=\"PATH=${unit_text(path)}\" \"THREADLANE_BLOOD_HOME=${unit_text(home)}\"
+KillMode=process
+
+[Install]
+WantedBy=default.target
+"
+}
+
+fn systemctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["systemctl", "--user"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    execute(cmd).status == DONE
+}
+
+/// Turn starting at login on or off. Returns what went wrong, or empty.
+fn set_login(home: str, on: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let file = login_file()
+    let mac = on_mac()
+    if file.is_empty() || !mac && !(std.sys.Fs.exists("/run/systemd/system") ?? false) { return "Starting at login works on macOS and on Linux with systemd." }
+    if !on {
+        if !mac && at_login() { let _ = systemctl(["disable", UNIT.clone()]) }
+        if at_login() { std.sys.Fs.remove(file) ?? return "Cannot remove $file." }
+        return ""
+    }
+    let exe = std.sys.Process.self_path() ?? return "Cannot find this program's path."
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/") ?? {}
+    let path = std.os.env("PATH") ?? ""
+    if !save_projects(file, if mac { login_job(exe, home, path) } else { login_unit(exe, home, path) }) { return "Cannot write $file." }
+    if mac || systemctl(["enable", UNIT.clone()]) { return "" }
+    std.sys.Fs.remove(file) ?? {}
+    "systemd did not accept the service, so the hub will not start at login."
+}
+
+test "the login job keeps the CLIs' PATH and escapes what it holds" {
+    let job = login_job("/Apps/A & B/threadlane", "/board", "/opt/bin:/usr/bin")
+    assert job.contains("<string>/Apps/A &amp; B/threadlane</string><string>--hub</string>") && job.contains("<string>/opt/bin:/usr/bin</string>")
+}
+
+test "the systemd service keeps the CLIs' PATH and escapes what it holds" {
+    let unit = login_unit("/opt/100% \"mine\"/threadlane", "/board", "/opt/bin:/usr/bin")
+    assert unit.contains("ExecStart=:\"/opt/100%% \\\"mine\\\"/threadlane\" --hub\n") && unit.contains("Environment=\"PATH=/opt/bin:/usr/bin\" \"THREADLANE_BLOOD_HOME=/board\"\n")
+}

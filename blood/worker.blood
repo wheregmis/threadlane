@@ -1,0 +1,541 @@
+namespace threadlane
+
+@derive(std.Json) struct Ticket {
+    node: str
+    agent: u64
+    prompt: str
+    session: str = ""
+    // The task in one line, for its commits. A prompt can be only an answer, such as "CSV".
+    @std.Json(omit_empty) title: str = ""
+    // What the person sees when a run asks to start. The prompt also holds notes and forms for the agent.
+    @std.Json(omit_empty) asked: str = ""
+    review: bool = false
+    @std.Json(omit_empty) delegated: str = ""
+    @std.Json(omit_empty) tree: str = ""
+    publish: bool = false
+    // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
+    @std.Json(omit_empty) deeds: Vec<Deed> = []
+    @std.Json(omit_empty) model: str = ""
+    // Worktrees of the tasks this one builds on.
+    @std.Json(omit_empty) bases: Vec<str> = []
+    // The branch or commit to start from. Empty means the checkout's own.
+    @std.Json(omit_empty) base: str = ""
+    // The project's other repositories, for a run on the hub's own computer.
+    @std.Json(omit_empty) also: Vec<Beside> = []
+    // What a pull request's title has to start with, if the project has such a rule.
+    @std.Json(omit_empty) titles: Vec<str> = []
+    // How long the agent may take.
+    hours: u64 = 2
+    // Long notes and skills. The prompt says where they are.
+    @std.Json(omit_empty) shelf: Vec<Paper> = []
+}
+
+/// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
+fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
+    let edit = !t.tree.is_empty() && !advisory(t.delegated)
+    let sandbox = if edit { "workspace-write" } else { "read-only" }
+    let resume = !t.session.is_empty()
+    let seen = open.clone()
+    for path in also { seen.push(path.clone()) }
+    let cmd = match t.agent {
+        CODEX => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
+            else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
+        CLAUDE => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash,TodoWrite" } else { "Read,Grep,Glob" }])
+        // OpenCode takes its project folder from PWD, not the process working directory.
+        OPENCODE => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, seen)}",
+            "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
+        _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
+    }
+    if !t.delegated.is_empty() && t.agent == CODEX {
+        for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
+    }
+    if edit && t.agent == CLAUDE {
+        for a in ["--permission-mode", "acceptEdits", "--disallowedTools", denied("Bash(", ":*)")] { std.sys.arg(mut cmd, a) }
+    }
+    if edit && t.agent == ANTIGRAVITY {
+        let deny = denied("\"command(", ")\"")
+        for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
+    }
+    // Codex offers its checklist only when asked to, since 0.152.
+    if edit && t.agent == CODEX { for a in ["-c", "tools.update_plan.enabled=true"] { std.sys.arg(mut cmd, a) } }
+    if edit && t.agent == CODEX && !also.is_empty() { for a in ["-c", "sandbox_workspace_write.writable_roots=${std.json.encode(also)}"] { std.sys.arg(mut cmd, a) } }
+    if t.agent == CLAUDE || t.agent == ANTIGRAVITY { for path in also { std.sys.arg(mut cmd, "--add-dir"); std.sys.arg(mut cmd, path) } }
+    for a in model_args(t.agent, t.model) { std.sys.arg(mut cmd, a) }
+    if !settings.is_empty() {
+        std.sys.arg(mut cmd, "--settings")
+        std.sys.arg(mut cmd, settings)
+    }
+    if resume {
+        match t.agent {
+            CODEX => {}
+            CLAUDE => std.sys.arg(mut cmd, "--resume")
+            OPENCODE => std.sys.arg(mut cmd, "--session")
+            _ => std.sys.arg(mut cmd, "--conversation")
+        }
+        std.sys.arg(mut cmd, t.session)
+    }
+    if t.agent == ANTIGRAVITY { std.sys.arg(mut cmd, "--print") }
+    else { std.sys.arg(mut cmd, "--") }
+    std.sys.arg(mut cmd, t.prompt)
+    move cmd
+}
+
+/// `open` has folders outside the project that the agent may read, such as notes from the Rust app and its shelf.
+fn opencode_config(edit: bool, open: Vec<str>) -> str {
+    let outside = "\"external_directory\":{\"*\":\"deny\""
+    for path in open { outside.push(",${std.json.encode("$path/*")}:\"allow\"") }
+    outside.push("}")
+    if !edit { return "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"deny\",\"read\":\"allow\",\"grep\":\"allow\",\"glob\":\"allow\",\"list\":\"allow\",$outside}}}}" }
+    let shell = denied("\"", "*\":\"deny\"")
+    "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"allow\",$outside,\"bash\":{\"*\":\"allow\",$shell}}}}}"
+}
+
+fn value(row: std.json.Cursor, key: str) -> str {
+    let field = row.field(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+/// What an agent said and did before it ended without an answer, and what the CLI printed as plain text.
+priv fn story(raw: str, a: u64) -> str {
+    let trail: Vec<str> = []
+    let plain: Vec<str> = []
+    let any = false
+    for line in std.text.lines(raw) {
+        if line.starts_with("{\"") { any = true; note(line, a, mut trail) } else if !line.trim().is_empty() { plain.push(line.clone()) }
+    }
+    if !any { return raw.clone() }
+    let told = trail_text(trail)
+    if !told.is_empty() { plain.insert(0, told) ?? {} }
+    if plain.is_empty() { "It ended before it said anything." } else { std.text.join(plain, "\n") }
+}
+
+fn unpack(mut reply: Reply, a: u64) {
+    let body = ""
+    for line in reply.output.lines() {
+        let bytes = std.bytes.of_str(line)
+        let row = std.json.Cursor.new(bytes.view_of())
+        let key = match a { CODEX => "thread_id", CLAUDE => "session_id", OPENCODE => "sessionID", _ => "conversation_id" }
+        let id = value(row, key)
+        if !id.is_empty() && !id.starts_with("-") { reply.session = id.clone() }
+        let kind = value(row, if a == ANTIGRAVITY { "event" } else { "type" })
+        count_use(row, a, kind, mut reply)
+        if kind == "error" {
+            let error = row.field("error") ?? row
+            reply.error = value(error, "message")
+            if value(error, "type").contains("limit") { reply.limit = true }
+            reply.wait = (error.u64_or("retryAfterMs", 0) ?? 0) / 1000
+        }
+        if a == CODEX && kind == "turn.failed" {
+            let error = row.field("error") ?? continue
+            reply.error = value(error, "message")
+        }
+        if a == CLAUDE && kind == "rate_limit_event" {
+            let info = row.field("rate_limit_info") ?? continue
+            reply.limit = value(info, "status") == "rejected"
+            reply.wait = if reply.limit { info.u64_or("resetsAt", 0) ?? 0 } else { 0 }
+        }
+        if a == CODEX && kind == "item.completed" {
+            let item = row.field("item") ?? continue
+            if value(item, "type") == "agent_message" {
+                if !body.is_empty() { body.push("\n") }
+                body.push(value(item, "text"))
+            }
+        }
+        if a == CLAUDE && kind == "result" {
+            if row.bool_or("is_error", false) ?? false {
+                reply.error = value(row, "result")
+                if reply.error.starts_with("Failed to authenticate") || reply.error.starts_with("Not logged in") { reply.error = "$SIGN_IN_AGAIN\n${reply.error}" }
+            } else { body.push(value(row, "result")) }
+        }
+        if a == OPENCODE && kind == "text" {
+            let part = row.field("part") ?? continue
+            body.push(value(part, "text"))
+        }
+        if a == ANTIGRAVITY && kind == "result" {
+            let result = row.field("result") ?? continue
+            body.push(value(result, "response"))
+            reply.error = value(result, "error")
+            // This CLI can report a failure and still exit normally.
+            if !reply.error.is_empty() && reply.status == DONE { reply.status = "Failed" }
+        }
+    }
+    // A CLI also reports errors it recovered from. Only the last one of a failed run matters.
+    if reply.status == DONE { reply.error = "" }
+    if !reply.error.is_empty() {
+        if !body.is_empty() { body.push("\n\n") }
+        body.push(reply.error)
+    }
+    if !body.is_empty() { reply.output = move body } else { reply.output = story(reply.output, a) }
+    reply.output = short_label(reply.output, 65536)
+}
+
+fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
+    let t = std.json.decode<Ticket>(raw) ?? return .None
+    if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
+    if !t.base.is_empty() && !valid_ref(t.base) { return .None }
+    for base in t.bases { if !valid_label(base) { return .None } }
+    // Another machine takes no folders from a hub, only its own workspace.
+    if t.node != "Local" { t.also = [] }
+    for b in t.also { if !valid_label(b.name) || !b.dir.starts_with("/") || (!b.base.is_empty() && !valid_ref(b.base)) { return .None } }
+    for p in t.shelf { if !safe_path(p.path) { return .None } }
+    .Some(move t)
+}
+
+fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(t) = read_ticket(dir) else { return 2u8 }
+    if t.node != node { return 2u8 }
+    // Held until this process ends, so the hub can tell a slow agent from a dead worker.
+    let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
+    let .Some(guard) = move lock else { return 2u8 }
+    defer guard.release()
+    // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
+    if !claim(dir) { return 2u8 }
+    let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
+    let home = std.os.env("HOME") ?? return 2u8
+    // The copy of a finished task may have been cleaned up. Its branch has the work.
+    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(home, cwd, t.tree, [], "") }
+    for b in t.also { if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(annex(home, b), b.dir, t.tree, [], "") } }
+    let kept = tree_path(home, t.tree)
+    let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
+    let copies = parts_of(home, t, cwd, at)
+    let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(t, copies) }
+    if !wanted.problem.is_empty() {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
+    }
+    // Pushing always needs an answer, whoever wrote the ticket.
+    let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
+    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(copies) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}${push_note(copies)}" }
+        else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
+    let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400) } else { "allow" }
+    if said != "allow" {
+        let halted = std.sys.Fs.exists("$dir/stop") ?? false
+        let denied = Reply { status: if halted { STOPPED } else { DECLINED }, output: if halted { "Stopped before launch." } else { if refusal(said).is_empty() { "Denied or expired before launch." } else { "$REFUSED${refusal(said)}" } } }
+        if save_projects("$dir/result", std.json.encode(denied)) { return 0u8 }
+        return 2u8
+    }
+    if t.publish || !t.deeds.is_empty() {
+        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
+        return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
+    }
+    let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
+    defer { if move slot is .Some(held) { held.release() } }
+    let note = ""
+    let root = ""
+    let place = cwd.clone()
+    if !t.tree.is_empty() {
+        let prefix = git(cwd, ["rev-parse", "--show-prefix"])
+        if prefix.status == DONE {
+            let made = prepare(home, cwd, t.tree, t.bases, t.base)
+            if made.status != DONE {
+                return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
+            }
+            root = made.output.clone()
+            place = std.path.normalize("$root/${prefix.output}")
+            for b in t.also {
+                let more = prepare(annex(home, b), b.dir, t.tree, t.bases, b.base)
+                if more.status == DONE { continue }
+                more.output = "${b.name}: ${more.output}"
+                return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
+            }
+        } else {
+            if !t.delegated.is_empty() {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation requires a Git worktree." })) { 0u8 } else { 2u8 }
+            }
+            t.tree = ""
+            note = "Not a Git checkout, so the agent ran read-only.\n"
+        }
+    }
+    let parts = if root.is_empty() { only(cwd, cwd) } else { parts_of(home, t, cwd, root) }
+    // A run without a copy reads the folders themselves.
+    if root.is_empty() { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
+    t.prompt = "${t.prompt}${beside_words(parts, !root.is_empty())}"
+    let also: Vec<str> = []
+    for p in parts { if !p.name.is_empty() { also.push(p.path.clone()) } }
+    if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
+    let open: Vec<str> = [memory_dir()]
+    if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
+    let edit = !root.is_empty() && !advisory(t.delegated)
+    let settings = if t.agent == CLAUDE && t.review {
+        let exe = own_path()
+        hook_settings(exe, dir, edit, open, also)
+    } else { "" }
+    let cmd = turn(t, settings, place, open, also)
+    if t.agent == CLAUDE || t.agent == OPENCODE {
+        let problem = guard_problem()
+        if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
+    }
+    let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
+    let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
+    let bare = t.agent != CLAUDE && t.agent != OPENCODE
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated) } else {
+        if !t.delegated.is_empty() {
+            let args = filtered_env(t.agent, true)
+            args.push(cmd.program.clone())
+            for a in cmd.args { args.push(a.clone()) }
+            cmd = std.sys.argv_command(args)
+        }
+        std.sys.in_dir(mut cmd, place)
+        supervise(cmd, dir, t.agent, limit)
+    }
+    unpack(mut reply, t.agent)
+    judge(mut reply)
+    if !t.session.is_empty() && !reply.session.is_empty() && t.session != reply.session {
+        reply.status = "Session changed"
+        reply.output = "The CLI created a different session.\n${reply.output}"
+    }
+    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if !note.is_empty() { reply.output = "$note${reply.output}" }
+    if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
+}
+
+fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let pool = std.os.env("THREADLANE_POOL") ?? return 2u8
+    let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
+    if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }
+    let installed = installed_agents()
+    let stamp = stamp_path(pool, node)
+    let last = 0i64
+    loop {
+        let now = std.sys.Clock.wall().ns
+        if now - last >= 5000000000 {
+            if !save_projects(stamp, std.json.encode(installed)) { return 2u8 }
+            last = now
+        }
+        let entries = std.sys.Fs.list(pool) ?? return 2u8
+        for entry in entries {
+            if !entry.name.starts_with(".job-") { continue }
+            let dir = "$pool/${entry.name}"
+            if std.sys.Fs.exists("$dir/claimed") ?? true { continue }
+            let .Some(t) = read_ticket(dir) else { continue }
+            if t.node == node && t.review && installed.contains(AGENTS[t.agent]) {
+                let _ = work(dir, node, cwd)
+                last = 0
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+// How many agents run at once on this machine, unless the person chose another number.
+const LOCAL_SLOTS: u64 = 2
+
+/// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
+fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let pool = std.path.parent(dir) ?? return .None
+    // The spaces of this computer share its turns.
+    let turns = if pool == "${base_dir()}/jobs" { "${root_dir()}/jobs" } else { pool.clone() }
+    std.sys.Fs.make_dir_all(turns) ?? {}
+    let _ = save_projects("$dir/holding", "")
+    while !(std.sys.Fs.exists("$dir/stop") ?? false) {
+        for i in 0..told_slots(pool) {
+            let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+            if move free is .Some(held) {
+                std.sys.Fs.remove("$dir/holding") ?? {}
+                return .Some(move held)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    .None
+}
+
+/// Every process below `root`, from one listing.
+fn family(root: u64) -> Vec<u64> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/ps", "-axo", "pid=,ppid="])
+    cmd.stdout = .Capture
+    let listed = execute(cmd)
+    offspring(listed.output, root)
+}
+
+fn offspring(listing: str, root: u64) -> Vec<u64> {
+    let found: Vec<u64> = [root]
+    let at = 0u64
+    while at < found.len() {
+        for line in std.text.lines(listing) {
+            let row = line.trim()
+            let gap = row.find(" ") ?? continue
+            let pid = std.json.decode<u64>(row[0..gap].clone()) ?? continue
+            let parent = std.json.decode<u64>(row[gap..row.len()].trim()) ?? continue
+            if parent == found[at] && !found.contains(pid) { found.push(pid) }
+        }
+        at += 1
+    }
+    let _ = found.remove(0) ?? 0
+    move found
+}
+
+test "a process tree is found in any order and leaves others out" {
+    assert offspring("  30  20\n 20 10\n  9 1\n 10 1\n 40 30\n", 10) == [20, 30, 40]
+}
+
+/// Run an agent until it ends, its time is up, or someone stops it. Ending it ends what it started too.
+fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + limit
+    let open = true
+    let ended = false
+    let status = ""
+    let trail: Vec<str> = []
+    let todo: Vec<Todo> = []
+    let listed = ""
+    let kept = std.bytes.Bytes.new()
+    let shown = ""
+    let last = 0u64
+    while status.is_empty() {
+        if std.sys.Fs.exists("$dir/stop") ?? false { status = STOPPED }
+        else if std.sys.Clock.now() > until { status = TIMED_OUT }
+        else if kept.len() + out.len() > CAPTURE { status = "Too much output" }
+        else if open {
+            // A timeout here only means the agent is quiet.
+            let got = child.read_stdout_within(mut out, 500000000) ?? 1
+            if got == 0 { open = false }
+            // Something the agent left behind can hold the pipe open after the agent itself has ended.
+            else if (child.try_wait() ?? .None) is .Some(x) {
+                status = exit_words(x)
+                ended = true
+            }
+        } else if (child.wait_within(500000000) ?? .None) is .Some(x) {
+            status = exit_words(x)
+            ended = true
+        }
+        collect_questions(dir)
+        if std.sys.Clock.now() - last < 1000000000 { continue }
+        last = std.sys.Clock.now()
+        follow(mut out, mut kept, agent, mut trail, mut todo)
+        let list = if todo.is_empty() { "" } else { std.json.encode(todo) }
+        if list != listed && save_projects("$dir/todo", list) { listed = move list }
+        let now = trail_text(trail)
+        if now != shown && save_projects("$dir/progress", now) { shown = move now }
+    }
+    for _ in 0..64u64 {
+        let more = child.read_stdout_within(mut out, 0) ?? 0
+        let also = child.read_stderr_within(mut err, 0) ?? 0
+        if more + also == 0 { break }
+    }
+    // Agents start commands in their own process groups, so ending the agent alone would leave them running.
+    let left: Vec<u64> = if ended { [] } else { family(child.pid().to_u64()) }
+    child.abort()
+    for pid in left { std.sys.Process.kill(pid, 9) ?? {} }
+    follow(mut out, mut kept, agent, mut trail, mut todo)
+    keep_draft(mut kept, trail)
+    kept.push_bytes(out.view_of())
+    let text = std.text.from_utf8_lossy(kept.view_of())
+    if status == DONE && !text.is_empty() { return Reply { status, output: text.clone(), todo } }
+    Reply { status, todo, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
+}
+
+test "ending an agent also ends a command in its own process group" {
+    provide { std.sys.Host } {
+        let r = supervise(std.sys.argv_command(["/bin/sh", "-c", "set -m; /bin/sleep 41 & echo $$!; wait"]), "/nonexistent", 0, 1000000000)
+        assert r.status == "Timed out"
+        let alive = true
+        // The system may take a moment to clear it away.
+        for _ in 0..100u64 {
+            if alive { alive = execute(std.sys.argv_command(["/bin/kill", "-0", r.output.trim()])).status == "Done" }
+        }
+        assert !alive
+    }
+}
+
+const BINS: [str; 4] = ["codex", "claude", "opencode2", "agy"]
+
+fn valid_label(name: str) -> bool {
+    if name.is_empty() || name == "Local" || name.len() > 64 { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// Where a worker says that it is there. The version keeps a hub away from a mounted worker of another build.
+fn stamp_path(pool: str, node: str) -> str { "$pool/worker$RELAY_VERSION-$node" }
+
+fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
+    let path = stamp_path(pool, node)
+    let meta = std.sys.Fs.stat(path) ?? return .None
+    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    .Some(std.json.decode<Vec<str>>(raw) ?? return .None)
+}
+
+fn available(pool: str, node: str, agent: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(installed) = roster(pool, node) else { return false }
+    installed.contains(AGENTS[agent])
+}
+
+test "resume flags keep session and follow-up in separate arguments" {
+    for i in 0..AGENTS.len() {
+        let cmd = turn(Ticket { agent: i, node: "mac", session: "abc-123", prompt: "another turn" }, "", "/code")
+        assert cmd.args.contains("abc-123")
+        assert cmd.args[cmd.args.len() - 1] == "another turn"
+        let flag = ["resume", "--resume", "--session", "--conversation"]
+        assert cmd.args.contains(flag[i])
+    }
+}
+
+test "native event streams return the session and final text" {
+    let events = [
+        "{\"thread_id\":\"x\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}",
+        "{\"session_id\":\"x\",\"type\":\"result\",\"result\":\"ok\"}",
+        "{\"sessionID\":\"x\",\"type\":\"text\",\"part\":{\"text\":\"ok\"}}",
+        "{\"event\":\"result\",\"conversation_id\":\"x\",\"result\":{\"response\":\"ok\"}}",
+    ]
+    for a in 0..4u64 {
+        let r = Reply { status: "Done", output: events[a].clone() }
+        unpack(mut r, a)
+        assert r.session == "x"
+        assert r.output == "ok"
+    }
+}
+
+test "a shared ticket can only be claimed once" {
+    provide { std.sys.MemFs } {
+        let dir = "/pool/.job-case"
+        std.sys.Fs.make_dir_all(dir) ?? { assert false; return }
+        let t = Ticket { node: "build", agent: 0, prompt: "check", review: true }
+        assert save_projects("$dir/ticket", std.json.encode(t))
+        assert read_ticket(dir).is_some()
+        assert valid_label("build-2")
+        assert !valid_label("Local")
+        assert !valid_label("../bad")
+        assert claim(dir)
+        assert !claim(dir)
+    }
+}
+
+fn claim(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.create_dir("$dir/claimed") ?? return false
+    true
+}
+
+test "only a ticket with a worktree can edit, and never pushes by itself" {
+    assert hook_settings("/t", "/j", true).contains("Edit(./**)") && !hook_settings("/t", "/j", false).contains("Edit(")
+    for a in 0..AGENTS.len() {
+        let read = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go" }, "", "/code").args, " ")
+        let edit = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go", tree: "T-1-x" }, "", "/code").args, " ")
+        let grant = ["workspace-write", "Edit,Write,Bash", "\"*\":\"allow\"", "proceed-in-sandbox"]
+        assert edit.contains(grant[a]) && !read.contains(grant[a])
+        if a > 0 { assert edit.contains("git push") }
+        if a == CODEX { assert edit.contains("tools.update_plan.enabled=true") }
+    }
+}
+
+test "a failed agent shows its own message" {
+    let r = Reply { status: "Failed (exit 1)", output: "{\"sessionID\":\"x\",\"type\":\"error\",\"error\":{\"message\":\"No credit\"}}" }
+    unpack(mut r, 2)
+    assert r.output == "No credit" && r.session == "x"
+}
+
+test "a run that was stopped shows what the agent did, not its raw stream" {
+    let r = Reply { status: "Stopped", output: "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Looking.\"}]}}\n\nnetwork is slow" }
+    unpack(mut r, 1)
+    assert r.output == "Looking.\nnetwork is slow" && r.session == "s-1"
+    let quiet = Reply { status: "Stopped", output: "{\"type\":\"system\"}\n" }
+    unpack(mut quiet, 1)
+    assert quiet.output == "It ended before it said anything."
+}

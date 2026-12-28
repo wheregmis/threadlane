@@ -1,0 +1,168 @@
+namespace threadlane
+
+// Enough to see what an agent is doing. The full answer replaces it at the end.
+const TRAIL: u64 = 12
+// Marks a message that Claude is still writing. No message starts with this character.
+const DRAFT: str = "\u{1}"
+// How much is shown of the last entry, which may still be growing. It shows the end, and with the others it fits in PROGRESS_LIMIT.
+const NEWEST: u64 = 16000
+const STEP: u64 = 2000
+const PROGRESS_LIMIT: u64 = 32768
+
+/// Add one event of an agent's stream to its trail of messages and steps. A step starts with "› ".
+fn note(line: str, agent: u64, mut trail: Vec<str>) {
+    let bytes = std.bytes.of_str(line)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let kind = value(row, if agent == ANTIGRAVITY { "event" } else { "type" })
+    if agent == CODEX {
+        let item = row.field("item") ?? return
+        let what = value(item, "type")
+        if kind == "item.started" && what == "command_execution" { step(mut trail, bare(value(item, "command"))) }
+        if kind == "item.completed" && what == "agent_message" { add(mut trail, value(item, "text")) }
+        if kind == "item.completed" && what == "file_change" {
+            let rows = item.field("changes") ?? return
+            while (rows.next_elem() ?? .None) is .Some(change) { step(mut trail, "Edit ${value(change, "path")}") }
+        }
+    } else if agent == CLAUDE && kind == "stream_event" {
+        let event = row.field("event") ?? return
+        let delta = event.field("delta") ?? return
+        if value(delta, "type") != "text_delta" { return }
+        if trail.is_empty() || !trail[trail.len() - 1].starts_with(DRAFT) { trail.push(DRAFT.clone()) }
+        trail[trail.len() - 1].push(value(delta, "text"))
+    } else if agent == CLAUDE && kind == "assistant" {
+        let message = row.field("message") ?? return
+        let parts = message.field("content") ?? return
+        while (parts.next_elem() ?? .None) is .Some(part) {
+            // The whole message takes the place of what was written of it.
+            if value(part, "type") == "text" && !trail.is_empty() && trail[trail.len() - 1].starts_with(DRAFT) { let _ = trail.pop() ?? "" }
+            if value(part, "type") == "text" { add(mut trail, value(part, "text")) }
+            if value(part, "type") == "tool_use" && value(part, "name") != "TodoWrite" { step(mut trail, "${value(part, "name")} ${target(part, "input")}") }
+        }
+    } else if agent == OPENCODE {
+        let part = row.field("part") ?? return
+        if kind == "text" { add(mut trail, value(part, "text")) }
+        if kind == "tool_use" && value(part, "tool") != "todowrite" {
+            let state = part.field("state") ?? return
+            step(mut trail, "${value(part, "tool")} ${target(state, "input")}")
+        }
+    } else if agent == ANTIGRAVITY && kind == "step_update" {
+        let update = row.field("step_update") ?? return
+        if value(update, "step_type") == "tool" && value(update, "state") == "ACTIVE" {
+            let info = update.field("tool_info") ?? return
+            step(mut trail, "${value(update, "tool_name")} ${target(info, "parameters")}")
+        }
+        // This text arrives in pieces.
+        let piece = value(update, "text_delta")
+        if piece.is_empty() { return }
+        if trail.is_empty() || trail[trail.len() - 1].starts_with("› ") { add(mut trail, piece) }
+        else { trail[trail.len() - 1].push(piece) }
+    }
+}
+
+fn add(mut trail: Vec<str>, text: str) {
+    if text.trim().is_empty() { return }
+    trail.push(text.clone())
+    if trail.len() > TRAIL { let _ = trail.remove(0) ?? "" }
+}
+
+fn step(mut trail: Vec<str>, text: str) { add(mut trail, "› ${headline(text, 160)}") }
+
+/// The command inside the shell call that Codex reports.
+fn bare(command: str) -> str {
+    let at = command.find(" -lc ") ?? return command.clone()
+    let inner = command[at + 5..command.len()].trim()
+    if inner.len() > 1 && (inner.starts_with("'") && inner.ends_with("'") || inner.starts_with("\"") && inner.ends_with("\"")) { return inner[1..inner.len() - 1].clone() }
+    move inner
+}
+
+/// The file, command or pattern a tool was given, whichever name the agent uses for it.
+fn target(call: std.json.Cursor, key: str) -> str {
+    let input = call.field(key) ?? return ""
+    for name in ["command", "CommandLine", "file_path", "path", "Path", "filePath", "pattern", "query", "Query"] {
+        let found = value(input, name)
+        if !found.is_empty() { return move found }
+    }
+    ""
+}
+
+/// Move the complete lines of `out` to `kept`, and add them to the trail and the checklist. The pieces of a message that Claude also sends whole are not kept.
+fn follow(mut out: std.bytes.Bytes, mut kept: std.bytes.Bytes, agent: u64, mut trail: Vec<str>, mut todo: Vec<Todo>) {
+    let at = 0u64
+    for n in 0..out.len() {
+        if out.byte(n) != 10 { continue }
+        let line = std.bytes.to_str(out.view_of()[at..n]) ?? ""
+        note(line, agent, mut trail)
+        read_todo(line, agent, mut todo)
+        if agent != CLAUDE || !line.starts_with("{\"type\":\"stream_event\"") { kept.push_bytes(out.view_of()[at..n + 1]) }
+        at = n + 1
+    }
+    out.consume(at)
+}
+
+/// Keep the start of a message whose rest will not come.
+fn keep_draft(mut kept: std.bytes.Bytes, trail: Vec<str>) {
+    if trail.is_empty() || !trail[trail.len() - 1].starts_with(DRAFT) { return }
+    kept.push_str("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(trail[trail.len() - 1].replace(DRAFT, ""))}}]}}\n")
+}
+
+/// The end of a long entry. Its start is cut by a whole STEP at a time, so the text does not slide away under a reader with every word.
+priv fn recent(entry: str) -> str {
+    if entry.len() <= NEWEST { return entry.clone() }
+    let cut = ((entry.len() - NEWEST - 1) / STEP + 1) * STEP
+    "…${entry[entry.floor_char_boundary(cut)..entry.len()]}"
+}
+
+fn trail_text(trail: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    for n in 0..trail.len() {
+        let entry = trail[n].replace(DRAFT, "")
+        rows.push(if n + 1 < trail.len() { short_label(entry, 1200) } else { recent(entry) })
+    }
+    std.text.join(rows, "\n")
+}
+
+test "each agent's stream becomes messages and steps" {
+    let lines = [
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Looking.\"}}\n{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"/bin/zsh -lc 'cat a.txt'\"}}\n{\"type\":\"item.started\"",
+        "{\"type\":\"system\",\"subtype\":\"init\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Looking.\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.txt\"}}]}}\n",
+        "{\"type\":\"text\",\"part\":{\"text\":\"Looking.\"}}\n{\"type\":\"tool_use\",\"part\":{\"tool\":\"read\",\"state\":{\"input\":{\"path\":\"a.txt\"}}}}\n",
+        "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"Look\"}}\n{\"event\":\"step_update\",\"step_update\":{\"text_delta\":\"ing.\"}}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"ACTIVE\",\"tool_name\":\"read_file\",\"tool_info\":{\"parameters\":{\"Path\":\"a.txt\"}}}}\n",
+    ]
+    let steps = ["cat a.txt", "Read a.txt", "read a.txt", "read_file a.txt"]
+    for a in 0..4u64 {
+        let trail: Vec<str> = []
+        let out = std.bytes.Bytes.from_vec(std.bytes.of_str(lines[a]))
+        let kept = std.bytes.Bytes.new()
+        let size = out.len()
+        let todo: Vec<Todo> = []
+        follow(mut out, mut kept, a, mut trail, mut todo)
+        assert trail_text(trail) == "Looking.\n› ${steps[a]}"
+        assert (a == 0) == !out.is_empty() && kept.len() + out.len() == size && trail.len() == 2
+    }
+    let long: Vec<str> = []
+    for n in 0..20u64 { step(mut long, "ls $n") }
+    assert long.len() == TRAIL && long[TRAIL - 1] == "› ls 19"
+}
+
+test "a message that Claude is writing grows, and the whole one takes its place" {
+    let pieces: Vec<str> = []
+    for t in ["One ", "two", "Next"] { pieces.push("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$t\"}}}\n") }
+    let trail: Vec<str> = []
+    let todo: Vec<Todo> = []
+    let kept = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.from_vec(std.bytes.of_str("${pieces[0]}${pieces[1]}"))
+    follow(mut out, mut kept, 1, mut trail, mut todo)
+    assert trail_text(trail) == "One two" && kept.is_empty() && out.is_empty()
+    let whole = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"One two three\"}]}}\n"
+    out.push_str("$whole${pieces[2]}")
+    follow(mut out, mut kept, 1, mut trail, mut todo)
+    assert trail_text(trail) == "One two three\nNext" && kept.len() == whole.len()
+    // A run that is stopped keeps what was written until then.
+    keep_draft(mut kept, trail)
+    let r = Reply { status: "Stopped", output: kept.to_str() ?? "" }
+    unpack(mut r, 1)
+    assert r.output == "One two three\nNext"
+    assert trail_text(["é".repeat(NEWEST)].to_vec()).len() < NEWEST + 8
+    let long = "a".repeat(NEWEST + 1)
+    assert recent("${long}b") == "${recent(long)}b" && recent(long).len() > NEWEST - STEP
+}

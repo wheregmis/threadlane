@@ -1,0 +1,280 @@
+namespace threadlane
+
+// One neutral palette with Blood's crimson for the brand, counts, what is selected and making a task.
+// Other colour is kept for state: blue runs, amber needs you, green is done, red failed.
+const BG: u32 = 0x0b0b0d
+const SIDE: u32 = 0x111114
+const CARD: u32 = 0x151518
+const RAISED: u32 = 0x1f1f24
+const HOVER: u32 = 0x26262c
+const PICKED: u32 = 0x2b2b32
+const LINE: u32 = 0x28282e
+const INK: u32 = 0xf4f4f5
+const MUTED: u32 = 0xa1a1aa
+const FAINT: u32 = 0x85858f
+const BLOOD: u32 = 0xdc1f3a
+const BLUE: u32 = 0x60a5fa
+const AMBER: u32 = 0xfbbf24
+const GREEN: u32 = 0x4ade80
+const RED: u32 = 0xf87171
+// Text on crimson, in both themes.
+const WHITE: u32 = 0xffffff
+// Lists that float and cards on a lane.
+const SHEET: u32 = 0x1f1f25
+const LANE: u32 = 0x121215
+const EDGE: u32 = 0x34343b
+const SOFT: u32 = 0xd4d4d8
+const DIM: u32 = 0x5c5c66
+const LINKED: u32 = 0x7cb7ff
+const ADDED: u32 = 0xbbf7d0
+const GONE: u32 = 0xfecaca
+
+// The page in the light theme, and what each colour above becomes there.
+const PAPER: u32 = 0xfdfdfe
+const DAY: [(u32, u32); 22] = [
+    (BG, PAPER), (SIDE, 0xf5f5f7), (CARD, 0xf8f8fa), (RAISED, 0xf1f1f4), (HOVER, 0xebebef), (PICKED, 0xe3e3e8), (LINE, 0xe2e2e7)
+    (INK, 0x18181b), (MUTED, 0x52525c), (FAINT, 0x696974), (BLUE, 0x2563eb), (AMBER, 0xb45309), (GREEN, 0x15803d), (RED, 0xdc2626)
+    (SHEET, 0xffffff), (LANE, 0xf1f1f4), (EDGE, 0xd2d2d9), (SOFT, 0x3f3f47), (DIM, 0x8b8b96), (LINKED, 0x1d4ed8), (ADDED, 0x14532d), (GONE, 0x7f1d1d)
+]
+
+@derive(Copy) enum Kind { Accent, Primary, Secondary, Quiet }
+
+/// Whether the window is light. The page colour under everything says so, which spares every part a theme to pass on.
+fn light(v: ui.View<Msg>) -> bool {
+    if v.decl.style.is_empty() { return false }
+    let at = v.decl.style[0].to_u64()
+    at < v.decl.styles.len() && v.decl.styles[at].bg == .Some(ui.Color.from_rgb(PAPER, 1.0))
+}
+
+/// Marks a memoized block with the theme, because its colours are built in.
+fn themed(v: ui.View<Msg>, rev: u64) -> u64 { if light(v) { rev ^ 1 } else { rev } }
+
+fn theme(v: ui.View<Msg>) -> ui.tokens.Theme { if light(v) { .Light } else { .Dark } }
+
+/// A palette colour as this window shows it. Any other colour is the same in both themes.
+priv fn shade(v: ui.View<Msg>, c: u32) -> u32 {
+    if !light(v) { return c }
+    for (dark, day) in DAY { if dark == c { return day } }
+    c
+}
+
+fn rgb(v: ui.View<Msg>, c: u32) -> ui.Color { ui.Color.from_rgb(shade(v, c), 1.0) }
+
+/// `c` washed over a surface, blended the way it looks rather than in linear light.
+fn wash(v: ui.View<Msg>, under: u32, c: u32, amount: f32) -> ui.Color { ui.Color.over_srgb(rgb(v, under), rgb(v, c), amount) }
+
+fn face(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(v, color)) })
+}
+
+fn body(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 13.0, ui.FACE_REGULAR, INK) }
+fn muted(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 13.0, ui.FACE_REGULAR, MUTED) }
+fn meta(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 12.0, ui.FACE_REGULAR, FAINT) }
+fn strong(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 13.0, ui.FACE_SEMIBOLD, INK) }
+
+/// Text that fills its container and wraps at the edge.
+/// As much of a text as fits on one line of this width.
+fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${text[0..end].trim()}…"
+        if v.measure_text(cut, font) <= room { return cut }
+    }
+    ""
+}
+
+fn para(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) { v.text_box(key, text, .Fill, .Hug, style) }
+
+/// A clickable surface. A real button underneath owns the name, focus and press, and `body` is drawn over it.
+fn press(mut v: ui.View<Msg>, key: str, label: str, flags: u8, box: ui.Box, st: ui.Style, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: box.w, h: box.h }) { mut v =>
+        let under = v.style(ui.Style { pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8), focus_for: v.scope_id().child("action"), ..st })
+        v.button_box("action", label, .Fill, .Fill, under, move msg)
+        v.describe(flags, "")
+        let over = v.style(ui.Style { pad: st.pad })
+        v.row("face", ui.Box { style: over, ..box }) { mut v =>
+            v.decorative()
+            body(mut v)
+        }
+    }
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: u32) {
+    if std.os.macos() || drawing(symbol).is_empty() { v.system_symbol(key, symbol, size + 4.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(v, color) }) }
+    else { draw_symbol(mut v, key, symbol, size + 3.0, color) }
+    v.decorative()
+}
+
+fn push(mut v: ui.View<Msg>) { v.spacer("push", .Fill, .Fixed(1.0)) }
+
+fn rule(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+fn framed(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.all(pad) })
+}
+
+fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, move msg: Msg) {
+    button_sized(mut v, key, symbol, label, kind, .Hug, move msg)
+}
+
+/// A quiet button in a list. `spoken` also names its row, for a screen reader.
+fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: Msg) {
+    let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 0.0) }
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, justify: .Center }, st, move msg) { mut v =>
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, MUTED)
+        v.text("label", label, ink)
+    }
+}
+
+fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
+    let (bg, hover, edge, color) = match kind {
+        .Accent => (rgb(v, BLOOD), rgb(v, 0xc01a32), rgb(v, BLOOD), WHITE)
+        .Primary => (rgb(v, INK), rgb(v, SOFT), rgb(v, INK), BG)
+        .Secondary => (rgb(v, RAISED), rgb(v, PICKED), rgb(v, EDGE), INK)
+        .Quiet => (ui.Color.clear(), rgb(v, HOVER), ui.Color.clear(), MUTED)
+    }
+    let st = ui.Style {
+        bg: .Some(bg), hover_bg: .Some(hover), border_w: 1.0, border: .Some(edge)
+        radius: 7.0, pad: ui.Insets.xy(11.0, 0.0)
+    }
+    press(mut v, key, label, 0u8, ui.Box { w, h: .Fixed(30.0), align: .Center, justify: .Center, gap: 6.0 }, st, move msg) { mut v =>
+        if !symbol.is_empty() { icon(mut v, "icon", symbol, 11.0, color) }
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, color)
+        v.text("label", label, ink)
+    }
+}
+
+/// A full-width sidebar row. `count` is what needs the person there.
+priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, running: bool, selected: bool, move msg: Msg, place: str = "", lost: bool = false, fresh: u64 = 0) {
+    let st = ui.Style {
+        bg: .Some(if selected { wash(v, SIDE, BLOOD, 0.20) } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, RAISED) })
+        radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
+    }
+    let spoken = "$label${if place.is_empty() { "" } else { " on $place" }}${if lost { ", not reachable" } else { "" }}${if count > 0 { ", $count waiting for you" } else if fresh > 0 { ", $fresh new" } else { "" }}"
+    press(mut v, key, spoken, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(32.0), align: .Center, gap: 9.0 }, st, move msg) { mut v =>
+        icon(mut v, "icon", symbol, 13.0, if selected { BLOOD } else { MUTED })
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { SOFT })
+        v.text("label", label, ink)
+        if !place.is_empty() { v.text("place", place, meta(mut v)) }
+        push(mut v)
+        if lost { icon(mut v, "lost", "exclamationmark.triangle.fill", 11.0, AMBER) }
+        if fresh > 0 {
+            dot(mut v)
+            v.text("fresh", "$fresh", meta(mut v))
+        }
+        if count > 0 { badge(mut v, count) }
+        else if running { ui.kit.spinner(mut v, "running", 11.0, rgb(v, BLUE)) }
+    }
+}
+
+/// Marks something the person has not seen.
+fn dot(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(v, BLOOD)), radius: 3.5 })
+    v.rect("new", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: st })
+}
+
+fn badge(mut v: ui.View<Msg>, count: u64) {
+    let st = v.style(ui.Style { bg: .Some(rgb(v, BLOOD)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
+    let ink = face(mut v, 11.0, ui.FACE_BOLD, WHITE)
+    v.row("badge", ui.Box { w: .Hug, style: st }) { mut v => v.text("n", "$count", ink) }
+}
+
+/// The symbol and colour of a run status. Unknown statuses are failures the hub described in words.
+fn tone(status: str) -> (str, u32) {
+    match status {
+        "Not started" | "Archived" | "Later" => ("circle.dashed", MUTED)
+        "Queued" => ("clock", MUTED)
+        "Paused" => ("pause.fill", MUTED)
+        "Guest" => ("person.2", MUTED)
+        "Running" | "Approved" | "Declining" => ("play.fill", BLUE)
+        "Waiting on you" => ("questionmark.circle.fill", AMBER)
+        "Done" => ("checkmark", GREEN)
+        _ => ("exclamationmark.triangle.fill", RED)
+    }
+}
+
+fn chip(mut v: ui.View<Msg>, key: str, status: str) {
+    let (symbol, color) = tone(status)
+    let st = v.style(ui.Style { bg: .Some(wash(v, CARD, color, 0.16)), radius: 5.0, pad: ui.Insets.xy(6.0, 2.0) })
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 4.0, style: st }) { mut v =>
+        icon(mut v, "icon", symbol, 9.0, color)
+        let ink = face(mut v, 11.0, ui.FACE_MEDIUM, INK)
+        v.text("label", status, ink)
+    }
+}
+
+/// One line of a choice, with a quiet note on the right. `many` marks a list where several can be on.
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: bool, move msg: Msg, many: bool = false) {
+    let st = ui.Style {
+        bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER))
+        radius: 7.0, pad: ui.Insets.xy(8.0, 0.0)
+    }
+    press(mut v, key, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
+        let on = if many { "checkmark.square.fill" } else { "largecircle.fill.circle" }
+        let off = if many { "square" } else { "circle" }
+        icon(mut v, "icon", if selected { on } else { off }, 12.0, if selected { BLOOD } else { FAINT })
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
+        v.text("label", label, ink)
+        push(mut v)
+        if !note.is_empty() {
+            let quiet = meta(mut v)
+            v.text("note", note, quiet)
+        }
+    }
+}
+
+/// The outline of a short field that stands beside other things.
+fn inset(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 7.0 })
+}
+
+fn entry(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) {
+    // The field draws its hint in the text colour, so an empty field uses the quiet one.
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(rgb(v, if value.is_empty() { FAINT } else { INK })) })
+    v.field(key, hint, value, ui.FieldSpec { w: .Fill, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)), style: st }, send)
+}
+
+/// A centred message for a screen with nothing on it. The caller draws the way forward in `next`.
+fn nothing(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, next: |mut ui.View<Msg>| -> ()) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets { bottom: 60.0 } }) { mut v =>
+        let disc = v.style(ui.Style { bg: .Some(rgb(v, RAISED)), radius: 14.0 })
+        v.row("disc", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: disc }) { mut v =>
+            icon(mut v, "icon", symbol, 20.0, MUTED)
+        }
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        let head = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
+        v.text("title", title, head)
+        let quiet = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(v, MUTED)) })
+        v.text_box("detail", detail, .Fixed(400.0), .Hug, quiet)
+        v.spacer("gap2", .Fixed(1.0), .Fixed(6.0))
+        next(mut v)
+    }
+}
+
+/// Threadlane's mark, three lanes on a stem.
+fn mark(mut v: ui.View<Msg>) {
+    let ink = rgb(v, BLOOD)
+    v.canvas_static("mark", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 2.4, ink }
+        c.line(ui.canvas.Pt { x: 2.0, y: 4.0 }, ui.canvas.Pt { x: 16.0, y: 4.0 }, st)
+        c.line(ui.canvas.Pt { x: 4.0, y: 8.5 }, ui.canvas.Pt { x: 14.0, y: 8.5 }, st)
+        c.line(ui.canvas.Pt { x: 9.0, y: 13.0 }, ui.canvas.Pt { x: 13.0, y: 13.0 }, st)
+        c.line(ui.canvas.Pt { x: 9.0, y: 4.0 }, ui.canvas.Pt { x: 9.0, y: 17.0 }, st)
+    }
+    v.decorative()
+}
+
+/// Shortcuts as the keyboard shows them. The Command key's place is taken by Ctrl outside macOS.
+fn key_names(words: str, mac: bool) -> str {
+    if mac { words.clone() } else { words.replace("⌘", "Ctrl+").replace("↩", "Enter").replace("⌫", "Backspace") }
+}
+
+test "shortcuts are named after the keys of the system" {
+    assert key_names("⌘↩ and ⌘⌫", false) == "Ctrl+Enter and Ctrl+Backspace" && key_names("⌘K", true) == "⌘K"
+}

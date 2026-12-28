@@ -1,0 +1,920 @@
+namespace threadlane
+
+fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if away(s.projects[i], k) > 0 {
+        s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
+        return false
+    }
+    clear_wait(mut db, s.projects[i].tasks[k].id)?
+    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r)? }?) == 0 {
+        s.view.notice = "This task already has a run in progress."
+        return false
+    }
+    s.view.notice = ""
+    true
+}
+
+fn model_ready(mut s: State) -> bool {
+    s.view.notice = model_problem(s.view.agent, picked(s))
+    s.view.notice.is_empty()
+}
+
+/// Queue the open task in its own worktree. An empty node lets the hub pick the machine.
+fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(k) = s.task else { return }
+    let i = s.project
+    // A lead reads the checkout and never edits it.
+    let tree = if s.projects[i].tasks[k].kind == GOAL { "" } else { "*" }
+    if !model_ready(mut s) { return }
+    let run = Run { task: k, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.view.role) > 0 }
+    run.images = packed(s)
+    if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
+}
+
+/// What starts without a question starts a moment later, see take_back.
+priv fn hold_back(mut r: Run) needs { std.sys.Clock } {
+    if !r.approved { return }
+    r.due = unix_now().to_u64() + HOLD_BACK
+    r.waiting = SOON
+}
+
+fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let i = s.project
+    if j >= s.projects[i].runs.len() { return }
+    let r = s.projects[i].runs[j].clone()
+    if s.task != .Some(r.task) || r.session.is_empty() { return }
+    if s.view.follow.trim().is_empty() {
+        s.view.notice = "Enter a follow-up before resuming."
+        return
+    }
+    let text = "${quotes(s)}${s.view.follow.trim()}"
+    if r.request == ASK_REQUEST {
+        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s))? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
+        return
+    }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
+    hold_back(mut run)
+    run.images = packed(s)
+    if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
+}
+
+fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = s.project
+    if j >= s.projects[i].runs.len() { return }
+    let r = s.projects[i].runs[j].clone()
+    if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
+    let rule = title_prefixes(s, s.projects[i].id)
+    if !title_fits(rule, subject(s.projects[i].tasks[r.task].text)) {
+        s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
+        return
+    }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: s.projects[i].tasks[r.task].text.clone(), tree: r.tree.clone(), publish: true }
+    let _ = queue(mut db, mut s, i, r.task, run)?
+}
+
+/// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
+fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let i = s.project
+    let p = s.projects[i].clone()
+    let text = p.draft.trim()
+    if text.is_empty() {
+        s.view.notice = "Enter a message."
+        return
+    }
+    if !model_ready(mut s) { return }
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    hold_back(mut run)
+    // Keep a conversation on the same project, machine and provider.
+    let known: Option<u64> = .None
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
+        if r.live && !waits_only(r) {
+            if r.request == ASK_REQUEST {
+                if reply_to(mut db, p.tasks[r.task].id, r, text, packed(s))? { s.projects[i].draft = ""; drop_pictures(mut s) }
+                return
+            }
+            s.view.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)}'s question first." }
+            return
+        }
+        if r.session.is_empty() { continue }
+        known = .Some(r.task)
+        run.session = r.session.clone()
+        break
+    }
+    let k = if known is .Some(old) { old } else {
+        let _ = add_task(mut db, p.id, text, CHAT, [])?
+        let _ = sync(mut db, mut s)?
+        s.projects[i].tasks.len() - 1
+    }
+    run.task = k
+    run.images = packed(s)
+    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = ""; drop_pictures(mut s) }
+}
+
+/// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.
+fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(k) = s.task else { return }
+    let p = s.projects[s.project]
+    if other >= k || k >= p.tasks.len() { return }
+    let kept: Vec<u64> = []
+    for id in p.tasks[k].after { if id != p.tasks[other].id { kept.push(id) } }
+    if kept.len() == p.tasks[k].after.len() { kept.push(p.tasks[other].id) }
+    set_after(mut db, p.tasks[k].id, kept)?
+}
+
+priv fn joined(first: str, then: str) -> str { if then.trim().is_empty() { first.clone() } else { "$first\n\n$then" } }
+
+fn own_process(verb: str, arg: str) -> bool needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command([exe.clone(), verb.clone()])
+    if !arg.is_empty() { std.sys.arg(mut cmd, arg) }
+    detached(cmd)
+}
+
+/// Apply the messages that change shared work. Everything else only moves around the window.
+fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    tell_time(mut db)
+    let i = s.project
+    match msg {
+        .Run => start(mut db, mut s, s.nodes[s.target].clone())?
+        .RunTeam => start_team(mut db, mut s, s.nodes[s.target].clone())?
+        .Auto => start(mut db, mut s, "")?
+        .Resume(id) => resume_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .DropPic(n) => drop_picture(mut s, n)
+        .TakeBack(id) => {
+            let j = run_in(s.projects[i], id) ?? return
+            let r = s.projects[i].runs[j].clone()
+            if !take_back(mut db, r)? { s.view.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
+            bring_back(mut s, pictures_of(mut db, r.id)?)
+            // Back into the box it came from, above what was written since.
+            if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.view.follow = joined(r.prompt, s.view.follow) }
+        }
+        .Publish(id) => publish_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .Stop(id) => { let _ = stop_run(mut db, id)? }
+        .Plan => {
+            let goal = s.projects[i].task_draft.trim()
+            if !s.view.creating || goal.is_empty() {
+                s.view.notice = "Describe what you want to achieve."
+                return
+            }
+            if !model_ready(mut s) { return }
+            let _ = add_task(mut db, s.projects[i].id, goal, GOAL, [])?
+            s.projects[i].task_draft = ""
+            let _ = sync(mut db, mut s)?
+            let k = s.projects[i].tasks.len() - 1
+            navigate(mut s, .Tasks)
+            s.task = .Some(k)
+            s.view.selected = s.projects[i].tasks[k].text.clone()
+            start(mut db, mut s, s.nodes[s.target].clone())?
+        }
+        .Go(page) => {
+            if page == .Machines { sweep_later("look") }
+            if page == .Pulls { let _ = own_process("--opens", "") }
+            if page == .Approvals { s.view.decided = decisions(mut db, s.projects[i].id)? }
+            if page == .Usage {
+                show_usage(mut s)
+                s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?
+                let _ = own_process("--limits", "")
+            }
+            if page == .Settings {
+                s.view.login = at_login()
+                s.view.quiet_text = hours_text(s.settings)
+                s.setups = stored_setups(s.home)
+                show_setup(mut s)
+                show_clis(mut s)
+                s.catalog = stored_models(s.home)
+                let _ = own_process("--clis", "")
+            }
+        }
+        .ReadAll => read_all(mut s)
+        .Merge => start_merge(mut db, mut s)?
+        .CloseFlag(id, noise) => { let _ = close_flag(mut db, id, noise)? }
+        .Look(n) => {
+            if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
+        }
+        .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)? }
+        .Option(name, value) => {
+            set_option(mut db, name, value)?
+            if name.starts_with(SAVED) { s.view.saved_text = "" }
+        }
+        .UpdateMachine(node) => { if own_process("--update-machine", node) { s.view.notice = "" } }
+        .UpdateCli(a) => {
+            if in_use(s, a) { s.view.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
+            if own_process("--update-cli", AGENTS[a]) { s.view.renewal = Renewal { agent: AGENTS[a] }; let _ = save_projects("${s.home}/cli-update.json", std.json.encode(s.view.renewal)) }
+        }
+        .SignIn(a) => { if own_process("--sign-in", AGENTS[a]) { s.view.notice = "${AGENTS[a]} opens your browser. Sign in there." } }
+        .SaveCli => {
+            s.view.notice = save_setup(s.home, s.view.agent, Setup { path: s.view.cli_path.trim(), folder: s.view.cli_folder.trim() })
+            s.setups = stored_setups(s.home)
+            if s.view.notice.is_empty() { let _ = own_process("--clis", "") }
+        }
+        .SaveProject => {
+            s.view.notice = rename_project(mut db, s.projects[i].id, s.view.project_text)?
+            if s.view.notice.is_empty() { s.view.managing = false }
+        }
+        .PutProject(gone) => {
+            let wrong = put_project(mut db, s.projects[i], gone)?
+            if wrong.is_empty() {
+                let _ = sync(mut db, mut s)?
+                next_project(mut s)
+                if gone > 0 { sweep_later("archived") }
+            }
+            s.view.notice = move wrong
+        }
+        .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
+        .SaveQuiet => {
+            let .Some(hours) = read_hours(s.view.quiet_text) else { s.view.notice = "Write quiet hours such as 22:00-07:00."; return }
+            if keep_settings(mut s, Settings { quiet_from: hours.0, quiet_to: hours.1, ..s.settings }) { s.view.quiet_text = hours_text(s.settings) }
+        }
+        .Sweep => { s.view.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
+        .SaveTask => {
+            let .Some(k) = s.task else { return }
+            if s.view.rewrite.is_empty() { return }
+            s.view.notice = edit_task(mut db, s.projects[i], k, std.text.join(s.view.rewrite, "\n"))?
+            if s.view.notice.is_empty() { s.view.rewrite = [] }
+        }
+        .PutAway(id, gone) => {
+            let wrong = put_away(mut db, s, i, spot(s.projects[i], id) ?? return, gone)?
+            // The task leaves the board, so its page would show nothing that can be done.
+            if wrong.is_empty() && gone > 0 { if s.view.page != .Chat { navigate(mut s, .Tasks) }; sweep_later("archived") }
+            s.view.notice = move wrong
+        }
+        .SaveBase => {
+            s.view.notice = set_base(mut db, s.projects[i].id, s.view.base_text)?
+            if s.view.notice.is_empty() { s.view.base_text = "" }
+        }
+        .LinkFolder(folder) => { if !folder.is_empty() { s.view.notice = link_folder(mut db, s.projects[i], folder)? } }
+        .AskSpace(name) => {
+            s.view.notice = ""
+            s.view.space_loss = if name.is_empty() { "" } else { space_holds(space_home(root_dir(), name))? }
+            s.view.space_sure = name.clone()
+        }
+        .Unlink(name) => s.view.notice = unlink_folder(mut db, s, s.projects[i], name)?
+        .Assign(id) => {
+            let j = run_in(s.projects[i], id) ?? return
+            if !model_ready(mut s) { return }
+            let to = Run { task: 0, agent: AGENTS[s.view.agent], status: "", role: s.view.role.clone(), model: picked(s) }
+            if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
+        }
+        .FixPull(task) => fix_pull(mut db, mut s, task)?
+        .SkipNews(url) => { for p in s.pulls { if p.url == url { settle_news(mut db, p)? } } }
+        .AddNote => {
+            let project = if s.view.note_all { 0 } else { s.projects[i].id }
+            if !s.view.note_name.trim().is_empty() { s.view.notice = save_page(mut db, project, 0, NotePage { name: s.view.note_name.clone(), text: s.view.note.clone() })? }
+            else if !add_note(mut db, project, 0, s.view.note, NOTE_SHOWN)? { return }
+            if s.view.notice.is_empty() { s.view.note = ""; s.view.note_name = "" }
+        }
+        .KeepNote(id, kept) => { if find_note(s, id) is .Some(n) { let _ = keep_note(mut db, n.project, id, kept)? } }
+        .OpenNote(id) => {
+            s.view.note_open = if s.view.note_open == id { 0 } else { id }
+            s.view.note_full = page_text(mut db, s.view.note_open)?
+            s.view.note_past = versions(mut db, s.view.note_open)?
+        }
+        .RevertPage(id, version) => {
+            if find_note(s, id) is .Some(n) { s.view.notice = revert_page(mut db, n, version)? }
+            s.view.note_full = page_text(mut db, id)?
+            s.view.note_past = versions(mut db, id)?
+        }
+        .EditPage(id) => { if find_note(s, id) is .Some(n) { start_draft(mut s, Draft { name: n.name.clone(), project: n.project }, page_text(mut db, id)?) } }
+        .WritePage => start_draft(mut s, Draft { name: s.view.note_name.trim(), project: if s.view.note_all { 0 } else { s.projects[i].id } }, "")
+        .SaveDraft => {
+            save_draft(mut db, mut s)?
+            if s.view.notice.is_empty() { s.view.note_name = ""; s.view.note_open = 0; s.view.skill_name = ""; s.view.skill_about = "" }
+        }
+        .DropDraft => drop_draft(mut s)
+        .Dream(on) => {
+            if !model_ready(mut s) { return }
+            s.view.notice = set_dream(mut db, s, Routine { project: s.projects[i].id, rule: "", agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, on)?
+        }
+        .LookUp(from) => {
+            if from.trim().is_empty() || s.view.offer.busy { return }
+            s.view.offer = Offer { busy: true, source: from.trim() }
+            if !save_projects("${s.home}/skill-offer.json", std.json.encode(s.view.offer)) || !own_process("--skills", from) { s.view.offer = Offer { problem: "Could not start reading it." } }
+        }
+        .DropOffer => s.view.offer = Offer {}
+        .TakeSkills => {
+            s.view.notice = take_skills(mut db, s.view.offer)?
+            s.view.offer = Offer {}
+            s.view.skill_from = ""
+        }
+        .OpenSkill(name) => {
+            s.view.skill_open = if s.view.skill_open == name { "" } else { name.clone() }
+            s.view.skill_text = main_file(skill_files(mut db, s.view.skill_open)?)
+        }
+        .ShareSkill(name, all) => { let _ = share_skill(mut db, name, all)? }
+        .WriteSkill(old, name, about) => {
+            if !valid_label(name.trim().lower().replace(" ", "-")) || about.trim().is_empty() { s.view.notice = "Give the skill a name of letters, digits and dashes, and say when to use it."; return }
+            start_draft(mut s, Draft { name: name.trim(), about: about.trim(), skill: true }, main_file(skill_files(mut db, old)?))
+        }
+        .DropSkill(name) => { let _ = drop_skill(mut db, name)? }
+        .Login => {
+            s.view.notice = set_login(root_dir(), !s.view.login)
+            s.view.login = at_login()
+        }
+        .Menu(_, _) => s.catalog = stored_models(s.home)
+        .Upgrade => {
+            let exe = std.sys.Process.self_path() ?? return
+            // Cleared first, so that the next answer in the file is this one's.
+            if !save_projects("${s.home}/update.json", "{}") { return }
+            s.upgrading = detached(std.sys.argv_command([exe.clone(), if s.upgrade.version.is_empty() { "--check-update" } else { "--install-update" }]))
+        }
+        .AddRoutine => {
+            if !model_ready(mut s) { return }
+            let r = Routine { id: s.view.routine_edit, project: s.projects[i].id, rule: s.view.routine_when.clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }
+            s.view.notice = if find_routine(s, s.view.routine_edit) is .Some(old) {
+                r.task = old.task
+                change_routine(mut db, s, r, s.view.routine_text)?
+            } else { add_routine(mut db, r, s.view.routine_text)? }
+            if s.view.notice.is_empty() { s.view.routine_text = ""; s.view.routine_edit = 0 }
+        }
+        .AddMember => {
+            let m = s.view.member.clone()
+            m.agent = AGENTS[s.view.agent].clone()
+            m.model = picked(s)
+            s.view.notice = save_member(mut db, s.team, m)?
+            if s.view.notice.is_empty() { s.view.member = Member {}; s.view.member_open = false }
+        }
+        .DropMember(name) => {
+            let _ = drop_member(mut db, name)?
+            if s.view.role == name { s.view.role = "" }
+        }
+        .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.view.agent] })? } }
+        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.view.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
+        .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
+        .Drop(id) => drop_routine(mut db, id)?
+        .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
+        .Answer(id, path, ok) => { let _ = answer(mut db, id, path, ok)? }
+        .Refuse(id, path) => {
+            if !s.view.why.trim().is_empty() {
+                let _ = answer(mut db, id, path, false, s.view.why)?
+                s.view.why = ""
+                s.view.why_for = ""
+            }
+        }
+        .Save(id) => { let _ = answer(mut db, id, PLAN_REQUEST, true, "later")? }
+        .StartOnly(id, only) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            let plan = std.json.decode<Plan>(s.projects[n].runs[j].plan) ?? return
+            s.view.notice = only_problem(plan, only)
+            if s.view.notice.is_empty() { let _ = answer(mut db, id, PLAN_REQUEST, true, "$ONLY${std.json.encode(only)}")? }
+        }
+        .Never(id) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            let p = s.projects[n]
+            let titles: Vec<str> = []
+            for t in (std.json.decode<Plan>(p.runs[j].plan) ?? Plan {}).tasks { titles.push(t.title.trim()) }
+            if answer(mut db, id, PLAN_REQUEST, false)? { let _ = add_note(mut db, p.id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
+        }
+        .Hold(paused) => set_paused(mut db, s.projects[i].id, paused)?
+        .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
+        .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
+        .Switch(name) => { let _ = switch_agent(mut db, s, s.projects[i], name, s.projects[i].off.contains(name))? }
+        .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
+        .Always(id, path) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            // The rule covers the question that was on screen, and only if it is still the open one.
+            if answer(mut db, id, path, true)? { add_rule(mut db, s.projects[n].id, s.projects[n].runs[j].question)? }
+        }
+        .Reply(id, text) => {
+            let n = project_of(s, id) ?? return
+            let j = run_in(s.projects[n], id) ?? return
+            let p = s.projects[n]
+            let r = p.runs[j]
+            if reply_to(mut db, p.tasks[r.task].id, r, text)? { s.view.why = ""; s.view.why_for = "" }
+        }
+        .FollowLink => {
+            let (wrong, _) = follow_thread(mut db, s, i, s.projects[i].task_draft, 0)?
+            if !wrong.is_empty() { s.view.notice = move wrong; return }
+            s.projects[i].task_draft = ""
+            navigate(mut s, .Tasks)
+        }
+        .Unfollow(task, url) => { let _ = unfollow(mut db, task, url)? }
+        .ReviewLink(url) => {
+            if review_pull(mut db, mut s, i, url, "")? == 0 { return }
+            if thread_url(s.projects[i].task_draft) == url { s.projects[i].task_draft = "" }
+            navigate(mut s, .Tasks)
+        }
+        .ReviewWork(id) => { if review_task(mut db, mut s, i, spot(s.projects[i], id) ?? return, "")? != 0 { navigate(mut s, .Tasks) } }
+        .SendReview(id) => {
+            let k = spot(s.projects[i], id) ?? return
+            if send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) }
+        }
+        .Submit => {
+            if s.view.creating {
+                let title = s.projects[i].task_draft.trim()
+                if title.is_empty() {
+                    s.view.notice = "Enter a task description."
+                    return
+                }
+                let _ = add_task(mut db, s.projects[i].id, title, TASK, [])?
+                s.projects[i].task_draft = ""
+                navigate(mut s, .Tasks)
+            } else if s.view.page == .Chat { send_chat(mut db, mut s, true)? }
+        }
+        .OpenFolder => {
+            let path = chosen_folder(mut s)
+            if path.is_empty() { return }
+            add_project(mut db, path)?
+            let _ = sync(mut db, mut s)?
+            if select_folder(mut s, path) {
+                s.target = 0
+                s.view.folder = ""
+                open_chat(mut s)
+            }
+        }
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
+            // The effort choice needs the list before anything is opened.
+            if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
+            let _ = sync(mut db, mut s)?
+            return
+        }
+        .Why(_) | .WhyText(_) | .Include(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
+        _ => {}
+    }
+    save_drafts(mut db, s.projects[i])?
+    let _ = sync(mut db, mut s)?
+}
+
+/// Open the shared database, take in an earlier board, and load everything.
+fn open_board(cwd: str, mut s: State) -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    s.home = base_dir()
+    s.reads = stored_reads(s.home)
+    if s.home.is_empty() { fail bsqlite.Error.Usage }
+    s.links = links_dir()
+    s.projects = []
+    let db = open_store(s.home)?
+    fill(mut db, mut s, cwd) catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    move db
+}
+
+fn fill(mut db: bsqlite.Database, mut s: State, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    // A separate database location is a separate board, so it never takes in this account's old one.
+    if (std.os.env("THREADLANE_BLOOD_HOME") ?? "").is_empty() { import_board(mut db, "${s.home}.json", cwd)? }
+    if !(std.sys.Fs.exists("${s.home}/far") ?? false) { register_machines(mut db)? }
+    let _ = sync(mut db, mut s)?
+}
+
+fn workspace() -> str needs { std.sys.Fs, std.sys.Env } {
+    let cwd = std.path.resolve(".") ?? (std.os.env("PWD") ?? "/")
+    let root = std.os.env("THREADLANE_WORKSPACE") ?? cwd.clone()
+    std.path.normalize(if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
+}
+
+extern service Setenv {
+    fn set(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+/// What a shell printed after the last mark. Its startup files may print text of their own.
+fn shell_path(output: str) -> str {
+    let parts = std.text.split(output, "THREADLANE_PATH=")
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[parts.len() - 1], "\n")[0].trim().clone()
+}
+
+/// An app opened from the Finder has a bare PATH, and so has a worker started over SSH. The hub it starts must find the agents, git and gh as a terminal does.
+fn adopt_path() needs { std.sys.Process, std.sys.Env, Setenv } {
+    // Without input, because a startup file that reads would take the messages a worker gets there.
+    // Interactive, because many people set their PATH in .zshrc or .bashrc.
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", "exec \"$$0\" -lic \"$$1\" </dev/null", std.os.env("SHELL") ?? "/bin/sh", "printf 'THREADLANE_PATH=%s' \"$$(printenv PATH)\""])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 10000000000)
+    let path = shell_path(execute(cmd).output)
+    if path.is_empty() { return }
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(path) ?? return
+        let _ = Setenv.set(c"PATH", text, 1i32)
+    }
+}
+
+test "the PATH is read after whatever a shell prints first" {
+    assert shell_path("Welcome\nTHREADLANE_PATH=/opt/bin:/usr/bin\nBye") == "/opt/bin:/usr/bin"
+    assert shell_path("no such shell").is_empty()
+}
+
+/// The UI library has no file dialogs on Linux.
+priv fn linux_pick(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.argv_command(["zenity", "--file-selection"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    let answer = execute(cmd)
+    if answer.status == NO_START { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
+    if answer.status != DONE || !answer.output.starts_with("/") { return .None }
+    .Some([answer.output.trim()])
+}
+
+/// The folder of a first project, or empty.
+priv fn pick_folder() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_pick(["--directory", "--title=Choose a project folder"]) }
+    let .Some(paths) = picked else { return "" }
+    if paths.is_empty() { "" } else { std.path.normalize(paths[0]) }
+}
+
+/// The file to write a space to, or empty.
+priv fn pick_export(name: str) -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    if std.os.macos() {
+        let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export $name"), prompt: .Some("Export"), default_name: .Some("$name.tlspace") }) ?? return ""
+        return picked ?? ""
+    }
+    let .Some(paths) = linux_pick(["--save", "--filename=$name.tlspace", "--title=Export $name"]) else { return "" }
+    paths[0].clone()
+}
+
+/// Images for the next message, or none.
+priv fn pick_pictures() -> Vec<str> needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose images"), prompt: .Some("Attach"), allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "gif", "webp"] }) ?? .None } else { linux_pick(["--title=Choose an image"]) }
+    picked ?? []
+}
+
+/// An image on the clipboard, or image files copied in Finder.
+priv fn paste_picture(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.desktop.Host } {
+    let files = ui.desktop.clipboard_read_files() ?? []
+    for f in files { if s.view.notice.is_empty() { s.view.notice = add_picture(mut s, f, std.path.file_name(f) ?? f) } }
+    if !files.is_empty() { return }
+    let .Some(raw) = ui.desktop.clipboard_read_png() ?? .None else { return }
+    let file = "${s.home}/drafts/pasted"
+    std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
+    std.sys.Fs.write_atomic(file, raw) ?? { s.view.notice = "Cannot write to ${s.home}."; return }
+    s.view.notice = add_picture(mut s, file, "Pasted image ${s.pics.len() + 1}")
+    std.sys.Fs.remove(file) ?? {}
+}
+
+/// The exported space to add, or empty.
+priv fn pick_import() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose an exported space"), prompt: .Some("Import") }) ?? .None } else { linux_pick(["--title=Choose an exported space"]) }
+    let .Some(paths) = picked else { return "" }
+    if paths.is_empty() { "" } else { paths[0].clone() }
+}
+
+/// What `threadlane space …` answers. Another process does it, because this one has a board open.
+priv fn ask_space(args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return Reply { status: NO_START, output: "Could not start threadlane." }
+    let cmd = std.sys.argv_command([exe.clone(), "space"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    Reply { status: r.status.clone(), output: r.output.trim() }
+}
+
+/// Read another computer's board in a process of its own, because SSH can take many seconds. Returns what is wrong.
+priv fn begin_link(mut s: State) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let host = s.space_host.trim().clone()
+    let typed = s.space_name.trim().replace(" ", "-")
+    let name = if typed.is_empty() { host.replace(".", "-") } else { typed }
+    if host.is_empty() { return "Type the computer's host name from your SSH settings first." }
+    if !valid_label(name) { return "Use letters, digits and dashes for the name of a space." }
+    if find_space(root_dir(), name) is .Some(_) { return "There is already a space $name. Type another name beside New space, then link again." }
+    let exe = std.sys.Process.self_path() ?? return "Could not start threadlane."
+    let told = "${root_dir()}/linking"
+    std.sys.Fs.remove(told) ?? {}
+    // The answer appears under its name only when it is whole.
+    if !detached(std.sys.argv_command(["/bin/sh", "-c", "\"$$1\" space link \"$$2\" \"$$3\" > \"$$4.part\" 2>&1; mv \"$$4.part\" \"$$4\"", "sh", exe.clone(), name.clone(), host.clone(), told])) { return "Could not start threadlane." }
+    s.linking = move name
+    s.linking_to = move host
+    ""
+}
+
+priv fn end_link(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let told = "${root_dir()}/linking"
+    let words = std.sys.Fs.read_text(told) ?? return
+    std.sys.Fs.remove(told) ?? {}
+    s.spaces = list_spaces(root_dir())
+    let there = s.spaces.any(|x| x.name == s.linking)
+    s.view.notice = if there { "Linked ${s.linking}. What you do there is done on ${s.linking_to}." } else { words.trim().clone() }
+    if there { s.space_name = ""; s.space_host = "" }
+    s.linking = ""
+}
+
+/// Show another space in this window. An empty one needs a folder first, and without that nothing changes.
+priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.desktop.Host } fails { bsqlite.Error } {
+    let root = root_dir()
+    let found = find_space(root, name) ?? { s.view.notice = "There is no space $name."; return }
+    if found == s.space { return }
+    enter_space(root, found)
+    let next = State { view: View { login: s.view.login, page: .Home }, desktop: true, light: s.light }
+    let other = open_board("", mut next) catch { e => { enter_space(root, s.space); fail e } }
+    let first = ""
+    for p in next.projects { if p.gone_as == 0 && !p.directory.is_empty() { first = p.directory.clone() } }
+    if first.is_empty() && far_of(next.home) is .Some(f) {
+        bsqlite.Database.close(move other)
+        enter_space(root, s.space)
+        s.view.notice = "The board on ${f.host} has no project yet. Add one there first."
+        return
+    }
+    if first.is_empty() {
+        first = pick_folder()
+        if !first.is_empty() { add_project(mut other, first) ?? { first = "" }; let _ = sync(mut other, mut next) ?? false }
+    }
+    if first.is_empty() || !select_folder(mut next, first) {
+        bsqlite.Database.close(move other)
+        enter_space(root, s.space)
+        s.view.notice = "A space needs a project folder. $found is still empty."
+        return
+    }
+    let _ = save_projects("$root/space", found)
+    next.view.page = .Home
+    take_notices(mut next)
+    next.space = move found
+    next.spaces = list_spaces(root)
+    // A new space starts with the settings of this one, and the look belongs to the window.
+    let known = std.sys.Fs.exists("${next.home}/settings.json") ?? false
+    let _ = keep_settings(mut next, if known { Settings { look: s.settings.look, ..stored_settings(next.home) } } else { s.settings })
+    apply_look(mut next)
+    let _ = ensure_hub(next.home)
+    start_mirrors(root)
+    bsqlite.Database.close(std.mem.replace(mut db, move other))
+    s = move next
+}
+
+/// None while another window is open.
+priv fn hold_front() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    .Some(std.sys.Fs.lock_path_within("${root_dir()}/window.lock", std.time.seconds(1)) ?? return .None)
+}
+
+/// `pressed` is the press on a notification that opened this window, or empty.
+fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    // First, because macOS hands over a press on a notification as soon as the app runs.
+    hear_presses("")
+    // While this is held, the hubs leave notifications to this window.
+    let front = hold_front()
+    defer { if move front is .Some(held) { held.release() } }
+    let s = State { desktop: true }
+    let cwd = workspace()
+    // Read before an update replaces the file, because Linux then no longer knows its name.
+    let installed = installed_as()
+    let db = open_board(cwd, mut s) catch { e => {
+        std.sys.Stdio.eprintln("Cannot open the Threadlane database: ${bsqlite.error_text(e)}")
+        return 2u8
+    } }
+    defer bsqlite.Database.close(move db)
+    let far = far_of(s.home)
+    if far is .Some(f) {
+        // Its folders are on the other computer.
+        cwd = ""
+        for p in s.projects { if p.gone_as == 0 && !p.directory.is_empty() { cwd = p.directory.clone() } }
+        if cwd.is_empty() { return problem("The board on ${f.host} has no project yet. Add one there first.") }
+    }
+    // The Finder and install.sh's Linux launcher start the app in the root folder, which is nobody's project.
+    if cwd == "/" {
+        adopt_path()
+        adopt_setups(false)
+        // The project added last.
+        for p in s.projects { if p.gone_as == 0 && !p.directory.is_empty() { cwd = p.directory.clone() } }
+        if cwd == "/" {
+            cwd = pick_folder()
+            if cwd.is_empty() { return 0u8 }
+        }
+    }
+    try {
+        if far is .None { add_project(mut db, cwd)? }
+        let _ = sync(mut db, mut s)?
+    } catch { e => {
+        std.sys.Stdio.eprintln("Cannot open $cwd: ${bsqlite.error_text(e)}")
+        return 2u8
+    } }
+    if !select_folder(mut s, cwd) { return 2u8 }
+    s.settings = stored_settings(s.home)
+    take_notices(mut s)
+    s.space = space_of(root_dir(), s.home)
+    s.spaces = list_spaces(root_dir())
+    if s.spaces.len() > 1 { let _ = save_projects("${root_dir()}/space", s.space) }
+    apply_look(mut s)
+    let ticks = 0u64
+    renew_hub(s.home)
+    start_mirrors(root_dir())
+    // Each CLI takes seconds to list its models, so another process asks them.
+    let exe = std.sys.Process.self_path() ?? return 2u8
+    if far is .None { let _ = detached(std.sys.argv_command([exe.clone(), "--models"])) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.font(FACE_ITALIC, ITALIC)
+    // A press on a notification, and whether the window already went to its space for it.
+    let press = read_press(pressed)
+    let went = false
+    while r.next(mut s,
+        |state, mut sh| {
+            sh.window_with(ui.app.MAIN, "Threadlane", ui.app.WindowSpec { theme: if state.light { .Light } else { .Dark }, ..ui.app.WindowSpec.standard(1240.0, 760.0) })
+            sh.every("sync", std.time.millis(500), .Tick)
+        },
+        |_id, state, mut v| draw(state, mut v),
+        |mut state, move msg, mut cmds| {
+            let late = false
+            // Taken up like a click here, once no other computer is busy with an earlier one.
+            if msg is .Tick && state.asked is .None {
+                if press is .None { press = next_press(); went = false }
+                if press.clone() is .Some(x) {
+                    if x.space == state.space || went {
+                        press = .None
+                        state.view.notice = ""
+                        if x.space == state.space { msg = respond(state, x) ?? { late = true; .Go(.Inbox) } }
+                    } else { went = true; msg = .Space(x.space.clone()) }
+                }
+            }
+            // A click that another computer is still busy with goes on here once it has answered.
+            let answered = false
+            if state.asked.clone() is .Some(q) {
+                if msg is .Asked {
+                    let over = take_answer(mut db, mut state, q) catch { e => { state.asked = .None; state.view.notice = bsqlite.error_text(e); true } }
+                    if !over { cmds.after(std.time.millis(100), .Asked); return }
+                    answered = true
+                    msg = q.msg.clone()
+                } else if !(msg is .Tick || msg is .Scan) { return }
+            }
+            let waited = state.asked is .Some(_)
+            if msg is .Scan { state.view.scanning = false }
+            state.view.save_error = false
+            if msg is .Link(url) {
+                if std.os.macos() { ui.desktop.open_url(url) ?? { state.view.notice = "Could not open $url." } }
+                // Messages from agents hold these links, so only web pages open.
+                else if !(url.starts_with("https://") || url.starts_with("http://")) || !detached(std.sys.argv_command(["xdg-open", url.clone()])) { state.view.notice = "Could not open $url." }
+            }
+            // Linking a folder starts with choosing it, which only this window can show.
+            let away = far_of(state.home)
+            let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
+            if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
+                state.view.save_error = true
+                state.view.notice = bsqlite.error_text(e)
+            } } }
+            if !waited && state.asked is .Some(_) { cmds.after(std.time.millis(50), .Asked); return }
+            let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim().replace(" ", "-") } else { "" }
+            if !go.is_empty() { state.view.notice = "" }
+            let made = msg is .NewSpace && find_space(root_dir(), go) is .None
+            if made { state.view.notice = new_space(root_dir(), go) }
+            made = made && state.view.notice.is_empty()
+            if !go.is_empty() && state.view.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.view.notice = bsqlite.error_text(e) } }
+            // Without a folder the new space goes again. The window has no other way to remove it.
+            if made && state.space != go && delete_space(root_dir(), go).is_empty() { state.view.notice = "No folder was chosen, so there is no space $go." }
+            if msg is .AddPics {
+                state.view.notice = ""
+                for file in pick_pictures() { if state.view.notice.is_empty() { state.view.notice = add_picture(mut state, file, std.path.file_name(file) ?? file) } }
+            }
+            if msg is .PastePic { state.view.notice = ""; paste_picture(mut state) }
+            if msg is .LinkSpace { state.view.notice = begin_link(mut state) }
+            if msg is .Tick && !state.linking.is_empty() { end_link(mut state) }
+            if msg is .ExportSpace(name) {
+                let file = pick_export(name)
+                if !file.is_empty() {
+                    // The dialog asked about replacing a file, so an older export stays until the new one is whole.
+                    let part = "$file.${std.sys.Process.pid()}"
+                    let r = ask_space(["export", name.clone(), part.clone()])
+                    let kept = r.status == DONE
+                    if kept { std.sys.Fs.rename(part, file) ?? { kept = false; std.sys.Fs.remove(part) ?? {} } }
+                    state.view.notice = if kept { "Exported $name to $file. Keep it private: it holds your prompts, results and rules." } else if r.status == DONE { "Cannot write $file." } else { r.output.clone() }
+                }
+            }
+            if msg is .ImportSpace {
+                let file = pick_import()
+                if !file.is_empty() {
+                    let args: Vec<str> = ["import", file]
+                    let called = state.space_name.trim().replace(" ", "-")
+                    if !called.is_empty() { args.push(called) }
+                    let r = ask_space(args)
+                    state.view.notice = r.output.replace("Choose another name.", "Type another name beside New space, then import again.")
+                    if r.status == DONE { state.space_name = ""; state.spaces = list_spaces(root_dir()) }
+                }
+            }
+            if msg is .DropSpace(name) {
+                state.view.space_sure = ""
+                // The board on screen is closed first.
+                if name == state.space { open_space(mut db, mut state, MAIN) catch { e => state.view.notice = bsqlite.error_text(e) } }
+                if name != state.space { state.view.notice = ask_space(["delete", name.clone(), "--forever"]).output; state.spaces = list_spaces(root_dir()) }
+                else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
+            }
+            if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
+            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            ticks += 1
+            if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
+            if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
+            // The process of a window that was just closed may have held the place of this one's.
+            if msg is .Tick && ticks % (if state.asked is .Some(_) { 2 } else { 20 }) == 0 { start_mirrors(root_dir()) }
+            if msg is .Tick && ticks % 6 == 1 {
+                let was = has_space(state)
+                state.spaces = list_spaces(root_dir())
+                // A command deleted the space on screen. What is written here from now on would be lost.
+                if was && !has_space(state) {
+                    let gone = state.space.clone()
+                    open_space(mut db, mut state, MAIN) catch { e => state.view.notice = bsqlite.error_text(e) }
+                    if state.view.notice.is_empty() { state.view.notice = "The space $gone was deleted." }
+                }
+            }
+            if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
+            // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
+            if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
+            state.now = unix_now()
+            // What was on screen when the person did something, and what is there now.
+            let theirs = !(msg is .Tick || msg is .Scan || msg is .Asked)
+            if theirs { read_shown(mut state) }
+            on(mut state, move msg, mut cmds)
+            if theirs { read_shown(mut state) }
+            state.fresh = count_new(state)
+            if late { state.view.notice = "This question was already answered, or it changed since that notification." }
+            if state.view.offer.busy { state.view.offer = stored_offer(state.home) }
+            if (state.view.page == .Machines || state.view.page == .Settings) && !state.view.scanning {
+                if state.view.page == .Machines {
+                    if away is .Some(_) {
+                        let told = std.json.decode<Vec<Vec<str>>>(std.sys.Fs.read_text("${state.home}/machines.json") ?? "") ?? []
+                        if told.len() == 2 { state.machines = told[0].clone(); state.updates = told[1].clone() }
+                    } else { update_machines(mut state) }
+                }
+                state.view.copies = stored_copies(state.home)
+                if state.view.page == .Settings { show_clis(mut state) }
+                if state.upgrading {
+                    let found = stored_update(state.home)
+                    if found.checked { state.upgrade = move found; state.upgrading = false }
+                }
+                if state.upgrade.installed {
+                    // A shell outlives this window and opens the new version once it has closed.
+                    let again = if std.os.macos() { "exec /usr/bin/open \"$$0\"" } else { "cd / && exec \"$$0\"" }
+                    let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; $again", installed.clone()]))
+                    cmds.quit()
+                }
+                state.view.scanning = true
+                cmds.after(std.time.seconds(2), .Scan)
+            }
+        }) {
+        follow_talk(mut s, mut r)
+    }
+    0u8
+}
+
+test "the window queues work, keeps one chat session and orders tasks" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let cmds = ui.Cmds.new<Msg>()
+        let s = State { projects: [], home: "/board" }
+        std.sys.Fs.make_dir_all("/code/next") ?? fail bsqlite.Error.Io
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut s)?
+        assert select_folder(mut s, "/code")
+        for title in ["Fix export", "Test export"] {
+            on(mut s, .NewTask, mut cmds)
+            on(mut s, .Edit(title.clone()), mut cmds)
+            act(mut db, mut s, .Submit)?
+        }
+        assert s.projects[0].tasks.len() == 2 && !s.view.creating && s.projects[0].task_draft.is_empty()
+        on(mut s, .Task(1), mut cmds)
+        act(mut db, mut s, .After(1))?
+        assert unmet(s.projects[0], 1) == "T-1"
+        act(mut db, mut s, .Run)?
+        assert active(s, 1) && s.projects[0].runs[0].tree == "*"
+        act(mut db, mut s, .Run)?
+        assert s.projects[0].runs.len() == 1 && !s.view.notice.is_empty()
+        act(mut db, mut s, .After(1))?
+        assert unmet(s.projects[0], 1).is_empty()
+        settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "diff --git a/x b/x\n@@ -0,0 +1 @@\n+x" })?
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Publish(1))?
+        assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
+        // Chat: the second message waits for the first answer, then resumes that session.
+        on(mut s, .Go(.Chat), mut cmds)
+        on(mut s, .Edit("Explain this checkout"), mut cmds)
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].tasks[2].kind == CHAT && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
+        // Send is the yes for an agent that only reads, unless a team member always asks.
+        assert s.projects[0].mode == 0 && s.projects[0].runs[2].approved && s.projects[0].runs[2].waiting == SOON
+        let strict: Vec<Member> = [Member { name: "Careful", agent: "Codex", mode: 0 }]
+        assert !send_starts([], s.projects[0], "", "Antigravity") && !send_starts(strict, s.projects[0], "Careful", "Codex")
+        on(mut s, .Edit("Follow up"), mut cmds)
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].runs.len() == 3 && s.projects[0].draft == "Follow up"
+        settle(mut db, Run { id: 3, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "A desktop app.", session: "chat-1" })?
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
+        // It is not on the board, and opening it leads to Chat. Typed words answer a question that waits there.
+        on(mut s, .Task(2), mut cmds)
+        assert s.view.page == .Chat && s.task is .None && called(s.projects[0], 2) == "Chat" && topic(s.projects[0], 2) == "Follow up"
+        let _ = run_sql(mut db, "UPDATE runs SET status = '$WAITING', session = 'chat-1', request = '$ASK_REQUEST', question = 'Which?', plan = '{\"ask\":\"Which?\"}' WHERE id = 4", [])?
+        let _ = sync(mut db, mut s)?
+        on(mut s, .Edit("The first"), mut cmds)
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].runs[4].prompt == "The first" && s.projects[0].runs[4].task == 2 && !s.projects[0].runs[3].live && s.projects[0].draft.is_empty()
+        // Lines marked in the review go in front of the reply.
+        settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?
+        let _ = sync(mut db, mut s)?
+        on(mut s, .Task(1), mut cmds)
+        on(mut s, .Review(0, 0), mut cmds)
+        on(mut s, .Mark(1, false), mut cmds)
+        on(mut s, .Follow("Why?"), mut cmds)
+        act(mut db, mut s, .Resume(1))?
+        assert s.projects[0].runs[5].prompt == "x, line 1:\n> +x\n\nWhy?" && s.view.follow.is_empty() && !s.view.review.open
+        // Another folder is its own project, and opening it twice does not add it twice.
+        for path in ["/code/missing", "/code/next", "/code/", "/code/next/"] {
+            on(mut s, .AddFolder, mut cmds)
+            on(mut s, .Folder(path.clone()), mut cmds)
+            act(mut db, mut s, .OpenFolder)?
+        }
+        assert s.projects.len() == 2 && s.workspace == "/code/next" && s.projects[1].tasks.is_empty()
+    }
+}
+

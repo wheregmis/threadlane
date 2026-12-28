@@ -1,0 +1,302 @@
+namespace threadlane
+
+// Direct forms of shared effects. These go through the Inbox instead.
+const DENIED: [str; 40] = ["git push", "gh pr create", "gh pr merge", "gh pr close", "gh pr review", "gh pr edit",
+    "gh pr comment", "gh pr ready", "gh pr reopen", "gh issue create", "gh issue comment", "gh issue close", "gh issue reopen", "gh issue edit", "gh issue delete",
+    "gh label", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "gh workflow run", "gh workflow enable", "gh workflow disable", "gh run rerun", "gh run cancel", "gh run delete", "gh pr lock", "gh pr unlock",
+    "gh pr update-branch", "gh pr revert", "gh issue lock", "gh issue pin", "gh issue transfer", "gh issue develop", "pkill", "killall"]
+
+fn denied(before: str, after: str) -> str {
+    let rows: Vec<str> = []
+    for rule in DENIED { rows.push("$before$rule$after") }
+    std.text.join(rows, ",")
+}
+
+fn git(dir: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "-C", dir.clone(), "-c", "user.name=Threadlane", "-c", "user.email=threadlane@localhost", "-c", "commit.gpgsign=false"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 120000000000)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    r.output = r.output.trim()
+    move r
+}
+
+fn branch(tree: str) -> str { "threadlane-blood/$tree" }
+
+fn tree_path(home: str, tree: str) -> str { "$home/.threadlane-worktrees/$tree" }
+
+// What a review compares with, in Git's settings for its branch.
+const REVIEW_BASE: str = "threadlane-review-base"
+
+/// Get the code of pull request `number` and what it goes into. Empty when that worked.
+priv fn fetch_pull(cwd: str, number: str) -> (str, str) needs { std.sys.Process } {
+    let into = gh(cwd, ["pr", "view", number.clone(), "--json", "baseRefName", "--jq", ".baseRefName"])
+    if into.status != DONE || !valid_ref(into.output) { return ("Cannot read pull request #$number: ${headline(into.output, 200)}", "") }
+    let got = git(cwd, ["fetch", "--quiet", "origin", "+refs/pull/$number/head:refs/threadlane/pull/$number", "+refs/heads/${into.output}:refs/remotes/origin/${into.output}"])
+    if got.status != DONE { return ("Cannot fetch pull request #$number: ${headline(got.output, 200)}", "") }
+    ("", git(cwd, ["rev-parse", "refs/remotes/origin/${into.output}"]).output)
+}
+
+/// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let path = tree_path(home, tree)
+    if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: DONE, output: move path } }
+    std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
+    let name = branch(tree)
+    let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
+    let _ = git(cwd, ["worktree", "prune"])
+    if known.status != DONE && base.starts_with("origin/") {
+        // Offline, the last known state of the branch is still a good start.
+        let _ = git(cwd, ["fetch", "--quiet", "origin", "+refs/heads/${base[7..base.len()]}:refs/remotes/$base"])
+    }
+    let into = ""
+    if known.status != DONE && base.starts_with("pull/") {
+        let (wrong, found) = fetch_pull(cwd, base[5..base.len()])
+        if !wrong.is_empty() { return Reply { status: "Workspace failed", output: move wrong } }
+        into = move found
+    }
+    let start = if base.is_empty() { "HEAD" } else if base.starts_with("pull/") { "refs/threadlane/$base" } else { base.clone() }
+    if known.status != DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != DONE {
+        return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
+    }
+    let made = if known.status == DONE { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
+        else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), start.clone()]) }
+    if made.status != DONE { return Reply { status: "Workspace failed", output: made.output.clone() } }
+    if known.status == DONE || (bases.is_empty() && base.is_empty()) { return Reply { status: DONE, output: move path } }
+    if into.is_empty() { into = git(path, ["rev-parse", "HEAD"]).output }
+    // Start from the work of the tasks this one waited for.
+    for other in bases {
+        let from = branch(other)
+        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$from"]).status != DONE { continue }
+        if git(path, ["merge", "--quiet", "--no-edit", "--no-verify", from.clone()]).status == DONE { continue }
+        let _ = git(cwd, ["worktree", "remove", "--force", "--", path.clone()])
+        let _ = git(cwd, ["branch", "-D", "--", name.clone()])
+        return Reply { status: "Workspace failed", output: "The tasks this one waits for changed the same lines. Merge their branches yourself, or let one of them wait for the other.\nConflict in $from." }
+    }
+    // The task's own changes are counted from here, not from the checkout.
+    let head = git(path, ["rev-parse", "HEAD"])
+    let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
+    if !into.is_empty() { let _ = git(cwd, ["config", "branch.$name.$REVIEW_BASE", into.clone()]) }
+    Reply { status: DONE, output: move path }
+}
+
+/// Commit what the agent left on the task's branches and describe them against the checkouts.
+fn checkpoint(mut reply: Reply, parts: Vec<Part>, prompt: str) needs { std.sys.Process } {
+    for p in parts {
+        let added = git(p.path, ["add", "-A", "--", ".", ":(exclude,top)$IMAGES_DIR"])
+        let saved = if git(p.path, ["diff", "--cached", "--quiet"]).status == DONE { move added }
+            else { git(p.path, ["commit", "--quiet", "--no-verify", "-m", subject(prompt)]) }
+        if saved.status == DONE { continue }
+        reply.status = "Checkpoint failed"
+        reply.output = "The work is uncommitted in ${p.path}.\n${saved.output}\n${reply.output}"
+        return
+    }
+    reply.changes = changes_of(parts)
+}
+
+// How much of a change is kept for the review. A larger one keeps a part of every file.
+const CHANGES_LIMIT: u64 = 1000000
+const LEFT_OUT: str = "\\ Threadlane left out a part of this change. All of it: "
+
+/// Everything the task's branches change, and at the end what the text leaves out. Empty if they change nothing.
+/// Files of a linked repository have its name in front.
+fn changes_of(parts: Vec<Part>) -> str needs { std.sys.Process } {
+    let texts: Vec<str> = []
+    let total = ""
+    let count = 0u64
+    for p in parts {
+        let head = git(p.cwd, ["rev-parse", "HEAD"])
+        let base = git(p.path, ["config", "--get", "branch.${branch(std.path.file_name(p.path) ?? "")}.threadlane-base"])
+        if base.status != DONE { base = git(p.path, ["merge-base", "HEAD", head.output]) }
+        if base.status != DONE { return "${LEFT_OUT}Git cannot tell where this branch began." }
+        let sum = git(p.path, ["diff", "--shortstat", base.output.clone(), "HEAD"])
+        if sum.status == DONE && sum.output.is_empty() { continue }
+        let under = if p.name.is_empty() { "" } else { "${p.name}/" }
+        let args: Vec<str> = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/$under", "--dst-prefix=b/$under", "--patch", base.output, "HEAD"]
+        // The summary fits only at the start of the whole text.
+        if texts.is_empty() && under.is_empty() { args.insert(8, "--stat") ?? {} }
+        let diff = git(p.path, args)
+        // Git fails here when the change is larger than Threadlane reads.
+        if diff.status != DONE { return "$LEFT_OUT${sum.output}" }
+        texts.push(diff.output.clone())
+        count += std.json.decode<u64>(sum.output.split(" ")[0]) ?? 0
+        total = sum.output.clone()
+    }
+    if texts.is_empty() { return "" }
+    if texts.len() > 1 { total = "$count files changed in ${texts.len()} repositories" }
+    fit_changes(std.text.join(texts, "\n"), CHANGES_LIMIT, total)
+}
+
+/// The repositories in which the task has changes.
+fn changed_parts(parts: Vec<Part>) -> Vec<Part> needs { std.sys.Process } {
+    let out: Vec<Part> = []
+    for p in parts { if !changes_of([p.clone()]).is_empty() { out.push(p.clone()) } }
+    move out
+}
+
+/// Shorten the longest files, so that every changed file is still listed.
+fn fit_changes(text: str, limit: u64, total: str) -> str {
+    if text.len() <= limit {
+        // Whatever the reason, nobody should approve a change with fewer files than Git counts.
+        let count = total.trim().split(" ")[0]
+        return if "${read_diff(text).files.len()}" == count { text.clone() } else { "$text\n$LEFT_OUT$total" }
+    }
+    let parts = std.text.split(text, "\ndiff --git ")
+    let share = limit / parts.len()
+    let out = ""
+    for n in 0..parts.len() {
+        // The rest would not fit, even with one line for each file.
+        if out.len() > limit { break }
+        if n > 0 { out.push("\ndiff --git ") }
+        if parts[n].len() <= share { out.push(parts[n]); continue }
+        let end = parts[n].floor_char_boundary(share)
+        end = parts[n][0..end].rfind("\n") ?? end
+        out.push(parts[n][0..end])
+        out.push("\n\\ The rest of this file is left out.")
+    }
+    "$out\n$LEFT_OUT$total"
+}
+
+/// A sentence for the person when the kept text is not the whole change, or empty.
+fn left_out(changes: str) -> str {
+    let at = changes.rfind(LEFT_OUT) ?? changes.len()
+    if at < changes.len() && (at == 0 || changes.byte(at - 1) == 10) && !changes[at..changes.len()].contains("\n") { return "This is not the whole change. All of it: ${changes[at + LEFT_OUT.len()..changes.len()]}" }
+    // Runs from before this check kept 32000 bytes.
+    if changes.len() > 31990 && changes.len() < 32010 && changes.ends_with("…") { return "This is not the whole change. The rest is in the task's copy of the project." }
+    ""
+}
+
+/// What pushing these branches sends, for the question about it.
+fn push_note(parts: Vec<Part>) -> str needs { std.sys.Process } {
+    let note = ""
+    for p in parts {
+        let changes = changes_of([p.clone()])
+        if changes.is_empty() { continue }
+        let where = if p.name.is_empty() { "" } else { " in ${p.name}" }
+        let why = left_out(changes)
+        if why.is_empty() { note = "$note\n\nPushes everything up to commit ${git(p.path, ["log", "-1", "--format=%h"]).output}$where. Read it under Review on the task."; continue }
+        note = "$note\n\n$why\nReview on the task does not show all of it. Read the rest in ${p.path} before you approve."
+    }
+    move note
+}
+
+test "a large change keeps every file and says what is missing" {
+    let long = "x\ndiff --git a/one b/one\n@@ -0,0 +1,900 @@\n${"+line\n".repeat(900)}diff --git a/two b/two\n@@ -0,0 +1 @@\n+small"
+    assert fit_changes(long, 9000, "2 files changed") == long && left_out(long).is_empty()
+    assert !left_out(fit_changes(long, 9000, " 3 files changed")).is_empty() && !left_out(fit_changes("What is this?", 9000, "1 file changed")).is_empty()
+    let cut = fit_changes(long, 900, " 2 files changed, 901 insertions(+)")
+    let d = read_diff(cut)
+    assert cut.len() < 1200 && d.files.len() == 2 && d.files[1].added == 1 && d.files[0].added > 20 && left_out(cut).ends_with("901 insertions(+)")
+    // A changed line that looks like the note is not one.
+    assert left_out("diff --git a/x b/x\n@@ -0,0 +1 @@\n+$LEFT_OUT").is_empty() && !left_out("${"a".repeat(32000)}…").is_empty()
+}
+
+fn subject(prompt: str) -> str {
+    for line in prompt.lines() {
+        if !line.trim().is_empty() { return short_label(line.trim(), 70) }
+    }
+    "Threadlane task"
+}
+
+/// Push the task's branches and open a draft for each, or update the pull request it already has. The output has their addresses.
+fn publish(home: str, t: Ticket, title: str, text: str, parts: Vec<Part> = []) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let path = tree_path(home, t.tree)
+    if t.tree.is_empty() || !(std.sys.Fs.exists("$path/.git") ?? false) {
+        return Reply { status: "Publish failed", output: "The task worktree is missing on this machine." }
+    }
+    let work = if parts.len() > 1 { changed_parts(parts) } else { only(path, path) }
+    if work.is_empty() { work = only(path, path) }
+    let urls: Vec<str> = []
+    for p in work {
+        let base = if p.name.is_empty() { t.base.clone() } else { "" }
+        for b in t.also { if b.name == p.name { base = b.base.clone() } }
+        let made = publish_one(p, t, base, title, "$text${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")
+        if made.status != DONE {
+            // Those that are open stay known.
+            let open = ""
+            for url in urls { open = "$open$PULL_LINE$url\n" }
+            return Reply { status: "Publish failed", output: "$open${if p.name.is_empty() { "" } else { "${p.name}: " }}${made.output}" }
+        }
+        urls.push(made.output.clone())
+    }
+    Reply { status: DONE, output: std.text.join(urls, "\n") }
+}
+
+priv fn publish_one(p: Part, t: Ticket, base: str, title: str, text: str) -> Reply needs { std.sys.Process } {
+    let path = p.path.clone()
+    let name = branch(t.tree)
+    let pushed = git(path, ["push", "--quiet", "origin", "HEAD:refs/heads/$name"])
+    if pushed.status != DONE { return move pushed }
+    let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
+    if known.status == DONE { return move known }
+    let args: Vec<str> = ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(title), "--body", text.clone()]
+    if !base.is_empty() && !base.starts_with("pull/") { args.push("--base"); args.push(if base.starts_with("origin/") { base[7..base.len()].clone() } else { base.clone() }) }
+    gh(path, args)
+}
+
+fn gh(dir: str, args: Vec<str>, env: Option<Vec<str>> = .None) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    cmd.env = env.clone()
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, 120000000000)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    r.output = r.output.trim()
+    move r
+}
+
+/// The worktree the task last used on this machine, or empty to make one.
+fn task_tree(p: Project, k: u64, node: str) -> str {
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.task == k && r.node == node && !r.tree.is_empty() && r.tree != "*" { return r.tree.clone() }
+    }
+    ""
+}
+
+test "commit subjects use the first written line" {
+    assert subject("\n  Fix export\nmore") == "Fix export"
+    assert subject(" ") == "Threadlane task"
+}
+
+test "a task keeps its worktree on one machine" {
+    let p = Project {}
+    p.runs.push(Run { task: 0, agent: "Codex", status: "Done", node: "Local", tree: "T-1-a" })
+    p.runs.push(Run { task: 1, agent: "Codex", status: "Done", node: "Local", tree: "T-2-b" })
+    p.runs.push(Run { task: 0, agent: "Codex", status: "Done", node: "Local" })
+    assert task_tree(p, 0, "Local") == "T-1-a"
+    assert task_tree(p, 0, "build").is_empty()
+}
+
+test "a task starts from the changes it waits for and reports a conflict" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-stack-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let setup: Vec<Vec<str>> = [["init", "--quiet"], ["config", "user.name", "t"], ["config", "user.email", "t@t"], ["commit", "--quiet", "--allow-empty", "--no-verify", "-m", "start"]]
+        for args in setup {
+            assert git(repo, args).status == "Done"
+        }
+        for (tree, file) in [("a", "same"), ("b", "other"), ("c", "same")] {
+            let made = prepare(home, repo, tree, [], "")
+            assert made.status == "Done" && save_projects("${made.output}/$file", "$tree\n")
+            let r = Reply { status: "Done", output: "" }
+            checkpoint(mut r, only(repo, made.output), tree)
+            assert r.changes.contains("+$tree")
+        }
+        let both = prepare(home, repo, "d", ["a", "b"], "")
+        assert both.status == "Done" && std.sys.Fs.exists("${both.output}/same")? && std.sys.Fs.exists("${both.output}/other")?
+        assert save_projects("${both.output}/mine", "d\n")
+        let r = Reply { status: "Done", output: "" }
+        checkpoint(mut r, only(repo, both.output), "d")
+        assert r.changes.contains("mine") && !r.changes.contains("other")
+        assert prepare(home, repo, "e", ["a", "c"], "").status == "Workspace failed"
+        assert !std.sys.Fs.exists(tree_path(home, "e"))? && git(repo, ["rev-parse", "--verify", "--quiet", branch("e")]).status != "Done"
+    }
+}

@@ -1,0 +1,190 @@
+namespace threadlane
+
+// Signed updates for the Mac app and the Linux program. A release holds a manifest, its signature and one archive for
+// each kind of machine.
+
+/// Must match package.blood, which scripts/bundle-blood.sh checks.
+const VERSION: str = "0.1.0"
+const RELEASES: str = "https://github.com/wheregmis/threadlane/releases/download/blood"
+const MANIFEST: str = "threadlane-blood-update.json"
+// The second line of the project's minisign public key.
+const UPDATE_KEY: str = "RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7wM"
+
+@derive(std.Json) struct Manifest {
+    version: str
+    // The SHA-256 of each archive. All are required, so that a manifest of the Rust app, which has the same key, is refused.
+    macos_arm64: str
+    linux_x86_64: str
+    linux_arm64: str
+}
+
+/// What the last check or install found, kept in a file because another process does the work.
+@derive(std.Json) struct Upgrade { version: str = "", problem: str = "", checked: bool = false, installed: bool = false }
+
+/// The three numbers of a version, or none. The version becomes part of an address and a file name.
+fn version_parts(text: str) -> Vec<u64> {
+    let parts: Vec<u64> = []
+    for part in text.split(".") {
+        for b in std.bytes.of_str(part).view_of() { if b < 48 || b > 57 { return [] } }
+        let n = std.json.decode<u64>(part) ?? return []
+        parts.push(n)
+    }
+    if parts.len() == 3 { move parts } else { [] }
+}
+
+fn newer(offered: str, current: str) -> bool {
+    let a = version_parts(offered)
+    let b = version_parts(current)
+    if a.is_empty() || b.is_empty() { return false }
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+/// Check a prehashed minisign signature. The file is base64 once more, as the release signer writes it.
+fn signed(data: [u8], signature: str, key: str) -> bool {
+    let outer = std.enc.base64_decode_vec(std.bytes.of_str(signature.trim()).view_of(), .Standard) ?? return false
+    let lines = std.text.lines(std.bytes.to_str(outer.view_of()) ?? return false)
+    if lines.len() < 2 { return false }
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(lines[1].trim()).view_of(), .Standard) ?? return false
+    let public = std.enc.base64_decode_vec(std.bytes.of_str(key).view_of(), .Standard) ?? return false
+    // Two bytes name the method and eight the key, then come the 64 or 32 bytes themselves.
+    if sig.len() != 74 || public.len() != 42 || sig[0] != 69 || sig[1] != 68 { return false }
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { raw[i] = public[10 + i] }
+    let hash = std.crypto.blake2b_512(data)
+    std.crypto.ed25519_verify_bytes(raw, hash, sig.view_of()[10..74]) == .Valid
+}
+
+/// Download to a file. Only https, also after a redirect.
+fn download(url: str, to: str, seconds: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/usr/bin/curl", "--fail", "--silent", "--location", "--proto", "=https", "--max-time", "$seconds", "--max-filesize", "200000000", "--output", to.clone(), url.clone()])
+    execute(cmd).status == DONE
+}
+
+/// The app bundle this program runs from, or empty.
+fn own_bundle() -> str needs { std.sys.Fs, std.sys.Process } {
+    // The terminal command is a link into the app.
+    let exe = std.sys.Fs.resolve(std.sys.Process.self_path() ?? return "") ?? return ""
+    let inner = "/Contents/MacOS/threadlane"
+    if exe.ends_with(".app$inner") { exe[0..exe.len() - inner.len()].clone() } else { "" }
+}
+
+/// What an update replaces: the app, or on Linux the program that install.sh put in place. Empty for any other build.
+fn installed_as() -> str needs { std.sys.Fs, std.sys.Process } {
+    let app = own_bundle()
+    if !app.is_empty() || on_mac() { return move app }
+    let exe = std.sys.Fs.resolve(std.sys.Process.self_path() ?? return "") ?? return ""
+    if exe.ends_with("/threadlane-blood") { move exe } else { "" }
+}
+
+/// The archive for this machine: its name in the release and its checksum, or empty.
+fn archive(m: Manifest, mac: bool, machine: str) -> (str, str) {
+    if mac { return ("Threadlane-Blood-${m.version}-macos-arm64.zip", m.macos_arm64.clone()) }
+    if machine == "x86_64" { return ("Threadlane-Blood-${m.version}-linux-x86_64.tar.gz", m.linux_x86_64.clone()) }
+    if machine == "aarch64" { return ("Threadlane-Blood-${m.version}-linux-arm64.tar.gz", m.linux_arm64.clone()) }
+    ("", "")
+}
+
+/// Read the newest release's manifest into a private folder. Fails with words for the person.
+fn newest_release(dir: str) -> Result<Manifest, str> needs { std.sys.Fs, std.sys.Process } {
+    let file = "$dir/$MANIFEST"
+    if !download("$RELEASES/$MANIFEST", file, 20) || !download("$RELEASES/$MANIFEST.sig", "$file.sig", 20) { return .Err("Cannot reach the Threadlane releases, or none is published yet.") }
+    let data = std.sys.Fs.read_regular_bounded(file, 65536) ?? return .Err("Cannot read the release.")
+    let signature = std.sys.Fs.read_text("$file.sig") ?? return .Err("Cannot read the release's signature.")
+    if !signed(data.view_of(), signature, UPDATE_KEY) { return .Err("The release's signature is wrong, so nothing was installed.") }
+    let m = std.json.decode<Manifest>(std.bytes.to_str(data.view_of()) ?? "") ?? return .Err("The release cannot be read.")
+    if version_parts(m.version).is_empty() { return .Err("The release has no valid version.") }
+    .Ok(move m)
+}
+
+/// Replace the app with the release, if it is newer than this program.
+fn replace_app(app: str, dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let m = newest_release(dir)?
+    if !newer(m.version, VERSION) { return .Ok("") }
+    let mac = on_mac()
+    let machine = std.sys.argv_command(["uname", "-m"])
+    machine.stdout = .Capture
+    let (name, want) = archive(m, mac, execute(machine).output.trim())
+    if want.is_empty() { return .Err("Version ${m.version} has no package for this machine.") }
+    let zip = "$dir/package"
+    if !download("$RELEASES/$name", zip, 600) { return .Err("Cannot download version ${m.version}.") }
+    let bytes = std.sys.Fs.read(zip) ?? return .Err("Cannot read the download.")
+    if std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != want { return .Err("The download does not match the signed release, so nothing was installed.") }
+    if !mac {
+        if execute(std.sys.argv_command(["tar", "-xzf", zip.clone(), "-C", dir.clone(), "threadlane-blood"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
+        // It also fails here if this system lacks a library that the new version needs.
+        if execute(std.sys.argv_command(["$dir/threadlane-blood", "--version"])).status != DONE { return .Err("Version ${m.version} does not start on this machine, so nothing was installed.") }
+        std.sys.Fs.rename("$dir/threadlane-blood", app) ?? return .Err("Cannot replace $app.")
+        return .Ok(m.version.clone())
+    }
+    if execute(std.sys.argv_command(["/usr/bin/ditto", "-x", "-k", zip.clone(), "$dir/new"])).status != DONE { return .Err("Cannot unpack version ${m.version}.") }
+    let fresh = "$dir/new/Threadlane Blood.app"
+    if execute(std.sys.argv_command(["/usr/bin/codesign", "--verify", "--strict", fresh.clone()])).status != DONE { return .Err("The new app is damaged, so nothing was installed.") }
+    std.sys.Fs.exchange(fresh, app) ?? return .Err("Cannot replace $app.")
+    .Ok(m.version.clone())
+}
+
+fn private_folder(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return false
+    true
+}
+
+/// Check for a newer version and, when asked, install it. The answer also goes to a file for the window.
+fn update(home: str, install: bool) -> Upgrade needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let app = installed_as()
+    let found = Upgrade { checked: true }
+    // Beside the app, so that replacing it stays on one disk.
+    let dir = "${std.path.parent(app) ?? ""}/.threadlane-update-${std.sys.Process.pid()}"
+    if app.is_empty() { found.problem = "Only an installed Threadlane can update itself, not one you built." }
+    else if !private_folder(dir) { found.problem = "Cannot write beside $app. Install Threadlane in a folder of your own." }
+    else {
+        defer std.sys.Fs.remove_tree(dir) ?? {}
+        if install {
+            match replace_app(app, dir) {
+                .Ok(v) => { found.installed = !v.is_empty(); found.version = v.clone() }
+                .Err(e) => found.problem = e.clone()
+            }
+            // The next hub runs the new version. Running agents continue.
+            if found.installed && hub_running(home) && stop_hub(home) {
+                let _ = detached(std.sys.argv_command([if on_mac() { "$app/Contents/MacOS/threadlane" } else { app.clone() }, "--hub"]))
+            }
+        } else {
+            match newest_release(dir) {
+                .Ok(m) => { if newer(m.version, VERSION) { found.version = m.version.clone() } }
+                .Err(e) => found.problem = e.clone()
+            }
+        }
+    }
+    let _ = save_projects("$home/update.json", std.json.encode(found))
+    move found
+}
+
+fn stored_update(home: str) -> Upgrade needs { std.sys.Fs } {
+    std.json.decode<Upgrade>(std.sys.Fs.read_text("$home/update.json") ?? "{}") ?? Upgrade {}
+}
+
+test "only a release signed with the project's key is accepted" {
+    // A manifest and signature that the project published for the Rust app.
+    let data = "{\n  \"version\": \"0.1.84\",\n  \"packages\": {\n    \"Threadlane-0.1.84-linux-x86_64.tar.gz\": \"19b0ca9d694f0f9cba1f7b431efb0c280093fe76c723177653b85f900c393ba5\",\n    \"Threadlane-0.1.84-linux-aarch64.tar.gz\": \"c1553e9c937053cfc1e5e7dd7a9330d69a8ea6d0fc19e6a17fa34c4186c24a24\",\n    \"Threadlane-0.1.84-macos-arm64.zip\": \"b5dd3d28fc0326b4110cc144d4a12e9c96489d0ec41eeacdae0cfde28a944543\"\n  }\n}\n"
+    let sig = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIGNhcmdvLXBhY2thZ2VyIHNlY3JldCBrZXkKUlVTRGs1RXd3YWl4cll4WDkrOFowNHE3MDFUVkpZTFdWcEVGTjI4Mlk3clZ0NWpwL245N1dVbnhNeGdrdlhDVUVyWXJ2Tmk2VytLS0pscU1qbUJlVXFRM29jMFNYdW04T2cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDg0ODI1CWZpbGU6dGhyZWFkbGFuZS11cGRhdGUuanNvbgp4aUJIWkpodEcxZHhMRFNaU25HaXVZbVJPTXJyYkR6M21RdWxpSldSLzVYWWREYk5INDlicmZmK1E4a3ozdnRVZ2JwdjhmOTJKWkpiOXo3MGNCK3NCdz09Cg=="
+    assert signed(std.bytes.of_str(data).view_of(), sig, UPDATE_KEY)
+    assert !signed(std.bytes.of_str(data.replace("0.1.84", "0.1.85")).view_of(), sig, UPDATE_KEY)
+    assert !signed(std.bytes.of_str(data).view_of(), sig, "RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7wN")
+    assert !signed(std.bytes.of_str(data).view_of(), "", UPDATE_KEY) && !signed(std.bytes.of_str(data).view_of(), "bm9wZQpub3Bl", UPDATE_KEY)
+    // It is not a release of this app.
+    assert (std.json.decode<Manifest>(data) ?? Manifest { version: "", macos_arm64: "", linux_x86_64: "", linux_arm64: "" }).version.is_empty()
+}
+
+test "each kind of machine gets its own archive" {
+    let m = Manifest { version: "1.2.3", macos_arm64: "a", linux_x86_64: "b", linux_arm64: "" }
+    assert archive(m, true, "arm64") == ("Threadlane-Blood-1.2.3-macos-arm64.zip", "a")
+    assert archive(m, false, "x86_64") == ("Threadlane-Blood-1.2.3-linux-x86_64.tar.gz", "b")
+    // This release has none for these two.
+    assert archive(m, false, "aarch64").1.is_empty() && archive(m, false, "riscv64").1.is_empty()
+}
+
+test "only a higher version is newer" {
+    assert newer("0.2.0", "0.1.9") && newer("0.1.10", "0.1.9") && newer("1.0.0", "0.9.9")
+    assert !newer("0.1.0", "0.1.0") && !newer("0.1.0", "0.2.0")
+    for bad in ["", "1.2", "1.2.3.4", "1.2.x", "../../x", "1.2.-3", "v1.2.3", "1..3"] { assert !newer(bad, "0.0.1") }
+}

@@ -1,0 +1,236 @@
+namespace threadlane
+
+// How much a project may do without asking. Changes on GitHub always ask.
+const MODES: [str; 4] = ["ask", "start", "trust", "auto"]
+const MODE_NAMES: [str; 4] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools", "Delegate work automatically"]
+const MODE_WORDS: [str; 4] = [
+    "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
+    "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
+    "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
+    "Includes Trust. Starts up to 12 tasks per goal and reviews changes. Local Codex by default. Uses quota. GitHub writes still ask.",
+]
+// What every question about one of Claude's tools starts with. No launch or push question does.
+const TOOL_ASK: str = "Claude wants to "
+
+/// Whether pressing Send in Chat is the yes that starts the answer. An agent only reads there, except Antigravity, which
+/// has no switch for it. A team member who is set to ask before every start still asks.
+fn send_starts(team: Vec<Member>, p: Project, role: str, agent: str) -> bool {
+    mode_for(team, p, role) > 0 || (agent != AGENTS[ANTIGRAVITY] && mode_for(team, Project { mode: 1 }, role) > 0)
+}
+
+@derive(std.Json) struct Grant { id: u64 = 0, project: u64 = 0, text: str = "" }
+
+/// The question for a tool call. The same command always gives the same text, so a rule can match it.
+fn tool_question(tool: str, input: std.json.Cursor, raw: str) -> str {
+    let command = value(input, "command")
+    // An input with a field this does not know is shown whole, and then matches no rule for the plain command.
+    let plain = true
+    for key in ["dangerouslyDisableSandbox", "run_in_background"] { if input.bool_or(key, false) ?? true { plain = false } }
+    if tool == "Bash" && plain && !command.trim().is_empty() { "${TOOL_ASK}run a command\n$command" } else { "${TOOL_ASK}use $tool\n$raw" }
+}
+
+/// What "Always allow" would cover: this exact command, or a tool that only reads. Empty when it is not offered.
+fn rule_for(question: str) -> str {
+    if question.starts_with("${TOOL_ASK}run a command\n") { return question.clone() }
+    for tool in ["Read", "Grep", "Glob"] { if question.starts_with("${TOOL_ASK}use $tool\n") { return "${TOOL_ASK}use $tool" } }
+    // One host, whichever agent or command asked for it.
+    if question.starts_with(NET_ASK) { return question[0..question.find("\n") ?? question.len()].clone() }
+    ""
+}
+
+/// The rule in words, for its button and the list.
+fn rule_label(text: str) -> str {
+    if text.starts_with(NET_ASK) { return text[NET_ASK.len()..text.len() - 1].clone() }
+    let at = text.find("\n") ?? return "${text.replace("${TOOL_ASK}use ", "")} on any file"
+    text[at + 1..text.len()].clone()
+}
+
+/// Whether the project's mode or one of its rules already answers this question.
+fn granted(s: State, p: Project, role: str, question: str) -> bool {
+    if !question.starts_with(TOOL_ASK) && !question.starts_with(NET_ASK) { return false }
+    // Claude starts without connectors. If one appears anyway, it reaches other accounts, so it always asks.
+    if mode_for(s.team, p, role) >= 2 && question.starts_with(TOOL_ASK) { return !question.starts_with("${TOOL_ASK}use mcp__") }
+    let text = rule_for(question)
+    for r in s.rules { if r.project == p.id && !text.is_empty() && r.text == text { return true } }
+    false
+}
+
+fn add_rule(mut db: bsqlite.Database, project: u64, question: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let text = rule_for(question)
+    if !text.is_empty() { let _ = run_sql(mut db, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(project), txt(text)])? }
+}
+
+fn drop_rule(mut db: bsqlite.Database, project: u64, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db, "DELETE FROM rules WHERE id = ? AND project = ?", [num(id), num(project)])? == 1
+}
+
+fn set_mode(mut db: bsqlite.Database, project: u64, mode: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "UPDATE projects SET mode = ? WHERE id = ?", [num(mode), num(project)])?
+}
+
+/// Give a CLI or a team member work in this project again, or no more. What it is doing now goes on. Returns why not, or empty.
+fn switch_agent(mut db: bsqlite.Database, s: State, p: Project, name: str, on: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let real = full_name(name)
+    if find_member(s.team, name) is .Some(m) { real = m.name.clone() }
+    let left: Vec<str> = []
+    // The list in memory may be older than a change made elsewhere.
+    let saved = std.json.decode<Vec<str>>(text_at(read_sql(mut db, "SELECT off FROM projects WHERE id = ?", [num(p.id)])?, 0, 0)) ?? []
+    for other in saved { if other != real { left.push(other.clone()) } }
+    if !on {
+        if agent_index(real) >= AGENTS.len() && find_member(s.team, real) is .None { return "There is no agent or team member $name." }
+        left.push(real)
+    }
+    let _ = run_sql(mut db, "UPDATE projects SET off = ? WHERE id = ?", [txt(std.json.encode(left)), num(p.id)])?
+    ""
+}
+
+/// Who of a run's role and CLI is switched off in this project, or empty.
+fn switched_off(p: Project, agent: str, role: str) -> str {
+    if !role.is_empty() && p.off.contains(role) { role.clone() } else if p.off.contains(agent) { agent.clone() } else { "" }
+}
+
+fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = false
+    let rows = db.query("SELECT id, project, text FROM rules ORDER BY id")?
+    let found: Vec<Grant> = []
+    for i in 0..rows.len() { found.push(Grant { id: num_at(rows, i, 0), project: num_at(rows, i, 1), text: text_at(rows, i, 2) }) }
+    if std.json.encode(found) != std.json.encode(s.rules) {
+        s.rules = move found
+        changed = true
+    }
+    let ceiling = approval_ceiling(s)
+    for p in mut s.projects { if p.ceiling != ceiling { p.ceiling = ceiling; changed = true } }
+    let modes = db.query("SELECT id, mode, base, paused, name, gone, others, off FROM projects")?
+    for i in 0..modes.len() {
+        for p in mut s.projects {
+            if p.id != num_at(modes, i, 0) || (p.mode == num_at(modes, i, 1) && p.base == text_at(modes, i, 2) && p.paused == (num_at(modes, i, 3) == 1) && p.name == text_at(modes, i, 4) && p.gone_as == num_at(modes, i, 5) && std.json.encode(p.others) == text_at(modes, i, 6) && std.json.encode(p.off) == text_at(modes, i, 7)) { continue }
+            p.mode = num_at(modes, i, 1)
+            p.base = text_at(modes, i, 2)
+            p.paused = num_at(modes, i, 3) == 1
+            p.name = text_at(modes, i, 4)
+            p.gone_as = num_at(modes, i, 5)
+            p.others = std.json.decode<Vec<str>>(text_at(modes, i, 6)) ?? []
+            p.off = std.json.decode<Vec<str>>(text_at(modes, i, 7)) ?? []
+            changed = true
+        }
+    }
+    changed
+}
+
+/// One answered question, in words.
+@derive(std.Json) struct Decided { task: u64, when: str, words: str }
+
+const DECISIONS_SHOWN: u64 = 40
+
+/// The newest decisions of a project. For one task, only what the person said, without the yes that each start needs.
+fn decisions(mut db: bsqlite.Database, project: u64, task: u64 = 0) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? AND (? = 0 OR t.id = ?) AND (? = 0 OR (d.auto = 0 AND NOT (d.answer = 'allow' AND (d.question LIKE 'Start % on % in %?%' OR d.question LIKE 'Resume session %') AND d.question NOT LIKE 'Start these %' AND d.question NOT LIKE 'Start this task %'))) ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project), num(task), num(task), num(task)])?
+    let found: Vec<Decided> = []
+    for i in 0..rows.len() {
+        let at = num_at(rows, i, 1)
+        found.push(Decided { task: num_at(rows, i, 0), when: if at == 0 { "" } else { day_label(at.to_i64()) }, words: decided_words(text_at(rows, i, 3), text_at(rows, i, 4), num_at(rows, i, 2) == 1) })
+    }
+    move found
+}
+
+fn decided_words(question: str, said: str, auto: bool) -> str {
+    let asked = headline(question.replace("\n", " "), 160)
+    if said == "allow" { return "${if auto { "Allowed by your settings" } else { "Approved" }}: $asked" }
+    if said == "later" { return "Saved for later: $asked" }
+    if !only_of(said).is_empty() {
+        let parts: Vec<str> = []
+        for n in only_of(said) { parts.push("$n") }
+        return "Approved only ${std.text.join(parts, " and ")}: $asked"
+    }
+    if said == "deny" { return "Declined: $asked" }
+    if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\": $asked" }
+    // The choices follow the question, one per line.
+    let plain = question[0..question.find("\n- ") ?? question.len()].clone()
+    "Answered \"${headline(said, 120)}\": ${headline(plain.replace("\n", " "), 160)}"
+}
+
+fn approvals_page(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    v.scroll("approvals", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        section(mut v, "modes", "When agents ask", 0) { mut v => for m in 0..MODES.len() {
+            let on = p.mode == m
+            let st = ui.Style { bg: .Some(if on { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(10.0, 10.0) }
+            press(mut v, "mode$m", MODE_NAMES[m], if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Mode(m)) { mut v =>
+                icon(mut v, "on", if on { "largecircle.fill.circle" } else { "circle" }, 14.0, if on { BLOOD } else { FAINT })
+                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    let title = strong(mut v)
+                    let quiet = muted(mut v)
+                    v.text("name", MODE_NAMES[m], title)
+                    if on || m >= 2 { para(mut v, "about", if m > p.ceiling { "Limited by this space to ${MODES[p.ceiling]}. ${MODE_WORDS[m]}" } else { MODE_WORDS[m] }, quiet) }
+                }
+            }
+        } }
+        let quiet = muted(mut v)
+        let any = s.rules.any(|r| r.project == p.id)
+        section(mut v, "rules", "Always allowed here", 0) { mut v => for r in s.rules {
+            if r.project != p.id { continue }
+            v.row("rule${r.id}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 4.0, top: 3.0, bottom: 3.0 } }) { mut v =>
+                v.col("words", ui.Box { w: .Fill }) { mut v =>
+                    let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
+                    para(mut v, "text", rule_label(r.text), mono)
+                }
+                button(mut v, "forget", "", "Remove", .Quiet, .Forget(r.id))
+            }
+        }
+        if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) } } }
+        v.spacer("space2", .Fixed(1.0), .Fixed(8.0))
+        para(mut v, "always", "GitHub changes and agent questions always wait for you. Space and team limits can restrict this mode.", quiet)
+        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
+        let label = strong(mut v)
+        v.text("cap", "Maximum for every project in this space", label)
+        v.row("ceiling", ui.Box { gap: 4.0 }) { mut v =>
+            for n in 0..MODES.len() { pill(mut v, MODES[n], p.ceiling == n, .Option("ceiling", MODES[n])) }
+        }
+        if p.mode == 3 {
+            for pair in [("workers", "Other agents and pinned SSH workers"), ("news", "Review GitHub news automatically")] {
+                let key = "auto-${pair.0}:${p.id}"
+                let on = option_of(s, key) == "1"
+                choice(mut v, key, pair.1, if on { "On" } else { "Off" }, on, .Option(key.clone(), if on { "" } else { "1" }), true)
+            }
+            para(mut v, "trust", "Use only with trusted projects, machines and agent accounts. Other agents have different sandbox and network permissions.", quiet)
+        }
+        let title2 = strong(mut v)
+        v.text("who", "Who works here", title2)
+        para(mut v, "whom", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.", quiet)
+        let who = framed(mut v, 6.0)
+        v.col("workers", ui.Box { style: who, gap: 2.0 }) { mut v =>
+            for a in AGENTS { choice(mut v, a, a, if p.off.contains(a) { "Off" } else { "" }, !p.off.contains(a), .Switch(a.clone()), true) }
+            for m in s.team { choice(mut v, "team-${m.name}", m.name, if p.off.contains(m.name) { "Off" } else if p.off.contains(m.agent) { "Waits, ${m.agent} is off" } else { m.agent.clone() }, !p.off.contains(m.name), .Switch(m.name.clone()), true) }
+        }
+        if !s.view.decided.is_empty() {
+            v.spacer("space3", .Fixed(1.0), .Fixed(8.0))
+            section(mut v, "history", "Decisions", 0) { mut v => for n in 0..s.view.decided.len() {
+                let d = s.view.decided[n]
+                v.row("decided$n", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
+                    let quiet = muted(mut v)
+                    let ink = body(mut v)
+                    v.text_box("when", d.when, .Fixed(130.0), .Hug, quiet)
+                    v.text_box("task", "T-${d.task}", .Fixed(44.0), .Hug, quiet)
+                    para(mut v, "words", d.words, ink)
+                }
+            } }
+        }
+    }
+}
+
+test "a rule covers one exact command in one project" {
+    let raw = "{\"command\":\"npm test\",\"description\":\"Run tests\"}"
+    let bytes = std.bytes.of_str(raw)
+    let q = tool_question("Bash", std.json.Cursor.new(bytes.view_of()), raw)
+    assert q == "Claude wants to run a command\nnpm test" && rule_for(q) == q && rule_label(q) == "npm test"
+    let risky = "{\"command\":\"npm test\",\"dangerouslyDisableSandbox\":true}"
+    let more = std.bytes.of_str(risky)
+    assert rule_for(tool_question("Bash", std.json.Cursor.new(more.view_of()), risky)).is_empty()
+    let s = State { rules: [Grant { id: 1, project: 1, text: q.clone() }, Grant { id: 2, project: 1, text: "Claude wants to use Read" }] }
+    let here = Project { id: 1 }
+    assert granted(s, here, "", q) && !granted(s, Project { id: 2 }, "", q) && granted(s, here, "", "Claude wants to use Read\n{}")
+    assert !granted(s, here, "", "$q; rm -rf /") && !granted(s, here, "", "Claude wants to use Readme\n{}")
+    // No mode or rule covers a launch or a push.
+    for text in ["Start Claude on Local?\nClaude wants to run a command", "Push threadlane/x from Local to origin?"] { assert !granted(s, Project { id: 1, mode: 2 }, "", text) && rule_for(text).is_empty() }
+    assert granted(s, Project { id: 2, mode: 2 }, "", q)
+}

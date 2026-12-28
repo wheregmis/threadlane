@@ -1,0 +1,375 @@
+namespace threadlane
+
+// A space is a board of its own: other projects, tasks, notes, team, machines and rules, in a folder of its own. The
+// first one is the folder that Threadlane always had. A process works in one space, named by its environment, so what
+// it starts works in the same one.
+
+const MAIN: str = "Main"
+
+/// Another board on this computer, and how many things wait for the person there.
+@derive(std.Json) struct Space {
+    name: str
+    waiting: u64 = 0
+    // The other computer that has this board, and why it cannot be reached.
+    host: str = ""
+    trouble: str = ""
+}
+
+/// The folder that holds every space.
+fn root_dir() -> str needs { std.sys.Env } {
+    let set = std.os.env("THREADLANE_SPACES") ?? ""
+    if set.starts_with("/") { set } else { base_dir() }
+}
+
+fn space_home(root: str, name: str) -> str { if name == MAIN { root.clone() } else { "$root/spaces/$name" } }
+
+/// The space a folder belongs to.
+fn space_of(root: str, home: str) -> str { if home.starts_with("$root/spaces/") { home[root.len() + 8..home.len()].clone() } else { MAIN } }
+
+fn space_names(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$root/spaces") ?? [] { if valid_label(e.name) && (std.sys.Fs.exists("$root/spaces/${e.name}/threadlane.db") ?? false) { out.push(e.name.clone()) } }
+    out.sort()
+    out.insert(0, MAIN.clone()) ?? {}
+    move out
+}
+
+fn list_spaces(root: str) -> Vec<Space> needs { std.sys.Fs } {
+    let out: Vec<Space> = []
+    for name in space_names(root) {
+        let home = space_home(root, name)
+        let host = match far_of(home) { .Some(f) => f.host.clone(), .None => "" }
+        let trouble = if host.is_empty() { "" } else { std.sys.Fs.read_text("$home/trouble") ?? "" }
+        out.push(Space { name: name.clone(), waiting: std.json.decode<u64>(std.sys.Fs.read_text("$home/waiting") ?? "") ?? 0, host, trouble })
+    }
+    move out
+}
+
+/// The space on screen, if its board is on another computer.
+fn linked(s: State) -> Option<Space> {
+    for x in s.spaces { if x.name == s.space && !x.host.is_empty() { return .Some(x.clone()) } }
+    .None
+}
+
+/// Whether the space on screen is still there.
+fn has_space(s: State) -> bool {
+    for x in s.spaces { if x.name == s.space { return true } }
+    false
+}
+
+/// How many things wait in the other spaces.
+fn elsewhere(s: State) -> u64 {
+    let n = 0u64
+    for x in s.spaces { if x.name != s.space { n += x.waiting } }
+    n
+}
+
+/// The space with this name, whatever its capitals. A Mac's disk does not tell them apart either.
+fn find_space(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for x in space_names(root) { if x.lower() == name.trim().lower() { return .Some(x.clone()) } }
+    .None
+}
+
+/// Make this process, and what it starts, work in a space.
+fn enter_space(root: str, name: str) needs { Setenv } {
+    set_env("THREADLANE_SPACES", root)
+    set_env("THREADLANE_BLOOD_HOME", space_home(root, name))
+}
+
+/// Where a command or a new window works: the space that was named, the only one with this folder, or the last one shown.
+fn pick_space(root: str, asked: str, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !asked.is_empty() { return find_space(root, asked) }
+    let all = space_names(root)
+    if all.len() == 1 { return .Some(MAIN) }
+    let holds: Vec<str> = []
+    for name in all { if (has_folder(space_home(root, name), cwd) ?? false) { holds.push(name.clone()) } }
+    if holds.len() == 1 { return .Some(holds[0].clone()) }
+    let last = find_space(root, std.sys.Fs.read_text("$root/space") ?? "") ?? MAIN
+    .Some(if holds.is_empty() || holds.contains(last) { last } else { holds[0].clone() })
+}
+
+priv fn has_folder(home: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !(std.sys.Fs.exists("$home/threadlane.db") ?? false) { return false }
+    let db = open_store(home)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT directory FROM projects WHERE gone = 0")?
+    for i in 0..rows.len() { let d = text_at(rows, i, 0); if !d.is_empty() && (cwd == d || cwd.starts_with("$d/")) { return true } }
+    false
+}
+
+/// Make an empty space. Returns what is wrong, or empty.
+fn new_space(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_label(name) { return "Use letters, digits and dashes for the name of a space." }
+    if find_space(root, name) is .Some(_) { return "There is already a space $name." }
+    std.sys.Fs.make_dir_all("$root/spaces") ?? return "Cannot make a folder in $root."
+    let db = open_store(space_home(root, name)) catch { e => return "Cannot make the space: ${bsqlite.error_text(e)}" }
+    bsqlite.Database.close(move db)
+    ""
+}
+
+/// Start the hub of a space that is not this process's own.
+fn start_hub(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let home = space_home(root, name)
+    // The hub of a linked space is on the other computer.
+    if hub_running(home) || far_of(home) is .Some(_) { return true }
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command(["/usr/bin/env", "THREADLANE_SPACES=$root", "THREADLANE_BLOOD_HOME=$home", exe.clone(), "--hub"])
+    std.sys.in_dir(mut cmd, home)
+    detached(cmd)
+}
+
+/// Whether nothing runs or waits in a space, so it can be moved or deleted.
+priv fn at_ease(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(home)?
+    defer bsqlite.Database.close(move db)
+    num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) == 0
+}
+
+const BUSY_SPACE: str = "Agents still run or wait there. Answer or stop them first."
+
+priv fn tar(args: Vec<str>) -> Reply needs { std.sys.Process } {
+    // Only this account can read what it writes.
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", "umask 077; exec tar \"$$@\"", "tar"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    execute(cmd)
+}
+
+/// Write a space to one file, for another computer. Returns what is wrong, or empty.
+fn export_space(root: str, name: str, file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let home = space_home(root, name)
+    if far_of(home) is .Some(f) { return "$name is on ${f.host}. Export it there." }
+    if std.sys.Fs.exists(file) ?? true { return "$file is already there." }
+    let ran = hub_running(home)
+    if !stop_hub(home) { return "The hub of $name did not stop." }
+    defer { if ran { let _ = start_hub(root, name) } }
+    if !(at_ease(home) ?? return "Cannot read the space $name.") { return BUSY_SPACE }
+    let args: Vec<str> = ["-czf", file.clone(), "-C", home.clone(), "threadlane.db"]
+    for x in ["threadlane.db-wal", "memory"] { if std.sys.Fs.exists("$home/$x") ?? false { args.push(x.clone()) } }
+    let made = tar(args)
+    if made.status == DONE { return "" }
+    std.sys.Fs.remove(file) ?? {}
+    "Cannot write $file: ${headline(made.output, 200)}"
+}
+
+/// Only what an export holds: the database, and notes from the Rust app.
+priv fn from_export(entry: str) -> bool { one_of(["threadlane.db", "threadlane.db-wal", "memory/"], entry) || (entry.starts_with("memory/") && safe_path(entry)) }
+
+priv fn plain_files(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return false
+    for e in entries {
+        let kind = (std.sys.Fs.lstat("$dir/${e.name}") ?? return false).kind
+        if kind is .Dir { if !plain_files("$dir/${e.name}") { return false } } else if !(kind is .File) { return false }
+    }
+    true
+}
+
+/// Add a space from a file that export_space wrote. Its routines are paused and it knows no machines.
+fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !valid_label(name) { return "Use letters, digits and dashes for the name of a space." }
+    if find_space(root, name) is .Some(_) { return "There is already a space $name. Choose another name." }
+    let inside = tar(["-tzf", file.clone()])
+    if inside.status != DONE { return "Cannot read $file." }
+    let whole = false
+    for line in std.text.lines(inside.output) {
+        if !from_export(line) { return "$file is not an exported space." }
+        if line == "threadlane.db" { whole = true }
+    }
+    if !whole { return "$file is not an exported space." }
+    let temp = "$root/spaces/.import-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all("$root/spaces") ?? return "Cannot make a folder in $root."
+    std.sys.Fs.create_dir_mode(temp, 448u32) ?? return "Cannot make a folder in $root."
+    let wrong = if tar(["-xzf", file.clone(), "-C", temp.clone()]).status != DONE { "Cannot unpack $file." } else if !plain_files(temp) { "$file is not an exported space." }
+        else { settle_import(temp) catch { e => "The database in $file cannot be used: ${bsqlite.error_text(e)}" } }
+    if wrong.is_empty() { std.sys.Fs.rename(temp, space_home(root, name)) ?? { wrong = "Cannot add the space." } }
+    if !wrong.is_empty() { std.sys.Fs.remove_tree(temp) ?? {} }
+    move wrong
+}
+
+/// Machines are linked anew here, and nothing starts before the person looked.
+priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(home)?
+    defer bsqlite.Database.close(move db)
+    for sql in ["DELETE FROM machines", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
+    ""
+}
+
+fn delete_space(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if name == MAIN { return "The first space cannot be deleted. Delete its projects instead." }
+    let home = space_home(root, name)
+    if !stop_hub(home) { return "The hub of $name did not stop." }
+    if far_of(home) is .None && !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
+    if (std.sys.Fs.read_text("$root/space") ?? "") == name { let _ = save_projects("$root/space", MAIN) }
+    std.sys.Fs.remove_tree(home) ?? return "Cannot delete $home."
+    ""
+}
+
+/// `threadlane space …`, which works on every space and so opens none.
+fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let n = args.len()
+    let usage = "Run threadlane help to see how to use space."
+    if n == 1 {
+        for x in list_spaces(root) { say("${x.name}${if x.waiting > 0 { "  ${x.waiting} waiting" } else { "" }}") }
+        return 0u8
+    }
+    if n < 3 { return problem(usage) }
+    let wrong = ""
+    let done = ""
+    if args[1] == "new" && n == 3 {
+        wrong = new_space(root, args[2])
+        done = "Made ${args[2]}. Use threadlane -s ${args[2]} in a folder to work there."
+    } else if args[1] == "link" && (n == 4 || n == 5) {
+        let f = Far { host: args[3].clone(), space: if n == 5 { args[4].clone() } else { MAIN } }
+        wrong = link_space(root, args[2], f)
+        done = "Linked ${args[2]} to ${f.host}. Its board opens in the window, and threadlane -s ${args[2]} runs commands there."
+    } else if args[1] == "import" && n < 5 {
+        let file = if args[2].starts_with("/") { args[2].clone() } else { std.path.join(cwd, args[2]) }
+        let name = if n == 4 { args[3].clone() } else { std.text.split(std.path.file_name(file) ?? "", ".")[0].clone() }
+        wrong = import_space(root, file, name)
+        if wrong.is_empty() { let _ = start_hub(root, name) }
+        done = "Added $name. Its routines are paused, and its projects need their folders at the same place on this computer."
+    } else {
+        let name = find_space(root, args[2]) ?? return problem("There is no space ${args[2]}.")
+        if args[1] == "export" && n == 4 {
+            let file = if args[3].starts_with("/") { args[3].clone() } else { std.path.join(cwd, args[3]) }
+            wrong = export_space(root, name, file)
+            done = "Wrote $file. It holds what you asked, what agents answered and your rules, so keep it private. The space is still here too."
+        } else if args[1] == "delete" && (n == 4 && args[3] == "--forever" || n == 3 && far_of(space_home(root, name)) is .Some(_)) {
+            let f = far_of(space_home(root, name))
+            wrong = delete_space(root, name)
+            done = if f is .Some(x) { "Removed the link. The board stays on ${x.host}." } else { "Deleted $name. Your folders and their branches are untouched." }
+        } else if args[1] == "delete" && n == 3 { return problem("This deletes the tasks, results and notes of $name, and cannot be undone. Add --forever to do it.") }
+        else { return problem(usage) }
+    }
+    if !wrong.is_empty() { return problem(wrong) }
+    say(done)
+    0u8
+}
+
+/// The other boards, above the projects.
+fn space_list(s: State, mut v: ui.View<Msg>) {
+    if s.spaces.len() < 2 { return }
+    v.spacer("spaces gap", .Fixed(1.0), .Fixed(12.0))
+    v.row("spaces", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0 } }) { mut v =>
+        let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+        v.text("label", "Spaces", quiet)
+    }
+    for x in s.spaces {
+        if x.name == s.linking { continue }
+        let count = if x.name == s.space { 0 } else { x.waiting }
+        if x.host.is_empty() { nav(mut v, "space-${x.name}", "square.grid.2x2", short_label(x.name, 19), count, false, x.name == s.space, .Space(x.name.clone())); continue }
+        // Its name is often the computer's, and then says enough.
+        let place = if x.host == x.name { "" } else { short_label(x.host, 11) }
+        nav(mut v, "space-${x.name}", "desktopcomputer", short_label(x.name, if place.is_empty() { 17 } else { 9 }), count, false, x.name == s.space, .Space(x.name.clone()), place, !x.trouble.is_empty())
+    }
+}
+
+/// What is lost with a space, such as "2 projects, 14 tasks with their results".
+fn space_holds(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(home)?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<str> = []
+    for (sql, one, many) in [("projects WHERE gone <> $DELETED", "project", "projects"), ("tasks WHERE chat = 0 AND gone <> $DELETED", "task with its results", "tasks with their results"), ("notes WHERE removed = 0", "note", "notes"), ("routines", "routine", "routines"), ("team", "team member", "team members")] {
+        let n = num_at(db.query("SELECT COUNT(*) FROM $sql")?, 0, 0)
+        if n > 0 { out.push("$n ${if n == 1 { one } else { many }}") }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Making, moving and deleting spaces, in Settings.
+fn space_card(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 14.0)
+    v.col("spaces", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            let title = strong(mut v)
+            let quiet = muted(mut v)
+            v.text("name", "Spaces", title)
+            para(mut v, "about", "A space keeps other work apart, such as a client's: its own projects, notes, team, machines and rules.", quiet)
+        }
+        v.row("new", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let field = inset(mut v)
+            v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "name", "Name of a new space", s.space_name) { move text => .SpaceName(move text) }
+                v.on_key(.Enter, ui.Mods {}, .NewSpace)
+            }
+            button(mut v, "new", "", "New space", .Secondary, .NewSpace)
+            button(mut v, "import", "", "Import from file", .Quiet, .ImportSpace)
+        }
+        v.row("link", ui.Box { align: .Center, gap: 8.0, h: .Fixed(34.0) }) { mut v =>
+            if !s.linking.is_empty() {
+                ui.kit.spinner(mut v, "busy", 12.0, rgb(v, BLUE))
+                para(mut v, "words", "Reading the board on ${s.linking_to}…", muted(mut v))
+                v.describe_live_polite()
+                return
+            }
+            let field = inset(mut v)
+            v.row("host", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "host", "Or another computer, by its SSH host name", s.space_host) { move text => .SpaceHost(move text) }
+                v.on_key(.Enter, ui.Mods {}, .LinkSpace)
+            }
+            button(mut v, "go", "", "Link its board", .Secondary, .LinkSpace)
+        }
+        for x in s.spaces {
+            if x.name == s.linking { continue }
+            rule(mut v, "rule-${x.name}")
+            let far = !x.host.is_empty()
+            if s.view.space_sure == x.name {
+                v.row("sure", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.view.space_loss.is_empty() { "" } else { " You lose ${s.view.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
+                    // Not where Delete was, so that a double click deletes nothing.
+                    button(mut v, "drop", "", if far { "Remove link" } else { "Delete for good" }, .Secondary, .DropSpace(x.name.clone()))
+                    button(mut v, "keep", "", if far { "Keep link" } else { "Keep space" }, .Quiet, .AskSpace(""))
+                }
+                continue
+            }
+            v.row("space-${x.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let name = body(mut v)
+                let quiet = meta(mut v)
+                v.text("name", short_label(x.name, 40), name)
+                let words: Vec<str> = []
+                if far { words.push("on ${x.host}") }
+                if x.name == s.space { words.push(if far { "on screen" } else { "On screen" }) } else if x.waiting > 0 { words.push("${x.waiting} waiting") }
+                v.text_box("state", if words.is_empty() { " " } else { std.text.join(words, " · ") }, .Fill, .Hug, quiet)
+                if !x.trouble.is_empty() { chip(mut v, "trouble", "Not reachable") }
+                if far { row_button(mut v, "unlink", "Unlink", "Unlink ${x.name}", .AskSpace(x.name.clone())); return }
+                row_button(mut v, "export", "Export", "Export ${x.name}", .ExportSpace(x.name.clone()))
+                if x.name != MAIN { row_button(mut v, "delete", "Delete", "Delete ${x.name}", .AskSpace(x.name.clone())) }
+            }
+        }
+    }
+}
+
+test "spaces keep boards apart, and one can move to another computer" {
+    provide { std.sys.Host } {
+        let root = "${std.os.env("TMPDIR") ?? "/tmp"}/threadlane-spaces-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(root) ?? fail bsqlite.Error.Io
+        defer { std.sys.Fs.remove_tree(root) ?? {} }
+        assert pick_space(root, "", "/code/web") == .Some(MAIN) && pick_space(root, "Work", "/").is_none()
+        assert new_space(root, "Work").is_empty() && !new_space(root, "work").is_empty() && !new_space(root, "main").is_empty() && !new_space(root, "../x").is_empty()
+        let db = open_store(space_home(root, "Work"))?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code/web")?
+        let id = add_task(mut db, 1, "Secret plan", TASK, [])?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        assert space_holds(space_home(root, "Work"))? == "1 project, 1 task with its results"
+        let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "Go" })?
+        assert run > 0 && export_space(root, "Work", "$root/a.tlspace") == BUSY_SPACE
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0", [])?
+        // The folder leads to its space, and otherwise the last one shown counts.
+        assert pick_space(root, "", "/code/web/src") == .Some("Work") && pick_space(root, "", "/code/website") == .Some(MAIN) && pick_space(root, "wORK", "/") == .Some("Work")
+        assert save_projects("$root/space", "Work") && pick_space(root, "", "/else") == .Some("Work")
+        assert save_projects("$root/spaces/Work/waiting", "2") && list_spaces(root)[1].waiting == 2 && space_of(root, space_home(root, "Work")) == "Work" && space_of(root, root) == MAIN
+        assert export_space(root, "Work", "$root/a.tlspace").is_empty() && !export_space(root, "Work", "$root/a.tlspace").is_empty()
+        assert !import_space(root, "$root/a.tlspace", "Work").is_empty() && import_space(root, "$root/a.tlspace", "Client").is_empty()
+        let copy = open_store(space_home(root, "Client"))?
+        defer bsqlite.Database.close(move copy)
+        assert text_at(copy.query("SELECT title FROM tasks")?, 0, 0) == "Secret plan" && copy.query("SELECT node FROM machines")?.is_empty()
+        // Anything else in the file is refused, and leaves nothing behind.
+        assert save_projects("$root/evil", "x") && tar(["-czf", "$root/b.tlspace", "-C", root.clone(), "evil"]).status == "Done"
+        assert !import_space(root, "$root/b.tlspace", "Evil").is_empty() && space_names(root) == [MAIN, "Client", "Work"] && (std.sys.Fs.list("$root/spaces") ?? []).len() == 2
+        assert !from_export("memory/../../x") && !from_export("/etc/passwd") && from_export("memory/web/notes.md")
+        for name in space_names(root) { let _ = stop_hub(space_home(root, name)) }
+        assert delete_space(root, "Work").is_empty() && (std.sys.Fs.read_text("$root/space") ?? "") == MAIN && !delete_space(root, MAIN).is_empty()
+    }
+}

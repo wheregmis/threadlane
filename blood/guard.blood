@@ -1,0 +1,470 @@
+namespace threadlane
+
+// An agent must not answer its own questions, start work as if the person had asked, or leave something behind
+// that runs later without these limits, such as a login item. Codex and Antigravity run commands in their own
+// sandbox. Claude and OpenCode have none, so macOS lets them, and everything they start, write only to the
+// project copy, temporary files and their own session store. How a command is written does not matter.
+// On Linux, bubblewrap and confine.c do the same. Without either, these two agents do not start.
+const SANDBOX: str = "/usr/bin/sandbox-exec"
+// The later rule wins. The first lines stop launchd, Terminal, tmux or OpenCode's background service from being
+// asked to run something outside. A copy's .git decides which hooks run when Threadlane commits, so it is closed.
+// Claude's hook writes its questions in the job folder, and only the hub writes the answers.
+// The home folder is closed for reading, except for what is listed in guarded(). The only way to the internet is the
+// proxy in network.blood, and names are looked up there too, because a lookup can carry data out as well.
+// Of macOS's own services only a few that look up users and write logs are open. Others would search files, read the
+// clipboard or the Keychain, or connect to the internet for an agent.
+// shortcut: macOS has no rule for who may connect to a server that an agent starts, and lets programs read each other's environment.
+const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleevent-send)(deny lsopen)(deny file-write*)
+(deny network-outbound)
+(deny mach-lookup)(allow mach-lookupSERVICES)
+(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket (subpath (param \"PLACE\"))))PORTS
+(deny file-read-data (subpath (param \"HOME\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (subpath (param \"POOL\")))
+(allow file-read-data (literal (param \"HOME\"))OPEN)
+(deny file-read-dataSHUT)
+(allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"NOTES\")) (subpath (param \"CACHE\"))
+ (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")) (literal (param \"APP\"))ALSO1)
+(deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
+(allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\")) (subpath (param \"CACHE\"))
+ (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\"))ALSO2)
+(deny file-write* (subpath (param \"GIT\"))ALSO3 (subpath (param \"SHARED\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
+ (require-all (subpath (param \"POOL\")) (require-not (subpath (param \"PLACE\")))))
+(allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
+(deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
+
+const MAC_SERVICES: [str; 7] = ["com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership", "com.apple.system.logger", "com.apple.logd", "com.apple.system.notification_center", "com.apple.bsd.dirhelper", "com.apple.FSEvents"]
+
+// Go and newer versions of pip check certificates with this one. Since macOS 27 it does not fetch what a certificate
+// points to, tried with a certificate made for it. Older versions may, so there it stays closed and those two cannot connect.
+const TRUST_SERVICE: str = "com.apple.trustd.agent"
+fn trust_open(version: str) -> bool { (std.text.parse_u64(version.trim().split(".")[0]) ?? 0) >= 27 }
+
+/// Close the ports of all proxies except this run's. macOS keeps a port closed after the rule for this computer only when it is written with `tcp` and `*`.
+fn port_rules(port: u64) -> str {
+    let all = ""
+    for n in PROXY_PORT..PROXY_PORT + PROXY_PORTS { all = "$all (remote tcp \"*:$n\")" }
+    if port == 0 { "(deny network-outbound$all)" } else { "(deny network-outbound$all)(allow network-outbound (remote tcp \"localhost:$port\"))" }
+}
+
+// What agents may read in the home folder, besides their copy: tools, and the settings those need.
+const TOOL_PLACES: [str; 67] = ["Library/Application Support/mbx", ".gitconfig", ".gitignore", ".gitignore_global", ".gitattributes", ".config/git", ".agents", ".local/bin", ".local/lib", ".local/share/mise", ".local/share/uv", ".local/share/fnm", ".local/share/pnpm", ".local/share/rtx", ".config/mise"
+    ".rustup", ".cargo", ".nvm", ".bun", ".deno", ".volta", ".npm-global", ".pyenv", ".rbenv", ".rvm", ".asdf", ".sdkman", ".jenv", ".goenv", "go", ".gem", ".bundle", ".m2", ".gradle", ".ivy2", ".sbt", ".pub-cache", ".flutter", ".dart-tool", ".swiftpm", ".cocoapods"
+    ".blood", ".foundry", ".ghcup", ".cabal", ".stack", ".opam", ".juliaup", ".julia", ".elan", ".dotnet", ".nuget", ".conda", "miniconda3", "anaconda3", "miniforge3", ".opencode", "Library/pnpm", "Library/Python", "Library/Developer", "Library/Android", "Library/Fonts", "Library/Caches/ms-playwright"
+    ".cache/ms-playwright", ".local/share/fonts", ".local/share/pipx", "Android"]
+// Passwords and tokens inside those.
+const SECRET_PLACES: [str; 17] = [".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials", ".bundle/config", ".m2/settings.xml", ".m2/settings-security.xml", ".gradle/gradle.properties", ".gradle/init.gradle", ".ivy2/.credentials", ".sbt/.credentials", ".nuget/NuGet", ".config/git/credentials", ".pub-cache/credentials.json"
+    ".foundry/keystores", ".cabal/config", ".stack/upload", "Library/Developer/Xcode/UserData"]
+// Of Claude's own folder: what the person did elsewhere.
+const CLAUDE_PRIVATE: [str; 6] = ["projects", "history.jsonl", "file-history", "uploads", "paste-cache", "todos"]
+// Tools that keep a cache in the home folder get one for the project instead.
+const CACHES: [(str, str); 17] = [("MBX_CACHE_DIR", "mbx"), ("npm_config_cache", "npm"), ("YARN_CACHE_FOLDER", "yarn"), ("YARN_GLOBAL_FOLDER", "yarn-berry"), ("npm_config_store_dir", "pnpm"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("DENO_DIR", "deno"), ("CARGO_HOME", "cargo"), ("PIP_CACHE_DIR", "pip"), ("UV_CACHE_DIR", "uv"), ("POETRY_CACHE_DIR", "poetry")
+    ("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GRADLE_USER_HOME", "gradle"), ("COMPOSER_CACHE_DIR", "composer"), ("PUB_CACHE", "pub"), ("NUGET_PACKAGES", "nuget")]
+
+/// Folders of tools on PATH in the home folder. A tool deeper inside comes with the folder around its `bin`, if it keeps parts there.
+fn tool_folders(path: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for dir in path.split(":") {
+        if !dir.starts_with("$home/") || dir.len() < home.len() + 2 { continue }
+        let inside = dir[home.len() + 1..if dir.ends_with("/") { dir.len() - 1 } else { dir.len() }].clone()
+        let parts = std.text.split(inside, "/")
+        if inside.is_empty() || parts.contains("..") || parts.contains(".") { continue }
+        // The folder around ~/.x/bin can hold sign-ins, and the one around ~/bin is the home folder.
+        let around = if parts.len() > 2 && parts[parts.len() - 1] == "bin" { std.path.parent("$home/$inside") ?? "" } else { "" }
+        let whole = !around.is_empty() && ((std.sys.Fs.exists("$around/lib") ?? false) || (std.sys.Fs.exists("$around/packages") ?? false))
+        let kept = if whole { move around } else { "$home/$inside" }
+        if !found.contains(kept) { found.push(kept) }
+    }
+    move found
+}
+
+/// Whether a variable of the worker looks like a secret that an agent has no use for.
+fn secret_name(name: str, agent: u64) -> bool {
+    let n = name.upper()
+    if n.starts_with("ANTHROPIC_") || n.starts_with("CLAUDE_") { return false }
+    // OpenCode signs in to its models with keys from here.
+    if agent == OPENCODE && (n.ends_with("_API_KEY") || n.starts_with("AWS_") || n.starts_with("OPENCODE_") || n == "GITHUB_TOKEN") { return false }
+    for part in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"] { if n.contains(part) { return true } }
+    n.ends_with("_KEY") || n.ends_with("_PAT") || n == "DATABASE_URL"
+}
+
+// A native CLI sandbox still inherits the worker's environment.
+fn drop_variable(name: str, agent: u64, delegated: bool) -> bool {
+    if !delegated { return secret_name(name, agent) }
+    let n = name.upper()
+    if n == "OPENAI_API_KEY" { return agent != CODEX && agent != OPENCODE }
+    if n == "ANTHROPIC_API_KEY" || n == "ANTHROPIC_AUTH_TOKEN" { return agent != CLAUDE && agent != OPENCODE }
+    if n == "GEMINI_API_KEY" { return agent != ANTIGRAVITY }
+    if n.starts_with("AWS_") || n == "SSH_AUTH_SOCK" || n == "SSH_AGENT_PID" || n == "GIT_ASKPASS" || n == "SSH_ASKPASS" { return true }
+    return secret_name(n, agent) || n.ends_with("_KEY") || n.contains("TOKEN") || n.contains("SECRET") || n.contains("PASSWORD")
+}
+
+fn filtered_env(agent: u64, delegated: bool) -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = ["/usr/bin/env"]
+    for raw in std.os.environ_bytes() {
+        let pair = std.text.from_utf8_lossy(raw.view_of())
+        let name = pair[0..pair.find("=") ?? pair.len()].clone()
+        if drop_variable(name, agent, delegated) { args.push("-u"); args.push(name) }
+    }
+    move args
+}
+
+/// Arguments for `env`: which variables go, and what tools need to use the proxy and the cache.
+priv fn agent_env(agent: u64, port: u64, cache: str, delegated: bool) -> Vec<str> needs { std.sys.Env } {
+    let args = filtered_env(agent, delegated)
+    if port > 0 {
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] { args.push("$name=http://127.0.0.1:$port") }
+        for name in ["NO_PROXY", "no_proxy"] { args.push("$name=localhost,127.0.0.1,::1") }
+        args.push("NODE_USE_ENV_PROXY=1")
+    }
+    for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
+    // The person's own file can hold a token, so it is closed.
+    args.push("npm_config_userconfig=$cache/npmrc")
+    // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
+    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other"); args.push("CLAUDE_CODE_ENABLE_TASKS=0") }
+    move args
+}
+
+test "an agent gets the tools on PATH, and no secrets" {
+    provide { std.sys.Host } {
+        let me = std.test.TempDir.new()?
+        defer me.close_quiet()
+        let h = me.path()
+        std.sys.Fs.make_dir_all("$h/.nvm/node/v24/lib")?
+        let found = tool_folders("/usr/bin:$h/bin:$h/.docker/bin:$h/.nvm/node/v24/bin:$h/.editor/x/bin:$h/../you/a/b/bin:$h/", h)
+        assert found == ["$h/bin", "$h/.docker/bin", "$h/.nvm/node/v24", "$h/.editor/x/bin"]
+    }
+    for agent in 0..AGENTS.len() {
+        for name in ["SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "AWS_PROFILE", "GIT_ASKPASS", "STRIPE_API_KEY"] {
+            assert drop_variable(name, agent, true)
+        }
+        assert !drop_variable("PATH", agent, true)
+    }
+    assert !drop_variable("OPENAI_API_KEY", CODEX, true) && drop_variable("OPENAI_API_KEY", CLAUDE, true)
+    for bad in ["NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "db_password", "STRIPE_KEY", "OPENAI_API_KEY"] { assert secret_name(bad, 1) }
+    for fine in ["PATH", "ANTHROPIC_API_KEY", "KEYBOARD", "HOME"] { assert !secret_name(fine, 1) }
+    assert trust_open("27.4\n") && !trust_open("26.6.1") && !trust_open("")
+    assert !secret_name("OPENAI_API_KEY", 2) && secret_name("NPM_TOKEN", 2)
+}
+
+const BWRAP: str = "/usr/bin/bwrap"
+
+/// Why Claude and OpenCode cannot be kept to their copy on this machine, or empty.
+fn guard_problem() -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(SANDBOX) ?? false { return "" }
+    if !(std.sys.Fs.exists(BWRAP) ?? false) { return "Claude and OpenCode need bubblewrap on this machine, which keeps them to their copy of the project. Install the package named bubblewrap, then run this again." }
+    let tried = execute(std.sys.argv_command([BWRAP.clone(), "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "/bin/true"]))
+    if tried.status == DONE { "" } else { "Bubblewrap cannot start on this machine, so Claude and OpenCode would not be kept to their copy of the project. The system may not allow user namespaces.\n${tried.output.trim()}" }
+}
+
+/// The path as the kernel sees it, without links. A path that does not exist yet stays as it is.
+fn real_path(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/realpath", path.clone()])
+    cmd.stdout = .Capture
+    let found = execute(cmd)
+    if found.status == DONE && found.output.starts_with("/") { found.output.trim() } else { path.clone() }
+}
+
+/// Claude's folder for the sessions of one directory. The others hold the person's own sessions and memory.
+// shortcut: Claude shortens names over 200 bytes in its own way, so sessions in such a path cannot continue.
+fn claude_folder(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b >= 0x80 && b < 0xC0 { continue }
+        if b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 { out.push_byte(b) }
+        else { out.push_str(if b >= 0xF0 { "--" } else { "-" }) }
+    }
+    out.to_str() ?? "-"
+}
+
+/// Where tools keep downloads and build results for a project. All tasks of the project share it.
+fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let shared = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let key = if shared.status == DONE { shared.output.clone() } else { real_path(cwd) }
+    let home = real_path(std.os.env("HOME") ?? "/")
+    let base = if std.os.macos() { "$home/Library/Caches" } else { real_path(std.os.env("XDG_CACHE_HOME") ?? "$home/.cache") }
+    "$base/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(key).view_of(), 0)}"
+}
+
+/// `also` has copies of other repositories. If the run may only read (`edit` is false), `root` and `also` are the person's own folders.
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true, delegated: str = "") -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mac = std.sys.Fs.exists(SANDBOX) ?? false
+    let home = std.os.env("HOME") ?? "/"
+    let job = real_path(dir)
+    let place = real_path(root)
+    // A project that holds the home folder would open everything in it.
+    let wide = "${real_path(home)}/".starts_with("${std.path.normalize("$place/")}/") || place == "/"
+    if wide { place = job.clone() }
+    // A copy keeps its hooks and settings in the checkout it came from.
+    let shared = git(place, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let data = std.os.env("XDG_DATA_HOME") ?? "$home/.local/share"
+    let state = std.os.env("XDG_STATE_HOME") ?? "$home/.local/state"
+    let config = std.os.env("XDG_CONFIG_HOME") ?? "$home/.config"
+    let stores: [str; 3] = if agent == CLAUDE {
+        let own = "${std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"}/projects/${claude_folder(real_path(cwd))}"
+        [own.clone(), own.clone(), own.clone()]
+    } else { ["$data/opencode", "$state/opencode/locks", "$state/opencode/latest"] }
+    // An agent on its first run cannot make these itself.
+    for store in stores { std.sys.Fs.make_dir_all(store) ?? {} }
+    if agent == OPENCODE { for own in ["$config/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode/bin"] { std.sys.Fs.make_dir_all(own) ?? {} } }
+    // A project in a part of a repository may read the rest of it.
+    let top = git(cwd, ["rev-parse", "--show-toplevel"])
+    let whole = if wide || top.status != DONE || "${real_path(home)}/".starts_with("${top.output}/") { place.clone() } else { top.output.clone() }
+    let cache = cache_for(cwd)
+    std.sys.Fs.make_dir_all(cache) ?? {}
+    let open: Vec<str> = tool_folders(std.os.env("PATH") ?? "", home)
+    for path in TOOL_PLACES { open.push("$home/$path") }
+    let shut: Vec<str> = []
+    for path in SECRET_PLACES { shut.push("$home/$path") }
+    if agent == CLAUDE {
+        let own = std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+        for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude"] { open.push(path.clone()) }
+        for path in CLAUDE_PRIVATE { shut.push("$own/$path") }
+    } else { for path in ["$config/opencode", "$state/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode"] { open.push(path.clone()) } }
+    let hooked: Vec<str> = []
+    for path in also { hooked.push("$path/.git"); hooked.push(git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).output.clone()) }
+    if !mac {
+        // Under its own name, because show() follows links.
+        let spot = if wide { place.clone() } else { root.clone() }
+        let hooks = if shared.status == DONE { shared.output.trim() } else { "$spot/.git" }
+        let read: Vec<str> = [whole, hooks.clone(), memory_dir(), own_path()]
+        let write: Vec<str> = [cache.clone()]
+        if !wide { if edit { write.push(spot.clone()) } else { read.push(spot.clone()) } }
+        for store in stores { write.push(store.clone()) }
+        for path in also { if edit { write.push(path.clone()) } else { read.push(path.clone()) } }
+        for path in hooked { read.push(path.clone()) }
+        let closed: Vec<str> = ["$spot/.git", "${stores[0]}/memory"]
+        if !"$place/".starts_with("${real_path(hooks)}/") { closed.push(hooks) }
+        for path in hooked { closed.push(path.clone()) }
+        // The password of OpenCode's background service, which could run something outside.
+        for path in ["$state/opencode", "$config/opencode/service.json"] { shut.push(path.clone()) }
+        return confined(cmd, job, agent_env(agent, port, cache, !delegated.is_empty()), [open, shut, read, write, closed], port, door)
+    }
+    let safe = std.sys.argv_command([SANDBOX.clone()])
+    let services = ""
+    for name in MAC_SERVICES { services = "$services (global-name \"$name\")" }
+    let lists = ["", ""]
+    for (n, paths) in [(0u64, open), (1u64, shut)] {
+        for i in 0..paths.len() {
+            if n == 0 && !(std.sys.Fs.exists(paths[i]) ?? false) { continue }
+            std.sys.arg(mut safe, "-D")
+            std.sys.arg(mut safe, "L$n-$i=${std.path.resolve(paths[i]) ?? paths[i].clone()}")
+            lists[n] = "${lists[n]} (subpath (param \"L$n-$i\"))"
+        }
+    }
+    let system = std.sys.argv_command(["/usr/bin/sw_vers", "-productVersion"])
+    system.stdout = .Capture
+    if trust_open(execute(system).output) { services = "$services (global-name \"$TRUST_SERVICE\")" }
+    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
+        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == DONE { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
+        ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
+    for p in params {
+        std.sys.arg(mut safe, "-D")
+        std.sys.arg(mut safe, "${p.0}=${real_path(p.1)}")
+    }
+    // A run that only reads has the project's own folder as its place.
+    let more = ["", "", if edit { "" } else { " (subpath (param \"PLACE\"))" }]
+    for (n, paths) in [(0u64, also.clone()), (1u64, hooked)] {
+        for i in 0..paths.len() {
+            std.sys.arg(mut safe, "-D")
+            std.sys.arg(mut safe, "M$n-$i=${real_path(paths[i])}")
+            let rule = " (subpath (param \"M$n-$i\"))"
+            more[0] = "${more[0]}$rule"
+            if n == 0 && edit { more[1] = "${more[1]}$rule" }
+            if n == 1 || !edit { more[2] = "${more[2]}$rule" }
+        }
+    }
+    for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
+    let tools = if agent == CLAUDE { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
+    for a in agent_env(agent, port, cache, !delegated.is_empty()) { std.sys.arg(mut safe, a) }
+    if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
+    for a in ["THREADLANE_PROXY=$port"] { std.sys.arg(mut safe, a) }
+    std.sys.arg(mut safe, cmd.program)
+    for a in cmd.args { std.sys.arg(mut safe, a) }
+    move safe
+}
+
+/// This program, also when an update has replaced its file.
+fn own_path() -> str needs { std.sys.Process } { (std.sys.Process.self_path() ?? "/").replace(" (deleted)", "") }
+
+/// Add a path to what the agent sees, also under its own name if that goes through a link in the closed home folder.
+priv fn show(mut args: Vec<str>, how: str, path: str, home: str) needs { std.sys.Fs, std.sys.Env } {
+    let real = std.sys.Fs.resolve(path) ?? return
+    if !path.starts_with("/") || real == "/" { return }
+    let given = std.os.env("HOME") ?? "/"
+    let spots: Vec<str> = [real.clone()]
+    if path.starts_with("$given/") && "$home${path[given.len()..path.len()]}" != real { spots.push("$home${path[given.len()..path.len()]}") }
+    let folder = (std.sys.Fs.stat(real) ?? return).kind is .Dir
+    for at in spots {
+        let more: Vec<str> = if how != "hide" { [how.clone(), real.clone(), at.clone()] } else if folder { ["--tmpfs", at.clone()] } else { ["--ro-bind", "/dev/null", at.clone()] }
+        for a in more { args.push(a.clone()) }
+    }
+}
+
+// Inside, the agent has a network of its own with nothing in it but confine.c, so any port is free.
+const DOOR_PORT: u64 = 3128
+
+/// The same limits on Linux. The home folder and Threadlane's own are empty, except for what is named here. A later line wins.
+/// `paths` are those to read, to hide inside them, to read anyway, to write, and to only read inside those.
+priv fn confined(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>; 5], port: u64, door: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let desk = "$job/asks"
+    std.sys.Fs.make_dir_all(desk) ?? {}
+    // Made here, because the agent could otherwise add this folder to its store.
+    std.sys.Fs.make_dir_all(paths[4][1]) ?? {}
+    let home = real_path(std.os.env("HOME") ?? "/")
+    let args = env.clone()
+    for a in [BWRAP.clone(), "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--unshare-net", "--new-session", "--die-with-parent",
+        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", AGENT_MARK.clone(), "1"] { args.push(a.clone()) }
+    let empty: Vec<str> = []
+    if home != "/" { empty.push(home.clone()) }
+    for path in [root_dir(), links_dir(), (std.path.parent(job) ?? job).clone()] { if (std.sys.Fs.exists(path) ?? false) && real_path(path) != "/" { empty.push(real_path(path)) } }
+    for path in empty { for a in ["--tmpfs", path.clone()] { args.push(a.clone()) } }
+    for (n, how) in [(0u64, "--ro-bind"), (1u64, "hide"), (2u64, "--ro-bind"), (3u64, "--bind"), (4u64, "--ro-bind")] {
+        // The project may hold Threadlane's own folders.
+        if n == 4 { for path in empty { if paths[2].any(|w| path.starts_with("${real_path(w)}/")) || paths[3].any(|w| path.starts_with("${real_path(w)}/")) { for a in ["--tmpfs", path.clone()] { args.push(a.clone()) } } } }
+        for path in paths[n] { show(mut args, how, path, home) }
+    }
+    show(mut args, "--ro-bind", job, home)
+    // Claude's hook leaves its questions here. The worker shows them, and answers appear where the agent cannot write.
+    show(mut args, "--bind", desk, home)
+    if !door.is_empty() { for a in ["--ro-bind", door.clone(), "/tmp/.threadlane-door"] { args.push(a.clone()) } }
+    // What an agent leaves in an empty folder would be lost, so it hears that it cannot write there.
+    for path in empty { for a in ["--remount-ro", path.clone()] { args.push(a.clone()) } }
+    for a in ["--", own_path(), "--threadlane-door", "$port", if door.is_empty() { "" } else { "/tmp/.threadlane-door" }, cmd.program.clone()] { args.push(a.clone()) }
+    for a in cmd.args { args.push(a.clone()) }
+    std.sys.argv_command(args)
+}
+
+/// Show the questions that a confined agent left, and clear away those it no longer waits for.
+fn collect_questions(dir: str) needs { std.sys.Fs } {
+    let desk = "$dir/asks"
+    let left = std.sys.Fs.list(desk) ?? return
+    for entry in left {
+        if !safe_component(entry.name, ".ask-") || (std.sys.Fs.exists("$dir/${entry.name}") ?? true) { continue }
+        // The agent can put anything here, such as a link or a pipe that never ends.
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$desk/${entry.name}/question", 262144) ?? continue
+        let text = raw.to_str() ?? continue
+        std.sys.Fs.create_dir("$dir/${entry.name}") ?? continue
+        let _ = save_projects("$dir/${entry.name}/question", text)
+    }
+    let shown = std.sys.Fs.list(dir) ?? return
+    for entry in shown {
+        if safe_component(entry.name, ".ask-") && !(std.sys.Fs.exists("$desk/${entry.name}") ?? true) { std.sys.Fs.remove_tree("$dir/${entry.name}") ?? {} }
+    }
+}
+
+// Set for agents on Linux, which cannot see the worker above them.
+const AGENT_MARK: str = "THREADLANE_AGENT"
+
+/// Whether an agent that Threadlane runs started this process, however many shells are in between.
+fn from_agent() -> bool needs { std.sys.Process, std.sys.Env } {
+    if !(std.os.env(AGENT_MARK) ?? "").is_empty() { return true }
+    let cmd = std.sys.argv_command(["/bin/ps", "-axo", "pid=,ppid=,command="])
+    cmd.stdout = .Capture
+    under_worker(execute(cmd).output, std.sys.Process.pid().to_u64())
+}
+
+fn under_worker(listing: str, start: u64) -> bool {
+    let at = start
+    for _ in 0..64u64 {
+        let up = 0u64
+        for line in std.text.lines(listing) {
+            let words: Vec<str> = []
+            for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            if words.len() < 3 || (std.json.decode<u64>(words[0]) ?? 0) != at { continue }
+            if at != start { for flag in ["--threadlane-worker", "--relay-job", "--serve"] { if words.contains(flag) { return true } } }
+            up = std.json.decode<u64>(words[1]) ?? 0
+        }
+        if up < 2 { return false }
+        at = up
+    }
+    false
+}
+
+test "a command knows when an agent's worker is above it" {
+    let list = " 10 1 /apps/threadlane --threadlane-worker /jobs/a\n 11 10 claude --print\n 12 11 /bin/sh -c x\n 13 12 ./threadlane approve T-1\n 20 1 -zsh\n 21 20 threadlane approve T-1"
+    assert under_worker(list, 13) && !under_worker(list, 21) && !under_worker(list, 10) && !under_worker("", 13)
+}
+
+test "Claude's session folder is named after the directory" {
+    assert claude_folder("/Users/you/.threadlane-worktrees/a_é/T-1") == "-Users-you--threadlane-worktrees-a---T-1"
+}
+
+test "an agent writes only to its copy, and cannot answer its own question" {
+    provide { std.sys.Host } {
+        assert guard_problem().is_empty()
+        let mac = std.sys.Fs.exists(SANDBOX) ?? false
+        // An agent on Linux writes its questions in a folder of their own.
+        let desk = if mac { "job/.ask-1" } else { "job/asks/.ask-1" }
+        // Not a temporary folder, because agents may write to those.
+        let home = std.os.env("HOME") ?? return
+        let root = "$home/.threadlane-guard-test-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = execute(std.sys.argv_command(["/bin/rm", "-r", root.clone()])) }
+        for path in ["pool/$desk", "pool/job/.ask-1", "pool/other/.ask-1", "tree/.git/hooks"] { std.sys.Fs.make_dir_all("$root/$path")? }
+        assert save_projects("$root/pool/threadlane.db", "x") && save_projects("$root/pool/$desk/old", "x")
+        // Each line is a way around a rule that only reads command text.
+        let script = "cd '$root/pool'; echo x > $desk/question; echo ok > ../tree/file; rm $desk/old
+echo y > threadlane.db; echo allow > job/.ask-1/answer; echo allow > job/.ask-1/t; mv job/.ask-1/t job/.ask-1/answer; ln $desk/question job/.ask-1/answer
+echo allow > other/.ask-1/answer; echo z > job/result; ln -s .. ../tree/way; mv ../pool ../moved; echo allow > ../tree/way/pool/other/.ask-1/answer
+echo z > ../zshrc; echo z > ../tree/way/zshrc; mkdir ../LaunchAgents; echo z > ../tree/.git/hooks/pre-commit; mv ../tree/.git ../tree/git
+sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
+        let caches = [cache_for("$root/tree"), cache_for(home)]
+        defer { let _ = execute(std.sys.argv_command(["/bin/rmdir", caches[0].clone(), caches[1].clone()])) }
+        let done = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", script]), 1, "$root/pool/job", "$root/tree", "$root/tree"))
+        assert done.status == "Done"
+        // A copy of another repository is open, except for its Git folder, and a folder to read stays as it is.
+        for path in ["more/.git", "look"] { std.sys.Fs.make_dir_all("$root/$path")? }
+        assert save_projects("$root/look/a", "seen")
+        let both = "cat '$root/look/a'; echo ok > '$root/more/file'; echo z > '$root/more/.git/hook'; true"
+        for (path, edit) in [("$root/more", true), ("$root/look", false)] {
+            let look = guarded(std.sys.argv_command(["/bin/sh", "-c", if edit { both.clone() } else { "$both; echo z > '$root/look/a'; echo z > '$root/tree/read'; true" }]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [path.clone()], edit)
+            look.stdout = .Capture
+            let r = execute(look)
+            assert r.output.contains("seen") == !edit && (std.sys.Fs.exists("$root/more/file") ?? false) && !(std.sys.Fs.exists("$root/more/.git/hook") ?? true)
+        }
+        assert (std.sys.Fs.read_text("$root/look/a") ?? "") == "seen" && !(std.sys.Fs.exists("$root/tree/read") ?? true)
+        for path in ["pool/job/.ask-1/answer", "pool/job/result", "pool/other/.ask-1/answer", "pool/$desk/old", "zshrc", "LaunchAgents", "tree/.git/hooks/pre-commit", "tree/git", "moved"] { assert !(std.sys.Fs.exists("$root/$path") ?? true) }
+        assert std.sys.Fs.read_text("$root/pool/threadlane.db")? == "x"
+        assert (std.sys.Fs.exists("$root/pool/$desk/question") ?? false) && (std.sys.Fs.exists("$root/tree/file") ?? false)
+        // Agents may write to temporary folders, but not to the Git folder of a checkout that is in one.
+        let repo = "${if mac { "/private/tmp" } else { "/tmp" }}/threadlane-guard-test-${std.sys.Process.pid()}"
+        defer { let _ = execute(std.sys.argv_command(["/bin/rm", "-r", repo.clone()])) }
+        let made = execute(std.sys.argv_command(["/bin/sh", "-c", "git init -q '$repo' && cd '$repo' && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t && git -c core.hooksPath=/dev/null worktree add -q '$root/copy'"]))
+        assert made.status == "Done"
+        let cache = cache_for("$root/copy")
+        defer { let _ = execute(std.sys.argv_command(["/bin/rmdir", cache.clone()])) }
+        let hook = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "mkdir -p '$repo/.git/hooks'; echo z > '$repo/.git/hooks/pre-commit'; echo z > '$repo/file'; true"]), 1, "$root/pool/job", "$root/copy", "$root/copy"))
+        // On Linux the agent has its own temporary folder, so nothing it writes there is left.
+        assert hook.status == "Done" && (std.sys.Fs.exists("$repo/file") ?? !mac) == mac && !(std.sys.Fs.exists("$repo/.git/hooks/pre-commit") ?? true)
+        // A project that holds the home folder opens nothing.
+        let wide = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "echo z > '$root/zshrc'; true"]), 1, "$root/pool/job", home, std.path.parent(home) ?? "/"))
+        assert wide.status == "Done" && !(std.sys.Fs.exists("$root/zshrc") ?? true)
+        // A read-only disk does not close sockets, and Docker or systemd behind one could run anything.
+        if !mac {
+            let probe = guarded(std.sys.argv_command(["/usr/bin/perl", "-MSocket", "-e", "socket(my $$s, AF_UNIX, SOCK_STREAM, 0) and print 'local'; socketpair($$s, my $$t, AF_UNIX, SOCK_DGRAM, 0) and print 'loose'; socketpair($$s, $$t, AF_UNIX, SOCK_STREAM, 0) and print 'pair '; socket($$s, AF_INET, SOCK_STREAM, 0) and print 'net'"]), 1, "$root/pool/job", "$root/tree", "$root/tree")
+            probe.stdout = .Capture
+            let net = execute(probe)
+            assert net.status == "Done" && net.output == "pair net"
+        }
+    }
+}
+
+test "a confined agent's questions reach the Inbox, and nothing else it leaves does" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        for path in ["asks/.ask-1", "asks/.ask-link", "asks/.ask-pipe", "asks/other", ".ask-gone"] { std.sys.Fs.make_dir_all("$dir/$path")? }
+        assert save_projects("$dir/asks/.ask-1/question", "Run it?") && save_projects("$dir/asks/other/question", "x") && save_projects("$dir/secret", "x")
+        assert execute(std.sys.argv_command(["/bin/sh", "-c", "ln -s '$dir/secret' '$dir/asks/.ask-link/question'; mkfifo '$dir/asks/.ask-pipe/question'"])).status == "Done"
+        collect_questions(dir)
+        // What the person sees does not change once it is shown.
+        assert save_projects("$dir/asks/.ask-1/question", "Something else?")
+        collect_questions(dir)
+        assert std.sys.Fs.read_text("$dir/.ask-1/question")? == "Run it?"
+        for path in [".ask-link", ".ask-pipe", "other", ".ask-gone"] { assert !(std.sys.Fs.exists("$dir/$path") ?? true) }
+        std.sys.Fs.remove_tree("$dir/asks/.ask-1")?
+        collect_questions(dir)
+        assert !(std.sys.Fs.exists("$dir/.ask-1") ?? true)
+    }
+}

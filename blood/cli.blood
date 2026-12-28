@@ -1,0 +1,283 @@
+namespace threadlane
+
+// Every command. A test keeps this list and the help text the same.
+const COMMANDS: [str; 56] = ["flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+
+const HELP: str = "Threadlane
+
+  threadlane                                 Open the desktop app
+  threadlane add TITLE [--after T-1,T-2] [--base BRANCH]
+                                             Add a task for this folder
+  threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead, which proposes tasks for one approval
+  threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
+  threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
+  threadlane edit T-1 TEXT                   Change what a task asks for
+  threadlane assign T-1 AGENT [--on MACHINE] Give a run that has not started to another agent
+  threadlane archive T-1 | restore T-1       Take a finished or unwanted task off the board, or bring it back
+  threadlane later T-1                       Set a task aside for later. Bring it back with restore
+  threadlane pause [all] | resume [all]      Start nothing new in this folder, or anywhere, until you resume
+  threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
+  threadlane base [BRANCH | current]         Show or set what this folder's tasks start from, such as origin/main
+  threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
+  threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
+  threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
+    [--image FILE]                           Also for chat and reply: an image that goes with it
+  threadlane show T-1                        Show a task's runs, results and changes
+  threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
+  threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
+  threadlane follow LINK [T-1] | unfollow LINK   Hear about a pull request or issue on GitHub, in a task of its own or in T-1
+  threadlane review T-1 | LINK [AGENT]       Let an agent review finished work, or a pull request of this project
+  threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside.
+                                             For a finished review, fix sends it to the agent whose work it is about
+  threadlane unsend T-1                      Take back your last message, as long as no agent has read it
+  threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
+  threadlane wait T-1                        Wait for the task's run, and fail if it did
+  threadlane inbox                           List questions that wait for you
+  threadlane approve T-1 | decline T-1 [NOTE] Answer a task's question. The note tells the agent why
+  threadlane approve T-1 --always            Also allow this command or reading tool in this folder from now on
+  threadlane approvals workers|news on|off  Opt into additional workers or GitHub news for Auto
+  threadlane approvals ceiling MODE          Limit all projects in this space
+  threadlane approvals [ask | start | trust | auto] Show or set what this folder's agents may do without asking
+  threadlane approve T-1 --later             Keep the tasks it suggests for later instead of starting them
+  threadlane approve T-1 --only 1,3          Start only these of the tasks it suggests
+  threadlane decisions                       List what was decided in this folder
+  threadlane approvals remove N              Remove something that is always allowed
+  threadlane routine WHEN AGENT TEXT [--on MACHINE]
+                                             Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
+  threadlane routines                        List this folder's routines
+  threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
+  threadlane routine run | pause | resume | remove R-1
+  threadlane notes                           List what every agent in this folder is told
+  threadlane notes add TEXT [--all]          Tell every agent something here, or with --all in every project
+  threadlane notes write NAME FILE | LINK [--all]   Keep a longer page, or a link
+  threadlane notes show N | revert N VERSION Read a page and its earlier versions, or go back to one
+  threadlane notes keep N | remove N | restore N   Accept a suggested rule, or remove a note and bring it back
+  threadlane notes nightly AGENT | off       Let an agent tidy the notes every night and suggest rules
+  threadlane flags [done N | noise N]        List what agents flagged for you. Noise means it was not important
+  threadlane judge [AGENT | off]             Let an agent guess your answers, and see how often it was right
+  threadlane saved [add NAME TEXT | remove NAME]   Messages you use often. Type /NAME in the app to put one in
+  threadlane space                           List your spaces. Each has its own projects, notes, team and machines
+  threadlane space new NAME                  Make a space
+  threadlane space export NAME FILE          Write a space to a file, for another computer
+  threadlane space import FILE [NAME]        Add a space that you exported yourself
+  threadlane space link NAME HOST [SPACE]    Show the board of another computer here. HOST is from your SSH settings
+  threadlane space delete NAME --forever     Delete a space
+  threadlane -s NAME [COMMAND]               Work in this space. Otherwise the folder decides, or the space shown last
+  threadlane skills                          List your skills and who has them
+  threadlane skills look FOLDER | LINK       Read skills in a folder, or one on GitHub, before you add them
+  threadlane skills add                      Add the skills you just looked at
+  threadlane skills update NAME              Look for a newer version
+  threadlane skills write NAME WHEN FILE     Keep your own, and say when to use it
+  threadlane skills everyone | chosen | remove NAME   Give it to every agent or only chosen ones, or remove it
+  threadlane team                            List agents with a role
+  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust | auto] [--at-once N] [--skills A,B]
+                                             Add one, or change it. The backup takes over at a usage limit.
+                                             The mode can only ask more than the project's approvals do
+  threadlane team remove NAME
+  threadlane models AGENT                    List the models an agent offers on this computer
+  threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
+  threadlane usage [7 | 30 | all]            Show plan limits, tokens, cost and how runs went for that many days
+  threadlane search WORDS                    Find words in tasks, messages and results
+  threadlane project [name NAME]             List the projects, or rename this one. NAME can be folder
+  threadlane project with FOLDER | without NAME   Let its tasks also work in another repository, or stop that
+  threadlane project off AGENT | on AGENT    Give a CLI or a team member no new work in this project, or work again
+  threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
+  threadlane tidy DAYS | never               Archive tasks this long after they are done
+  threadlane machines [forget NAME]          List machines, or remove one
+  threadlane machines pause | resume NAME    Start nothing new on a machine, or go on. This computer is Local
+  threadlane machines slots NAME N           Choose how many agents a machine runs at once
+  threadlane machines home NAME | any        Run this project's work on one machine
+  threadlane machines guest | own NAME       Treat a machine over SSH as someone else's, for this project only, or as yours
+  threadlane machines update NAME            Update Threadlane on a machine over SSH
+  threadlane clis [update AGENT]             Show the agent CLIs' versions, or update one
+  threadlane clis model AGENT MODEL | none   Use a model for every new run that names none
+  threadlane clis path AGENT DIR | none      Look for a CLI in this folder first
+  threadlane clis folder AGENT DIR | none    Give Codex or Claude its own settings and sign-in here
+  threadlane hours N                         Choose how long an agent may take, 1 to 24
+  threadlane awake on | off                  Keep this Mac awake while agents work
+  threadlane feed                            Follow everything that happens in this space, until you press Control-C
+  threadlane history T-1                     Show when each of a task's runs waited, asked, worked and ended
+  threadlane check                           Check the database, the hub, the disk and the machines
+  threadlane status                          Show the hub and everything in progress
+  threadlane hub start | stop                Control the background hub. Running agents continue
+  threadlane hub login on | off              Start the hub when you log in to this computer, or do not
+  threadlane update [check]                  Install the newest version, or only look for it
+
+AGENT is codex, claude, opencode, antigravity or, except in team and models, a name from your team.
+run, assign, goal, routine and reply take --model NAME or NAME#EFFORT, such as --model gpt-6#high.
+"
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? {} }
+
+fn problem(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    2u8
+}
+
+@derive(Copy) struct Spot { project: u64, task: u64 }
+
+/// Task numbers are the same in every folder, so a command works from anywhere.
+fn locate(s: State, name: str) -> Option<Spot> {
+    let digits = if name.starts_with("T-") || name.starts_with("t-") { name[2..name.len()].clone() } else { name.clone() }
+    let id = std.json.decode<u64>(digits) ?? return .None
+    for i in 0..s.projects.len() {
+        if spot(s.projects[i], id) is .Some(k) && away(s.projects[i], k) != DELETED { return .Some(Spot { project: i, task: k }) }
+    }
+    .None
+}
+
+/// Take `--name value` out of the arguments. A flag without a value stays in and is refused later.
+fn flag(mut args: Vec<str>, name: str) -> str {
+    let rest: Vec<str> = []
+    let found = ""
+    let n = 0u64
+    while n < args.len() {
+        if args[n] == name && n + 1 < args.len() {
+            found = args[n + 1].clone()
+            n += 2
+            continue
+        }
+        rest.push(args[n].clone())
+        n += 1
+    }
+    args = move rest
+    move found
+}
+
+const WHO: str = "Choose codex, claude, opencode, antigravity or a name from: threadlane team"
+
+/// A CLI's name as the app writes it. Another word stays as it is, and is refused later.
+fn full_name(name: str) -> str { if agent_index(name) < AGENTS.len() { AGENTS[agent_index(name)].clone() } else { name.clone() } }
+
+/// Pick who runs the next command.
+fn appoint(mut s: State, name: str, model: str) -> bool {
+    if cast(s.team, name, "").is_none() { return false }
+    pick_agent(mut s, name)
+    if s.view.role.is_empty() || !model.is_empty() { s.view.picks[s.view.agent] = model.clone() }
+    true
+}
+
+/// A message that was taken back counts as never sent.
+fn last_run(p: Project, k: u64) -> Option<u64> {
+    for n in 0..p.runs.len() { if p.runs[p.runs.len() - 1 - n].task == k && !taken_back(p.runs[p.runs.len() - 1 - n]) { return .Some(p.runs.len() - 1 - n) } }
+    .None
+}
+
+fn describe(p: Project, k: u64) -> str {
+    let state = if away(p, k) == ARCHIVED { "Archived" } else if away(p, k) == LATER { "Later" } else { state(p, k) }
+    let detail = ""
+    if last_run(p, k) is .Some(j) {
+        let r = p.runs[j]
+        detail = if r.node.is_empty() { "  ${run_name(r)}" } else { "  ${run_name(r)} on ${r.node}" }
+        if !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
+    } else {
+        let names = unmet(p, k)
+        if !names.is_empty() { detail = "  (Waits for $names)" }
+    }
+    "T-${p.tasks[k].id}  $state$detail  ${short_label(subject(p.tasks[k].text), 72)}"
+}
+
+fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !one_of(COMMANDS, args[0]) {
+        let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
+        if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
+        return if asked { 0u8 } else { 2u8 }
+    }
+    if from_agent() { return problem("An agent cannot use Threadlane's commands. Ask or suggest tasks at the end of your reply instead.") }
+    let cwd = workspace()
+    if args[0] == "space" { return space_command(root_dir(), args, cwd) }
+    let s = State {}
+    let db = open_board(cwd, mut s) catch { e => return problem("Cannot open the Threadlane database: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db)
+    obey(mut db, mut s, args.clone(), cwd) catch { e => problem("The database refused the change: ${bsqlite.error_text(e)}") }
+}
+
+/// The project for this folder or the nearest folder above it.
+fn enter(mut s: State, cwd: str) -> bool {
+    let path = cwd.clone()
+    loop {
+        if select_folder(mut s, path) { return true }
+        let up = std.path.parent(path) ?? return false
+        if up == path || up.is_empty() { return false }
+        path = move up
+    }
+}
+
+priv fn usage_of(verb: str) -> str { "Run threadlane help to see how to use $verb." }
+
+fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    let verb = args[0].clone()
+    let images: Vec<str> = []
+    if verb == "run" || verb == "chat" || verb == "reply" {
+        for x in 0..args.len() - 1 { if args[x] == "--image" { images.push(if args[x + 1].starts_with("/") { args[x + 1].clone() } else { "$cwd/${args[x + 1]}" }) } }
+        let _ = flag(mut args, "--image")
+    }
+    // Whatever stops this command, its images do not wait for the next one.
+    defer drop_pictures(mut s)
+    for path in images {
+        let wrong = add_picture(mut s, path, std.path.file_name(path) ?? path)
+        if !wrong.is_empty() { return problem(wrong) }
+    }
+    match verb {
+        "hub" => hub_command(mut s, move args)
+        "update" => update_command(mut s, move args)
+        "add" | "goal" => add_command(mut db, mut s, verb, move args, cwd)?
+        "follow" | "unfollow" => follow_command(mut db, mut s, verb, move args, cwd)?
+        "routine" => routine_command(mut db, mut s, move args, cwd)?
+        "routines" => routines_command(mut s, move args, cwd)
+        "team" => team_command(mut db, mut s, move args)?
+        "notes" => notes_command(mut db, mut s, move args, cwd)?
+        "skills" => skills_command(mut db, mut s, move args, cwd)?
+        "approvals" => approvals_command(mut db, mut s, move args, cwd)?
+        "models" => models_command(move args)
+        "import" => import_command(mut db, mut s, move args, cwd)?
+        "base" => base_command(mut db, mut s, move args, cwd)?
+        "pause" | "resume" => pause_command(mut db, mut s, verb, move args, cwd)?
+        "chat" => chat_command(mut db, mut s, move args, cwd)?
+        "decisions" => decisions_command(mut db, mut s, move args, cwd)?
+        "copies" => copies_command(mut s, move args)
+        "tasks" => tasks_command(mut s, move args, cwd)
+        "status" | "inbox" => status_command(mut s, verb, move args)
+        "search" => search_command(mut s, move args)
+        "tidy" => tidy_command(mut db, mut s, move args)?
+        "project" => project_command(mut db, mut s, move args, cwd)?
+        "clis" => clis_command(mut db, mut s, move args)?
+        "flags" => flags_command(mut db, mut s, move args)?
+        "judge" => judge_command(mut db, mut s, move args)?
+        "saved" => saved_command(mut db, mut s, move args)?
+        "hours" => hours_command(mut db, mut s, move args)?
+        "awake" => awake_command(mut db, move args)?
+        "usage" => usage_command(mut db, mut s, move args)?
+        "feed" => feed_command(mut db, mut s, move args)?
+        "check" => check_command(mut db, mut s, move args)?
+        "machines" => machines_command(mut db, mut s, move args, cwd)?
+        "review" => if args.len() > 1 && !thread_url(args[1]).is_empty() { follow_command(mut db, mut s, verb, move args, cwd)? } else { task_command(mut db, mut s, verb, move args)? }
+        _ => task_command(mut db, mut s, verb, move args)?
+    }
+}
+
+test "task names, flags and folders resolve the way people type them" {
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 4, text: "a" }] }, Project { directory: "/other", tasks: [Task { id: 7, text: "b" }, Task { id: 9, text: "c" }] }] }
+    let .Some(at) = locate(s, "T-9") else { assert false; return }
+    assert at.project == 1 && at.task == 1
+    assert locate(s, "7").is_some() && locate(s, "T-5").is_none() && locate(s, "T-").is_none() && locate(s, "-1").is_none()
+    let args: Vec<str> = ["run", "T-9", "--on", "mac", "codex"]
+    assert flag(mut args, "--on") == "mac" && std.text.join(args, " ") == "run T-9 codex"
+    assert agent_index("codex") == 0 && agent_index("nope") == AGENTS.len()
+    assert enter(mut s, "/other/src/deep") && s.project == 1
+    assert !enter(mut s, "/elsewhere")
+}
+
+test "the help text and the list of commands are the same" {
+    let shown = ""
+    for line in std.text.lines(HELP) {
+        if !line.starts_with("  threadlane ") { continue }
+        let text = line[13..line.len()].trim()
+        let word = text.split(" ")[0]
+        // The first line opens the app, and -s goes before a command.
+        if word != "Open" && word != "-s" { assert one_of(COMMANDS, word) }
+        shown = "$shown$line\n"
+    }
+    for word in COMMANDS { assert shown.contains("threadlane $word ") || shown.contains("| $word ") }
+}

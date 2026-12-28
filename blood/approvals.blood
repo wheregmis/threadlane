@@ -1,0 +1,74 @@
+namespace threadlane
+
+// The worker owns the request directory. A decision belongs to exactly one turn or tool call.
+/// The answer is `allow`, `deny`, or `deny` and the person's reason on the lines after it. Empty means that nobody answered.
+/// `desk` is where the question is written, if that is not `dir`. An agent on Linux has its own, see collect_questions.
+fn ask(dir: str, question: str, seconds: u64, desk: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
+    let tmp = std.test.TempDir.new_in(if desk.is_empty() { dir } else { desk }, "ask-") ?? return ""
+    defer tmp.close_quiet()
+    let path = "$dir/${std.path.file_name(tmp.path()) ?? return ""}"
+    if !save_projects("${tmp.path()}/question", question) { return "" }
+    for _ in 0..seconds * 4 {
+        if (std.sys.Fs.exists("$dir/stop") ?? false) || (std.sys.Fs.exists("$dir/over") ?? false) { return "" }
+        if std.sys.Fs.exists("$path/answer") ?? false {
+            return std.sys.Fs.read_text("$path/answer") ?? ""
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    ""
+}
+
+const DENY_NOTE: str = "deny\n"
+
+/// What the person said when they declined, or empty.
+fn refusal(answer: str) -> str { if answer.starts_with(DENY_NOTE) { answer[DENY_NOTE.len()..answer.len()].trim() } else { "" } }
+
+/// Whether a machine may pass this answer on.
+fn valid_answer(answer: str) -> bool { answer == "allow" || answer == "deny" || (answer.starts_with(DENY_NOTE) && answer.len() < 10000) }
+
+fn pending(mut job: Live) needs { std.sys.Fs } {
+    job.request = ""
+    job.question = ""
+    let entries = std.sys.Fs.list(job.dir) ?? return
+    for entry in entries {
+        if !entry.name.starts_with(".ask-") { continue }
+        let path = "${job.dir}/${entry.name}"
+        if std.sys.Fs.exists("$path/answer") ?? true { continue }
+        let text = std.sys.Fs.read_text("$path/question") ?? continue
+        job.request = path.clone()
+        job.question = move text
+        return
+    }
+}
+
+fn claude_hook(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let raw = std.sys.Stdio.read_all_bytes(65536) ?? return 2u8
+    let data = raw.to_str() ?? return 2u8
+    let event = std.json.Cursor.new(raw.view_of())
+    if value(event, "hook_event_name") != "PreToolUse" { return 2u8 }
+    let tool = value(event, "tool_name")
+    let input = event.field("tool_input") ?? event
+    let spot = value(input, if tool == "Read" { "file_path" } else { "path" })
+    let said = if on_shelf(tool, spot, std.sys.Fs.resolve(dir) ?? dir.clone()) { "allow" } else { ask(dir, tool_question(tool, input, data), 3600, if std.sys.Fs.exists("$dir/asks") ?? false { "$dir/asks" } else { "" }) }
+    let decision = if said == "allow" { "allow" } else { "deny" }
+    let why = refusal(said)
+    let reason = if why.is_empty() { "" } else { ",\"permissionDecisionReason\":${std.json.encode("The person declined this: $why")}" }
+    std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\"$reason}}\n") ?? return 2u8
+    0u8
+}
+
+fn quoted(value: str) -> str {
+    let safe = value.replace("'", "'\\''")
+    "'$safe'"
+}
+
+fn hook_settings(exe: str, dir: str, edit: bool, open: Vec<str> = [], also: Vec<str> = []) -> str {
+    let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
+    // Without a terminal, acceptEdits alone refuses every edit. This allows them in the copy and nowhere else.
+    // Notes and skills are outside the copy.
+    let reads = ""
+    for path in open { reads.push(",${std.json.encode("Read(/$path/**)")}") }
+    for path in also { reads.push(",${std.json.encode("Read(/$path/**)")},${std.json.encode("Edit(/$path/**)")}") }
+    let edits = if edit { "\"permissions\":{\"allow\":[\"Edit(./**)\"$reads]}," } else { "" }
+    "{$edits\"hooks\":{\"PreToolUse\":[{\"matcher\":\"${if edit { "Bash" } else { ".*" }}\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
+}

@@ -1,0 +1,538 @@
+namespace threadlane
+
+@derive(Copy, std.Eq, std.Json) enum Page { Inbox, Chat, Tasks, History, Machines, Routines, Team, Approvals, Notes, Home, Settings, Usage, Pulls }
+
+// What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
+// a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
+// TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
+@derive(std.Json) enum Msg { CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
+@derive(std.Json) struct Task {
+    id: u64 = 0
+    text: str = ""
+    // TASK, CHAT or GOAL. A goal has a lead, and `goal` is the id of the goal that this task came from, or 0.
+    kind: u64 = TASK
+    goal: u64 = 0
+    // The ids of the tasks it waits for.
+    after: Vec<u64> = []
+    // Whether it is archived, deleted or kept for later, see tasks.blood.
+    gone: u64 = 0
+    // Its own starting branch, or empty for the project's.
+    base: str = ""
+}
+
+@derive(std.Json) struct Project {
+    id: u64 = 0
+    directory: str = ""
+    title: str = ""
+    // Only ever added to, so a place in either list stays valid.
+    tasks: Vec<Task> = []
+    runs: Vec<Run> = []
+    draft: str = ""
+    task_draft: str = ""
+    // From boards of the first builds.
+    messages: Vec<str> = []
+    decision: str = ""
+    // Index in MODES.
+    mode: u64 = 0
+    ceiling: u64 = 3
+    // The branch its tasks start from.
+    base: str = ""
+    // Folders of the other repositories it covers, see beside.blood.
+    others: Vec<str> = []
+    // Nothing starts here until the person resumes it.
+    paused: bool = false
+    // CLIs and team members that get no work here.
+    off: Vec<str> = []
+    // The person's own name for it, and whether it is archived or deleted.
+    name: str = ""
+    gone_as: u64 = 0
+}
+
+/// A project as the first builds saved it, in one JSON file for the whole board.
+@derive(std.Json) struct Saved {
+    draft: str = ""
+    task_draft: str = ""
+    messages: Vec<str> = []
+    tasks: Vec<str> = []
+    @std.Json(omit_empty) runs: Vec<Run> = []
+    @std.Json(omit_empty) decision: str = ""
+    @std.Json(omit_empty) directory: str = ""
+    @std.Json(omit_empty) title: str = ""
+    // The tasks that are chats.
+    @std.Json(omit_empty) turns: Vec<u64> = []
+}
+
+/// What this window shows and what is being typed. A click for another computer takes all of it along and brings it back.
+/// The few places in lists here, such as review.run, hold there too, because both sides list work in the order of its numbers.
+@derive(std.Json) struct View {
+    folder: str = ""
+    adding: bool = false
+    notice: str = ""
+    save_error: bool = false
+    // The form on the Team page.
+    member_open: bool = false
+    page: Page = .Tasks
+    // How the Tasks page shows them: as a board, a list or a graph.
+    layout: u64 = 0
+    creating: bool = false
+    scanning: bool = false
+    follow: str = ""
+    agent: u64 = 0
+    selected: str = ""
+    // The model picked for each agent.
+    picks: Vec<str> = ["", "", "", ""]
+    menu: Menu = Menu {}
+    review: Review = Review {}
+    mention: Mention = Mention {}
+    // The Usage page: its period, when that starts, the time now, plan limits and figures.
+    period: u64 = 0
+    // The card for the project itself.
+    managing: bool = false
+    // The person pressed "Delete project" once and has to confirm it.
+    sure: bool = false
+    // A new note's name and reach, the page that is open with its earlier texts, and a text in the person's editor.
+    note_name: str = ""
+    note_all: bool = false
+    note_open: u64 = 0
+    note_full: str = ""
+    note_past: Vec<Version> = []
+    sheet: Draft = Draft {}
+    // The space that the person is asked about before it is deleted, and what it holds.
+    space_sure: str = ""
+    space_loss: str = ""
+    // The Skills part of the Team page: what is offered, and what is being typed or read.
+    skills_shown: bool = false
+    offer: Offer = Offer {}
+    skill_from: str = ""
+    skill_name: str = ""
+    skill_about: str = ""
+    skill_open: str = ""
+    skill_text: str = ""
+    old_shown: bool = false
+    project_text: str = ""
+    found: Vec<Found> = []
+    renewal: Renewal = Renewal {}
+    cli_path: str = ""
+    cli_folder: str = ""
+    use_from: i64 = 0
+    use_now: i64 = 0
+    limits: Vec<Limits> = []
+    figures: Vec<Figure> = []
+    quiet_text: str = ""
+    saved_text: str = ""
+    merging: Merging = Merging {}
+    // The question open in Inbox, and whether keys may answer it.
+    ask: str = ""
+    ask_ready: bool = false
+    // The tasks of a plan that are not to start, by their numbers in it, and the question they belong to.
+    cleared: Vec<u64> = []
+    cleared_for: str = ""
+    note: str = ""
+    // Whether the hub starts when the person logs in.
+    login: bool = false
+    // The open task's text while it is edited.
+    rewrite: Vec<str> = []
+    // The question being declined with a reason, and the reason.
+    why_for: str = ""
+    why: str = ""
+    decided: Vec<Decided> = []
+    base_text: str = ""
+    // The person scrolled up in Chat, so new words do not move the page. The mark tells whether there are any.
+    back: bool = false
+    jump: bool = false
+    talk: str = ""
+    // Agents' copies of projects.
+    copies: Copies = Copies {}
+    // The agent with a role that is picked for the next run, and the one being written.
+    role: str = ""
+    member: Member = Member {}
+    routine_text: str = ""
+    // The routine being changed, or 0 for a new one.
+    routine_edit: u64 = 0
+    routine_when: str = "weekdays 09:00"
+}
+
+/// The board of the space on screen, what belongs to this computer, and the view.
+struct State {
+    view: View = View {}
+    projects: Vec<Project> = [Project {}]
+    // Images that go with the next message.
+    pics: Vec<Pic> = []
+    // The places of the open project and task, and of the machine for the next run.
+    project: u64 = 0
+    task: Option<u64> = .None
+    // What the person decided for the open task, newest first.
+    choices: Vec<Decided> = []
+    target: u64 = 0
+    workspace: str = "."
+    desktop: bool = false
+    pool: str = ""
+    links: str = ""
+    machines: Vec<str> = []
+    // How the last update of Threadlane on each machine went.
+    updates: Vec<str> = []
+    // What the system notifications and the Dock badge last showed, see alerts.blood.
+    told: Vec<Told> = []
+    // Notifications that wait, and when news was last shown.
+    held: Vec<Alert> = []
+    gathered: i64 = 0
+    watched: Vec<u64> = []
+    badge: u64 = 0
+    ssh: Vec<str> = []
+    nodes: Vec<str> = ["Local"]
+    live: Vec<Live> = []
+    home: str = ""
+    routines: Vec<Routine> = []
+    // Each CLI's models.
+    catalog: Vec<Vec<Model>> = []
+    settings: Settings = Settings {}
+    // This space, every one on this computer, and the name being typed for a new one.
+    space: str = ""
+    spaces: Vec<Space> = []
+    space_name: str = ""
+    // The computer whose board gets linked, as typed, and the space and computer while that runs.
+    space_host: str = ""
+    linking: str = ""
+    linking_to: str = ""
+    // The click that another computer has not answered yet.
+    asked: Option<Asked> = .None
+    skills: Vec<Skill> = []
+    // The CLI card on the Settings page.
+    clis: Vec<Cli> = []
+    setups: Vec<Setup> = []
+    options: Vec<Choose> = []
+    // Which results were seen, see read.blood, and how many are new.
+    reads: Reads = Reads {}
+    fresh: u64 = 0
+    // The time of the last tick, for what counts down.
+    now: i64 = 0
+    // Whether the window is light now, which follows the system when the person chose that.
+    light: bool = false
+    // Agents with a role.
+    team: Vec<Member> = []
+    rules: Vec<Grant> = []
+    notes: Vec<Note> = []
+    pulls: Vec<Pull> = []
+    // The open pull requests of every project, for their page.
+    opens: Vec<OpenRepo> = []
+    flags: Vec<Flag> = []
+    guesses: Vec<Guess> = []
+    upgrade: Upgrade = Upgrade {}
+    upgrading: bool = false
+    // This computer's free space in KB.
+    free: u64 = 0
+    // The newest rows already loaded from the database.
+    seen_project: u64 = 0
+    seen_task: u64 = 0
+    seen_run: u64 = 0
+}
+
+fn navigate(mut s: State, page: Page) {
+    s.view.page = page
+    s.view.adding = false
+    s.view.creating = false
+    s.view.selected = ""
+    s.task = .None
+    s.view.notice = ""
+    s.view.follow = ""
+    s.view.managing = false
+    s.view.sure = false
+    s.view.space_sure = ""
+    s.view.merging = Merging {}
+    s.view.menu = Menu {}
+    s.view.review = Review {}
+    s.view.rewrite = []
+}
+
+fn select_project(mut s: State, index: u64) {
+    s.project = index
+    s.target = 0
+    for n in 0..s.nodes.len() { if s.nodes[n] == home_of(s, s.projects[index].id) { s.target = n } }
+    s.workspace = s.projects[index].directory.clone()
+    navigate(mut s, .Tasks)
+}
+
+/// The Chat of the open project, at its newest message.
+fn open_chat(mut s: State) {
+    navigate(mut s, .Chat)
+    show_latest(mut s)
+    // A conversation goes on with whoever it was with.
+    let p = s.projects[s.project]
+    if !p.draft.is_empty() { return }
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && !r.publish && !taken_back(r) {
+            let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+            if chosen(s) != who { pick_agent(mut s, who) }
+            return
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let i = s.project
+    // VoiceOver presses a button without a click, so any other action closes the list too.
+    match msg {
+        .Tick | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette => {}
+        _ => s.view.menu = Menu {}
+    }
+    match msg {
+        .Tick | .MentionStep(_) | .MentionPick(_, _) => {}
+        _ => s.view.mention = Mention {}
+    }
+    match move msg {
+        .MentionStep(by) => step_mention(mut s, by)
+        .MentionPick(value, field) => { pick_mention(mut s, value); cmds.focus(ui.Id { bits: field }) }
+        .MentionShut => {}
+        .Target(n) => s.target = n
+        .Follow(value) => {
+            s.view.mention = seek_mention(REPLY_BOX, s.view.follow, value)
+            s.view.follow = move value
+        }
+        .Tick => {
+            settle_ask(mut s)
+            if s.view.page != .Chat { return }
+            let mark = talk_mark(s)
+            if mark != s.view.talk && !s.view.back { show_latest(mut s) }
+            s.view.talk = move mark
+        }
+        .Latest => { show_latest(mut s) }
+        .ReadBack => s.view.back = true
+        .SpaceHost(value) => { s.view.notice = ""; s.space_host = move value }
+        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .CloseFlag(_, _) | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Switch(_) | .Always(_, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
+        .Submit => { if s.view.page == .Chat && s.view.notice.is_empty() { show_latest(mut s) } }
+        .Why(request) => {
+            s.view.why = ""
+            s.view.why_for = if s.view.why_for == request { "" } else { move request }
+            for job in s.live {
+                if ask_id(s, job) != s.view.why_for { continue }
+                let page = ui.key("window").child("middle").child("project")
+                let cards = if s.view.page == .Inbox { page.child("requests") } else if s.view.page == .Chat { chat_column().child("talk").child("thread").child("turn${job.index}") } else { page.child("task").child("main").child("history") }
+                cmds.focus(cards.child("request${job.project}-${job.index}").child("reason").child("text"))
+            }
+        }
+        .WhyText(value) => s.view.why = move value
+        .Include(n) => {
+            for job in s.live {
+                if job.request != PLAN_REQUEST || !on_show(s, job) { continue }
+                s.view.cleared = toggle_step(std.json.decode<Plan>(s.projects[job.project].runs[job.index].plan) ?? Plan {}, cleared_of(s, job), n)
+                s.view.cleared_for = ask_id(s, job)
+            }
+        }
+        .BaseText(value) => { s.view.notice = ""; s.view.base_text = move value }
+        .Rewrite => {
+            s.view.notice = ""
+            let lines: Vec<str> = []
+            if s.view.rewrite.is_empty() && s.task is .Some(k) { for line in s.projects[i].tasks[k].text.split("\n") { lines.push(line.clone()) } }
+            s.view.rewrite = move lines
+        }
+        .RewriteLine(n, text) => { if n < s.view.rewrite.len() { s.view.rewrite[n] = move text } else { s.view.rewrite.push(move text) } }
+        .Open(at, k) => {
+            if at >= s.projects.len() || k >= s.projects[at].tasks.len() { return }
+            select_project(mut s, at)
+            if s.projects[at].tasks[k].kind == CHAT && away(s.projects[at], k) == 0 { on(mut s, .Go(.Chat), mut cmds); return }
+            s.task = .Some(k)
+            s.view.selected = s.projects[at].tasks[k].text.clone()
+        }
+        .AskMerge(url, way) => ask_merge(mut s, url, way)
+        .SavedText(value) => s.view.saved_text = move value
+        .QuietText(value) => { s.view.notice = ""; s.view.quiet_text = move value }
+        .RoutineText(value) => { s.view.notice = ""; s.view.routine_text = move value }
+        .EditRoutine(id) => {
+            s.view.notice = ""
+            s.view.routine_edit = 0
+            s.view.routine_text = ""
+            let .Some(r) = find_routine(s, id) else { return }
+            let .Some(k) = spot(s.projects[i], r.task) else { return }
+            s.view.routine_edit = id
+            s.view.routine_text = s.projects[i].tasks[k].text.clone()
+            s.view.routine_when = r.rule.clone()
+            let _ = appoint(mut s, if r.role.is_empty() { r.agent } else { r.role }, r.model)
+            for n in 0..s.nodes.len() { if s.nodes[n] == r.node { s.target = n } }
+        }
+        .RoutineWhen(value) => { s.view.notice = ""; s.view.routine_when = move value }
+        .Agent(a) => {
+            pick_agent(mut s, AGENTS[a])
+            if s.view.member.backup == AGENTS[a] { s.view.member.backup = "" }
+            show_setup(mut s)
+        }
+        .NoteText(value) => { s.view.notice = ""; s.view.note = move value }
+        .Skills(shown) => { s.view.notice = ""; s.view.skills_shown = shown }
+        .SkillFrom(value) => { s.view.notice = ""; s.view.skill_from = move value }
+        .SkillName(value) => { s.view.notice = ""; s.view.skill_name = move value }
+        .SkillAbout(value) => { s.view.notice = ""; s.view.skill_about = move value }
+        .MemberSkill(name) => {
+            let had = s.view.member.skills.contains(name)
+            let kept: Vec<str> = []
+            for x in s.view.member.skills { if x != name { kept.push(x.clone()) } }
+            if !had { kept.push(name) }
+            s.view.member.skills = move kept
+        }
+        .SpaceName(value) => { s.view.notice = ""; s.space_name = move value }
+        .NoteAll(all) => s.view.note_all = all
+        .NoteName(value) => { s.view.notice = ""; s.view.note_name = move value }
+        .Role(name) => pick_agent(mut s, name)
+        .MemberName(value) => { s.view.notice = ""; s.view.member.name = move value }
+        .MemberAbout(value) => { s.view.notice = ""; s.view.member.about = move value }
+        .MemberBackup(value) => s.view.member.backup = move value
+        .CliPath(text) => s.view.cli_path = move text
+        .CliFolder(text) => s.view.cli_folder = move text
+        .Manage => { s.view.managing = !s.view.managing; s.view.project_text = s.projects[i].name.clone() }
+        .SureDelete(on) => s.view.sure = on
+        .OldProjects => s.view.old_shown = !s.view.old_shown
+        .ProjectText(text) => s.view.project_text = move text
+        .MemberMost(n) => s.view.member.most = n
+        .MemberMode(mode) => s.view.member.mode = mode
+        .EditMember(name) => {
+            if find_member(s.team, name) is .Some(m) {
+                pick_agent(mut s, name)
+                s.view.notice = ""
+                s.view.member = m.clone()
+            } else { s.view.member = Member {} }
+            // Without a name it opens an empty form, or closes the one that is open.
+            s.view.member_open = !name.is_empty() || !s.view.member_open
+        }
+        .Palette => {
+            let again = s.view.menu.kind == PALETTE
+            s.view.menu = if again { Menu {} } else { Menu { kind: PALETTE } }
+            if !again { cmds.focus(ui.key("window").child("palette").child("back").child("find").child("search")) }
+        }
+        .AskOpen(id) => { if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
+        .AskStep(by) => step_ask(mut s, by)
+        .Menu(kind, from) => open_menu(mut s, kind, from, mut cmds)
+        .MenuShut => shut_menu(mut s, mut cmds)
+        .MenuPick(value) => pick_row(mut s, value, mut cmds)
+        .MenuStep(by, high) => step_menu(mut s, by, high)
+        .MenuScroll(top) => s.view.menu.top = top
+        .MenuText(value) => {
+            s.view.found = if s.view.menu.kind == PALETTE { search_work(s, value) } else { [] }
+            s.view.menu.text = move value
+            s.view.menu.at = 0
+            s.view.menu.top = 0.0
+        }
+        .Review(run, file) => open_review(mut s, run, file)
+        .CloseReview => s.view.review.open = false
+        .Mark(row, extend) => mark_row(mut s, row, extend)
+        .Unmark => s.view.review.marked = []
+        .Task(k) => {
+            if k >= s.projects[i].tasks.len() { return }
+            if s.projects[i].tasks[k].kind == CHAT && away(s.projects[i], k) == 0 { on(mut s, .Go(.Chat), mut cmds); return }
+            navigate(mut s, .Tasks)
+            s.task = .Some(k)
+            s.view.selected = s.projects[i].tasks[k].text.clone()
+        }
+        .Go(page) => {
+            if page != .Chat { navigate(mut s, page); return }
+            open_chat(mut s)
+            cmds.focus(chat_column().child("composer").child("chat-entry").child("text"))
+        }
+        .Pick(index) => {
+            select_project(mut s, index)
+            // An archived project takes no messages, so it opens on its tasks.
+            if s.projects[index].gone_as == 0 { on(mut s, .Go(.Chat), mut cmds) }
+        }
+        .Layout(n) => s.view.layout = n
+        .AddFolder => {
+            navigate(mut s, .Tasks)
+            s.view.adding = true
+        }
+        .Folder(path) => {
+            s.view.notice = ""
+            s.view.folder = move path
+        }
+        .OpenFolder => {}
+        .NewTask => {
+            // Nothing runs in an archived project.
+            if s.projects[i].gone_as > 0 { return }
+            s.view.adding = false
+            s.view.selected = ""
+            s.task = .None
+            s.view.notice = ""
+            s.view.follow = ""
+            s.view.creating = !s.view.creating
+            if s.view.creating { cmds.focus(ui.key("window").child("middle").child("project").child("composer").child("task-entry").child("text")) }
+        }
+        .Edit(value) => {
+            s.view.notice = ""
+            if s.view.creating {
+                s.view.mention = seek_mention(TASK_BOX, s.projects[i].task_draft, value)
+                s.projects[i].task_draft = move value
+            } else {
+                s.view.mention = seek_mention(CHAT_BOX, s.projects[i].draft, value)
+                s.projects[i].draft = move value
+            }
+        }
+    }
+}
+
+test "saved work restores across projects" {
+    let old: Vec<Saved> = [Saved {}, Saved {}, Saved {}]
+    old[0].tasks.push("Review export")
+    old[1].messages.push("Ready")
+    old[2].decision = "Declined by you"
+    let data = std.json.encode(old)
+    let restored = std.json.decode<Vec<Saved>>(data) ?? []
+    assert restored.len() == 3
+    assert restored[0].tasks[0] == "Review export"
+    assert restored[1].messages[0] == "Ready"
+    assert restored[2].decision == "Declined by you"
+}
+
+fn save_projects(path: str, data: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(data).view_of()) ?? return false
+    true
+}
+
+fn project_name(p: Project) -> str {
+    if !p.name.is_empty() { return p.name.clone() }
+    if !p.title.is_empty() { return p.title.clone() }
+    std.path.file_name(p.directory) ?? p.directory.clone()
+}
+
+fn select_folder(mut s: State, path: str) -> bool {
+    for i in 0..s.projects.len() {
+        if s.projects[i].directory == path && s.projects[i].title.is_empty() && s.projects[i].gone_as != DELETED {
+            s.project = i
+            s.workspace = path.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Give projects from the first saved boards a checkout. Those had three fixed slots without one.
+fn adopt(mut projects: Vec<Saved>, path: str) {
+    let legacy = ["web", "api", "infra"]
+    while !projects.is_empty() {
+        let p = projects[projects.len() - 1]
+        if !p.directory.is_empty() || !p.tasks.is_empty() || !p.runs.is_empty() || !p.messages.is_empty() ||
+            !p.draft.is_empty() || !p.task_draft.is_empty() || !p.decision.is_empty() { break }
+        let _ = projects.pop() ?? break
+    }
+    for i in 0..projects.len() {
+        if !projects[i].directory.is_empty() { continue }
+        projects[i].directory = path.clone()
+        if i > 0 {
+            let label = if i < legacy.len() { legacy[i].clone() } else { "Project ${i + 1}" }
+            projects[i].title = "$label (saved)"
+        }
+    }
+}
+
+/// The absolute path of the folder being opened, or empty with a notice.
+fn chosen_folder(mut s: State) -> str needs { std.sys.Fs } {
+    let path = std.path.normalize(s.view.folder.trim())
+    if !path.starts_with("/") {
+        s.view.notice = "Enter an absolute path to a local folder."
+        return ""
+    }
+    let meta = std.sys.Fs.stat(path) ?? {
+        s.view.notice = "Cannot access $path."
+        return ""
+    }
+    if meta.kind != .Dir {
+        s.view.notice = "Choose a directory."
+        return ""
+    }
+    move path
+}

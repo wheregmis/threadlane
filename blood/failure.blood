@@ -1,0 +1,205 @@
+namespace threadlane
+
+// A failure that passes by itself keeps the run and tries again. Any other needs the person.
+const LIMITS: [str; 7] = ["usage limit", "free-limit", "quota reached", "quota exceeded", "quota_exceeded", "resource_exhausted", "hit your limit"]
+const GLITCHES: [str; 24] = ["429", "500", "502", "503", "504", "529", "rate limit", "rate-limit", "rate_limit", "too many requests",
+    "overloaded", "over capacity", "at capacity", "internal server error", "bad gateway", "service unavailable", "gateway timeout",
+    "temporarily unavailable", "connection reset", "connection refused", "connection closed", "econnreset", "etimedout", "stream disconnected"]
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+// A limit is tried for a day if the CLI does not say when it ends. A glitch gets three more tries.
+const LIMIT_WAIT: u64 = 1800
+const LIMIT_TRIES: u64 = 48
+const GLITCH_TRIES: u64 = 3
+// For another CLI, or a session that was lost, in a worktree that may already have edits.
+const TAKE_OVER: str = "An earlier attempt at this stopped partway. Check this folder for its unfinished edits first, and build on them.\n\n"
+const CONTINUE: str = "Your last turn was cut off by an error outside your control. Check what is already done, then continue this work:\n\n"
+
+/// Decide from a CLI's own error whether the run can go on later, and in how many seconds.
+fn judge(mut reply: Reply) needs { std.sys.Clock } {
+    let wait = reply.wait
+    reply.wait = 0
+    if !reply.status.starts_with("Failed") {
+        reply.limit = false
+        return
+    }
+    let text = reply.error.lower()
+    for sign in LIMITS { if text.contains(sign) { reply.limit = true } }
+    if reply.limit {
+        if wait == 0 { wait = stated_wait(text) ?? 0 }
+        // Claude names the moment instead of the wait.
+        let now = unix_now().to_u64()
+        if wait > 1000000000 { wait = if wait > now { wait - now } else { 0 } }
+        // A minute later, because the CLIs round the time down.
+        reply.wait = if wait > 0 { wait + 60 } else { LIMIT_WAIT }
+        return
+    }
+    for sign in GLITCHES { if has_word(text, sign) { reply.wait = 30 } }
+}
+
+/// Whether `sign` stands alone, so 500 is found in "HTTP 500:" but not in "1500 lines".
+fn has_word(text: str, sign: str) -> bool {
+    let from = 0u64
+    while from < text.len() {
+        let at = from + (text[from..text.len()].find(sign) ?? return false)
+        let end = at + sign.len()
+        if (at == 0 || !part(text.byte(at - 1))) && (end == text.len() || !part(text.byte(end))) { return true }
+        from = end
+    }
+    false
+}
+
+fn part(c: u8) -> bool { c >= 48 && c <= 57 || c >= 97 && c <= 122 }
+
+/// The wait an error names: "resets in 1h2m3s", or "try again at 3:38 PM" or "at Dec 14th, 2026 3:45 PM" on this computer's clock.
+fn stated_wait(text: str) -> u64 needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let marks: [str; 2] = ["resets in ", "try again at "]
+    for m in 0..2u64 {
+        let at = text.find(marks[m]) ?? continue
+        let rest = text[at + marks[m].len()..text.len()].clone()
+        return if m == 0 { span(rest) } else { until_clock(rest)? }
+    }
+    0
+}
+
+fn span(text: str) -> u64 {
+    let total = 0u64
+    let n = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 {
+            if n > 100000 { return 0 }
+            n = n * 10 + (c - 48).to_u64()
+            continue
+        }
+        let unit = if c == 104 { 3600u64 } else if c == 109 { 60 } else if c == 115 { 1 } else { break }
+        total += n * unit
+        n = 0
+    }
+    if n == 0 { total } else { 0 }
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn until_clock(text: str) -> u64 needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let words = text.replace(",", "").split(" ")
+    let now = unix_now()
+    let day = (now + offset(now)?) / 86400
+    let at = 0u64
+    for m in 0..12u64 {
+        if words[0] != MONTHS[m] || words.len() < 5 { continue }
+        let .Some(date) = digits(if words[1].len() > 2 { words[1][0..words[1].len() - 2].clone() } else { "" }) else { return 0 }
+        day = std.time.days_from_civil(std.time.parse_date("${words[2]}-${two(m.to_i64() + 1)}-${two(date)}")?)
+        at = 3
+    }
+    if words.len() < at + 2 { return 0 }
+    let clock = words[at].split(":")
+    if clock.len() != 2 { return 0 }
+    let .Some(hour) = digits(clock[0].clone()) else { return 0 }
+    let .Some(minute) = digits(clock[1].clone()) else { return 0 }
+    let half = if words[at + 1].starts_with("pm") { 12i64 } else if words[at + 1].starts_with("am") { 0 } else { return 0 }
+    if hour < 1 || hour > 12 || minute > 59 { return 0 }
+    let wall = day * 86400 + (hour % 12 + half) * 3600 + minute * 60
+    let left = wall - offset(wall - offset(now)?)? - now
+    // No plan resets later than in a month, so anything else was misread.
+    if left > 0 && left < 32 * 86400 { left.to_u64() } else { 0 }
+}
+
+/// Keep a run that can go on later. The person approved it already, so it starts again without a question.
+fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if reply.wait == 0 || r.stop || r.publish || r.tries >= (if reply.limit { LIMIT_TRIES } else { GLITCH_TRIES }) { return false }
+    let next = if reply.limit { stand_in(s, r) } else { "" }
+    if !next.is_empty() {
+        let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, agent = ?, model = '', tries = tries + 1, approved = 1, output = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
+            [txt("${r.agent} reached its usage limit. $next takes over."), txt(next), txt(reply.output), num(r.id)])? == 1
+        if kept { discard(dir) }
+        return kept
+    }
+    let wait = reply.wait
+    if !reply.limit { for _ in 0..r.tries { wait *= 4 } }
+    let due = unix_now() + wait.to_i64()
+    let waiting = if reply.limit { "${r.agent} reached its usage limit. Continues ${day_label(due)}." } else { "${r.agent} had a temporary problem. Tries again ${day_label(due)}." }
+    // A lead starts over, because its instructions may not have reached the session.
+    let lead = false
+    for p in s.projects { if p.tasks[r.task].kind == GOAL { for x in p.runs { if x.id == r.id { lead = true } } } }
+    let session = if lead || reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+    let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
+        [txt(waiting), num(due.to_u64()), txt(session), txt(reply.output), txt(r.node), num(r.id)])? == 1
+    if kept { discard(dir) }
+    kept
+}
+
+priv fn fate(text: str) -> (bool, u64) needs { std.sys.Clock } {
+    let r = Reply { status: "Failed (exit 1)", output: "", error: text.clone() }
+    judge(mut r)
+    (r.limit, r.wait)
+}
+
+test "limits and glitches wait, and other failures do not" {
+    provide { std.sys.Clock.Test } {
+        assert fate("Individual quota reached. Resets in 1h2m3s.") == (true, 3783)
+        assert fate("You've hit your usage limit.") == (true, LIMIT_WAIT)
+        assert fate("API Error: 529 Overloaded") == (false, 30) && fate("stream disconnected before completion") == (false, 30)
+        for text in ["Invalid API key", "read 1500 lines", "model not found", ""] { assert fate(text) == (false, 0) }
+        let done = Reply { status: "Done", output: "", error: "HTTP 503" }
+        judge(mut done)
+        assert done.wait == 0
+    }
+}
+
+test "a stated end of a limit is read on this computer's clock" {
+    provide { Berlin2026 } {
+        // It is 1 January 1970, 01:00 there.
+        assert stated_wait("you've hit your usage limit. try again at 3:38 pm.")? == 52680
+        assert stated_wait("visit example.com or try again at jan 3rd, 1970 9:05 am.")? == 201900
+        for text in ["try again at 12:30 am.", "try again at 25:00 pm.", "try again at jan 3rd, 1980 9:05 am.", "try again later."] { assert stated_wait(text)? == 0 }
+    }
+}
+
+test "each CLI's own report of a limit is found" {
+    provide { std.sys.Clock.Test } {
+        let end = unix_now() + 600
+        let lines = [
+            "{\"type\":\"thread.started\",\"thread_id\":\"x\"}\n{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit.\"}}",
+            "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":$end},\"session_id\":\"x\"}\n{\"type\":\"result\",\"is_error\":true,\"result\":\"Limit reached\"}",
+            "{\"type\":\"error\",\"sessionID\":\"x\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage is over.\",\"retryAfterMs\":600000}}",
+            "{\"event\":\"result\",\"conversation_id\":\"x\",\"result\":{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"Individual quota reached. Resets in 10m0s.\"}}",
+        ]
+        for a in 0..4u64 {
+            let r = Reply { status: if a == 3 { "Done" } else { "Failed (exit 1)" }, output: lines[a].clone() }
+            unpack(mut r, a)
+            judge(mut r)
+            assert r.limit && r.session == "x" && r.wait == (if a == 0 { LIMIT_WAIT } else { 660 }) && r.output == r.error
+        }
+    }
+}
+
+test "a run that hit a limit waits, then goes on without asking again" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board/jobs/job-1") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let s = State { projects: [], home: "/board" }
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut s)?
+        let _ = add_task(mut db, s.projects[0].id, "Fix export", TASK, [])?
+        let _ = enqueue(mut db, 1, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Fix export", tree: "*" })?
+        let limit = Reply { status: "Failed (exit 1)", output: "Out of usage", session: "s-1", limit: true, wait: 600 }
+        let glitch = Reply { status: "Failed (exit 1)", output: "HTTP 503", wait: 30 }
+        for n in 0..5u64 {
+            let _ = run_sql(mut db, "UPDATE runs SET job = '/board/jobs/job-1', approved = 0 WHERE id = 1", [])?
+            assert save_projects("/board/jobs/job-1/ticket", "x") && save_projects("/board/jobs/job-1/result", std.json.encode(if n == 0 { limit } else { glitch }))
+            let _ = sync(mut db, mut s)?
+            watch(mut db, s, s.projects[0].runs[0], false)?
+            let _ = sync(mut db, mut s)?
+            std.sys.Fs.make_dir_all("/board/jobs/job-1") ?? fail bsqlite.Error.Io
+            let r = s.projects[0].runs[0]
+            // One limit and two glitches use up the three tries a glitch may have.
+            assert r.live == (n < 3) && r.session == "s-1"
+            if n > 2 { break }
+            assert r.job.is_empty() && r.approved && r.tries == n + 1 && r.due > unix_now().to_u64()
+            assert choose(s, 0, 0).reason == r.waiting && r.waiting.starts_with(if n == 0 { "Codex reached its usage limit. Continues" } else { "Codex had a temporary problem. Tries again" })
+        }
+        assert s.projects[0].runs[0].status == "Failed (exit 1)"
+    }
+}

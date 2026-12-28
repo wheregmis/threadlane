@@ -1,0 +1,152 @@
+namespace threadlane
+
+const LOOKS: [str; 3] = ["System", "Light", "Dark"]
+const DARK: u64 = 2
+
+/// What the person chose for this app, kept beside the database.
+@derive(std.Json, Copy) struct Settings {
+    look: u64 = DARK
+    // Quiet hours as minutes after midnight. The same time twice means none.
+    quiet_from: u64 = 0
+    quiet_to: u64 = 0
+    // How long news waits to be shown together, as an index in GATHER.
+    gather: u64 = 0
+}
+
+const GATHER: [str; 3] = ["At once", "Every 30 min", "Hourly"]
+const GATHER_SECONDS: [i64; 3] = [0, 1800, 3600]
+
+/// Read hours such as 22:00-07:00. Empty text turns them off.
+fn read_hours(text: str) -> Option<(u64, u64)> {
+    if text.trim().is_empty() { return .Some((0u64, 0u64)) }
+    let ends: Vec<u64> = []
+    for part in text.replace("–", "-").replace(" to ", "-").split("-") {
+        let .Some(rule) = read_rule("daily ${part.trim()}") else { return .None }
+        if !rule.zone.is_empty() { return .None }
+        ends.push(rule.minute.to_u64())
+    }
+    if ends.len() != 2 || ends[0] == ends[1] { return .None }
+    .Some((ends[0], ends[1]))
+}
+
+fn hours_text(s: Settings) -> str {
+    if s.quiet_from == s.quiet_to { return "" }
+    let (from, to) = (s.quiet_from.to_i64(), s.quiet_to.to_i64())
+    "${two(from / 60)}:${two(from % 60)}-${two(to / 60)}:${two(to % 60)}"
+}
+
+/// Whether a minute of the day is inside quiet hours, which can pass midnight.
+fn is_quiet(s: Settings, minute: u64) -> bool {
+    if s.quiet_from <= s.quiet_to { minute >= s.quiet_from && minute < s.quiet_to } else { minute >= s.quiet_from || minute < s.quiet_to }
+}
+
+fn stored_settings(home: str) -> Settings needs { std.sys.Fs } {
+    std.json.decode<Settings>(std.sys.Fs.read_text("$home/settings.json") ?? "{}") ?? Settings {}
+}
+
+fn keep_settings(mut s: State, next: Settings) -> bool needs { std.sys.Fs } {
+    if !save_projects("${s.home}/settings.json", std.json.encode(next)) { s.view.notice = "Could not save this setting."; return false }
+    s.settings = next
+    true
+}
+
+/// Whether macOS itself is light. The setting is missing while it is.
+priv fn light_system() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 2000000000)
+    !execute(cmd).output.contains("Dark")
+}
+
+/// Bring the window in line with the chosen appearance.
+fn apply_look(mut s: State) needs { std.sys.Process } {
+    s.light = if s.settings.look == 0 { light_system() } else { s.settings.look == 1 }
+}
+
+fn settings_page(s: State, mut v: ui.View<Msg>) {
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 20.0 }) { mut v =>
+        section(mut v, "this", "This computer", 0) { mut v =>
+            option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
+                ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
+            }
+            rule(mut v, "line1")
+            option(mut v, "login", "Start at login", if s.view.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+                button(mut v, "toggle", "", if s.view.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+            }
+            if std.os.macos() {
+                rule(mut v, "r1")
+                option(mut v, "awake", "Keep this Mac awake", if stays_awake(s) { "While agents work, it does not go to sleep by itself. Closing the lid still puts it to sleep." } else { "Off. Agents stop while this Mac sleeps." }) { mut v =>
+                    button(mut v, "toggle", "", if stays_awake(s) { "Turn off" } else { "Turn on" }, .Secondary, .Option("awake", if stays_awake(s) { "off" } else { "" }))
+                }
+            }
+            rule(mut v, "line3")
+            option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
+                if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
+            }
+        }
+        section(mut v, "work", "Work", 0) { mut v =>
+            option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
+                v.row("hours", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
+            }
+            rule(mut v, "line1")
+            option(mut v, "tidy", "Archive finished tasks", "After this time, a task that is done leaves the board. Tasks with an open pull request stay. You can restore an archived task.") { mut v =>
+                v.row("days", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    for n in TIDY_DAYS { pill(mut v, match n { 0 => "Never", 1 => "1 day", 7 => "1 week", _ => "30 days" }, (std.json.decode<u64>(option_of(s, "tidy")) ?? 0) == n, .Option("tidy", if n == 0 { "" } else { "$n" })) }
+                }
+            }
+        }
+        section(mut v, "news", "Notifications", 0) { mut v =>
+            let hours = hours_text(s.settings)
+            option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
+                let field = inset(mut v)
+                v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
+                    entry(mut v, "hours", "22:00-07:00", s.view.quiet_text) { move text => .QuietText(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
+                }
+                button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet)
+            }
+            rule(mut v, "line1")
+            option(mut v, "gather", "News notifications", "Finished work and news from GitHub can wait to be shown together. Questions always come at once.") { mut v =>
+                ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
+            }
+        }
+        judge_card(s, mut v)
+        saved_card(s, mut v)
+        cli_card(s, mut v)
+        space_card(s, mut v)
+        let box = framed(mut v, 14.0)
+        v.col("keys", ui.Box { style: box, gap: 9.0 }) { mut v =>
+            let title = strong(mut v)
+            v.text("name", "Keyboard shortcuts", title)
+            for (what, keys) in KEYS {
+                v.row(what, ui.Box { align: .Center }) { mut v =>
+                    let quiet = muted(mut v)
+                    let ink = face(mut v, 12.0, ui.FACE_MONO, SOFT)
+                    v.text("what", what, quiet)
+                    push(mut v)
+                    v.text("keys", key_names(keys, std.os.macos()), ink)
+                }
+            }
+        }
+    }
+}
+
+priv const KEYS: [(str, str); 8] = [
+    ("Search tasks, results, projects and commands", "⌘K"), ("New task", "⌘N"), ("Open a project folder", "⌘O"), ("Home, Inbox, Team, Machines, Usage and Pull requests", "⌘1 to ⌘6")
+    ("Settings", "⌘,"), ("Approve or decline the open question in Inbox", "⌘↩ and ⌘⌫"), ("Pick an answer in Inbox", "1 to 9"), ("Leave a task or a review", "esc")
+]
+
+/// One setting: its name, what it does and its control.
+fn option(mut v: ui.View<Msg>, key: str, name: str, about: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            let title = strong(mut v)
+            let quiet = muted(mut v)
+            v.text("name", name, title)
+            para(mut v, "about", about, quiet)
+        }
+        control(mut v)
+    }
+}
