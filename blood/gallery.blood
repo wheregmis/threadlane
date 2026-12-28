@@ -491,6 +491,12 @@ test "gallery renders Chat to THREADLANE_GALLERY" {
         on(mut s, .Menu(TALK_TO, 0), mut cmds)
         shot(mut s, dir, "chat-to", 1240.0, 760.0)
         on(mut s, .MenuShut, mut cmds)
+        let own = s.clone()
+        own.team = [Member { name: "Engineer", agent: "Codex", model: "gpt-6#high" }, Member { name: "Reviewer", agent: "Claude", model: "opus#max" }]
+        on(mut own, .Go(.Chat), mut cmds)
+        shot(mut own, dir, "chat-team", 1240.0, 760.0)
+        on(mut own, .Menu(TALK_TO, 0), mut cmds)
+        shot(mut own, dir, "chat-team-to", 1240.0, 760.0)
         // A message that waits for a yes, then the answer being written.
         s.projects[0].runs.push(Run { id: 45, task: 6, agent: "Codex", node: "Local", status: WAITING, live: true, session: "c", prompt: "And who hears about a job that failed for good?" })
         s.live.push(Live { project: 0, index: 5, dir: "unused", request: "/x", question: "Start Codex on Local in /Users/you/code/web?\nAnd who hears about a job that failed for good?" })

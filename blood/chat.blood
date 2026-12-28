@@ -26,6 +26,36 @@ fn made_by(r: Run) -> Vec<u64> {
     plan.made.clone()
 }
 
+/// Who can be talked to here: the team, whose members already have a model and an effort. Without a team, the CLIs.
+fn talkers(s: State) -> Vec<str> {
+    let off = s.projects[s.project].off.clone()
+    let names: Vec<str> = []
+    for m in s.team { if !off.contains(m.name) && !off.contains(m.agent) { names.push(m.name.clone()) } }
+    if names.is_empty() { for a in AGENTS { if !off.contains(a) { names.push(a.clone()) } } }
+    move names
+}
+
+/// Choose who the conversation goes on with: whoever it was with last, or the first who can be talked to.
+/// `keep` leaves the choice alone if that one can still be talked to.
+fn meet(mut s: State, keep: bool) {
+    let names = talkers(s)
+    if names.is_empty() { return }
+    let who = chosen(s)
+    if !names.contains(who) { who = names[0].clone() } else if keep { pick_agent(mut s, who); return }
+    let p = s.projects[s.project].clone()
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        let name = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+        if in_talk(p, r) && !r.publish && names.contains(name) { who = move name; break }
+    }
+    // Also when the choice stays, because the Team page may have changed the member's CLI or model.
+    pick_agent(mut s, who)
+}
+
+/// The model for a message from the window: the team member's own, or the default of a plain CLI.
+/// Not `picked`, which may hold a choice made for a task.
+fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m) { m.model.clone() } else { "" } }
+
 /// The conversation with whoever is chosen, on the chosen machine.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
@@ -121,7 +151,7 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
         }
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
-            model_menu(s, mut v)
+            push(mut v)
             if k is .Some(at) && !active(s, at) { ui.kit.icon_button(mut v, "fresh", "Start over with ${chosen(s)}", "plus", .Sm, .Ghost, theme(v), .PutAway(p.tasks[at].id, ARCHIVED)) }
             if small { ui.kit.icon_button(mut v, "attach", "Attach", "photo", .Sm, .Ghost, theme(v), .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
             button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)

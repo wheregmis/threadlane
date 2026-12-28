@@ -261,17 +261,8 @@ fn select_project(mut s: State, index: u64) {
 fn open_chat(mut s: State) {
     navigate(mut s, .Chat)
     show_latest(mut s)
-    // A conversation goes on with whoever it was with.
-    let p = s.projects[s.project]
-    if !p.draft.is_empty() { return }
-    for n in 0..p.runs.len() {
-        let r = p.runs[p.runs.len() - 1 - n]
-        if r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && !r.publish && !taken_back(r) {
-            let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
-            if chosen(s) != who { pick_agent(mut s, who) }
-            return
-        }
-    }
+    // Someone who has started to write has chosen already.
+    meet(mut s, !s.projects[s.project].draft.is_empty())
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {

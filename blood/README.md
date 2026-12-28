@@ -35,7 +35,8 @@ history. On startup, the launch directory selects the active project. Existing
 boards from the three-slot preview retain their saved content.
 
 **Chat** is a conversation with a project. Pick who you
-talk to in the message box: an agent or a member of your team. A message is not a task
+talk to in the message box: a member of your team, who answers with the model and effort
+set in **Team**. Without a team, pick a CLI, which uses its default model. A message is not a task
 and stays off the board. When there is work to do, the agent proposes tasks. Once
 you approve them, they show up below its answer with their state, and open from there.
 Each agent keeps its own conversation per machine, and does not see what another one
@@ -141,7 +142,7 @@ folder or started with `make run`; the Dock count still works there.
 ## Choose a model
 
 Runs use the default model of the agent's CLI. To pick another, open **Default
-model** on the task page, in Chat, in Routines or in Team. Type to search, move with
+model** on the task page, in Routines or in Team. Chat uses the model of the team member you talk to. Type to search, move with
 the arrow keys and press Enter. A model with effort levels has a second list for them.
 In the terminal, add `--model` and put the effort after `#`. `#high` alone keeps the
 default model:

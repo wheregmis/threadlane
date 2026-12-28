@@ -32,9 +32,7 @@ fn offered(s: State) -> Vec<str> {
     let text = s.view.menu.text.trim().lower()
     let rows: Vec<str> = []
     if s.view.menu.kind == TALK_TO {
-        let off = s.projects[s.project].off.clone()
-        for a in AGENTS { if a.lower().contains(text) && !off.contains(a) { rows.push(a.clone()) } }
-        for m in s.team { if m.name.lower().contains(text) && !off.contains(m.name) && !off.contains(m.agent) { rows.push(m.name.clone()) } }
+        for name in talkers(s) { if name.lower().contains(text) { rows.push(name.clone()) } }
         return move rows
     }
     if "default model".contains(text) { rows.push("") }
@@ -183,7 +181,6 @@ priv fn menu_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, lit:
 
 /// The model and effort for the next run. `tall` stacks them in a narrow panel and opens upward.
 fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
-    let up = s.view.page == .Chat
     let more = efforts_of(s, base_model(picked(s))).len() > 0 || !effort_of(picked(s)).is_empty()
     if tall {
         v.col("model", ui.Box { gap: 6.0 }) { mut v =>
@@ -192,8 +189,8 @@ fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
         }
     } else {
         v.row("model", ui.Box { gap: 6.0 }) { mut v =>
-            combo(s, mut v, "name", MODEL, up, false)
-            if more { combo(s, mut v, "effort", EFFORT, up, false) }
+            combo(s, mut v, "name", MODEL, false, false)
+            if more { combo(s, mut v, "effort", EFFORT, false, false) }
         }
     }
 }
