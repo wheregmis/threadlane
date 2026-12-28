@@ -128,18 +128,35 @@ fn project_card(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
-    if !s.view.managing { return }
-    let box = framed(mut v, 12.0)
-    v.row("manage", ui.Box { style: box, align: .Center, gap: 10.0 }) { mut v =>
-        let quiet = muted(mut v)
-        v.text("label", "Name", quiet)
+}
+
+/// The settings of the open project, over its page.
+fn project_dialog(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    if !s.view.managing || p.gone_as > 0 || s.view.adding || s.view.creating || shared_page(s.view.page) { return }
+    sheet(mut v, "settings", 440.0, 20.0, .Manage) { mut v =>
+        v.text("title", "Project settings", face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+        v.describe_heading()
+        v.spacer("above", .Fixed(1.0), .Fixed(16.0))
+        v.text("label", "Name", muted(mut v))
+        v.spacer("between", .Fixed(1.0), .Fixed(6.0))
         let field = inset(mut v)
         v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+            // Without a name of its own, a project goes by its folder's.
             entry(mut v, "name", project_name(Project { name: "", ..p.clone() }), s.view.project_text) { move text => .ProjectText(move text) }
             v.on_key(.Enter, ui.Mods {}, .SaveProject)
         }
-        button(mut v, "save", "", "Rename", .Secondary, .SaveProject)
-        button(mut v, "archive", "archivebox", "Archive project", .Quiet, .PutProject(ARCHIVED))
+        if !s.view.notice.is_empty() {
+            v.spacer("over", .Fixed(1.0), .Fixed(10.0))
+            para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
+        }
+        v.spacer("below", .Fixed(1.0), .Fixed(20.0))
+        v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, "archive", "archivebox", "Archive project", .Quiet, .PutProject(ARCHIVED))
+            push(mut v)
+            button(mut v, "cancel", "", "Cancel", .Secondary, .Manage)
+            button(mut v, "save", "", "Rename", .Primary, .SaveProject)
+        }
     }
 }
 

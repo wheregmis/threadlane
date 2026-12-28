@@ -97,40 +97,50 @@ fn shortcuts(s: State, mut v: ui.View<Msg>) {
 
 fn palette(s: State, mut v: ui.View<Msg>) {
     if s.view.menu.kind != PALETTE { return }
-    let (w, h) = (v.width(), v.height())
+    let h = v.height()
     let rows = acts(s)
     let seen = room(rows.len(), h)
     let top = scrolled(s, rows.len(), h)
+    sheet(mut v, "palette", 600.0, 6.0, .MenuShut) { mut v =>
+        entry(mut v, "search", "Search tasks, results, projects and commands", s.view.menu.text) { move text => .MenuText(move text) }
+        v.on_key(.Down, ui.Mods {}, .MenuStep(1, h))
+        v.on_key(.Up, ui.Mods {}, .MenuStep(-1, h))
+        v.on_key(.Escape, ui.Mods {}, .MenuShut)
+        if s.view.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, rows[s.view.menu.at].msg.clone()) }
+        rule(mut v, "rule")
+        v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
+        if rows.is_empty() {
+            let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(10.0, 7.0) })
+            v.text("none", "Nothing matches.", quiet)
+            return
+        }
+        let first = (top / ROW).to_u64()
+        let last = first + (seen / ROW).to_u64() + 2
+        let end = if last > rows.len() { rows.len() } else { last }
+        v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
+            for n in first..end { act_row(mut v, "row$n", rows[n], n == s.view.menu.at) }
+        }
+        v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+    }
+}
+
+/// A panel over the dimmed window. Escape and a click beside it send `close`.
+fn sheet(mut v: ui.View<Msg>, key: str, wide: f32, pad: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let (w, h) = (v.width(), v.height())
     // Covering the window keeps the keyboard and the mouse in here.
     let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.45)) })
-    v.stack("palette", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
+    v.stack(key, ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
         v.col("back", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, pad: ui.Insets { top: h * 0.14 }, style: back }) { mut v =>
-            let st = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 12.0, pad: ui.Insets.all(6.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
-            v.col("find", ui.Box { w: .Fixed(600.0), style: st }) { mut v =>
-                entry(mut v, "search", "Search tasks, results, projects and commands", s.view.menu.text) { move text => .MenuText(move text) }
-                v.on_key(.Down, ui.Mods {}, .MenuStep(1, h))
-                v.on_key(.Up, ui.Mods {}, .MenuStep(-1, h))
-                v.on_key(.Escape, ui.Mods {}, .MenuShut)
-                if s.view.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, rows[s.view.menu.at].msg.clone()) }
-                rule(mut v, "rule")
-                v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
-                if rows.is_empty() {
-                    let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(10.0, 7.0) })
-                    v.text("none", "Nothing matches.", quiet)
-                    return
-                }
-                let first = (top / ROW).to_u64()
-                let last = first + (seen / ROW).to_u64() + 2
-                let end = if last > rows.len() { rows.len() } else { last }
-                v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
-                    for n in first..end { act_row(mut v, "row$n", rows[n], n == s.view.menu.at) }
-                }
-                v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+            let st = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 12.0, pad: ui.Insets.all(pad), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+            v.col("panel", ui.Box { w: .Fixed(wide), style: st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, close.clone())
+                body(mut v)
             }
             // A click on the panel stays in it.
             v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Take, _ => .Pass } }
         }
-        v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(.MenuShut), _ => .Pass } }
+        v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(close.clone()), _ => .Pass } }
     }
 }
 

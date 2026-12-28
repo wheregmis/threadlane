@@ -86,7 +86,7 @@ namespace threadlane
     mention: Mention = Mention {}
     // The Usage page: its period, when that starts, the time now, plan limits and figures.
     period: u64 = 0
-    // The card for the project itself.
+    // The dialog for the project itself.
     managing: bool = false
     // The person pressed "Delete project" once and has to confirm it.
     sure: bool = false
@@ -377,10 +377,16 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .MemberBackup(value) => s.view.member.backup = move value
         .CliPath(text) => s.view.cli_path = move text
         .CliFolder(text) => s.view.cli_folder = move text
-        .Manage => { s.view.managing = !s.view.managing; s.view.project_text = s.projects[i].name.clone() }
+        .Manage => {
+            s.view.managing = !s.view.managing
+            s.view.project_text = project_name(s.projects[i])
+            s.view.notice = ""
+            let page = ui.key("window")
+            cmds.focus(if s.view.managing { page.child("settings").child("back").child("panel").child("name").child("name") } else { page.child("middle").child("project").child("header").child("manage").child("action") })
+        }
         .SureDelete(on) => s.view.sure = on
         .OldProjects => s.view.old_shown = !s.view.old_shown
-        .ProjectText(text) => s.view.project_text = move text
+        .ProjectText(text) => { s.view.notice = ""; s.view.project_text = move text }
         .MemberMost(n) => s.view.member.most = n
         .MemberMode(mode) => s.view.member.mode = mode
         .EditMember(name) => {
@@ -395,7 +401,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Palette => {
             let again = s.view.menu.kind == PALETTE
             s.view.menu = if again { Menu {} } else { Menu { kind: PALETTE } }
-            if !again { cmds.focus(ui.key("window").child("palette").child("back").child("find").child("search")) }
+            if !again { cmds.focus(ui.key("window").child("palette").child("back").child("panel").child("search")) }
         }
         .AskOpen(id) => { if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
         .AskStep(by) => step_ask(mut s, by)

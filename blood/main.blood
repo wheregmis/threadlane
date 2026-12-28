@@ -78,6 +78,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
         shortcuts(s, mut v)
         menu_shade(s, mut v)
+        project_dialog(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)
@@ -302,7 +303,7 @@ fn banners(s: State, mut v: ui.View<Msg>) {
     if linked(s) is .Some(x) && !x.trouble.is_empty() { banner(mut v, "lost", "exclamationmark.triangle.fill", AMBER, "${x.trouble} This is the last copy of its board. You can read it, and change it once the connection is back.", "", .Refresh) }
     // The other pages show it themselves, beside what it is about.
     let quiet = s.view.page == .Pulls || s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
-    if quiet && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    if quiet && !s.view.managing && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.view.page == .Machines { "" } else { "See copies" }, .Go(.Machines)) }
 }
 

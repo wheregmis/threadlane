@@ -207,10 +207,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let own = sample()
         own.projects[2].gone_as = ARCHIVED
         navigate(mut own, .Tasks)
-        own.view.managing = true
+        on(mut own, .Manage, mut cmds)
         own.view.old_shown = true
         shot(mut own, dir, "project", 1240.0, 760.0)
+        own.view.notice = "Stop the agents in web first."
         shot(mut own, dir, "project-small", 860.0, 560.0)
+        own.view.notice = ""
         own.projects[own.project].gone_as = ARCHIVED
         shot(mut own, dir, "project-archived", 860.0, 560.0)
         own.view.sure = true
