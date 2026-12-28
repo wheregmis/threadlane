@@ -53,7 +53,16 @@ answer replaces them. `threadlane show T-1` prints the same.
 
 ## The Mac app and notifications
 
-`scripts/bundle-blood.sh` builds `blood/Threadlane.app` for macOS 15 or later.
+`scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
+Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
+to the Rust app, and links the terminal command as `threadlane-blood` in
+`~/.local/bin`. **Machines** in the app, or `threadlane update`, looks for a new
+version and installs it. An update must carry the project's signature. The hub
+restarts with it, and running agents continue.
+
+To publish one, raise the version in `package.blood` and `updates.blood`, merge
+it, and run the **Blood** workflow on `main`.
+
 Opened from the Finder, it starts on the project you added last, or asks for a
 folder, and takes the PATH of your login shell so that it finds your agents.
 

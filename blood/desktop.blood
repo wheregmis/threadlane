@@ -130,6 +130,12 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.notice = set_login(s.home, !s.login)
             s.login = at_login()
         }
+        .Upgrade => {
+            let exe = std.sys.Process.self_path() ?? return
+            // Cleared first, so that the next answer in the file is this one's.
+            if !save_projects("${s.home}/update.json", "{}") { return }
+            s.upgrading = detached(std.sys.argv_command([exe.clone(), if s.upgrade.version.is_empty() { "--check-update" } else { "--install-update" }]))
+        }
         .ModelMenu => s.catalog = stored_models(s.home)
         .AddRoutine => {
             if !model_ready(mut s) { return }
@@ -318,6 +324,15 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             on(mut state, move msg, mut cmds)
             if state.page == 4 && !state.scanning {
                 update_machines(mut state)
+                if state.upgrading {
+                    let found = stored_update(state.home)
+                    if found.checked { state.upgrade = move found; state.upgrading = false }
+                }
+                if state.upgrade.installed {
+                    // A shell outlives this window and opens the new version once it has closed.
+                    let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; exec /usr/bin/open \"$$0\"", own_bundle()]))
+                    cmds.quit()
+                }
                 state.scanning = true
                 cmds.after(std.time.seconds(2), .Scan)
             }

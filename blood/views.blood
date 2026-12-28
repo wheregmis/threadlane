@@ -522,6 +522,13 @@ fn routines(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+fn upgrade_words(s: State) -> str {
+    if s.upgrading { return if s.upgrade.version.is_empty() { "Checking…" } else { "Installing version ${s.upgrade.version}…" } }
+    if !s.upgrade.problem.is_empty() { return s.upgrade.problem.clone() }
+    if !s.upgrade.version.is_empty() { return "Version ${s.upgrade.version} is available. Running agents continue while Threadlane restarts." }
+    if s.upgrade.checked { "This is the newest version." } else { "Updates are checked against the project's signature before they are installed." }
+}
+
 fn machines(s: State, mut v: ui.View<Msg>) {
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
@@ -534,6 +541,16 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                 para(mut v, "about", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }, quiet)
             }
             button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+        }
+        let box = framed(mut v, 14.0)
+        v.row("update", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title = strong(mut v)
+                let quiet = muted(mut v)
+                v.text("name", "Threadlane $VERSION", title)
+                para(mut v, "about", upgrade_words(s), quiet)
+            }
+            if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
         }
         for i in 0..s.nodes.len() {
             let name = s.nodes[i]

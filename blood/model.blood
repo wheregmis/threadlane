@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64) }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -64,6 +64,8 @@ struct State {
     note: str = ""
     // Whether the hub starts when the person logs in.
     login: bool = false
+    upgrade: Upgrade = Upgrade {}
+    upgrading: bool = false
     role: str = ""
     member: Member = Member {}
     routine_text: str = ""
@@ -97,7 +99,7 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Forget(_) | .Login | .AddNote | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) => {}
         .Open(at, k) => {
             if at >= s.projects.len() || k >= s.projects[at].tasks.len() { return }
             select_project(mut s, at)

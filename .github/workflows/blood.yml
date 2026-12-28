@@ -3,17 +3,20 @@ name: Blood
 # Drafts are checked too: this takes a few minutes, unlike the Rust checks in ci.yml.
 on:
   pull_request:
-    paths: ["blood/**", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
   push:
     branches: [main]
-    paths: ["blood/**", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+
+  # Started by hand on main, it also publishes the version in blood/package.blood.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: blood-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Keep in step with `toolchain` in blood/package.blood.
@@ -43,8 +46,13 @@ jobs:
         working-directory: blood
       - run: blood test
         working-directory: blood
-      - run: blood build -o threadlane
-        working-directory: blood
+      - run: scripts/bundle-blood.sh
+      - run: scripts/pack-blood.sh "blood/Threadlane Blood.app" package
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: blood-macos-arm64
+          path: package
+          if-no-files-found: error
       - name: Use the built program
         working-directory: blood
         run: |
@@ -52,3 +60,34 @@ jobs:
           mkdir "$THREADLANE_BLOOD_HOME"
           ./threadlane add "Check the build"
           ./threadlane tasks | grep "Check the build"
+
+  release:
+    name: Sign and publish
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # The signer is a tool, not shipped code.
+      - run: cargo install --locked cargo-packager --version 0.11.8
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: blood-macos-arm64
+          path: package
+      - name: Sign and publish
+        working-directory: package
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cargo packager signer sign threadlane-blood-update.json
+          # A prerelease, so that the Rust app's updater and installer never see it as the latest.
+          gh release view blood >/dev/null 2>&1 ||
+            gh release create blood --prerelease --target "$GITHUB_SHA" --title "Threadlane Blood" --notes "The Blood version of Threadlane for Macs with Apple silicon. See blood/README.md."
+          # The zip goes first and is never replaced, so the manifest always names a complete download.
+          gh release upload blood Threadlane-Blood-*.zip
+          gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber

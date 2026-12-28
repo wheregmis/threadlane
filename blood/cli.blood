@@ -34,6 +34,7 @@ const HELP: str = "Threadlane
   threadlane status                          Show the hub and everything in progress
   threadlane hub start | stop                Control the background hub. Running agents continue
   threadlane hub login on | off              Start the hub when you log in to this Mac, or do not
+  threadlane update [check]                  Install the newest version of the Mac app, or only look for it
 
 AGENT is codex, claude, opencode, antigravity or, except in team and models, a name from your team.
 run, goal, routine and reply take --model NAME or NAME#EFFORT, such as --model gpt-6#high.
@@ -109,7 +110,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -164,15 +165,18 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             say("The hub is not running.")
             return 0u8
         }
-        if !save_projects("${s.home}/stop", "") { return problem("Cannot write to ${s.home}.") }
-        for _ in 0..40u64 {
-            std.sys.Clock.sleep(std.time.millis(250))
-            if !hub_running(s.home) {
-                say("The hub stopped. Running agents continue, and the next hub collects their results.")
-                return 0u8
-            }
-        }
-        return problem("The hub did not stop within 10 seconds.")
+        if !stop_hub(s.home) { return problem("The hub did not stop within 10 seconds.") }
+        say("The hub stopped. Running agents continue, and the next hub collects their results.")
+        return 0u8
+    }
+    if verb == "update" {
+        if n != 1 && !(n == 2 && args[1] == "check") { return problem(usage) }
+        let found = update(s.home, n == 1)
+        if !found.problem.is_empty() { return problem(found.problem) }
+        say(if found.installed { "Version ${found.version} is installed. Quit and open Threadlane to use it." }
+            else if found.version.is_empty() { "Version $VERSION is the newest." }
+            else { "Version ${found.version} is available. Install it with threadlane update." })
+        return 0u8
     }
     if verb == "add" || verb == "goal" {
         if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }

@@ -16,6 +16,8 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--hub" { return hub() }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--models" { return save_models() }
+        if args.len() == 1 && (args[0] == "--check-update" || args[0] == "--install-update") { return if update(base_dir(), args[0] == "--install-update").problem.is_empty() { 0u8 } else { 1u8 } }
+        if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
         if !args.is_empty() { return command(args) }
         desktop()
     }
