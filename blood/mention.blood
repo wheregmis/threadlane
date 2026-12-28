@@ -41,7 +41,7 @@ fn named(s: State) -> Vec<Named> {
     }
     for m in 0..p.tasks.len() {
         let k = p.tasks.len() - 1 - m
-        if away(p, k) > 0 || tasks.len() == MENTION_ROWS { continue }
+        if away(p, k) > 0 || p.tasks[k].kind == CHAT || tasks.len() == MENTION_ROWS { continue }
         let own = s.view.mention.box == REPLY_BOX && s.task == .Some(k)
         if !own && "${tag(p, k)} ${headline(p.tasks[k].text, 200)}".lower().contains(word) { tasks.push(Named { value: tag(p, k), label: headline(p.tasks[k].text, 40), detail: "${tag(p, k)} · ${state(p, k)}" }) }
     }
@@ -100,7 +100,9 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
             overlay: true, blocks_input: true, bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 10.0
             pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
         })
-        v.col("list", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), pad: ui.Insets { top: 38.0 } }) { mut v =>
+        // The message box of Chat stands at the bottom of the window, so its list opens above it.
+        let up = box == CHAT_BOX
+        v.col("list", ui.Box { w: .Fixed(0.0), h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 38.0 } } }) { mut v =>
             v.col("rows", ui.Box { w: .Fixed(440.0), h: .Fixed(rows.len().to_f32() * ROW + 10.0), style: st }) { mut v =>
                 for n in 0..rows.len() {
                     let lit = n == s.view.mention.at || (n == 0 && s.view.mention.at >= rows.len())
@@ -115,6 +117,7 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
                     }
                 }
             }
+            if up { v.spacer("above", .Fixed(1.0), .Fixed(30.0)) }
         }
     }
 }

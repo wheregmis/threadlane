@@ -37,7 +37,7 @@ priv fn acts(s: State) -> Vec<Act> {
         if p.gone_as > 0 { continue }
         for m in 0..p.tasks.len() {
             let k = p.tasks.len() - 1 - m
-            if away(p, k) > 0 { continue }
+            if away(p, k) > 0 || p.tasks[k].kind == CHAT { continue }
             all.push(Act { symbol: "checklist", label: headline(p.tasks[k].text, 90), detail: "${project_name(p)} · ${tag(p, k)} · ${state(p, k)}", msg: .Open(n, k) })
         }
     }
@@ -52,7 +52,7 @@ priv fn acts(s: State) -> Vec<Act> {
     for f in s.view.found {
         // The state can have changed since the search. A task already in the list by its name is not repeated.
         if f.project >= s.projects.len() || f.task >= s.projects[f.project].tasks.len() || out.any(|a| a.msg is .Open(n, k) && n == f.project && k == f.task) { continue }
-        out.push(Act { symbol: "text.magnifyingglass", label: f.line.clone(), detail: "${project_name(s.projects[f.project])} · ${tag(s.projects[f.project], f.task)}", msg: .Open(f.project, f.task) })
+        out.push(Act { symbol: "text.magnifyingglass", label: f.line.clone(), detail: "${project_name(s.projects[f.project])} · ${called(s.projects[f.project], f.task)}", msg: .Open(f.project, f.task) })
     }
     move out
 }
@@ -181,6 +181,7 @@ fn step_ask(mut s: State, by: i64) {
 /// Whether this question is the one with its buttons on screen: the open one in Inbox, or any on its task's page.
 fn on_show(s: State, job: Live) -> bool {
     if s.view.page == .Inbox { return open_ask(s) is .Some(n) && ask_id(s, s.live[n]) == ask_id(s, job) }
+    if s.view.page == .Chat { return s.project == job.project && s.projects[job.project].tasks[s.projects[job.project].runs[job.index].task].kind == CHAT }
     s.view.page == .Tasks && s.project == job.project && s.task == .Some(s.projects[job.project].runs[job.index].task)
 }
 

@@ -33,12 +33,14 @@ folders changes the local working directory and isolates tasks, drafts and
 history. On startup, the launch directory selects the active project. Existing
 boards from the three-slot preview retain their saved content.
 
-**Chat** sends the prompt to the selected CLI, subject to Inbox approval.
-The first message creates a task. Follow-ups use the last native session for
-that provider and machine in this project when available. Use the task card
-to start a fresh run or resume a specific turn. Older local messages stay
-visible and are never sent automatically. **Run history** opens the original
-task for each run.
+**Chat** is a conversation with a project, subject to Inbox approval. Pick who you
+talk to in the message box: an agent or a member of your team. A message is not a task
+and stays off the board. When there is work to do, the agent proposes tasks. Once
+you approve them, they show up below its answer with their state, and open from there.
+Each agent keeps its own conversation per machine, and does not see what another one
+said. The **+** in the message box archives the conversation with the chosen agent and
+starts a new one. The page follows new messages until you scroll up. Older local
+messages stay visible and are never sent automatically.
 
 1. Choose **New task**, enter a prompt, select **Create task** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
@@ -522,7 +524,7 @@ commands. They are not a sandbox.
 
 Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
-Claude's tool calls in Chat each wait in the Inbox. Worktrees are not removed
+Claude's tool calls in Chat each wait for you, in Chat and in the Inbox. Worktrees are not removed
 for you. Use `git worktree remove` in the checkout.
 
 ### News from GitHub

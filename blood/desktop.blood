@@ -89,7 +89,11 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
         let r = p.runs[p.runs.len() - 1 - n]
         if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
         if r.live && !waits_only(r) {
-            s.view.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
+            if r.request == ASK_REQUEST {
+                if reply_to(mut db, p.tasks[r.task].id, r, text, packed(s))? { s.projects[i].draft = ""; drop_pictures(mut s) }
+                return
+            }
+            s.view.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)}'s question first." }
             return
         }
         if r.session.is_empty() { continue }
@@ -231,7 +235,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .PutAway(id, gone) => {
             let wrong = put_away(mut db, s, i, spot(s.projects[i], id) ?? return, gone)?
             // The task leaves the board, so its page would show nothing that can be done.
-            if wrong.is_empty() && gone > 0 { navigate(mut s, .Tasks); sweep_later("archived") }
+            if wrong.is_empty() && gone > 0 { if s.view.page != .Chat { navigate(mut s, .Tasks) }; sweep_later("archived") }
             s.view.notice = move wrong
         }
         .SaveBase => {
@@ -833,7 +837,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 state.view.scanning = true
                 cmds.after(std.time.seconds(2), .Scan)
             }
-        }) {}
+        }) {
+        follow_talk(mut s, mut r)
+    }
     0u8
 }
 
@@ -879,6 +885,14 @@ test "the window queues work, keeps one chat session and orders tasks" {
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Submit)?
         assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
+        // It is not on the board, and opening it leads to Chat. Typed words answer a question that waits there.
+        on(mut s, .Task(2), mut cmds)
+        assert s.view.page == .Chat && s.task is .None && called(s.projects[0], 2) == "Chat" && topic(s.projects[0], 2) == "Follow up"
+        let _ = run_sql(mut db, "UPDATE runs SET status = '$WAITING', session = 'chat-1', request = '$ASK_REQUEST', question = 'Which?', plan = '{\"ask\":\"Which?\"}' WHERE id = 4", [])?
+        let _ = sync(mut db, mut s)?
+        on(mut s, .Edit("The first"), mut cmds)
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].runs[4].prompt == "The first" && s.projects[0].runs[4].task == 2 && !s.projects[0].runs[3].live && s.projects[0].draft.is_empty()
         // Lines marked in the review go in front of the reply.
         settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?
         let _ = sync(mut db, mut s)?
@@ -887,7 +901,7 @@ test "the window queues work, keeps one chat session and orders tasks" {
         on(mut s, .Mark(1, false), mut cmds)
         on(mut s, .Follow("Why?"), mut cmds)
         act(mut db, mut s, .Resume(1))?
-        assert s.projects[0].runs[4].prompt == "x, line 1:\n> +x\n\nWhy?" && s.view.follow.is_empty() && !s.view.review.open
+        assert s.projects[0].runs[5].prompt == "x, line 1:\n> +x\n\nWhy?" && s.view.follow.is_empty() && !s.view.review.open
         // Another folder is its own project, and opening it twice does not add it twice.
         for path in ["/code/missing", "/code/next", "/code/", "/code/next/"] {
             on(mut s, .AddFolder, mut cmds)
