@@ -84,6 +84,42 @@ fn item_tools(dir: str, exe: str) -> str needs { std.sys.Fs, std.sys.Process } {
     if execute(std.sys.argv_command(["/bin/chmod", "755", "$tools/security"])).status == "Done" { move tools } else { "" }
 }
 
+// On Linux, Claude keeps its sign-in in a file. It lasts some hours, and an agent cannot renew it, because its own
+// folder is closed for writing. Claude does so itself when it is asked for its status outside a run, within its last
+// five minutes. A Claude that is running takes the new one from the file.
+@derive(std.Json) struct Login { @std.Json(rename: "expiresAt") expires: i64 = 0, @std.Json(rename: "refreshToken") renews: str = "" }
+@derive(std.Json) struct LoginFile { @std.Json(rename: "claudeAiOauth") login: Login = Login {} }
+
+const SIGN_IN_AGAIN: str = "Claude is no longer signed in on this machine. Open a terminal there, run claude auth login, and start this again."
+
+/// Whether a sign-in ends within four minutes, or has ended, and can be renewed.
+fn login_ends(raw: str, now: i64) -> bool {
+    let file = std.json.decode<LoginFile>(raw) ?? return false
+    !file.login.renews.is_empty() && file.login.expires < (now + 240) * 1000
+}
+
+fn signed_file() -> str needs { std.sys.Env } { "${std.os.env("CLAUDE_CONFIG_DIR") ?? "${std.os.env("HOME") ?? ""}/.claude"}/.credentials.json" }
+
+fn renew_login(file: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = std.sys.Fs.read_text(file) ?? return
+    if !login_ends(raw, unix_now()) { return }
+    let cmd = std.sys.argv_command(["claude", "auth", "status"])
+    // Not in the project, whose settings an agent may have changed.
+    std.sys.in_dir(mut cmd, "/")
+    cmd.timeout_ns = 30000000000
+    let _ = execute(cmd)
+}
+
+test "only a sign-in that ends soon is renewed" {
+    let file = "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"b\",\"expiresAt\":1000000,\"scopes\":[\"x\"]},\"other\":1}"
+    assert login_ends(file, 1000) && login_ends(file, 800) && !login_ends(file, 700)
+    // Claude empties it when it cannot be renewed. Other ways to sign in have none.
+    for raw in [file.replace("\"b\"", "\"\""), "{}", "", "{\"claudeAiOauth\":null}"] { assert !login_ends(raw, 1000) }
+    let r = Reply { status: "Failed (exit 1)", output: "{\"type\":\"result\",\"is_error\":true,\"result\":\"Failed to authenticate: OAuth session expired and could not be refreshed\"}" }
+    unpack(mut r, 1)
+    assert r.output.starts_with(SIGN_IN_AGAIN)
+}
+
 test "an agent gets Claude's own Keychain items and no others" {
     assert claude_item(["find-generic-password", "-a", "me", "-w", "-s", "Claude Code-credentials"])
     assert claude_item(item_words("add-generic-password -U -a \"me\" -s \"Claude Code-credentials\" -X \"7b7d\"\n"))

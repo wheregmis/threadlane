@@ -362,6 +362,8 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
     let listener = try { if socket.is_empty() { open_proxy()? } else { std.sys.Unix.listen_with_mode(socket, 128, 0o600)? } } catch { std.sys.IoError { .. } => return Reply { status: "Launch failed", output: "Cannot open the connection that this agent's network goes through." } }
     defer std.sys.Net.close_quiet(move listener)
     let port = if socket.is_empty() { (std.sys.Net.local_port(listener) ?? 0).to_u64() } else { DOOR_PORT }
+    let signed = signed_file()
+    if agent == 1 { renew_login(signed) }
     let ready = guarded(cmd, agent, dir, place, root, port, socket)
     std.sys.in_dir(mut ready, place)
     scope {
@@ -375,12 +377,19 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
                 }
             })
         }
+        let login = fork {
+            while agent == 1 && !over.load(.Acquire) {
+                for _ in 0..240u64 { if !over.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(250)) } }
+                if !over.load(.Acquire) { renew_login(signed) }
+            }
+        }
         let reply = supervise(ready, dir, agent, limit)
         // Ends the questions about connections, which nobody waits for any more.
         let _ = save_projects("$dir/over", "")
         over.store(true, .Release)
         std.tasks.scope_token().cancel()
         for one in move doors { std.tasks.Task.join_ok(move one) }
+        std.tasks.Task.join_ok(move login)
         reply
     }
 }
