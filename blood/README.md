@@ -488,6 +488,11 @@ terminal, use `threadlane approve T-1` or `threadlane decline T-1`.
 
 - The machine that ran the agent does it, with the `gh` login there. The agent gets no
   access itself, and hears the result only if you tell it.
+- A screenshot goes on a pull request as a comment. The image itself is pushed to a small
+  branch of its own, `threadlane-assets/…`, and never becomes part of the change.
+- An issue can also go to a repository outside the project, such as a library with a bug.
+  Inbox says so, and whether that repository is public. The agent has to leave out names,
+  folders and task numbers of your project, and anything that looks like a key is refused.
 - A merge names its commit and base branch. If either changed after you were asked, it
   is not merged.
 - The list is done in order and stops at the first failure. The task shows what was done

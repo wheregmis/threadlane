@@ -11,7 +11,7 @@ const PICTURE_SIDE: str = "1600"
 @derive(std.Json) struct Pic { name: str, path: str }
 
 /// The kind of image, from its first bytes, or empty.
-priv fn picture_kind(raw: [u8]) -> str {
+fn picture_kind(raw: [u8]) -> str {
     if raw.len < 12 { return "" }
     if raw[0] == 137 && raw[1] == 80 && raw[2] == 78 && raw[3] == 71 { return "png" }
     if raw[0] == 255 && raw[1] == 216 && raw[2] == 255 { return "jpg" }
