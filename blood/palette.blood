@@ -15,7 +15,7 @@ priv fn acts(s: State) -> Vec<Act> {
     let all: Vec<Act> = []
     let i = s.project
     let here = project_name(s.projects[i])
-    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.view.page == .Tasks && !s.view.creating && !s.view.adding {
+    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.view.page == .Tasks && !s.view.creating {
         let last = last_run(s.projects[i], k)
         if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(s.projects[i].runs[j].id) }) } }
         else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
@@ -29,7 +29,7 @@ priv fn acts(s: State) -> Vec<Act> {
     }
     for page in PROJECT_PAGES { let (name, symbol) = page_words(page); all.push(Act { symbol, label: name, detail: here.clone(), msg: .Go(page) }) }
     for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as != DELETED { all.push(Act { symbol: "folder", label: project_name(s.projects[n]), detail: if s.projects[n].gone_as > 0 { "Archived project" } else { "Project" }, msg: .Pick(n) }) } }
-    all.push(Act { symbol: "folder.badge.plus", label: "Open a project folder", keys: "⌘O", msg: .AddFolder })
+    all.push(Act { symbol: "folder.badge.plus", label: "New project", keys: "⌘O", msg: .AddFolder })
     // The newest tasks come first, this project's before the others'.
     for turn in 0..s.projects.len() {
         let n = if turn == 0 { i } else if turn <= i { turn - 1 } else { turn }
@@ -86,11 +86,13 @@ fn menu_rows(s: State) -> u64 { if s.view.menu.kind == PALETTE { acts(s).len() }
 fn shortcuts(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 107 }, CMD, .Palette)
     v.key(.Char { ch: 110 }, CMD, .NewTask)
-    v.key(.Char { ch: 111 }, CMD, .AddFolder)
+    // Pressed again, it would drop what the dialog holds.
+    if !s.view.adding { v.key(.Char { ch: 111 }, CMD, .AddFolder) }
     for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == .Settings { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
-    if s.view.menu.kind != 0 { return }
+    // A dialog has its own Escape.
+    if s.view.menu.kind != 0 || s.view.adding || s.view.managing { return }
     if s.view.review.open { v.key(.Escape, ui.Mods {}, .CloseReview) }
-    else if s.view.creating || s.view.adding { v.key(.Escape, ui.Mods {}, .Go(s.view.page)) }
+    else if s.view.creating { v.key(.Escape, ui.Mods {}, .Go(s.view.page)) }
     // Leaving a task drops the reply being written, so Escape does not do that.
     else if s.view.page == .Tasks && s.task.is_some() && s.view.rewrite.is_empty() && s.view.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(.Tasks)) }
 }

@@ -283,6 +283,16 @@ test "the keyboard goes to the name when the project settings open" {
         // The next key works on the button again.
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
         assert s.view.managing
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        // So it goes for a new project, also from the shortcut, which does not empty the dialog when pressed again.
+        press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 111 }, mods: CMD })
+        press_on(mut s, mut scene, mut sh, .Commit { text: "Shop" })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 111 }, mods: CMD })
+        assert s.view.adding && s.view.project_text == "Shop"
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        assert !s.view.adding
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        assert s.view.adding
     }
 }
 

@@ -756,17 +756,6 @@ priv fn task_places(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn folder_form(s: State, mut v: ui.View<Msg>) {
-    let box = framed(mut v, 10.0)
-    v.row("path", ui.Box { style: box, gap: 10.0, align: .Center }) { mut v =>
-        icon(mut v, "icon", "folder", 14.0, MUTED)
-        entry(mut v, "folder", "/absolute/path/to/repository", s.view.folder) { move text => .Folder(move text) }
-        v.on_key(.Enter, ui.Mods {}, .OpenFolder)
-        button(mut v, "Open folder", "", "Open folder", .Primary, .OpenFolder)
-    }
-    if !s.view.notice.is_empty() { banner(mut v, "problem", "exclamationmark.triangle.fill", RED, s.view.notice, "", .Refresh) }
-}
-
 fn history(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if p.runs.is_empty() {
