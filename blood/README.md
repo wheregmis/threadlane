@@ -303,8 +303,37 @@ they learned, and can retire a note that an agent wrote. They cannot remove your
 note shows which task it came from, and you can remove or restore any of them.
 A conversation that is already open keeps the notes it started with.
 
+Choose **Every project** to tell agents something wherever they work. A note with a name
+is a page: a longer text, such as the steps of a release, that agents open when they need
+it. Agents write pages too, and cannot change yours. Each page keeps its last 30 versions.
+If the text of a page is only an https address, it becomes a link.
+
+A new session on a task also gets what the last three sessions of that task answered, so
+another agent or machine can go on from there.
+
+**Tidy every night** lets an agent put double notes together, retire wrong ones and suggest
+rules for things you keep correcting. It can only write notes, it skips quiet days, and a
+rule counts only after you choose **Keep**.
+
 Instructions that belong in the repository still work: each CLI reads its own file, such
 as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
+
+## Give agents skills
+
+A skill says how you want one kind of work done: a `SKILL.md` and the files beside it.
+Under **Team**, **Skills**, write your own, or take skills from a GitHub folder or a folder
+on this computer. You see every file before you add it. Then give a skill to every agent,
+or to chosen team members. It works with all four CLIs, on every machine.
+
+Threadlane keeps exactly the files you looked at, so a branch that changes later has no
+effect until you look for a newer version and add that. Files that are not text and links
+to other files are left out. A run carries up to 512 KB of skills.
+
+```sh
+threadlane skills look https://github.com/owner/repo/tree/main/skills
+threadlane skills add
+threadlane team add Reviewer claude "You check finished work." --skills lint
+```
 
 ## Give a goal to a lead
 

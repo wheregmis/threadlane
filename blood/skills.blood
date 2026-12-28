@@ -1,0 +1,416 @@
+namespace threadlane
+
+// Skills are instructions that an agent follows for one kind of work: a folder with a SKILL.md, and files beside it.
+// The person writes some here, and takes others from GitHub or from a folder. Threadlane keeps the exact files that the
+// person looked at and gives those to the agent, so a branch that moves later changes nothing.
+
+/// The files are loaded only for a run, or when the person looks at them.
+@derive(std.Json) struct Skill {
+    name: str = ""
+    about: str = ""
+    // Where it came from, and the commit. Empty for the person's own.
+    @std.Json(omit_empty) source: str = ""
+    @std.Json(omit_empty) rev: str = ""
+    // Every agent has it, not only the team members it is given to.
+    everyone: bool = false
+    @std.Json(omit_empty) files: Vec<Paper> = []
+}
+
+/// Skills to look at before they are added. A process of its own fetches them.
+@derive(std.Json) struct Offer {
+    busy: bool = false
+    problem: str = ""
+    source: str = ""
+    rev: str = ""
+    license: str = ""
+    skills: Vec<Skill> = []
+    left: Vec<str> = []
+}
+
+const SKILL_FILE: str = "SKILL.md"
+const SKILL_LIMIT: u64 = 262144
+const SKILL_FILES: u64 = 100
+const SKILLS_MOST: u64 = 30
+
+/// A field at the top of a SKILL.md. A long text may go on in the indented lines below it.
+priv fn front(text: str, key: str) -> str {
+    let lines = std.text.lines(text)
+    if lines.is_empty() || lines[0].trim() != "---" { return "" }
+    let found: Vec<str> = []
+    let inside = false
+    for n in 1..lines.len() {
+        let line = lines[n]
+        if line.trim() == "---" { break }
+        if inside {
+            if !line.starts_with(" ") && !line.starts_with("\t") { break }
+            found.push(line.trim())
+        } else if line.starts_with("$key:") {
+            inside = true
+            let rest = line[key.len() + 1..line.len()].trim()
+            if !rest.is_empty() && !one_of([">", "|", ">-", "|-"], rest) { found.push(rest) }
+        }
+    }
+    let all = std.text.join(found, " ")
+    if all.len() >= 2 && (all.starts_with("\"") && all.ends_with("\"") || all.starts_with("'") && all.ends_with("'")) { all[1..all.len() - 1].clone() } else { all }
+}
+
+/// The folders that are skills, and the one a file belongs to: the deepest that holds it.
+priv fn skill_dirs(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths { if p == SKILL_FILE || p.ends_with("/$SKILL_FILE") { out.push(if p == SKILL_FILE { "" } else { p[0..p.len() - SKILL_FILE.len() - 1].clone() }) } }
+    move out
+}
+
+priv fn dir_of(dirs: Vec<str>, path: str) -> Option<str> {
+    let best: Option<str> = .None
+    for d in dirs { if (d.is_empty() || path.starts_with("$d/")) && (best is .None || d.len() > (best ?? "").len()) { best = .Some(d.clone()) } }
+    move best
+}
+
+/// Put files together as skills, and say what cannot be used.
+priv fn gather(files: Vec<Paper>, mut o: Offer) {
+    let paths: Vec<str> = []
+    for f in files { paths.push(f.path.clone()) }
+    let dirs = skill_dirs(paths)
+    for d in dirs {
+        let k = Skill { source: o.source.clone(), rev: o.rev.clone() }
+        let size = 0u64
+        for f in files {
+            if (dir_of(dirs, f.path) ?? "/") != d { continue }
+            let path = if d.is_empty() { f.path.clone() } else { f.path[d.len() + 1..f.path.len()].clone() }
+            if !safe_path(path) { o.left.push("${f.path}: its name cannot be used"); continue }
+            size += f.text.len()
+            if path == SKILL_FILE { k.name = front(f.text, "name").lower(); k.about = front(f.text, "description") }
+            k.files.push(Paper { path: move path, text: f.text.clone() })
+        }
+        if k.name.is_empty() { k.name = (std.path.file_name(if d.is_empty() { o.source } else { d }) ?? "").lower() }
+        let wrong = if !valid_label(k.name) { "its name is not letters, digits and dashes" } else if k.about.trim().is_empty() { "it does not say when to use it" }
+            else if size > SKILL_LIMIT || k.files.len() > SKILL_FILES { "it is larger than ${SKILL_LIMIT / 1024} KB or $SKILL_FILES files" } else if o.skills.any(|x| x.name == k.name) { "another one here has the same name" }
+            else if o.skills.len() >= SKILLS_MOST { "only $SKILLS_MOST can be added at once" } else { "" }
+        k.about = short_label(k.about.trim(), 1000)
+        if wrong.is_empty() { o.skills.push(move k) } else { o.left.push("${if k.name.is_empty() { d.clone() } else { k.name }}: $wrong") }
+    }
+    if o.problem.is_empty() && o.skills.is_empty() { o.problem = if o.left.is_empty() { "There is no $SKILL_FILE in it." } else { "Nothing in it can be used: ${std.text.join(o.left, "; ")}." } }
+}
+
+/// A folder in a GitHub repository, from its address in the browser.
+struct Source { repo: str, at: str, path: str }
+
+// shortcut: a branch with a slash in its name is not understood, use a commit or another branch for those.
+fn github_spot(link: str) -> Option<Source> {
+    let start = "https://github.com/"
+    let clean = link.trim()
+    if !clean.starts_with(start) { return .None }
+    let parts: Vec<str> = []
+    let tail = clean[start.len()..clean.len()].clone()
+    for p in tail.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    if parts.len() < 2 { return .None }
+    if parts[1].ends_with(".git") { parts[1] = parts[1][0..parts[1].len() - 4].clone() }
+    let repo = "${parts[0]}/${parts[1]}"
+    let at = "HEAD"
+    let path = ""
+    if parts.len() > 2 {
+        if parts.len() < 4 || (parts[2] != "tree" && parts[2] != "blob") { return .None }
+        at = parts[3].clone()
+        let rest: Vec<str> = []
+        for n in 4..parts.len() { if !(n + 1 == parts.len() && parts[n] == SKILL_FILE) { rest.push(parts[n].clone()) } }
+        path = std.text.join(rest, "/")
+    }
+    if !valid_ref(repo) || !valid_ref(at) || (!path.is_empty() && !safe_path(path)) { return .None }
+    .Some(Source { repo, at, path })
+}
+
+priv fn from_github(home: str, spot: Source, mut o: Offer) needs { std.sys.Process } {
+    let commit = gh(home, ["api", "repos/${spot.repo}/commits/${spot.at}", "--jq", ".sha"])
+    if commit.status != "Done" || commit.output.len() != 40 { o.problem = "GitHub does not show ${spot.repo} at ${spot.at}: ${headline(commit.output, 200)}"; return }
+    o.rev = commit.output.clone()
+    o.license = gh(home, ["api", "repos/${spot.repo}", "--jq", ".license.spdx_id // \"\""]).output
+    let tree = gh(home, ["api", "repos/${spot.repo}/git/trees/${o.rev}?recursive=1", "--jq", "(if .truncated then \"cut\" else \"whole\" end), (.tree[] | select(.type == \"blob\") | [.sha, (.size | tostring), .mode, .path] | join(\" \"))"])
+    let rows = std.text.lines(tree.output)
+    if tree.status != "Done" || rows.is_empty() { o.problem = "Cannot list the files of ${spot.repo}: ${headline(tree.output, 200)}"; return }
+    if rows[0] == "cut" { o.problem = "${spot.repo} has too many files for GitHub to list."; return }
+    let found: Vec<(str, u64, str, str)> = []
+    let paths: Vec<str> = []
+    for n in 1..rows.len() {
+        let row = rows[n]
+        let a = row.find(" ") ?? continue
+        let b = a + 1 + (row[a + 1..row.len()].find(" ") ?? continue)
+        let c = b + 1 + (row[b + 1..row.len()].find(" ") ?? continue)
+        let whole = row[c + 1..row.len()].clone()
+        if !spot.path.is_empty() && !whole.starts_with("${spot.path}/") { continue }
+        let path = if spot.path.is_empty() { whole.clone() } else { whole[spot.path.len() + 1..whole.len()].clone() }
+        paths.push(path.clone())
+        found.push((row[0..a].clone(), std.json.decode<u64>(row[a + 1..b]) ?? 0, row[b + 1..c].clone(), path))
+    }
+    let dirs = skill_dirs(paths)
+    if dirs.len() > SKILLS_MOST { o.problem = "It holds ${dirs.len()} skills. Link to one of its folders, with up to $SKILLS_MOST."; return }
+    let files: Vec<Paper> = []
+    let size = 0u64
+    for (sha, len, mode, path) in found {
+        if dir_of(dirs, path) is .None { continue }
+        if mode == "120000" { o.left.push("$path: it is a link to another file"); continue }
+        size += len
+        if size > SHELF_LIMIT * 2 || files.len() >= SKILL_FILES * 3 { o.problem = "It is larger than ${SHELF_LIMIT / 524288} MB or ${SKILL_FILES * 3} files. Link to one of its folders."; return }
+        let text = gh(home, ["api", "-H", "Accept: application/vnd.github.raw", "repos/${spot.repo}/git/blobs/$sha"])
+        if text.status != "Done" { o.problem = "Cannot read $path from GitHub: ${headline(text.output, 200)}"; return }
+        if text.output.contains("\u{FFFD}") || text.output.contains("\0") { o.left.push("$path: it is not text"); continue }
+        files.push(Paper { path: path.clone(), text: "${text.output}\n" })
+    }
+    gather(files, mut o)
+}
+
+priv fn read_folder(top: str, sub: str, mut files: Vec<Paper>, mut o: Offer) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(if sub.is_empty() { top.clone() } else { "$top/$sub" }) ?? return
+    for e in entries {
+        let path = if sub.is_empty() { e.name.clone() } else { "$sub/${e.name}" }
+        if files.len() > SKILL_FILES * 3 { o.problem = "The folder has too many files. Choose one skill in it."; return }
+        if e.name == ".git" || e.name == "node_modules" || e.name == ".DS_Store" { continue }
+        let kind = (std.sys.Fs.lstat("$top/$path") ?? continue).kind
+        if kind is .Dir { read_folder(top, path, mut files, mut o) }
+        else if kind is .File {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow("$top/$path", SKILL_LIMIT) ?? { o.left.push("$path: it is too large or cannot be read"); continue }
+            files.push(Paper { path, text: raw.to_str() ?? { o.left.push("$path: it is not text"); continue } })
+        } else { o.left.push("$path: it is a link to another file") }
+    }
+}
+
+/// Fetch the skills behind a GitHub address or in a folder, for the person to look at.
+fn look_up(home: str, source: str) -> Offer needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let o = Offer { source: source.trim() }
+    if github_spot(o.source) is .Some(spot) { from_github(home, spot, mut o); return move o }
+    if o.source.contains("://") { o.problem = "Use an address such as https://github.com/owner/repo/tree/main/skills, or a folder."; return move o }
+    if o.source.starts_with("~/") { o.source = "${std.os.env("HOME") ?? ""}/${o.source[2..o.source.len()]}" }
+    o.source = std.path.normalize(o.source)
+    if !o.source.starts_with("/") || !(std.sys.Fs.exists(o.source) ?? false) { o.problem = "There is no folder ${o.source}."; return move o }
+    let files: Vec<Paper> = []
+    read_folder(o.source, "", mut files, mut o)
+    if o.problem.is_empty() { gather(files, mut o) }
+    move o
+}
+
+fn stored_offer(home: str) -> Offer needs { std.sys.Fs } { std.json.decode<Offer>(std.sys.Fs.read_text("$home/skill-offer.json") ?? "{}") ?? Offer {} }
+
+fn save_offer(home: str, source: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } { if save_projects("$home/skill-offer.json", std.json.encode(look_up(home, source))) { 0u8 } else { 2u8 } }
+
+fn find_skill(all: Vec<Skill>, name: str) -> Option<Skill> {
+    for k in all { if k.name == name.trim().lower() { return .Some(k.clone()) } }
+    .None
+}
+
+/// Add the skills the person looked at, exactly as they were shown. Returns what happened, in words.
+fn take_skills(mut db: bsqlite.Database, o: Offer) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if o.busy || !o.problem.is_empty() || o.skills.is_empty() { return "There is nothing to add." }
+    let said: Vec<str> = []
+    db.transaction_immediate { mut tx =>
+        for k in o.skills {
+            let old = read_sql(mut tx, "SELECT source FROM skills WHERE name = ?", [txt(k.name)])?
+            if !old.is_empty() && text_at(old, 0, 0) != o.source { said.push("You already have another skill named ${k.name}, so it was left out. Remove yours first."); continue }
+            let _ = run_sql(mut tx, "INSERT INTO skills(name, about, files, source, rev) VALUES(?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, files = excluded.files, rev = excluded.rev",
+                [txt(k.name), txt(k.about), txt(std.json.encode(k.files)), txt(o.source), txt(o.rev)])?
+            said.push("Added ${k.name}.")
+        }
+        let had = read_sql(mut tx, "SELECT name FROM skills WHERE source = ?", [txt(o.source)])?
+        for i in 0..had.len() {
+            let name = text_at(had, i, 0)
+            if o.skills.any(|k| k.name == name) { continue }
+            let _ = run_sql(mut tx, "DELETE FROM skills WHERE name = ?", [txt(name)])?
+            said.push("Removed $name, which is no longer there.")
+        }
+    }?
+    std.text.join(said, " ")
+}
+
+/// Write one of the person's own skills. Returns what is wrong, or empty.
+fn save_skill(mut db: bsqlite.Database, name: str, about: str, text: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = name.trim().lower().replace(" ", "-")
+    if !valid_label(id) { return "Use letters, digits and dashes for the skill's name." }
+    if about.trim().is_empty() || about.contains("\n") || about.len() > 1000 { return "Say in one line when an agent should use it." }
+    if text.trim().is_empty() || text.len() > SKILL_LIMIT { return "Write what the agent should do, in up to ${SKILL_LIMIT / 1024} KB." }
+    let old = read_sql(mut db, "SELECT source FROM skills WHERE name = ?", [txt(id)])?
+    if !old.is_empty() && !text_at(old, 0, 0).is_empty() { return "The skill $id comes from ${text_at(old, 0, 0)}. Choose another name." }
+    let files: Vec<Paper> = [Paper { path: SKILL_FILE, text: text.trim() }]
+    let _ = run_sql(mut db, "INSERT INTO skills(name, about, files) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, files = excluded.files", [txt(id), txt(about.trim()), txt(std.json.encode(files))])?
+    ""
+}
+
+fn drop_skill(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } { run_sql(mut db, "DELETE FROM skills WHERE name = ?", [txt(name)])? == 1 }
+
+fn share_skill(mut db: bsqlite.Database, name: str, everyone: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db, "UPDATE skills SET everyone = ? WHERE name = ?", [num(if everyone { 1 } else { 0 }), txt(name)])? == 1
+}
+
+fn skill_files(mut db: bsqlite.Database, name: str) -> Vec<Paper> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.json.decode<Vec<Paper>>(text_at(read_sql(mut db, "SELECT files FROM skills WHERE name = ?", [txt(name)])?, 0, 0)) ?? []
+}
+
+/// What a skill tells the agent first.
+fn main_file(files: Vec<Paper>) -> str { for f in files { if f.path == SKILL_FILE { return f.text.clone() } }; "" }
+
+fn load_skills(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name, about, source, rev, everyone FROM skills ORDER BY name")?
+    let found: Vec<Skill> = []
+    for i in 0..rows.len() { found.push(Skill { name: text_at(rows, i, 0), about: text_at(rows, i, 1), source: text_at(rows, i, 2), rev: text_at(rows, i, 3), everyone: num_at(rows, i, 4) == 1 }) }
+    if std.json.encode(found) == std.json.encode(s.skills) { return false }
+    s.skills = move found
+    true
+}
+
+/// The skills a run has: what its prompt says about them, and their files.
+fn skills_for(mut db: bsqlite.Database, s: State, role: str) -> (str, Vec<Paper>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let own = (find_member(s.team, role) ?? Member {}).skills
+    let rows: Vec<str> = []
+    let files: Vec<Paper> = []
+    let room = SHELF_LIMIT / 2
+    for k in s.skills {
+        if !k.everyone && !own.contains(k.name) { continue }
+        let all = skill_files(mut db, k.name)?
+        let size = 0u64
+        for f in all { size += f.text.len() }
+        if size > room { rows.push("- ${k.name}: not here, because this run's skills are too large together"); continue }
+        room -= size
+        for f in all { files.push(Paper { path: "skills/${k.name}/${f.path}", text: f.text.clone() }) }
+        rows.push("- ${k.name} ($SHELF/skills/${k.name}/$SKILL_FILE): ${k.about}")
+    }
+    if rows.is_empty() { return ("", []) }
+    ("\n\n---\nThe person gave you these skills. When one fits the work, read its file first and follow it. Paths in it start from its own folder:\n${std.text.join(rows, "\n")}", move files)
+}
+
+/// How a skill that is offered compares with what is there.
+fn offer_words(all: Vec<Skill>, k: Skill) -> str {
+    let old = find_skill(all, k.name) ?? return "New"
+    if old.source != k.source { "You have another skill with this name, so it will be left out" } else if !k.rev.is_empty() && old.rev == k.rev { "You have this version" } else { "Replaces the one you have${if old.rev.is_empty() { "" } else { " from ${short_rev(old.rev)}" }}" }
+}
+
+fn short_rev(rev: str) -> str { if rev.len() > 7 { rev[0..7].clone() } else { rev.clone() } }
+
+priv fn origin(k: Skill) -> str { if k.source.is_empty() { "Written by you" } else { "${k.source}${if k.rev.is_empty() { "" } else { " at ${short_rev(k.rev)}" }}" } }
+
+fn users_of(s: State, k: Skill) -> str {
+    if k.everyone { return "every agent" }
+    let names: Vec<str> = []
+    for m in s.team { if m.skills.contains(k.name) { names.push(m.name.clone()) } }
+    if names.is_empty() { "nobody yet" } else { std.text.join(names, ", ") }
+}
+
+fn skills_page(s: State, mut v: ui.View<Msg>) {
+    v.scroll("skills", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        let box = framed(mut v, 12.0)
+        let quiet = muted(mut v)
+        v.col("add", ui.Box { style: box, gap: 8.0 }) { mut v =>
+            v.row("from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let field = inset(mut v)
+                v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
+                    entry(mut v, "source", "A folder on GitHub, such as https://github.com/owner/repo/tree/main/skills, or on this computer", s.skill_from) { move text => .SkillFrom(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .LookUp(s.skill_from.clone()))
+                }
+                button(mut v, "look", "", if s.offer.busy { "Reading…" } else { "Look at it" }, .Secondary, .LookUp(s.skill_from.clone()))
+            }
+            rule(mut v, "rule")
+            v.row("own", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let field = inset(mut v)
+                v.row("name", ui.Box { w: .Fixed(180.0), style: field }) { mut v => entry(mut v, "name", "Or your own: its name", s.skill_name) { move text => .SkillName(move text) } }
+                v.row("about", ui.Box { w: .Fill, style: field }) { mut v => entry(mut v, "about", "When an agent should use it", s.skill_about) { move text => .SkillAbout(move text) } }
+                button(mut v, "write", "", "Write in your editor", .Secondary, .WriteSkill("", s.skill_name.clone(), s.skill_about.clone()))
+            }
+        }
+        draft_bar(s, mut v)
+        if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+        if !s.offer.problem.is_empty() { banner(mut v, "wrong", "info.circle", AMBER, s.offer.problem, "", .Refresh) }
+        if !s.offer.skills.is_empty() { offer_card(s, mut v) }
+        if s.skills.is_empty() && s.offer.skills.is_empty() {
+            v.text_box("none", "No skills yet. A skill tells an agent how you want one kind of work done, such as a review or a release. Every agent CLI can use it, on every machine.", .Fill, .Hug, quiet)
+        }
+        for k in s.skills {
+            let card = framed(mut v, 12.0)
+            v.col("skill-${k.name}", ui.Box { style: card, gap: 8.0 }) { mut v =>
+                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        let title = strong(mut v)
+                        let small = meta(mut v)
+                        v.text("name", k.name, title)
+                        para(mut v, "about", short_label(k.about, 240), quiet)
+                        para(mut v, "from", "${origin(k)}. For ${users_of(s, k)}.", small)
+                    }
+                    button(mut v, "read", "", if s.skill_open == k.name { "Close" } else { "Read" }, .Secondary, .OpenSkill(k.name.clone()))
+                }
+                v.row("tools", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                    pill(mut v, "Chosen agents", !k.everyone, .ShareSkill(k.name.clone(), false))
+                    pill(mut v, "Every agent", k.everyone, .ShareSkill(k.name.clone(), true))
+                    push(mut v)
+                    if k.source.is_empty() { button(mut v, "edit", "", "Edit in your editor", .Quiet, .WriteSkill(k.name.clone(), k.name.clone(), k.about.clone())) }
+                    else { button(mut v, "update", "", "Look for a newer version", .Quiet, .LookUp(k.source.clone())) }
+                    button(mut v, "drop", "", "Remove", .Quiet, .DropSkill(k.name.clone()))
+                }
+                if s.skill_open == k.name { prose(mut v, "text", s.skill_text, text_room(mut v, 780.0, 30.0)) }
+            }
+        }
+    }
+}
+
+priv fn offer_card(s: State, mut v: ui.View<Msg>) {
+    let o = s.offer
+    let card = framed(mut v, 12.0)
+    v.col("offer", ui.Box { style: card, gap: 8.0 }) { mut v =>
+        let title = strong(mut v)
+        let quiet = muted(mut v)
+        let small = meta(mut v)
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", "Read these before you add them. An agent will do what they say.", .Fill, .Hug, title)
+            button(mut v, "no", "", "Dismiss", .Quiet, .DropOffer)
+            button(mut v, "yes", "", if o.skills.len() == 1 { "Add skill" } else { "Add ${o.skills.len()} skills" }, .Primary, .TakeSkills)
+        }
+        para(mut v, "source", "${o.source}${if o.rev.is_empty() { "" } else { ", commit ${o.rev}" }}${if o.license.is_empty() { "" } else { ", license ${o.license}" }}", small)
+        for k in o.skills {
+            v.col("new-${k.name}", ui.Box { gap: 6.0 }) { mut v =>
+                rule(mut v, "rule")
+                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let names: Vec<str> = []
+                    for f in k.files { names.push(f.path.clone()) }
+                    v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.text("name", k.name, title)
+                        para(mut v, "about", k.about, quiet)
+                        para(mut v, "files", "${offer_words(s.skills, k)}. Files: ${short_label(std.text.join(names, ", "), 400)}", small)
+                    }
+                    button(mut v, "read", "", if s.skill_open == "new ${k.name}" { "Close" } else { "Read files" }, .Secondary, .OpenSkill("new ${k.name}"))
+                }
+                if s.skill_open == "new ${k.name}" { for n in 0..k.files.len() { v.text("file$n", k.files[n].path, small); prose(mut v, "text$n", if k.files[n].path.ends_with(".md") { k.files[n].text.clone() } else { "```\n${k.files[n].text}\n```" }, text_room(mut v, 780.0, 30.0)) } }
+            }
+        }
+        if !o.left.is_empty() { para(mut v, "left", "Left out: ${std.text.join(o.left, "; ")}", small) }
+    }
+}
+
+test "a GitHub address leads to a folder" {
+    let a = github_spot("https://github.com/you/tools.git") ?? Source { repo: "", at: "", path: "" }
+    assert a.repo == "you/tools" && a.at == "HEAD" && a.path.is_empty()
+    let b = github_spot(" https://github.com/you/tools/blob/main/skills/lint/SKILL.md ") ?? Source { repo: "", at: "", path: "" }
+    assert b.at == "main" && b.path == "skills/lint"
+    for bad in ["https://gitlab.com/a/b", "https://github.com/you", "https://github.com/you/tools/issues/4", "https://github.com/you/tools/tree/main/../..", "http://github.com/a/b"] { assert github_spot(bad).is_none() }
+}
+
+test "skills are read from a folder, added as shown, and reach the agents that have them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        for d in ["/board", "/s/lint/scripts", "/s/empty"] { std.sys.Fs.make_dir_all(d) ?? fail bsqlite.Error.Io }
+        for (path, text) in [("/s/lint/SKILL.md", "---\nname: Lint\ndescription: >\n  Use when code\n  changed\n---\nRun scripts/go.sh"), ("/s/lint/scripts/go.sh", "echo hi"), ("/s/empty/SKILL.md", "No header"), ("/s/README.md", "Not part of a skill")] { assert save_projects(path, text) }
+        let o = look_up("/board", "/s/")
+        assert o.problem.is_empty() && o.source == "/s" && o.skills.len() == 1 && o.left.len() == 1 && o.left[0].starts_with("empty:")
+        assert o.skills[0].name == "lint" && o.skills[0].about == "Use when code changed" && o.skills[0].files.len() == 2
+        assert !look_up("/board", "/nowhere").problem.is_empty() && !look_up("/board", "https://example.com/x").problem.is_empty()
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        assert take_skills(mut db, o)? == "Added lint." && save_skill(mut db, "Lint", "Mine", "x")?.starts_with("The skill lint comes from /s") && save_skill(mut db, "My release", "For releases", "Tag it")?.is_empty()
+        let m = Member { name: "Reviewer", skills: ["lint"] }
+        assert save_member(mut db, [], m)?.is_empty()
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert s.team[0].skills.len() == 1 && s.skills.len() == 2 && skills_for(mut db, s, "")?.0.is_empty()
+        let (told, files) = skills_for(mut db, s, "Reviewer")?
+        assert told.contains("- lint ($SHELF/skills/lint/SKILL.md): Use when code changed") && !told.contains("my-release") && files.len() == 2 && files.any(|f| f.path == "skills/lint/scripts/go.sh")
+        assert share_skill(mut db, "my-release", true)?
+        let _ = sync(mut db, mut s)?
+        assert skills_for(mut db, s, "")?.0.contains("my-release") && users_of(s, s.skills[0]) == "Reviewer"
+        // A newer version without the skill removes it.
+        o.skills[0].name = "lint-all"
+        assert take_skills(mut db, o)? == "Added lint-all. Removed lint, which is no longer there."
+    }
+}

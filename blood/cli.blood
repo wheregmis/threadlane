@@ -36,9 +36,19 @@ const HELP: str = "Threadlane
   threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
   threadlane routine run | pause | resume | remove R-1
   threadlane notes                           List what every agent in this folder is told
-  threadlane notes add TEXT | remove N | restore N
+  threadlane notes add TEXT [--all]          Tell every agent something here, or with --all in every project
+  threadlane notes write NAME FILE | LINK [--all]   Keep a longer page, or a link
+  threadlane notes show N | revert N VERSION Read a page and its earlier versions, or go back to one
+  threadlane notes keep N | remove N | restore N   Accept a suggested rule, or remove a note and bring it back
+  threadlane notes nightly AGENT | off       Let an agent tidy the notes every night and suggest rules
+  threadlane skills                          List your skills and who has them
+  threadlane skills look FOLDER | LINK       Read skills in a folder, or one on GitHub, before you add them
+  threadlane skills add                      Add the skills you just looked at
+  threadlane skills update NAME              Look for a newer version
+  threadlane skills write NAME WHEN FILE     Keep your own, and say when to use it
+  threadlane skills everyone | chosen | remove NAME   Give it to every agent or only chosen ones, or remove it
   threadlane team                            List agents with a role
-  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust] [--at-once N]
+  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust] [--at-once N] [--skills A,B]
                                              Add one, or change it. The backup takes over at a usage limit.
                                              The mode can only ask more than the project's approvals do
   threadlane team remove NAME
@@ -138,7 +148,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["search", "project", "tidy", "clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -168,13 +178,16 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let verb = args[0].clone()
     let node = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "chat" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
-    let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" || verb == "chat" { flag(mut args, "--model") } else { "" }
+    let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" || verb == "chat" || verb == "notes" { flag(mut args, "--model") } else { "" }
     let base = if verb == "add" { flag(mut args, "--base") } else { "" }
     if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
     let most = if verb == "team" { flag(mut args, "--at-once") } else { "" }
     let limit = if verb == "team" { flag(mut args, "--mode") } else { "" }
+    let skills = if verb == "team" { flag(mut args, "--skills") } else { "" }
+    let all = verb == "notes" && args[args.len() - 1] == "--all"
+    if all { let _ = args.pop() ?? "" }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
     let later = verb == "approve" && args[args.len() - 1] == "--later"
     if always || later { let _ = args.pop() ?? "" }
@@ -326,29 +339,94 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             for m in 0..MODES.len() { if MODES[m] == limit { mode = m } }
             if mode == MODES.len() { return problem(usage) }
         }
-        let wrong = save_member(mut db, s.team, Member { mode, most: at_once, name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
+        let given = old.skills.clone()
+        if !skills.is_empty() {
+            given = []
+            if skills != "none" { for name in skills.split(",") { let k = find_skill(s.skills, name) ?? return problem("There is no skill $name."); given.push(k.name.clone()) } }
+        }
+        let wrong = save_member(mut db, s.team, Member { mode, most: at_once, skills: given, name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
         if !wrong.is_empty() { return problem(wrong) }
         say("Saved ${args[2]}.")
         return 0u8
     }
     if verb == "notes" {
-        if n == 2 || n > 3 { return problem(usage) }
         if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
         let project = s.projects[s.project].id
-        if n == 3 {
-            let id = std.json.decode<u64>(args[2]) ?? 0
-            let done = match args[1] {
-                "add" => add_note(mut db, project, 0, args[2])?
-                "remove" => keep_note(mut db, project, id, false)?
-                "restore" => keep_note(mut db, project, id, true)?
-                _ => return problem(usage)
+        let place = if all { 0 } else { project }
+        if n >= 3 && args[1] == "add" {
+            if n != 3 || !add_note(mut db, place, 0, args[2], NOTE_SHOWN)? { return problem("That note is empty or already there.") }
+        } else if n == 4 && args[1] == "write" {
+            let text = if args[3].starts_with("https://") { args[3].clone() } else { std.sys.Fs.read_text(std.path.resolve(args[3]) ?? args[3].clone()) ?? return problem("Cannot read ${args[3]}.") }
+            let wrong = save_page(mut db, place, 0, Page { name: args[2].clone(), text })?
+            if !wrong.is_empty() { return problem(wrong) }
+        } else if n == 2 && args[1] == "off" {
+            let _ = set_dream(mut db, s, Routine { project, rule: "", agent: "", node: "" }, false)?
+            say("The notes are no longer tidied every night.")
+            return 0u8
+        } else if n == 3 && args[1] == "nightly" {
+            let who = cast(s.team, args[2], model) ?? return problem("There is no agent ${args[2]}.")
+            let wrong = set_dream(mut db, s, Routine { project, rule: "", agent: who.agent.clone(), role: who.role.clone(), model: who.model.clone(), node: "Local" }, true)?
+            if !wrong.is_empty() { return problem(wrong) }
+            say("${args[2]} tidies the notes, $DREAM_RULE. See threadlane routines to change the time.")
+            return if ensure_hub(s.home) { 0u8 } else { problem("Saved, but the hub could not start.") }
+        } else if n >= 3 {
+            let note = find_note(s, std.json.decode<u64>(args[2]) ?? 0) ?? return problem("There is no note ${args[2]}.")
+            if note.project != 0 && note.project != project { return problem("Note ${args[2]} is in another project.") }
+            if n == 3 && args[1] == "show" {
+                say(page_text(mut db, note.id)?)
+                for v in versions(mut db, note.id)? { say("\nVersion ${v.id}, until ${v.when}: ${headline(v.text, 100)}") }
+                return 0u8
             }
-            if !done { return problem(if args[1] == "add" { "That note is empty or already there." } else { "There is no such note ${args[2]}." }) }
-        }
+            if n == 4 && args[1] == "revert" {
+                let wrong = revert_page(mut db, note, std.json.decode<u64>(args[3]) ?? 0)?
+                if !wrong.is_empty() { return problem(wrong) }
+            } else if n != 3 || (args[1] != "remove" && args[1] != "restore" && args[1] != "keep") { return problem(usage) }
+            else if !keep_note(mut db, note.project, note.id, args[1] != "remove")? { return problem("Nothing to change for note ${args[2]}.") }
+        } else if n != 1 { return problem(usage) }
         let _ = sync(mut db, mut s)?
         let any = false
-        for x in s.notes { if x.project == project && !x.removed { any = true; say("${x.id}  ${note_source(x)}  ${x.text}") } }
+        for x in s.notes {
+            if (x.project != project && x.project != 0) || x.removed { continue }
+            any = true
+            say("${x.id}  ${if x.offered { "Suggested" } else { note_source(x) }}${if x.project == 0 { ", every project" } else { "" }}  ${if x.name.is_empty() { x.text.clone() } else { "${x.name}: ${headline(x.text, 100)}" }}")
+        }
         if !any { say("No notes.") }
+        return 0u8
+    }
+    if verb == "skills" {
+        if n == 1 {
+            for k in s.skills { say("${k.name}  for ${users_of(s, k)}  ${headline(k.about, 100)}${if k.source.is_empty() { "" } else { "\n    ${k.source} ${short_rev(k.rev)}" }}") }
+            if s.skills.is_empty() { say("No skills yet.") }
+            return 0u8
+        }
+        if n == 3 && (args[1] == "look" || args[1] == "update") {
+            let from = if args[1] == "look" { args[2].clone() } else { (find_skill(s.skills, args[2]) ?? return problem("There is no skill ${args[2]}.")).source }
+            if from.is_empty() { return problem("You wrote ${args[2]} yourself. Change it with threadlane skills write.") }
+            if !from.contains("://") && !from.starts_with("/") && !from.starts_with("~") { from = std.path.normalize("$cwd/$from") }
+            let o = look_up(s.home, from)
+            if !save_projects("${s.home}/skill-offer.json", std.json.encode(o)) { return problem("Cannot write to ${s.home}.") }
+            if !o.problem.is_empty() { return problem(o.problem) }
+            say("${o.source}${if o.rev.is_empty() { "" } else { "\nCommit ${o.rev}" }}${if o.license.is_empty() { "" } else { ", license ${o.license}" }}")
+            for k in o.skills {
+                say("\n${k.name}  ${offer_words(s.skills, k)}\n${k.about}")
+                for f in k.files { say("\n--- ${k.name}/${f.path}\n${f.text}") }
+            }
+            for x in o.left { say("Left out: $x") }
+            say("\nAn agent will do what these say. To add exactly these files, run threadlane skills add.")
+            return 0u8
+        }
+        if n == 2 && args[1] == "add" { say(take_skills(mut db, stored_offer(s.home))?); return 0u8 }
+        if n == 5 && args[1] == "write" {
+            let text = std.sys.Fs.read_text(std.path.resolve(args[4]) ?? args[4].clone()) ?? return problem("Cannot read ${args[4]}.")
+            let wrong = save_skill(mut db, args[2], args[3], text)?
+            if !wrong.is_empty() { return problem(wrong) }
+            say("Saved ${args[2]}.")
+            return 0u8
+        }
+        if n != 3 { return problem(usage) }
+        let k = find_skill(s.skills, args[2]) ?? return problem("There is no skill ${args[2]}.")
+        let done = match args[1] { "remove" => drop_skill(mut db, k.name)?, "everyone" => share_skill(mut db, k.name, true)?, "chosen" => share_skill(mut db, k.name, false)?, _ => return problem(usage) }
+        say(if done { "Done." } else { "Nothing changed." })
         return 0u8
     }
     if verb == "approvals" {

@@ -27,7 +27,7 @@ fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { s
         // branch, and the project its folder, until the copies are cleaned up.
         for sql in ["DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))", "DELETE FROM pulls WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
             "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '', rev = $RUN_REV WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
-            "UPDATE tasks SET title = '', gone = $DELETED, rev = $TASK_REV WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?"
+            "UPDATE tasks SET title = '', gone = $DELETED, rev = $TASK_REV WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM note_log WHERE note IN (SELECT id FROM notes WHERE project = ?)", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?"
             "UPDATE projects SET name = '', draft = '', task_draft = '', messages = '[]', decision = '' WHERE id = ?"] { let _ = run_sql(mut tx, sql, [num(id)])? }
         let _ = run_sql(mut tx, "DELETE FROM options WHERE name = ?", [txt("machine:$id")])?
         true

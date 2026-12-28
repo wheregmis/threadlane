@@ -232,7 +232,17 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 for m in s.team { if installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
-            if r.session.is_empty() && !r.publish { prompt = "$prompt${notes_text(s, p.id)}" }
+            let night = !r.publish && is_dream(s, p.ids[r.task])
+            if night { prompt = dream_prompt(mut db, s, p, p.ids[r.task])? }
+            if !night && r.session.is_empty() && !r.publish { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
+            let shelf: Vec<Paper> = if r.publish { [] } else { pages_for(mut db, p.id)? }
+            if !r.publish {
+                let (told, files) = skills_for(mut db, s, r.role)?
+                if r.session.is_empty() { prompt = "$prompt$told" }
+                for f in files { shelf.push(f.clone()) }
+            }
+            // Each run has a folder of its own, so the place that the session knows is gone.
+            if !r.session.is_empty() && !shelf.is_empty() { prompt = "$prompt\n\n---\nThe files with notes and skills are under $SHELF/ now." }
             if r.session.is_empty() && !r.publish && !p.leads.contains(r.task) {
                 let chat = p.turns.contains(r.task)
                 let board = if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
@@ -248,7 +258,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.ids[r.task], r.prompt)}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
-            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone(), hours: hours_of(s) }
+            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }
@@ -490,7 +500,7 @@ fn discard(dir: str) needs { std.sys.Fs } {
     if !name.starts_with(".job-") { return }
     let entries = std.sys.Fs.list(dir) ?? return
     for entry in entries {
-        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" { return }
+        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "shelf" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
 }

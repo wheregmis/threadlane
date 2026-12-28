@@ -213,8 +213,55 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .FixPull(task) => fix_pull(mut db, mut s, task)?
         .SkipNews(task) => { if pull_of(s, task) is .Some(p) { settle_news(mut db, p)? } }
-        .AddNote => { if add_note(mut db, s.projects[i].id, 0, s.note)? { s.note = "" } }
-        .KeepNote(id, kept) => { let _ = keep_note(mut db, s.projects[i].id, id, kept)? }
+        .AddNote => {
+            let project = if s.note_all { 0 } else { s.projects[i].id }
+            if !s.note_name.trim().is_empty() { s.notice = save_page(mut db, project, 0, Page { name: s.note_name.clone(), text: s.note.clone() })? }
+            else if !add_note(mut db, project, 0, s.note, NOTE_SHOWN)? { return }
+            if s.notice.is_empty() { s.note = ""; s.note_name = "" }
+        }
+        .KeepNote(id, kept) => { if find_note(s, id) is .Some(n) { let _ = keep_note(mut db, n.project, id, kept)? } }
+        .OpenNote(id) => {
+            s.note_open = if s.note_open == id { 0 } else { id }
+            s.note_full = page_text(mut db, s.note_open)?
+            s.note_past = versions(mut db, s.note_open)?
+        }
+        .RevertPage(id, version) => {
+            if find_note(s, id) is .Some(n) { s.notice = revert_page(mut db, n, version)? }
+            s.note_full = page_text(mut db, id)?
+            s.note_past = versions(mut db, id)?
+        }
+        .EditPage(id) => { if find_note(s, id) is .Some(n) { start_draft(mut s, Draft { name: n.name.clone(), project: n.project }, page_text(mut db, id)?) } }
+        .WritePage => start_draft(mut s, Draft { name: s.note_name.trim(), project: if s.note_all { 0 } else { s.projects[i].id } }, "")
+        .SaveDraft => {
+            save_draft(mut db, mut s)?
+            if s.notice.is_empty() { s.note_name = ""; s.note_open = 0; s.skill_name = ""; s.skill_about = "" }
+        }
+        .DropDraft => drop_draft(mut s)
+        .Dream(on) => {
+            if !model_ready(mut s) { return }
+            s.notice = set_dream(mut db, s, Routine { project: s.projects[i].id, rule: "", agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, on)?
+        }
+        .LookUp(from) => {
+            if from.trim().is_empty() || s.offer.busy { return }
+            s.offer = Offer { busy: true, source: from.trim() }
+            if !save_projects("${s.home}/skill-offer.json", std.json.encode(s.offer)) || !own_process("--skills", from) { s.offer = Offer { problem: "Could not start reading it." } }
+        }
+        .DropOffer => s.offer = Offer {}
+        .TakeSkills => {
+            s.notice = take_skills(mut db, s.offer)?
+            s.offer = Offer {}
+            s.skill_from = ""
+        }
+        .OpenSkill(name) => {
+            s.skill_open = if s.skill_open == name { "" } else { name.clone() }
+            s.skill_text = main_file(skill_files(mut db, s.skill_open)?)
+        }
+        .ShareSkill(name, all) => { let _ = share_skill(mut db, name, all)? }
+        .WriteSkill(old, name, about) => {
+            if !valid_label(name.trim().lower().replace(" ", "-")) || about.trim().is_empty() { s.notice = "Give the skill a name of letters, digits and dashes, and say when to use it."; return }
+            start_draft(mut s, Draft { name: name.trim(), about: about.trim(), skill: true }, main_file(skill_files(mut db, old)?))
+        }
+        .DropSkill(name) => { let _ = drop_skill(mut db, name)? }
         .Login => {
             s.notice = set_login(s.home, !s.login)
             s.login = at_login()
@@ -312,7 +359,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
             // The effort choice needs the list before anything is opened.
             if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
             let _ = sync(mut db, mut s)?
@@ -466,6 +513,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 if state.page == 4 { update_machines(mut state) }
                 state.copies = stored_copies(state.home)
                 if state.page == SETTINGS { show_clis(mut state) }
+                if state.offer.busy { state.offer = stored_offer(state.home) }
                 if state.upgrading {
                     let found = stored_update(state.home)
                     if found.checked { state.upgrade = move found; state.upgrading = false }

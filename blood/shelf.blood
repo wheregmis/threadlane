@@ -1,0 +1,61 @@
+namespace threadlane
+
+// Files that an agent may read beside the project: long notes and skills. They travel with the run, so a machine keeps
+// nothing of its own and every agent gets the same text.
+
+@derive(std.Json) struct Paper { path: str, text: str }
+
+// Stands in a prompt for the folder, which only the worker knows.
+const SHELF: str = "threadlane-shelf:"
+// The ticket is sent again while a remote run goes on, so it has to stay small.
+// shortcut: 1 MiB for one run, send the files once if skills get larger than that.
+const SHELF_LIMIT: u64 = 1048576
+
+/// A path that stays inside the folder it is written to.
+fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 300 || path.contains("\\") || path.contains("\n") || path.contains("\0") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// A file name for a title. The number keeps two titles apart.
+fn page_file(name: str, id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name.lower()) {
+        if b >= 48 && b <= 57 || b >= 97 && b <= 122 { out.push_byte(b) } else if out.len() > 0 && out.byte(out.len() - 1) != 45 { out.push_byte(45) }
+    }
+    if out.len() > 0 && out.byte(out.len() - 1) != 45 { out.push_byte(45) }
+    "${out.to_str() ?? ""}$id.md"
+}
+
+/// Write the files into the job folder, where the agent can read but not change them. Returns whether that worked.
+fn lay_out(dir: str, mut t: Ticket) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if t.shelf.is_empty() { return true }
+    for p in t.shelf {
+        let file = "$dir/shelf/${p.path}"
+        if !safe_path(p.path) { return false }
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? return false
+        if !save_projects(file, p.text) { return false }
+    }
+    t.prompt = t.prompt.replace(SHELF, "${real_path(dir)}/shelf")
+    true
+}
+
+/// Whether Claude only looks at a file on the shelf, which needs no answer from the person.
+fn on_shelf(tool: str, path: str, dir: str) -> bool {
+    (tool == "Read" || tool == "Grep" || tool == "Glob") && path.starts_with("$dir/shelf/") && safe_path(path[dir.len() + 1..path.len()])
+}
+
+test "files stay on the shelf" {
+    for good in ["notes/a.md", "skills/lint/SKILL.md"] { assert safe_path(good) }
+    for bad in ["", "/etc/passwd", "../a", "a/../../b", "a//b", "a/./b", "a\\b"] { assert !safe_path(bad) }
+    assert page_file("Release steps (v2)!", 7) == "release-steps-v2-7.md" && page_file("日本", 3) == "3.md"
+    assert on_shelf("Read", "/j/shelf/notes/a.md", "/j") && !on_shelf("Read", "/j/shelf/../ticket", "/j") && !on_shelf("Bash", "/j/shelf/a", "/j") && !on_shelf("Read", "/j/ticket", "/j") && !on_shelf("Read", "", "/j")
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/j") ?? { assert false }
+        let t = Ticket { node: "mac", agent: 1, prompt: "Read $SHELF/notes/a.md", shelf: [Paper { path: "notes/a.md", text: "Steps" }] }
+        assert lay_out("/j", mut t) && t.prompt == "Read /j/shelf/notes/a.md" && (std.sys.Fs.read_text("/j/shelf/notes/a.md") ?? "") == "Steps"
+        t.shelf = [Paper { path: "../a.md", text: "Steps" }]
+        assert !lay_out("/j", mut t)
+    }
+}

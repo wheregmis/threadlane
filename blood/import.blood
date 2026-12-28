@@ -3,7 +3,7 @@ namespace threadlane
 // Brings a project over from the Rust app. That app may be running, so its files are only read:
 // everything below works on a private copy that is deleted afterwards.
 
-/// Where notes from the Rust app are kept. Agents may read this folder, see `opencode_config` and `hook_settings`.
+/// Where notes from the Rust app are kept. Agents may read this folder, see `work`.
 fn memory_dir() -> str needs { std.sys.Env } { "${base_dir()}/memory" }
 
 fn old_spaces() -> str needs { std.sys.Env } { "${std.os.env("HOME") ?? ""}/.config/threadlane/spaces" }

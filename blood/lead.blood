@@ -25,6 +25,9 @@ const PLAN_LIMIT: u64 = 12
     // Notes for the project to add, and the numbers of ones to retire.
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
+    // Longer notes, and rules that only a nightly tidying offers the person.
+    @std.Json(omit_empty) pages: Vec<Page> = []
+    @std.Json(omit_empty) suggest: Vec<str> = []
     @std.Json(omit_empty) github: Vec<Deed> = []
     // The agent has more to do once its GitHub requests are done.
     resume: bool = false
@@ -140,6 +143,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
+            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].ids.len() && is_dream(s, s.projects[i].ids[r.task]) { only_notes(mut a) }
             note_down(mut db, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }

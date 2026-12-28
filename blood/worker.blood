@@ -23,10 +23,12 @@ namespace threadlane
     @std.Json(omit_empty) titles: Vec<str> = []
     // How long the agent may take.
     hours: u64 = 2
+    // Long notes and skills. The prompt says where they are.
+    @std.Json(omit_empty) shelf: Vec<Paper> = []
 }
 
 /// A ticket with a worktree may edit it. Every other run only reads.
-fn turn(t: Ticket, settings: str, cwd: str, memory: str = "/nowhere") -> std.sys.Command {
+fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = []) -> std.sys.Command {
     let edit = !t.tree.is_empty()
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
@@ -35,7 +37,7 @@ fn turn(t: Ticket, settings: str, cwd: str, memory: str = "/nowhere") -> std.sys
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
         1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
-        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, memory)}",
+        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, open)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
     }
@@ -66,9 +68,11 @@ fn turn(t: Ticket, settings: str, cwd: str, memory: str = "/nowhere") -> std.sys
     move cmd
 }
 
-fn opencode_config(edit: bool, memory: str) -> str {
-    // Notes from the Rust app are outside the project, see import.blood.
-    let outside = "\"external_directory\":{\"*\":\"deny\",${std.json.encode("$memory/*")}:\"allow\"}"
+/// `open` has folders outside the project that the agent may read, such as notes from the Rust app and its shelf.
+fn opencode_config(edit: bool, open: Vec<str>) -> str {
+    let outside = "\"external_directory\":{\"*\":\"deny\""
+    for path in open { outside.push(",${std.json.encode("$path/*")}:\"allow\"") }
+    outside.push("}")
     if !edit { return "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"deny\",\"read\":\"allow\",\"grep\":\"allow\",\"glob\":\"allow\",\"list\":\"allow\",$outside}}}}" }
     let shell = denied("\"", "*\":\"deny\"")
     "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"allow\",$outside,\"bash\":{\"*\":\"allow\",$shell}}}}}"
@@ -159,6 +163,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
+    for p in t.shelf { if !safe_path(p.path) { return .None } }
     .Some(move t)
 }
 
@@ -215,11 +220,14 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             note = "Not a Git checkout, so the agent ran read-only.\n"
         }
     }
+    if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
+    let open: Vec<str> = [memory_dir()]
+    if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
     let settings = if t.agent == 1 && t.review {
         let exe = own_path()
-        hook_settings(exe, dir, !root.is_empty(), memory_dir())
+        hook_settings(exe, dir, !root.is_empty(), open)
     } else { "" }
-    let cmd = turn(t, settings, place, memory_dir())
+    let cmd = turn(t, settings, place, open)
     if t.agent == 1 || t.agent == 2 {
         let problem = guard_problem()
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }

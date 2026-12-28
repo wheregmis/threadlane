@@ -48,7 +48,8 @@ fn claude_hook(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     if value(event, "hook_event_name") != "PreToolUse" { return 2u8 }
     let tool = value(event, "tool_name")
     let input = event.field("tool_input") ?? event
-    let said = ask(dir, tool_question(tool, input, data), 3600, if std.sys.Fs.exists("$dir/asks") ?? false { "$dir/asks" } else { "" })
+    let spot = value(input, if tool == "Read" { "file_path" } else { "path" })
+    let said = if on_shelf(tool, spot, std.sys.Fs.resolve(dir) ?? dir.clone()) { "allow" } else { ask(dir, tool_question(tool, input, data), 3600, if std.sys.Fs.exists("$dir/asks") ?? false { "$dir/asks" } else { "" }) }
     let decision = if said == "allow" { "allow" } else { "deny" }
     let why = refusal(said)
     let reason = if why.is_empty() { "" } else { ",\"permissionDecisionReason\":${std.json.encode("The person declined this: $why")}" }
@@ -61,10 +62,12 @@ fn quoted(value: str) -> str {
     "'$safe'"
 }
 
-fn hook_settings(exe: str, dir: str, edit: bool, memory: str = "/nowhere") -> str {
+fn hook_settings(exe: str, dir: str, edit: bool, open: Vec<str> = []) -> str {
     let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
     // Without a terminal, acceptEdits alone refuses every edit. This allows them in the copy and nowhere else.
-    // Notes from the Rust app are outside the copy, see import.blood.
-    let edits = if edit { "\"permissions\":{\"allow\":[\"Edit(./**)\",${std.json.encode("Read(/$memory/**)")}]}," } else { "" }
+    // Notes and skills are outside the copy.
+    let reads = ""
+    for path in open { reads.push(",${std.json.encode("Read(/$path/**)")}") }
+    let edits = if edit { "\"permissions\":{\"allow\":[\"Edit(./**)\"$reads]}," } else { "" }
     "{$edits\"hooks\":{\"PreToolUse\":[{\"matcher\":\"${if edit { "Bash" } else { ".*" }}\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
 }

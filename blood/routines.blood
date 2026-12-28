@@ -23,6 +23,8 @@ namespace threadlane
     @std.Json(omit_empty) github: str = ""
     @std.Json(omit_empty) model: str = ""
     @std.Json(omit_empty) role: str = ""
+    // It tidies the notes, see dreams.blood.
+    dream: bool = false
 }
 
 /// Either a fixed interval, or a time on some days of the week or one day of the month.
@@ -158,8 +160,8 @@ fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { s
     let .Ok(due) = first else { return problem_of(first) }
     db.transaction_immediate { mut tx =>
         let task = add_task(mut tx, r.project, text.trim(), GOAL, [])?
-        let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next, model, role) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [num(r.project), num(task), txt(tidy_rule(r.rule)), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(r.model), txt(r.role)])?
+        let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next, model, role, dream) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [num(r.project), num(task), txt(tidy_rule(r.rule)), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(r.model), txt(r.role), num(if r.dream { 1 } else { 0 })])?
     }?
     ""
 }
@@ -234,7 +236,7 @@ fn fire_routines(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys
         }
         let look = survey(s, r)
         // Nothing changed since a run that ended well. Asking an agent would only cost tokens.
-        let idle = !r.now && look.calm && !look.mark.is_empty() && look.mark == r.seen && now - r.ran.to_i64() < IDLE_LIMIT
+        let idle = !r.now && look.calm && !look.mark.is_empty() && look.mark == r.seen && (r.dream || now - r.ran.to_i64() < IDLE_LIMIT)
         db.transaction_immediate { mut tx =>
             if run_sql(mut tx, "UPDATE routines SET due = ?, next = ?, now = 0, idle = ? WHERE id = ? AND due = ? AND now = ? AND (paused = 0 OR now = 1)",
                 [num(due.to_u64()), txt(day_label(due)), txt(if idle { day_label(now) } else { "" }), num(r.id), num(r.due), num(if r.now { 1 } else { 0 })])? == 1 && !idle {
@@ -267,6 +269,11 @@ priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Process } {
     for p in s.projects {
         let .Some(own) = spot(p, r.task) else { continue }
         let look = Look {}
+        if r.dream {
+            look.mark = dream_mark(s, p, r.task)
+            for run in p.runs { if run.task == own { look.calm = run.status == "Done" } }
+            return move look
+        }
         let parts: Vec<str> = [p.tasks[own].clone(), r.agent.clone(), r.role.clone(), r.model.clone()]
         for k in 0..p.tasks.len() { if k != own { parts.push("${p.ids[k]} ${away(p, k)} ${p.tasks[k]}") } }
         for run in p.runs {
@@ -321,12 +328,12 @@ fn find_routine(s: State, id: u64) -> Option<Routine> {
 }
 
 fn load_routines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT id, project, task, rule, agent, node, due, next, paused, model, role, now, seen, ran, idle, github FROM routines ORDER BY id")?
+    let rows = db.query("SELECT id, project, task, rule, agent, node, due, next, paused, model, role, now, seen, ran, idle, github, dream FROM routines ORDER BY id")?
     let found: Vec<Routine> = []
     for i in 0..rows.len() {
         found.push(Routine { id: num_at(rows, i, 0), project: num_at(rows, i, 1), task: num_at(rows, i, 2), rule: text_at(rows, i, 3),
             agent: text_at(rows, i, 4), node: text_at(rows, i, 5), due: num_at(rows, i, 6), next: text_at(rows, i, 7), paused: num_at(rows, i, 8) == 1, model: text_at(rows, i, 9), role: text_at(rows, i, 10),
-            now: num_at(rows, i, 11) == 1, seen: text_at(rows, i, 12), ran: num_at(rows, i, 13), idle: text_at(rows, i, 14), github: text_at(rows, i, 15) })
+            now: num_at(rows, i, 11) == 1, seen: text_at(rows, i, 12), ran: num_at(rows, i, 13), idle: text_at(rows, i, 14), github: text_at(rows, i, 15), dream: num_at(rows, i, 16) == 1 })
     }
     if std.json.encode(found) == std.json.encode(s.routines) { return false }
     s.routines = move found

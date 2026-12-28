@@ -11,6 +11,8 @@ namespace threadlane
     mode: u64 = 2
     // Runs it has at once, or 0 for no limit of its own.
     most: u64 = 0
+    // Names of the skills it has, besides those for everyone.
+    @std.Json(omit_empty) skills: Vec<str> = []
 }
 
 const STARTERS: [(str, str); 8] = [
@@ -69,8 +71,8 @@ fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str ne
     let wrong = model_problem(agent_index(m.agent), m.model)
     if !wrong.is_empty() { return wrong }
     let old = find_member(team, name) ?? Member { name: name.clone() }
-    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode, most) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode, most = excluded.most",
-        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup), num(m.mode), num(m.most)])?
+    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup, mode, most, skills) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup, mode = excluded.mode, most = excluded.most, skills = excluded.skills",
+        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup), num(m.mode), num(m.most), txt(std.json.encode(m.skills))])?
     ""
 }
 
@@ -79,9 +81,9 @@ fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs }
 }
 
 fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup, mode, most FROM team ORDER BY name", [])?
+    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup, mode, most, skills FROM team ORDER BY name", [])?
     let found: Vec<Member> = []
-    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4), mode: num_at(rows, i, 5), most: num_at(rows, i, 6) }) }
+    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4), mode: num_at(rows, i, 5), most: num_at(rows, i, 6), skills: std.json.decode<Vec<str>>(text_at(rows, i, 7)) ?? [] }) }
     move found
 }
 
@@ -110,6 +112,11 @@ fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 }
 
 fn team_page(s: State, mut v: ui.View<Msg>) {
+    v.row("part", ui.Box { gap: 2.0 }) { mut v =>
+        pill(mut v, "Agents", !s.skills_shown, .Skills(false))
+        pill(mut v, "Skills", s.skills_shown, .Skills(true))
+    }
+    if s.skills_shown { skills_page(s, mut v); return }
     let box = framed(mut v, 12.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
         entry(mut v, "name", "Name, such as Reviewer", s.member.name) { move text => .MemberName(move text) }
@@ -138,6 +145,15 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
             v.text("label", "Runs at once:", quiet)
             for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, s.member.most == n, .MemberMost(n)) }
         }
+        let at = 0u64
+        while at < s.skills.len() {
+            v.row("skills$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                let quiet = meta(mut v)
+                if at == 0 { v.text("label", "Skills:", quiet) }
+                for n in at..s.skills.len() { if n < at + 4 { pill(mut v, short_label(s.skills[n].name, 24), s.skills[n].everyone || s.member.skills.contains(s.skills[n].name), .MemberSkill(s.skills[n].name.clone())) } }
+            }
+            at += 4
+        }
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     if s.team.is_empty() {
@@ -156,7 +172,7 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
                     let plain = muted(mut v)
                     v.text("name", m.name, title)
                     if !m.about.is_empty() { para(mut v, "about", short_label(m.about, 240), plain) }
-                    v.text("runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}", quiet)
+                    v.text("runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}${if m.skills.is_empty() { "" } else { ", skills: ${std.text.join(m.skills, ", ")}" }}", quiet)
                 }
                 button(mut v, "edit", "", "Edit", .Secondary, .EditMember(m.name.clone()))
                 button(mut v, "drop", "", "Remove", .Quiet, .DropMember(m.name.clone()))
