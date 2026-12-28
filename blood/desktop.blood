@@ -210,6 +210,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if s.view.notice.is_empty() { let _ = own_process("--clis", "") }
         }
         .SaveProject => {
+            // The field starts with the folder's name, which is not kept as a name of its own.
+            if s.view.project_text.trim() == project_name(s.projects[i]) { s.view.managing = false; return }
             s.view.notice = rename_project(mut db, s.projects[i].id, s.view.project_text)?
             if s.view.notice.is_empty() { s.view.managing = false }
         }

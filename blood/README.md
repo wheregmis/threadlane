@@ -157,7 +157,7 @@ forgets your pick when it closes.
 
 ## Tidy up projects and tasks
 
-The gear beside **New task** renames a project or archives it. An archived project
+The gear beside **New task** opens a dialog to rename a project or archive it. An archived project
 leaves the sidebar, its routines pause, and nothing runs there until you restore it from
 **Archived** or open its folder again. Only an archived project can be deleted.
 Deleting removes its tasks, results, notes and rules from Threadlane. Your folder and

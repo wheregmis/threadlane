@@ -268,6 +268,24 @@ priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: 
     })
 }
 
+test "the keyboard goes to the name when the project settings open" {
+    provide { ui.WindowHost } {
+        let s = State { view: View { page: .Tasks }, projects: [Project { directory: "/code" }] }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let gear = ui.key("window").child("middle").child("project").child("header").child("manage").child("action")
+        press_on(mut s, mut scene, mut sh, .Activate { id: gear })
+        press_on(mut s, mut scene, mut sh, .Commit { text: "-2" })
+        assert s.view.project_text == "code-2"
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+        assert !s.view.managing
+        // The next key works on the button again.
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        assert s.view.managing
+    }
+}
+
 test "keys open the palette, run its rows and answer only the question on screen" {
     provide { ui.WindowHost } {
         let s = State { view: View { page: .Tasks } }
