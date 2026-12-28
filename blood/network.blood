@@ -332,7 +332,13 @@ fn is_own(ip: std.sys.IpAddr) -> bool needs { std.sys.Net } {
     true
 }
 
-priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn delegated_host(agent: u64, host: str, port: u64) -> bool {
+    if port != 443 { return false }
+    if agent == CLAUDE { return host == "api.anthropic.com" || host == "platform.claude.com" || host == "claude.ai" }
+    agent == OPENCODE && (host == "opencode.ai" || host == "models.dev" || listed(MODEL_HOSTS, host))
+}
+
+priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, delegated: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let got = std.bytes.Bytes.new()
     let end = read_head(fd, mut got)
     if end == 0 { return }
@@ -344,11 +350,13 @@ priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u6
         return
     }
     let .Some(way) = proxied(head) else { refuse(fd, "403 Forbidden", "Threadlane passes on only plain requests to named hosts."); return }
+    if delegated && (!way.first.is_empty() || !delegated_host(agent, way.host, way.port)) { refuse(fd, "403 Forbidden", "Only model connections are available during delegated work."); return }
     if !may_reach(door, dir, agent, commands, way.host, way.port) { refuse(fd, "403 Forbidden", "Threadlane does not let this run connect to ${way.host}. Work without it, or tell the person why you need it."); return }
     let found = std.sys.Dns.resolve(way.host) ?? []
     let own = std.sys.Net.local_addrs() ?? []
     for text in found {
         let ip = std.sys.IpAddr.parse(text) ?? continue
+        if delegated && is_near(ip) { continue }
         // Whoever owns a name decides where it leads. The person allowed a site, not a program on this computer.
         if !is_address(way.host) && way.host != "localhost" && (leads_home(ip, own) || is_own(ip)) { continue }
         if !is_address(way.host) && way.host != "localhost" && is_near(ip) && !agree(door, dir, "${way.host} $text", near_question(way.host, text)) { continue }
@@ -378,7 +386,7 @@ priv fn open_proxy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError 
 }
 
 /// Run an agent with this proxy as its only way to the internet.
-fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = []) -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = [], delegated: str = "") -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let over = std.sync.Atomic.new(false)
     let door = std.sync.Mutex.new(Door {})
     defer { let _ = std.sync.Mutex.into_inner(move door) }
@@ -391,7 +399,7 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
     let port = if socket.is_empty() { (std.sys.Net.local_port(listener) ?? 0).to_u64() } else { DOOR_PORT }
     let signed = signed_file()
     if agent == CLAUDE { renew_login(signed) }
-    let ready = guarded(cmd, agent, dir, place, root, port, socket, also, commands)
+    let ready = guarded(cmd, agent, dir, place, root, port, socket, also, commands, delegated)
     std.sys.in_dir(mut ready, place)
     scope {
         let doors: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -399,7 +407,7 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
             doors.push(fork {
                 while !over.load(.Acquire) {
                     let fd = std.sys.Net.accept(listener) ?? { std.sys.Clock.sleep(std.time.millis(50)); continue }
-                    serve_one(fd, door, dir, agent, commands)
+                    serve_one(fd, door, dir, agent, commands, !delegated.is_empty())
                     std.sys.Net.close_quiet(move fd)
                 }
             })

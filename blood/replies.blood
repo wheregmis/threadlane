@@ -27,8 +27,14 @@ fn ask_text(plan: Plan) -> str {
 
 /// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
 fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if advisory(r.delegated) { settle(mut db, r, dir, reply)?; return }
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
+        // A delegated step has no authority to schedule a continuation or
+        // mutate persistent instructions. Leave such requests in its output.
+        if r.delegated == "work" && (!a.plan.until.is_empty() || !a.plan.flag.is_empty() || !a.plan.wake.is_empty() || !a.plan.board.is_empty() || !a.plan.remember.is_empty() || !a.plan.forget.is_empty() || !a.plan.pages.is_empty() || !a.plan.suggest.is_empty()) {
+            a.problem = "Delegated work cannot schedule itself or edit the board or memory."
+        }
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
             note_down(mut db, s, r, mut reply, mut a)?
@@ -36,6 +42,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
             if hold(mut db, s, r, dir, reply, a, DONE)? { return }
         }
+        if review_changes(mut db, s, r, reply)? { discard(dir); return }
     }
     settle(mut db, r, dir, reply)?
 }

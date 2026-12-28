@@ -1,12 +1,13 @@
 namespace threadlane
 
-// How much a project may do without asking. Changes on GitHub and a lead's plan always ask.
-const MODES: [str; 3] = ["ask", "start", "trust"]
-const MODE_NAMES: [str; 3] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools"]
-const MODE_WORDS: [str; 3] = [
+// How much a project may do without asking. Changes on GitHub always ask.
+const MODES: [str; 4] = ["ask", "start", "trust", "auto"]
+const MODE_NAMES: [str; 4] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools", "Delegate work automatically"]
+const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
-    "Claude also reads files and runs commands without asking. On a Mac it asks before it connects to a new site, and most of your home folder stays closed. On Linux its commands can read your other files and use the network. Use this only for projects you trust.",
+    "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
+    "Includes Trust. Starts up to 12 tasks per goal and reviews changes. Local Codex by default. Uses quota. GitHub writes still ask.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "
@@ -48,7 +49,7 @@ fn rule_label(text: str) -> str {
 fn granted(s: State, p: Project, role: str, question: str) -> bool {
     if !question.starts_with(TOOL_ASK) && !question.starts_with(NET_ASK) { return false }
     // Claude starts without connectors. If one appears anyway, it reaches other accounts, so it always asks.
-    if mode_for(s.team, p, role) == 2 && question.starts_with(TOOL_ASK) { return !question.starts_with("${TOOL_ASK}use mcp__") }
+    if mode_for(s.team, p, role) >= 2 && question.starts_with(TOOL_ASK) { return !question.starts_with("${TOOL_ASK}use mcp__") }
     let text = rule_for(question)
     for r in s.rules { if r.project == p.id && !text.is_empty() && r.text == text { return true } }
     false
@@ -97,6 +98,8 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
         s.rules = move found
         changed = true
     }
+    let ceiling = approval_ceiling(s)
+    for p in mut s.projects { if p.ceiling != ceiling { p.ceiling = ceiling; changed = true } }
     let modes = db.query("SELECT id, mode, base, paused, name, gone, others, off FROM projects")?
     for i in 0..modes.len() {
         for p in mut s.projects {
@@ -158,13 +161,11 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                     let title = strong(mut v)
                     let quiet = muted(mut v)
                     v.text("name", MODE_NAMES[m], title)
-                    para(mut v, "about", MODE_WORDS[m], quiet)
+                    if on || m >= 2 { para(mut v, "about", if m > p.ceiling { "Limited by this space to ${MODES[p.ceiling]}. ${MODE_WORDS[m]}" } else { MODE_WORDS[m] }, quiet) }
                 }
             }
         } }
         let quiet = muted(mut v)
-        para(mut v, "always", "A lead's plan, any change on GitHub and an agent's question always wait for you. An agent with a role can be told on the Team page to ask more than this, never less.", quiet)
-        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
         let any = s.rules.any(|r| r.project == p.id)
         section(mut v, "rules", "Always allowed here", 0) { mut v => for r in s.rules {
             if r.project != p.id { continue }
@@ -178,6 +179,21 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         }
         if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) } } }
         v.spacer("space2", .Fixed(1.0), .Fixed(8.0))
+        para(mut v, "always", "GitHub changes and agent questions always wait for you. Space and team limits can restrict this mode.", quiet)
+        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
+        let label = strong(mut v)
+        v.text("cap", "Maximum for every project in this space", label)
+        v.row("ceiling", ui.Box { gap: 4.0 }) { mut v =>
+            for n in 0..MODES.len() { pill(mut v, MODES[n], p.ceiling == n, .Option("ceiling", MODES[n])) }
+        }
+        if p.mode == 3 {
+            for pair in [("workers", "Other agents and pinned SSH workers"), ("news", "Review GitHub news automatically")] {
+                let key = "auto-${pair.0}:${p.id}"
+                let on = option_of(s, key) == "1"
+                choice(mut v, key, pair.1, if on { "On" } else { "Off" }, on, .Option(key.clone(), if on { "" } else { "1" }), true)
+            }
+            para(mut v, "trust", "Use only with trusted projects, machines and agent accounts. Other agents have different sandbox and network permissions.", quiet)
+        }
         let title2 = strong(mut v)
         v.text("who", "Who works here", title2)
         para(mut v, "whom", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.", quiet)

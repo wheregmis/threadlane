@@ -44,6 +44,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) plan: str = ""
     // The approved plan covers this run's launch question.
     approved: bool = false
+    @std.Json(omit_empty) delegated: str = ""
     // Empty for the CLI's own default.
     @std.Json(omit_empty) model: str = ""
     // Set after a failure that passes: when to start again, and how often that happened.
@@ -179,6 +180,7 @@ struct Choice { node: str = "", reason: str = "" }
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
+    if !r.delegated.is_empty() && !can_delegate(s, s.projects[i], r) { return Choice { reason: "Delegation paused. Check approval limits and worker settings or reassign the task." } }
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
     if s.projects[i].gone_as > 0 { return Choice { reason: "This project is archived" } }
     if s.projects[i].paused { return Choice { reason: "This project is paused" } }
@@ -266,7 +268,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 for m in s.team { if !p.off.contains(m.name) && installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
-            let guest = guest_of(s, r.node) > 0
+            let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
             if night { prompt = dream_prompt(mut db, s, p, p.tasks[r.task].id, r.id)? }
             if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
@@ -279,19 +281,20 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             // Each run has a folder of its own, so the place that the session knows is gone.
             if !r.session.is_empty() && !shelf.is_empty() { prompt = "$prompt\n\n---\nThe files with notes and skills are under $SHELF/ now." }
             prompt = "$prompt${hang(pictures_of(mut db, r.id)?, mut shelf)}"
-            if r.session.is_empty() && !r.publish && p.tasks[r.task].kind != GOAL {
+            if r.delegated.is_empty() && r.session.is_empty() && !r.publish && p.tasks[r.task].kind != GOAL {
                 let chat = p.tasks[r.task].kind == CHAT
                 let board = if guest { "" } else if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
                 if !chat && !board.is_empty() { board = "Other open tasks in this project, for context only:\n$board" }
                 prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${if guest { manners(chat).replace("\n\n$NOTE_FORM", "") } else { manners(chat) }}"
             }
+            if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work." }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = lead_context(s, i, r.task)
                 if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
             }
             // What Threadlane wrote itself says already how the tasks stand.
-            if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
+            if !r.publish && !r.auto && !advisory(r.delegated) { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
             let also = besides(s, p)
@@ -299,7 +302,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
+            let ticket = Ticket { review: true, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -358,7 +361,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
-        if postpone(mut db, s, r, dir, reply)? { return }
+        if r.delegated.is_empty() && postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
         return
@@ -385,10 +388,11 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
-    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && granted(s, s.projects[i], r.role, job.question)
-    // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
-    let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
-    if covered || (r.approved && !job.request.is_empty()) {
+    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
+    let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
+    if !r.stop && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
+        // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
+        let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, ?)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 })])?
@@ -435,6 +439,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     let _ = sync(mut db, mut s)?
     report_goals(mut db, s)?
+    forward_news(mut db, s)?
     let _ = sync(mut db, mut s)?
     let queue = s.live.clone()
     queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)

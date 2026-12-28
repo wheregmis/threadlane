@@ -138,6 +138,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
     let i = s.project
     match msg {
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
+        .RunTeam => start_team(mut db, mut s, s.nodes[s.target].clone())?
         .Auto => start(mut db, mut s, "")?
         .Resume(id) => resume_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
         .DropPic(n) => drop_picture(mut s, n)
@@ -788,7 +789,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
-            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }

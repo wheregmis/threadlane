@@ -313,6 +313,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 // The reply box has its own button for them.
                 if !p.runs.any(|r| r.task == k && !r.session.is_empty() && !taken_back(r)) { button_sized(mut v, "attach", "photo", "Attach images", .Quiet, .Fill, .AddPics) }
                 button_sized(mut v, "Run task", "play.fill", if last_run(p, k) is .None { "Run task" } else if lead { "Plan again" } else { "Run again" }, .Primary, .Fill, .Run)
+                if !lead && !s.team.is_empty() { button_sized(mut v, "all", "", "Run with whole team", .Secondary, .Fill, .RunTeam) }
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
             }
             // In the small window it scrolls, so the choices keep their room.

@@ -252,7 +252,7 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
     let look = reads_github(a.plan.github)
     if look { a.plan.resume = true }
-    let free = stays_here(a.plan.github) && project_of(s, r.id) is .Some(i) && mode_for(s.team, s.projects[i], r.role) > 0
+    let free = r.delegated.is_empty() && stays_here(a.plan.github) && project_of(s, r.id) is .Some(i) && mode_for(s.team, s.projects[i], r.role) > 0
     db.transaction_immediate { mut tx =>
         let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1", [num(r.id)])?, 0, 0)
         if task != 0 {
@@ -283,7 +283,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             if !mine { continue }
             let .Some(j) = last_work(p, r.task) else { continue }
             let last = p.runs[j]
-            if last.session.is_empty() { continue }
+            if !last.delegated.is_empty() || last.session.is_empty() { continue }
             // One correction. An agent that fails twice in a row needs the person.
             if reply.status == DEED_FAILED && last.prompt == prompt { continue }
             if !may_go_on(mut tx, p.tasks[r.task].id)? { continue }
@@ -454,7 +454,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
     }
     let more = ""
     for n in 1..known.len() { more = "$more, ${known[n].0} is ${known[n].2}" }
-    q.question = "Do this on GitHub in ${known[0].2}$more from ${t.node}?\n${deeds_text(t.deeds, about)}"
+    q.question = "Do this on GitHub in ${known[0].2}$more from ${t.node}?\n${deeds_text(t.deeds, about)}\n\n${action_review(t.deeds)}"
     move q
 }
 
@@ -672,4 +672,15 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
             assert s.live.is_empty()
         }
     }
+}
+
+/// Explain the highest impact in a batch before asking. This never grants permission.
+fn action_review(deeds: Vec<Deed>) -> str {
+    if reads_github(deeds) { return if stays_here(deeds) { "Automatic review: read-only in this repository." } else { "Automatic review: this search may read outside the project." } }
+    let risks: Vec<str> = []
+    if deeds.any(|d| d.act == "merge" || d.act == "tag" || !d.base.is_empty()) { risks.push("Check the target branch and commit before changing repository history or the PR base.") }
+    if deeds.any(|d| d.act == "gh") { risks.push("Check the full command and arguments for side effects.") }
+    if deeds.any(|d| d.act == "report" || d.act == "image" || d.act == "comment" || d.act == "pull_request" || d.act == "issue") { risks.push("Check the audience and contents for private data.") }
+    if deeds.len() > 1 { risks.push("Earlier changes remain if a later action fails.") }
+    "Automatic review: changes GitHub. ${std.text.join(risks, " ")}".trim()
 }

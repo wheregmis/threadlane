@@ -87,20 +87,21 @@ fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails
     move found
 }
 
-const MEMBER_LIMITS: [str; 3] = ["Every start", "Claude's tools", "As the project says"]
+const MEMBER_LIMITS: [str; 4] = ["Every start", "Claude's tools", "Trust", "Auto"]
 
 /// The mode for a run: the project's, or a stricter one of the team member who does it.
 fn mode_for(team: Vec<Member>, p: Project, role: str) -> u64 {
-    if role.is_empty() { return p.mode }
+    let limit = if p.mode < p.ceiling { p.mode } else { p.ceiling }
+    if role.is_empty() { return limit }
     // Someone who left the team may have had a limit, so ask.
     let m = find_member(team, role) ?? return 0
-    if m.mode < p.mode { m.mode } else { p.mode }
+    if m.mode < limit { m.mode } else { limit }
 }
 
 /// A member's limit in words, or empty when it follows the project.
 fn limit_words(m: Member) -> str {
     let most = if m.most > 0 { ", ${m.most} at once" } else { "" }
-    match m.mode { 0 => "$most, asks before every start", 1 => "$most, asks before it uses a tool", _ => most }
+    match m.mode { 0 => "$most, asks before every start", 1 => "$most, asks before it uses a tool", 2 => "$most, no delegation", _ => most }
 }
 
 /// The CLI that takes over a run that reached its limit. A follow-up stays, because only its own CLI knows the session.

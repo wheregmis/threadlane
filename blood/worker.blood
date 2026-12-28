@@ -10,6 +10,7 @@ namespace threadlane
     // What the person sees when a run asks to start. The prompt also holds notes and forms for the agent.
     @std.Json(omit_empty) asked: str = ""
     review: bool = false
+    @std.Json(omit_empty) delegated: str = ""
     @std.Json(omit_empty) tree: str = ""
     publish: bool = false
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
@@ -31,7 +32,7 @@ namespace threadlane
 
 /// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
 fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
-    let edit = !t.tree.is_empty()
+    let edit = !t.tree.is_empty() && !advisory(t.delegated)
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
     let seen = open.clone()
@@ -44,6 +45,9 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
         OPENCODE => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, seen)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
+    }
+    if !t.delegated.is_empty() && t.agent == CODEX {
+        for a in ["--ignore-user-config", "--ignore-rules", "-c", "sandbox_workspace_write.network_access=false", "-c", "approval_policy=\"never\""] { std.sys.arg(mut cmd, a) }
     }
     if edit && t.agent == CLAUDE {
         for a in ["--permission-mode", "acceptEdits", "--disallowedTools", denied("Bash(", ":*)")] { std.sys.arg(mut cmd, a) }
@@ -169,6 +173,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
     if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
@@ -235,6 +240,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
                 return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
             }
         } else {
+            if !t.delegated.is_empty() {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation requires a Git worktree." })) { 0u8 } else { 2u8 }
+            }
             t.tree = ""
             note = "Not a Git checkout, so the agent ran read-only.\n"
         }
@@ -248,9 +256,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
     let open: Vec<str> = [memory_dir()]
     if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
+    let edit = !root.is_empty() && !advisory(t.delegated)
     let settings = if t.agent == CLAUDE && t.review {
         let exe = own_path()
-        hook_settings(exe, dir, !root.is_empty(), open, also)
+        hook_settings(exe, dir, edit, open, also)
     } else { "" }
     let cmd = turn(t, settings, place, open, also)
     if t.agent == CLAUDE || t.agent == OPENCODE {
@@ -260,7 +269,13 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), limit, also) } else {
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated) } else {
+        if !t.delegated.is_empty() {
+            let args = filtered_env(t.agent, true)
+            args.push(cmd.program.clone())
+            for a in cmd.args { args.push(a.clone()) }
+            cmd = std.sys.argv_command(args)
+        }
         std.sys.in_dir(mut cmd, place)
         supervise(cmd, dir, t.agent, limit)
     }
@@ -270,7 +285,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.status = "Session changed"
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }

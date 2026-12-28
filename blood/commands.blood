@@ -332,10 +332,21 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("approvals")
+    if n == 3 && args[1] == "ceiling" {
+        let valid = false
+        for name in MODES { if name == args[2] { valid = true } }
+        if !valid { return problem(usage) }
+        set_option(mut db, "ceiling", args[2])?
+        say("Space approval ceiling set to ${args[2]}.")
+        return 0u8
+    }
     if n > 3 { return problem(usage) }
     if !enter(mut s, cwd) { return no_folder(cwd) }
     let id = s.projects[s.project].id
-    if n == 3 {
+    if n == 3 && (args[1] == "workers" || args[1] == "news") {
+        if args[2] != "on" && args[2] != "off" { return problem(usage) }
+        set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "" })?
+    } else if n == 3 {
         if args[1] != "remove" || !drop_rule(mut db, id, std.json.decode<u64>(args[2]) ?? 0)? { return problem("There is no rule ${args[2]}.") }
     } else if n == 2 {
         let mode = MODES.len()
@@ -345,7 +356,8 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     }
     let _ = sync(mut db, mut s)?
     let mode = s.projects[s.project].mode
-    say("${MODE_NAMES[mode]}. ${MODE_WORDS[mode]}")
+    say("${MODE_NAMES[mode]}. Space ceiling: ${MODES[approval_ceiling(s)]}. ${MODE_WORDS[mode]}")
+    for key in ["workers", "news"] { say("Auto $key: ${if option_of(s, "auto-$key:$id") == "1" { "on" } else { "off" }}") }
     for r in s.rules { if r.project == id { say("${r.id}  ${rule_label(r.text)}") } }
     0u8
 }
@@ -824,9 +836,16 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         }
         fix_pull(mut db, mut s, p.tasks[k].id)?
     } else if verb == "run" {
+        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        if args[2] == "--team" {
+            if !model.is_empty() { return problem("Each member uses its own model.") }
+            start_team(mut db, mut s, node)?
+            if !s.view.notice.is_empty() { return problem(s.view.notice) }
+            say("Queued one run per enabled team member. Each member keeps its own approval limit.")
+            return 0u8
+        }
         if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !model_ready(mut s) { return problem(s.view.notice) }
-        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         role = s.view.role.clone()
         start(mut db, mut s, node)?
     } else {
