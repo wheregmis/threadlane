@@ -391,8 +391,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
     let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
     if !r.stop && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
-    // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
-    let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
+        // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
+        let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, ?)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 })])?

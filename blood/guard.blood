@@ -86,14 +86,30 @@ fn secret_name(name: str, agent: u64) -> bool {
     n.ends_with("_KEY") || n.ends_with("_PAT") || n == "DATABASE_URL"
 }
 
-/// Arguments for `env`: which variables go, and what tools need to use the proxy and the cache.
-priv fn agent_env(agent: u64, port: u64, cache: str, delegated: bool) -> Vec<str> needs { std.sys.Env } {
+// A native CLI sandbox still inherits the worker's environment.
+fn drop_variable(name: str, agent: u64, delegated: bool) -> bool {
+    if !delegated { return secret_name(name, agent) }
+    let n = name.upper()
+    if n == "OPENAI_API_KEY" { return agent != CODEX && agent != OPENCODE }
+    if n == "ANTHROPIC_API_KEY" || n == "ANTHROPIC_AUTH_TOKEN" { return agent != CLAUDE && agent != OPENCODE }
+    if n == "GEMINI_API_KEY" { return agent != ANTIGRAVITY }
+    if n.starts_with("AWS_") || n == "SSH_AUTH_SOCK" || n == "SSH_AGENT_PID" || n == "GIT_ASKPASS" || n == "SSH_ASKPASS" { return true }
+    return secret_name(n, agent) || n.ends_with("_KEY") || n.contains("TOKEN") || n.contains("SECRET") || n.contains("PASSWORD")
+}
+
+fn filtered_env(agent: u64, delegated: bool) -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = ["/usr/bin/env"]
     for raw in std.os.environ_bytes() {
         let pair = std.text.from_utf8_lossy(raw.view_of())
         let name = pair[0..pair.find("=") ?? pair.len()].clone()
-        if secret_name(name, agent) || (delegated && (name == "GITHUB_TOKEN" || name.starts_with("AWS_") || (name.ends_with("_API_KEY") && name != "ANTHROPIC_API_KEY" && name != "OPENAI_API_KEY"))) { args.push("-u"); args.push(name) }
+        if drop_variable(name, agent, delegated) { args.push("-u"); args.push(name) }
     }
+    move args
+}
+
+/// Arguments for `env`: which variables go, and what tools need to use the proxy and the cache.
+priv fn agent_env(agent: u64, port: u64, cache: str, delegated: bool) -> Vec<str> needs { std.sys.Env } {
+    let args = filtered_env(agent, delegated)
     if port > 0 {
         for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] { args.push("$name=http://127.0.0.1:$port") }
         for name in ["NO_PROXY", "no_proxy"] { args.push("$name=localhost,127.0.0.1,::1") }
@@ -116,6 +132,13 @@ test "an agent gets the tools on PATH, and no secrets" {
         let found = tool_folders("/usr/bin:$h/bin:$h/.docker/bin:$h/.nvm/node/v24/bin:$h/.editor/x/bin:$h/../you/a/b/bin:$h/", h)
         assert found == ["$h/bin", "$h/.docker/bin", "$h/.nvm/node/v24", "$h/.editor/x/bin"]
     }
+    for agent in 0..AGENTS.len() {
+        for name in ["SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "AWS_PROFILE", "GIT_ASKPASS", "STRIPE_API_KEY"] {
+            assert drop_variable(name, agent, true)
+        }
+        assert !drop_variable("PATH", agent, true)
+    }
+    assert !drop_variable("OPENAI_API_KEY", CODEX, true) && drop_variable("OPENAI_API_KEY", CLAUDE, true)
     for bad in ["NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "db_password", "STRIPE_KEY", "OPENAI_API_KEY"] { assert secret_name(bad, 1) }
     for fine in ["PATH", "ANTHROPIC_API_KEY", "KEYBOARD", "HOME"] { assert !secret_name(fine, 1) }
     assert trust_open("27.4\n") && !trust_open("26.6.1") && !trust_open("")

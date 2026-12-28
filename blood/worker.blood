@@ -270,6 +270,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
     let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated) } else {
+        if !t.delegated.is_empty() {
+            let args = filtered_env(t.agent, true)
+            args.push(cmd.program.clone())
+            for a in cmd.args { args.push(a.clone()) }
+            cmd = std.sys.argv_command(args)
+        }
         std.sys.in_dir(mut cmd, place)
         supervise(cmd, dir, t.agent, limit)
     }
