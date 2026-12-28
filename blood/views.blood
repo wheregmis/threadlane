@@ -469,7 +469,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
             let card = framed(mut v, 16.0)
             v.col("request$i-$j", ui.Box { style: card, gap: 12.0 }) { mut v =>
                 v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    icon(mut v, "icon", "hand.raised.fill", 12.0, AMBER)
+                    icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
                     let quiet = muted(mut v)
                     v.text("words", "${project_name(s.projects[i])} · ${tag(s.projects[i], run.task)} · ${worker(run)}", quiet)
                 }
@@ -543,7 +543,7 @@ priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
     let lines = std.text.lines(job.question)
     let title = if lines.is_empty() { "" } else { lines[0].clone() }
     press(mut v, "line${job.project}-${job.index}", title, 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
-        icon(mut v, "icon", "hand.raised.fill", 12.0, AMBER)
+        icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
         let quiet = meta(mut v)
         v.text("title", short_label(title, 70), ink)

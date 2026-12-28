@@ -2,7 +2,7 @@ namespace threadlane
 
 /// A board, an approval, a finished run with a diff and a chat, for looking at every screen.
 priv fn sample() -> State {
-    let s = State { workspace: "/Users/you/code/web", nodes: ["Local", "build-1"], ssh: ["build-1"], machines: ["Codex, Claude", "Codex, Claude, OpenCode"] }
+    let s = State { now: 1000000, workspace: "/Users/you/code/web", nodes: ["Local", "build-1"], ssh: ["build-1"], machines: ["Codex, Claude", "Codex, Claude, OpenCode"] }
     let p = Project { directory: "/Users/you/code/web", others: ["/Users/you/code/api"] }
     p.tasks = [
         Task { id: 1, text: "Add a CSV export to the audit log page" }
@@ -14,11 +14,11 @@ priv fn sample() -> State {
         Task { id: 7, text: "Explain how the job queue retries", kind: CHAT }
     ]
     p.runs = [
-        Run { task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
-        Run { task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
+        Run { at: 1000000 - 7500, task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
+        Run { at: 1000000 - 300, task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
             output: "Added the export button and the `/audit/export` endpoint.\n\nThe endpoint streams rows, so a large log does not load into memory. I added tests for an empty log and for a value that contains a comma."
             changes: " src/audit/export.ts | 14 ++++++++++++++\n 1 file changed, 12 insertions(+), 2 deletions(-)\ndiff --git a/src/audit/export.ts b/src/audit/export.ts\n@@ -1,4 +1,8 @@\n import { rows } from './rows'\n-export function dump() {\n+export async function* dump() {\n+  yield header.join(',')\n+  for await (const row of rows()) yield csv(row)\n }" }
-        Run { task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
+        Run { at: 1000000 - 95000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
         Run { task: 2, agent: "Codex", node: "build-1", status: RUNNING, prompt: p.tasks[2].text.clone() }
         Run { task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
         Run { task: 1, agent: "Codex", status: QUEUED, waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }

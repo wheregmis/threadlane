@@ -121,6 +121,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home))
         nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.adding && !s.view.creating, .Go(.Inbox))
         nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.adding && !s.view.creating, .Go(.Team))
+        nav(mut v, "Machines", "desktopcomputer", "Machines", 0, s.nodes.any(|n| busy(s, n)), s.view.page == .Machines && !s.view.adding && !s.view.creating, .Go(.Machines))
         nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
         nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
         space_list(s, mut v)
@@ -147,22 +148,6 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             if !old.is_empty() {
                 nav(mut v, "archived", if s.view.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
                 if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page) && !s.view.adding, .Pick(i)) } }
-            }
-        }
-        let busy_nodes = 0u64
-        for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
-        let here = s.view.page == .Machines && !s.view.adding && !s.view.creating
-        let foot = ui.Style {
-            bg: .Some(rgb(v, if here { PICKED } else { CARD })), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE))
-            radius: 9.0, pad: ui.Insets.xy(10.0, 8.0)
-        }
-        press(mut v, "Machines", "Machines", 0u8, ui.Box { align: .Center, gap: 10.0 }, foot, .Go(.Machines)) { mut v =>
-            icon(mut v, "icon", "desktopcomputer", 14.0, MUTED)
-            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
-                let name = strong(mut v)
-                let quiet = meta(mut v)
-                v.text("name", "Machines", name)
-                v.text("state", if busy_nodes > 0 { "$busy_nodes of ${s.nodes.len()} running" } else if s.nodes.len() == 1 { "1 computer" } else { "${s.nodes.len()} computers" }, quiet)
             }
         }
     }
@@ -239,13 +224,6 @@ fn banners(s: State, mut v: ui.View<Msg>) {
     let quiet = s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
     if quiet && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.view.page == .Machines { "" } else { "See copies" }, .Go(.Machines)) }
-    if s.view.page == .Inbox || s.view.page == .Home || s.view.page == .Usage || s.view.page == .Settings || s.view.adding || s.view.creating { return }
-    for job in s.live {
-        if job.request.is_empty() { continue }
-        let run = s.projects[job.project].runs[job.index]
-        banner(mut v, "approval", "hand.raised.fill", AMBER, "${run.agent} is waiting for your answer in ${project_name(s.projects[job.project])}.", "Open Inbox", .Go(.Inbox))
-        break
-    }
 }
 
 test "render and navigate the desktop shell" {
