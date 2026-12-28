@@ -4,7 +4,7 @@ const PAGES: [str; 12] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "
 const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Setenv, NoticeSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Setenv, NoticeSys } {
         let args = std.os.args()
         // The hub opens the window with this on Linux.
         let pressed = ""
