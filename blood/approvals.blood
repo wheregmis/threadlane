@@ -51,5 +51,7 @@ fn quoted(value: str) -> str {
 
 fn hook_settings(exe: str, dir: str, tools: str) -> str {
     let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
-    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"$tools\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
+    // Without a terminal, acceptEdits alone refuses every edit. This allows them in the copy and nowhere else.
+    let edits = if tools == "Bash" { "\"permissions\":{\"allow\":[\"Edit(./**)\"]}," } else { "" }
+    "{$edits\"hooks\":{\"PreToolUse\":[{\"matcher\":\"$tools\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
 }

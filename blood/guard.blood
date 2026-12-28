@@ -15,7 +15,7 @@ const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleev
 (deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
 (allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\"))
  (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")))
-(deny file-write* (subpath (param \"GIT\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
+(deny file-write* (subpath (param \"GIT\")) (subpath (param \"SHARED\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
  (require-all (subpath (param \"POOL\")) (require-not (subpath (param \"PLACE\")))))
 (allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
 (deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
@@ -48,6 +48,8 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str) -> s
     let place = real_path(root)
     // A project that holds the home folder would open everything in it.
     if "${real_path(home)}/".starts_with("${std.path.normalize("$place/")}/") || place == "/" { place = job.clone() }
+    // A copy keeps its hooks and settings in the checkout it came from.
+    let shared = git(place, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
     let data = std.os.env("XDG_DATA_HOME") ?? "$home/.local/share"
     let state = std.os.env("XDG_STATE_HOME") ?? "$home/.local/state"
     let config = std.os.env("XDG_CONFIG_HOME") ?? "$home/.config"
@@ -60,7 +62,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str) -> s
     if agent == 2 { for own in ["$config/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode/bin"] { std.sys.Fs.make_dir_all(own) ?? {} } }
     let safe = std.sys.argv_command([SANDBOX.clone()])
     let params: Vec<(str, str)> = [("BOARD", base_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
-        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
+        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == "Done" { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
         std.sys.arg(mut safe, "-D")
@@ -125,6 +127,13 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         for path in ["pool/job/.ask-1/answer", "pool/job/result", "pool/other/.ask-1/answer", "pool/job/.ask-1/old", "zshrc", "LaunchAgents", "tree/.git/hooks/pre-commit", "tree/git", "moved"] { assert !(std.sys.Fs.exists("$root/$path") ?? true) }
         assert std.sys.Fs.read_text("$root/pool/threadlane.db")? == "x"
         assert (std.sys.Fs.exists("$root/pool/job/.ask-1/question") ?? false) && (std.sys.Fs.exists("$root/tree/file") ?? false)
+        // Agents may write to temporary folders, but not to the Git folder of a checkout that is in one.
+        let repo = "/private/tmp/threadlane-guard-test-${std.sys.Process.pid()}"
+        defer { let _ = execute(std.sys.argv_command(["/bin/rm", "-r", repo.clone()])) }
+        let made = execute(std.sys.argv_command(["/bin/sh", "-c", "git init -q '$repo' && cd '$repo' && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t && git worktree add -q '$root/copy'"]))
+        assert made.status == "Done"
+        let hook = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "mkdir -p '$repo/.git/hooks'; echo z > '$repo/.git/hooks/pre-commit'; echo z > '$repo/file'; true"]), 1, "$root/pool/job", "$root/copy", "$root/copy"))
+        assert hook.status == "Done" && (std.sys.Fs.exists("$repo/file") ?? false) && !(std.sys.Fs.exists("$repo/.git/hooks/pre-commit") ?? true)
         // A project that holds the home folder opens nothing.
         let wide = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "echo z > '$root/zshrc'; true"]), 1, "$root/pool/job", home, std.path.parent(home) ?? "/"))
         assert wide.status == "Done" && !(std.sys.Fs.exists("$root/zshrc") ?? true)

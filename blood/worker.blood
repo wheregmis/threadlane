@@ -7,6 +7,8 @@ namespace threadlane
     session: str = ""
     // The task in one line, for its commits. A prompt can be only an answer, such as "CSV".
     @std.Json(omit_empty) title: str = ""
+    // What the person sees when a run asks to start. The prompt also holds notes and forms for the agent.
+    @std.Json(omit_empty) asked: str = ""
     review: bool = false
     @std.Json(omit_empty) tree: str = ""
     publish: bool = false
@@ -146,7 +148,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
     let question = if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
-        else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${t.prompt}" }
+        else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     if (t.review || t.publish) && !ask(dir, question, 86400) {
         let halted = std.sys.Fs.exists("$dir/stop") ?? false
         let denied = Reply { status: if halted { "Stopped" } else { "Declined" }, output: if halted { "Stopped before launch." } else { "Denied or expired before launch." } }
@@ -405,6 +407,7 @@ fn claim(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 test "only a ticket with a worktree can edit, and never pushes by itself" {
+    assert hook_settings("/t", "/j", "Bash").contains("Edit(./**)") && !hook_settings("/t", "/j", ".*").contains("Edit(")
     for a in 0..AGENTS.len() {
         let read = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go" }, "", "/code").args, " ")
         let edit = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go", tree: "T-1-x" }, "", "/code").args, " ")
