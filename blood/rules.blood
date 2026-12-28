@@ -4,13 +4,19 @@ namespace threadlane
 const MODES: [str; 4] = ["ask", "start", "trust", "auto"]
 const MODE_NAMES: [str; 4] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools", "Delegate work automatically"]
 const MODE_WORDS: [str; 4] = [
-    "Each task, follow-up and message waits in Inbox before an agent starts.",
+    "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
     "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
     "Includes Trust. Starts up to 12 tasks per goal and reviews changes. Local Codex by default. Uses quota. GitHub writes still ask.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "
+
+/// Whether pressing Send in Chat is the yes that starts the answer. An agent only reads there, except Antigravity, which
+/// has no switch for it. A team member who is set to ask before every start still asks.
+fn send_starts(team: Vec<Member>, p: Project, role: str, agent: str) -> bool {
+    mode_for(team, p, role) > 0 || (agent != AGENTS[ANTIGRAVITY] && mode_for(team, Project { mode: 1 }, role) > 0)
+}
 
 @derive(std.Json) struct Grant { id: u64 = 0, project: u64 = 0, text: str = "" }
 

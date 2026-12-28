@@ -72,7 +72,8 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.F
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
 
-fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+/// `pressed` is false for the command, which an agent could run too, so only the project's rules decide there.
+fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     let p = s.projects[i].clone()
     let text = p.draft.trim()
@@ -81,7 +82,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
         return
     }
     if !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: mode_for(s.team, p, s.view.role) > 0 }
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
@@ -412,7 +413,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 let _ = add_task(mut db, s.projects[i].id, title, TASK, [])?
                 s.projects[i].task_draft = ""
                 navigate(mut s, .Tasks)
-            } else if s.view.page == .Chat { send_chat(mut db, mut s)? }
+            } else if s.view.page == .Chat { send_chat(mut db, mut s, true)? }
         }
         .OpenFolder => {
             let path = chosen_folder(mut s)
@@ -879,6 +880,10 @@ test "the window queues work, keeps one chat session and orders tasks" {
         on(mut s, .Edit("Explain this checkout"), mut cmds)
         act(mut db, mut s, .Submit)?
         assert s.projects[0].tasks[2].kind == CHAT && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
+        // Send is the yes for an agent that only reads, unless a team member always asks.
+        assert s.projects[0].mode == 0 && s.projects[0].runs[2].approved && s.projects[0].runs[2].waiting == SOON
+        let strict: Vec<Member> = [Member { name: "Careful", agent: "Codex", mode: 0 }]
+        assert !send_starts([], s.projects[0], "", "Antigravity") && !send_starts(strict, s.projects[0], "Careful", "Codex")
         on(mut s, .Edit("Follow up"), mut cmds)
         act(mut db, mut s, .Submit)?
         assert s.projects[0].runs.len() == 3 && s.projects[0].draft == "Follow up"

@@ -33,7 +33,7 @@ folders changes the local working directory and isolates tasks, drafts and
 history. On startup, the launch directory selects the active project. Existing
 boards from the three-slot preview retain their saved content.
 
-**Chat** is a conversation with a project, subject to Inbox approval. Pick who you
+**Chat** is a conversation with a project. Pick who you
 talk to in the message box: an agent or a member of your team. A message is not a task
 and stays off the board. When there is work to do, the agent proposes tasks. Once
 you approve them, they show up below its answer with their state, and open from there.
@@ -317,7 +317,10 @@ threadlane run T-1 reviewer
 
 Each project has an **Approvals** tab with four modes:
 
-- **Ask before every start** is the default. Everything waits in Inbox.
+- **Ask before every start** is the default. Tasks and follow-ups wait in Inbox. A
+  message you send in Chat starts at once, because the agent only reads there.
+  Antigravity still asks, because it has no read-only switch, and so does
+  `threadlane chat` in the terminal.
 - **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
   still asks before it uses a tool.
 - **Also let Claude use its tools** stops those questions too. Claude

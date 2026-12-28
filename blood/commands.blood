@@ -456,7 +456,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     for x in 0..s.nodes.len() { if s.nodes[x] == node { s.target = x } }
     // The window's unsent message stays as it is.
     s.projects[i].draft = args[1].clone()
-    send_chat(mut db, mut s)?
+    send_chat(mut db, mut s, false)?
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     let _ = sync(mut db, mut s)?
     for job in s.live { if job.project == i && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
