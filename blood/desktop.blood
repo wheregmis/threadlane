@@ -180,6 +180,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 let _ = own_process("--clis", "")
             }
         }
+        .ReadAll => read_all(mut s)
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
@@ -429,6 +430,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
 /// Open the shared database, take in an earlier board, and load everything.
 fn open_board(cwd: str, mut s: State) -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     s.home = base_dir()
+    s.reads = stored_reads(s.home)
     if s.home.is_empty() { fail bsqlite.Error.Usage }
     s.links = links_dir()
     s.projects = []
@@ -795,7 +797,12 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             state.now = unix_now()
+            // What was on screen when the person did something, and what is there now.
+            let theirs = !(msg is .Tick || msg is .Scan || msg is .Asked)
+            if theirs { read_shown(mut state) }
             on(mut state, move msg, mut cmds)
+            if theirs { read_shown(mut state) }
+            state.fresh = count_new(state)
             if late { state.view.notice = "This question was already answered, or it changed since that notification." }
             if state.view.offer.busy { state.view.offer = stored_offer(state.home) }
             if (state.view.page == .Machines || state.view.page == .Settings) && !state.view.scanning {

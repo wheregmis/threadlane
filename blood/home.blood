@@ -40,19 +40,22 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        if !done.is_empty() {
-            section(mut v, "ended", "Finished", 0) { mut v =>
-                for (n, j) in done {
-                    let r = s.projects[n].runs[j]
-                    let said = plain_line(r.output)
-                    event(mut v, "end-$n-$j", s.projects[n], r.task, if said.is_empty() { worker(r) } else { "${worker(r)}: $said" }, r.status, ago(s.now, r.at), .Open(n, r.task))
-                }
-            }
-        }
+        let (fresh, seen): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+        for (n, j) in done { if is_new(s, s.projects[n], s.projects[n].runs[j].task) { fresh.push((n, j)) } else { seen.push((n, j)) } }
+        if !fresh.is_empty() { section(mut v, "fresh", "New results", fresh.len(), "Mark all as read", .ReadAll) { mut v => results(s, fresh, true, mut v) } }
+        if !seen.is_empty() { section(mut v, "ended", "Finished", 0) { mut v => results(s, seen, false, mut v) } }
     }
 }
 
-/// The last run of each task that is not in progress, newest first, as project and run.
+priv fn results(s: State, rows: Vec<(u64, u64)>, fresh: bool, mut v: ui.View<Msg>) {
+    for (n, j) in rows {
+        let r = s.projects[n].runs[j]
+        let said = plain_line(r.output)
+        event(mut v, "end-$n-$j", s.projects[n], r.task, if said.is_empty() { worker(r) } else { "${worker(r)}: $said" }, r.status, ago(s.now, r.at), .Open(n, r.task), fresh)
+    }
+}
+
+/// The last run of each task that is not in progress, newest first, as project and run. New results are never left out.
 fn ended(s: State, limit: u64) -> Vec<(u64, u64)> {
     let all: Vec<(u64, u64, u64)> = []
     for n in 0..s.projects.len() {
@@ -68,7 +71,7 @@ fn ended(s: State, limit: u64) -> Vec<(u64, u64)> {
     }
     all.sort_by(|a, b| b.0.cmp(a.0))
     let out: Vec<(u64, u64)> = []
-    for (_, n, j) in all { if out.len() < limit { out.push((n, j)) } }
+    for (_, n, j) in all { if out.len() < limit || is_new(s, s.projects[n], s.projects[n].runs[j].task) { out.push((n, j)) } }
     move out
 }
 
@@ -90,7 +93,7 @@ priv fn plain_line(text: str) -> str {
     ""
 }
 
-fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.View<Msg>| -> ()) {
+fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, act: str = "", msg: Msg = .Refresh, body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
         v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             let name = strong(mut v)
@@ -98,16 +101,17 @@ fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.
             v.text("name", title, name)
             v.describe_heading()
             if count > 0 { v.text("count", "$count", quiet) }
+            if !act.is_empty() { push(mut v); row_button(mut v, "act", act, act, msg.clone()) }
         }
         let box = framed(mut v, 4.0)
         v.col("rows", ui.Box { style: box }, body)
     }
 }
 
-priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, status: str, when: str, move msg: Msg) {
+priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, status: str, when: str, move msg: Msg, fresh: bool = false) {
     let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 8.0) }
     let name = headline(p.tasks[k].text, 90)
-    press(mut v, key, "${project_name(p)}, $name, $status", 0u8, ui.Box { align: .Center, gap: 11.0 }, st, move msg) { mut v =>
+    press(mut v, key, "${project_name(p)}, $name, $status${if fresh { ", new" } else { "" }}", 0u8, ui.Box { align: .Center, gap: 11.0 }, st, move msg) { mut v =>
         // The section says the rest of what its colour means.
         let (symbol, color) = tone(status)
         if status == RUNNING { v.row("spin", ui.Box { w: .Fixed(17.0) }) { mut v => ui.kit.spinner(mut v, "spin", 13.0, rgb(v, BLUE)) } } else { icon(mut v, "icon", if status == DONE { "checkmark.circle.fill" } else { symbol }, 13.0, color) }
@@ -119,6 +123,7 @@ priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, st
         }
         if color == RED { v.text("state", status, face(mut v, 12.0, ui.FACE_MEDIUM, RED)) }
         if !when.is_empty() { v.text("when", when, meta(mut v)) }
+        if fresh { dot(mut v) }
     }
 }
 

@@ -203,6 +203,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         keys.projects[1].tasks = [Task { id: 12, text: "Rotate the signing keys" }]
         keys.projects[1].runs = [Run { id: 40, task: 0, agent: "OpenCode", node: "Local", status: "Done", output: "**Rotated** both keys. The old ones stop working on Friday." }]
         navigate(mut keys, .Home)
+        keys.reads = Reads { all: 1000000 - 8000, known: true }
+        keys.fresh = count_new(keys)
         shot(mut keys, dir, "home", 1240.0, 760.0)
         shot(mut keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)
