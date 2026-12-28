@@ -26,7 +26,7 @@ fn branch(tree: str) -> str { "threadlane-blood/$tree" }
 fn tree_path(home: str, tree: str) -> str { "$home/.threadlane-worktrees/$tree" }
 
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
-fn prepare(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, tree)
     if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: "Done", output: move path } }
     std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
@@ -36,6 +36,19 @@ fn prepare(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Process, std
     let made = if known.status == "Done" { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
         else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), "HEAD"]) }
     if made.status != "Done" { return Reply { status: "Workspace failed", output: made.output.clone() } }
+    if known.status == "Done" || bases.is_empty() { return Reply { status: "Done", output: move path } }
+    // Start from the work of the tasks this one waited for.
+    for base in bases {
+        let from = branch(base)
+        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$from"]).status != "Done" { continue }
+        if git(path, ["merge", "--quiet", "--no-edit", "--no-verify", from.clone()]).status == "Done" { continue }
+        let _ = git(cwd, ["worktree", "remove", "--force", "--", path.clone()])
+        let _ = git(cwd, ["branch", "-D", "--", name.clone()])
+        return Reply { status: "Workspace failed", output: "The tasks this one waits for changed the same lines. Merge their branches yourself, or let one of them wait for the other.\nConflict in $from." }
+    }
+    // The task's own changes are counted from here, not from the checkout.
+    let head = git(path, ["rev-parse", "HEAD"])
+    let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
     Reply { status: "Done", output: move path }
 }
 
@@ -50,7 +63,8 @@ fn checkpoint(mut reply: Reply, cwd: str, path: str, prompt: str) needs { std.sy
         return
     }
     let head = git(cwd, ["rev-parse", "HEAD"])
-    let base = git(path, ["merge-base", "HEAD", head.output])
+    let base = git(path, ["config", "--get", "branch.${branch(std.path.file_name(path) ?? "")}.threadlane-base"])
+    if base.status != "Done" { base = git(path, ["merge-base", "HEAD", head.output]) }
     if base.status != "Done" { return }
     let diff = git(path, ["diff", "--no-color", "--no-ext-diff", "--stat", "--patch", base.output, "HEAD"])
     // shortcut: the snapshot keeps the first 32 KB, read the worktree for more.
@@ -113,4 +127,33 @@ test "a task keeps its worktree on one machine" {
     p.runs.push(Run { task: 0, agent: "Codex", status: "Done", node: "Local" })
     assert task_tree(p, 0, "Local") == "T-1-a"
     assert task_tree(p, 0, "build").is_empty()
+}
+
+test "a task starts from the changes it waits for and reports a conflict" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-stack-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let setup: Vec<Vec<str>> = [["init", "--quiet"], ["config", "user.name", "t"], ["config", "user.email", "t@t"], ["commit", "--quiet", "--allow-empty", "--no-verify", "-m", "start"]]
+        for args in setup {
+            assert git(repo, args).status == "Done"
+        }
+        for (tree, file) in [("a", "same"), ("b", "other"), ("c", "same")] {
+            let made = prepare(home, repo, tree, [])
+            assert made.status == "Done" && save_projects("${made.output}/$file", "$tree\n")
+            let r = Reply { status: "Done", output: "" }
+            checkpoint(mut r, repo, made.output, tree)
+            assert r.changes.contains("+$tree")
+        }
+        let both = prepare(home, repo, "d", ["a", "b"])
+        assert both.status == "Done" && std.sys.Fs.exists("${both.output}/same")? && std.sys.Fs.exists("${both.output}/other")?
+        assert save_projects("${both.output}/mine", "d\n")
+        let r = Reply { status: "Done", output: "" }
+        checkpoint(mut r, repo, both.output, "d")
+        assert r.changes.contains("mine") && !r.changes.contains("other")
+        assert prepare(home, repo, "e", ["a", "c"]).status == "Workspace failed"
+        assert !std.sys.Fs.exists(tree_path(home, "e"))? && git(repo, ["rev-parse", "--verify", "--quiet", branch("e")]).status != "Done"
+    }
 }

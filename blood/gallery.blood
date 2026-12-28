@@ -77,6 +77,16 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             on(mut s, .Task(k), mut cmds)
             shot(s, dir, "task-$k", 1240.0, 760.0)
         }
+        let g = sample()
+        g.projects[0].leads = [4]
+        g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
+        let steps: Vec<Step> = [Step { title: "Add the endpoint", goal: "Stream the audit log as CSV from /audit/export." }
+            Step { title: "Test the endpoint", goal: "Cover an empty log and a value with a comma.", agent: "Codex", after: [1] }]
+        g.live[2].question = plan_question(Plan { tasks: steps }, "Claude", "Local")
+        on(mut g, .Task(4), mut cmds)
+        shot(g, dir, "goal", 1240.0, 760.0)
+        navigate(mut g, 0)
+        shot(g, dir, "plan", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
         shot(s, dir, "new", 1240.0, 760.0)
         on(mut s, .AddFolder, mut cmds)

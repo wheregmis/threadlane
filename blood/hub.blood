@@ -19,6 +19,11 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     @std.Json(omit_empty) waiting: str = ""
     id: u64 = 0
     live: bool = false
+    stop: bool = false
+    // The tasks a lead proposed, until they are answered.
+    @std.Json(omit_empty) plan: str = ""
+    // The approved plan covers this run's launch question.
+    approved: bool = false
 }
 
 struct Live {
@@ -41,14 +46,21 @@ fn tree_name(task: u64, job: str) -> str {
     "T-$task-${id.replace(".", "").replace("job-", "").replace("blood-tmp-", "")}"
 }
 
-fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
-    let result = std.sys.run_bytes(cmd, 16777216) ?? return Reply {
-        status: "Launch failed", output: "Check that the agent CLI is installed and on PATH."
-    }
-    let status = match result.status {
+const CAPTURE: u64 = 16777216
+const NO_LAUNCH: str = "Check that the agent CLI is installed and on PATH."
+
+fn exit_words(status: std.sys.Exit) -> str {
+    match status {
         .Code { code: n } => if n == 0 { "Done" } else { "Failed (exit $n)" }
         _ => "Interrupted"
     }
+}
+
+fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
+    let result = std.sys.run_bytes(cmd, CAPTURE) ?? return Reply {
+        status: "Launch failed", output: NO_LAUNCH.clone()
+    }
+    let status = exit_words(result.status)
     let out = std.bytes.to_str(result.stdout.view_of()) ?? "Invalid UTF-8 in agent output"
     let err = std.bytes.to_str(result.stderr.view_of()) ?? "Invalid UTF-8 in diagnostics"
     let body = if status == "Done" && !out.is_empty() { out.clone() } else { "$out\n$err" }
@@ -126,8 +138,16 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let agent = agent_index(r.agent)
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     let full = false
-    for node in s.nodes {
-        if !r.node.is_empty() && r.node != node { continue }
+    // Prefer a machine that has the changes this task builds on.
+    let order: Vec<str> = []
+    if r.task < s.projects[i].after.len() {
+        for id in s.projects[i].after[r.task] {
+            if spot(s.projects[i], id) is .Some(k) && last_work(s.projects[i], k) is .Some(n) { order.push(s.projects[i].runs[n].node.clone()) }
+        }
+    }
+    for node in s.nodes { order.push(node.clone()) }
+    for node in order {
+        if !s.nodes.contains(node) || (!r.node.is_empty() && r.node != node) { continue }
         if !offers(s, node, agent) { continue }
         // Other machines serve one job at a time. Local workers share slots after their question is answered.
         if node == "Local" || !busy(s, node) { return Choice { node: node.clone() } }
@@ -161,7 +181,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
         if move made is .Ok(tmp) {
             let dir = tmp.keep()
             r.node = pick.node.clone()
+            let bases: Vec<str> = []
             if r.tree == "*" {
+                for id in p.after[r.task] {
+                    let .Some(k) = spot(p, id) else { continue }
+                    let base = task_tree(p, k, r.node)
+                    if !base.is_empty() { bases.push(move base) }
+                }
                 r.tree = task_tree(p, r.task, r.node)
                 if r.tree.is_empty() { r.tree = tree_name(p.ids[r.task], dir) }
             }
@@ -171,7 +197,12 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
-            let ticket = Ticket { review: true, agent: agent_index(r.agent), prompt: r.prompt.clone(), session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish }
+            let prompt = if !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
+                let installed: Vec<str> = []
+                for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
+                lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task))
+            }
+            let ticket = Ticket { review: true, bases, agent: agent_index(r.agent), prompt, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }
@@ -205,13 +236,14 @@ fn abandoned(dir: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-fn watch(mut db: bsqlite.Database, r: Run) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let dir = r.job.clone()
     // Look before reading the result: a worker saves its result first and only then lets go.
     let gone = r.node == "Local" && abandoned(dir)
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
-        settle(mut db, r, dir, std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." })?
+        let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
+        if lead { settle_lead(mut db, r, dir, move reply)? } else { settle(mut db, r, dir, reply)? }
         return
     }
     if gone {
@@ -225,8 +257,25 @@ fn watch(mut db: bsqlite.Database, r: Run) needs { std.sys.Fs } fails { bsqlite.
         }
         return
     }
+    if r.stop {
+        let since = stamp("$dir/stop")
+        if since == 0 { let _ = save_projects("$dir/stop", "") }
+        // A machine that is away cannot confirm. Give it half a minute.
+        else if r.node != "Local" && std.sys.Clock.wall().ns - since > 30000000000 && !offers(s, r.node, agent_index(r.agent)) {
+            settle(mut db, r, dir, Reply { status: "Stopped", output: "${r.node} did not answer, so the agent may still be running there." })?
+            return
+        }
+    }
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
+    if r.approved && !job.request.is_empty() {
+        // The person approved this launch with the plan. Record it like any answer, for this question only.
+        db.transaction_immediate { mut tx =>
+            let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer) VALUES(?, ?, ?, 'allow')", [num(r.id), txt(job.request), txt(job.question)])?
+            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved', rev = $RUN_REV WHERE id = ?", [num(r.id)])?
+        }?
+        return
+    }
     let status = if !job.request.is_empty() { "Waiting on you" } else if std.sys.Fs.exists("$dir/holding") ?? false { "Approved" }
         else if std.sys.Fs.exists("$dir/claimed") ?? false { "Running" } else { "Queued" }
     if status == r.status && job.request == r.request { return }
@@ -235,9 +284,13 @@ fn watch(mut db: bsqlite.Database, r: Run) needs { std.sys.Fs } fails { bsqlite.
 }
 
 fn deliver(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT id, request, answer FROM decisions WHERE delivered = 0 ORDER BY id")?
+    let rows = db.query("SELECT id, request, answer, run FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
+        if path == PLAN_REQUEST {
+            accept_plan(mut db, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2) == "allow")?
+            continue
+        }
         // The worker removes a question that expired. Nothing is left to answer then.
         if std.sys.Fs.exists(path) ?? false {
             if !(std.sys.Fs.exists("$path/answer") ?? true) && !save_projects("$path/answer", text_at(rows, i, 2)) { continue }
@@ -252,13 +305,17 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     deliver(mut db)?
     for job in s.live.clone() {
         let r = s.projects[job.project].runs[job.index]
-        if !r.job.is_empty() { watch(mut db, r)? }
+        if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].leads.contains(r.task))? }
     }
+    let _ = sync(mut db, mut s)?
+    report_goals(mut db, s)?
     let _ = sync(mut db, mut s)?
     let queue = s.live.clone()
     queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)
     for job in queue {
-        if !s.projects[job.project].runs[job.index].job.is_empty() { continue }
+        let r = s.projects[job.project].runs[job.index]
+        // A run with a plan has done its work and waits for an answer.
+        if !r.job.is_empty() || !r.plan.is_empty() { continue }
         dispatch(mut db, s, job.project, job.index)?
         let _ = sync(mut db, mut s)?
     }
@@ -340,7 +397,7 @@ fn discard(dir: str) needs { std.sys.Fs } {
     if !name.starts_with(".job-") { return }
     let entries = std.sys.Fs.list(dir) ?? return
     for entry in entries {
-        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" { return }
+        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
 }
@@ -362,10 +419,10 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         assert save_projects("/pool/worker-mac", std.json.encode(agents))
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
         add_project(mut db, "/code")?
-        let one = add_task(mut db, 1, "Build it", false, [])?
-        let two = add_task(mut db, 1, "Test it", false, [one])?
-        let three = add_task(mut db, 1, "Other work", false, [])?
-        let four = add_task(mut db, 1, "Needs Claude", false, [])?
+        let one = add_task(mut db, 1, "Build it", TASK, [])?
+        let two = add_task(mut db, 1, "Test it", TASK, [one])?
+        let three = add_task(mut db, 1, "Other work", TASK, [])?
+        let four = add_task(mut db, 1, "Needs Claude", TASK, [])?
         let job = Run { task: 0, agent: "Codex", status: "", prompt: "go", tree: "*", node: "mac" }
         // Queue the dependent task first: order alone must not start it.
         for id in [two, one, three] { assert enqueue(mut db, id, job)? > 0 }

@@ -47,6 +47,22 @@ All desktop agents wait for launch approval, including resumed turns. A CLI
 requiring a terminal can fail in this noninteractive worker. OpenCode needs
 version 2, installed as `opencode2`.
 
+## Give a goal to a lead
+
+In **New task**, describe what you want and choose **Plan with** your agent, or
+run `threadlane goal "Ship CSV export" codex`. The lead reads the checkout,
+does not change it, and proposes up to 12 tasks, each with an agent and the
+tasks it waits for.
+
+- You approve the lead's launch, then the whole plan once in **Inbox**. Its tasks
+  start without asking again. Later runs, Claude's tool calls and pull requests
+  still ask.
+- Declining a plan starts nothing. Reply to the lead to change it.
+- When all of its tasks have ended or cannot start, the lead gets their results
+  once and tells you what happened. It can propose more tasks, which need a new
+  approval.
+- Each task's changes stay on its own branch. Nothing is merged for you.
+
 ## Worktrees, changes and pull requests
 
 A task run works in `~/.threadlane-worktrees/<task>` on its own branch,
@@ -221,9 +237,12 @@ keeps going when the window closes, and there is one per account.
 
 - Runs queue instead of being refused. This machine runs two agents at a time.
   Every question shows in the Inbox at once, and approved runs take turns.
-- A task added with `--after` starts when the tasks it names are done. It works
-  from the checkout's current commit, so merge their branches first if it needs
-  their changes.
+- A task added with `--after` starts when the tasks it names are done, and its
+  branch includes their changes if they ran on the same machine. If those changes
+  conflict, the run ends as **Workspace failed** and names the branch.
+- **Stop** ends an agent and the commands it started. Its edits stay in the
+  worktree, and you can resume or run the task again. If an SSH machine does not
+  answer within 30 seconds, the run is marked stopped but may still be running.
 - A stopped hub does not stop agents. The next one collects their results. After
   a rebuild, the hub restarts itself from the new build.
 - A run whose worker dies is marked **Worker stopped** and is not repeated.
@@ -240,8 +259,8 @@ keeps going when the window closes, and there is one per account.
 ```
 
 `threadlane help` lists all of them. They use the same tasks and Inbox as the
-desktop, so a run started here also waits for approval. A running agent cannot
-be stopped from Threadlane yet.
+desktop, so a run started here also waits for approval. `threadlane stop T-1`
+ends a run.
 
 ## Data and recovery
 

@@ -4,12 +4,13 @@ const HELP: str = "Threadlane
 
   threadlane                                 Open the desktop app
   threadlane add TITLE [--after T-1,T-2]     Add a task for this folder
+  threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead, which proposes tasks for one approval
   threadlane tasks                           List this folder's tasks
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
   threadlane show T-1                        Show a task's runs, results and changes
   threadlane reply T-1 MESSAGE               Send a follow-up to the task's last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
-  threadlane cancel T-1                      Withdraw a run that has not started
+  threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
   threadlane inbox                           List questions that wait for you
   threadlane approve T-1 | decline T-1       Answer a task's question
@@ -63,14 +64,13 @@ fn last_run(p: Project, k: u64) -> Option<u64> {
 }
 
 fn describe(p: Project, k: u64) -> str {
-    let state = latest(p, k)
+    let state = state(p, k)
     let detail = ""
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
         detail = if r.node.is_empty() { "  ${r.agent}" } else { "  ${r.agent} on ${r.node}" }
         if !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
     } else {
-        state = "Not started"
         let names = unmet(p, k)
         if !names.is_empty() { detail = "  (Waits for $names)" }
     }
@@ -78,7 +78,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "tasks", "run", "show", "reply", "publish", "cancel", "wait", "inbox", "approve", "decline", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "machines", "status", "hub"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -105,7 +105,7 @@ fn enter(mut s: State, cwd: str) -> bool {
 fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let verb = args[0].clone()
-    let node = if verb == "run" { flag(mut args, "--on") } else { "" }
+    let node = if verb == "run" || verb == "goal" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
     let n = args.len()
     let usage = "Run threadlane help to see how to use $verb."
@@ -131,21 +131,32 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         }
         return problem("The hub did not stop within 10 seconds.")
     }
-    if verb == "add" {
-        if n != 2 || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
+    if verb == "add" || verb == "goal" {
+        if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
+        s.agent = if verb == "goal" { agent_index(args[2]) } else { 0 }
+        if s.agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
+        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if !enter(mut s, cwd) {
             add_project(mut db, cwd)?
             let _ = sync(mut db, mut s)?
             if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
         }
+        let i = s.project
         let ids: Vec<u64> = []
         for name in after.split(",") {
             if name.trim().is_empty() { continue }
             let .Some(at) = locate(s, name.trim()) else { return problem("There is no task $name.") }
-            if at.project != s.project { return problem("$name belongs to another folder.") }
-            ids.push(s.projects[at.project].ids[at.task])
+            if at.project != i { return problem("$name belongs to another folder.") }
+            ids.push(s.projects[i].ids[at.task])
         }
-        say("T-${add_task(mut db, s.projects[s.project].id, args[1].trim(), false, ids)?}")
+        let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids)?
+        say("T-$id")
+        if verb == "add" { return 0u8 }
+        let _ = sync(mut db, mut s)?
+        s.task = spot(s.projects[i], id)
+        start(mut db, mut s, if node.is_empty() { "Local" } else { node.clone() })?
+        if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
+        say("Queued. Approve the lead, then its plan: threadlane inbox")
         return 0u8
     }
     if verb == "tasks" {
@@ -155,6 +166,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             return 0u8
         }
         let p = s.projects[s.project]
+        if p.tasks.len() == p.turns.len() { say("No tasks for ${p.directory}.") }
         for k in 0..p.tasks.len() { if !p.turns.contains(k) { say(describe(p, k)) } }
         return 0u8
     }
@@ -207,6 +219,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
         }
+        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { say(describe(p, c)) } } }
         return 0u8
     }
     if verb == "run" {
@@ -218,9 +231,10 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     } else {
         let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
         let r = p.runs[j]
-        if verb == "cancel" {
-            if !cancel(mut db, r.id)? { return problem(if r.live { "This run already started. Decline its question to stop it." } else { "Nothing to cancel." }) }
-            say("Cancelled.")
+        if verb == "stop" {
+            if !stop_run(mut db, r.id)? { return problem("T-${p.ids[k]} has nothing to stop.") }
+            let _ = ensure_hub(s.home)
+            say("Stopping. The agent's edits stay in its worktree.")
             return 0u8
         }
         if verb == "wait" {

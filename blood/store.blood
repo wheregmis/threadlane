@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 1
+const SCHEMA_VERSION: u64 = 2
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -12,6 +12,14 @@ const SCHEMA: [str; 8] = [
     "CREATE INDEX runs_task ON runs(task)",
     "CREATE TABLE decisions(id INTEGER PRIMARY KEY, run INTEGER NOT NULL, request TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE machines(node TEXT PRIMARY KEY, pool TEXT NOT NULL)",
+]
+// Added in version 2: goals with a lead, plans approved once, and stopping a run.
+const SCHEMA_2: [str; 5] = [
+    "ALTER TABLE tasks ADD COLUMN goal INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tasks ADD COLUMN reported INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE runs ADD COLUMN stop INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE runs ADD COLUMN plan TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE runs ADD COLUMN approved INTEGER NOT NULL DEFAULT 0",
 ]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
@@ -46,11 +54,11 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
     if version > SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
     if version == SCHEMA_VERSION { return }
     db.transaction_immediate { mut tx =>
-        // Another process may have just made the tables.
-        if num_at(tx.query("PRAGMA user_version")?, 0, 0) == 0 {
-            for sql in SCHEMA { let _ = tx.exec(sql)? }
-            let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")?
-        }
+        // Another process may have just made or upgraded the tables.
+        let found = num_at(tx.query("PRAGMA user_version")?, 0, 0)
+        if found < 1 { for sql in SCHEMA { let _ = tx.exec(sql)? } }
+        if found < 2 { for sql in SCHEMA_2 { let _ = tx.exec(sql)? } }
+        if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
 
@@ -94,9 +102,9 @@ fn add_project(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails {
     let _ = run_sql(mut db, "INSERT INTO projects(directory) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM projects WHERE directory = ? AND title = '')", [txt(path), txt(path)])?
 }
 
-fn add_task(mut db: bsqlite.Database, project: u64, title: str, chat: bool, after: Vec<u64>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "INSERT INTO tasks(project, title, chat, after, rev) SELECT ?, ?, ?, ?, $TASK_REV",
-        [num(project), txt(title), num(if chat { 1 } else { 0 }), txt(std.json.encode(after))])?
+fn add_task(mut db: bsqlite.Database, project: u64, title: str, kind: u64, after: Vec<u64>, goal: u64 = 0) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "INSERT INTO tasks(project, title, chat, after, goal, rev) SELECT ?, ?, ?, ?, ?, $TASK_REV",
+        [num(project), txt(title), num(kind), txt(std.json.encode(after)), num(goal)])?
     db.last_insert_rowid().to_u64()
 }
 
@@ -106,8 +114,8 @@ fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.s
 
 /// Add a run for the hub to start. Returns 0 when the task already has one in progress.
 fn enqueue(mut db: bsqlite.Database, task: u64, r: Run) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, 'Queued', ?, ?, '', ?, ?, '', ?, '', '', '', '', 1, $RUN_REV WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
-        [num(task), txt(r.agent), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), num(if r.publish { 1 } else { 0 }), num(task)])?
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, rev) SELECT ?, ?, 'Queued', ?, ?, '', ?, ?, '', ?, '', '', '', '', 1, ?, $RUN_REV WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
+        [num(task), txt(r.agent), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), num(if r.publish { 1 } else { 0 }), num(if r.approved { 1 } else { 0 }), num(task)])?
     if made == 0 { 0 } else { db.last_insert_rowid().to_u64() }
 }
 
@@ -125,9 +133,14 @@ fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool) -> bool ne
     }?
 }
 
-/// Only a run that no machine has started yet can be withdrawn.
+/// End a run. One that no machine has started is withdrawn at once. Its worker ends any other.
+fn stop_run(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cancel(mut db, run)? { return true }
+    run_sql(mut db, "UPDATE runs SET stop = 1, rev = $RUN_REV WHERE id = ? AND live = 1", [num(run)])? == 1
+}
+
 fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "UPDATE runs SET status = 'Cancelled', waiting = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
+    run_sql(mut db, "UPDATE runs SET status = 'Cancelled', waiting = '', request = '', question = '', plan = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
 }
 
 /// Register the machines named by the environment, so a hub that is already running learns of them.
@@ -157,7 +170,7 @@ fn import_board(mut db: bsqlite.Database, path: str, cwd: str) needs { std.sys.F
                 [txt(p.directory), txt(p.title), txt(p.draft), txt(p.task_draft), txt(std.json.encode(p.messages)), txt(p.decision)])?
             let project = tx.last_insert_rowid().to_u64()
             let ids: Vec<u64> = []
-            for k in 0..p.tasks.len() { ids.push(add_task(mut tx, project, p.tasks[k], p.turns.contains(k), [])?) }
+            for k in 0..p.tasks.len() { ids.push(add_task(mut tx, project, p.tasks[k], if p.turns.contains(k) { CHAT } else { TASK }, [])?) }
             for r in p.runs {
                 if r.task >= ids.len() { continue }
                 let live = !r.job.is_empty()
@@ -201,7 +214,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                 task_draft: text_at(rows, i, 4), messages: std.json.decode<Vec<str>>(text_at(rows, i, 5)) ?? [], decision: text_at(rows, i, 6) })
             changed = true
         }
-        let tasks = read_sql(mut tx, "SELECT id, project, title, chat, after, rev FROM tasks WHERE rev > ? ORDER BY id", [num(s.seen_task)])?
+        let tasks = read_sql(mut tx, "SELECT id, project, title, chat, after, rev, goal FROM tasks WHERE rev > ? ORDER BY id", [num(s.seen_task)])?
         for i in 0..tasks.len() {
             changed = true
             if num_at(tasks, i, 5) > s.seen_task { s.seen_task = num_at(tasks, i, 5) }
@@ -213,14 +226,16 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                     p.after[k] = move after
                     break
                 }
-                if num_at(tasks, i, 3) == 1 { p.turns.push(p.tasks.len()) }
+                if num_at(tasks, i, 3) == CHAT { p.turns.push(p.tasks.len()) }
+                if num_at(tasks, i, 3) == GOAL { p.leads.push(p.tasks.len()) }
+                p.goals.push(num_at(tasks, i, 6))
                 p.ids.push(id)
                 p.tasks.push(text_at(tasks, i, 2))
                 p.after.push(move after)
                 break
             }
         }
-        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
         for i in 0..runs.len() {
             changed = true
             if num_at(runs, i, 16) > s.seen_run { s.seen_run = num_at(runs, i, 16) }
@@ -229,7 +244,8 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                 let run = Run { id: num_at(runs, i, 0), task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
                     session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
                     publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
-                    waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1 }
+                    waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
+                    stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1 }
                 place(mut s, n, move run)
                 break
             }
@@ -275,8 +291,8 @@ test "two processes see each other's tasks, runs and answers" {
         let b = State { projects: [] }
         add_project(mut db, "/code")?
         add_project(mut db, "/code")?
-        let first = add_task(mut db, 1, "Fix export's name", false, [])?
-        let second = add_task(mut db, 1, "Then test it", false, [first])?
+        let first = add_task(mut db, 1, "Fix export's name", TASK, [])?
+        let second = add_task(mut db, 1, "Then test it", TASK, [first])?
         assert sync(mut db, mut a)? && a.projects.len() == 1 && a.projects[0].tasks.len() == 2
         assert a.projects[0].tasks[0] == "Fix export's name" && a.projects[0].after[1] == [first]
         assert !sync(mut db, mut a)?

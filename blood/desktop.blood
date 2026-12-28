@@ -13,7 +13,9 @@ fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool
 fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(k) = s.task else { return }
     let i = s.project
-    let run = Run { task: k, agent: AGENTS[s.agent], status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree: "*" }
+    // A lead reads the checkout and never edits it.
+    let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
+    let run = Run { task: k, agent: AGENTS[s.agent], status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree }
     let _ = queue(mut db, mut s, i, k, run)?
 }
 
@@ -63,7 +65,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
         break
     }
     let k = if known is .Some(old) { old } else {
-        let _ = add_task(mut db, p.id, text, true, [])?
+        let _ = add_task(mut db, p.id, text, CHAT, [])?
         let _ = sync(mut db, mut s)?
         s.projects[i].tasks.len() - 1
     }
@@ -90,6 +92,22 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs } fa
         .Auto => start(mut db, mut s, "")?
         .Resume(j) => resume_run(mut db, mut s, j)?
         .Publish(j) => publish_run(mut db, mut s, j)?
+        .Stop(j) => { if j < s.projects[i].runs.len() { let _ = stop_run(mut db, s.projects[i].runs[j].id)? } }
+        .Plan => {
+            let goal = s.projects[i].task_draft.trim()
+            if !s.creating || goal.is_empty() {
+                s.notice = "Describe what you want to achieve."
+                return
+            }
+            let _ = add_task(mut db, s.projects[i].id, goal, GOAL, [])?
+            s.projects[i].task_draft = ""
+            let _ = sync(mut db, mut s)?
+            let k = s.projects[i].tasks.len() - 1
+            navigate(mut s, 2)
+            s.task = .Some(k)
+            s.selected = s.projects[i].tasks[k].clone()
+            start(mut db, mut s, s.nodes[s.target].clone())?
+        }
         .After(k) => toggle_after(mut db, mut s, k)?
         .Answer(p, j, path, ok) => {
             if p < s.projects.len() && j < s.projects[p].runs.len() {
@@ -103,7 +121,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs } fa
                     s.notice = "Enter a task description."
                     return
                 }
-                let _ = add_task(mut db, s.projects[i].id, title, false, [])?
+                let _ = add_task(mut db, s.projects[i].id, title, TASK, [])?
                 s.projects[i].task_draft = ""
                 navigate(mut s, 2)
             } else if s.page == 1 { send_chat(mut db, mut s)? }
@@ -189,7 +207,7 @@ fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Proce
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }
-            let shared = match msg { .Run | .Auto | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
+            let shared = match msg { .Run | .Auto | .Plan | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
             ticks += 1
             // The hub normally outlives this window. Bring it back if it stopped with work left.
             if shared || (msg is .Tick && !state.live.is_empty() && ticks % 10 == 0) { let _ = ensure_hub(state.home) }

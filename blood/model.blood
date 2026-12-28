@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64) }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -16,6 +16,9 @@ enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answ
     id: u64 = 0
     @std.Json(omit_empty) ids: Vec<u64> = []
     @std.Json(omit_empty) after: Vec<Vec<u64>> = []
+    // Tasks that are goals with a lead, and for each task the id of the goal it came from, or 0.
+    @std.Json(omit_empty) leads: Vec<u64> = []
+    @std.Json(omit_empty) goals: Vec<u64> = []
 }
 struct State {
     projects: Vec<Project> = [Project {}]
@@ -63,7 +66,7 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) => {}
         .Agent(a) => s.agent = a
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }

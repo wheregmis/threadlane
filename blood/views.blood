@@ -8,6 +8,10 @@ fn short_label(value: str, limit: u64) -> str {
 
 /// A task that never ran has no status of its own, so it must not read as waiting for a machine.
 fn state(p: Project, k: u64) -> str {
+    // A goal is not done while tasks from its plan are.
+    if p.leads.contains(k) && latest(p, k) == "Done" {
+        for run in p.runs { if run.live && run.task < p.goals.len() && p.goals[run.task] == p.ids[k] { return "Running" } }
+    }
     for run in p.runs { if run.task == k { return latest(p, k) } }
     "Not started"
 }
@@ -179,6 +183,7 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
 fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let running = active(s, k)
+    let lead = p.leads.contains(k)
     let task = p.tasks[k]
     v.row("task", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
@@ -206,6 +211,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
                 if name != task.trim() { prose(mut v, "brief", task) }
+                if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { task_row(p, c, mut v) } } }
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
@@ -222,19 +228,21 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
         let side = framed(mut v, 14.0)
         v.col("options", ui.Box { w: .Fixed(236.0), gap: 16.0, style: side }) { mut v =>
             pickers(s, mut v)
-            if !p.turns.contains(k) { order(s, k, mut v) }
+            if !p.turns.contains(k) && !lead { order(s, k, mut v) }
             if running {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                     ui.kit.spinner(mut v, "spin", 12.0, rgb(BLUE))
                     let quiet = muted(mut v)
-                    v.text("label", "This task is in progress", quiet)
+                    v.text("label", "In progress", quiet)
+                    push(mut v)
+                    if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(j)) }
                 }
             } else {
-                button_sized(mut v, "Run task", "play.fill", "Run task", .Primary, .Fill, .Run)
+                button_sized(mut v, "Run task", "play.fill", if lead { "Plan again" } else { "Run task" }, .Primary, .Fill, .Run)
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", "Run on first free machine", .Secondary, .Fill, .Auto) }
             }
             let quiet = meta(mut v)
-            para(mut v, "policy", "You approve the launch in Inbox. The agent works on its own branch, in a separate copy of the project.", quiet)
+            para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "You approve the launch in Inbox. The agent works on its own branch, in a separate copy of the project." }, quiet)
         }
     }
 }
@@ -437,7 +445,8 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
         rule(mut v, "rule")
         v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             let quiet = meta(mut v)
-            para(mut v, "hint", "Nothing runs yet. You choose the agent and machine on the task's page.", quiet)
+            para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet)
+            button(mut v, "Plan", "", "Plan with ${AGENTS[s.agent]}", .Secondary, .Plan)
             button(mut v, "Create", "", "Create task", .Primary, .Submit)
         }
     }

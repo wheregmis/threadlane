@@ -1,0 +1,263 @@
+namespace threadlane
+
+// What a task row is for.
+const TASK: u64 = 0
+const CHAT: u64 = 1
+const GOAL: u64 = 2
+// The question of a lead's run that holds a plan. Every other question is a folder.
+const PLAN_REQUEST: str = "plan"
+const PLAN_LIMIT: u64 = 12
+
+@derive(std.Json) struct Step {
+    title: str = ""
+    goal: str = ""
+    agent: str = ""
+    after: Vec<u64> = []
+}
+
+@derive(std.Json) struct Plan { tasks: Vec<Step> = [] }
+
+/// A lead's answer: what it says to the person, and the plan it wants approved, if any.
+struct Answer {
+    message: str
+    plan: Plan
+    problem: str = ""
+}
+
+const PLAN_FORM: str = "To propose tasks, end your reply with one block in exactly this form:
+```json
+{\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\",\"agent\":\"Codex\",\"after\":[]}]}
+```
+`after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
+
+fn lead_prompt(goal: str, agents: Vec<str>, own: str, board: str) -> str {
+    let known = if board.is_empty() { "" } else { "\n\nTasks already on the board, for context only:\n$board" }
+    "$goal
+
+---
+You are the lead for this project. The text above is the goal. Read the code as needed, but do not change anything and do not do the work yourself. Split the goal into the fewest tasks that make sense, at most $PLAN_LIMIT. One task is fine. Each agent sees only its own task, so its goal must stand alone.
+
+$PLAN_FORM
+
+Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks for another. Before the block, say in two or three sentences how you split the work. If the goal is only a question, or too unclear to plan, answer or ask without a block.$known"
+}
+
+fn read_plan(text: str) -> Answer {
+    let start = 0u64
+    let found = false
+    let at = 0u64
+    let whole = text.trim()
+    // The last block counts, in case the lead quotes an example first.
+    loop {
+        let n = whole[at..whole.len()].find("```json") ?? break
+        start = at + n
+        at = start + 7
+        found = true
+    }
+    if !found { return Answer { message: move whole, plan: Plan {} } }
+    let rest = whole[at..whole.len()].clone()
+    let end = rest.find("```") ?? rest.len()
+    let message = whole[0..start].trim()
+    let plan = std.json.decode<Plan>(rest[0..end].trim()) ?? return Answer { message, plan: Plan {}, problem: "The lead's plan was not valid JSON." }
+    let problem = ""
+    if plan.tasks.len() > PLAN_LIMIT { problem = "The lead proposed more than $PLAN_LIMIT tasks." }
+    for i in 0..plan.tasks.len() {
+        let t = plan.tasks[i]
+        if t.title.trim().is_empty() { problem = "Task ${i + 1} in the lead's plan has no title." }
+        if !t.agent.is_empty() && agent_index(t.agent) >= AGENTS.len() { problem = "The lead's plan names an unknown agent, ${short_label(t.agent, 40)}." }
+        for n in t.after { if n == 0 || n > i { problem = "Task ${i + 1} in the lead's plan waits for a task that does not come before it." } }
+    }
+    if !problem.is_empty() { plan = Plan {} }
+    Answer { message, plan, problem }
+}
+
+fn step_text(t: Step) -> str { if t.goal.trim().is_empty() { t.title.trim() } else { "${t.title.trim()}\n\n${t.goal.trim()}" } }
+
+/// Everything the approval covers, in words.
+fn plan_question(plan: Plan, own: str, node: str) -> str {
+    let rows: Vec<str> = [if plan.tasks.len() == 1 { "Start this task on $node? It launches without asking again. Pull requests still ask." }
+        else { "Start these ${plan.tasks.len()} tasks on $node? They launch without asking again. Pull requests still ask." }]
+    for i in 0..plan.tasks.len() {
+        let t = plan.tasks[i]
+        let wait: Vec<str> = []
+        for n in t.after { wait.push("$n") }
+        let who = if t.agent.is_empty() { own } else { AGENTS[agent_index(t.agent)] }
+        let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
+        rows.push("${i + 1}. ${t.title.trim()} ($who$after)")
+        if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }
+    }
+    std.text.join(rows, "\n")
+}
+
+/// Store a lead's answer. A plan keeps the run open until the person answers it.
+fn settle_lead(mut db: bsqlite.Database, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if reply.status == "Done" {
+        let a = read_plan(reply.output)
+        if !a.problem.is_empty() {
+            reply.status = "Plan unreadable"
+            reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
+        } else if !a.plan.tasks.is_empty() {
+            let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+            let _ = run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', output = ?, session = ?, plan = ?, request = '$PLAN_REQUEST', question = ?, job = '', rev = $RUN_REV WHERE id = ? AND live = 1",
+                [txt(a.message), txt(session), txt(std.json.encode(a.plan)), txt(plan_question(a.plan, r.agent, r.node)), num(r.id)])?
+            discard(dir)
+            return
+        }
+    }
+    settle(mut db, r, dir, reply)?
+}
+
+/// Turn an approved plan into queued tasks. The answer, the tasks and their runs land together, so it happens once.
+fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, ok: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
+        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
+        if rows.is_empty() { return }
+        if ok {
+            let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
+            let goal = num_at(rows, 0, 1)
+            let ids: Vec<u64> = []
+            for t in plan.tasks {
+                let after: Vec<u64> = []
+                for n in t.after { after.push(ids[n - 1]) }
+                let text = step_text(t)
+                let id = add_task(mut tx, num_at(rows, 0, 4), text, TASK, after, goal)?
+                ids.push(id)
+                let agent = if t.agent.is_empty() { text_at(rows, 0, 2) } else { AGENTS[agent_index(t.agent)].clone() }
+                let _ = enqueue(mut tx, id, Run { task: 0, agent, status: "", node: text_at(rows, 0, 3), prompt: text, tree: "*", approved: true })?
+            }
+        }
+        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0, rev = $RUN_REV WHERE id = ?", [txt(if ok { "Done" } else { "Declined" }), num(run)])?
+    }?
+}
+
+fn last_work(p: Project, k: u64) -> Option<u64> {
+    for n in 0..p.runs.len() {
+        let j = p.runs.len() - 1 - n
+        if p.runs[j].task == k && !p.runs[j].publish { return .Some(j) }
+    }
+    .None
+}
+
+/// Whether nothing more will happen to a task by itself: it ended, or it waits for one that will not finish.
+fn at_rest(p: Project, k: u64) -> bool {
+    let .Some(j) = last_work(p, k) else { return true }
+    if !p.runs[j].live { return true }
+    if !p.runs[j].job.is_empty() || k >= p.after.len() { return false }
+    for id in p.after[k] {
+        let .Some(other) = spot(p, id) else { continue }
+        // Tasks only wait for earlier ones, so this ends.
+        if other < k && !finished(p, other) && at_rest(p, other) { return true }
+    }
+    false
+}
+
+/// Tell a lead how its tasks went once all of them are at rest. It answers in the same session.
+fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, goal FROM tasks WHERE goal <> 0 AND reported = 0 ORDER BY goal, id")?
+    let n = 0u64
+    while n < rows.len() {
+        let goal = num_at(rows, n, 1)
+        let children: Vec<u64> = []
+        while n < rows.len() && num_at(rows, n, 1) == goal {
+            children.push(num_at(rows, n, 0))
+            n += 1
+        }
+        for p in s.projects {
+            let .Some(g) = spot(p, goal) else { continue }
+            let ready = true
+            let lead: Option<u64> = .None
+            for j in 0..p.runs.len() {
+                if p.runs[j].task != g { continue }
+                if p.runs[j].live { ready = false }
+                lead = .Some(j)
+            }
+            let lines: Vec<str> = ["The tasks from your plan have ended. Results:"]
+            for id in children {
+                let .Some(k) = spot(p, id) else { ready = false; break }
+                if !at_rest(p, k) { ready = false; break }
+                let names = unmet(p, k)
+                let status = if last_work(p, k) is .Some(j) && !p.runs[j].live { "${p.runs[j].status}\n${short_label(p.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
+                lines.push("\n## T-$id ${headline(p.tasks[k], 100)}\nStatus: $status")
+            }
+            let .Some(j) = lead else { break }
+            if !ready { break }
+            lines.push("\nTell the person what was achieved, what failed and what they should check, in a few sentences. Each task's changes are on its own branch, not merged. Propose more tasks only if the goal is not met.\n\n$PLAN_FORM")
+            let r = p.runs[j].clone()
+            db.transaction_immediate { mut tx =>
+                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true })?
+                let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1, rev = $TASK_REV WHERE goal = ? AND reported = 0", [num(goal)])?
+            }?
+            break
+        }
+    }
+}
+
+/// The open tasks, one per line, so a new plan does not repeat them.
+fn board_lines(p: Project, skip: u64) -> str {
+    let rows: Vec<str> = []
+    for k in 0..p.tasks.len() {
+        if k == skip || p.turns.contains(k) || finished(p, k) || rows.len() == 30 { continue }
+        rows.push("- ${headline(p.tasks[k], 100)} (${state(p, k)})")
+    }
+    std.text.join(rows, "\n")
+}
+
+test "a lead's reply is a message, a checked plan, or a reason it cannot be used" {
+    let a = read_plan("Two steps.\n```json\n{\"tasks\":[{\"title\":\"Build\",\"goal\":\"Do it\"},{\"title\":\"Test\",\"agent\":\"codex\",\"after\":[1]}]}\n```\n")
+    assert a.message == "Two steps." && a.problem.is_empty() && a.plan.tasks.len() == 2
+    let q = plan_question(a.plan, "Claude", "Local")
+    assert q.contains("1. Build (Claude)") && q.contains("2. Test (Codex, after 1)") && q.contains("   Do it")
+    assert read_plan("It retries three times.").plan.tasks.is_empty()
+    for bad in ["{\"tasks\":[{\"title\":\"A\",\"after\":[1]}]}", "{\"tasks\":[{\"title\":\" \"}]}", "{\"tasks\":[{\"title\":\"A\",\"agent\":\"Bob\"}]}", "{nope"] {
+        let b = read_plan("x\n```json\n$bad\n```")
+        assert !b.problem.is_empty() && b.plan.tasks.is_empty()
+    }
+}
+
+test "one approval starts a plan, and its lead hears back once" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects("/pool/worker-mac", std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let goal = add_task(mut db, 1, "Ship export", GOAL, [])?
+        let _ = enqueue(mut db, goal, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "Ship export" })?
+        let s = State { projects: [], home: "/board" }
+        hub_step(mut db, mut s)?
+        let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert t.tree.is_empty() && t.prompt.starts_with("Ship export\n") && t.prompt.contains("You are the lead")
+        let plan = "Build, then test.\n```json\n{\"tasks\":[{\"title\":\"Build\"},{\"title\":\"Test\",\"after\":[1]}]}\n```"
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Done", output: plan, session: "lead-1" }))
+        hub_step(mut db, mut s)?
+        // The plan waits without holding the machine or being started again.
+        assert s.live[0].request == PLAN_REQUEST && s.live[0].dir.is_empty() && s.projects[0].runs[0].output == "Build, then test."
+        hub_step(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.live[0].dir.is_empty()
+        assert answer(mut db, s.projects[0].runs[0].id, PLAN_REQUEST, true)?
+        hub_step(mut db, mut s)?
+        hub_step(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.tasks.len() == 3 && p.after[2] == [p.ids[1]] && p.runs.len() == 3 && state(p, 0) == "Running"
+        // The first launch question is covered by the plan. A later one is not.
+        let dir = p.runs[1].job.clone()
+        for (n, want) in [("1", "allow"), ("2", "")] {
+            std.sys.Fs.make_dir_all("$dir/.ask-$n") ?? fail bsqlite.Error.Io
+            assert save_projects("$dir/.ask-$n/question", "Start?")
+            hub_step(mut db, mut s)?
+            hub_step(mut db, mut s)?
+            assert (std.sys.Fs.read_text("$dir/.ask-$n/answer") ?? "") == want
+            std.sys.Fs.remove_tree("$dir/.ask-$n") ?? fail bsqlite.Error.Io
+        }
+        // The build fails, so the test can never start. The lead still gets its report, once.
+        assert save_projects("$dir/result", std.json.encode(Reply { status: "Failed (exit 1)", output: "no compiler" }))
+        for _ in 0..3u64 { hub_step(mut db, mut s)? }
+        let r = s.projects[0].runs[3].clone()
+        assert s.projects[0].runs.len() == 4 && r.task == 0 && r.session == "lead-1"
+        assert r.prompt.contains("no compiler") && r.prompt.contains("Did not start. It waits for T-2.")
+    }
+}
