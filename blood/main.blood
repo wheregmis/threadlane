@@ -22,7 +22,7 @@ fn action(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg) {
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
-        if args.len() == 2 && args[0] == "--threadlane-worker" { return work(args[1], "Local", ".") }
+        if args.len() == 2 && args[0] == "--threadlane-worker" { return work(args[1], "Local", std.path.resolve(".") ?? ".") }
         if args.len() == 2 && args[0] == "--claude-hook" { return claude_hook(args[1]) }
         if args.len() == 2 && args[0] == "--connect" { return connect(args[1], 0) }
         if args.len() == 3 && args[0] == "--ssh-link" { return connect(args[1], std.json.decode<u64>(args[2]) ?? return 2u8) }
@@ -72,6 +72,10 @@ pub fn main() -> u8 {
                 }
                 .Resume(j) => {
                     resume_run(mut state, j, mut cmds)
+                    true
+                }
+                .Publish(j) => {
+                    publish_run(mut state, j, mut cmds)
                     true
                 }
                 .Run => {
@@ -178,7 +182,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 for j in 0..chunks.len() { v.text("task$j", chunks[j], heading) }
                 action(mut v, "← Back to tasks", true, .Go(2))
                 if s.task is .Some(k) {
-                    v.text("policy", "Approve in Inbox before launch. OpenCode and Antigravity may edit this workspace.", muted)
+                    v.text("policy", "Approve in Inbox before launch. The agent works in its own worktree and branch.", muted)
                     v.text("cwd", if s.target == 0 { "Workspace    ·    ${s.workspace}" } else { "Worker    ·    ${s.nodes[s.target]}    ·    Confirm checkout in Inbox" }, muted)
                     v.row("agents", ui.Box { gap: 6.0 }) { mut v =>
                         for a in 0..AGENTS.len() {
@@ -201,7 +205,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                             let run = p.runs[j]
                             if run.task == k {
                                 v.col("run$j", ui.Box { gap: 6.0, style: card }) { mut v =>
-                                    v.text("status", "${run.agent}   ·   ${run.status}", heading)
+                                    v.text("status", if run.publish { "Draft pull request   ·   ${run.status}" } else { "${run.agent}   ·   ${run.status}" }, heading)
                                     v.text("where", run.node, muted)
                                     if !run.prompt.is_empty() { v.text("prompt", short_label(run.prompt, 90), muted) }
                                     if !run.session.is_empty() {
@@ -213,6 +217,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                     for l in 0..lines.len() {
                                         v.text("line$l", lines[l], ui.StyleId.none())
                                     }
+                                    if !run.changes.is_empty() { changes(run, j, busy(s, run.node), mut v) }
                                 }
                             }
                         }
@@ -257,6 +262,12 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+test "long lines break at spaces and keep unbroken words" {
+    assert std.text.join(wrap("Review the auth middleware", 24), "|") == "Review the auth|middleware"
+    assert std.text.join(wrap("abcdefgh", 3), "|") == "abc|def|gh"
+    assert std.text.join(wrap("ééé", 3), "|") == "é|é|é"
+}
+
 test "render and navigate the desktop shell" {
     let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
     let sh = ui.Window.headless(.Dark)
@@ -269,14 +280,20 @@ test "render and navigate the desktop shell" {
     }
 }
 
-fn output_lines(output: str) -> Vec<str> {
+fn output_lines(output: str) -> Vec<str> { wrap(output, 88) }
+
+/// Break long lines at a space when the line has one.
+fn wrap(output: str, width: u64) -> Vec<str> {
     let rows: Vec<str> = []
     for line in std.text.lines(output) {
         let offset = 0u64
-        while line.len() - offset > 88 {
-            let end = line.floor_char_boundary(offset + 88)
-            rows.push(line[offset..end].clone())
-            offset = end
+        while line.len() - offset > width {
+            let end = line.floor_char_boundary(offset + width)
+            let cut = end
+            while cut > offset && line.byte(cut) != 32 { cut -= 1 }
+            if cut == offset { cut = end }
+            rows.push(line[offset..cut].clone())
+            offset = if line.byte(cut) == 32 { cut + 1 } else { cut }
         }
         rows.push(line[offset..line.len()].clone())
     }

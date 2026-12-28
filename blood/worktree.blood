@@ -1,0 +1,116 @@
+namespace threadlane
+
+// Direct forms of shared effects. The draft pull request goes through the Inbox instead.
+const DENIED: [str; 17] = ["git push", "gh pr create", "gh pr merge", "gh pr close", "gh pr review", "gh pr edit",
+    "gh pr comment", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "pkill", "killall"]
+
+fn denied(before: str, after: str) -> str {
+    let rows: Vec<str> = []
+    for rule in DENIED { rows.push("$before$rule$after") }
+    std.text.join(rows, ",")
+}
+
+fn git(dir: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "-C", dir.clone(), "-c", "user.name=Threadlane", "-c", "user.email=threadlane@localhost", "-c", "commit.gpgsign=false"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 120000000000)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    r.output = r.output.trim()
+    move r
+}
+
+fn branch(tree: str) -> str { "threadlane-blood/$tree" }
+
+fn tree_path(home: str, tree: str) -> str { "$home/.threadlane-worktrees/$tree" }
+
+/// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
+fn prepare(home: str, cwd: str, tree: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let path = tree_path(home, tree)
+    if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: "Done", output: move path } }
+    std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
+    let name = branch(tree)
+    let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
+    let _ = git(cwd, ["worktree", "prune"])
+    let made = if known.status == "Done" { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
+        else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), "HEAD"]) }
+    if made.status != "Done" { return Reply { status: "Workspace failed", output: made.output.clone() } }
+    Reply { status: "Done", output: move path }
+}
+
+/// Commit what the agent left on the task branch and describe the branch against the checkout.
+fn checkpoint(mut reply: Reply, cwd: str, path: str, prompt: str) needs { std.sys.Process } {
+    let added = git(path, ["add", "-A"])
+    let saved = if git(path, ["diff", "--cached", "--quiet"]).status == "Done" { move added }
+        else { git(path, ["commit", "--quiet", "--no-verify", "-m", subject(prompt)]) }
+    if saved.status != "Done" {
+        reply.status = "Checkpoint failed"
+        reply.output = "The work is uncommitted in $path.\n${saved.output}\n${reply.output}"
+        return
+    }
+    let head = git(cwd, ["rev-parse", "HEAD"])
+    let base = git(path, ["merge-base", "HEAD", head.output])
+    if base.status != "Done" { return }
+    let diff = git(path, ["diff", "--no-color", "--no-ext-diff", "--stat", "--patch", base.output, "HEAD"])
+    // shortcut: the snapshot keeps the first 32 KB, read the worktree for more.
+    if diff.status == "Done" { reply.changes = short_label(diff.output, 32000) }
+}
+
+fn subject(prompt: str) -> str {
+    for line in prompt.lines() {
+        if !line.trim().is_empty() { return short_label(line.trim(), 70) }
+    }
+    "Threadlane task"
+}
+
+/// Push the task branch and open its draft, or update the pull request it already has.
+fn publish(home: str, t: Ticket) -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let path = tree_path(home, t.tree)
+    if t.tree.is_empty() || !(std.sys.Fs.exists("$path/.git") ?? false) {
+        return Reply { status: "Publish failed", output: "The task worktree is missing on this machine." }
+    }
+    let name = branch(t.tree)
+    let pushed = git(path, ["push", "--quiet", "origin", "HEAD:refs/heads/$name"])
+    if pushed.status != "Done" { return Reply { status: "Publish failed", output: pushed.output.clone() } }
+    let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
+    if known.status == "Done" { return move known }
+    let made = gh(path, ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(t.prompt), "--body", t.prompt.clone()])
+    if made.status != "Done" { made.status = "Publish failed" }
+    move made
+}
+
+fn gh(dir: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, 120000000000)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    r.output = r.output.trim()
+    move r
+}
+
+/// The worktree the task last used on this machine, or empty to make one.
+fn task_tree(p: Project, k: u64, node: str) -> str {
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.task == k && r.node == node && !r.tree.is_empty() { return r.tree.clone() }
+    }
+    ""
+}
+
+test "commit subjects use the first written line" {
+    assert subject("\n  Fix export\nmore") == "Fix export"
+    assert subject(" ") == "Threadlane task"
+}
+
+test "a task keeps its worktree on one machine" {
+    let p = Project {}
+    p.runs.push(Run { task: 0, agent: "Codex", status: "Done", node: "Local", tree: "T-1-a" })
+    p.runs.push(Run { task: 1, agent: "Codex", status: "Done", node: "Local", tree: "T-2-b" })
+    p.runs.push(Run { task: 0, agent: "Codex", status: "Done", node: "Local" })
+    assert task_tree(p, 0, "Local") == "T-1-a"
+    assert task_tree(p, 0, "build").is_empty()
+}

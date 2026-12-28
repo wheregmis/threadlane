@@ -31,12 +31,8 @@ fn task_card(p: Project, k: u64, list: bool, mut v: ui.View<Msg>) {
         }
         let name = short_label(p.tasks[k], if list { 95 } else { 72 })
         let width = if list { 88u64 } else { 24u64 }
-        let offset = 0u64
-        while offset < name.len() {
-            let end = name.floor_char_boundary(if offset + width < name.len() { offset + width } else { name.len() })
-            v.text("title$offset", name[offset..end], ui.StyleId.none())
-            offset = end
-        }
+        let rows = wrap(name, width)
+        for n in 0..rows.len() { v.text("title$n", rows[n], ui.StyleId.none()) }
         for n in 0..p.runs.len() {
             let r = p.runs[p.runs.len() - 1 - n]
             if r.task != k { continue }
@@ -149,6 +145,22 @@ fn history(p: Project, mut v: ui.View<Msg>) {
             v.on_click(.Task(run.task))
         }
     }
+}
+
+fn changes(run: Run, j: u64, waiting: bool, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(ui.Theme.dark().muted) })
+    let plus = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x6fcf98, 1.0)) })
+    let minus = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xef7d7d, 1.0)) })
+    v.text("branch", "Changes on ${branch(run.tree)}", muted)
+    if !waiting { action(mut v, "Open draft pull request", true, .Publish(j)) }
+    let rows = output_lines(run.changes)
+    let shown = if rows.len() > 150 { 150u64 } else { rows.len() }
+    for n in 0..shown {
+        let row = rows[n]
+        let tint = if row.starts_with("+") { plus } else if row.starts_with("-") { minus } else { muted }
+        v.text("diff$n", row, tint)
+    }
+    if shown < rows.len() { v.text("more", "${rows.len() - shown} more lines in ~/.threadlane-worktrees/${run.tree} on ${run.node}", muted) }
 }
 
 test "a new checkout renders an empty state and newly created cards are actionable in every lane" {

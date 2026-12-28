@@ -63,7 +63,7 @@ fn quoted(value: str) -> str {
     "'$safe'"
 }
 
-fn hook_settings(exe: str, dir: str) -> str {
+fn hook_settings(exe: str, dir: str, tools: str) -> str {
     let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
-    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\".*\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":480}]}]}}"
+    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"$tools\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":480}]}]}}"
 }

@@ -9,6 +9,9 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     @std.Json(omit_empty) session: str = ""
     @std.Json(omit_empty) job: str = ""
     @std.Json(omit_empty) prompt: str = ""
+    @std.Json(omit_empty) tree: str = ""
+    @std.Json(omit_empty) changes: str = ""
+    publish: bool = false
     output: str = ""
 }
 
@@ -22,10 +25,12 @@ struct Live {
 }
 
 fn start(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    submit_run(mut s, mut cmds, "")
+    let .Some(k) = s.task else { return }
+    let tree = task_tree(s.projects[s.project], k, s.nodes[s.target])
+    submit_run(mut s, mut cmds, "", .Some(tree), false)
 }
 
-fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str, tree: Option<str>, publish: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s.notice = ""
     let node = s.nodes[s.target]
     if busy(s, node) {
@@ -43,10 +48,13 @@ fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str) needs { std.sy
         s.notice = "$node is offline or does not advertise ${AGENTS[s.agent]}."
         return
     }
-    let ticket = Ticket { review: s.desktop, agent: s.agent, prompt: prompt.clone(), session: session.clone(), node: node.clone() }
-    s.projects[i].runs.push(Run { task: k, agent: AGENTS[s.agent], status: "Dispatch failed", node: node.clone(), session: session.clone(), prompt: prompt.clone() })
+    let ticket = Ticket { review: s.desktop, agent: s.agent, prompt: prompt.clone(), session: session.clone(), node: node.clone(), publish: publish }
+    if tree is .Some(known) { ticket.tree = known.clone() }
+    s.projects[i].runs.push(Run { task: k, agent: AGENTS[s.agent], status: "Dispatch failed", node: node.clone(), session: session.clone(), prompt: prompt.clone(), publish: publish })
     if s.target != 0 {
         let dir = std.test.TempDir.new_in(pool, "job-") ?? return
+        if tree is .Some(known) { ticket.tree = tree_name(known, k, dir.path()) }
+        s.projects[i].runs[idx].tree = ticket.tree.clone()
         if !save_projects("${dir.path()}/ticket", std.json.encode(ticket)) {
             dir.close_quiet()
             return
@@ -71,6 +79,8 @@ fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str) needs { std.sy
         return
     }
     let path = dir.path()
+    if tree is .Some(known) { ticket.tree = tree_name(known, k, path) }
+    s.projects[i].runs[idx].tree = ticket.tree.clone()
     if !save_projects("$path/ticket", std.json.encode(ticket)) {
         dir.close_quiet()
         s.projects[i].runs[idx].status = "Cannot save ticket"
@@ -105,10 +115,17 @@ fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str) needs { std.sy
     status: str
     output: str
     @std.Json(omit_empty) session: str = ""
+    @std.Json(omit_empty) changes: str = ""
+}
+
+fn tree_name(known: str, k: u64, job: str) -> str {
+    if !known.is_empty() { return known.clone() }
+    let id = std.path.file_name(job) ?? "job"
+    "T-${k + 1}-${id.replace(".", "").replace("job-", "")}"
 }
 
 fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
-    let result = std.sys.run_bytes(cmd, 65536) ?? return Reply {
+    let result = std.sys.run_bytes(cmd, 16777216) ?? return Reply {
         status: "Launch failed", output: "Check that the agent CLI is installed and on PATH."
     }
     let status = match result.status {
@@ -142,7 +159,7 @@ test "older project snapshots and duplicate task names" {
 test "prompts stay one literal argument" {
     for a in 0..4u64 {
         let prompt = "write 'hello' & echo $$HOME"
-        let cmd = turn(Ticket { node: "Local", agent: a, prompt: prompt.clone() }, "")
+        let cmd = turn(Ticket { node: "Local", agent: a, prompt: prompt.clone() }, "", "/code")
         assert cmd.args[cmd.args.len() - 1] == prompt
     }
 }
@@ -163,7 +180,7 @@ fn run_local(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.
     if !found || args[2].trim().is_empty() { return 2u8 }
     s.projects[0].tasks.push(args[2].clone())
     on(mut s, .Task(0), mut cmds)
-    start(mut s, mut cmds)
+    submit_run(mut s, mut cmds, "", .None, false)
     while !s.live.is_empty() {
         std.sys.Clock.sleep(std.time.millis(250))
         let _ = poll(mut s, mut cmds)
@@ -214,6 +231,7 @@ fn poll(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs } {
         s.projects[p].runs[j].status = reply.status.clone()
         s.projects[p].runs[j].output = reply.output.clone()
         if !reply.session.is_empty() { s.projects[p].runs[j].session = reply.session.clone() }
+        s.projects[p].runs[j].changes = reply.changes.clone()
         s.projects[p].runs[j].job = ""
         if !raw.is_empty() { s.finished.push(job.dir.clone()) }
     }
@@ -275,11 +293,28 @@ fn resume_run(mut s: State, j: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proc
             if s.nodes[n] == r.node && !busy(s, r.node) {
                 s.target = n
                 s.agent = a
-                submit_run(mut s, mut cmds, r.session)
+                submit_run(mut s, mut cmds, r.session, if r.tree.is_empty() { .None } else { .Some(r.tree.clone()) }, false)
                 return
             }
         }
     }
+}
+
+fn publish_run(mut s: State, j: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let p = s.projects[s.project]
+    if j >= p.runs.len() { return }
+    let r = p.runs[j].clone()
+    if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
+    for a in 0..AGENTS.len() {
+        for n in 0..s.nodes.len() {
+            if AGENTS[a] != r.agent || s.nodes[n] != r.node { continue }
+            s.agent = a
+            s.target = n
+            submit_run(mut s, mut cmds, "", .Some(r.tree.clone()), true)
+            return
+        }
+    }
+    s.notice = "The original machine is unavailable."
 }
 
 // Keep results recoverable until the desktop snapshot has been committed.
@@ -383,7 +418,7 @@ fn send_chat(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.
     if fresh { s.projects[i].tasks.push(text.clone()) }
     s.task = .Some(k)
     s.follow = text.clone()
-    submit_run(mut s, mut cmds, session)
+    submit_run(mut s, mut cmds, session, .None, false)
     s.task = .None
     s.follow = ""
     if prior == s.projects[i].runs.len() {
@@ -422,5 +457,28 @@ test "Chat dispatches reviewed turns and resumes only the matching project sessi
         assert s.projects[0].turns.len() == 1 && s.projects[0].runs.len() == 2
         let restored = std.json.decode<Vec<Project>>(std.json.encode(s.projects)) ?? []
         assert restored[0].turns[0] == 0 && restored[0].runs[0].output == "This is a desktop app."
+    }
+}
+
+test "a task run gets a worktree and its changes can be published once approved" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        let s = State { desktop: true, pool: "/pool", nodes: ["Local", "runner"], target: 1 }
+        let cmds = ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all("/pool") ?? { assert false; return }
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects("/pool/worker-runner", std.json.encode(agents))
+        s.projects[0].tasks.push("Fix export")
+        on(mut s, .Task(0), mut cmds)
+        start(mut s, mut cmds)
+        let dir = s.live[0].dir.clone()
+        let .Some(t) = read_ticket(dir) else { assert false; return }
+        assert t.tree.starts_with("T-1-") && valid_label(t.tree) && !t.publish
+        publish_run(mut s, 0, mut cmds)
+        assert s.projects[0].runs.len() == 1
+        assert save_projects("$dir/result", std.json.encode(Reply { status: "Done", output: "ok", changes: "+line" }))
+        assert poll(mut s, mut cmds)
+        publish_run(mut s, 0, mut cmds)
+        let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert next.publish && next.review && next.tree == t.tree
     }
 }

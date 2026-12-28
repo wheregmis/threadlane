@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -56,7 +56,7 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Refresh => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh => {}
         .Agent(a) => s.agent = a
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }

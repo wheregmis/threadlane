@@ -6,16 +6,32 @@ namespace threadlane
     prompt: str
     session: str = ""
     review: bool = false
+    @std.Json(omit_empty) tree: str = ""
+    publish: bool = false
 }
 
-fn turn(t: Ticket, settings: str) -> std.sys.Command {
+const OPENCODE_READ: str = r#"{"agent":{"threadlane-runner":{"mode":"primary","permission":{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow"}}}}"#
+
+/// A ticket with a worktree may edit it. Every other run only reads.
+fn turn(t: Ticket, settings: str, cwd: str) -> std.sys.Command {
+    let edit = !t.tree.is_empty()
+    let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
     let cmd = match t.agent {
-        0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"read-only\""]) }
-            else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", "read-only"]) }
-        1 => std.sys.argv_command(["claude", "--print", "--output-format", "json", "--tools", "Read,Grep,Glob"])
-        2 => std.sys.argv_command(["opencode", "run", "--format", "json"])
+        0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
+            else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
+        1 => std.sys.argv_command(["claude", "--print", "--output-format", "json", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
+        // OpenCode takes its project folder from PWD, not the process working directory.
+        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit)}",
+            "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
+    }
+    if edit && t.agent == 1 {
+        for a in ["--permission-mode", "acceptEdits", "--disallowedTools", denied("Bash(", ":*)")] { std.sys.arg(mut cmd, a) }
+    }
+    if edit && t.agent == 3 {
+        let deny = denied("\"command(", ")\"")
+        for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
     }
     if !settings.is_empty() {
         std.sys.arg(mut cmd, "--settings")
@@ -36,6 +52,12 @@ fn turn(t: Ticket, settings: str) -> std.sys.Command {
     move cmd
 }
 
+fn opencode_config(edit: bool) -> str {
+    if !edit { return OPENCODE_READ.clone() }
+    let shell = denied("\"", "*\":\"deny\"")
+    "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"allow\",\"external_directory\":\"deny\",\"bash\":{\"*\":\"allow\",$shell}}}}}"
+}
+
 fn value(row: std.json.Cursor, key: str) -> str {
     let field = row.field(key) ?? return ""
     field.as_str() ?? ""
@@ -49,7 +71,11 @@ fn unpack(mut reply: Reply, a: u64) {
         let key = match a { 0 => "thread_id", 1 => "session_id", 2 => "sessionID", _ => "conversation_id" }
         let id = value(row, key)
         if !id.is_empty() && !id.starts_with("-") { reply.session = id.clone() }
-        let kind = value(row, "type")
+        let kind = value(row, if a == 3 { "event" } else { "type" })
+        if kind == "error" {
+            let error = row.field("error") ?? row
+            body.push(value(error, "message"))
+        }
         if a == 0 && kind == "item.completed" {
             let item = row.field("item") ?? continue
             if value(item, "type") == "agent_message" { body.push(value(item, "text")) }
@@ -64,33 +90,59 @@ fn unpack(mut reply: Reply, a: u64) {
             body.push(value(result, "response"))
         }
     }
-    if !body.is_empty() && reply.status == "Done" { reply.output = move body }
+    if !body.is_empty() { reply.output = move body }
+    reply.output = short_label(reply.output, 65536)
 }
 
 fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
-    if t.agent >= AGENTS.len() || t.session.starts_with("-") { return .None }
+    if t.agent >= AGENTS.len() || t.session.starts_with("-") || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     .Some(move t)
 }
 
-fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(t) = read_ticket(dir) else { return 2u8 }
     if t.node != node { return 2u8 }
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
-    if t.review && !ask(dir, "$mode ${AGENTS[t.agent]} on $node in $cwd?\n${t.prompt}") {
+    // Pushing always needs an answer, whoever wrote the ticket.
+    let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
+    let question = if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
+        else { "$mode ${AGENTS[t.agent]} on $node in $place?\n${t.prompt}" }
+    if (t.review || t.publish) && !ask(dir, question) {
         let denied = Reply { status: "Declined", output: "Denied or expired before launch." }
         if save_projects("$dir/result", std.json.encode(denied)) { return 0u8 }
         return 2u8
     }
+    let home = std.os.env("HOME") ?? return 2u8
+    if t.publish {
+        return if save_projects("$dir/result", std.json.encode(publish(home, t))) { 0u8 } else { 2u8 }
+    }
+    let note = ""
+    let root = ""
+    let place = cwd.clone()
+    if !t.tree.is_empty() {
+        let prefix = git(cwd, ["rev-parse", "--show-prefix"])
+        if prefix.status == "Done" {
+            let made = prepare(home, cwd, t.tree)
+            if made.status != "Done" {
+                return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
+            }
+            root = made.output.clone()
+            place = std.path.normalize("$root/${prefix.output}")
+        } else {
+            t.tree = ""
+            note = "Not a Git checkout, so the agent ran read-only.\n"
+        }
+    }
     let settings = if t.agent == 1 && t.review {
         let exe = std.sys.Process.self_path() ?? return 2u8
-        hook_settings(exe, dir)
+        hook_settings(exe, dir, if root.is_empty() { ".*" } else { "Bash" })
     } else { "" }
-    let cmd = turn(t, settings)
-    std.sys.in_dir(mut cmd, cwd)
+    let cmd = turn(t, settings, place)
+    std.sys.in_dir(mut cmd, place)
     std.sys.timeout(mut cmd, 600000000000)
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -100,6 +152,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
         reply.status = "Session changed"
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
+    if !root.is_empty() { checkpoint(mut reply, cwd, root, t.prompt) }
+    if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
 
@@ -131,7 +185,7 @@ fn serve(node: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.
     }
 }
 
-const BINS: [str; 4] = ["codex", "claude", "opencode", "agy"]
+const BINS: [str; 4] = ["codex", "claude", "opencode2", "agy"]
 
 fn valid_label(name: str) -> bool {
     if name.is_empty() || name == "Local" || name.len() > 64 { return false }
@@ -156,7 +210,7 @@ fn available(pool: str, node: str, agent: u64) -> bool needs { std.sys.Clock, st
 
 test "resume flags keep session and follow-up in separate arguments" {
     for i in 0..AGENTS.len() {
-        let cmd = turn(Ticket { agent: i, node: "mac", session: "abc-123", prompt: "another turn" }, "")
+        let cmd = turn(Ticket { agent: i, node: "mac", session: "abc-123", prompt: "another turn" }, "", "/code")
         assert cmd.args.contains("abc-123")
         assert cmd.args[cmd.args.len() - 1] == "another turn"
         let flag = ["resume", "--resume", "--session", "--conversation"]
@@ -169,7 +223,7 @@ test "native event streams return the session and final text" {
         "{\"thread_id\":\"x\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}",
         "{\"session_id\":\"x\",\"result\":\"ok\"}",
         "{\"sessionID\":\"x\",\"type\":\"text\",\"part\":{\"text\":\"ok\"}}",
-        "{\"conversation_id\":\"x\",\"type\":\"result\",\"result\":{\"response\":\"ok\"}}",
+        "{\"event\":\"result\",\"conversation_id\":\"x\",\"result\":{\"response\":\"ok\"}}",
     ]
     for a in 0..4u64 {
         let r = Reply { status: "Done", output: events[a].clone() }
@@ -197,4 +251,20 @@ test "a shared ticket can only be claimed once" {
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.create_dir("$dir/claimed") ?? return false
     true
+}
+
+test "only a ticket with a worktree can edit, and never pushes by itself" {
+    for a in 0..AGENTS.len() {
+        let read = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go" }, "", "/code").args, " ")
+        let edit = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go", tree: "T-1-x" }, "", "/code").args, " ")
+        let grant = ["workspace-write", "Edit,Write,Bash", "\"*\":\"allow\"", "proceed-in-sandbox"]
+        assert edit.contains(grant[a]) && !read.contains(grant[a])
+        if a > 0 { assert edit.contains("git push") }
+    }
+}
+
+test "a failed agent shows its own message" {
+    let r = Reply { status: "Failed (exit 1)", output: "{\"sessionID\":\"x\",\"type\":\"error\",\"error\":{\"message\":\"No credit\"}}" }
+    unpack(mut r, 2)
+    assert r.output == "No credit" && r.session == "x"
 }

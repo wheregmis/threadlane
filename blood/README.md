@@ -42,12 +42,37 @@ the original CLI and machine. Keep the same login, checkout and worker name.
 The CLI must still retain that session. The worker flags a changed session ID
 in history. Older runs without a session ID can only start fresh.
 
-All desktop agents wait for launch approval, including resumed turns. Claude's
-PreToolUse hook also pauses individual tool calls for the Inbox. Its built-in
-tools are limited to Read, Grep and Glob. Codex requests a read-only sandbox.
-OpenCode and Antigravity use their own permission settings and can edit files.
-After launch these three CLIs handle their own tool permissions. A CLI requiring
-a terminal can fail in this noninteractive worker.
+All desktop agents wait for launch approval, including resumed turns. A CLI
+requiring a terminal can fail in this noninteractive worker. OpenCode needs
+version 2, installed as `opencode2`.
+
+## Worktrees, changes and pull requests
+
+A task run works in `~/.threadlane-worktrees/<task>` on its own branch,
+`threadlane-blood/<task>`, on the machine that runs it. The branch starts at the
+checkout's current commit, so uncommitted changes in the checkout are not
+included. Later runs and resumed sessions of the task reuse it. When the run
+ends, the worker commits what is left and the task shows the diff.
+
+**Open draft pull request** asks in the Inbox, then pushes the branch to `origin`
+and opens a draft with `gh`, or updates the pull request the branch already
+has. `gh` must be signed in on the machine that ran the task.
+
+| Agent | In a worktree |
+|---|---|
+| Codex | `workspace-write` sandbox |
+| Claude | Edits files itself. Each shell command waits in the Inbox |
+| OpenCode | Edits and runs commands. Paths outside the worktree are refused |
+| Antigravity | Edits and runs commands in its terminal sandbox |
+
+Claude, OpenCode and Antigravity also start with rules that refuse `git push`
+and the `gh` commands that change something. Those rules catch the plain
+commands. They are not a sandbox.
+
+Chat, `--run-task` and a folder that is not a Git checkout run in place and read
+only. Antigravity has no read-only switch there and follows its own settings.
+Claude's tool calls in Chat each wait in the Inbox. Worktrees are not removed
+for you. Use `git worktree remove` in the checkout.
 
 ## Run over SSH
 
@@ -144,7 +169,8 @@ Do not clear a claim to retry a running job. If a claimed process dies, check
 the checkout before starting another run.
 
 This version uses a Blood JSON protocol over SSH with a 1 MiB frame limit.
-It connects Blood peers. Rust iroh clients and pairing codes use a different
+Build both ends from the same revision, since a link refuses another protocol
+version. It connects Blood peers. Rust iroh clients and pairing codes use a different
 protocol.
 
 ## Optional shared-directory workers
@@ -183,7 +209,7 @@ Each target has one slot per desktop. A shared ticket can be claimed once.
 A queued task stays with its target when a worker goes offline. A crashed
 worker's claimed job is never automatically replayed.
 
-Each worker uses its own checkout. File changes stay on that machine.
+Rebuild every worker when you update the desktop. Each worker uses its own checkout. File changes stay on that machine.
 For workers without a shared filesystem, use the SSH setup above.
 
 ## Terminal runs
@@ -194,7 +220,7 @@ From the root after `make build`, run
 ./blood/threadlane --run-task Codex "Summarize the tests"
 ```
 
-Use `Codex` (codex), `Claude` (claude), `OpenCode` (opencode) or
+Use `Codex` (codex), `Claude` (claude), `OpenCode` (opencode2) or
 `Antigravity` (agy). The terminal command itself authorizes a fresh local
 run. It runs independently of desktop approvals and history.
 

@@ -2,11 +2,11 @@ namespace threadlane
 
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
-const RELAY_VERSION: u64 = 1
+const RELAY_VERSION: u64 = 2
 const FRAME_LIMIT: u64 = 1048576
 
 @derive(std.Json) struct Exchange {
-    version: u64 = 1
+    version: u64 = RELAY_VERSION
     node: str
     id: str = ""
     ticket: str = ""
@@ -16,7 +16,7 @@ const FRAME_LIMIT: u64 = 1048576
 }
 
 @derive(std.Json) struct Update {
-    version: u64 = 1
+    version: u64 = RELAY_VERSION
     node: str
     id: str
     installed: Vec<str> = []
@@ -333,9 +333,9 @@ test "relay confines a worker to its own version, route and request tokens" {
     let q = Exchange { node: "runner", id: ".job-1", ticket: "job" }
     assert valid_exchange(q, "runner")
     assert !valid_exchange(q, "other")
-    q.version = 2
+    q.version = RELAY_VERSION + 1
     assert !valid_exchange(q, "runner")
-    q.version = 1
+    q.version = RELAY_VERSION
     for id in ["../", ".job-../x", ".job-a/b", ".job-x..y", "worker-runner"] {
         q.id = id.clone()
         assert !valid_exchange(q, "runner")
