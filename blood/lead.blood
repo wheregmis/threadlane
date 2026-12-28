@@ -22,6 +22,9 @@ const PLAN_LIMIT: u64 = 12
     tasks: Vec<Step> = []
     @std.Json(omit_empty) ask: str = ""
     @std.Json(omit_empty) options: Vec<str> = []
+    // The number of the choice the agent would take, from 1, and its reason. 0 when it has none.
+    pick: u64 = 0
+    @std.Json(omit_empty) why: str = ""
     // Notes for the project to add, and the numbers of ones to retire.
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
@@ -92,6 +95,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     let plan = std.json.decode<Plan>(rest[0..end].trim()) ?? std.json.decode<Plan>(rest[0..rest.find("```") ?? rest.len()].trim()) ?? return Answer { message, plan: Plan {}, problem: "The plan was not valid JSON." }
     let problem = ""
     for o in plan.options { if o.trim().is_empty() || o.contains("\n") { problem = "A choice in its question is not one line." } }
+    if plan.pick > plan.options.len() { plan.pick = 0 }
     if plan.tasks.len() > PLAN_LIMIT { problem = "The plan has more than $PLAN_LIMIT tasks." }
     for i in 0..plan.tasks.len() {
         let t = plan.tasks[i]
@@ -136,6 +140,54 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
     std.text.join(rows, "\n")
 }
 
+// An approval of some of a plan's tasks: this, then their numbers as JSON.
+const ONLY: str = "only "
+// What a plan's run says about the tasks the person did not want.
+const UNWANTED: str = "You did not start: "
+
+fn only_of(said: str) -> Vec<u64> { if said.starts_with(ONLY) { std.json.decode<Vec<u64>>(said[ONLY.len()..said.len()]) ?? [] } else { [] } }
+
+/// Why these tasks of a plan cannot start without the others, or empty.
+fn only_problem(plan: Plan, only: Vec<u64>) -> str {
+    if only.is_empty() { return "Choose at least one task." }
+    for n in only {
+        if n == 0 || n > plan.tasks.len() { return "The plan has no task $n." }
+        for a in plan.tasks[n - 1].after { if !only.contains(a) { return "Task $n waits for task $a, so choose both." } }
+    }
+    ""
+}
+
+/// Tick a task of a plan or clear it, given those that are cleared. The ones it waits for come with it, and the ones that
+/// wait for it go with it.
+fn toggle_step(plan: Plan, cleared: Vec<u64>, n: u64) -> Vec<u64> {
+    if n == 0 || n > plan.tasks.len() { return cleared.clone() }
+    if !cleared.contains(n) {
+        let out = cleared.clone()
+        out.push(n)
+        for i in n..plan.tasks.len() { if !out.contains(i + 1) && plan.tasks[i].after.any(|a| out.contains(a)) { out.push(i + 1) } }
+        return move out
+    }
+    let back: Vec<u64> = [n]
+    for i in 0..n { if back.contains(n - i) { for a in plan.tasks[n - i - 1].after { back.push(a) } } }
+    let out: Vec<u64> = []
+    for x in cleared { if !back.contains(x) { out.push(x) } }
+    move out
+}
+
+/// A plan's question as its tasks, each with its lines, and the lines that belong to none.
+fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
+    let steps: Vec<Vec<str>> = []
+    let rest: Vec<str> = []
+    let lines = std.text.lines(question)
+    for i in 1..lines.len() {
+        // A goal's own lines are indented, so they never look like the next task.
+        if lines[i].starts_with("${steps.len() + 1}. ") { steps.push([lines[i].clone()]) }
+        else if lines[i].starts_with("   ") && !steps.is_empty() && rest.is_empty() { let at = steps.len() - 1; steps[at].push(lines[i].trim()) }
+        else { rest.push(lines[i].clone()) }
+    }
+    (move steps, move rest)
+}
+
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if reply.status == DONE {
@@ -156,7 +208,8 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
 
 /// Turn an approved plan into queued tasks. The answer, the tasks and their runs land together, so it happens once.
 fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let ok = said == "allow" || said == "later"
+    let only = only_of(said)
+    let ok = said == "allow" || said == "later" || !only.is_empty()
     let changes: Vec<Change> = []
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
@@ -164,16 +217,18 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         if rows.is_empty() { return }
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
-            if said == "allow" { changes = plan.board.clone() }
+            if said != "later" { changes = plan.board.clone() }
             // Tasks that a task suggests start from its changes, and count toward the same goal.
             let goal = if said == "later" { 0 } else if num_at(rows, 0, 7) != TASK { num_at(rows, 0, 1) } else { num_at(rows, 0, 6) }
             let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", node: text_at(rows, 0, 3), model: text_at(rows, 0, 5) }
             let team = load_team(mut tx)?
             let ids: Vec<u64> = []
+            let unwanted: Vec<str> = []
             for t in plan.tasks {
+                if !only.is_empty() && !only.contains(ids.len() + 1) { ids.push(0); unwanted.push(headline(t.title, 100)); continue }
                 let after: Vec<u64> = []
                 if num_at(rows, 0, 7) == TASK { after.push(num_at(rows, 0, 1)) }
-                for n in t.after { after.push(ids[n - 1]) }
+                for n in t.after { if ids[n - 1] > 0 { after.push(ids[n - 1]) } }
                 let text = step_text(t)
                 let other: Option<u64> = if t.project.is_empty() { .None } else { named_project(s, t.project) }
                 let id = add_task(mut tx, if other is .Some(n) { s.projects[n].id } else { num_at(rows, 0, 4) }, text, if other.is_some() { GOAL } else { TASK }, after, goal)?
@@ -195,6 +250,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 r.approved = true
                 if said != "later" { let _ = enqueue(mut tx, id, r)? }
             }
+            if !unwanted.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = ltrim(output || ?, char(10)) WHERE id = ?", [txt("\n\n$UNWANTED${std.text.join(unwanted, "; ")}"), num(run)])? }
         }
         let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { DONE } else { DECLINED }), num(run)])?
         // The reason goes back to the same session, so the agent can propose something better.
@@ -272,6 +328,8 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             }
             let .Some(j) = lead else { break }
             if !ready { break }
+            let parts = p.runs[j].output.split(UNWANTED)
+            if parts.len() > 1 { lines.push("\nThe person did not want these tasks from your plan, so do not propose them again: ${parts[parts.len() - 1]}") }
             lines.push("\nTell the person what was achieved, what failed and what they should check, in a few sentences. Each task's changes are on its own branch, not merged. Propose more tasks only if the goal is not met.\n\n$PLAN_FORM")
             let r = p.runs[j].clone()
             told.push(goal)
@@ -310,6 +368,41 @@ test "a lead's reply is a message, a checked plan, or a reason it cannot be used
     for bad in ["{\"tasks\":[{\"title\":\"A\",\"after\":[1]}]}", "{\"tasks\":[{\"title\":\" \"}]}", "{\"tasks\":[{\"title\":\"A\",\"agent\":\"Bob\"}]}", "{nope"] {
         let b = read_plan("x\n```threadlane\n$bad\n```", [])
         assert !b.problem.is_empty() && b.plan.tasks.is_empty()
+    }
+}
+
+test "a plan's tasks are chosen together with those they wait for" {
+    let plan = Plan { tasks: [Step { title: "A", goal: "Do\n2. this" }, Step { title: "B", after: [1] }, Step { title: "C", after: [2] }, Step { title: "D" }] }
+    assert toggle_step(plan, [], 1) == [1, 2, 3] && toggle_step(plan, [1, 2, 3], 2) == [3] && toggle_step(plan, [3], 4) == [3, 4] && toggle_step(plan, [], 9).is_empty()
+    assert only_problem(plan, [1, 2, 4]).is_empty() && only_problem(plan, [2]).contains("waits for task 1") && !only_problem(plan, []).is_empty() && !only_problem(plan, [5]).is_empty()
+    assert only_of("only [1,3]") == [1, 3] && only_of("allow").is_empty()
+    let (steps, rest) = plan_rows("${plan_question(plan, Run { task: 0, agent: "Claude", status: "", node: "Local" }, [])}\nAlso change the board:\n- Stop T-1")
+    assert steps.len() == 4 && steps[0] == ["1. A (Claude)", "Do", "2. this"] && rest.len() == 2
+}
+
+test "only the chosen tasks of a plan start, and the lead hears which were not wanted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let goal = add_task(mut db, 1, "Ship export", GOAL, [])?
+        let run = enqueue(mut db, goal, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s" })?
+        let plan = Plan { tasks: [Step { title: "Build" }, Step { title: "Document" }, Step { title: "Test", after: [1] }] }
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(run)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert answer(mut db, run, PLAN_REQUEST, true, "${ONLY}[1,3]")?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.tasks.len() == 3 && p.tasks[2].text == "Test" && p.tasks[2].after == [p.tasks[1].id] && p.runs.len() == 3 && p.runs[0].status == DONE && p.runs[0].output == "${UNWANTED}Document"
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE'", [])?
+        let _ = sync(mut db, mut s)?
+        report_goals(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[3].prompt.contains("do not propose them again: Document")
+        assert decided_words("Start?", "${ONLY}[1,3]", false) == "Approved only 1 and 3: Start?"
     }
 }
 

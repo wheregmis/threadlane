@@ -5,8 +5,9 @@ const ASK_REQUEST: str = "ask"
 
 const ASK_FORM: str = "If you cannot go on without a decision from the person, stop there and end your reply with one block in exactly this form. Their answer continues this session:
 ```threadlane
-{\"ask\":\"One short question\",\"options\":[\"First choice\",\"Second choice\"]}
-```"
+{\"ask\":\"One short question\",\"options\":[\"First choice\",\"Second choice\"],\"pick\":1,\"why\":\"One short reason\"}
+```
+`pick` is the number of the choice you would take, starting at 1, and `why` is your reason. Leave both out if you have no preference."
 
 const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not start it. Suggest it by ending your reply with one block in exactly this form:
 ```threadlane
@@ -18,7 +19,7 @@ fn manners(chat: bool) -> str { if chat { "\n\n---\nIn this chat you are also th
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]
-    for o in plan.options { rows.push("- $o") }
+    for n in 0..plan.options.len() { rows.push("- ${plan.options[n]}${if plan.pick != n + 1 { "" } else if plan.why.trim().is_empty() { " (recommended)" } else { " (recommended: ${headline(plan.why, 200)})" }}") }
     std.text.join(rows, "\n")
 }
 
@@ -63,12 +64,31 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
 /// Send the person's answer to the agent that asked. It continues without another approval, in the same session and worktree.
 fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<Paper> = []) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if text.trim().is_empty() { return false }
+    let lesson = lesson_of(r, text)
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at) SELECT id, request, question, ?, 1, ? FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(text.trim()), num(unix_now().to_u64()), num(r.id)])?
         if run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(r.id)])? == 0 { return false }
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: text.trim(), images: images.clone(), tree: r.tree.clone(), approved: true }
+        // A guest's words never become notes.
+        if !lesson.is_empty() && read_sql(mut tx, "SELECT 1 FROM options WHERE name = ?", [txt("guest:${r.node}")])?.is_empty() {
+            let _ = add_note(mut tx, num_at(read_sql(mut tx, "SELECT project FROM tasks WHERE id = ?", [num(task)])?, 0, 0), task, lesson)?
+        }
         enqueue(mut tx, task, next)? != 0
     }?
+}
+
+/// What later agents can learn when the person takes another choice than the recommended one, or empty.
+/// shortcut: an answer in the person's own words can also be a question, so only the nightly tidying looks at those.
+priv fn lesson_of(r: Run, text: str) -> str {
+    let plan = std.json.decode<Plan>(r.plan) ?? return ""
+    if plan.pick == 0 || plan.pick > plan.options.len() || plan.options[plan.pick - 1] == text.trim() || !plan.options.contains(text.trim()) { return "" }
+    "Asked \"${headline(plan.ask, 140)}\", the person chose \"${headline(text, 90)}\". The agent had recommended \"${headline(plan.options[plan.pick - 1], 90)}\"${if plan.why.trim().is_empty() { "." } else { ": ${headline(plan.why, 90)}" }}"
+}
+
+/// The number of the choice the agent recommends and its reason, or 0.
+fn recommended(r: Run) -> (u64, str) {
+    let plan = std.json.decode<Plan>(r.plan) ?? return (0, "")
+    (plan.pick, plan.why.trim().clone())
 }
 
 /// The choices an open question offers.
@@ -94,16 +114,19 @@ test "an agent's question waits for words, and its suggestions build on its work
         hub_step(mut db, mut s)?
         let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
         assert t.title == "Add export" && t.prompt.starts_with("Add export\n") && t.prompt.contains("\"ask\"")
-        let asked = Reply { status: "Done", output: "Half done.\n```threadlane\n{\"ask\":\"Which format?\",\"options\":[\"CSV\",\"JSON\"]}\n```", session: "s-1", changes: "a.txt" }
+        let asked = Reply { status: "Done", output: "Half done.\n```threadlane\n{\"ask\":\"Which format?\",\"options\":[\"CSV\",\"JSON\"],\"pick\":2,\"why\":\"Keeps types\"}\n```", session: "s-1", changes: "a.txt" }
         assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
         hub_step(mut db, mut s)?
         let r = s.projects[0].runs[0].clone()
-        assert r.status == "Waiting on you" && r.changes == "a.txt" && choices(r).len() == 2 && s.live[0].question.starts_with("Which format?")
+        assert r.status == "Waiting on you" && r.changes == "a.txt" && choices(r).len() == 2 && s.live[0].question == "Which format?\n- CSV\n- JSON (recommended: Keeps types)"
         // Yes and no do not answer it. Words do, once.
         assert !answer(mut db, r.id, ASK_REQUEST, true)?
         assert reply_to(mut db, task, r, "CSV")? && !reply_to(mut db, task, r, "JSON")?
         hub_step(mut db, mut s)?
         let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
+        // Another choice than the recommended one is kept for later agents. The recommended one teaches nothing.
+        assert s.notes.len() == 1 && s.notes[0].task == task && s.notes[0].text == "Asked \"Which format?\", the person chose \"CSV\". The agent had recommended \"JSON\": Keeps types"
+        assert lesson_of(r, "JSON").is_empty() && lesson_of(r, "What is the difference?").is_empty()
         assert next.prompt == "CSV" && next.session == "s-1" && next.tree == t.tree && s.projects[0].runs[0].status == "Done"
         // Suggested tasks leave this one done, and start from its changes if approved.
         let more = Reply { status: "Done", output: "Done.\n```threadlane\n{\"tasks\":[{\"title\":\"Document export\"}]}\n```", session: "s-1", changes: "a.txt" }

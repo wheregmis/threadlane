@@ -177,6 +177,24 @@ fn step_ask(mut s: State, by: i64) {
     }
 }
 
+/// Whether this question is the one with its buttons on screen: the open one in Inbox, or any on its task's page.
+fn on_show(s: State, job: Live) -> bool {
+    if s.view.page == .Inbox { return open_ask(s) is .Some(n) && ask_id(s, s.live[n]) == ask_id(s, job) }
+    s.view.page == .Tasks && s.project == job.project && s.task == .Some(s.projects[job.project].runs[job.index].task)
+}
+
+fn cleared_of(s: State, job: Live) -> Vec<u64> { if s.view.cleared_for == ask_id(s, job) { s.view.cleared.clone() } else { [] } }
+
+/// What approving an open question does, with only the ticked tasks of a plan. None when no task is ticked.
+fn approval(s: State, job: Live) -> Option<Msg> {
+    let r = s.projects[job.project].runs[job.index]
+    let cleared = cleared_of(s, job)
+    if job.request != PLAN_REQUEST || cleared.is_empty() { return .Some(.Answer(r.id, job.request.clone(), true)) }
+    let only: Vec<u64> = []
+    for n in 1..(std.json.decode<Plan>(r.plan) ?? Plan {}).tasks.len() + 1 { if !cleared.contains(n) { only.push(n) } }
+    if only.is_empty() { .None } else { .Some(.StartOnly(r.id, only)) }
+}
+
 /// The keys that move between questions and answer the open one.
 fn ask_keys(s: State, mut v: ui.View<Msg>) {
     let .Some(n) = open_ask(s) else { return }
@@ -192,6 +210,6 @@ fn ask_keys(s: State, mut v: ui.View<Msg>) {
         for c in 0..offered.len() { if c < 9 { v.key(.Char { ch: 49 + c.to_u32() }, ui.Mods {}, .Reply(r.id, offered[c].clone())) } }
         return
     }
-    v.key(.Enter, CMD, .Answer(r.id, job.request.clone(), true))
+    if approval(s, job) is .Some(yes) { v.key(.Enter, CMD, yes.clone()) }
     v.key(.Backspace, CMD, .Answer(r.id, job.request.clone(), false))
 }

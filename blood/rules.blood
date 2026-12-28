@@ -127,6 +127,11 @@ fn decided_words(question: str, said: str, auto: bool) -> str {
     let asked = headline(question.replace("\n", " "), 160)
     if said == "allow" { return "${if auto { "Allowed by your settings" } else { "Approved" }}: $asked" }
     if said == "later" { return "Saved for later: $asked" }
+    if !only_of(said).is_empty() {
+        let parts: Vec<str> = []
+        for n in only_of(said) { parts.push("$n") }
+        return "Approved only ${std.text.join(parts, " and ")}: $asked"
+    }
     if said == "deny" { return "Declined: $asked" }
     if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\": $asked" }
     "Answered \"${headline(said, 120)}\": $asked"
