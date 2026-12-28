@@ -106,8 +106,9 @@ fn publish(home: str, t: Ticket, title: str, text: str) -> Reply needs { std.sys
     move made
 }
 
-fn gh(dir: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
+fn gh(dir: str, args: Vec<str>, env: Option<Vec<str>> = .None) -> Reply needs { std.sys.Process } {
     let cmd = std.sys.command("gh")
+    cmd.env = env.clone()
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, dir)
     std.sys.timeout(mut cmd, 120000000000)
