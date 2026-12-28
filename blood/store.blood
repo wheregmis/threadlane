@@ -376,6 +376,8 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     if load_flags(mut db, mut s)? { changed = true }
     if load_guesses(mut db, mut s)? { changed = true }
     if load_choices(mut db, mut s)? { changed = true }
+    // Another window may have archived the project whose settings are open here.
+    if s.project < s.projects.len() && s.projects[s.project].gone_as > 0 { s.view.managing = false }
     changed
 }
 

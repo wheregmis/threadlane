@@ -271,6 +271,7 @@ test "the project settings open over the page with the name filled in, and close
             send(mut h, mut scene, .Up { x: 430.0, y: 86.0 })
             handle(mut h, mut db)
             assert h.s.view.managing
+            on(mut h.s, .ProjectText("Other"), mut ui.Cmds.new<Msg>())
             if way == 0 { send(mut h, mut scene, .Key { key: .Escape }) }
             else if way == 1 { send(mut h, mut scene, .Down { x: 110.0, y: 96.0 }); send(mut h, mut scene, .Up { x: 110.0, y: 96.0 }) }
             else { assert tap(mut h, mut db, mut scene, mut sh, "Cancel") }
@@ -288,6 +289,10 @@ test "the project settings open over the page with the name filled in, and close
         assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.project_text == "Shop"
         on(mut h.s, .ProjectText("x".repeat(81)), mut ui.Cmds.new<Msg>())
         assert tap(mut h, mut db, mut scene, mut sh, "Rename") && h.s.view.managing && !h.s.view.notice.is_empty()
+        // Archived from somewhere else, the project takes its dialog along.
+        assert put_project(mut db, h.s.projects[0], ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut h.s)?
+        assert !h.s.view.managing
     }
 }
 
