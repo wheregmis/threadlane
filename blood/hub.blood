@@ -26,6 +26,9 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     approved: bool = false
     // Empty for the CLI's own default.
     @std.Json(omit_empty) model: str = ""
+    // Set after a failure that passes: when to start again, and how often that happened.
+    due: u64 = 0
+    tries: u64 = 0
 }
 
 struct Live {
@@ -41,6 +44,10 @@ struct Live {
     output: str
     @std.Json(omit_empty) session: str = ""
     @std.Json(omit_empty) changes: str = ""
+    // The CLI's own error, whether it is a usage limit, and after how many seconds the run can go on.
+    @std.Json(omit_empty) error: str = ""
+    limit: bool = false
+    wait: u64 = 0
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -133,6 +140,7 @@ struct Choice { node: str = "", reason: str = "" }
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
+    if r.due > unix_now().to_u64() { return Choice { reason: r.waiting.clone() } }
     if !r.publish && !s.projects[i].turns.contains(r.task) {
         let names = unmet(s.projects[i], r.task)
         if !names.is_empty() { return Choice { reason: "Waits for $names" } }
@@ -199,7 +207,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
-            let prompt = if !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
+            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
                 lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task), routine_note(s, p, r.task))
@@ -245,6 +253,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
+        if postpone(mut db, r, dir, lead, reply)? { return }
         if lead { settle_lead(mut db, r, dir, move reply)? } else { settle(mut db, r, dir, reply)? }
         return
     }

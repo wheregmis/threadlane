@@ -78,7 +78,18 @@ fn unpack(mut reply: Reply, a: u64) {
         let kind = value(row, if a == 3 { "event" } else { "type" })
         if kind == "error" {
             let error = row.field("error") ?? row
-            body.push(value(error, "message"))
+            reply.error = value(error, "message")
+            if value(error, "type").contains("limit") { reply.limit = true }
+            reply.wait = (error.u64_or("retryAfterMs", 0) ?? 0) / 1000
+        }
+        if a == 0 && kind == "turn.failed" {
+            let error = row.field("error") ?? continue
+            reply.error = value(error, "message")
+        }
+        if a == 1 && kind == "rate_limit_event" {
+            let info = row.field("rate_limit_info") ?? continue
+            reply.limit = value(info, "status") == "rejected"
+            reply.wait = if reply.limit { info.u64_or("resetsAt", 0) ?? 0 } else { 0 }
         }
         if a == 0 && kind == "item.completed" {
             let item = row.field("item") ?? continue
@@ -87,7 +98,9 @@ fn unpack(mut reply: Reply, a: u64) {
                 body.push(value(item, "text"))
             }
         }
-        if a == 1 && kind == "result" { body.push(value(row, "result")) }
+        if a == 1 && kind == "result" {
+            if row.bool_or("is_error", false) ?? false { reply.error = value(row, "result") } else { body.push(value(row, "result")) }
+        }
         if a == 2 && kind == "text" {
             let part = row.field("part") ?? continue
             body.push(value(part, "text"))
@@ -95,7 +108,16 @@ fn unpack(mut reply: Reply, a: u64) {
         if a == 3 && kind == "result" {
             let result = row.field("result") ?? continue
             body.push(value(result, "response"))
+            reply.error = value(result, "error")
+            // This CLI can report a failure and still exit normally.
+            if !reply.error.is_empty() && reply.status == "Done" { reply.status = "Failed" }
         }
+    }
+    // A CLI also reports errors it recovered from. Only the last one of a failed run matters.
+    if reply.status == "Done" { reply.error = "" }
+    if !reply.error.is_empty() {
+        if !body.is_empty() { body.push("\n\n") }
+        body.push(reply.error)
     }
     if !body.is_empty() { reply.output = move body }
     reply.output = short_label(reply.output, 65536)
@@ -160,6 +182,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     std.sys.in_dir(mut cmd, place)
     let reply = supervise(cmd, dir, t.agent, 7200000000000)
     unpack(mut reply, t.agent)
+    judge(mut reply)
     if !t.session.is_empty() && !reply.session.is_empty() && t.session != reply.session {
         reply.status = "Session changed"
         reply.output = "The CLI created a different session.\n${reply.output}"

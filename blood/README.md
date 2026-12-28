@@ -67,6 +67,16 @@ lead's plan use the lead's model when they use the same agent. The list comes fr
 the CLIs on this computer. For another machine you can type any name. The window
 forgets your pick when it closes.
 
+## When an agent hits a limit or an outage
+
+A run that reaches a usage limit keeps its place and continues when the limit
+resets. The task shows the time. If the CLI does not say when that is, Threadlane
+tries every half hour for a day. After an overload or a lost connection it tries
+again after 30 seconds, 2 minutes and 8 minutes. You approved the run already, so
+it does not ask again. Stop withdraws a waiting run, for example to give the task to
+another agent. Any other failure, such as an expired login, ends the run and shows
+the CLI's own message.
+
 ## Give a goal to a lead
 
 In **New task**, describe what you want and choose **Plan with** your agent, or
