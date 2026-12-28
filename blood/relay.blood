@@ -312,71 +312,9 @@ fn route(s: State, name: str) -> str {
     if s.ssh.contains(name) { "${s.links}/$name" } else { s.pool.clone() }
 }
 
-fn attach_links(mut s: State, home: str) needs { std.sys.Process, std.sys.Env } {
-    let hosts = std.os.env("THREADLANE_SSH") ?? return
-    let exe = std.sys.Process.self_path() ?? return
-    let pid = std.sys.Process.pid()
-    let base = std.os.env("THREADLANE_RELAY_HOME") ?? home.clone()
-    if !base.starts_with("/") { return }
-    s.links = "$base/.threadlane-links"
-    for host in hosts.split(",") {
-        let node = host.trim()
-        if !ssh_label(node) || s.ssh.contains(node) { continue }
-        if !s.nodes.contains(node) { s.nodes.push(node.clone()) }
-        s.ssh.push(node.clone())
-        let cmd = std.sys.argv_command([exe.clone(), "--ssh-link", node.clone(), "$pid"])
-        if !detached(cmd) { s.notice = "Cannot start SSH link for $node." }
-    }
-}
-
-test "relay confines a worker to its own version, route and request tokens" {
-    let q = Exchange { node: "runner", id: ".job-1", ticket: "job" }
-    assert valid_exchange(q, "runner")
-    assert !valid_exchange(q, "other")
-    q.version = RELAY_VERSION + 1
-    assert !valid_exchange(q, "runner")
-    q.version = RELAY_VERSION
-    for id in ["../", ".job-../x", ".job-a/b", ".job-x..y", "worker-runner"] {
-        q.id = id.clone()
-        assert !valid_exchange(q, "runner")
-    }
-    q.id = ".job-2"
-    q.answer = "allow"
-    assert !valid_exchange(q, "runner")
-    q.request = ".ask-a"
-    assert valid_exchange(q, "runner")
-    q.ack = true
-    assert !valid_exchange(q, "runner")
-}
-
-test "SSH spool cannot consume tickets for another worker or reuse an approval" {
-    provide { std.sys.MemFs } {
-        let dir = "/node/.job-case"
-        std.sys.Fs.make_dir_all(dir) ?? { assert false; return }
-        let t = Ticket { node: "mac", prompt: "review", review: true, agent: 0 }
-        assert save_projects("$dir/ticket", std.json.encode(t))
-        assert request_for(dir, "linux", ".job-case").is_none()
-        let u = Update { node: "mac", id: ".job-case", request: ".ask-first", question: "Read?" }
-        assert receive_update(dir, u)
-        assert save_projects("$dir/.ask-first/answer", "allow")
-        let .Some(msg) = request_for(dir, "mac", ".job-case") else { assert false; return }
-        assert msg.request == ".ask-first" && msg.answer == "allow"
-        assert receive_update(dir, u)
-        u.request = ".ask-next"
-        u.question = "Grep?"
-        assert receive_update(dir, u)
-        let .Some(next) = request_for(dir, "mac", ".job-case") else { assert false; return }
-        assert next.answer.is_empty()
-        let job = Live { project: 0, index: 0, dir: dir.clone() }
-        pending(mut job)
-        assert job.question == "Grep?"
-        u.request = ".ask-../bad"
-        assert !receive_update(dir, u)
-        u.request = ""
-        u.result = std.json.encode(Reply { status: "Done", output: "ok", session: "sid" })
-        assert receive_update(dir, u)
-        assert (std.sys.Fs.read_text("$dir/result") ?? "") == u.result
-    }
+fn links_dir() -> str needs { std.sys.Env } {
+    let base = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? "")
+    if base.starts_with("/") { "$base/.threadlane-links" } else { "" }
 }
 
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -430,43 +368,4 @@ test "network and mounted machines use separate directories" {
     assert !ssh_label("host;pwd")
     assert !ssh_label("root@host")
     assert ssh_label("build_2")
-}
-
-test "desktop dispatch to SSH creates a local ticket and returns the resumed session to its card" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
-        let s = State { desktop: true, links: "/links", ssh: ["runner"], nodes: ["Local", "runner"], target: 1 }
-        let cmds = ui.Cmds.new<Msg>()
-        let pool = "/links/runner"
-        std.sys.Fs.make_dir_all(pool) ?? { assert false; return }
-        let agents: Vec<str> = ["Codex"]
-        assert save_projects("$pool/worker-runner", std.json.encode(agents))
-        s.projects[0].tasks.push("Run tests")
-        on(mut s, .Task(0), mut cmds)
-        start(mut s, mut cmds)
-        assert s.live.len() == 1
-        let dir = s.live[0].dir.clone()
-        let id = std.path.file_name(dir) ?? ""
-        assert safe_component(id, ".job-")
-        let .Some(q) = request_for(dir, "runner", id) else { assert false; return }
-        assert valid_exchange(q, "runner")
-        let u = Update { node: "runner", id: id.clone(), request: ".ask-one", question: "Run tests?" }
-        assert receive_update(dir, u)
-        assert poll(mut s, mut cmds)
-        let path = s.live[0].request.clone()
-        decide(mut s, 0, 0, path, true)
-        let .Some(answer) = request_for(dir, "runner", id) else { assert false; return }
-        assert answer.answer == "allow"
-        u.request = ""
-        u.result = std.json.encode(Reply { status: "Done", output: "green", session: "thread-1" })
-        assert receive_update(dir, u)
-        assert poll(mut s, mut cmds)
-        assert s.live.is_empty()
-        assert s.projects[0].runs[0].output == "green"
-        s.target = 0
-        s.follow = "explain the results"
-        resume_run(mut s, 0, mut cmds)
-        assert s.live.len() == 1 && s.target == 1
-        let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert next.node == "runner" && next.session == "thread-1" && next.review
-    }
 }

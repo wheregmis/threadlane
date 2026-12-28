@@ -13,6 +13,12 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     @std.Json(omit_empty) changes: str = ""
     publish: bool = false
     output: str = ""
+    // Set while the hub is working on the run: its open question, or why it has not started.
+    @std.Json(omit_empty) request: str = ""
+    @std.Json(omit_empty) question: str = ""
+    @std.Json(omit_empty) waiting: str = ""
+    id: u64 = 0
+    live: bool = false
 }
 
 struct Live {
@@ -21,94 +27,6 @@ struct Live {
     dir: str
     request: str = ""
     question: str = ""
-    ticks: u64 = 0
-}
-
-fn start(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let .Some(k) = s.task else { return }
-    let tree = task_tree(s.projects[s.project], k, s.nodes[s.target])
-    submit_run(mut s, mut cmds, "", .Some(tree), false)
-}
-
-fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str, tree: Option<str>, publish: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    s.notice = ""
-    let node = s.nodes[s.target]
-    if busy(s, node) {
-        s.notice = "$node already has a task."
-        return
-    }
-    let first = s.live.is_empty()
-    let .Some(k) = s.task else { return }
-    let i = s.project
-    let idx = s.projects[i].runs.len()
-    let prompt = if session.is_empty() { s.projects[i].tasks[k].clone() } else { s.follow.trim() }
-    if prompt.is_empty() { return }
-    let pool = route(s, node)
-    if s.target != 0 && !available(pool, node, s.agent) {
-        s.notice = "$node is offline or does not advertise ${AGENTS[s.agent]}."
-        return
-    }
-    let ticket = Ticket { review: s.desktop, agent: s.agent, prompt: prompt.clone(), session: session.clone(), node: node.clone(), publish: publish }
-    if tree is .Some(known) { ticket.tree = known.clone() }
-    s.projects[i].runs.push(Run { task: k, agent: AGENTS[s.agent], status: "Dispatch failed", node: node.clone(), session: session.clone(), prompt: prompt.clone(), publish: publish })
-    if s.target != 0 {
-        let dir = std.test.TempDir.new_in(pool, "job-") ?? return
-        if tree is .Some(known) { ticket.tree = tree_name(known, k, dir.path()) }
-        s.projects[i].runs[idx].tree = ticket.tree.clone()
-        if !save_projects("${dir.path()}/ticket", std.json.encode(ticket)) {
-            dir.close_quiet()
-            return
-        }
-        let path = dir.keep()
-        s.projects[i].runs[idx].job = path.clone()
-        s.projects[i].runs[idx].status = "Queued"
-        s.live.push(Live { project: i, index: idx, dir: move path })
-        s.follow = ""
-        if first { cmds.after(std.time.millis(250), .Tick) }
-        return
-    }
-    let exe = std.sys.Process.self_path() ?? {
-        s.projects[i].runs[idx].status = "Cannot locate worker executable"
-        return
-    }
-    let cmd = std.sys.argv_command([exe.clone(), "--threadlane-worker"])
-    std.sys.in_dir(mut cmd, s.workspace)
-    s.projects[i].runs[idx].status = "Running"
-    let dir = std.test.TempDir.with_prefix("job-") ?? {
-        s.projects[i].runs[idx].status = "Cannot create output directory"
-        return
-    }
-    let path = dir.path()
-    if tree is .Some(known) { ticket.tree = tree_name(known, k, path) }
-    s.projects[i].runs[idx].tree = ticket.tree.clone()
-    if !save_projects("$path/ticket", std.json.encode(ticket)) {
-        dir.close_quiet()
-        s.projects[i].runs[idx].status = "Cannot save ticket"
-        return
-    }
-    std.sys.arg(mut cmd, path)
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null,
-        detached: true, own_group: true, reset_sigpipe: true
-    }
-    let child = std.sys.spawn_io(cmd, opts) ?? {
-        dir.close_quiet()
-        s.projects[i].runs[idx].status = "Launch failed. Check PATH and workspace."
-        return
-    }
-    let result = child.detach()
-    match move result {
-        .Ok(_) => s.live.push(Live { project: i, index: idx, dir: dir.keep() })
-        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
-            c.abort()
-            dir.close_quiet()
-            s.projects[i].runs[idx].status = "Cannot detach worker"
-            return
-        }
-    }
-    s.projects[i].runs[idx].job = path.clone()
-    s.follow = ""
-    if first { cmds.after(std.time.millis(250), .Tick) }
 }
 
 @derive(std.Json) struct Reply {
@@ -118,10 +36,9 @@ fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str, tree: Option<s
     @std.Json(omit_empty) changes: str = ""
 }
 
-fn tree_name(known: str, k: u64, job: str) -> str {
-    if !known.is_empty() { return known.clone() }
+fn tree_name(task: u64, job: str) -> str {
     let id = std.path.file_name(job) ?? "job"
-    "T-${k + 1}-${id.replace(".", "").replace("job-", "")}"
+    "T-$task-${id.replace(".", "").replace("job-", "").replace("blood-tmp-", "")}"
 }
 
 fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
@@ -164,205 +81,275 @@ test "prompts stay one literal argument" {
     }
 }
 
-/// Run through the same dispatcher from a terminal, without changing desktop history.
-fn run_local(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
-    if args.len() != 3 { return 2u8 }
-    let s = State {}
-    let cmds = ui.Cmds.new<Msg>()
-    s.workspace = std.os.env("THREADLANE_WORKSPACE") ?? "."
-    let found = false
-    for i in 0..AGENTS.len() {
-        if args[1] == AGENTS[i] {
-            s.agent = i
-            found = true
-        }
-    }
-    if !found || args[2].trim().is_empty() { return 2u8 }
-    s.projects[0].tasks.push(args[2].clone())
-    on(mut s, .Task(0), mut cmds)
-    submit_run(mut s, mut cmds, "", .None, false)
-    while !s.live.is_empty() {
-        std.sys.Clock.sleep(std.time.millis(250))
-        let _ = poll(mut s, mut cmds)
-        cleanup(mut s)
-    }
-    if s.projects[0].runs.is_empty() { return 2u8 }
-    let r = s.projects[0].runs[0]
-    std.sys.Stdio.write_out("${r.status}\n${r.output}\n") ?? return 2u8
-    if r.status == "Done" { 0u8 } else { 1u8 }
-}
-
+/// Whether the machine takes no more jobs. Other machines serve one at a time. Local workers
+/// share slots among themselves after their question is answered.
 fn busy(s: State, node: str) -> bool {
+    if node == "Local" { return false }
     for job in s.live {
-        if s.projects[job.project].runs[job.index].node == node { return true }
+        if s.projects[job.project].runs[job.index].node == node && !job.dir.is_empty() { return true }
     }
     false
 }
 
-fn poll(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs } {
-    let changed = false
-    let jobs = std.mem.take(mut s.live)
-    for job in mut jobs {
-        let raw = std.sys.Fs.read_text("${job.dir}/result") ?? ""
-        let p = job.project
-        let j = job.index
-        if raw.is_empty() {
-            let old = s.projects[p].runs[j].status.clone()
-            let previous = job.request.clone()
-            pending(mut job)
-            if !job.request.is_empty() {
-                s.projects[p].runs[j].status = "Waiting on you"
-                if previous != job.request { job.ticks = 0 }
-                job.ticks += 1
-            } else if std.sys.Fs.exists("${job.dir}/claimed") ?? false {
-                s.projects[p].runs[j].status = "Running"
-                job.ticks += 1
-            } else {
-                job.ticks += 1
-            }
-            if s.projects[p].runs[j].status != old { changed = true }
-            if job.ticks < 4320 {
-                s.live.push(job.clone())
-                continue
-            }
-        }
-        changed = true
-        let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
-        s.projects[p].runs[j].status = reply.status.clone()
-        s.projects[p].runs[j].output = reply.output.clone()
-        if !reply.session.is_empty() { s.projects[p].runs[j].session = reply.session.clone() }
-        s.projects[p].runs[j].changes = reply.changes.clone()
-        s.projects[p].runs[j].job = ""
-        if !raw.is_empty() { s.finished.push(job.dir.clone()) }
-    }
-    if !s.live.is_empty() { cmds.after(std.time.millis(250), .Tick) }
-    changed
+/// Whether the task has a run in progress, including one that waits in the queue.
+fn active(s: State, i: u64, k: u64) -> bool {
+    for job in s.live { if job.project == i && s.projects[i].runs[job.index].task == k { return true } }
+    false
 }
 
-fn restore_jobs(mut s: State) needs { std.sys.Env, std.sys.Fs } {
-    s.desktop = true
-    s.pool = std.os.env("THREADLANE_POOL") ?? ""
-    if s.pool.starts_with("/") {
-        let names = std.os.env("THREADLANE_WORKERS") ?? ""
-        for name in names.split(",") {
-            let label = name.trim()
-            if valid_label(label) && !s.nodes.contains(label) { s.nodes.push(label.clone()) }
-        }
+fn finished(p: Project, k: u64) -> bool {
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.task == k && !r.publish { return r.status == "Done" }
     }
-    reconnect_runs(mut s)
+    false
 }
 
-fn reconnect_runs(mut s: State) needs { std.sys.Fs } {
-    for i in 0..s.projects.len() {
-        for j in 0..s.projects[i].runs.len() {
-            let r = s.projects[i].runs[j]
-            if r.job.is_empty() {
-                if r.status == "Running" { s.projects[i].runs[j].status = "Disconnected" }
-                continue
-            }
-            let .Some(t) = read_ticket(r.job) else {
-                s.projects[i].runs[j].status = "Disconnected"
-                continue
-            }
-            if t.node == r.node && AGENTS[t.agent] == r.agent && t.prompt == r.prompt && t.session == r.session && t.review {
-                if !s.nodes.contains(r.node) { s.nodes.push(r.node.clone()) }
-                let job = Live { project: i, index: j, dir: r.job.clone() }
-                pending(mut job)
-                s.live.push(move job)
-            } else {
-                s.projects[i].runs[j].status = "Ticket mismatch"
-            }
+/// The tasks this one still waits for, such as "T-3, T-4".
+fn unmet(p: Project, k: u64) -> str {
+    let names: Vec<str> = []
+    if k < p.after.len() {
+        for id in p.after[k] {
+            let .Some(other) = spot(p, id) else { continue }
+            if !finished(p, other) { names.push("T-$id") }
         }
     }
-    s.reconnect = !s.live.is_empty()
+    std.text.join(names, ", ")
 }
 
-fn resume_run(mut s: State, j: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let p = s.projects[s.project]
-    if j >= p.runs.len() { return }
+fn offers(s: State, node: str, agent: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if node == "Local" { return std.sys.which(BINS[agent], .AllowScripts) is .Some(_) }
+    available(route(s, node), node, agent)
+}
+
+struct Choice { node: str = "", reason: str = "" }
+
+/// Pick the machine for a queued run, or say what it waits for.
+fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let r = s.projects[i].runs[j]
+    if !r.publish && !s.projects[i].turns.contains(r.task) {
+        let names = unmet(s.projects[i], r.task)
+        if !names.is_empty() { return Choice { reason: "Waits for $names" } }
+    }
+    let agent = agent_index(r.agent)
+    if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
+    let full = false
+    for node in s.nodes {
+        if !r.node.is_empty() && r.node != node { continue }
+        if !offers(s, node, agent) { continue }
+        if !busy(s, node) { return Choice { node: node.clone() } }
+        full = true
+    }
+    let place = if r.node.is_empty() { "any machine" } else { r.node.clone() }
+    Choice { reason: if full { "$place is busy" } else { "${r.agent} is not available on $place" } }
+}
+
+fn agent_index(name: str) -> u64 {
+    for i in 0..AGENTS.len() { if AGENTS[i].lower() == name.lower() { return i } }
+    AGENTS.len()
+}
+
+fn launch(dir: str, cwd: str) -> bool needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command([exe.clone(), "--threadlane-worker", dir.clone()])
+    std.sys.in_dir(mut cmd, cwd)
+    detached(cmd)
+}
+
+/// Start a queued run, or record why it has to wait.
+fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let p = s.projects[i]
     let r = p.runs[j].clone()
-    if s.task != .Some(r.task) || r.session.is_empty() { return }
-    if s.follow.trim().is_empty() {
-        s.notice = "Enter a follow-up before resuming."
-        return
-    }
-    s.notice = "The original machine is unavailable or busy."
-    for a in 0..AGENTS.len() {
-        if r.agent != AGENTS[a] { continue }
-        for n in 0..s.nodes.len() {
-            if s.nodes[n] == r.node && !busy(s, r.node) {
-                s.target = n
-                s.agent = a
-                submit_run(mut s, mut cmds, r.session, if r.tree.is_empty() { .None } else { .Some(r.tree.clone()) }, false)
+    let pick = choose(s, i, j)
+    let pool = if pick.node == "Local" { "${s.home}/jobs" } else { route(s, pick.node) }
+    if pick.reason.is_empty() {
+        if pick.node == "Local" { std.sys.Fs.make_dir_all(pool) ?? {} }
+        let made = try std.test.TempDir.new_in(pool, "job-")
+        if move made is .Ok(tmp) {
+            let dir = tmp.keep()
+            r.node = pick.node.clone()
+            if r.tree == "*" {
+                r.tree = task_tree(p, r.task, r.node)
+                if r.tree.is_empty() { r.tree = tree_name(p.ids[r.task], dir) }
+            }
+            // Claim the row before a worker can see the ticket, so a cancelled run never starts.
+            if run_sql(mut db, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = '', rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''",
+                [txt(r.node), txt(r.tree), txt(dir), num(r.id)])? == 0 {
+                std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
-        }
-    }
-}
-
-fn publish_run(mut s: State, j: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let p = s.projects[s.project]
-    if j >= p.runs.len() { return }
-    let r = p.runs[j].clone()
-    if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
-    for a in 0..AGENTS.len() {
-        for n in 0..s.nodes.len() {
-            if AGENTS[a] != r.agent || s.nodes[n] != r.node { continue }
-            s.agent = a
-            s.target = n
-            submit_run(mut s, mut cmds, "", .Some(r.tree.clone()), true)
+            let ticket = Ticket { review: true, agent: agent_index(r.agent), prompt: r.prompt.clone(), session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish }
+            let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
+                else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
+                else { "" }
+            if !err.is_empty() { settle(mut db, r, dir, Reply { status: "Launch failed", output: move err })? }
             return
         }
+        pick.reason = "Cannot write to $pool"
     }
-    s.notice = "The original machine is unavailable."
+    if pick.reason != r.waiting {
+        let _ = run_sql(mut db, "UPDATE runs SET waiting = ?, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [txt(pick.reason), num(r.id)])?
+    }
 }
 
-// Keep results recoverable until the desktop snapshot has been committed.
-fn cleanup(mut s: State) needs { std.sys.Fs } {
-    let dirs = std.mem.take(mut s.finished)
-    for dir in dirs {
-        let name = std.path.file_name(dir) ?? continue
-        if !name.starts_with(".job-") { continue }
-        let entries = std.sys.Fs.list(dir) ?? continue
-        let owned = true
-        for entry in entries {
-            if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" {
-                owned = false
+/// Store a result, then drop the job folder. The folder stays if the store fails.
+fn settle(mut db: bsqlite.Database, r: Run, dir: str, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1",
+        [txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
+    discard(dir)
+}
+
+// The file behind a lock on "lock" in a job folder.
+const LOCK_FILE: str = ".lock.lock"
+
+/// Whether a local worker claimed the job and then died without leaving a result.
+fn abandoned(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$dir/claimed") ?? false) || !(std.sys.Fs.exists("$dir/$LOCK_FILE") ?? false) { return false }
+    let free = std.sys.Fs.try_lock_path("$dir/lock") ?? return false
+    let .Some(guard) = move free else { return false }
+    guard.release()
+    true
+}
+
+fn watch(mut db: bsqlite.Database, r: Run) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = r.job.clone()
+    // Look before reading the result: a worker saves its result first and only then lets go.
+    let gone = r.node == "Local" && abandoned(dir)
+    let raw = std.sys.Fs.read_text("$dir/result") ?? ""
+    if !raw.is_empty() {
+        settle(mut db, r, dir, std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." })?
+        return
+    }
+    if gone {
+        settle(mut db, r, dir, Reply { status: "Worker stopped", output: "The worker ended without a result. Its worktree keeps any edits." })?
+        return
+    }
+    if !(std.sys.Fs.exists("$dir/ticket") ?? true) {
+        // A missing parent is a mount that is away for now, not a lost job.
+        if std.sys.Fs.exists(std.path.parent(dir) ?? "/") ?? false {
+            settle(mut db, r, dir, Reply { status: "Disconnected", output: "The job folder is gone." })?
+        }
+        return
+    }
+    let job = Live { project: 0, index: 0, dir: dir.clone() }
+    pending(mut job)
+    let status = if !job.request.is_empty() { "Waiting on you" } else if std.sys.Fs.exists("$dir/holding") ?? false { "Approved" }
+        else if std.sys.Fs.exists("$dir/claimed") ?? false { "Running" } else { "Queued" }
+    if status == r.status && job.request == r.request { return }
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ?, rev = $RUN_REV WHERE id = ? AND live = 1 AND request = ?",
+        [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?
+}
+
+fn deliver(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, request, answer FROM decisions WHERE delivered = 0 ORDER BY id")?
+    for i in 0..rows.len() {
+        let path = text_at(rows, i, 1)
+        // The worker removes a question that expired. Nothing is left to answer then.
+        if std.sys.Fs.exists(path) ?? false {
+            if !(std.sys.Fs.exists("$path/answer") ?? true) && !save_projects("$path/answer", text_at(rows, i, 2)) { continue }
+        }
+        let _ = run_sql(mut db, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(num_at(rows, i, 0))])?
+    }
+}
+
+/// One pass: hand over answers, collect results, then fill free slots in the order runs were added.
+fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let _ = sync(mut db, mut s)?
+    deliver(mut db)?
+    for job in s.live.clone() {
+        let r = s.projects[job.project].runs[job.index]
+        if !r.job.is_empty() { watch(mut db, r)? }
+    }
+    let _ = sync(mut db, mut s)?
+    let queue = s.live.clone()
+    queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)
+    for job in queue {
+        if !s.projects[job.project].runs[job.index].job.is_empty() { continue }
+        dispatch(mut db, s, job.project, job.index)?
+        let _ = sync(mut db, mut s)?
+    }
+}
+
+fn stamp(path: str) -> i64 needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat(path) ?? return 0
+    meta.modified.ns
+}
+
+/// The background process that starts queued runs. One per account, whatever windows are open.
+fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    std.sys.Fs.make_dir_all(home) ?? return 2u8
+    // Another hub already does the work, or is just closing.
+    let guard = std.sys.Fs.lock_path_within("$home/hub.lock", std.time.seconds(3)) ?? return 0u8
+    defer guard.release()
+    let db = open_store(home) catch { e => {
+        std.sys.Stdio.eprintln("Cannot open $home/threadlane.db: ${bsqlite.error_text(e)}")
+        return 2u8
+    } }
+    defer bsqlite.Database.close(move db)
+    if std.sys.Fs.exists("$home/stop") ?? false { std.sys.Fs.remove("$home/stop") ?? {} }
+    let s = State { projects: [], home: home.clone(), links: links_dir() }
+    let exe = std.sys.Process.self_path() ?? return 2u8
+    let built = stamp(exe)
+    let linked: Vec<str> = []
+    let first = true
+    loop {
+        hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
+        if first {
+            first = false
+            // A worker that an earlier hub did not get to start. One that did start keeps its claim.
+            for job in s.live {
+                let r = s.projects[job.project].runs[job.index]
+                if r.node == "Local" && !r.job.is_empty() && !(std.sys.Fs.exists("${r.job}/claimed") ?? true) {
+                    let _ = launch(r.job, s.projects[job.project].directory)
+                }
             }
         }
-        if !owned { continue }
-        std.sys.Fs.remove_tree(dir) ?? continue
+        for node in s.ssh {
+            if linked.contains(node) { continue }
+            linked.push(node.clone())
+            let _ = detached(std.sys.argv_command([exe.clone(), "--ssh-link", node.clone(), "${std.sys.Process.pid()}"]))
+        }
+        if std.sys.Fs.exists("$home/stop") ?? false {
+            std.sys.Fs.remove("$home/stop") ?? {}
+            return 0u8
+        }
+        // Running agents are separate processes, so a new build can take over between passes.
+        let now = stamp(exe)
+        if now != built && now != 0 {
+            let _ = detached(std.sys.argv_command([exe.clone(), "--hub"]))
+            return 0u8
+        }
+        std.sys.Clock.sleep(std.time.millis(if s.live.is_empty() { 500 } else { 250 }))
     }
 }
 
-test "worker approval is bound to one question and results route after navigation" {
-    provide { std.sys.MemFs } {
-        let s = State { projects: [Project {}, Project {}, Project {}] }
-        let cmds = ui.Cmds.new<Msg>()
-        let dir = "/pool/.job-test"
-        let q = "$dir/.ask-1"
-        std.sys.Fs.make_dir_all(q) ?? { assert false; return }
-        assert save_projects("$q/question", "Read fixture?")
-        s.projects[0].tasks.push("Review")
-        s.projects[0].runs.push(Run { task: 0, agent: "Claude", node: "mac", status: "Queued" })
-        s.live.push(Live { project: 0, index: 0, dir: dir.clone() })
-        assert busy(s, "mac")
-        assert !busy(s, "Local")
-        s.project = 1
-        assert poll(mut s, mut cmds)
-        assert s.live[0].question == "Read fixture?"
-        decide(mut s, 0, 0, "$dir/.ask-old", true)
-        assert !(std.sys.Fs.exists("$q/answer") ?? true)
-        decide(mut s, 0, 0, q, false)
-        decide(mut s, 0, 0, q, true)
-        assert (std.sys.Fs.read_text("$q/answer") ?? "") == "deny"
-        let reply = Reply { status: "Done", output: "Finished", session: "thread-1" }
-        assert save_projects("$dir/result", std.json.encode(reply))
-        assert poll(mut s, mut cmds)
-        assert s.live.is_empty()
-        assert s.projects[0].runs[0].session == "thread-1"
-        assert s.projects[1].runs.is_empty()
+fn hub_running(home: str) -> bool needs { std.sys.Fs } {
+    let free = std.sys.Fs.try_lock_path("$home/hub.lock") ?? return false
+    let .Some(guard) = move free else { return true }
+    guard.release()
+    false
+}
+
+fn ensure_hub(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if hub_running(home) { return true }
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command([exe.clone(), "--hub"])
+    std.sys.in_dir(mut cmd, home)
+    detached(cmd)
+}
+
+/// Remove a finished job folder, but only when it holds nothing we did not write.
+fn discard(dir: str) needs { std.sys.Fs } {
+    let name = std.path.file_name(dir) ?? return
+    if !name.starts_with(".job-") { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    for entry in entries {
+        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" { return }
     }
+    std.sys.Fs.remove_tree(dir) ?? {}
 }
 
 test "a legacy run can still be opened without a worker or session" {
@@ -372,113 +359,56 @@ test "a legacy run can still be opened without a worker or session" {
     assert run.session.is_empty() && run.job.is_empty()
 }
 
-test "desktop restart recovers an outstanding approval without reissuing its prompt" {
-    provide { std.sys.MemFs } {
-        let s = State { projects: [Project {}, Project {}, Project {}] }
-        let path = "/pool/.job-restart"
-        std.sys.Fs.make_dir_all("$path/.ask-new") ?? { assert false; return }
-        let t = Ticket { agent: 0, node: "build", prompt: "review", session: "a-1", review: true }
-        assert save_projects("$path/ticket", std.json.encode(t))
-        assert save_projects("$path/.ask-new/question", "Continue?")
-        s.projects[2].runs.push(Run { agent: "Codex", node: "build", status: "Queued",
-            task: 0, session: "a-1", prompt: "review", job: path.clone() })
-        let raw = std.json.encode(s.projects)
-        let restored = State {}
-        restored.projects = std.json.decode<Vec<Project>>(raw) ?? []
-        reconnect_runs(mut restored)
-        assert restored.reconnect
-        assert restored.live.len() == 1
-        assert restored.live[0].question == "Continue?"
-        assert busy(restored, "build")
-        assert !busy(restored, "Local")
-        assert restored.projects[2].runs[0].session == "a-1"
-    }
-}
-
-fn send_chat(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let i = s.project
-    let text = s.projects[i].draft.trim()
-    if text.is_empty() {
-        s.notice = "Enter a message."
-        return
-    }
-    let prior = s.projects[i].runs.len()
-    let k = s.projects[i].tasks.len()
-    let session = ""
-    // Keep a conversation on the same project, machine and provider.
-    for n in 0..prior {
-        let r = s.projects[i].runs[prior - 1 - n]
-        if r.node == s.nodes[s.target] && r.agent == AGENTS[s.agent] && s.projects[i].turns.contains(r.task) && !r.session.is_empty() {
-            k = r.task
-            session = r.session.clone()
-            break
-        }
-    }
-    let fresh = k == s.projects[i].tasks.len()
-    if fresh { s.projects[i].tasks.push(text.clone()) }
-    s.task = .Some(k)
-    s.follow = text.clone()
-    submit_run(mut s, mut cmds, session, .None, false)
-    s.task = .None
-    s.follow = ""
-    if prior == s.projects[i].runs.len() {
-        if fresh { let _ = s.projects[i].tasks.pop() ?? "" }
-        return
-    }
-    if fresh { s.projects[i].turns.push(k) }
-    if !s.projects[i].runs[prior].job.is_empty() { s.projects[i].draft = "" }
-    else { s.notice = s.projects[i].runs[prior].status.clone() }
-}
-
-test "Chat dispatches reviewed turns and resumes only the matching project session" {
+test "the hub fills slots in order, holds dependent tasks and passes on one answer" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
-        let s = State { desktop: true, pool: "/pool", nodes: ["Local", "runner"], target: 1 }
-        let cmds = ui.Cmds.new<Msg>()
-        std.sys.Fs.make_dir_all("/pool") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
         let agents: Vec<str> = ["Codex"]
-        assert save_projects("/pool/worker-runner", std.json.encode(agents))
-        navigate(mut s, 1)
-        s.projects[0].draft = "Explain this checkout"
-        send_chat(mut s, mut cmds)
-        assert s.live.len() == 1 && s.projects[0].draft.is_empty()
-        let dir = s.live[0].dir.clone()
-        let .Some(t) = read_ticket(dir) else { assert false; return }
-        assert t.review && t.prompt == "Explain this checkout" && t.session.is_empty()
-        s.projects[0].draft = "Follow up"
-        send_chat(mut s, mut cmds)
-        assert s.projects[0].draft == "Follow up"
-        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
-        let answer = Reply { status: "Done", session: "chat-id", output: "This is a desktop app." }
-        assert save_projects("$dir/result", std.json.encode(answer))
-        assert poll(mut s, mut cmds)
-        send_chat(mut s, mut cmds)
-        let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert next.prompt == "Follow up" && next.session == "chat-id" && next.review
-        assert s.projects[0].turns.len() == 1 && s.projects[0].runs.len() == 2
-        let restored = std.json.decode<Vec<Project>>(std.json.encode(s.projects)) ?? []
-        assert restored[0].turns[0] == 0 && restored[0].runs[0].output == "This is a desktop app."
+        assert save_projects("/pool/worker-mac", std.json.encode(agents))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let one = add_task(mut db, 1, "Build it", false, [])?
+        let two = add_task(mut db, 1, "Test it", false, [one])?
+        let three = add_task(mut db, 1, "Other work", false, [])?
+        let four = add_task(mut db, 1, "Needs Claude", false, [])?
+        let job = Run { task: 0, agent: "Codex", status: "", prompt: "go", tree: "*", node: "mac" }
+        // Queue the dependent task first: order alone must not start it.
+        for id in [two, one, three] { assert enqueue(mut db, id, job)? > 0 }
+        job.agent = "Claude"
+        job.node = ""
+        assert enqueue(mut db, four, job)? > 0
+        let s = State { projects: [], home: "/board" }
+        hub_step(mut db, mut s)?
+        let why: Vec<str> = []
+        for r in s.projects[0].runs { why.push(r.waiting.clone()) }
+        assert std.text.join(why, "|") == "Waits for T-1||mac is busy|Claude is not available on any machine"
+        let r = s.projects[0].runs[1].clone()
+        let .Some(t) = read_ticket(r.job) else { assert false; return }
+        assert t.review && t.tree.starts_with("T-1-") && valid_label(t.tree) && t.tree == r.tree
+        // The worker asks. The answer reaches exactly that question.
+        let q = "${r.job}/.ask-1"
+        std.sys.Fs.make_dir_all(q) ?? fail bsqlite.Error.Io
+        assert save_projects("$q/question", "Start?")
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[1].status == "Waiting on you" && s.projects[0].runs[1].question == "Start?"
+        assert answer(mut db, r.id, q, true)?
+        hub_step(mut db, mut s)?
+        assert (std.sys.Fs.read_text("$q/answer") ?? "") == "allow" && s.projects[0].runs[1].request.is_empty()
+        std.sys.Fs.remove_tree(q) ?? fail bsqlite.Error.Io
+        // Its result frees the slot, and the run that was queued first goes next.
+        assert save_projects("${r.job}/result", std.json.encode(Reply { status: "Done", output: "ok", session: "s-1", changes: "+line" }))
+        hub_step(mut db, mut s)?
+        assert !(std.sys.Fs.exists("${r.job}/result") ?? true)
+        let done = s.projects[0].runs[1]
+        assert done.status == "Done" && done.session == "s-1" && !done.live && done.job.is_empty()
+        assert !s.projects[0].runs[0].job.is_empty() && s.projects[0].runs[2].job.is_empty()
+        // A restarted hub picks the running job up again instead of starting it twice.
+        let next = State { projects: [], home: "/board" }
+        let dir = s.projects[0].runs[0].job.clone()
+        hub_step(mut db, mut next)?
+        assert next.projects[0].runs[0].job == dir && next.live.len() == 3
     }
 }
 
-test "a task run gets a worktree and its changes can be published once approved" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
-        let s = State { desktop: true, pool: "/pool", nodes: ["Local", "runner"], target: 1 }
-        let cmds = ui.Cmds.new<Msg>()
-        std.sys.Fs.make_dir_all("/pool") ?? { assert false; return }
-        let agents: Vec<str> = ["Codex"]
-        assert save_projects("/pool/worker-runner", std.json.encode(agents))
-        s.projects[0].tasks.push("Fix export")
-        on(mut s, .Task(0), mut cmds)
-        start(mut s, mut cmds)
-        let dir = s.live[0].dir.clone()
-        let .Some(t) = read_ticket(dir) else { assert false; return }
-        assert t.tree.starts_with("T-1-") && valid_label(t.tree) && !t.publish
-        publish_run(mut s, 0, mut cmds)
-        assert s.projects[0].runs.len() == 1
-        assert save_projects("$dir/result", std.json.encode(Reply { status: "Done", output: "ok", changes: "+line" }))
-        assert poll(mut s, mut cmds)
-        publish_run(mut s, 0, mut cmds)
-        let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert next.publish && next.review && next.tree == t.tree
-    }
-}

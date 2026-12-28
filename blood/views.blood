@@ -167,7 +167,7 @@ test "a new checkout renders an empty state and newly created cards are actionab
     let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
     let sh = ui.Window.headless(.Dark)
     let s = State {}
-    load_workspace(mut s, "/dev/threadlane")
+    s.projects[0].directory = "/dev/threadlane"
     let cmds = ui.Cmds.new<Msg>()
     let body = ui.key("window").child("project")
     w.invalidate()
@@ -175,9 +175,7 @@ test "a new checkout renders an empty state and newly created cards are actionab
     assert w.control(body.child("empty").child("+  Create first task")).is_some()
     let left = 0.0f32
     for i in 0..4u64 {
-        on(mut s, .NewTask, mut cmds)
-        on(mut s, .Edit("Run check $i"), mut cmds)
-        on(mut s, .Submit, mut cmds)
+        s.projects[0].tasks.push("Run check $i")
         if i > 0 {
             s.projects[0].runs.push(Run { task: i, agent: "Claude", node: "Local", status: LANES[i] })
         }

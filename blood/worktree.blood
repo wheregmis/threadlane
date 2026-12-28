@@ -96,7 +96,7 @@ fn gh(dir: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
 fn task_tree(p: Project, k: u64, node: str) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k && r.node == node && !r.tree.is_empty() { return r.tree.clone() }
+        if r.task == k && r.node == node && !r.tree.is_empty() && r.tree != "*" { return r.tree.clone() }
     }
     ""
 }

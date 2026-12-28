@@ -1,0 +1,277 @@
+namespace threadlane
+
+const HELP: str = "Threadlane
+
+  threadlane                                 Open the desktop app
+  threadlane add TITLE [--after T-1,T-2]     Add a task for this folder
+  threadlane tasks                           List this folder's tasks
+  threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
+  threadlane show T-1                        Show a task's runs, results and changes
+  threadlane reply T-1 MESSAGE               Send a follow-up to the task's last session
+  threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
+  threadlane cancel T-1                      Withdraw a run that has not started
+  threadlane wait T-1                        Wait for the task's run, and fail if it did
+  threadlane inbox                           List questions that wait for you
+  threadlane approve T-1 | decline T-1       Answer a task's question
+  threadlane machines [forget NAME]          List machines, or remove one
+  threadlane status                          Show the hub and everything in progress
+  threadlane hub start | stop                Control the background hub. Running agents continue
+
+AGENT is codex, claude, opencode or antigravity.
+"
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? {} }
+
+fn problem(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    2u8
+}
+
+@derive(Copy) struct Spot { project: u64, task: u64 }
+
+/// Task numbers are the same in every folder, so a command works from anywhere.
+fn locate(s: State, name: str) -> Option<Spot> {
+    let digits = if name.starts_with("T-") || name.starts_with("t-") { name[2..name.len()].clone() } else { name.clone() }
+    let id = std.json.decode<u64>(digits) ?? return .None
+    for i in 0..s.projects.len() {
+        if spot(s.projects[i], id) is .Some(k) { return .Some(Spot { project: i, task: k }) }
+    }
+    .None
+}
+
+/// Take `--name value` out of the arguments. A flag without a value stays in and is refused later.
+fn flag(mut args: Vec<str>, name: str) -> str {
+    let rest: Vec<str> = []
+    let found = ""
+    let n = 0u64
+    while n < args.len() {
+        if args[n] == name && n + 1 < args.len() {
+            found = args[n + 1].clone()
+            n += 2
+            continue
+        }
+        rest.push(args[n].clone())
+        n += 1
+    }
+    args = move rest
+    move found
+}
+
+fn last_run(p: Project, k: u64) -> Option<u64> {
+    for n in 0..p.runs.len() { if p.runs[p.runs.len() - 1 - n].task == k { return .Some(p.runs.len() - 1 - n) } }
+    .None
+}
+
+fn describe(p: Project, k: u64) -> str {
+    let state = latest(p, k)
+    let detail = ""
+    if last_run(p, k) is .Some(j) {
+        let r = p.runs[j]
+        detail = if r.node.is_empty() { "  ${r.agent}" } else { "  ${r.agent} on ${r.node}" }
+        if !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
+    } else {
+        state = "Not started"
+        let names = unmet(p, k)
+        if !names.is_empty() { detail = "  (Waits for $names)" }
+    }
+    "T-${p.ids[k]}  $state$detail  ${short_label(subject(p.tasks[k]), 72)}"
+}
+
+fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let known: Vec<str> = ["add", "tasks", "run", "show", "reply", "publish", "cancel", "wait", "inbox", "approve", "decline", "machines", "status", "hub"]
+    if !known.contains(args[0]) {
+        let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
+        if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
+        return if asked { 0u8 } else { 2u8 }
+    }
+    let s = State {}
+    let cwd = workspace()
+    let db = open_board(cwd, mut s) catch { e => return problem("Cannot open the Threadlane database: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db)
+    obey(mut db, mut s, args.clone(), cwd) catch { e => problem("The database refused the change: ${bsqlite.error_text(e)}") }
+}
+
+/// The project for this folder or the nearest folder above it.
+fn enter(mut s: State, cwd: str) -> bool {
+    let path = cwd.clone()
+    loop {
+        if select_folder(mut s, path) { return true }
+        let up = std.path.parent(path) ?? return false
+        if up == path || up.is_empty() { return false }
+        path = move up
+    }
+}
+
+fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    let verb = args[0].clone()
+    let node = if verb == "run" { flag(mut args, "--on") } else { "" }
+    let after = if verb == "add" { flag(mut args, "--after") } else { "" }
+    let n = args.len()
+    let usage = "Run threadlane help to see how to use $verb."
+    if verb == "hub" {
+        if n != 2 { return problem(usage) }
+        if args[1] == "start" {
+            if !ensure_hub(s.home) { return problem("Cannot start the hub.") }
+            say("The hub is running.")
+            return 0u8
+        }
+        if args[1] != "stop" { return problem(usage) }
+        if !hub_running(s.home) {
+            say("The hub is not running.")
+            return 0u8
+        }
+        if !save_projects("${s.home}/stop", "") { return problem("Cannot write to ${s.home}.") }
+        for _ in 0..40u64 {
+            std.sys.Clock.sleep(std.time.millis(250))
+            if !hub_running(s.home) {
+                say("The hub stopped. Running agents continue, and the next hub collects their results.")
+                return 0u8
+            }
+        }
+        return problem("The hub did not stop within 10 seconds.")
+    }
+    if verb == "add" {
+        if n != 2 || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
+        if !enter(mut s, cwd) {
+            add_project(mut db, cwd)?
+            let _ = sync(mut db, mut s)?
+            if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
+        }
+        let ids: Vec<u64> = []
+        for name in after.split(",") {
+            if name.trim().is_empty() { continue }
+            let .Some(at) = locate(s, name.trim()) else { return problem("There is no task $name.") }
+            if at.project != s.project { return problem("$name belongs to another folder.") }
+            ids.push(s.projects[at.project].ids[at.task])
+        }
+        say("T-${add_task(mut db, s.projects[s.project].id, args[1].trim(), false, ids)?}")
+        return 0u8
+    }
+    if verb == "tasks" {
+        if n != 1 { return problem(usage) }
+        if !enter(mut s, cwd) {
+            say("No tasks for $cwd.")
+            return 0u8
+        }
+        let p = s.projects[s.project]
+        for k in 0..p.tasks.len() { if !p.turns.contains(k) { say(describe(p, k)) } }
+        return 0u8
+    }
+    if verb == "status" || verb == "inbox" {
+        if n != 1 { return problem(usage) }
+        if verb == "status" { say(if hub_running(s.home) { "The hub is running." } else { "The hub is not running." }) }
+        let count = 0u64
+        for job in s.live {
+            let p = s.projects[job.project]
+            let r = p.runs[job.index]
+            if verb == "inbox" && job.request.is_empty() { continue }
+            count += 1
+            say(describe(p, r.task))
+            if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
+        }
+        if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
+        return 0u8
+    }
+    if verb == "machines" {
+        if n == 3 && args[1] == "forget" {
+            for job in s.live {
+                if s.projects[job.project].runs[job.index].node == args[2] { return problem("${args[2]} still has a run in progress.") }
+            }
+            if run_sql(mut db, "DELETE FROM machines WHERE node = ?", [txt(args[2])])? == 0 { return problem("There is no machine ${args[2]}.") }
+            say("Removed ${args[2]}.")
+            return 0u8
+        }
+        if n != 1 { return problem(usage) }
+        update_machines(mut s)
+        for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}") }
+        return 0u8
+    }
+    // The rest act on one task.
+    if n < 2 { return problem(usage) }
+    let .Some(at) = locate(s, args[1]) else { return problem("There is no task ${args[1]}.") }
+    let p = s.projects[at.project].clone()
+    let k = at.task
+    let last = last_run(p, k)
+    s.project = at.project
+    s.task = .Some(k)
+    if n != (if verb == "run" || verb == "reply" { 3 } else { 2 }) { return problem(usage) }
+    if verb == "show" {
+        say(describe(p, k))
+        say(p.tasks[k])
+        for r in p.runs {
+            if r.task != k { continue }
+            say("\n${if r.publish { "Draft pull request" } else { r.agent.clone() }}  ${r.status}  ${r.node}")
+            if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${r.prompt}") }
+            if !r.question.is_empty() { say(r.question) }
+            if !r.output.is_empty() { say(r.output) }
+            if !r.changes.is_empty() { say(r.changes) }
+        }
+        return 0u8
+    }
+    if verb == "run" {
+        let agent = agent_index(args[2])
+        if agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
+        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        s.agent = agent
+        start(mut db, mut s, node)?
+    } else {
+        let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
+        let r = p.runs[j]
+        if verb == "cancel" {
+            if !cancel(mut db, r.id)? { return problem(if r.live { "This run already started. Decline its question to stop it." } else { "Nothing to cancel." }) }
+            say("Cancelled.")
+            return 0u8
+        }
+        if verb == "wait" {
+            let _ = ensure_hub(s.home)
+            let asked = ""
+            loop {
+                let now = s.projects[at.project].runs[j]
+                if !now.live {
+                    say("${now.status}\n${now.output}")
+                    return if now.status == "Done" { 0u8 } else { 1u8 }
+                }
+                if !now.request.is_empty() && now.request != asked {
+                    asked = now.request.clone()
+                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane approve T-${p.ids[k]}")
+                }
+                std.sys.Clock.sleep(std.time.millis(500))
+                let _ = sync(mut db, mut s)?
+            }
+        }
+        if verb == "approve" || verb == "decline" {
+            if !answer(mut db, r.id, r.request, verb == "approve")? { return problem("T-${p.ids[k]} has no open question.") }
+            let _ = ensure_hub(s.home)
+            say(if verb == "approve" { "Approved." } else { "Declined." })
+            return 0u8
+        }
+        // Follow the newest run that has what the command needs, past a failed or declined one.
+        let from: Option<u64> = .None
+        for x in 0..p.runs.len() {
+            let old = p.runs[x]
+            if old.task == k && (if verb == "reply" { !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
+        }
+        let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.ids[k]} has no session to continue." } else { "T-${p.ids[k]} has no changes to publish." }) }
+        if verb == "reply" {
+            s.follow = args[2].clone()
+            resume_run(mut db, mut s, x)?
+        } else { publish_run(mut db, mut s, x)? }
+    }
+    if !s.notice.is_empty() { return problem(s.notice) }
+    if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
+    say("Queued. Nothing starts until you approve it: threadlane inbox")
+    0u8
+}
+
+test "task names, flags and folders resolve the way people type them" {
+    let s = State { projects: [Project { directory: "/code", ids: [4], tasks: ["a"] }, Project { directory: "/other", ids: [7, 9], tasks: ["b", "c"] }] }
+    let .Some(at) = locate(s, "T-9") else { assert false; return }
+    assert at.project == 1 && at.task == 1
+    assert locate(s, "7").is_some() && locate(s, "T-5").is_none() && locate(s, "T-").is_none() && locate(s, "-1").is_none()
+    let args: Vec<str> = ["run", "T-9", "--on", "mac", "codex"]
+    assert flag(mut args, "--on") == "mac" && std.text.join(args, " ") == "run T-9 codex"
+    assert agent_index("codex") == 0 && agent_index("nope") == AGENTS.len()
+    assert enter(mut s, "/other/src/deep") && s.project == 1
+    assert !enter(mut s, "/elsewhere")
+}

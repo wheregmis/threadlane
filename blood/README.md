@@ -33,7 +33,8 @@ task for each run.
 1. Choose **New task**, enter a prompt, select **Create** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
 3. Open **Inbox**. Check the machine, workspace and prompt, then approve once
-   or decline. A worker waits up to 7½ minutes. A missing answer expires closed.
+   or decline. A run waits up to 24 hours for its first answer, and Claude's tool
+   calls wait up to one hour. A missing answer expires closed.
 4. Reopen the task for the result. Enter a follow-up and choose **Resume session**
    on a specific history entry. Starting a new task run creates a fresh session.
 
@@ -69,7 +70,7 @@ Claude, OpenCode and Antigravity also start with rules that refuse `git push`
 and the `gh` commands that change something. Those rules catch the plain
 commands. They are not a sandbox.
 
-Chat, `--run-task` and a folder that is not a Git checkout run in place and read
+Chat and a folder that is not a Git checkout run in place and read
 only. Antigravity has no read-only switch there and follows its own settings.
 Claude's tool calls in Chat each wait in the Inbox. Worktrees are not removed
 for you. Use `git worktree remove` in the checkout.
@@ -205,33 +206,54 @@ Each worker discovers installed CLIs at startup and advertises them every
 five seconds while idle. Restart it after adding a CLI. **Machines** selects
 the next target. **Run on first available machine** tries Local then each
 configured worker in order, skipping busy machines and stale advertisements.
-Each target has one slot per desktop. A shared ticket can be claimed once.
+The hub gives each of these workers one job at a time. A shared ticket can be claimed once.
 A queued task stays with its target when a worker goes offline. A crashed
 worker's claimed job is never automatically replayed.
 
 Rebuild every worker when you update the desktop. Each worker uses its own checkout. File changes stay on that machine.
 For workers without a shared filesystem, use the SSH setup above.
 
-## Terminal runs
+## The hub
 
-From the root after `make build`, run
+A background process, the hub, starts queued runs, collects results and passes
+on your answers. The desktop and the terminal commands start it when needed. It
+keeps going when the window closes, and there is one per account.
+
+- Runs queue instead of being refused. This machine runs two agents at a time.
+  Every question shows in the Inbox at once, and approved runs take turns.
+- A task added with `--after` starts when the tasks it names are done. It works
+  from the checkout's current commit, so merge their branches first if it needs
+  their changes.
+- A stopped hub does not stop agents. The next one collects their results. After
+  a rebuild, the hub restarts itself from the new build.
+- A run whose worker dies is marked **Worker stopped** and is not repeated.
+
+## Terminal commands
 
 ```sh
-./blood/threadlane --run-task Codex "Summarize the tests"
+./blood/threadlane add "Fix the export"
+./blood/threadlane add "Test the export" --after T-1
+./blood/threadlane run T-1 codex
+./blood/threadlane inbox
+./blood/threadlane approve T-1
+./blood/threadlane wait T-1
 ```
 
-Use `Codex` (codex), `Claude` (claude), `OpenCode` (opencode2) or
-`Antigravity` (agy). The terminal command itself authorizes a fresh local
-run. It runs independently of desktop approvals and history.
+`threadlane help` lists all of them. They use the same tasks and Inbox as the
+desktop, so a run started here also waits for approval. A running agent cannot
+be stopped from Threadlane yet.
 
-## Persistence and recovery
+## Data and recovery
 
-Use one desktop window per snapshot. Threadlane saves project data, prompts,
-sessions and output in plain text in `~/.threadlane-blood.json`. An unreadable
-or invalid snapshot stops startup with exit code 2. The process timeout is
-ten minutes and capture is limited to 64 KiB. Closing the window leaves
-workers running. Reopen it with the same SSH aliases or shared mount and click the reconnect
-button or navigate to Inbox to refresh saved jobs. Recovery requires their
-job directories to still exist. Results are cleaned up after saving.
+Projects, tasks, runs, answers and machines are in a SQLite database,
+`~/.threadlane-blood/threadlane.db`, in plain text and in a folder only your
+account can open. Set `THREADLANE_BLOOD_HOME` to an absolute path for a separate
+board. The first start copies `~/.threadlane-blood.json` from earlier builds and
+leaves that file alone. A build refuses a database that a newer one has changed.
+
+`THREADLANE_SSH`, `THREADLANE_POOL` and `THREADLANE_WORKERS` add machines, which
+stay known after that. Remove one with `threadlane machines forget NAME`; an open
+SSH link closes when the hub next restarts. An agent has two hours per run and
+its captured output is limited to 16 MiB.
 
 Run `make test`, `make check` and `make build` from the repository root.

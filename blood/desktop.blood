@@ -1,0 +1,257 @@
+namespace threadlane
+
+fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if enqueue(mut db, s.projects[i].ids[k], r)? == 0 {
+        s.notice = "This task already has a run in progress."
+        return false
+    }
+    s.notice = ""
+    true
+}
+
+/// Queue the open task in its own worktree. An empty node lets the hub pick the machine.
+fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(k) = s.task else { return }
+    let i = s.project
+    let run = Run { task: k, agent: AGENTS[s.agent], status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree: "*" }
+    let _ = queue(mut db, mut s, i, k, run)?
+}
+
+fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = s.project
+    if j >= s.projects[i].runs.len() { return }
+    let r = s.projects[i].runs[j].clone()
+    if s.task != .Some(r.task) || r.session.is_empty() { return }
+    if s.follow.trim().is_empty() {
+        s.notice = "Enter a follow-up before resuming."
+        return
+    }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
+    if queue(mut db, mut s, i, r.task, run)? { s.follow = "" }
+}
+
+fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = s.project
+    if j >= s.projects[i].runs.len() { return }
+    let r = s.projects[i].runs[j].clone()
+    if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: "Queued", node: r.node.clone(), prompt: s.projects[i].tasks[r.task].clone(), tree: r.tree.clone(), publish: true }
+    let _ = queue(mut db, mut s, i, r.task, run)?
+}
+
+fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = s.project
+    let p = s.projects[i].clone()
+    let text = p.draft.trim()
+    if text.is_empty() {
+        s.notice = "Enter a message."
+        return
+    }
+    let run = Run { task: 0, agent: AGENTS[s.agent], status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone() }
+    // Keep a conversation on the same project, machine and provider.
+    let known: Option<u64> = .None
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.node != run.node || r.agent != run.agent || !p.turns.contains(r.task) { continue }
+        if r.live {
+            s.notice = "Wait for ${r.agent} to answer first."
+            return
+        }
+        if r.session.is_empty() { continue }
+        known = .Some(r.task)
+        run.session = r.session.clone()
+        break
+    }
+    let k = if known is .Some(old) { old } else {
+        let _ = add_task(mut db, p.id, text, true, [])?
+        let _ = sync(mut db, mut s)?
+        s.projects[i].tasks.len() - 1
+    }
+    run.task = k
+    if queue(mut db, mut s, i, k, run)? { s.projects[i].draft = "" }
+}
+
+/// Make the open task wait for an earlier one, or stop waiting. Earlier only, so no two can wait for each other.
+fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(k) = s.task else { return }
+    let p = s.projects[s.project]
+    if other >= k || k >= p.ids.len() { return }
+    let kept: Vec<u64> = []
+    for id in p.after[k] { if id != p.ids[other] { kept.push(id) } }
+    if kept.len() == p.after[k].len() { kept.push(p.ids[other]) }
+    set_after(mut db, p.ids[k], kept)?
+}
+
+/// Apply the messages that change shared work. Everything else only moves around the window.
+fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = s.project
+    match msg {
+        .Run => start(mut db, mut s, s.nodes[s.target].clone())?
+        .Auto => start(mut db, mut s, "")?
+        .Resume(j) => resume_run(mut db, mut s, j)?
+        .Publish(j) => publish_run(mut db, mut s, j)?
+        .After(k) => toggle_after(mut db, mut s, k)?
+        .Answer(p, j, path, ok) => {
+            if p < s.projects.len() && j < s.projects[p].runs.len() {
+                let _ = answer(mut db, s.projects[p].runs[j].id, path, ok)?
+            }
+        }
+        .Submit => {
+            if s.creating {
+                let title = s.projects[i].task_draft.trim()
+                if title.is_empty() {
+                    s.notice = "Enter a task description."
+                    return
+                }
+                let _ = add_task(mut db, s.projects[i].id, title, false, [])?
+                s.projects[i].task_draft = ""
+                navigate(mut s, 2)
+            } else if s.page == 1 { send_chat(mut db, mut s)? }
+        }
+        .OpenFolder => {
+            let path = chosen_folder(mut s)
+            if path.is_empty() { return }
+            add_project(mut db, path)?
+            let _ = sync(mut db, mut s)?
+            if select_folder(mut s, path) {
+                s.target = 0
+                s.folder = ""
+                navigate(mut s, 2)
+            }
+        }
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .Scan => {
+            let _ = sync(mut db, mut s)?
+            return
+        }
+        _ => {}
+    }
+    save_drafts(mut db, s.projects[i])?
+    let _ = sync(mut db, mut s)?
+}
+
+/// Open the shared database, take in an earlier board, and load everything.
+fn open_board(cwd: str, mut s: State) -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    s.home = base_dir()
+    if s.home.is_empty() { fail bsqlite.Error.Usage }
+    s.links = links_dir()
+    s.projects = []
+    let db = open_store(s.home)?
+    fill(mut db, mut s, cwd) catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    move db
+}
+
+fn fill(mut db: bsqlite.Database, mut s: State, cwd: str) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    // A separate database location is a separate board, so it never takes in this account's old one.
+    if (std.os.env("THREADLANE_BLOOD_HOME") ?? "").is_empty() { import_board(mut db, "${s.home}.json", cwd)? }
+    register_machines(mut db)?
+    let _ = sync(mut db, mut s)?
+}
+
+fn workspace() -> str needs { std.sys.Fs, std.sys.Env } {
+    let cwd = std.path.resolve(".") ?? (std.os.env("PWD") ?? "/")
+    let root = std.os.env("THREADLANE_WORKSPACE") ?? cwd.clone()
+    std.path.normalize(if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
+}
+
+fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let s = State { desktop: true }
+    let cwd = workspace()
+    let db = open_board(cwd, mut s) catch { e => {
+        std.sys.Stdio.eprintln("Cannot open the Threadlane database: ${bsqlite.error_text(e)}")
+        return 2u8
+    } }
+    defer bsqlite.Database.close(move db)
+    try {
+        add_project(mut db, cwd)?
+        let _ = sync(mut db, mut s)?
+    } catch { e => {
+        std.sys.Stdio.eprintln("Cannot open $cwd: ${bsqlite.error_text(e)}")
+        return 2u8
+    } }
+    if !select_folder(mut s, cwd) { return 2u8 }
+    let ticks = 0u64
+    let _ = ensure_hub(s.home)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while r.next(mut s,
+        |_state, mut sh| {
+            sh.window(ui.app.MAIN, "Threadlane", 1240.0, 760.0)
+            sh.every("sync", std.time.millis(500), .Tick)
+        },
+        |_id, state, mut v| draw(state, mut v),
+        |mut state, move msg, mut cmds| {
+            if msg is .Scan { state.scanning = false }
+            state.save_error = false
+            act(mut db, mut state, msg) catch { e => {
+                state.save_error = true
+                state.notice = bsqlite.error_text(e)
+            } }
+            let shared = match msg { .Run | .Auto | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
+            ticks += 1
+            // The hub normally outlives this window. Bring it back if it stopped with work left.
+            if shared || (msg is .Tick && !state.live.is_empty() && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
+            on(mut state, move msg, mut cmds)
+            if state.page == 4 && !state.scanning {
+                update_machines(mut state)
+                state.scanning = true
+                cmds.after(std.time.seconds(2), .Scan)
+            }
+        }) {}
+    0u8
+}
+
+test "the window queues work, keeps one chat session and orders tasks" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let cmds = ui.Cmds.new<Msg>()
+        let s = State { projects: [], home: "/board" }
+        std.sys.Fs.make_dir_all("/code/next") ?? fail bsqlite.Error.Io
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut s)?
+        assert select_folder(mut s, "/code")
+        for title in ["Fix export", "Test export"] {
+            on(mut s, .NewTask, mut cmds)
+            on(mut s, .Edit(title.clone()), mut cmds)
+            act(mut db, mut s, .Submit)?
+        }
+        assert s.projects[0].tasks.len() == 2 && !s.creating && s.projects[0].task_draft.is_empty()
+        on(mut s, .Task(1), mut cmds)
+        act(mut db, mut s, .After(0))?
+        assert unmet(s.projects[0], 1) == "T-1"
+        act(mut db, mut s, .Run)?
+        assert active(s, 0, 1) && s.projects[0].runs[0].tree == "*"
+        act(mut db, mut s, .Run)?
+        assert s.projects[0].runs.len() == 1 && !s.notice.is_empty()
+        act(mut db, mut s, .After(0))?
+        assert unmet(s.projects[0], 1).is_empty()
+        settle(mut db, Run { id: 1, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok", session: "s-1", changes: "+x" })?
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Publish(0))?
+        assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
+        // Chat: the second message waits for the first answer, then resumes that session.
+        on(mut s, .Go(1), mut cmds)
+        on(mut s, .Edit("Explain this checkout"), mut cmds)
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].turns == [2] && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
+        on(mut s, .Edit("Follow up"), mut cmds)
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].runs.len() == 3 && s.projects[0].draft == "Follow up"
+        settle(mut db, Run { id: 3, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "A desktop app.", session: "chat-1" })?
+        let _ = sync(mut db, mut s)?
+        act(mut db, mut s, .Submit)?
+        assert s.projects[0].turns.len() == 1 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
+        // Another folder is its own project, and opening it twice does not add it twice.
+        for path in ["/code/missing", "/code/next", "/code/", "/code/next/"] {
+            on(mut s, .AddFolder, mut cmds)
+            on(mut s, .Folder(path.clone()), mut cmds)
+            act(mut db, mut s, .OpenFolder)?
+        }
+        assert s.projects.len() == 2 && s.workspace == "/code/next" && s.projects[1].tasks.is_empty()
+    }
+}
+

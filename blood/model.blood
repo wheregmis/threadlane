@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64) }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -12,6 +12,10 @@ enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answ
     @std.Json(omit_empty) directory: str = ""
     @std.Json(omit_empty) title: str = ""
     @std.Json(omit_empty) turns: Vec<u64> = []
+    // Database ids of this project and its tasks, and the tasks each one waits for.
+    id: u64 = 0
+    @std.Json(omit_empty) ids: Vec<u64> = []
+    @std.Json(omit_empty) after: Vec<Vec<u64>> = []
 }
 struct State {
     projects: Vec<Project> = [Project {}]
@@ -39,6 +43,11 @@ struct State {
     finished: Vec<str> = []
     live: Vec<Live> = []
     selected: str = ""
+    home: str = ""
+    // The newest rows already loaded from the database.
+    seen_project: u64 = 0
+    seen_task: u64 = 0
+    seen_run: u64 = 0
 }
 
 fn navigate(mut s: State, page: u64) {
@@ -56,7 +65,7 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) => {}
         .Agent(a) => s.agent = a
         .Task(k) => {
             if k >= s.projects[i].tasks.len() { return }
@@ -94,21 +103,8 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             if s.creating { s.projects[i].task_draft = move value }
             else { s.projects[i].draft = move value }
         }
-        .Submit => {
-            if s.creating {
-                let value = s.projects[i].task_draft.trim()
-                if value.is_empty() {
-                    s.notice = "Enter a task description."
-                    return
-                }
-                s.projects[i].tasks.push(move value)
-                s.projects[i].task_draft = ""
-                navigate(mut s, 2)
-            }
-        }
     }
 }
-
 
 test "saved work restores across projects" {
     let s = State { projects: [Project {}, Project {}, Project {}] }
@@ -133,76 +129,50 @@ fn project_name(p: Project) -> str {
     std.path.file_name(p.directory) ?? p.directory.clone()
 }
 
-fn select_folder(mut s: State, path: str) {
+fn select_folder(mut s: State, path: str) -> bool {
     for i in 0..s.projects.len() {
         if s.projects[i].directory == path && s.projects[i].title.is_empty() {
             s.project = i
             s.workspace = path.clone()
-            return
+            return true
         }
     }
-    s.project = s.projects.len()
-    s.projects.push(Project { directory: path.clone() })
-    s.workspace = path.clone()
+    false
 }
 
-fn load_workspace(mut s: State, root: str) {
-    let path = std.path.normalize(root)
-    // Original snapshots had three fixed slots with no checkout information.
+/// Give projects from the first saved boards a checkout. Those had three fixed slots without one.
+fn adopt(mut projects: Vec<Project>, path: str) {
     let legacy = ["web", "api", "infra"]
-    while s.projects.len() > 1 {
-        let p = s.projects[s.projects.len() - 1]
+    while !projects.is_empty() {
+        let p = projects[projects.len() - 1]
         if !p.directory.is_empty() || !p.tasks.is_empty() || !p.runs.is_empty() || !p.messages.is_empty() ||
             !p.draft.is_empty() || !p.task_draft.is_empty() || !p.decision.is_empty() { break }
-        let _ = s.projects.pop() ?? break
+        let _ = projects.pop() ?? break
     }
-    for i in 0..s.projects.len() {
-        if !s.projects[i].directory.is_empty() { continue }
-        s.projects[i].directory = path.clone()
+    for i in 0..projects.len() {
+        if !projects[i].directory.is_empty() { continue }
+        projects[i].directory = path.clone()
         if i > 0 {
             let label = if i < legacy.len() { legacy[i].clone() } else { "Project ${i + 1}" }
-            s.projects[i].title = "$label (saved)"
+            projects[i].title = "$label (saved)"
         }
     }
-    select_folder(mut s, path)
 }
 
-fn open_folder(mut s: State) -> bool needs { std.sys.Fs } {
+/// The absolute path of the folder being opened, or empty with a notice.
+fn chosen_folder(mut s: State) -> str needs { std.sys.Fs } {
     let path = std.path.normalize(s.folder.trim())
     if !path.starts_with("/") {
         s.notice = "Enter an absolute path to a local folder."
-        return false
+        return ""
     }
     let meta = std.sys.Fs.stat(path) ?? {
         s.notice = "Cannot access $path."
-        return false
+        return ""
     }
     if meta.kind != .Dir {
         s.notice = "Choose a directory."
-        return false
+        return ""
     }
-    select_folder(mut s, path)
-    s.target = 0
-    s.folder = ""
-    navigate(mut s, 2)
-    true
-}
-
-test "opening folders isolates tasks and reuses the same checkout" {
-    provide { std.sys.MemFs } {
-        let s = State {}
-        std.sys.Fs.make_dir_all("/code/next") ?? { assert false; return }
-        load_workspace(mut s, "/code")
-        assert s.projects.len() == 1
-        s.projects[0].tasks.push("First task")
-        s.folder = "/code/missing"
-        assert !open_folder(mut s)
-        s.folder = "/code/next"
-        assert open_folder(mut s)
-        assert s.workspace == "/code/next" && s.projects[1].tasks.is_empty()
-        s.folder = "/code/"
-        assert open_folder(mut s)
-        assert s.projects.len() == 2 && s.projects[0].tasks[0] == "First task"
-        assert s.project == 0
-    }
+    move path
 }

@@ -29,81 +29,9 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--relay-stdio" { return relay_stdio(args[1]) }
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
-        if !args.is_empty() && args[0] == "--run-task" { return run_local(args) }
-        let home = std.os.env("HOME") ?? return 2u8
-        let path = "$home/.threadlane-blood.json"
-        let s = State {}
-        if std.sys.Fs.exists(path) ?? return 2u8 {
-            let raw = std.sys.Fs.read_text(path) ?? return 2u8
-            s.projects = std.json.decode<Vec<Project>>(raw) ?? return 2u8
-            if s.projects.is_empty() { return 2u8 }
-        }
-        let cwd = std.path.resolve(".") ?? (std.os.env("PWD") ?? ".")
-        let root = std.os.env("THREADLANE_WORKSPACE") ?? cwd.clone()
-        load_workspace(mut s, if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
-        restore_jobs(mut s)
-        attach_links(mut s, home)
-        ui.app.run("Threadlane", 1240.0, 760.0, move s, draw) { mut state, move msg, mut cmds =>
-            if state.reconnect {
-                state.reconnect = false
-                if !(msg is .Tick) { cmds.after(std.time.millis(1), .Tick) }
-            }
-            if msg is .Scan { state.scanning = false }
-            let save = match msg {
-                .Auto => {
-                    state.notice = "No idle machine has this agent available."
-                    for i in 0..state.nodes.len() {
-                        if busy(state, state.nodes[i]) { continue }
-                        let ready = if i == 0 {
-                            std.sys.which(BINS[state.agent], .AllowScripts) is .Some(_)
-                        } else { available(route(state, state.nodes[i]), state.nodes[i], state.agent) }
-                        if ready {
-                            state.target = i
-                            state.notice = ""
-                            start(mut state, mut cmds)
-                            break
-                        }
-                    }
-                    true
-                }
-                .Answer(p, j, path, ok) => {
-                    decide(mut state, p, j, path, ok)
-                    true
-                }
-                .Resume(j) => {
-                    resume_run(mut state, j, mut cmds)
-                    true
-                }
-                .Publish(j) => {
-                    publish_run(mut state, j, mut cmds)
-                    true
-                }
-                .Run => {
-                    start(mut state, mut cmds)
-                    true
-                }
-                .Tick => {
-                    poll(mut state, mut cmds)
-                }
-                .OpenFolder => open_folder(mut state)
-                .Submit => {
-                    if !state.creating && state.page == 1 { send_chat(mut state, mut cmds) }
-                    true
-                }
-                _ => false
-            }
-            on(mut state, move msg, mut cmds)
-            if state.page == 4 && !state.scanning {
-                update_machines(mut state)
-                state.scanning = true
-                cmds.after(std.time.seconds(2), .Scan)
-            }
-            if save {
-                let data = std.json.encode(state.projects)
-                state.save_error = !save_projects(path, data)
-                if !state.save_error { cleanup(mut state) }
-            }
-        }
+        if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if !args.is_empty() { return command(args) }
+        desktop()
     }
 }
 
@@ -188,7 +116,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         for a in 0..AGENTS.len() {
                             action(mut v, AGENTS[a], s.agent == a, .Agent(a))
                         }
-                        if !busy(s, s.nodes[s.target]) { action(mut v, "Run task", true, .Run) }
+                        if !active(s, s.project, k) { action(mut v, "Run task", true, .Run) }
                         else { v.text("busy", "Agent running…", muted) }
                     }
                     v.row("targets", ui.Box { gap: 6.0 }) { mut v =>

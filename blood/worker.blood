@@ -78,7 +78,10 @@ fn unpack(mut reply: Reply, a: u64) {
         }
         if a == 0 && kind == "item.completed" {
             let item = row.field("item") ?? continue
-            if value(item, "type") == "agent_message" { body.push(value(item, "text")) }
+            if value(item, "type") == "agent_message" {
+                if !body.is_empty() { body.push("\n") }
+                body.push(value(item, "text"))
+            }
         }
         if a == 1 { body.push(value(row, "result")) }
         if a == 2 && kind == "text" {
@@ -104,6 +107,10 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
 fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(t) = read_ticket(dir) else { return 2u8 }
     if t.node != node { return 2u8 }
+    // Held until this process ends, so the hub can tell a slow agent from a dead worker.
+    let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
+    let .Some(guard) = move lock else { return 2u8 }
+    defer guard.release()
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
@@ -111,7 +118,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
     let question = if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
         else { "$mode ${AGENTS[t.agent]} on $node in $place?\n${t.prompt}" }
-    if (t.review || t.publish) && !ask(dir, question) {
+    if (t.review || t.publish) && !ask(dir, question, 86400) {
         let denied = Reply { status: "Declined", output: "Denied or expired before launch." }
         if save_projects("$dir/result", std.json.encode(denied)) { return 0u8 }
         return 2u8
@@ -120,6 +127,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     if t.publish {
         return if save_projects("$dir/result", std.json.encode(publish(home, t))) { 0u8 } else { 2u8 }
     }
+    let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
+    defer { if move slot is .Some(held) { held.release() } }
     let note = ""
     let root = ""
     let place = cwd.clone()
@@ -143,7 +152,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     } else { "" }
     let cmd = turn(t, settings, place)
     std.sys.in_dir(mut cmd, place)
-    std.sys.timeout(mut cmd, 600000000000)
+    std.sys.timeout(mut cmd, 7200000000000)
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     let reply = execute(cmd)
@@ -179,6 +188,25 @@ fn serve(node: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.
             if t.node == node && t.review && installed.contains(AGENTS[t.agent]) {
                 let _ = work(dir, node, cwd)
                 last = 0
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+// How many agents run at once on this machine.
+const LOCAL_SLOTS: u64 = 2
+
+/// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
+fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    let pool = std.path.parent(dir) ?? return .None
+    let _ = save_projects("$dir/holding", "")
+    loop {
+        for i in 0..LOCAL_SLOTS {
+            let free = std.sys.Fs.try_lock_path("$pool/slot-$i") ?? return .None
+            if move free is .Some(held) {
+                std.sys.Fs.remove("$dir/holding") ?? {}
+                return .Some(move held)
             }
         }
         std.sys.Clock.sleep(std.time.millis(500))
