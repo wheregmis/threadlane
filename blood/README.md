@@ -18,7 +18,7 @@ root, `make run` targets the checkout. Override it with
 directly uses its working directory by default. This setting applies to Local. Each SSH worker has its own workspace.
 
 The **Tasks** board opens with your own saved cards or an empty checkout.
-**Open folder…** adds an existing local directory by absolute path. Switching
+The **+** beside **Projects** adds an existing local directory by absolute path. Switching
 folders changes the local working directory and isolates tasks, drafts and
 history. On startup, the launch directory selects the active project. Existing
 boards from the three-slot preview retain their saved content.
@@ -30,13 +30,13 @@ to start a fresh run or resume a specific turn. Older local messages stay
 visible and are never sent automatically. **Run history** opens the original
 task for each run.
 
-1. Choose **New task**, enter a prompt, select **Create** and open the card.
+1. Choose **New task**, enter a prompt, select **Create task** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
 3. Open **Inbox**. Check the machine, workspace and prompt, then approve once
    or decline. A run waits up to 24 hours for its first answer, and Claude's tool
    calls wait up to one hour. A missing answer expires closed.
-4. Reopen the task for the result. Enter a follow-up and choose **Resume session**
-   on a specific history entry. Starting a new task run creates a fresh session.
+4. Reopen the task for the result. Enter a follow-up and choose **Resume**
+   on a specific run. Starting a new task run creates a fresh session.
 
 Threadlane saves the provider's native session ID and routes follow-ups to
 the original CLI and machine. Keep the same login, checkout and worker name.

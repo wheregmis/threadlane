@@ -28,7 +28,6 @@ struct State {
     list: bool = false
     creating: bool = false
     workspace: str = "."
-    reconnect: bool = false
     desktop: bool = false
     pool: str = ""
     links: str = ""
@@ -40,7 +39,6 @@ struct State {
     follow: str = ""
     agent: u64 = 0
     task: Option<u64> = .None
-    finished: Vec<str> = []
     live: Vec<Live> = []
     selected: str = ""
     home: str = ""

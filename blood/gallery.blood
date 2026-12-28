@@ -1,0 +1,86 @@
+namespace threadlane
+
+/// A board, an approval, a finished run with a diff and a chat, for looking at every screen.
+priv fn sample() -> State {
+    let s = State { workspace: "/Users/you/code/web", nodes: ["Local", "build-1"], ssh: ["build-1"], machines: ["Codex, Claude", "Codex, Claude, OpenCode"] }
+    let p = Project { directory: "/Users/you/code/web" }
+    p.tasks = ["Add a CSV export to the audit log page", "Write tests for the export endpoint", "Fix the flaky login test that fails on Mondays when the session cookie has expired before the redirect", "Review the auth middleware", "Upgrade the date picker", "Rename the billing columns", "Explain how the job queue retries"]
+    p.runs = [
+        Run { task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
+        Run { task: 0, agent: "Claude", node: "Local", status: "Done", session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
+            output: "Added the export button and the `/audit/export` endpoint.\n\nThe endpoint streams rows, so a large log does not load into memory. I added tests for an empty log and for a value that contains a comma."
+            changes: " src/audit/export.ts | 14 ++++++++++++++\n 1 file changed, 12 insertions(+), 2 deletions(-)\ndiff --git a/src/audit/export.ts b/src/audit/export.ts\n@@ -1,4 +1,8 @@\n import { rows } from './rows'\n-export function dump() {\n+export async function* dump() {\n+  yield header.join(',')\n+  for await (const row of rows()) yield csv(row)\n }" }
+        Run { task: 6, agent: "Codex", node: "Local", status: "Done", prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
+        Run { task: 2, agent: "Codex", node: "build-1", status: "Running", prompt: p.tasks[2].clone() }
+        Run { task: 3, agent: "Claude", node: "Local", status: "Waiting on you", prompt: "Review the auth middleware" }
+        Run { task: 1, agent: "Codex", status: "Queued", waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }
+    ]
+    p.ids = [1, 2, 3, 4, 5, 6, 7]
+    p.after = [[], [3], [], [], [], [], []]
+    p.turns = [6]
+    s.projects = [move p, Project { directory: "/Users/you/code/api" }, Project { directory: "/Users/you/code/infra" }]
+    s.live = [
+        Live { project: 0, index: 3, dir: "unused" }
+        Live { project: 0, index: 5, dir: "" }
+        Live { project: 0, index: 4, dir: "unused", request: "r", question: "Start Claude on Local in a worktree of /Users/you/code/web?\nReview the auth middleware" }
+    ]
+    move s
+}
+
+priv fn shot(s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.Fs, ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "Threadlane", .Dark, .Headless)
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    let kind = ui.engine.FrameKind.Idle
+    for _ in 0..3u64 {
+        scene.invalidate()
+        kind = scene.step_host_with(s, mut sh, draw)
+    }
+    let _ = sh.present_offscreen(mut scene, kind, true)
+    let size = sh.pixel_size()
+    let px = Vec.filled<u8>(size.byte_len(), 0)
+    assert sh.read_pixels(mut px) > 0
+    // Top-down 32-bit BMP, which needs no encoder.
+    let out = std.bytes.Bytes.with_capacity(px.len() + 54)
+    out.push_str("BM")
+    out.push_u32_le((px.len() + 54).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(54)
+    out.push_u32_le(40)
+    out.push_u32_le(size.w)
+    out.push_u32_le(0u32.wrapping_sub(size.h))
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    for _ in 0..6u64 { out.push_u32_le(0) }
+    out.push_bytes(px)
+    std.sys.Fs.write_atomic("$dir/$name.bmp", out.view_of()) ?? { assert false }
+}
+
+test "gallery renders every screen to THREADLANE_GALLERY" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let cmds = ui.Cmds.new<Msg>()
+        let empty = State { workspace: "/Users/you/code/web" }
+        empty.projects[0].directory = "/Users/you/code/web"
+        for i in 0..PAGES.len() {
+            let s = sample()
+            navigate(mut s, i)
+            shot(s, dir, "page-$i", 1240.0, 760.0)
+            navigate(mut empty, i)
+            shot(empty, dir, "empty-$i", 1240.0, 760.0)
+        }
+        let s = sample()
+        shot(s, dir, "small", 860.0, 560.0)
+        on(mut s, .List, mut cmds)
+        shot(s, dir, "list", 1240.0, 760.0)
+        for k in [0u64, 1, 2, 3] {
+            on(mut s, .Task(k), mut cmds)
+            shot(s, dir, "task-$k", 1240.0, 760.0)
+        }
+        on(mut s, .NewTask, mut cmds)
+        shot(s, dir, "new", 1240.0, 760.0)
+        on(mut s, .AddFolder, mut cmds)
+        s.notice = "Cannot access /Users/you/code/missing."
+        shot(s, dir, "folder", 1240.0, 760.0)
+    }
+}

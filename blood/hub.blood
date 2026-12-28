@@ -81,19 +81,11 @@ test "prompts stay one literal argument" {
     }
 }
 
-/// Whether the machine takes no more jobs. Other machines serve one at a time. Local workers
-/// share slots among themselves after their question is answered.
+/// Whether the machine has a job.
 fn busy(s: State, node: str) -> bool {
-    if node == "Local" { return false }
     for job in s.live {
         if s.projects[job.project].runs[job.index].node == node && !job.dir.is_empty() { return true }
     }
-    false
-}
-
-/// Whether the task has a run in progress, including one that waits in the queue.
-fn active(s: State, i: u64, k: u64) -> bool {
-    for job in s.live { if job.project == i && s.projects[i].runs[job.index].task == k { return true } }
     false
 }
 
@@ -137,7 +129,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     for node in s.nodes {
         if !r.node.is_empty() && r.node != node { continue }
         if !offers(s, node, agent) { continue }
-        if !busy(s, node) { return Choice { node: node.clone() } }
+        // Other machines serve one job at a time. Local workers share slots after their question is answered.
+        if node == "Local" || !busy(s, node) { return Choice { node: node.clone() } }
         full = true
     }
     let place = if r.node.is_empty() { "any machine" } else { r.node.clone() }

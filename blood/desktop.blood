@@ -224,7 +224,7 @@ test "the window queues work, keeps one chat session and orders tasks" {
         act(mut db, mut s, .After(0))?
         assert unmet(s.projects[0], 1) == "T-1"
         act(mut db, mut s, .Run)?
-        assert active(s, 0, 1) && s.projects[0].runs[0].tree == "*"
+        assert active(s, 1) && s.projects[0].runs[0].tree == "*"
         act(mut db, mut s, .Run)?
         assert s.projects[0].runs.len() == 1 && !s.notice.is_empty()
         act(mut db, mut s, .After(0))?
