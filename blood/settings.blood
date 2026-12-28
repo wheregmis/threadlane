@@ -70,14 +70,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
         option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
             ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
         }
-        option(mut v, "spaces", "Spaces", "A space keeps other work apart, such as a client's: its own projects, notes, team, machines and rules. The new one asks for a folder.") { mut v =>
-            let field = inset(mut v)
-            v.row("name", ui.Box { w: .Fixed(140.0), style: field }) { mut v =>
-                entry(mut v, "name", "Name", s.space_name) { move text => .SpaceName(move text) }
-                v.on_key(.Enter, ui.Mods {}, .NewSpace)
-            }
-            button(mut v, "new", "", "New space", .Secondary, .NewSpace)
-        }
+        space_card(s, mut v)
         option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
             button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
         }

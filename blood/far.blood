@@ -370,7 +370,7 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 /// What only this window can do, or only shows something that is here already.
 priv fn stays_with_window(msg: Msg) -> bool {
     match msg {
-        .Tick | .Edit(_) | .Follow(_) | .Look(_) | .Period(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
+        .Tick | .AskSpace(_) | .Edit(_) | .Follow(_) | .Look(_) | .Period(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
         .Go(page) => page != 4 && page != SETTINGS && page != USAGE
         _ => false
     }

@@ -136,10 +136,22 @@ priv fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
     if removed > 0 { v.text("removed", "−$removed", minus) }
 }
 
+/// Whether the files are in more than one repository, each of which gets its own pull request.
+fn several(files: Vec<Changed>, also: Vec<Beside>) -> bool {
+    let first: Option<str> = .None
+    for f in files {
+        let place = ""
+        for b in also { if f.path.starts_with("${b.name}/") { place = b.name.clone() } }
+        if first is .Some(x) && x != place { return true }
+        first = .Some(place)
+    }
+    false
+}
+
 /// A run's changed files, each one a way into the review.
-fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
+fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>) {
     let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), j * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
-    v.col_rev("changes", themed(v, rev), ui.Box {}) { mut v =>
+    v.col_rev("changes", themed(v, rev + also.len()), ui.Box {}) { mut v =>
         let d = read_diff(run.changes)
         let added = 0u64
         let removed = 0u64
@@ -153,7 +165,7 @@ fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
                 counts(mut v, added, removed)
                 push(mut v)
                 if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
-                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else { "Open draft pull request" }, .Secondary, .Publish(j)) }
+                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(j)) }
             }
             missing(run, mut v)
             for n in 0..d.files.len() {

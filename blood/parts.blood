@@ -110,6 +110,15 @@ fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, mo
     button_sized(mut v, key, symbol, label, kind, .Hug, move msg)
 }
 
+/// A quiet button in a list. `spoken` also names its row, for a screen reader.
+fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: Msg) {
+    let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 0.0) }
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, justify: .Center }, st, move msg) { mut v =>
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, MUTED)
+        v.text("label", label, ink)
+    }
+}
+
 fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
     let (bg, hover, edge, color) = match kind {
         .Accent => (rgb(v, BLOOD), rgb(v, 0xc01a32), rgb(v, BLOOD), WHITE)

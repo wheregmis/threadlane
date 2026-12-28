@@ -208,6 +208,11 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if s.notice.is_empty() { s.base_text = "" }
         }
         .LinkFolder(folder) => { if !folder.is_empty() { s.notice = link_folder(mut db, s.projects[i], folder)? } }
+        .AskSpace(name) => {
+            s.notice = ""
+            s.space_loss = if name.is_empty() { "" } else { space_holds(space_home(root_dir(), name))? }
+            s.space_sure = name.clone()
+        }
         .Unlink(name) => s.notice = unlink_folder(mut db, s, s.projects[i], name)?
         .Assign(j) => {
             if j >= s.projects[i].runs.len() || !model_ready(mut s) { return }
@@ -434,9 +439,10 @@ test "the PATH is read after whatever a shell prints first" {
     assert shell_path("no such shell").is_empty()
 }
 
-/// The UI library has no folder dialog on Linux.
-priv fn linux_folder() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdio } {
-    let cmd = std.sys.argv_command(["zenity", "--file-selection", "--directory", "--title=Choose a project folder"])
+/// The UI library has no file dialogs on Linux.
+priv fn linux_pick(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.argv_command(["zenity", "--file-selection"])
+    for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
     let answer = execute(cmd)
     if answer.status == "Launch failed" { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
@@ -446,9 +452,37 @@ priv fn linux_folder() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdi
 
 /// The folder of a first project, or empty.
 priv fn pick_folder() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
-    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_pick(["--directory", "--title=Choose a project folder"]) }
     let .Some(paths) = picked else { return "" }
     if paths.is_empty() { "" } else { std.path.normalize(paths[0]) }
+}
+
+/// The file to write a space to, or empty.
+priv fn pick_export(name: str) -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    if std.os.macos() {
+        let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export $name"), prompt: .Some("Export"), default_name: .Some("$name.tlspace") }) ?? return ""
+        return picked ?? ""
+    }
+    let .Some(paths) = linux_pick(["--save", "--filename=$name.tlspace", "--title=Export $name"]) else { return "" }
+    paths[0].clone()
+}
+
+/// The exported space to add, or empty.
+priv fn pick_import() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose an exported space"), prompt: .Some("Import") }) ?? .None } else { linux_pick(["--title=Choose an exported space"]) }
+    let .Some(paths) = picked else { return "" }
+    if paths.is_empty() { "" } else { paths[0].clone() }
+}
+
+/// What `threadlane space …` answers. Another process does it, because this one has a board open.
+priv fn ask_space(args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return Reply { status: "Launch failed", output: "Could not start threadlane." }
+    let cmd = std.sys.argv_command([exe.clone(), "space"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = execute(cmd)
+    Reply { status: r.status.clone(), output: r.output.trim() }
 }
 
 /// Show another space in this window. An empty one needs a folder first, and without that nothing changes.
@@ -572,6 +606,35 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if !go.is_empty() && state.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.notice = bsqlite.error_text(e) } }
             // Without a folder the new space goes again. The window has no other way to remove it.
             if made && state.space != go && delete_space(root_dir(), go).is_empty() { state.notice = "No folder was chosen, so there is no space $go." }
+            if msg is .ExportSpace(name) {
+                let file = pick_export(name)
+                if !file.is_empty() {
+                    // The dialog asked about replacing a file, so an older export stays until the new one is whole.
+                    let part = "$file.${std.sys.Process.pid()}"
+                    let r = ask_space(["export", name.clone(), part.clone()])
+                    let kept = r.status == "Done"
+                    if kept { std.sys.Fs.rename(part, file) ?? { kept = false; std.sys.Fs.remove(part) ?? {} } }
+                    state.notice = if kept { "Exported $name to $file. Keep it private: it holds your prompts, results and rules." } else if r.status == "Done" { "Cannot write $file." } else { r.output.clone() }
+                }
+            }
+            if msg is .ImportSpace {
+                let file = pick_import()
+                if !file.is_empty() {
+                    let args: Vec<str> = ["import", file]
+                    let called = state.space_name.trim().replace(" ", "-")
+                    if !called.is_empty() { args.push(called) }
+                    let r = ask_space(args)
+                    state.notice = r.output.replace("Choose another name.", "Type another name beside New space, then import again.")
+                    if r.status == "Done" { state.space_name = ""; state.spaces = list_spaces(root_dir()) }
+                }
+            }
+            if msg is .DropSpace(name) {
+                state.space_sure = ""
+                // The board on screen is closed first.
+                if name == state.space { open_space(mut db, mut state, MAIN) catch { e => state.notice = bsqlite.error_text(e) } }
+                if name != state.space { state.notice = ask_space(["delete", name.clone(), "--forever"]).output; state.spaces = list_spaces(root_dir()) }
+                else if state.notice.is_empty() { state.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
+            }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1

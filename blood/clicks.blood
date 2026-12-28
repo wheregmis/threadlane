@@ -191,7 +191,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.team.len() == STARTERS.len() - 1
     // Choose where tasks start, then change a task, archive it, bring it back and delete it.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
-    assert write(mut h, mut db, mut scene, mut sh, "the folder's current commit, or a branch such as origin/main", "origin/main") && tap(mut h, mut db, mut scene, mut sh, "Set branch")
+    assert write(mut h, mut db, mut scene, mut sh, "The folder's current commit, or a branch such as origin/main", "origin/main") && tap(mut h, mut db, mut scene, mut sh, "Set branch")
     assert h.s.projects[0].base == "origin/main" && h.s.base_text.is_empty()
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy up") && tap(mut h, mut db, mut scene, mut sh, "Create task")
     let k = h.s.projects[0].tasks.len() - 1
@@ -237,5 +237,25 @@ test "deleting a project takes a second press, and an archived one offers no new
         assert tap(mut h, mut db, mut scene, mut sh, "Delete project") && h.s.projects[0].gone_as == ARCHIVED
         assert tap(mut h, mut db, mut scene, mut sh, "Keep project") && tap(mut h, mut db, mut scene, mut sh, "Delete project")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete for good") && h.s.projects[0].gone_as == DELETED && h.s.project == 1
+    }
+}
+
+test "deleting a space first says what will be lost" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let root = root_dir()
+        std.sys.Fs.make_dir_all("$root/spaces/Acme") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let other = open_store("$root/spaces/Acme")?
+        defer bsqlite.Database.close(move other)
+        add_project(mut other, "/client")?
+        let h = Hand { s: State { projects: [Project { directory: "/code" }], home: "/board", page: SETTINGS, spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 760.0 }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
+        assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.space_sure == "Acme" && h.s.space_loss == "1 project"
+        assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
     }
 }

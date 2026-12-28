@@ -127,6 +127,7 @@ test "a task works in every linked repository, and its changes are one review" {
         checkpoint(mut r, parts, "Add both")
         let d = read_diff(r.changes)
         assert d.files.len() == 2 && d.files[0].path == "a.txt" && d.files[1].path == "api-2/b.txt" && left_out(r.changes).is_empty()
+        assert several(d.files, also) && !several(d.files, [])
         assert changed_parts(parts).len() == 2 && annexed(home, t.tree).len() == 2
         assert unlink_folder(mut db, s, p, "api")?.is_empty() && !unlink_folder(mut db, s, p, "nope")?.is_empty()
     }

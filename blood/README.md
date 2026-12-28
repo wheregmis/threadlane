@@ -182,6 +182,9 @@ threadlane space export work work.tlspace
 threadlane space import work.tlspace          # on the other computer
 ```
 
+**Settings** has the same: **Export** and **Delete** beside each space, and **Import from
+file** beside **New space**. Deleting first shows what will be lost.
+
 Without `-s`, a command works in the space that has this folder, or else in the one you
 looked at last. An export holds your prompts, results and rules, so keep it private, and
 import only a file that you exported yourself. Routines in it start paused, machines are
