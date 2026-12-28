@@ -144,7 +144,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
-            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].ids.len() && is_dream(s, s.projects[i].ids[r.task]) { only_notes(mut a) }
+            if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) { only_notes(mut a) }
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
@@ -225,11 +225,11 @@ fn at_rest(p: Project, k: u64) -> bool {
     let .Some(j) = last_work(p, k) else { return true }
     if !p.runs[j].live {
         // A goal goes on while tasks from its plan do.
-        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && !at_rest(p, c) { return false } } }
+        if p.tasks[k].kind == GOAL { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && !at_rest(p, c) { return false } } }
         return true
     }
-    if !p.runs[j].job.is_empty() || k >= p.after.len() { return false }
-    for id in p.after[k] {
+    if !p.runs[j].job.is_empty() || k >= p.tasks.len() { return false }
+    for id in p.tasks[k].after {
         let .Some(other) = spot(p, id) else { continue }
         // Tasks only wait for earlier ones, so this ends.
         if other < k && !finished(p, other) && at_rest(p, other) { return true }
@@ -268,7 +268,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 if !at_rest(home, k) || told.contains(id) { ready = false; break }
                 let names = unmet(home, k)
                 let status = if last_work(home, k) is .Some(j) && !home.runs[j].live { "${home.runs[j].status}\n${if guest_of(s, home.runs[j].node) > 0 { GUEST_NOTE } else { "" }}${short_label(home.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
-                lines.push("\n## T-$id ${headline(home.tasks[k], 100)}\nStatus: $status")
+                lines.push("\n## T-$id ${headline(home.tasks[k].text, 100)}\nStatus: $status")
             }
             let .Some(j) = lead else { break }
             if !ready { break }
@@ -290,13 +290,13 @@ fn board_lines(p: Project, skip: u64, all: bool) -> str {
     let old = 0u64
     for n in 0..p.tasks.len() {
         let k = p.tasks.len() - 1 - n
-        if k == skip || p.turns.contains(k) || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
+        if k == skip || p.tasks[k].kind == CHAT || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
         if finished(p, k) || away(p, k) > 0 {
             if !all || old == 15 { continue }
             old += 1
         }
         let who = worker_line(p, k)
-        rows.push("- ${tag(p, k)} ${headline(p.tasks[k], 100)} (${if away(p, k) > 0 { "Later" } else { state(p, k) }}${if who.is_empty() { "" } else { ", $who" }})")
+        rows.push("- ${tag(p, k)} ${headline(p.tasks[k].text, 100)} (${if away(p, k) > 0 { "Later" } else { state(p, k) }}${if who.is_empty() { "" } else { ", $who" }})")
     }
     std.text.join(rows, "\n")
 }
@@ -340,7 +340,7 @@ test "one approval starts a plan, and its lead hears back once" {
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?
         let p = s.projects[0].clone()
-        assert p.tasks.len() == 3 && p.after[2] == [p.ids[1]] && p.runs.len() == 3 && state(p, 0) == "Running"
+        assert p.tasks.len() == 3 && p.tasks[2].after == [p.tasks[1].id] && p.runs.len() == 3 && state(p, 0) == "Running"
         // The first launch question is covered by the plan. A later one is not.
         let dir = p.runs[1].job.clone()
         for (n, want) in [("1", "allow"), ("2", "")] {

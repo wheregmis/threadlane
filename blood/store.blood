@@ -255,7 +255,7 @@ fn register_machines(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env }
 fn import_board(mut db: bsqlite.Database, path: str, cwd: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { return }
     let raw = std.sys.Fs.read_text(path) ?? fail bsqlite.Error.Io
-    let projects = std.json.decode<Vec<Project>>(raw) ?? fail bsqlite.Error.Corrupt
+    let projects = std.json.decode<Vec<Saved>>(raw) ?? fail bsqlite.Error.Corrupt
     adopt(mut projects, cwd)
     db.transaction_immediate { mut tx =>
         if num_at(tx.query("SELECT COUNT(*) FROM projects")?, 0, 0) > 0 { return }
@@ -320,25 +320,11 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
         for i in 0..tasks.len() {
             changed = true
             if num_at(tasks, i, 5) > s.seen_task { s.seen_task = num_at(tasks, i, 5) }
-            let id = num_at(tasks, i, 0)
+            let task = Task { id: num_at(tasks, i, 0), text: text_at(tasks, i, 2), kind: num_at(tasks, i, 3), after: std.json.decode<Vec<u64>>(text_at(tasks, i, 4)) ?? [],
+                goal: num_at(tasks, i, 6), gone: num_at(tasks, i, 7), base: text_at(tasks, i, 8) }
             for p in mut s.projects {
                 if p.id != num_at(tasks, i, 1) { continue }
-                let after = std.json.decode<Vec<u64>>(text_at(tasks, i, 4)) ?? []
-                if spot(p, id) is .Some(k) {
-                    p.after[k] = move after
-                    p.tasks[k] = text_at(tasks, i, 2)
-                    p.gone[k] = num_at(tasks, i, 7)
-                    p.bases[k] = text_at(tasks, i, 8)
-                    break
-                }
-                if num_at(tasks, i, 3) == CHAT { p.turns.push(p.tasks.len()) }
-                if num_at(tasks, i, 3) == GOAL { p.leads.push(p.tasks.len()) }
-                p.goals.push(num_at(tasks, i, 6))
-                p.ids.push(id)
-                p.tasks.push(text_at(tasks, i, 2))
-                p.after.push(move after)
-                p.gone.push(num_at(tasks, i, 7))
-                p.bases.push(text_at(tasks, i, 8))
+                if spot(p, task.id) is .Some(k) { p.tasks[k] = move task } else { p.tasks.push(move task) }
                 break
             }
         }
@@ -368,7 +354,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
 }
 
 fn spot(p: Project, id: u64) -> Option<u64> {
-    for k in 0..p.ids.len() { if p.ids[k] == id { return .Some(k) } }
+    for k in 0..p.tasks.len() { if p.tasks[k].id == id { return .Some(k) } }
     .None
 }
 
@@ -430,7 +416,7 @@ test "two processes see each other's tasks, runs and answers" {
         let first = add_task(mut db, 1, "Fix export's name", TASK, [])?
         let second = add_task(mut db, 1, "Then test it", TASK, [first])?
         assert sync(mut db, mut a)? && a.projects.len() == 1 && a.projects[0].tasks.len() == 2
-        assert a.projects[0].tasks[0] == "Fix export's name" && a.projects[0].after[1] == [first]
+        assert a.projects[0].tasks[0].text == "Fix export's name" && a.projects[0].tasks[1].after == [first]
         assert !sync(mut db, mut a)?
         let job = Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "*" }
         let id = enqueue(mut db, first, job)?
@@ -443,7 +429,7 @@ test "two processes see each other's tasks, runs and answers" {
         set_after(mut db, second, [])?
         // A process that starts later loads the same board in one go.
         assert sync(mut db, mut a)? && sync(mut db, mut b)?
-        assert b.projects[0].after[1].is_empty() && b.live.len() == 1 && b.live[0].request.is_empty()
+        assert b.projects[0].tasks[1].after.is_empty() && b.live.len() == 1 && b.live[0].request.is_empty()
         assert std.json.encode(a.projects) == std.json.encode(b.projects)
     }
 }
@@ -468,7 +454,7 @@ test "each change to a task or run gets the next number, whoever makes it" {
 
 test "an earlier board is imported once with its sessions and chats" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let old: Vec<Project> = [Project { tasks: ["Review", "Hello"], turns: [1] }, Project {}, Project {}]
+        let old: Vec<Saved> = [Saved { tasks: ["Review", "Hello"], turns: [1] }, Saved {}, Saved {}]
         old[0].runs.push(Run { task: 1, agent: "Claude", status: "Running", session: "abc", output: "hi" })
         assert save_projects("/old.json", std.json.encode(old))
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
@@ -478,7 +464,7 @@ test "an earlier board is imported once with its sessions and chats" {
         import_board(mut db, "/old.json", "/code")?
         let s = State { projects: [] }
         assert sync(mut db, mut s)? && s.projects.len() == 1 && s.projects[0].directory == "/code"
-        assert s.projects[0].turns == [1] && s.live.is_empty()
+        assert s.projects[0].tasks[1].kind == CHAT && s.live.is_empty()
         let r = s.projects[0].runs[0]
         assert r.task == 1 && r.session == "abc" && r.output == "hi" && r.status == "Disconnected"
     }

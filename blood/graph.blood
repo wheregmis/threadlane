@@ -12,8 +12,8 @@ const STEP_GAP: f32 = 44.0
 /// The tasks a task starts after that are still on the board.
 priv fn waits_for(p: Project, k: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    if k >= p.after.len() { return move out }
-    for id in p.after[k] { if spot(p, id) is .Some(other) { if other != k && away(p, other) == 0 { out.push(other) } } }
+    if k >= p.tasks.len() { return move out }
+    for id in p.tasks[k].after { if spot(p, id) is .Some(other) { if other != k && away(p, other) == 0 { out.push(other) } } }
     move out
 }
 
@@ -117,24 +117,25 @@ priv fn node(p: Project, k: u64, mut v: ui.View<Msg>) {
     let need = waits_for(p, k)
     let names: Vec<str> = []
     for other in need { names.push(tag(p, other)) }
-    press(mut v, "node$k", "${tag(p, k)}, ${headline(p.tasks[k], 90)}, $status${if names.is_empty() { "" } else { ", after ${std.text.join(names, ", ")}" }}", 0u8, ui.Box { w: .Fixed(NODE_W), h: .Fixed(NODE_H), align: .Center, gap: 9.0 }, st, .Task(k)) { mut v =>
+    press(mut v, "node$k", "${tag(p, k)}, ${headline(p.tasks[k].text, 90)}, $status${if names.is_empty() { "" } else { ", after ${std.text.join(names, ", ")}" }}", 0u8, ui.Box { w: .Fixed(NODE_W), h: .Fixed(NODE_H), align: .Center, gap: 9.0 }, st, .Task(k)) { mut v =>
         icon(mut v, "state", symbol, 12.0, color)
         v.col("words", ui.Box { gap: 2.0 }) { mut v =>
             let title = face(mut v, 12.0, ui.FACE_MEDIUM, INK)
             let quiet = face(mut v, 11.0, ui.FACE_REGULAR, FAINT)
-            para(mut v, "title", headline(p.tasks[k], 46), title)
+            para(mut v, "title", headline(p.tasks[k].text, 46), title)
             v.text("id", "${tag(p, k)} · ${short_label(status, 20)}", quiet)
         }
     }
 }
 
 test "the graph puts a task below what it waits for, wraps wide steps and survives a circle" {
-    let p = Project { tasks: ["a", "b", "c", "d", "alone", "old"], ids: [1, 2, 3, 4, 5, 6], after: [[], [1], [1], [2, 3], [], [1]], gone: [0, 0, 0, 0, 0, ARCHIVED] }
+    let p = Project { tasks: [Task { id: 1, text: "a" }, Task { id: 2, text: "b", after: [1] }, Task { id: 3, text: "c", after: [1] }, Task { id: 4, text: "d", after: [2, 3] }, Task { id: 5, text: "alone" }, Task { id: 6, text: "old", after: [1], gone: ARCHIVED }] }
     let (places, high, loose) = arrange(p, 4)
     assert places.len() == 4 && loose == 1 && high == 3.0 * NODE_H + 2.0 * STEP_GAP
     assert places[0].task == 0 && places[3].task == 3 && places[1].y == places[2].y && places[3].y > places[2].y && places[2].x > places[1].x
     let narrow = arrange(p, 1)
     assert narrow.0[2].y > narrow.0[1].y && narrow.0[2].x == 0.0
-    p.after = [[4], [1], [1], [2, 3], [], []]
+    p.tasks[0].after = [4]
+    p.tasks[5].after = []
     assert arrange(p, 4).0.len() == 4
 }

@@ -120,8 +120,9 @@ fn latest(p: Project, k: u64) -> str {
 
 test "older project snapshots and duplicate task names" {
     let raw = "{\"draft\":\"\",\"task_draft\":\"\",\"messages\":[],\"tasks\":[\"same\",\"same\"],\"decision\":\"\"}"
-    let p = std.json.decode<Project>(raw) ?? Project {}
-    assert p.tasks.len() == 2
+    let old = std.json.decode<Saved>(raw) ?? Saved {}
+    assert old.tasks.len() == 2
+    let p = Project { tasks: [Task {}, Task {}] }
     p.runs.push(Run { task: 1, status: "Running", agent: "Claude" })
     assert latest(p, 0) == "Queued"
     assert latest(p, 1) == "Running"
@@ -154,8 +155,8 @@ fn finished(p: Project, k: u64) -> bool {
 /// The tasks this one still waits for, such as "T-3, T-4".
 fn unmet(p: Project, k: u64) -> str {
     let names: Vec<str> = []
-    if k < p.after.len() {
-        for id in p.after[k] {
+    if k < p.tasks.len() {
+        for id in p.tasks[k].after {
             let .Some(other) = spot(p, id) else { continue }
             if !finished(p, other) { names.push("T-$id") }
         }
@@ -179,7 +180,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let off = switched_off(s.projects[i], r.agent, r.role)
     if !off.is_empty() && !r.publish { return Choice { reason: "$off is switched off in this project" } }
     if r.due > unix_now().to_u64() { return Choice { reason: r.waiting.clone() } }
-    if !r.publish && !s.projects[i].turns.contains(r.task) {
+    if !r.publish && s.projects[i].tasks[r.task].kind != CHAT {
         let names = unmet(s.projects[i], r.task)
         if !names.is_empty() { return Choice { reason: "Waits for $names" } }
     }
@@ -192,8 +193,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let guest = ""
     // Prefer a machine that has the changes this task builds on.
     let order: Vec<str> = []
-    if r.task < s.projects[i].after.len() {
-        for id in s.projects[i].after[r.task] {
+    if r.task < s.projects[i].tasks.len() {
+        for id in s.projects[i].tasks[r.task].after {
             if spot(s.projects[i], id) is .Some(k) && last_work(s.projects[i], k) is .Some(n) { order.push(s.projects[i].runs[n].node.clone()) }
         }
     }
@@ -240,13 +241,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             r.node = pick.node.clone()
             let bases: Vec<str> = []
             if r.tree == "*" {
-                for id in p.after[r.task] {
+                for id in p.tasks[r.task].after {
                     let .Some(k) = spot(p, id) else { continue }
                     let base = task_tree(p, k, r.node)
                     if !base.is_empty() { bases.push(move base) }
                 }
                 r.tree = task_tree(p, r.task, r.node)
-                if r.tree.is_empty() { r.tree = tree_name(p.ids[r.task], dir) }
+                if r.tree.is_empty() { r.tree = tree_name(p.tasks[r.task].id, dir) }
             }
             // Claim the row before a worker can see the ticket, so a cancelled run never starts.
             if run_sql(mut db, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = '' WHERE id = ? AND live = 1 AND job = ''",
@@ -254,15 +255,15 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
-            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
+            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { r.prompt.clone() } else {
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
                 for m in s.team { if !p.off.contains(m.name) && installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
             let guest = guest_of(s, r.node) > 0
-            let night = !r.publish && is_dream(s, p.ids[r.task])
-            if night { prompt = dream_prompt(mut db, s, p, p.ids[r.task], r.id)? }
+            let night = !r.publish && is_dream(s, p.tasks[r.task].id)
+            if night { prompt = dream_prompt(mut db, s, p, p.tasks[r.task].id, r.id)? }
             if !night && r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}${past_text(s, p, j)}" }
             let shelf: Vec<Paper> = if r.publish || guest { [] } else { pages_for(mut db, p.id)? }
             if !r.publish && !guest {
@@ -273,19 +274,19 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             // Each run has a folder of its own, so the place that the session knows is gone.
             if !r.session.is_empty() && !shelf.is_empty() { prompt = "$prompt\n\n---\nThe files with notes and skills are under $SHELF/ now." }
             prompt = "$prompt${hang(pictures_of(mut db, r.id)?, mut shelf)}"
-            if r.session.is_empty() && !r.publish && !p.leads.contains(r.task) {
-                let chat = p.turns.contains(r.task)
+            if r.session.is_empty() && !r.publish && p.tasks[r.task].kind != GOAL {
+                let chat = p.tasks[r.task].kind == CHAT
                 let board = if guest { "" } else if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
                 if !chat && !board.is_empty() { board = "Other open tasks in this project, for context only:\n$board" }
                 prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${if guest { manners(chat).replace("\n\n$NOTE_FORM", "") } else { manners(chat) }}"
             }
             // A lead that continues sees the board as it is now.
-            if !r.session.is_empty() && !r.publish && (p.turns.contains(r.task) || p.leads.contains(r.task)) {
+            if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = lead_context(s, i, r.task)
                 if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
             }
             // What Threadlane wrote itself says already how the tasks stand.
-            if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.ids[r.task], r.prompt, guests(s))}" }
+            if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
             let also = besides(s, p)
@@ -293,7 +294,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
+            let ticket = Ticket { review: true, title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }
@@ -415,7 +416,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     deliver(mut db, s)?
     for job in s.live.clone() {
         let r = s.projects[job.project].runs[job.index]
-        if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].leads.contains(r.task))? }
+        if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].tasks[r.task].kind == GOAL)? }
     }
     let _ = sync(mut db, mut s)?
     report_goals(mut db, s)?

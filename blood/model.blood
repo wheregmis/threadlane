@@ -3,40 +3,61 @@ namespace threadlane
 @derive(Copy, std.Eq, std.Json) enum Page { Inbox, Chat, Tasks, History, Machines, Routines, Team, Approvals, Notes, Home, Settings, Usage }
 
 @derive(std.Json) enum Msg { FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), Hold(bool), HoldAll(bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase }
+@derive(std.Json) struct Task {
+    id: u64 = 0
+    text: str = ""
+    // TASK, CHAT or GOAL. A goal has a lead, and `goal` is the id of the goal that this task came from, or 0.
+    kind: u64 = TASK
+    goal: u64 = 0
+    // The ids of the tasks it waits for.
+    after: Vec<u64> = []
+    // Whether it is archived, deleted or kept for later, see tasks.blood.
+    gone: u64 = 0
+    // Its own starting branch, or empty for the project's.
+    base: str = ""
+}
+
 @derive(std.Json) struct Project {
+    id: u64 = 0
+    directory: str = ""
+    title: str = ""
+    // Only ever added to, so a place in either list stays valid.
+    tasks: Vec<Task> = []
+    runs: Vec<Run> = []
+    draft: str = ""
+    task_draft: str = ""
+    // From boards of the first builds.
+    messages: Vec<str> = []
+    decision: str = ""
+    // Index in MODES.
+    mode: u64 = 0
+    // The branch its tasks start from.
+    base: str = ""
+    // Folders of the other repositories it covers, see beside.blood.
+    others: Vec<str> = []
+    // Nothing starts here until the person resumes it.
+    paused: bool = false
+    // CLIs and team members that get no work here.
+    off: Vec<str> = []
+    // The person's own name for it, and whether it is archived or deleted.
+    name: str = ""
+    gone_as: u64 = 0
+}
+
+/// A project as the first builds saved it, in one JSON file for the whole board.
+@derive(std.Json) struct Saved {
     draft: str = ""
     task_draft: str = ""
     messages: Vec<str> = []
     tasks: Vec<str> = []
     @std.Json(omit_empty) runs: Vec<Run> = []
-    // Keep older saved boards readable without inferring a checkout from a demo label.
     @std.Json(omit_empty) decision: str = ""
     @std.Json(omit_empty) directory: str = ""
     @std.Json(omit_empty) title: str = ""
+    // The tasks that are chats.
     @std.Json(omit_empty) turns: Vec<u64> = []
-    // Database ids of this project and its tasks, and the tasks each one waits for.
-    id: u64 = 0
-    @std.Json(omit_empty) ids: Vec<u64> = []
-    @std.Json(omit_empty) after: Vec<Vec<u64>> = []
-    // Tasks that are goals with a lead, and for each task the id of the goal it came from, or 0.
-    @std.Json(omit_empty) leads: Vec<u64> = []
-    @std.Json(omit_empty) goals: Vec<u64> = []
-    // Index in MODES.
-    mode: u64 = 0
-    // For each task, whether it is archived or deleted, and its own starting branch. Then the project's.
-    @std.Json(omit_empty) gone: Vec<u64> = []
-    @std.Json(omit_empty) bases: Vec<str> = []
-    @std.Json(omit_empty) base: str = ""
-    // Folders of the other repositories it covers, see beside.blood.
-    @std.Json(omit_empty) others: Vec<str> = []
-    // Nothing starts here until the person resumes it.
-    paused: bool = false
-    // CLIs and team members that get no work here.
-    @std.Json(omit_empty) off: Vec<str> = []
-    // The person's own name for it, and whether it is archived or deleted.
-    @std.Json(omit_empty) name: str = ""
-    gone_as: u64 = 0
 }
+
 @derive(std.Json) struct State {
     projects: Vec<Project> = [Project {}]
     // Images that go with the next message.
@@ -226,7 +247,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Rewrite => {
             s.notice = ""
             let lines: Vec<str> = []
-            if s.rewrite.is_empty() && s.task is .Some(k) { for line in s.projects[i].tasks[k].split("\n") { lines.push(line.clone()) } }
+            if s.rewrite.is_empty() && s.task is .Some(k) { for line in s.projects[i].tasks[k].text.split("\n") { lines.push(line.clone()) } }
             s.rewrite = move lines
         }
         .RewriteLine(n, text) => { if n < s.rewrite.len() { s.rewrite[n] = move text } else { s.rewrite.push(move text) } }
@@ -234,7 +255,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if at >= s.projects.len() || k >= s.projects[at].tasks.len() { return }
             select_project(mut s, at)
             s.task = .Some(k)
-            s.selected = s.projects[at].tasks[k].clone()
+            s.selected = s.projects[at].tasks[k].text.clone()
         }
         .QuietText(value) => { s.notice = ""; s.quiet_text = move value }
         .RoutineText(value) => { s.notice = ""; s.routine_text = move value }
@@ -245,7 +266,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let .Some(r) = find_routine(s, id) else { return }
             let .Some(k) = spot(s.projects[i], r.task) else { return }
             s.routine_edit = id
-            s.routine_text = s.projects[i].tasks[k].clone()
+            s.routine_text = s.projects[i].tasks[k].text.clone()
             s.routine_when = r.rule.clone()
             let _ = appoint(mut s, if r.role.is_empty() { r.agent } else { r.role }, r.model)
             for n in 0..s.nodes.len() { if s.nodes[n] == r.node { s.target = n } }
@@ -316,7 +337,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if k >= s.projects[i].tasks.len() { return }
             navigate(mut s, .Tasks)
             s.task = .Some(k)
-            s.selected = s.projects[i].tasks[k].clone()
+            s.selected = s.projects[i].tasks[k].text.clone()
         }
         .Go(page) => navigate(mut s, page)
         .Pick(index) => select_project(mut s, index)
@@ -355,12 +376,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 test "saved work restores across projects" {
-    let s = State { projects: [Project {}, Project {}, Project {}] }
-    s.projects[0].tasks.push("Review export")
-    s.projects[1].messages.push("Ready")
-    s.projects[2].decision = "Declined by you"
-    let data = std.json.encode(s.projects)
-    let restored = std.json.decode<Vec<Project>>(data) ?? []
+    let old: Vec<Saved> = [Saved {}, Saved {}, Saved {}]
+    old[0].tasks.push("Review export")
+    old[1].messages.push("Ready")
+    old[2].decision = "Declined by you"
+    let data = std.json.encode(old)
+    let restored = std.json.decode<Vec<Saved>>(data) ?? []
     assert restored.len() == 3
     assert restored[0].tasks[0] == "Review export"
     assert restored[1].messages[0] == "Ready"
@@ -390,7 +411,7 @@ fn select_folder(mut s: State, path: str) -> bool {
 }
 
 /// Give projects from the first saved boards a checkout. Those had three fixed slots without one.
-fn adopt(mut projects: Vec<Project>, path: str) {
+fn adopt(mut projects: Vec<Saved>, path: str) {
     let legacy = ["web", "api", "infra"]
     while !projects.is_empty() {
         let p = projects[projects.len() - 1]

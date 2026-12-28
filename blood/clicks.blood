@@ -103,7 +103,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // A task: create it, open it, pick an agent and a model, run it, then stop it.
     assert tap(mut h, mut db, mut scene, mut sh, "New task")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Fix export")
-    assert tap(mut h, mut db, mut scene, mut sh, "Create task") && h.s.projects[0].tasks == ["Fix export"]
+    assert tap(mut h, mut db, mut scene, mut sh, "Create task") && h.s.projects[0].tasks.len() == 1 && h.s.projects[0].tasks[0].text == "Fix export"
     assert tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
     assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Model")
     assert write(mut h, mut db, mut scene, mut sh, "Search or type a model", "op") && offered(h.s) == ["opus", "op"]
@@ -160,7 +160,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // A goal goes to a lead.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Claude (opus, max effort)")
-    assert h.s.projects[0].leads.len() == 1 && h.s.projects[0].runs[4].model == "opus#max" && h.s.projects[0].runs[4].approved
+    assert h.s.projects[0].tasks.any(|t| t.kind == GOAL) && h.s.projects[0].runs[4].model == "opus#max" && h.s.projects[0].runs[4].approved
     assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && h.s.task is .None
     // Chat.
     assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "Codex")
@@ -199,10 +199,10 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert h.s.projects[0].base == "origin/main" && h.s.base_text.is_empty()
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy up") && tap(mut h, mut db, mut scene, mut sh, "Create task")
     let k = h.s.projects[0].tasks.len() - 1
-    let row = "T-${h.s.projects[0].ids[k]}, Tidy up"
+    let row = "T-${h.s.projects[0].tasks[k].id}, Tidy up"
     assert tap(mut h, mut db, mut scene, mut sh, row) && tap(mut h, mut db, mut scene, mut sh, "Edit")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy the README") && tap(mut h, mut db, mut scene, mut sh, "Save")
-    assert h.s.projects[0].tasks[k].contains("Tidy the README") && h.s.rewrite.is_empty()
+    assert h.s.projects[0].tasks[k].text.contains("Tidy the README") && h.s.rewrite.is_empty()
     // A task can wait for later, and a project can pause.
     assert tap(mut h, mut db, mut scene, mut sh, "Later") && away(h.s.projects[0], k) == LATER && tap(mut h, mut db, mut scene, mut sh, "Pause project") && h.s.projects[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Resume project") && !h.s.projects[0].paused

@@ -121,6 +121,6 @@ test "an agent's question waits for words, and its suggestions build on its work
         let last = s.projects[0].runs[s.projects[0].runs.len() - 1]
         assert last.id > again && last.session == "s-1" && last.prompt.ends_with("Do it here") && last.approved && s.projects[0].tasks.len() == 2
         let p = s.projects[0].clone()
-        assert p.tasks[1] == "Document export" && p.after[1] == [task] && p.goals[1] == 0 && p.runs[1].status == "Done" && p.runs[1].changes == "a.txt"
+        assert p.tasks[1].text == "Document export" && p.tasks[1].after == [task] && p.tasks[1].goal == 0 && p.runs[1].status == "Done" && p.runs[1].changes == "a.txt"
     }
 }

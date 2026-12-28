@@ -39,7 +39,7 @@ priv fn named(s: State) -> Vec<Named> {
         let k = p.tasks.len() - 1 - m
         if away(p, k) > 0 || tasks.len() == MENTION_ROWS { continue }
         let own = s.mention.box == REPLY_BOX && s.task == .Some(k)
-        if !own && "${tag(p, k)} ${headline(p.tasks[k], 200)}".lower().contains(word) { tasks.push(Named { value: tag(p, k), label: headline(p.tasks[k], 40), detail: "${tag(p, k)} · ${state(p, k)}" }) }
+        if !own && "${tag(p, k)} ${headline(p.tasks[k].text, 200)}".lower().contains(word) { tasks.push(Named { value: tag(p, k), label: headline(p.tasks[k].text, 40), detail: "${tag(p, k)} · ${state(p, k)}" }) }
     }
     if s.mention.box != REPLY_BOX {
         for m in s.team { if m.name.lower().contains(word) { agents.push(Named { value: "@${m.name}", label: m.name.clone(), detail: m.agent.clone() }) } }
@@ -120,8 +120,7 @@ test "a mention is found where the text changed and replaced by what was picked"
     assert seek_mention(TASK_BOX, "a@", "a@b").box == 0 && seek_mention(TASK_BOX, "@a", "@a ").box == 0
     assert seek_mention(TASK_BOX, "@o", "@oo").word == "oo" && seek_mention(TASK_BOX, "é @", "é @é").word == "é"
     let s = State { page: .Chat, team: [Member { name: "Reviewer", agent: "Claude" }] }
-    s.projects[0].tasks = ["Fix export", "Test it"]
-    s.projects[0].ids = [4, 9]
+    s.projects[0].tasks = [Task { id: 4, text: "Fix export" }, Task { id: 9, text: "Test it" }]
     s.projects[0].draft = "Fix like @exp please"
     s.mention = seek_mention(CHAT_BOX, "Fix like @ex please", "Fix like @exp please")
     assert named(s).len() == 1

@@ -146,7 +146,7 @@ priv fn order_of(s: State) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = []
     for p in s.projects {
         let row: Vec<u64> = [p.id]
-        for id in p.ids { row.push(id) }
+        for t in p.tasks { row.push(t.id) }
         out.push(move row)
         let runs: Vec<u64> = []
         for r in p.runs { runs.push(r.id) }
@@ -499,7 +499,7 @@ test "a linked space has the other computer's board, and a click is done there" 
         take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
         let s = State { projects: [], home: "/here", page: .Home }
         let _ = sync(mut here, mut s)?
-        assert s.projects[0].tasks == ["Fix \"export\"\nnow"] && c.task > 0 && (std.sys.Fs.read_text("/here/waiting") ?? "") == "3" && !(std.sys.Fs.exists("/here/settings.json") ?? true)
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].tasks[0].text == "Fix \"export\"\nnow" && c.task > 0 && (std.sys.Fs.read_text("/here/waiting") ?? "") == "3" && !(std.sys.Fs.exists("/here/settings.json") ?? true)
         // Nothing is sent twice.
         let again = news_for(mut there, "/there", c)?
         assert again.sheets.is_empty() && again.files.is_empty()
@@ -514,7 +514,7 @@ test "a linked space has the other computer's board, and a click is done there" 
         take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
         let _ = sync(mut here, mut s)?
         put_view(mut s, back.view)
-        assert s.projects[0].tasks.len() == 2 && s.projects[0].tasks[1] == "Second" && s.home == "/here" && num_at(here.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        assert s.projects[0].tasks.len() == 2 && s.projects[0].tasks[1].text == "Second" && s.home == "/here" && num_at(here.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
         // A click on a board that is not the same does nothing.
         w.seen[0][1] = one + 7
         let odd = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt

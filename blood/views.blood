@@ -9,14 +9,14 @@ fn short_label(value: str, limit: u64) -> str {
 /// A task that never ran has no status of its own, so it must not read as waiting for a machine.
 fn state(p: Project, k: u64) -> str {
     // A goal is not done while tasks from its plan are.
-    if p.leads.contains(k) && latest(p, k) == DONE {
-        for run in p.runs { if run.live && run.task < p.goals.len() && p.goals[run.task] == p.ids[k] { return RUNNING } }
+    if p.tasks[k].kind == GOAL && latest(p, k) == DONE {
+        for run in p.runs { if run.live && run.task < p.tasks.len() && p.tasks[run.task].goal == p.tasks[k].id { return RUNNING } }
     }
     if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
 }
 
 /// The task's number, the same one the terminal commands use.
-fn tag(p: Project, k: u64) -> str { if k < p.ids.len() { "T-${p.ids[k]}" } else { "T-${k + 1}" } }
+fn tag(p: Project, k: u64) -> str { if k < p.tasks.len() { "T-${p.tasks[k].id}" } else { "T-${k + 1}" } }
 
 fn column(status: str) -> u64 {
     match status {
@@ -61,7 +61,7 @@ fn task_card(p: Project, k: u64, mut v: ui.View<Msg>) {
         radius: 9.0, pad: ui.Insets.all(12.0)
     }
     let status = state(p, k)
-    let name = headline(p.tasks[k], 110)
+    let name = headline(p.tasks[k].text, 110)
     press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box {  }, card, .Task(k)) { mut v =>
         v.col("lines", ui.Box { gap: 8.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
@@ -79,7 +79,7 @@ fn task_card(p: Project, k: u64, mut v: ui.View<Msg>) {
 fn task_row(p: Project, k: u64, mut v: ui.View<Msg>) {
     let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
     let status = state(p, k)
-    let name = headline(p.tasks[k], 90)
+    let name = headline(p.tasks[k].text, 90)
     press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
         let quiet = meta(mut v)
         let title = body(mut v)
@@ -179,12 +179,12 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
 // shortcut: shows the last six, add a search when boards get long. `threadlane add --after` takes any task.
 fn order(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
-    if k >= p.after.len() { return }
+    if k >= p.tasks.len() { return }
     let rows: Vec<u64> = []
     for n in 0..k {
         let other = k - 1 - n
-        let picked = p.after[k].contains(p.ids[other])
-        if picked || (rows.len() < 6 && away(p, other) == 0 && !p.turns.contains(other)) { rows.push(other) }
+        let picked = p.tasks[k].after.contains(p.tasks[other].id)
+        if picked || (rows.len() < 6 && away(p, other) == 0 && p.tasks[other].kind != CHAT) { rows.push(other) }
     }
     if rows.is_empty() { return }
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -192,8 +192,8 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
         v.text("label", "Start after", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         for other in rows {
-            let picked = p.after[k].contains(p.ids[other])
-            choice(mut v, "after$other", short_label("${tag(p, other)} ${headline(p.tasks[other], 40)}", if finished(p, other) { 14 } else { 20 }), if finished(p, other) { "Done" } else { "" }, picked, .After(other), true)
+            let picked = p.tasks[k].after.contains(p.tasks[other].id)
+            choice(mut v, "after$other", short_label("${tag(p, other)} ${headline(p.tasks[other].text, 40)}", if finished(p, other) { 14 } else { 20 }), if finished(p, other) { "Done" } else { "" }, picked, .After(other), true)
         }
     }
 }
@@ -204,8 +204,8 @@ fn narrow(mut v: ui.View<Msg>) -> bool { v.width() < 1000.0 }
 fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let running = active(s, k)
-    let lead = p.leads.contains(k)
-    let task = p.tasks[k]
+    let lead = p.tasks[k].kind == GOAL
+    let task = p.tasks[k].text
     let reviewing = s.review.open && s.review.run < p.runs.len() && p.runs[s.review.run].task == k && !p.runs[s.review.run].changes.is_empty()
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 16.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
@@ -250,10 +250,10 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
-                if k < p.ids.len() { for x in pulls_of(s, p.ids[k]) { pull_card(s, x, "", mut v) } }
+                if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
                 let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
                 if s.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
-                if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) == 0 { task_row(p, c, mut v) } } }
+                if lead { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) == 0 { task_row(p, c, mut v) } } }
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
@@ -263,7 +263,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
                 if !any {
                     let quiet = muted(mut v)
-                    para(mut v, "none", if k < p.ids.len() && pulls_of(s, p.ids[k]).any(|x| x.follow) { "What is new on GitHub appears here and in Inbox. Run this task only if an agent should work on it." } else { "This task has not run yet. Choose an agent and a machine, then run it." }, quiet)
+                    para(mut v, "none", if k < p.tasks.len() && pulls_of(s, p.tasks[k].id).any(|x| x.follow) { "What is new on GitHub appears here and in Inbox. Run this task only if an agent should work on it." } else { "This task has not run yet. Choose an agent and a machine, then run it." }, quiet)
                 }
             }
         }
@@ -274,7 +274,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             // The choices scroll, so the button below them is always in reach.
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
                 pickers(s, mut v)
-                if !p.turns.contains(k) && !lead { order(s, k, mut v) }
+                if p.tasks[k].kind != CHAT && !lead { order(s, k, mut v) }
                 if narrow(mut v) { run_policy(s, lead, mut v) }
             }
             model_menu(s, mut v, true)
@@ -332,7 +332,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             let well = v.style(ui.Style { bg: .Some(rgb(v, PICKED)), radius: 11.0, pad: ui.Insets.xy(12.0, 8.0) })
             v.col("asked", ui.Box { style: well }) { mut v => prose(mut v, "text", run.prompt, text_room(mut v, 0.0, 314.0)) }
         }
-        else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
+        else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task].text { said(mut v, run.prompt) }
         sent_pictures(mut v, run.names)
         if !run.waiting.is_empty() && run.waiting != SOON {
             let quiet = muted(mut v)
@@ -402,7 +402,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 model_menu(s, mut v)
             }
             if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
-            if p.turns.is_empty() && p.messages.is_empty() {
+            if !p.tasks.any(|t| t.kind == CHAT) && p.messages.is_empty() {
                 nothing(mut v, "bubble.left.and.bubble.right", "Ask about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here.${if asks_first(s) { " You approve each message in Inbox." } else { "" }}") { mut _v => }
                 return
             }
@@ -410,7 +410,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 for n in 0..p.runs.len() {
                     let i = p.runs.len() - 1 - n
                     let r = p.runs[i]
-                    if !p.turns.contains(r.task) || away(p, r.task) > 0 || taken_back(r) { continue }
+                    if p.tasks[r.task].kind != CHAT || away(p, r.task) > 0 || taken_back(r) { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
                         if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, 780.0, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { said(mut v, r.prompt) }
                         sent_pictures(mut v, r.names)
@@ -524,7 +524,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
         }
         for x in s.pulls {
             if x.news.is_empty() { continue }
-            for p in s.projects { if spot(p, x.task) is .Some(k) { pull_card(s, x, "${project_name(p)} · ${tag(p, k)} · ${headline(p.tasks[k], 50)}", mut v) } }
+            for p in s.projects { if spot(p, x.task) is .Some(k) { pull_card(s, x, "${project_name(p)} · ${tag(p, k)} · ${headline(p.tasks[k].text, 50)}", mut v) } }
         }
     }
 }
@@ -598,7 +598,7 @@ fn routines(s: State, mut v: ui.View<Msg>) {
                     v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                         let name = strong(mut v)
                         let quiet = muted(mut v)
-                        para(mut v, "title", headline(p.tasks[k], 90), name)
+                        para(mut v, "title", headline(p.tasks[k].text, 90), name)
                         let who = agent_words(if r.role.is_empty() { r.agent } else { r.role }, r.model)
                         let where = if r.node == "Local" { who.clone() } else { "$who on ${r.node}" }
                         para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
@@ -753,7 +753,7 @@ fn history(p: Project, mut v: ui.View<Msg>) {
             let run = p.runs[j]
             if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
             let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
-            let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task], 70)}" } else { headline(p.tasks[run.task], 90) }
+            let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else { headline(p.tasks[run.task].text, 90) }
             press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)
                 let small = meta(mut v)
@@ -779,7 +779,7 @@ test "a new checkout renders an empty state and newly created cards are actionab
     assert w.control(body.child("empty").child("create").child("action")).is_some()
     let left = 0.0f32
     for i in 0..4u64 {
-        s.projects[0].tasks.push("Run check $i")
+        s.projects[0].tasks.push(Task { text: "Run check $i" })
         if i > 0 {
             s.projects[0].runs.push(Run { task: i, agent: "Claude", node: "Local", status: LANES[i] })
         }

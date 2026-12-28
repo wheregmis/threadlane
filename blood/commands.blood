@@ -77,7 +77,7 @@ priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args
         if name.trim().is_empty() { continue }
         let .Some(at) = locate(s, name.trim()) else { return problem("There is no task $name.") }
         if at.project != i { return problem("$name belongs to another folder.") }
-        ids.push(s.projects[i].ids[at.task])
+        ids.push(s.projects[i].tasks[at.task].id)
     }
     let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids)?
     if !base.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET base = ? WHERE id = ?", [txt(base), num(id)])? }
@@ -116,7 +116,7 @@ priv fn follow_command(mut db: bsqlite.Database, mut s: State, verb: str, move a
     if n == 3 {
         let .Some(at) = locate(s, args[2]) else { return problem("There is no task ${args[2]}.") }
         if at.project != i { return problem("${args[2]} belongs to another folder.") }
-        task = s.projects[i].ids[at.task]
+        task = s.projects[i].tasks[at.task].id
     }
     let (wrong, id) = follow_thread(mut db, s, i, args[1], task)?
     if !wrong.is_empty() { return problem(wrong) }
@@ -136,7 +136,7 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
         let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
         let .Some(r) = find_routine(s, id) else { return problem("There is no routine ${args[2]}.") }
         let text = if n == 5 { args[4].clone() } else { "" }
-        if n == 4 { for p in s.projects { if spot(p, r.task) is .Some(k) { text = p.tasks[k].clone() } } }
+        if n == 4 { for p in s.projects { if spot(p, r.task) is .Some(k) { text = p.tasks[k].text.clone() } } }
         r.rule = args[3].clone()
         if !model.is_empty() { r.model = model.clone() }
         if !node.is_empty() { r.node = node.clone() }
@@ -447,7 +447,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     send_chat(mut db, mut s)?
     if !s.notice.is_empty() { return problem(s.notice) }
     let _ = sync(mut db, mut s)?
-    for job in s.live { if job.project == i && s.projects[i].turns.contains(s.projects[i].runs[job.index].task) { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
+    for job in s.live { if job.project == i && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
     if ensure_hub(s.home) { 0u8 } else { problem("Queued, but the hub could not start.") }
 }
 
@@ -486,7 +486,7 @@ priv fn tasks_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
     let p = s.projects[s.project]
     let count = 0u64
     for k in 0..p.tasks.len() {
-        if p.turns.contains(k) || away(p, k) == DELETED || (away(p, k) > 0 && !all) { continue }
+        if p.tasks[k].kind == CHAT || away(p, k) == DELETED || (away(p, k) > 0 && !all) { continue }
         count += 1
         say(describe(p, k))
     }
@@ -723,17 +723,17 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     }
     if verb == "show" {
         say(describe(p, k))
-        say(p.tasks[k])
-        for x in pulls_of(s, p.ids[k]) { say("${x.url}  ${x.words}") }
+        say(p.tasks[k].text)
+        for x in pulls_of(s, p.tasks[k].id) { say("${x.url}  ${x.words}") }
         for r in p.runs {
             if r.task != k { continue }
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
-            if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
+            if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if !r.question.is_empty() { say(r.question) }
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
         }
-        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) != DELETED { say(describe(p, c)) } } }
+        if p.tasks[k].kind == GOAL { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) != DELETED { say(describe(p, c)) } } }
         return 0u8
     }
     if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" || verb == "later" {
@@ -744,13 +744,13 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         say("Done.")
         return 0u8
     }
-    if away(p, k) > 0 { return problem("T-${p.ids[k]} is not on the board. Bring it back with: threadlane restore T-${p.ids[k]}") }
+    if away(p, k) > 0 { return problem("T-${p.tasks[k].id} is not on the board. Bring it back with: threadlane restore T-${p.tasks[k].id}") }
     if verb == "assign" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !model_ready(mut s) { return problem(s.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        let .Some(j) = last else { return problem("T-${p.ids[k]} has no run to give away. Start it with: threadlane run T-${p.ids[k]} ${args[2]}") }
-        if !assign(mut db, s.team, p, p.runs[j], Run { task: k, agent: AGENTS[s.agent], status: "", node: node.clone(), role: s.role.clone(), model: picked(s) })? { return problem("T-${p.ids[k]} has already started. Stop it, then run it with another agent.") }
+        let .Some(j) = last else { return problem("T-${p.tasks[k].id} has no run to give away. Start it with: threadlane run T-${p.tasks[k].id} ${args[2]}") }
+        if !assign(mut db, s.team, p, p.runs[j], Run { task: k, agent: AGENTS[s.agent], status: "", node: node.clone(), role: s.role.clone(), model: picked(s) })? { return problem("T-${p.tasks[k].id} has already started. Stop it, then run it with another agent.") }
         let _ = ensure_hub(s.home)
         say("Done.")
         return 0u8
@@ -767,15 +767,15 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "fix" && reviewed(p, k) is .Some(_) {
         if !send_review(mut db, mut s, at.project, k)? { return problem(s.notice) }
     } else if verb == "fix" || verb == "dismiss" {
-        let open = pulls_of(s, p.ids[k])
-        if open.is_empty() { return problem("T-${p.ids[k]} has no pull request.") }
-        if open.all(|x| x.news.is_empty()) { return problem("GitHub has no news for T-${p.ids[k]}.") }
+        let open = pulls_of(s, p.tasks[k].id)
+        if open.is_empty() { return problem("T-${p.tasks[k].id} has no pull request.") }
+        if open.all(|x| x.news.is_empty()) { return problem("GitHub has no news for T-${p.tasks[k].id}.") }
         if verb == "dismiss" {
             for x in open { settle_news(mut db, x)? }
             say("Dismissed.")
             return 0u8
         }
-        fix_pull(mut db, mut s, p.ids[k])?
+        fix_pull(mut db, mut s, p.tasks[k].id)?
     } else if verb == "run" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !model_ready(mut s) { return problem(s.notice) }
@@ -783,17 +783,17 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         role = s.role.clone()
         start(mut db, mut s, node)?
     } else {
-        let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
+        let .Some(j) = last else { return problem("T-${p.tasks[k].id} has no runs yet.") }
         let r = p.runs[j]
         if verb == "unsend" {
-            if !r.live { return problem("T-${p.ids[k]} has no message to take back.") }
-            if !take_back(mut db, r)? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.ids[k]}") }
+            if !r.live { return problem("T-${p.tasks[k].id} has no message to take back.") }
+            if !take_back(mut db, r)? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.tasks[k].id}") }
             let _ = ensure_hub(s.home)
             say("Taken back:\n${r.prompt}")
             return 0u8
         }
         if verb == "stop" {
-            if !stop_run(mut db, r.id)? { return problem("T-${p.ids[k]} has nothing to stop.") }
+            if !stop_run(mut db, r.id)? { return problem("T-${p.tasks[k].id} has nothing to stop.") }
             let _ = ensure_hub(s.home)
             say("Stopping. The agent's edits stay in its worktree.")
             return 0u8
@@ -809,16 +809,16 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 }
                 if !now.request.is_empty() && now.request != asked {
                     asked = now.request.clone()
-                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane ${if now.request == ASK_REQUEST { "reply T-${p.ids[k]} TEXT" } else { "approve T-${p.ids[k]}" }}")
+                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane ${if now.request == ASK_REQUEST { "reply T-${p.tasks[k].id} TEXT" } else { "approve T-${p.tasks[k].id}" }}")
                 }
                 std.sys.Clock.sleep(std.time.millis(500))
                 let _ = sync(mut db, mut s)?
             }
         }
         if verb == "approve" || verb == "decline" {
-            if r.request == ASK_REQUEST { return problem("T-${p.ids[k]} asks for an answer in words: threadlane reply T-${p.ids[k]} TEXT") }
-            if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.ids[k]}.") }
-            if !answer(mut db, r.id, r.request, verb == "approve", if later { if r.request != PLAN_REQUEST { return problem("T-${p.ids[k]} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.ids[k]} has no open question.") }
+            if r.request == ASK_REQUEST { return problem("T-${p.tasks[k].id} asks for an answer in words: threadlane reply T-${p.tasks[k].id} TEXT") }
+            if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.tasks[k].id}.") }
+            if !answer(mut db, r.id, r.request, verb == "approve", if later { if r.request != PLAN_REQUEST { return problem("T-${p.tasks[k].id} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.tasks[k].id} has no open question.") }
             let _ = ensure_hub(s.home)
             if always { add_rule(mut db, p.id, r.question)? }
             say(if verb == "approve" { "Approved." } else { "Declined." })
@@ -830,7 +830,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             let old = p.runs[x]
             if old.task == k && (if verb == "reply" { !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
         }
-        let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.ids[k]} has no session to continue." } else { "T-${p.ids[k]} has no changes to publish." }) }
+        let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
             s.follow = args[2].clone()
             role = p.runs[x].role.clone()
@@ -840,7 +840,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
             resume_run(mut db, mut s, x)?
             if asked && s.follow.is_empty() {
-                say("Answered. T-${p.ids[k]} continues.")
+                say("Answered. T-${p.tasks[k].id} continues.")
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
         } else { publish_run(mut db, mut s, x)? }

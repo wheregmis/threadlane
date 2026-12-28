@@ -121,7 +121,7 @@ fn group_use(s: State, by: u64, since: i64) -> Vec<Group> {
         let p = s.projects[i]
         for r in p.runs {
             if r.used.input + r.used.output + r.used.cost == 0 || r.at.to_i64() < since || r.task >= p.tasks.len() { continue }
-            let name = match by { 0 => agent_words(run_name(r), r.model), 1 => project_name(p), _ => "${tag(p, r.task)} ${headline(p.tasks[r.task], 70)}" }
+            let name = match by { 0 => agent_words(run_name(r), r.model), 1 => project_name(p), _ => "${tag(p, r.task)} ${headline(p.tasks[r.task].text, 70)}" }
             let hit = false
             for g in mut out {
                 if g.name != name || (by > 0 && g.project != i) || (by == 2 && g.task != r.task) { continue }

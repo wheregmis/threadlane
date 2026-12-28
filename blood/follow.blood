@@ -98,11 +98,11 @@ const REVIEW_BACK: str = "This is a review of your work"
 /// Queue a review of a finished task. The reviewer gets a copy that has the work.
 fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = s.projects[i]
-    let id = p.ids[k]
+    let id = p.tasks[k].id
     let .Some(j) = last_work(p, k) else { s.notice = "${tag(p, k)} has no work to review."; return 0 }
     let r = p.runs[j].clone()
     if r.status != DONE || r.tree.is_empty() { s.notice = "${tag(p, k)} has no finished work to review."; return 0 }
-    review(mut db, mut s, i, name, "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k]), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "The work of ${tag(p, k)} is in this folder. See its changes with `$REVIEW_DIFF`, which also shows work that it built on. This was the task:\n\n${p.tasks[k].trim()}" }, "", [id])?
+    review(mut db, mut s, i, name, "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k].text), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "The work of ${tag(p, k)} is in this folder. See its changes with `$REVIEW_DIFF`, which also shows work that it built on. This was the task:\n\n${p.tasks[k].text.trim()}" }, "", [id])?
 }
 
 /// Queue a review of a pull request of this project's repository.
@@ -136,8 +136,8 @@ priv fn review(mut db: bsqlite.Database, mut s: State, i: u64, name: str, title:
 
 /// The task whose work a finished review is about, when its agent can go on.
 fn reviewed(p: Project, k: u64) -> Option<u64> {
-    if k >= p.after.len() || p.after[k].len() != 1 || !p.tasks[k].starts_with("Review T-") || !finished(p, k) { return .None }
-    let other = spot(p, p.after[k][0]) ?? return .None
+    if k >= p.tasks.len() || p.tasks[k].after.len() != 1 || !p.tasks[k].text.starts_with("Review T-") || !finished(p, k) { return .None }
+    let other = spot(p, p.tasks[k].after[0]) ?? return .None
     let j = last_work(p, other) ?? return .None
     let from = last_work(p, k) ?? return .None
     // Once is enough. Its agent has it when its last prompt holds the review.
@@ -190,7 +190,7 @@ test "a followed thread tells only what is new, and a review goes back to its au
             p.task = task
             store_thread(mut db, p, "Crash", n == 0)?
             let _ = sync(mut db, mut s)?
-            assert s.pulls[0].words == "Open" && s.projects[0].tasks[0] == "Follow a/b#3: Crash\n$url"
+            assert s.pulls[0].words == "Open" && s.projects[0].tasks[0].text == "Follow a/b#3: Crash\n$url"
             let told = news_text(s.pulls[0])
             assert if n == 0 { told.is_empty() } else { !told.contains("Old") && told.contains("New") && told.contains("Someone without") && !told.contains("Run this") }
         }
@@ -211,7 +211,7 @@ test "a followed thread tells only what is new, and a review goes back to its au
         assert review_task(mut db, mut s, 0, 0, "codex")? == 2
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[1]
-        assert r.agent == "Codex" && r.tree == "*" && s.projects[0].after[1] == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
+        assert r.agent == "Codex" && r.tree == "*" && s.projects[0].tasks[1].after == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
         let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'Line 3 is wrong' WHERE id = 2", [])?
         let _ = sync(mut db, mut s)?
         assert send_review(mut db, mut s, 0, 1)?

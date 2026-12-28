@@ -66,9 +66,9 @@ priv fn ask_alert(p: Project, r: Run, job: Live) -> Alert {
     let rest = if first.len() < question.len() { question[first.len() + 1..question.len()].clone() } else { "" }
     if height(first) == 1 {
         a.line = first.clone()
-        a.body = if rest.is_empty() { headline(p.tasks[r.task], 60) } else { short_label(rest, 300) }
+        a.body = if rest.is_empty() { headline(p.tasks[r.task].text, 60) } else { short_label(rest, 300) }
     } else {
-        a.line = headline(p.tasks[r.task], 60)
+        a.line = headline(p.tasks[r.task].text, 60)
         a.body = short_label(question, 300)
         rest = question.clone()
     }
@@ -84,7 +84,7 @@ priv fn ask_alert(p: Project, r: Run, job: Live) -> Alert {
     move a
 }
 
-priv fn task_name(p: Project, k: u64) -> str { "${tag(p, k)} ${headline(p.tasks[k], 60)}" }
+priv fn task_name(p: Project, k: u64) -> str { "${tag(p, k)} ${headline(p.tasks[k].text, 60)}" }
 
 /// Everything that needs the person since the last call, and the announcements that no longer apply.
 fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
@@ -132,7 +132,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
             for r in p.runs {
                 // The person ended the others.
                 if r.id != id || column(r.status) != 2 || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { continue }
-                post.push(Alert { id: "end-${p.ids[r.task]}", title: "${project_name(p)}: ${r.status}", body: "${task_name(p, r.task)}\n${headline(r.output, 300)}" })
+                post.push(Alert { id: "end-${p.tasks[r.task].id}", title: "${project_name(p)}: ${r.status}", body: "${task_name(p, r.task)}\n${headline(r.output, 300)}" })
             }
         }
     }
@@ -286,7 +286,7 @@ test "notifications wait for quiet hours and news can come together" {
 }
 
 test "a question is announced once, reminded once, and withdrawn when answered" {
-    let p = Project { directory: "/code/shop", tasks: ["Fix export", "Test it"], ids: [4, 9], goals: [0, 0], after: [[], []] }
+    let p = Project { directory: "/code/shop", tasks: [Task { id: 4, text: "Fix export" }, Task { id: 9, text: "Test it" }] }
     p.runs.push(Run { id: 7, task: 0, agent: "Claude", status: "Running", live: true, job: "/j" })
     p.runs.push(Run { id: 8, task: 1, agent: "Codex", status: "Failed (exit 1)", output: "No disk space\nmore" })
     let s = State { projects: [move p] }
@@ -308,7 +308,7 @@ test "a question is announced once, reminded once, and withdrawn when answered" 
 }
 
 test "a notification answers only the question it showed in full" {
-    let p = Project { directory: "/code/shop", tasks: ["Fix export"], ids: [4], goals: [0], after: [[]] }
+    let p = Project { directory: "/code/shop", tasks: [Task { id: 4, text: "Fix export" }] }
     p.runs.push(Run { id: 7, task: 0, agent: "Claude", status: "Running", live: true, job: "/j" })
     let s = State { projects: [move p] }
     s.live.push(Live { project: 0, index: 0, dir: "/j", request: "/j/.ask-1", question: "Claude wants to run a command\nls -la" })

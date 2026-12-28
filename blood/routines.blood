@@ -203,7 +203,7 @@ fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str) -> 
 
 /// Run it as soon as the hub has looked at GitHub, whether or not it is paused.
 fn run_routine(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    for p in s.projects { for run in p.runs { if run.live && p.ids[run.task] == r.task { return false } } }
+    for p in s.projects { for run in p.runs { if run.live && p.tasks[run.task].id == r.task { return false } } }
     run_sql(mut db, "UPDATE routines SET now = 1 WHERE id = ?", [num(r.id)])? == 1
 }
 
@@ -211,7 +211,7 @@ fn run_routine(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { s
 priv fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
-            return enqueue(mut db, r.task, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].clone(), approved: true })? != 0
+            return enqueue(mut db, r.task, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true })? != 0
         }
     }
     false
@@ -274,8 +274,8 @@ priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Process } {
             for run in p.runs { if run.task == own { look.calm = run.status == DONE } }
             return move look
         }
-        let parts: Vec<str> = [p.tasks[own].clone(), r.agent.clone(), r.role.clone(), r.model.clone()]
-        for k in 0..p.tasks.len() { if k != own { parts.push("${p.ids[k]} ${away(p, k)} ${p.tasks[k]}") } }
+        let parts: Vec<str> = [p.tasks[own].text.clone(), r.agent.clone(), r.role.clone(), r.model.clone()]
+        for k in 0..p.tasks.len() { if k != own { parts.push("${p.tasks[k].id} ${away(p, k)} ${p.tasks[k].text}") } }
         for run in p.runs {
             if run.task == own { look.calm = run.status == DONE }
             else { parts.push("${run.id} ${run.status} ${run.request}") }
@@ -343,7 +343,7 @@ fn load_routines(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys
 /// What a routine's lead gets on top of its goal: the last answer, so it can say what is new.
 fn routine_note(s: State, p: Project, k: u64) -> str {
     for r in s.routines {
-        if r.task != p.ids[k] { continue }
+        if r.task != p.tasks[k].id { continue }
         let last = ""
         for run in p.runs { if run.task == k && !run.publish && run.status == DONE && !run.output.is_empty() { last = run.output.clone() } }
         let past = if last.is_empty() { " This is its first run." } else { " If nothing changed since your last answer, say so in one sentence. Your last answer was:\n\n${short_label(last, 3000)}" }
@@ -434,7 +434,7 @@ test "a routine skips a time when nothing changed" {
         let _ = sync(mut db, mut s)?
         assert change_routine(mut db, s, r, "Report more")?.is_empty() && change_routine(mut db, s, Routine { project: 1, rule: "never", agent: "", node: "" }, "x")? == RULE_HELP
         let _ = sync(mut db, mut s)?
-        assert s.routines[0].rule == "monthly 5 08:00 UTC" && s.projects[0].tasks == ["Report more"] && s.projects[0].runs.len() == 4
+        assert s.routines[0].rule == "monthly 5 08:00 UTC" && s.projects[0].tasks.len() == 1 && s.projects[0].tasks[0].text == "Report more" && s.projects[0].runs.len() == 4
     }
 }
 
@@ -455,7 +455,7 @@ test "a due routine runs once, skips while busy and stays quiet when paused" {
         assert !add_routine(mut db, Routine { project: 1, rule: "sometimes", agent: "Codex", node: "Local" }, "Look")?.is_empty()
         assert add_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Look for failing tests")?.is_empty()
         let s = State { projects: [] }
-        assert sync(mut db, mut s)? && s.routines.len() == 1 && s.projects[0].leads == [0]
+        assert sync(mut db, mut s)? && s.routines.len() == 1 && s.projects[0].tasks[0].kind == GOAL
         fire_routines(mut db, s)?
         assert !sync(mut db, mut s)?
         // Three hours away from the computer lead to one run.

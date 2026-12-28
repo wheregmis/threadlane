@@ -53,13 +53,13 @@ fn tidy(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs, std.sys.C
         let p = s.projects[i]
         if p.gone_as > 0 { continue }
         for k in 0..p.tasks.len() {
-            if away(p, k) > 0 || p.turns.contains(k) || !finished(p, k) { continue }
+            if away(p, k) > 0 || p.tasks[k].kind == CHAT || !finished(p, k) { continue }
             let .Some(j) = last_run(p, k) else { continue }
             // Runs from before Threadlane kept the time have none.
             if p.runs[j].at == 0 || p.runs[j].at.to_i64() > before { continue }
-            if pulls_of(s, p.ids[k]).any(|x| x.state != "MERGED" && x.state != "CLOSED") { continue }
+            if pulls_of(s, p.tasks[k].id).any(|x| x.state != "MERGED" && x.state != "CLOSED") { continue }
             let needed = false
-            for c in 0..p.tasks.len() { if away(p, c) == 0 && !finished(p, c) && (p.goals[c] == p.ids[k] || p.after[c].contains(p.ids[k])) { needed = true } }
+            for c in 0..p.tasks.len() { if away(p, c) == 0 && !finished(p, c) && (p.tasks[c].goal == p.tasks[k].id || p.tasks[c].after.contains(p.tasks[k].id)) { needed = true } }
             if !needed && put_away(mut db, s, i, k, ARCHIVED)?.is_empty() { count += 1 }
         }
     }
@@ -102,8 +102,8 @@ fn search_work(s: State, text: str) -> Vec<Found> {
         if p.gone_as == DELETED { continue }
         for k in 0..p.tasks.len() {
             if out.len() == FOUND_MOST || away(p, k) == DELETED || out.any(|f| f.project == i && f.task == k) { continue }
-            let low = p.tasks[k].lower()
-            if words.all(|w| low.contains(w)) { out.push(Found { project: i, task: k, line: headline(p.tasks[k], 160) }) }
+            let low = p.tasks[k].text.lower()
+            if words.all(|w| low.contains(w)) { out.push(Found { project: i, task: k, line: headline(p.tasks[k].text, 160) }) }
         }
     }
     move out
@@ -169,7 +169,7 @@ test "a project is renamed, archived, brought back and deleted, and its folder c
         assert put_project(mut db, s.projects[0], DELETED)?.is_empty()
         add_project(mut db, "/code")?
         let _ = sync(mut db, mut s)?
-        assert s.projects.len() == 2 && s.projects[0].tasks[0].is_empty() && s.projects[0].runs[0].output.is_empty() && s.notes.is_empty() && search_work(s, "export").is_empty()
+        assert s.projects.len() == 2 && s.projects[0].tasks[0].text.is_empty() && s.projects[0].runs[0].output.is_empty() && s.notes.is_empty() && search_work(s, "export").is_empty()
         assert select_folder(mut s, "/code") && s.project == 1
     }
 }

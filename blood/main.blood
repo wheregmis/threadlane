@@ -265,7 +265,7 @@ test "agent detail offers Run and keeps results tied to the original project" {
     let sh = ui.Window.headless(.Dark)
     let s = State {}
     let cmds = ui.Cmds.new<Msg>()
-    s.projects[0].tasks.push("Check tests")
+    s.projects[0].tasks.push(Task { text: "Check tests" })
     on(mut s, .Task(0), mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -284,7 +284,7 @@ test "Inbox renders a live permission request from a different project" {
     let sh = ui.Window.headless(.Dark)
     let s = State {}
     s.projects.push(Project {})
-    s.projects[1].tasks.push("Review")
+    s.projects[1].tasks.push(Task { text: "Review" })
     s.projects[1].runs.push(Run { task: 0, status: "Waiting on you", agent: "Claude", node: "mac" })
     s.live.push(Live { project: 1, index: 0, dir: "/tmp/test", request: "/tmp/test/.ask-1", question: "Read notes?" })
     navigate(mut s, .Inbox)

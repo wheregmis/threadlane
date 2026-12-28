@@ -252,7 +252,7 @@ priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: 
 test "keys open the palette, run its rows and answer only the question on screen" {
     provide { ui.WindowHost } {
         let s = State { page: .Tasks }
-        s.projects = [Project { id: 1, directory: "/code/web", tasks: ["Fix export"], ids: [1] }, Project { id: 2, directory: "/code/api", tasks: ["Add login", "Add logout"], ids: [2, 3] }]
+        s.projects = [Project { id: 1, directory: "/code/web", tasks: [Task { id: 1, text: "Fix export" }] }, Project { id: 2, directory: "/code/api", tasks: [Task { id: 2, text: "Add login" }, Task { id: 3, text: "Add logout" }] }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
@@ -299,7 +299,7 @@ test "keys open the palette, run its rows and answer only the question on screen
 test "every card of the graph can be clicked" {
     provide { ui.WindowHost } {
         let s = State { page: .Tasks, layout: 2 }
-        s.projects[0] = Project { directory: "/code/web", tasks: ["a", "b", "c"], ids: [1, 2, 3], after: [[], [1], [1]] }
+        s.projects[0] = Project { directory: "/code/web", tasks: [Task { id: 1, text: "a" }, Task { id: 2, text: "b", after: [1] }, Task { id: 3, text: "c", after: [1] }] }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
@@ -343,7 +343,7 @@ priv fn row_called(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, la
 test "one click quotes one changed line and Shift extends it" {
     provide { ui.WindowHost } {
         let s = State { page: .Tasks, task: .Some(0) }
-        s.projects[0] = Project { directory: "/code/web", tasks: ["a"], ids: [1] }
+        s.projects[0] = Project { directory: "/code/web", tasks: [Task { id: 1, text: "a" }] }
         s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", session: "s", changes: "diff --git a/x b/x\n@@ -1,1 +1,3 @@\n a\n+b\n+c" }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
@@ -367,7 +367,7 @@ test "one click quotes one changed line and Shift extends it" {
 test "pressing a link in an agent's text asks for that page" {
     provide { ui.WindowHost } {
         let s = State { page: .Tasks, task: .Some(0) }
-        s.projects[0] = Project { directory: "/code/web", tasks: ["a"], ids: [1] }
+        s.projects[0] = Project { directory: "/code/web", tasks: [Task { id: 1, text: "a" }] }
         s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", output: "See [the docs](https://blood-lang.org)." }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()

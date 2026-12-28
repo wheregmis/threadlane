@@ -8,25 +8,26 @@ const DISK_STOP: u64 = 2000000
 const DISK_WARN: u64 = 10000000
 
 fn away(p: Project, k: u64) -> u64 {
-    if k < p.gone.len() && p.gone[k] > 0 { return p.gone[k] }
+    if k >= p.tasks.len() { return 0 }
+    if p.tasks[k].gone > 0 { return p.tasks[k].gone }
     if unsaid(p, k) { DELETED } else { 0 }
 }
 
 /// Whether a chat has nothing in it, because its only message was taken back.
 priv fn unsaid(p: Project, k: u64) -> bool {
-    if !p.turns.contains(k) { return false }
+    if p.tasks[k].kind != CHAT { return false }
     let any = false
     for r in p.runs { if r.task == k { if !taken_back(r) { return false }; any = true } }
     any
 }
 
 /// The branch or commit a task starts from. Empty means the checkout's current commit.
-fn base_of(p: Project, k: u64) -> str { if k < p.bases.len() && !p.bases[k].is_empty() { p.bases[k].clone() } else { p.base.clone() } }
+fn base_of(p: Project, k: u64) -> str { if k < p.tasks.len() && !p.tasks[k].base.is_empty() { p.tasks[k].base.clone() } else { p.base.clone() } }
 
 fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if text.trim().is_empty() { return "A task needs a description." }
     // The check and the change are one statement, because the hub can start the task meanwhile.
-    if run_sql(mut db, "UPDATE tasks SET title = ? WHERE id = ? AND gone = 0 AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [txt(text.trim()), num(p.ids[k])])? == 1 { "" }
+    if run_sql(mut db, "UPDATE tasks SET title = ? WHERE id = ? AND gone = 0 AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [txt(text.trim()), num(p.tasks[k].id)])? == 1 { "" }
     else { "Stop ${tag(p, k)} before you change it." }
 }
 
@@ -43,17 +44,17 @@ fn unstarted(r: Run) -> bool { r.live && r.job.is_empty() && r.session.is_empty(
 /// Archive, restore or delete a task. Returns why it cannot, or empty.
 fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = s.projects[i]
-    let id = p.ids[k]
+    let id = p.tasks[k].id
     if gone == DELETED && away(p, k) != ARCHIVED { return "Archive ${tag(p, k)} first." }
     for r in s.routines { if gone > 0 && r.task == id { return "${tag(p, k)} belongs to a routine. Remove the routine first." } }
     let released: Vec<(u64, Vec<u64>)> = []
     if gone == DELETED || (gone == ARCHIVED && !finished(p, k)) {
         // Nothing should wait for work that will not come.
-        for other in 0..p.after.len() {
-            if !p.after[other].contains(id) { continue }
+        for other in 0..p.tasks.len() {
+            if !p.tasks[other].after.contains(id) { continue }
             let left: Vec<u64> = []
-            for x in p.after[other] { if x != id { left.push(x) } }
-            released.push((p.ids[other], left))
+            for x in p.tasks[other].after { if x != id { left.push(x) } }
+            released.push((p.tasks[other].id, left))
         }
     }
     let done = db.transaction_immediate { mut tx =>
@@ -231,7 +232,7 @@ test "a task can be changed, given away, archived and deleted, but not while it 
         assert set_base(mut db, 1, "origin/main")?.is_empty() && !set_base(mut db, 1, "--upload-pack=x")?.is_empty()
         let id = enqueue(mut db, first, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "*", approved: true })?
         let _ = sync(mut db, mut s)?
-        assert s.projects[0].tasks[0] == "Add CSV export" && base_of(s.projects[0], 0) == "origin/main"
+        assert s.projects[0].tasks[0].text == "Add CSV export" && base_of(s.projects[0], 0) == "origin/main"
         assert !edit_task(mut db, s.projects[0], 0, "x")?.is_empty() && !put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
         // A run that the person approved stays approved, unless its new agent always asks.
         let team: Vec<Member> = [Member { name: "Careful", mode: 0 }]
@@ -246,10 +247,10 @@ test "a task can be changed, given away, archived and deleted, but not while it 
         assert !put_away(mut db, s, 0, 0, DELETED)?.is_empty() && put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
         let _ = sync(mut db, mut s)?
         // The second task no longer waits for work that will not come.
-        assert away(s.projects[0], 0) == ARCHIVED && s.projects[0].after[1].is_empty() && put_away(mut db, s, 0, 0, DELETED)?.is_empty()
+        assert away(s.projects[0], 0) == ARCHIVED && s.projects[0].tasks[1].after.is_empty() && put_away(mut db, s, 0, 0, DELETED)?.is_empty()
         let b = State { projects: [] }
         let _ = sync(mut db, mut b)?
-        assert away(b.projects[0], 0) == DELETED && b.projects[0].tasks[0].is_empty() && b.projects[0].runs[0].prompt.is_empty() && b.projects[0].ids[1] == second
+        assert away(b.projects[0], 0) == DELETED && b.projects[0].tasks[0].text.is_empty() && b.projects[0].runs[0].prompt.is_empty() && b.projects[0].tasks[1].id == second
     }
 }
 

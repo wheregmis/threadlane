@@ -221,7 +221,7 @@ fn has_pulls(s: State) -> bool {
         if p.gone_as > 0 { continue }
         for r in p.runs {
             if !r.publish || r.live || away(p, r.task) > 0 || r.output.is_empty() { continue }
-            let known = pulls_of(s, p.ids[r.task])
+            let known = pulls_of(s, p.tasks[r.task].id)
             for url in opened_pulls(r.output) { if !known.any(|x| x.url == url && (x.state == "MERGED" || x.state == "CLOSED")) { return true } }
         }
     }

@@ -87,7 +87,7 @@ fn pages_for(mut db: bsqlite.Database, project: u64) -> Vec<Paper> needs { std.s
 fn past_text(s: State, p: Project, j: u64) -> str {
     let r = p.runs[j]
     // A routine has its own way to say this.
-    for x in s.routines { if x.task == p.ids[r.task] { return "" } }
+    for x in s.routines { if x.task == p.tasks[r.task].id { return "" } }
     let rows: Vec<str> = []
     for n in 0..j {
         let old = p.runs[j - 1 - n]

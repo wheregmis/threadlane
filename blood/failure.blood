@@ -120,7 +120,7 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     let waiting = if reply.limit { "${r.agent} reached its usage limit. Continues ${day_label(due)}." } else { "${r.agent} had a temporary problem. Tries again ${day_label(due)}." }
     // A lead starts over, because its instructions may not have reached the session.
     let lead = false
-    for p in s.projects { if p.leads.contains(r.task) { for x in p.runs { if x.id == r.id { lead = true } } } }
+    for p in s.projects { if p.tasks[r.task].kind == GOAL { for x in p.runs { if x.id == r.id { lead = true } } } }
     let session = if lead || reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let kept = run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
         [txt(waiting), num(due.to_u64()), txt(session), txt(reply.output), txt(r.node), num(r.id)])? == 1

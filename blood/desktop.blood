@@ -5,8 +5,8 @@ fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool
         s.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
-    clear_wait(mut db, s.projects[i].ids[k])?
-    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].ids[k], r)? }?) == 0 {
+    clear_wait(mut db, s.projects[i].tasks[k].id)?
+    if (db.transaction_immediate { mut tx => enqueue(mut tx, s.projects[i].tasks[k].id, r)? }?) == 0 {
         s.notice = "This task already has a run in progress."
         return false
     }
@@ -24,9 +24,9 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     let .Some(k) = s.task else { return }
     let i = s.project
     // A lead reads the checkout and never edits it.
-    let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
+    let tree = if s.projects[i].tasks[k].kind == GOAL { "" } else { "*" }
     if !model_ready(mut s) { return }
-    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree, approved: mode_for(s.team, s.projects[i], s.role) > 0 }
+    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].text.clone(), tree, approved: mode_for(s.team, s.projects[i], s.role) > 0 }
     run.images = packed(s)
     if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
 }
@@ -49,7 +49,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     }
     let text = "${quotes(s)}${s.follow.trim()}"
     if r.request == ASK_REQUEST {
-        if reply_to(mut db, s.projects[i].ids[r.task], r, text, packed(s))? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
+        if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s))? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
         return
     }
     let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
@@ -64,11 +64,11 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.F
     let r = s.projects[i].runs[j].clone()
     if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
     let rule = title_prefixes(s, s.projects[i].id)
-    if !title_fits(rule, subject(s.projects[i].tasks[r.task])) {
+    if !title_fits(rule, subject(s.projects[i].tasks[r.task].text)) {
         s.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: s.projects[i].tasks[r.task].clone(), tree: r.tree.clone(), publish: true }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: s.projects[i].tasks[r.task].text.clone(), tree: r.tree.clone(), publish: true }
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
 
@@ -87,7 +87,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || !p.turns.contains(r.task) { continue }
+        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
         if r.live && !waits_only(r) {
             s.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
             return
@@ -111,11 +111,11 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
 fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(k) = s.task else { return }
     let p = s.projects[s.project]
-    if other >= k || k >= p.ids.len() { return }
+    if other >= k || k >= p.tasks.len() { return }
     let kept: Vec<u64> = []
-    for id in p.after[k] { if id != p.ids[other] { kept.push(id) } }
-    if kept.len() == p.after[k].len() { kept.push(p.ids[other]) }
-    set_after(mut db, p.ids[k], kept)?
+    for id in p.tasks[k].after { if id != p.tasks[other].id { kept.push(id) } }
+    if kept.len() == p.tasks[k].after.len() { kept.push(p.tasks[other].id) }
+    set_after(mut db, p.tasks[k].id, kept)?
 }
 
 priv fn joined(first: str, then: str) -> str { if then.trim().is_empty() { first.clone() } else { "$first\n\n$then" } }
@@ -142,7 +142,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if !take_back(mut db, r)? { s.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
             bring_back(mut s, pictures_of(mut db, r.id)?)
             // Back into the box it came from, above what was written since.
-            if s.projects[i].turns.contains(r.task) && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.follow = joined(r.prompt, s.follow) }
+            if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.follow = joined(r.prompt, s.follow) }
         }
         .Publish(j) => publish_run(mut db, mut s, j)?
         .Stop(j) => { if j < s.projects[i].runs.len() { let _ = stop_run(mut db, s.projects[i].runs[j].id)? } }
@@ -159,7 +159,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let k = s.projects[i].tasks.len() - 1
             navigate(mut s, .Tasks)
             s.task = .Some(k)
-            s.selected = s.projects[i].tasks[k].clone()
+            s.selected = s.projects[i].tasks[k].text.clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
         .Go(page) => {
@@ -367,7 +367,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Reply(p, j, text) => {
             if p < s.projects.len() && j < s.projects[p].runs.len() {
                 let r = s.projects[p].runs[j]
-                let _ = reply_to(mut db, s.projects[p].ids[r.task], r, text)?
+                let _ = reply_to(mut db, s.projects[p].tasks[r.task].id, r, text)?
             }
         }
         .FollowLink => {
@@ -382,8 +382,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if thread_url(s.projects[i].task_draft) == url { s.projects[i].task_draft = "" }
             navigate(mut s, .Tasks)
         }
-        .ReviewWork(k) => { if k < s.projects[i].ids.len() && review_task(mut db, mut s, i, k, "")? != 0 { navigate(mut s, .Tasks) } }
-        .SendReview(k) => { if k < s.projects[i].ids.len() && send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].after[k][0]) ?? k) } }
+        .ReviewWork(k) => { if k < s.projects[i].tasks.len() && review_task(mut db, mut s, i, k, "")? != 0 { navigate(mut s, .Tasks) } }
+        .SendReview(k) => { if k < s.projects[i].tasks.len() && send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].tasks[k].after[0]) ?? k) } }
         .Submit => {
             if s.creating {
                 let title = s.projects[i].task_draft.trim()
@@ -852,14 +852,14 @@ test "the window queues work, keeps one chat session and orders tasks" {
         on(mut s, .Go(.Chat), mut cmds)
         on(mut s, .Edit("Explain this checkout"), mut cmds)
         act(mut db, mut s, .Submit)?
-        assert s.projects[0].turns == [2] && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
+        assert s.projects[0].tasks[2].kind == CHAT && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
         on(mut s, .Edit("Follow up"), mut cmds)
         act(mut db, mut s, .Submit)?
         assert s.projects[0].runs.len() == 3 && s.projects[0].draft == "Follow up"
         settle(mut db, Run { id: 3, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "A desktop app.", session: "chat-1" })?
         let _ = sync(mut db, mut s)?
         act(mut db, mut s, .Submit)?
-        assert s.projects[0].turns.len() == 1 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
+        assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
         // Lines marked in the review go in front of the reply.
         settle(mut db, Run { id: 2, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "ok" })?
         let _ = sync(mut db, mut s)?

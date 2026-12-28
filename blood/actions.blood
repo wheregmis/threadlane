@@ -277,7 +277,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
         finish(mut tx, r, reply)?
         if prompt.is_empty() { return }
         for p in s.projects {
-            if r.task >= p.ids.len() { continue }
+            if r.task >= p.tasks.len() { continue }
             let mine = false
             for x in p.runs { if x.id == r.id { mine = true } }
             if !mine { continue }
@@ -286,8 +286,8 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             if last.session.is_empty() { continue }
             // One correction. An agent that fails twice in a row needs the person.
             if reply.status == DEED_FAILED && last.prompt == prompt { continue }
-            if !may_go_on(mut tx, p.ids[r.task])? { continue }
-            let _ = enqueue(mut tx, p.ids[r.task], Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+            if !may_go_on(mut tx, p.tasks[r.task].id)? { continue }
+            let _ = enqueue(mut tx, p.tasks[r.task].id, Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
         }
     }?
     discard(dir)

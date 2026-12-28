@@ -66,7 +66,7 @@ fn board_problem(plan: Plan, team: Vec<Member>) -> str {
 
 /// One change in words, for the question.
 priv fn change_words(p: Project, c: Change) -> str {
-    let name = if spot(p, c.task) is .Some(k) { "T-${c.task} \"${headline(p.tasks[k], 80)}\"" } else { "T-${c.task}" }
+    let name = if spot(p, c.task) is .Some(k) { "T-${c.task} \"${headline(p.tasks[k].text, 80)}\"" } else { "T-${c.task}" }
     let text = "\n   ${c.text.trim().replace("\n", "\n   ")}"
     match c.act {
         "run" => if c.agent.is_empty() { "Run $name" } else { "Run $name with ${c.agent}" }
@@ -99,7 +99,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
     }
     let name = "T-${c.task}"
     let k = spot(p, c.task) ?? p.tasks.len()
-    if k == p.tasks.len() || away(p, k) == DELETED || p.turns.contains(k) { return "$name is not a task of this project." }
+    if k == p.tasks.len() || away(p, k) == DELETED || p.tasks[k].kind == CHAT { return "$name is not a task of this project." }
     let busy = "$name has a run in progress."
     let last = last_run(p, k)
     match c.act {
@@ -126,8 +126,8 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
                 return if assign(mut db, s.team, p, p.runs[j], r)? { "Gave $name to ${run_name(r)}." } else { busy }
             }
             if away(p, k) > 0 { let wrong = put_away(mut db, s, i, k, 0)?; if !wrong.is_empty() { return move wrong } }
-            r.prompt = p.tasks[k].clone()
-            r.tree = if p.leads.contains(k) { "" } else { "*" }
+            r.prompt = p.tasks[k].text.clone()
+            r.tree = if p.tasks[k].kind == GOAL { "" } else { "*" }
             r.approved = true
             clear_wait(mut db, c.task)?
             if enqueue(mut db, c.task, r)? == 0 { busy } else { "Started $name with ${run_name(r)}." }
@@ -140,15 +140,15 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
 fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply, mut a: Answer) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let .Some(i) = project_of(s, r.id) else { return false }
     let p = s.projects[i]
-    let chat = p.turns.contains(r.task)
+    let chat = p.tasks[r.task].kind == CHAT
     for t in a.plan.tasks {
-        if !t.project.is_empty() && (named_project(s, t.project).is_none() || (!chat && !p.leads.contains(r.task))) {
+        if !t.project.is_empty() && (named_project(s, t.project).is_none() || (!chat && p.tasks[r.task].kind != GOAL)) {
             reply.output = "${a.message}\n\nIt proposed work for ${short_label(t.project, 40)}, which is not a project it can give goals to."
             a.plan = Plan {}
             return false
         }
     }
-    if !a.plan.board.is_empty() && !chat && !p.leads.contains(r.task) {
+    if !a.plan.board.is_empty() && !chat && p.tasks[r.task].kind != GOAL {
         a.message = "${a.message}\n\nIt asked to change other tasks. Only the lead can do that."
         a.plan.board = []
         reply.output = a.message.clone()
@@ -166,11 +166,11 @@ fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply,
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), prompt, changes: reply.changes.clone(), due
             waiting: if look { "" } else { "Goes on by itself ${day_label(due.to_i64())}." }, approved: mode_for(s.team, p, r.role) > 0 }
         db.transaction_immediate { mut tx =>
-            if !may_go_on(mut tx, p.ids[r.task])? { reply.output = "${reply.output}\n\nIt went on by itself $AUTO_LIMIT times in a row, so it stops here. Send it a message to let it continue.".trim() }
+            if !may_go_on(mut tx, p.tasks[r.task].id)? { reply.output = "${reply.output}\n\nIt went on by itself $AUTO_LIMIT times in a row, so it stops here. Send it a message to let it continue.".trim() }
             else {
                 finish(mut tx, r, reply)?
                 next.auto = true
-                let _ = enqueue(mut tx, p.ids[r.task], next)?
+                let _ = enqueue(mut tx, p.tasks[r.task].id, next)?
                 look = true
             }
         }?
@@ -204,7 +204,7 @@ fn clear_wait(mut db: bsqlite.Database, task: u64) needs { std.sys.Fs } fails { 
 priv fn digest(p: Project, id: u64, outside: Vec<str>) -> str {
     let k = spot(p, id) ?? return "T-$id is not a task of this project."
     if away(p, k) == DELETED { return "T-$id is not a task of this project." }
-    let rows: Vec<str> = ["## T-$id (${state(p, k)})\n${short_label(p.tasks[k], 3000)}"]
+    let rows: Vec<str> = ["## T-$id (${state(p, k)})\n${short_label(p.tasks[k].text, 3000)}"]
     let shown = 0u64
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
@@ -238,7 +238,7 @@ fn mentioned(p: Project, own: u64, text: str, outside: Vec<str> = []) -> str {
 priv fn word_byte(b: u8) -> bool { b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b >= 128 }
 
 test "a task named in a message brings its text and result" {
-    let p = Project { directory: "/code", tasks: ["Add export", "Test it", "Old"], ids: [7, 8, 9], after: [[], [], []], gone: [0, 0, DELETED], runs: [Run { task: 0, agent: "Codex", status: "Done", output: "Wrote export.csv" }] }
+    let p = Project { directory: "/code", tasks: [Task { id: 7, text: "Add export" }, Task { id: 8, text: "Test it" }, Task { id: 9, text: "Old", gone: DELETED }], runs: [Run { task: 0, agent: "Codex", status: "Done", output: "Wrote export.csv" }] }
     let said = mentioned(p, 8, "Do it like T-7, T-7 and T-8, not T-9 or T-70")
     assert said.contains("## T-7") && said.contains("Wrote export.csv") && !said.contains("## T-8") && !said.contains("T-9") && !said.contains("T-70")
     for none in ["", "T-", "T-8", "ST-7", "T-7a", "threadlane-blood/T-7x"] { assert mentioned(p, 8, none).is_empty() }
@@ -308,7 +308,7 @@ test "a lead's changes are checked, shown and done" {
         assert s.live[0].question.contains("Ship API (Codex, as a goal for API)") && s.live[0].question.contains("- Run T-$open \"New export\" with Codex")
         assert answer(mut db, id, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
-        assert s.projects[1].tasks == ["Ship API"] && s.projects[1].leads == [0] && s.projects[1].goals == [chat] && s.projects[0].runs[2].output.ends_with("Started T-$open with Codex.")
+        assert s.projects[1].tasks.len() == 1 && s.projects[1].tasks[0].text == "Ship API" && s.projects[1].tasks[0].kind == GOAL && s.projects[1].tasks[0].goal == chat && s.projects[0].runs[2].output.ends_with("Started T-$open with Codex.")
         assert latest(s.projects[0], 1) != "" && s.projects[0].runs[3].approved
         // A paused project starts nothing.
         set_paused(mut db, 2, true)?

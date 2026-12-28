@@ -167,7 +167,7 @@ fn describe(p: Project, k: u64) -> str {
         let names = unmet(p, k)
         if !names.is_empty() { detail = "  (Waits for $names)" }
     }
-    "T-${p.ids[k]}  $state$detail  ${short_label(subject(p.tasks[k]), 72)}"
+    "T-${p.tasks[k].id}  $state$detail  ${short_label(subject(p.tasks[k].text), 72)}"
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
@@ -248,7 +248,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
 }
 
 test "task names, flags and folders resolve the way people type them" {
-    let s = State { projects: [Project { directory: "/code", ids: [4], tasks: ["a"] }, Project { directory: "/other", ids: [7, 9], tasks: ["b", "c"] }] }
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 4, text: "a" }] }, Project { directory: "/other", tasks: [Task { id: 7, text: "b" }, Task { id: 9, text: "c" }] }] }
     let .Some(at) = locate(s, "T-9") else { assert false; return }
     assert at.project == 1 && at.task == 1
     assert locate(s, "7").is_some() && locate(s, "T-5").is_none() && locate(s, "T-").is_none() && locate(s, "-1").is_none()
