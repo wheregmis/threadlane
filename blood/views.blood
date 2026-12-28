@@ -303,7 +303,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
 }
 
 /// Whether whoever is chosen waits for a yes before the next run.
-priv fn asks_first(s: State) -> bool { mode_for(s.team, s.projects[s.project], s.view.role) == 0 }
+fn asks_first(s: State) -> bool { mode_for(s.team, s.projects[s.project], s.view.role) == 0 }
 
 priv fn run_policy(s: State, lead: bool, mut v: ui.View<Msg>) {
     let quiet = meta(mut v)

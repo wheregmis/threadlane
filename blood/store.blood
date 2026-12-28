@@ -213,8 +213,8 @@ const SOON: str = "Starts in a moment."
 
 /// Whether a message can still be taken back: no agent has read it.
 fn unread(r: Run) -> bool {
-    if !r.live || r.publish || r.auto || r.stop || r.tries > 0 { return false }
-    r.job.is_empty() || (r.request != ASK_REQUEST && r.request != PLAN_REQUEST && (r.question.starts_with("Start ") || r.question.starts_with("Resume session ")))
+    if !r.live || r.publish || r.auto || r.stop || r.tries > 0 || r.request == ASK_REQUEST || r.request == PLAN_REQUEST { return false }
+    r.job.is_empty() || r.question.starts_with("Start ") || r.question.starts_with("Resume session ")
 }
 
 fn taken_back(r: Run) -> bool { (r.status == CANCELLED && r.output == TAKEN) || (r.status == DECLINED && r.output == "$REFUSED$TAKEN") }
@@ -222,7 +222,7 @@ fn taken_back(r: Run) -> bool { (r.status == CANCELLED && r.output == TAKEN) || 
 /// Take a message back before an agent reads it. False when that is too late.
 fn take_back(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !unread(r) { return false }
-    if run_sql(mut db, "UPDATE runs SET status = '$CANCELLED', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
+    if run_sql(mut db, "UPDATE runs SET status = '$CANCELLED', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = '' AND request = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
     // A worker already asks whether to start it.
     answer(mut db, r.id, r.request, false, TAKEN)?
 }

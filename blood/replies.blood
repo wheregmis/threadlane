@@ -110,6 +110,8 @@ test "an agent's question waits for words, and its suggestions build on its work
         assert save_projects("${s.live[0].dir}/result", std.json.encode(more))
         hub_step(mut db, mut s)?
         assert state(s.projects[0], 0) == "Done" && finished(s.projects[0], 0) && s.live[0].request == PLAN_REQUEST
+        // Its agent has read the message, so nothing can be taken back.
+        assert !take_back(mut db, s.projects[0].runs[1])?
         assert answer(mut db, s.projects[0].runs[1].id, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         // A plan declined with a reason goes back to the same session.

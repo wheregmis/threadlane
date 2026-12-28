@@ -87,7 +87,7 @@ priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args
     s.task = spot(s.projects[i], id)
     start(mut db, mut s, if node.is_empty() { "Local" } else { node.clone() })?
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-    say("Queued. Approve the lead, then its plan: threadlane inbox")
+    say(if asks_first(s) { "Queued. Approve the lead, then its plan: threadlane inbox" } else { "Queued. Approve its plan when it is ready: threadlane inbox" })
     0u8
 }
 
@@ -764,7 +764,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         say("Queued as T-$id.")
         return 0u8
     }
-    if verb == "fix" && reviewed(p, k) is .Some(_) {
+    if verb == "fix" && (reviewed(p, k) is .Some(_) || (p.tasks[k].text.starts_with("Review T-") && pulls_of(s, p.tasks[k].id).is_empty())) {
         if !send_review(mut db, mut s, at.project, k)? { return problem(s.view.notice) }
     } else if verb == "fix" || verb == "dismiss" {
         let open = pulls_of(s, p.tasks[k].id)
