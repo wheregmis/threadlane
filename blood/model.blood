@@ -125,6 +125,8 @@ namespace threadlane
     options: Vec<Choose> = []
     use_from: i64 = 0
     use_now: i64 = 0
+    // The time of the last tick, for what counts down.
+    now: i64 = 0
     limits: Vec<Limits> = []
     figures: Vec<Figure> = []
     quiet_text: str = ""

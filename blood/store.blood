@@ -199,6 +199,7 @@ fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str 
 const TAKEN: str = "Taken back"
 /// Seconds that a message which needs no approval waits, so its writer can still take it back.
 const HOLD_BACK: u64 = 3
+const SOON: str = "Starts in a moment."
 
 /// Whether a message can still be taken back: no agent has read it.
 fn unread(r: Run) -> bool {

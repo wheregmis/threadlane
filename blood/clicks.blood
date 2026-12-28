@@ -166,6 +166,10 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "Codex")
     assert write(mut h, mut db, mut scene, mut sh, "Message Codex about this project…", "Explain this") && tap(mut h, mut db, mut scene, mut sh, "Send")
     assert h.s.projects[0].runs[5].agent == "Codex" && h.s.projects[0].draft.is_empty()
+    // Nobody has read it, so it can come back.
+    assert tap(mut h, mut db, mut scene, mut sh, "Take back") && h.s.projects[0].draft == "Explain this" && !tap(mut h, mut db, mut scene, mut sh, "Take back")
+    assert away(h.s.projects[0], h.s.projects[0].tasks.len() - 1) == DELETED
+    h.s.projects[0].draft = ""
     // A routine: add, run, pause, resume, remove.
     assert tap(mut h, mut db, mut scene, mut sh, "Routines")
     assert write(mut h, mut db, mut scene, mut sh, "What should Codex check or prepare each time?", "List failing tests") && tap(mut h, mut db, mut scene, mut sh, "Add")

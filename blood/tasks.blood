@@ -7,7 +7,18 @@ const DELETED: u64 = 2
 const DISK_STOP: u64 = 2000000
 const DISK_WARN: u64 = 10000000
 
-fn away(p: Project, k: u64) -> u64 { if k < p.gone.len() { p.gone[k] } else { 0 } }
+fn away(p: Project, k: u64) -> u64 {
+    if k < p.gone.len() && p.gone[k] > 0 { return p.gone[k] }
+    if unsaid(p, k) { DELETED } else { 0 }
+}
+
+/// Whether a chat has nothing in it, because its only message was taken back.
+priv fn unsaid(p: Project, k: u64) -> bool {
+    if !p.turns.contains(k) { return false }
+    let any = false
+    for r in p.runs { if r.task == k { if !taken_back(r) { return false }; any = true } }
+    any
+}
 
 /// The branch or commit a task starts from. Empty means the checkout's current commit.
 fn base_of(p: Project, k: u64) -> str { if k < p.bases.len() && !p.bases[k].is_empty() { p.bases[k].clone() } else { p.base.clone() } }
@@ -168,14 +179,16 @@ fn sweep_later(mode: str) needs { std.sys.Process } {
 fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
     if running { return }
     push(mut v)
+    // The small window has room for the words or the symbols, not for both.
+    let small = narrow(mut v)
     if away(s.projects[s.project], k) > 0 {
         let later = away(s.projects[s.project], k) == LATER
         button(mut v, "restore", "", if later { "Move to tasks" } else { "Restore" }, .Secondary, .PutAway(k, 0))
         if later { button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(k, ARCHIVED)) } else { button(mut v, "delete", "", "Delete", .Quiet, .PutAway(k, DELETED)) }
     } else if s.rewrite.is_empty() {
-        button(mut v, "edit", "pencil", "Edit", .Quiet, .Rewrite)
+        button(mut v, "edit", if small { "" } else { "pencil" }, "Edit", .Quiet, .Rewrite)
         if last_run(s.projects[s.project], k).is_none() { button(mut v, "later", "", "Later", .Quiet, .PutAway(k, LATER)) }
-        button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(k, ARCHIVED))
+        button(mut v, "archive", if small { "" } else { "archivebox" }, "Archive", .Quiet, .PutAway(k, ARCHIVED))
     }
 }
 
