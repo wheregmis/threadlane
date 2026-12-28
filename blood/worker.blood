@@ -342,9 +342,9 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let left: Vec<u64> = if ended { [] } else { family(child.pid().to_u64()) }
     child.abort()
     for pid in left { std.sys.Process.kill(pid, 9) ?? {} }
-    let text = out.to_str() ?? "Invalid UTF-8 in agent output"
+    let text = std.text.from_utf8_lossy(out.view_of())
     if status == "Done" && !text.is_empty() { return Reply { status, output: text.clone() } }
-    Reply { status, output: "$text\n${err.to_str() ?? "Invalid UTF-8 in diagnostics"}" }
+    Reply { status, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
 }
 
 test "ending an agent also ends a command in its own process group" {

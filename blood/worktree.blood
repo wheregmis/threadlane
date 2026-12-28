@@ -88,14 +88,18 @@ fn changes_of(cwd: str, path: str) -> str needs { std.sys.Process } {
     let total = git(path, ["diff", "--shortstat", base.output.clone(), "HEAD"])
     if total.status == "Done" && total.output.is_empty() { return "" }
     let diff = git(path, ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--stat", "--patch", base.output, "HEAD"])
-    // Git fails here when the change is larger than Threadlane reads, or is not text.
+    // Git fails here when the change is larger than Threadlane reads.
     if diff.status != "Done" { return "$LEFT_OUT${total.output}" }
     fit_changes(diff.output, CHANGES_LIMIT, total.output)
 }
 
 /// Shorten the longest files, so that every changed file is still listed.
 fn fit_changes(text: str, limit: u64, total: str) -> str {
-    if text.len() <= limit { return text.clone() }
+    if text.len() <= limit {
+        // Whatever the reason, nobody should approve a change with fewer files than Git counts.
+        let count = total.trim().split(" ")[0]
+        return if "${read_diff(text).files.len()}" == count { text.clone() } else { "$text\n$LEFT_OUT$total" }
+    }
     let parts = std.text.split(text, "\ndiff --git ")
     let share = limit / parts.len()
     let out = ""
@@ -134,6 +138,7 @@ fn push_note(cwd: str, path: str) -> str needs { std.sys.Process } {
 test "a large change keeps every file and says what is missing" {
     let long = "x\ndiff --git a/one b/one\n@@ -0,0 +1,900 @@\n${"+line\n".repeat(900)}diff --git a/two b/two\n@@ -0,0 +1 @@\n+small"
     assert fit_changes(long, 9000, "2 files changed") == long && left_out(long).is_empty()
+    assert !left_out(fit_changes(long, 9000, " 3 files changed")).is_empty() && !left_out(fit_changes("What is this?", 9000, "1 file changed")).is_empty()
     let cut = fit_changes(long, 900, " 2 files changed, 901 insertions(+)")
     let d = read_diff(cut)
     assert cut.len() < 1200 && d.files.len() == 2 && d.files[1].added == 1 && d.files[0].added > 20 && left_out(cut).ends_with("901 insertions(+)")

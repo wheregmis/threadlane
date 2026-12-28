@@ -74,8 +74,8 @@ fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
         status: "Launch failed", output: NO_LAUNCH.clone()
     }
     let status = exit_words(result.status)
-    let out = std.bytes.to_str(result.stdout.view_of()) ?? "Invalid UTF-8 in agent output"
-    let err = std.bytes.to_str(result.stderr.view_of()) ?? "Invalid UTF-8 in diagnostics"
+    let out = std.text.from_utf8_lossy(result.stdout.view_of())
+    let err = std.text.from_utf8_lossy(result.stderr.view_of())
     let body = if status == "Done" && !out.is_empty() { out.clone() } else { "$out\n$err" }
     Reply { status: if result.timed_out { "Timed out" } else { move status },
         output: if result.truncated { "$body\n[Output truncated]" } else { move body } }

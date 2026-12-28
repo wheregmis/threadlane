@@ -251,9 +251,11 @@ test "a task starts from the chosen branch, and its removed copy comes back" {
         let made = prepare(home, repo, "a", [], "main")
         assert made.status == "Done" && git(made.output, ["rev-parse", "HEAD"]).output == main
         assert save_projects("${made.output}/new", "x\n")
+        // Latin-1, which is text to Git but not UTF-8.
+        std.sys.Fs.write_atomic("${made.output}/latin", [99u8, 97, 102, 233, 10])?
         let r = Reply { status: "Done", output: "" }
         checkpoint(mut r, repo, made.output, "a")
-        assert r.changes.contains("+x")
+        assert r.changes.contains("+x") && r.changes.contains("+caf\u{fffd}") && read_diff(r.changes).files.len() == 2 && left_out(r.changes).is_empty()
         let wrong = prepare(home, repo, "b", [], "nope")
         assert wrong.status == "Workspace failed" && wrong.output.contains("nope")
         std.sys.Fs.make_dir_all("$home/board")?
