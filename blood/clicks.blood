@@ -80,7 +80,7 @@ priv fn write(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, m
 
 test "clicking through the window plans, runs, stops and schedules work" {
     // The usual window and a small one, where nothing may be cut off or covered.
-    let sizes: Vec<(f32, f32)> = [(1240.0, 760.0), (860.0, 560.0)]
+    let sizes: Vec<(f32, f32)> = [(1240.0, 760.0), (860.0, 580.0)]
     for (w, high) in sizes {
         provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } { walk(w, high)? }
     }

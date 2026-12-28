@@ -2,11 +2,12 @@ namespace threadlane
 
 // The worker owns the request directory. A decision belongs to exactly one turn or tool call.
 /// The answer is `allow`, `deny`, or `deny` and the person's reason on the lines after it. Empty means that nobody answered.
-fn ask(dir: str, question: str, seconds: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let tmp = std.test.TempDir.new_in(dir, "ask-") ?? return ""
-    let path = tmp.path()
+/// `desk` is where the question is written, if that is not `dir`. An agent on Linux has its own, see collect_questions.
+fn ask(dir: str, question: str, seconds: u64, desk: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
+    let tmp = std.test.TempDir.new_in(if desk.is_empty() { dir } else { desk }, "ask-") ?? return ""
     defer tmp.close_quiet()
-    if !save_projects("$path/question", question) { return "" }
+    let path = "$dir/${std.path.file_name(tmp.path()) ?? return ""}"
+    if !save_projects("${tmp.path()}/question", question) { return "" }
     for _ in 0..seconds * 4 {
         if std.sys.Fs.exists("$dir/stop") ?? false { return "" }
         if std.sys.Fs.exists("$path/answer") ?? false {
@@ -47,7 +48,7 @@ fn claude_hook(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     if value(event, "hook_event_name") != "PreToolUse" { return 2u8 }
     let tool = value(event, "tool_name")
     let input = event.field("tool_input") ?? event
-    let said = ask(dir, tool_question(tool, input, data), 3600)
+    let said = ask(dir, tool_question(tool, input, data), 3600, if std.sys.Fs.exists("$dir/asks") ?? false { "$dir/asks" } else { "" })
     let decision = if said == "allow" { "allow" } else { "deny" }
     let why = refusal(said)
     let reason = if why.is_empty() { "" } else { ",\"permissionDecisionReason\":${std.json.encode("The person declined this: $why")}" }
