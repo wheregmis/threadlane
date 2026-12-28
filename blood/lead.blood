@@ -150,6 +150,8 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
 
 // An approval of some of a plan's tasks: this, then their numbers as JSON.
 const ONLY: str = "only "
+// How a lead hears why the person did not want its plan.
+const DECLINED_PLAN: str = "I declined the tasks you proposed. "
 // What a plan's run says about the tasks the person did not want.
 const UNWANTED: str = "You did not start: "
 
@@ -268,7 +270,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
         // The reason goes back to the same session, so the agent can propose something better.
         if !refusal(said).is_empty() && !text_at(rows, 0, 8).is_empty() {
             let _ = enqueue(mut tx, num_at(rows, 0, 1), Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), approved: true
-                prompt: "I declined the tasks you proposed. ${refusal(said)}" })?
+                prompt: "$DECLINED_PLAN${refusal(said)}" })?
         }
     }?
     // These may fail one by one, so each says how it went.

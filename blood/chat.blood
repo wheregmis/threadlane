@@ -192,7 +192,11 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
         if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
         if at is .Some(n) { request_card(s, n, 0, mut v) }
         else if r.live { busy_line(r, mut v) }
-        for id in made_by(r) { handed(s, id, mut v) }
+        let made = made_by(r)
+        for id in made { handed(s, id, mut v) }
+        if s.projects.any(|q| !under_way(q, made).is_empty()) {
+            v.row("all", ui.Box { justify: .End }) { mut v => row_button(mut v, "stop-all", "Stop all", "Stop all tasks from this message", .StopAll(r.id)) }
+        }
     }
 }
 
