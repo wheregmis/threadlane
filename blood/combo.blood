@@ -340,3 +340,20 @@ test "one click quotes one changed line and Shift extends it" {
         assert s.review.marked == [1, 2]
     }
 }
+
+test "pressing a link in an agent's text asks for that page" {
+    provide { ui.WindowHost } {
+        let s = State { page: 2, task: .Some(0) }
+        s.projects[0] = Project { directory: "/code/web", tasks: ["a"], ids: [1] }
+        s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", output: "See [the docs](https://blood-lang.org)." }]
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let h = Hand { s: move s, high: 760.0 }
+        look(h, mut scene, mut sh)
+        let .Some((x, y)) = find_label(scene, "the docs", 760.0) else { assert false; return }
+        send(mut h, mut scene, .Down { x, y })
+        send(mut h, mut scene, .Up { x, y })
+        assert h.sent.any(|m| m is .Link(url) && url == "https://blood-lang.org")
+    }
+}

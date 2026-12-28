@@ -268,7 +268,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                     ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE))
                     let quiet = muted(mut v)
-                    v.text("label", "In progress", quiet)
+                    // The small window has no room for this beside "Stopping…", and the title's badge says it too.
+                    if !narrow(mut v) { v.text("label", "In progress", quiet) }
                     push(mut v)
                     if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(j)) }
                 }
