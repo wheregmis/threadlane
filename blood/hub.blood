@@ -56,6 +56,8 @@ const TIMED_OUT: str = "Timed out"
     // What it used, and when its last answer came.
     used: Used = Used {}
     at: u64 = 0
+    // While it is live, when it came into the state it is in.
+    since: u64 = 0
     // The names of the images that came with the prompt, and on a run that is being added what is in them.
     @std.Json(omit_empty) names: Vec<str> = []
     @std.Json(omit_empty) images: Vec<Paper> = []

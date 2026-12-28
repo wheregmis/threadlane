@@ -19,8 +19,8 @@ priv fn sample() -> State {
             output: "Added the export button and the `/audit/export` endpoint.\n\nThe endpoint streams rows, so a large log does not load into memory. I added tests for an empty log and for a value that contains a comma."
             changes: " src/audit/export.ts | 14 ++++++++++++++\n 1 file changed, 12 insertions(+), 2 deletions(-)\ndiff --git a/src/audit/export.ts b/src/audit/export.ts\n@@ -1,4 +1,8 @@\n import { rows } from './rows'\n-export function dump() {\n+export async function* dump() {\n+  yield header.join(',')\n+  for await (const row of rows()) yield csv(row)\n }" }
         Run { at: 1000000 - 95000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
-        Run { task: 2, agent: "Codex", node: "build-1", status: RUNNING, prompt: p.tasks[2].text.clone() }
-        Run { task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
+        Run { since: 1000000 - 260, task: 2, agent: "Codex", node: "build-1", status: RUNNING, prompt: p.tasks[2].text.clone() }
+        Run { since: 1000000 - 4000, task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
         Run { task: 1, agent: "Codex", status: QUEUED, waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }
     ]
     s.projects = [move p, Project { directory: "/Users/you/code/api" }, Project { directory: "/Users/you/code/infra" }]
