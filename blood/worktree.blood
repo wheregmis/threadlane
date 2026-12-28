@@ -192,7 +192,7 @@ fn publish(home: str, t: Ticket, title: str, text: str, parts: Vec<Part> = []) -
     for p in work {
         let base = if p.name.is_empty() { t.base.clone() } else { "" }
         for b in t.also { if b.name == p.name { base = b.base.clone() } }
-        let made = publish_one(p.path, branch(t.tree), base, title, if urls.is_empty() { text.clone() } else { "$text\n\nGoes with ${std.text.join(urls, " and ")}" })
+        let made = publish_one(p, t, base, title, "$text${if urls.is_empty() { "" } else { "\n\nGoes with ${std.text.join(urls, " and ")}" }}")
         if made.status != "Done" {
             // Those that are open stay known.
             let open = ""
@@ -204,7 +204,9 @@ fn publish(home: str, t: Ticket, title: str, text: str, parts: Vec<Part> = []) -
     Reply { status: "Done", output: std.text.join(urls, "\n") }
 }
 
-priv fn publish_one(path: str, name: str, base: str, title: str, text: str) -> Reply needs { std.sys.Process } {
+priv fn publish_one(p: Part, t: Ticket, base: str, title: str, text: str) -> Reply needs { std.sys.Process } {
+    let path = p.path.clone()
+    let name = branch(t.tree)
     let pushed = git(path, ["push", "--quiet", "origin", "HEAD:refs/heads/$name"])
     if pushed.status != "Done" { return move pushed }
     let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])

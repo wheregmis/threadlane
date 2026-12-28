@@ -3,7 +3,7 @@ namespace threadlane
 /// A board, an approval, a finished run with a diff and a chat, for looking at every screen.
 priv fn sample() -> State {
     let s = State { workspace: "/Users/you/code/web", nodes: ["Local", "build-1"], ssh: ["build-1"], machines: ["Codex, Claude", "Codex, Claude, OpenCode"] }
-    let p = Project { directory: "/Users/you/code/web" }
+    let p = Project { directory: "/Users/you/code/web", others: ["/Users/you/code/api"] }
     p.tasks = ["Add a CSV export to the audit log page", "Write tests for the export endpoint", "Fix the flaky login test that fails on Mondays when the session cookie has expired before the redirect", "Review the auth middleware", "Upgrade the date picker", "Rename the billing columns", "Explain how the job queue retries"]
     p.runs = [
         Run { task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }

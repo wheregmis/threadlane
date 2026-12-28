@@ -150,6 +150,23 @@ threadlane project archive
 threadlane tidy 7
 ```
 
+## Several repositories in one task
+
+Link the other repositories that a project's work touches, with **Add repository** under
+the new task on the **Tasks** tab or in the terminal:
+
+```sh
+threadlane project with ../api
+threadlane project without api
+```
+
+Each task then gets a copy and a branch in every linked repository, made when it runs.
+Review shows all changes together, with `api/` in front of the files from there. A request
+for a pull request opens one draft for each repository that changed, and news from any of
+them goes back to the agent. A linked folder that is a project itself starts from that
+project's branch. Chats and leads can read the linked folders. All this works on this
+computer only: on another machine a task has just the project's own repository.
+
 ## Keep work apart with spaces
 
 A space is a board of its own, for a client or for private work: its own projects, tasks,
