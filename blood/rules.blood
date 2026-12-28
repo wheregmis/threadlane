@@ -7,7 +7,7 @@ const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
     "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
-    "Includes Trust. Automatic work uses quota and can start up to 12 tasks per goal. GitHub writes still ask.",
+    "Includes Trust. Automatic work uses quota and can start up to 12 tasks for each goal or message to the lead. GitHub writes still ask.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "

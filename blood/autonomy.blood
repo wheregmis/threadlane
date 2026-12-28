@@ -8,12 +8,12 @@ fn approval_setting(setting: str) -> u64 {
     0
 }
 
-const AUTO_FEATURES: [str; 4] = ["plans", "reviews", "workers", "news"]
-const AUTO_LABELS: [str; 4] = ["Start goal plans", "Review completed changes", "Other agents and pinned SSH workers", "Review GitHub updates"]
+const AUTO_FEATURES: [str; 5] = ["lead", "plans", "reviews", "workers", "news"]
+const AUTO_LABELS: [str; 5] = ["Let the lead start work from Chat", "Start goal plans", "Review completed changes", "Other agents and pinned SSH workers", "Review GitHub updates"]
 
 fn auto_enabled(s: State, id: u64, feature: str) -> bool {
     let value = option_of(s, "auto-$feature:$id")
-    if value.is_empty() { return feature == "plans" || feature == "reviews" }
+    if value.is_empty() { return feature == "lead" || feature == "plans" || feature == "reviews" }
     value == "1"
 }
 
@@ -24,12 +24,19 @@ fn can_delegate(s: State, p: Project, r: Run) -> bool {
     if (r.node != "Local" || r.agent != "Codex") && !auto_enabled(s, p.id, "workers") { return false }
     if r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return false }
     if !home.is_empty() && home != r.node || guest_of(s, r.node) != 0 || is_paused(s, r.node) { return false }
-    if r.delegated == "work" && !auto_enabled(s, p.id, "plans") { return false }
+    if r.delegated == "work" && !auto_enabled(s, p.id, if from_chat(p, r.task) { "lead" } else { "plans" }) { return false }
     if r.delegated == "review" && !auto_enabled(s, p.id, "reviews") { return false }
     if r.delegated == "news" && !auto_enabled(s, p.id, "news") { return false }
     if advisory(r.delegated) && r.agent == "Antigravity" { return false }
     if find_member(s.team, r.role) is .Some(m) && m.agent != r.agent { return false }
     mode_for(s.team, p, r.role) == 3 && switched_off(p, r.agent, r.role).is_empty()
+}
+
+/// Whether a task is a chat, or came from one.
+priv fn from_chat(p: Project, k: u64) -> bool {
+    if k >= p.tasks.len() { return false }
+    if p.tasks[k].kind == CHAT { return true }
+    if spot(p, p.tasks[k].goal) is .Some(up) { p.tasks[up].kind == CHAT } else { false }
 }
 
 fn advisory(kind: str) -> bool { kind == "review" || kind == "news" }
@@ -57,22 +64,28 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
         let done = reply.clone()
         done.output = "${a.message}\n\nStarted automatically after checking the project, agents and dependencies.\n$question".trim()
         finish(mut tx, r, done)?
-        let ids: Vec<u64> = []
-        for t in plan.tasks {
-            let after: Vec<u64> = []
-            for n in t.after { after.push(ids[n - 1]) }
-            let id = add_task(mut tx, p.id, step_text(t), TASK, after, goal)?
-            ids.push(id)
-            let _ = run_sql(mut tx, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(goal), num(id)])?
-            let by = step_run(t, r, s.team)
-            by.node = r.node.clone()
-            by.prompt = step_text(t)
-            by.tree = "*"
-            by.delegated = "work"
-            let _ = enqueue(mut tx, id, by)?
-        }
+        let _ = start_steps(mut tx, s, p.id, goal, r, plan)?
         true
     }?
+}
+
+/// Queue the tasks of a plan that nobody has to approve. Returns their numbers.
+fn start_steps(mut db: bsqlite.Database, s: State, project: u64, goal: u64, r: Run, plan: Plan) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<u64> = []
+    for t in plan.tasks {
+        let after: Vec<u64> = []
+        for n in t.after { after.push(ids[n - 1]) }
+        let id = add_task(mut db, project, step_text(t), TASK, after, goal)?
+        ids.push(id)
+        let _ = run_sql(mut db, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(goal), num(id)])?
+        let by = step_run(t, r, s.team)
+        by.node = r.node.clone()
+        by.prompt = step_text(t)
+        by.tree = "*"
+        by.delegated = "work"
+        let _ = enqueue(mut db, id, by)?
+    }
+    move ids
 }
 
 // Finish and create the review together. A replay of the worker result cannot
