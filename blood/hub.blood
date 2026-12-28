@@ -262,7 +262,12 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.ids[r.task], r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
-            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone(), hours: hours_of(s), shelf }
+            let also = besides(s, p)
+            if r.node != "Local" && !also.is_empty() {
+                also = []
+                if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
+            }
+            let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }

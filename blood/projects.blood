@@ -57,7 +57,7 @@ fn tidy(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs, std.sys.C
             let .Some(j) = last_run(p, k) else { continue }
             // Runs from before Threadlane kept the time have none.
             if p.runs[j].at == 0 || p.runs[j].at.to_i64() > before { continue }
-            if pull_of(s, p.ids[k]) is .Some(x) && x.state != "MERGED" && x.state != "CLOSED" { continue }
+            if pulls_of(s, p.ids[k]).any(|x| x.state != "MERGED" && x.state != "CLOSED") { continue }
             let needed = false
             for c in 0..p.tasks.len() { if away(p, c) == 0 && !finished(p, c) && (p.goals[c] == p.ids[k] || p.after[c].contains(p.ids[k])) { needed = true } }
             if !needed && put_away(mut db, s, i, k, ARCHIVED)?.is_empty() { count += 1 }

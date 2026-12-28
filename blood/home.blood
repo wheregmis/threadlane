@@ -21,7 +21,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                 }
                 for x in s.pulls {
                     if x.news.is_empty() { continue }
-                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.task}", s.projects[n], k, "News from GitHub", "Waiting on you", .Open(n, k)) } }
+                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.url}", s.projects[n], k, "News from GitHub", "Waiting on you", .Open(n, k)) } }
                 }
             }
         }

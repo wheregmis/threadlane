@@ -207,13 +207,15 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.notice = set_base(mut db, s.projects[i].id, s.base_text)?
             if s.notice.is_empty() { s.base_text = "" }
         }
+        .LinkFolder(folder) => { if !folder.is_empty() { s.notice = link_folder(mut db, s.projects[i], folder)? } }
+        .Unlink(name) => s.notice = unlink_folder(mut db, s, s.projects[i], name)?
         .Assign(j) => {
             if j >= s.projects[i].runs.len() || !model_ready(mut s) { return }
             let to = Run { task: 0, agent: AGENTS[s.agent], status: "", role: s.role.clone(), model: picked(s) }
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.notice = "It has already started. Stop it, then run it with another agent." }
         }
         .FixPull(task) => fix_pull(mut db, mut s, task)?
-        .SkipNews(task) => { if pull_of(s, task) is .Some(p) { settle_news(mut db, p)? } }
+        .SkipNews(url) => { for p in s.pulls { if p.url == url { settle_news(mut db, p)? } } }
         .AddNote => {
             let project = if s.note_all { 0 } else { s.projects[i].id }
             if !s.note_name.trim().is_empty() { s.notice = save_page(mut db, project, 0, Page { name: s.note_name.clone(), text: s.note.clone() })? }
@@ -537,7 +539,9 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 // Messages from agents hold these links, so only web pages open.
                 else if !(url.starts_with("https://") || url.starts_with("http://")) || !detached(std.sys.argv_command(["xdg-open", url.clone()])) { state.notice = "Could not open $url." }
             }
-            act(mut db, mut state, msg) catch { e => {
+            // Linking a folder starts with choosing it, which only this window can show.
+            let wish = if msg is .LinkFolder(_) { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
+            act(mut db, mut state, wish) catch { e => {
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }

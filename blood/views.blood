@@ -239,7 +239,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
-                if k < p.ids.len() && pull_of(s, p.ids[k]) is .Some(x) { pull_card(s, x, "", mut v) }
+                if k < p.ids.len() { for x in pulls_of(s, p.ids[k]) { pull_card(s, x, "", mut v) } }
                 if s.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", task, text_room(mut v, 0.0, 260.0)) }
                 if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) == 0 { task_row(p, c, mut v) } } }
                 let any = false
@@ -644,6 +644,22 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
         entry(mut v, "name", if base.is_empty() { "the folder's current commit, or a branch such as origin/main" } else { "$base, or type current for the folder's commit" }, s.base_text) { move text => .BaseText(move text) }
         v.on_key(.Enter, ui.Mods {}, .SaveBase)
         if !s.base_text.trim().is_empty() { button(mut v, "save", "", "Set branch", .Secondary, .SaveBase) }
+    }
+    v.col("others", ui.Box { style: row, gap: 4.0 }) { mut v =>
+        let quiet = muted(mut v)
+        let others = besides(s, s.projects[s.project])
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", if others.is_empty() { "Tasks here work in this repository only" } else { "Tasks here also work in" }, .Fill, .Hug, quiet)
+            button(mut v, "add", "plus", "Add repository", .Quiet, .LinkFolder(""))
+        }
+        for b in others {
+            v.row("other-${b.name}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                let name = body(mut v)
+                v.text("name", b.name, name)
+                v.text_box("dir", b.dir, .Fill, .Hug, quiet)
+                button(mut v, "drop", "", "Remove", .Quiet, .Unlink(b.name.clone()))
+            }
+        }
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
 }

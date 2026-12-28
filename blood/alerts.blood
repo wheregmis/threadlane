@@ -32,7 +32,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
         if x.news.is_empty() { continue }
         for p in s.projects {
             let .Some(k) = spot(p, x.task) else { continue }
-            open.push(Alert { id: "pull-${x.task}-${x.news.len()}", title: "${project_name(p)}: news from GitHub", body: "${task_name(p, k)}\n${short_label(x.words, 300)}" })
+            open.push(Alert { id: "pull-${x.url}-${x.news.len()}", title: "${project_name(p)}: news from GitHub", body: "${task_name(p, k)}\n${short_label(x.words, 300)}" })
         }
     }
     for x in s.spaces { if x.name != s.space && x.waiting > 0 { open.push(Alert { id: "space-${x.name}", title: x.name.clone(), body: if x.waiting == 1 { "Something waits for you there." } else { "${x.waiting} things wait for you there." } }) } }

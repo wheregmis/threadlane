@@ -149,31 +149,30 @@ priv fn valid_repo(name: str) -> bool { valid_label(name.replace(".", "-")) }
 /// Store a reading, without what the person already dealt with.
 fn store_pull(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
-        let seen = std.json.decode<Vec<str>>(text_at(read_sql(mut tx, "SELECT seen FROM pulls WHERE task = ?", [num(p.task)])?, 0, 0)) ?? []
+        let seen = std.json.decode<Vec<str>>(text_at(read_sql(mut tx, "SELECT seen FROM pulls WHERE task = ? AND url = ?", [num(p.task), txt(p.url)])?, 0, 0)) ?? []
         let fresh: Vec<News> = []
         for n in p.news { if !seen.contains(n.key) { fresh.push(n.clone()) } }
-        let _ = run_sql(mut tx, "UPDATE pulls SET state = ?, words = ?, news = ? WHERE task = ?", [txt(p.state), txt(p.words), txt(std.json.encode(fresh)), num(p.task)])?
+        let _ = run_sql(mut tx, "UPDATE pulls SET state = ?, words = ?, news = ? WHERE task = ? AND url = ?", [txt(p.state), txt(p.words), txt(std.json.encode(fresh)), num(p.task), txt(p.url)])?
     }?
 }
 
 /// Set aside the news that was on screen. Anything newer stays.
 fn settle_news(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
-        let rows = read_sql(mut tx, "SELECT seen, news FROM pulls WHERE task = ?", [num(p.task)])?
+        let rows = read_sql(mut tx, "SELECT seen, news FROM pulls WHERE task = ? AND url = ?", [num(p.task), txt(p.url)])?
         let seen = std.json.decode<Vec<str>>(text_at(rows, 0, 0)) ?? []
         for n in p.news { if !seen.contains(n.key) { seen.push(n.key.clone()) } }
         let left: Vec<News> = []
         for n in std.json.decode<Vec<News>>(text_at(rows, 0, 1)) ?? [] { if !seen.contains(n.key) { left.push(n.clone()) } }
-        let _ = run_sql(mut tx, "UPDATE pulls SET seen = ?, news = ? WHERE task = ?", [txt(std.json.encode(seen)), txt(std.json.encode(left)), num(p.task)])?
+        let _ = run_sql(mut tx, "UPDATE pulls SET seen = ?, news = ? WHERE task = ? AND url = ?", [txt(std.json.encode(seen)), txt(std.json.encode(left)), num(p.task), txt(p.url)])?
     }?
 }
 
 /// Add the pull requests that tasks have opened since the last look.
 fn find_pulls(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT task, output FROM runs WHERE publish = 1 AND live = 0 AND task NOT IN (SELECT task FROM pulls) ORDER BY id")?
+    let rows = db.query("SELECT task, output FROM runs WHERE publish = 1 AND live = 0 ORDER BY id")?
     for i in 0..rows.len() {
-        let url = opened_pull(text_at(rows, i, 1))
-        if !url.is_empty() { let _ = run_sql(mut db, "INSERT OR REPLACE INTO pulls(task, url) VALUES(?, ?)", [num(num_at(rows, i, 0)), txt(url)])? }
+        for url in opened_pulls(text_at(rows, i, 1)) { let _ = run_sql(mut db, "INSERT OR IGNORE INTO pulls(task, url) VALUES(?, ?)", [num(num_at(rows, i, 0)), txt(url)])? }
     }
 }
 
@@ -201,11 +200,12 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
         let notes = gh(home, ["api", "repos/${pull_path(url)}/comments?per_page=100&sort=created&direction=desc"])
         if seen.status != "Done" || notes.status != "Done" {
             // Keep the last reading, and say why it is old.
-            let _ = run_sql(mut db, "UPDATE pulls SET words = ? WHERE task = ?", [txt("Cannot read GitHub: ${headline(if seen.status != "Done" { seen.output } else { notes.output }, 160)}"), num(num_at(rows, i, 0))])?
+            let _ = run_sql(mut db, "UPDATE pulls SET words = ? WHERE task = ? AND url = ?", [txt("Cannot read GitHub: ${headline(if seen.status != "Done" { seen.output } else { notes.output }, 160)}"), num(num_at(rows, i, 0)), txt(url)])?
             continue
         }
         let p = read_pull(seen.output, notes.output)
         p.task = num_at(rows, i, 0)
+        p.url = url.clone()
         store_pull(mut db, p)?
     }
 }
@@ -215,22 +215,23 @@ fn has_pulls(s: State) -> bool {
     for p in s.projects {
         if p.gone_as > 0 { continue }
         for r in p.runs {
-            if !r.publish || r.live || away(p, r.task) > 0 || opened_pull(r.output).is_empty() { continue }
-            let known = pull_of(s, p.ids[r.task])
-            if known is .Some(x) && (x.state == "MERGED" || x.state == "CLOSED") { continue }
-            return true
+            if !r.publish || r.live || away(p, r.task) > 0 || r.output.is_empty() { continue }
+            let known = pulls_of(s, p.ids[r.task])
+            for url in opened_pulls(r.output) { if !known.any(|x| x.url == url && (x.state == "MERGED" || x.state == "CLOSED")) { return true } }
         }
     }
     false
 }
 
-fn pull_of(s: State, task: u64) -> Option<Pull> {
-    for p in s.pulls { if p.task == task { return .Some(p.clone()) } }
-    .None
+/// A task has one for each repository it changed.
+fn pulls_of(s: State, task: u64) -> Vec<Pull> {
+    let out: Vec<Pull> = []
+    for p in s.pulls { if p.task == task { out.push(p.clone()) } }
+    move out
 }
 
 fn load_pulls(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT task, url, state, words, news FROM pulls ORDER BY task")?
+    let rows = db.query("SELECT task, url, state, words, news FROM pulls ORDER BY task, url")?
     let found: Vec<Pull> = []
     for i in 0..rows.len() { found.push(Pull { task: num_at(rows, i, 0), url: text_at(rows, i, 1), state: text_at(rows, i, 2), words: text_at(rows, i, 3), news: std.json.decode<Vec<News>>(text_at(rows, i, 4)) ?? [] }) }
     if std.json.encode(found) == std.json.encode(s.pulls) { return false }
@@ -246,16 +247,17 @@ fn news_text(p: Pull) -> str {
 
 /// Hand the news to the agent that did the work. This is the person's request, so the project's mode decides about asking.
 fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(p) = pull_of(s, task) else { return }
-    if p.news.is_empty() { return }
+    let told: Vec<str> = []
+    for x in pulls_of(s, task) { if !x.news.is_empty() { told.push("Your pull request ${x.url} needs work.\n\n${news_text(x)}") } }
+    if told.is_empty() { return }
     for i in 0..s.projects.len() {
         let .Some(k) = spot(s.projects[i], task) else { continue }
         let last: Option<Run> = .None
         for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
         let .Some(r) = last else { s.notice = "T-$task has no session to continue."; return }
-        let prompt = "Your pull request ${p.url} needs work. Fix what is below in this folder. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${news_text(p)}"
+        let prompt = "Fix what is below in this folder${if told.len() > 1 { " and the other repositories" } else { "" }}. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${std.text.join(told, "\n\n")}"
         let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
-        if queue(mut db, mut s, i, k, run)? { settle_news(mut db, p)? }
+        if queue(mut db, mut s, i, k, run)? { for x in pulls_of(s, task) { settle_news(mut db, x)? } }
         return
     }
 }
@@ -263,7 +265,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
 /// What GitHub says about the open task's pull request.
 fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
     let card = framed(mut v, 14.0)
-    v.col("pull${p.task}", ui.Box { style: card, gap: 10.0 }) { mut v =>
+    v.col("pull${p.task}-${p.url}", ui.Box { style: card, gap: 10.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED)
             let name = strong(mut v)
@@ -282,7 +284,7 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
         }
         v.row("act", ui.Box { gap: 8.0 }) { mut v =>
             button(mut v, "fix", "", "Ask the agent to fix this", .Primary, .FixPull(p.task))
-            button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(p.task))
+            button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(p.url.clone()))
         }
     }
 }
@@ -321,7 +323,7 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
         assert s.pulls.len() == 1 && has_pulls(s)
-        let read = Pull { task, state: "OPEN", words: "Open", news: [News { key: "a", text: "One" }] }
+        let read = Pull { task, url: "https://github.com/a/b/pull/7", state: "OPEN", words: "Open", news: [News { key: "a", text: "One" }] }
         store_pull(mut db, read)?
         let _ = sync(mut db, mut s)?
         // Something newer arrived after the window drew the first item. It must not be lost.

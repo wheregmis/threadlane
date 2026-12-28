@@ -62,12 +62,13 @@ fn quoted(value: str) -> str {
     "'$safe'"
 }
 
-fn hook_settings(exe: str, dir: str, edit: bool, open: Vec<str> = []) -> str {
+fn hook_settings(exe: str, dir: str, edit: bool, open: Vec<str> = [], also: Vec<str> = []) -> str {
     let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
     // Without a terminal, acceptEdits alone refuses every edit. This allows them in the copy and nowhere else.
     // Notes and skills are outside the copy.
     let reads = ""
     for path in open { reads.push(",${std.json.encode("Read(/$path/**)")}") }
+    for path in also { reads.push(",${std.json.encode("Read(/$path/**)")},${std.json.encode("Edit(/$path/**)")}") }
     let edits = if edit { "\"permissions\":{\"allow\":[\"Edit(./**)\"$reads]}," } else { "" }
     "{$edits\"hooks\":{\"PreToolUse\":[{\"matcher\":\"${if edit { "Bash" } else { ".*" }}\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
 }

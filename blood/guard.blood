@@ -22,11 +22,11 @@ const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleev
 (allow file-read-data (literal (param \"HOME\"))OPEN)
 (deny file-read-dataSHUT)
 (allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"NOTES\")) (subpath (param \"CACHE\"))
- (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")) (literal (param \"APP\")))
+ (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")) (literal (param \"APP\"))ALSO1)
 (deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
 (allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\")) (subpath (param \"CACHE\"))
- (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")))
-(deny file-write* (subpath (param \"GIT\")) (subpath (param \"SHARED\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
+ (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\"))ALSO2)
+(deny file-write* (subpath (param \"GIT\"))ALSO3 (subpath (param \"SHARED\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
  (require-all (subpath (param \"POOL\")) (require-not (subpath (param \"PLACE\")))))
 (allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
 (deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
@@ -161,7 +161,8 @@ fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
     "$base/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(key).view_of(), 0)}"
 }
 
-fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "") -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// `also` has copies of other repositories, or their folders if the run may only read (`edit` is false).
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let home = std.os.env("HOME") ?? "/"
     let job = real_path(dir)
@@ -195,6 +196,8 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude"] { open.push(path.clone()) }
         for path in CLAUDE_PRIVATE { shut.push("$own/$path") }
     } else { for path in ["$config/opencode", "$state/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode"] { open.push(path.clone()) } }
+    let hooked: Vec<str> = []
+    for path in also { hooked.push("$path/.git"); hooked.push(git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).output.clone()) }
     if !mac {
         // Under its own name, because show() follows links.
         let spot = if wide { place.clone() } else { root.clone() }
@@ -203,8 +206,11 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         let write: Vec<str> = [cache.clone()]
         if !wide { write.push(spot.clone()) }
         for store in stores { write.push(store.clone()) }
+        for path in also { if edit { write.push(path.clone()) } else { read.push(path.clone()) } }
+        for path in hooked { read.push(path.clone()) }
         let closed: Vec<str> = ["$spot/.git", "${stores[0]}/memory"]
         if !"$place/".starts_with("${real_path(hooks)}/") { closed.push(hooks) }
+        for path in hooked { closed.push(path.clone()) }
         // The password of OpenCode's background service, which could run something outside.
         for path in ["$state/opencode", "$config/opencode/service.json"] { shut.push(path.clone()) }
         return confined(cmd, job, agent_env(agent, port, cache), [open, shut, read, write, closed], port, door)
@@ -231,7 +237,18 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         std.sys.arg(mut safe, "-D")
         std.sys.arg(mut safe, "${p.0}=${real_path(p.1)}")
     }
-    for a in ["-p", PROFILE.replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
+    let more = ["", "", ""]
+    for (n, paths) in [(0u64, also.clone()), (1u64, hooked)] {
+        for i in 0..paths.len() {
+            std.sys.arg(mut safe, "-D")
+            std.sys.arg(mut safe, "M$n-$i=${real_path(paths[i])}")
+            let rule = " (subpath (param \"M$n-$i\"))"
+            more[0] = "${more[0]}$rule"
+            if n == 0 && edit { more[1] = "${more[1]}$rule" }
+            if n == 1 { more[2] = "${more[2]}$rule" }
+        }
+    }
+    for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
     let tools = if agent == 1 { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
     for a in agent_env(agent, port, cache) { std.sys.arg(mut safe, a) }
     if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
@@ -370,6 +387,17 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         defer { let _ = execute(std.sys.argv_command(["/bin/rmdir", caches[0].clone(), caches[1].clone()])) }
         let done = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", script]), 1, "$root/pool/job", "$root/tree", "$root/tree"))
         assert done.status == "Done"
+        // A copy of another repository is open, except for its Git folder, and a folder to read stays as it is.
+        for path in ["more/.git", "look"] { std.sys.Fs.make_dir_all("$root/$path")? }
+        assert save_projects("$root/look/a", "seen")
+        let both = "cat '$root/look/a'; echo ok > '$root/more/file'; echo z > '$root/more/.git/hook'; true"
+        for (path, edit) in [("$root/more", true), ("$root/look", false)] {
+            let look = guarded(std.sys.argv_command(["/bin/sh", "-c", if edit { both.clone() } else { "$both; echo z > '$root/look/a'; true" }]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [path.clone()], edit)
+            look.stdout = .Capture
+            let r = execute(look)
+            assert r.output.contains("seen") == !edit && (std.sys.Fs.exists("$root/more/file") ?? false) && !(std.sys.Fs.exists("$root/more/.git/hook") ?? true)
+        }
+        assert (std.sys.Fs.read_text("$root/look/a") ?? "") == "seen"
         for path in ["pool/job/.ask-1/answer", "pool/job/result", "pool/other/.ask-1/answer", "pool/$desk/old", "zshrc", "LaunchAgents", "tree/.git/hooks/pre-commit", "tree/git", "moved"] { assert !(std.sys.Fs.exists("$root/$path") ?? true) }
         assert std.sys.Fs.read_text("$root/pool/threadlane.db")? == "x"
         assert (std.sys.Fs.exists("$root/pool/$desk/question") ?? false) && (std.sys.Fs.exists("$root/tree/file") ?? false)

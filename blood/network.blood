@@ -378,7 +378,7 @@ priv fn open_proxy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError 
 }
 
 /// Run an agent with this proxy as its only way to the internet.
-fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64) -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = []) -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let over = std.sync.Atomic.new(false)
     let door = std.sync.Mutex.new(Door {})
     defer { let _ = std.sync.Mutex.into_inner(move door) }
@@ -391,7 +391,7 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
     let port = if socket.is_empty() { (std.sys.Net.local_port(listener) ?? 0).to_u64() } else { DOOR_PORT }
     let signed = signed_file()
     if agent == 1 { renew_login(signed) }
-    let ready = guarded(cmd, agent, dir, place, root, port, socket)
+    let ready = guarded(cmd, agent, dir, place, root, port, socket, also, commands)
     std.sys.in_dir(mut ready, place)
     scope {
         let doors: Vec<std.tasks.Task<(), std.tasks.NoError>> = []

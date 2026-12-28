@@ -117,17 +117,20 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
         for k in 0..s.projects[i].tasks.len() {
             let tree = task_tree(s.projects[i], k, "Local")
             if tree.is_empty() || !valid_label(tree) { continue }
-            let path = tree_path(user, tree)
-            if !(std.sys.Fs.exists("$path/.git") ?? false) { continue }
-            if mode == "idle" || (mode == "archived" && (away(s.projects[i], k) > 0 || s.projects[i].gone_as > 0)) {
-                // It may have started since the last look.
-                let _ = sync(mut db, mut s)?
-                let busy = last_run(s.projects[i], k) is .Some(j) && s.projects[i].runs[j].live
-                // Without --force, Git refuses a copy with changes that are not committed.
-                if !busy && git(s.projects[i].directory, ["worktree", "remove", "--", path.clone()]).status == "Done" { c.removed += 1; continue }
-                c.kept += 1
+            let paths = annexed(user, tree)
+            if std.sys.Fs.exists("${tree_path(user, tree)}/.git") ?? false { paths.push(tree_path(user, tree)) }
+            for path in paths {
+                if mode == "idle" || (mode == "archived" && (away(s.projects[i], k) > 0 || s.projects[i].gone_as > 0)) {
+                    // It may have started since the last look.
+                    let _ = sync(mut db, mut s)?
+                    let busy = last_run(s.projects[i], k) is .Some(j) && s.projects[i].runs[j].live
+                    let store = git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                    // Without --force, Git refuses a copy with changes that are not committed.
+                    if !busy && store.status == "Done" && git(store.output, ["worktree", "remove", "--", path.clone()]).status == "Done" { c.removed += 1; continue }
+                    c.kept += 1
+                }
+                left.push(path.clone())
             }
-            left.push(move path)
         }
     }
     c.count = left.len()
@@ -254,7 +257,7 @@ test "a task starts from the chosen branch, and its removed copy comes back" {
         // Latin-1, which is text to Git but not UTF-8.
         std.sys.Fs.write_atomic("${made.output}/latin", [99u8, 97, 102, 233, 10])?
         let r = Reply { status: "Done", output: "" }
-        checkpoint(mut r, repo, made.output, "a")
+        checkpoint(mut r, only(repo, made.output), "a")
         assert r.changes.contains("+x") && r.changes.contains("+caf\u{fffd}") && read_diff(r.changes).files.len() == 2 && left_out(r.changes).is_empty()
         let wrong = prepare(home, repo, "b", [], "nope")
         assert wrong.status == "Workspace failed" && wrong.output.contains("nope")

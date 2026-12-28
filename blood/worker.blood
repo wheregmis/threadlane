@@ -19,6 +19,8 @@ namespace threadlane
     @std.Json(omit_empty) bases: Vec<str> = []
     // The branch or commit to start from. Empty means the checkout's own.
     @std.Json(omit_empty) base: str = ""
+    // The project's other repositories, for a run on the hub's own computer.
+    @std.Json(omit_empty) also: Vec<Beside> = []
     // What a pull request's title has to start with, if the project has such a rule.
     @std.Json(omit_empty) titles: Vec<str> = []
     // How long the agent may take.
@@ -27,17 +29,19 @@ namespace threadlane
     @std.Json(omit_empty) shelf: Vec<Paper> = []
 }
 
-/// A ticket with a worktree may edit it. Every other run only reads.
-fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = []) -> std.sys.Command {
+/// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
+fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> = []) -> std.sys.Command {
     let edit = !t.tree.is_empty()
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
+    let seen = open.clone()
+    for path in also { seen.push(path.clone()) }
     let cmd = match t.agent {
         0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
         1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
-        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, open)}",
+        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, seen)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
     }
@@ -48,6 +52,8 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = []) -> std.sys.Comm
         let deny = denied("\"command(", ")\"")
         for a in ["--sandbox", "--settings", "{\"toolPermission\":\"proceed-in-sandbox\",\"permissions\":{\"deny\":[$deny]}}"] { std.sys.arg(mut cmd, a) }
     }
+    if edit && t.agent == 0 && !also.is_empty() { for a in ["-c", "sandbox_workspace_write.writable_roots=${std.json.encode(also)}"] { std.sys.arg(mut cmd, a) } }
+    if t.agent == 1 || t.agent == 3 { for path in also { std.sys.arg(mut cmd, "--add-dir"); std.sys.arg(mut cmd, path) } }
     for a in model_args(t.agent, t.model) { std.sys.arg(mut cmd, a) }
     if !settings.is_empty() {
         std.sys.arg(mut cmd, "--settings")
@@ -163,6 +169,9 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
+    // Another machine takes no folders from a hub, only its own workspace.
+    if t.node != "Local" { t.also = [] }
+    for b in t.also { if !valid_label(b.name) || !b.dir.starts_with("/") || (!b.base.is_empty() && !valid_ref(b.base)) { return .None } }
     for p in t.shelf { if !safe_path(p.path) { return .None } }
     .Some(move t)
 }
@@ -180,15 +189,17 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let home = std.os.env("HOME") ?? return 2u8
     // The copy of a finished task may have been cleaned up. Its branch has the work.
     if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == "Done" { let _ = prepare(home, cwd, t.tree, [], "") }
+    for b in t.also { if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == "Done" { let _ = prepare(annex(home, b), b.dir, t.tree, [], "") } }
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
-    let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(at, t) }
+    let copies = parts_of(home, t, cwd, at)
+    let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(t, copies) }
     if !wanted.problem.is_empty() {
         return if save_projects("$dir/result", std.json.encode(Reply { status: DEED_FAILED, output: "${wanted.problem} Nothing was done." })) { 0u8 } else { 2u8 }
     }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(cwd, at) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}${push_note(cwd, at)}" }
+    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(copies) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}${push_note(copies)}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400) } else { "allow" }
     if said != "allow" {
@@ -198,7 +209,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         return 2u8
     }
     if t.publish || !t.deeds.is_empty() {
-        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt) } else { perform(home, at, t, wanted) }
+        let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
     let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
@@ -215,19 +226,31 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             }
             root = made.output.clone()
             place = std.path.normalize("$root/${prefix.output}")
+            for b in t.also {
+                let more = prepare(annex(home, b), b.dir, t.tree, t.bases, b.base)
+                if more.status == "Done" { continue }
+                more.output = "${b.name}: ${more.output}"
+                return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
+            }
         } else {
             t.tree = ""
             note = "Not a Git checkout, so the agent ran read-only.\n"
         }
     }
+    let parts = if root.is_empty() { only(cwd, cwd) } else { parts_of(home, t, cwd, root) }
+    // A run without a copy reads the folders themselves.
+    if root.is_empty() { for b in t.also { parts.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: b.dir.clone() }) } }
+    t.prompt = "${t.prompt}${beside_words(parts, !root.is_empty())}"
+    let also: Vec<str> = []
+    for p in parts { if !p.name.is_empty() { also.push(p.path.clone()) } }
     if !lay_out(dir, mut t) { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: "Cannot write the notes and skills for this run." })) { 0u8 } else { 2u8 } }
     let open: Vec<str> = [memory_dir()]
     if !t.shelf.is_empty() { open.push("${real_path(dir)}/shelf") }
     let settings = if t.agent == 1 && t.review {
         let exe = own_path()
-        hook_settings(exe, dir, !root.is_empty(), open)
+        hook_settings(exe, dir, !root.is_empty(), open, also)
     } else { "" }
-    let cmd = turn(t, settings, place, open)
+    let cmd = turn(t, settings, place, open, also)
     if t.agent == 1 || t.agent == 2 {
         let problem = guard_problem()
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }
@@ -235,7 +258,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
     let bare = t.agent != 1 && t.agent != 2
-    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), limit) } else {
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), limit, also) } else {
         std.sys.in_dir(mut cmd, place)
         supervise(cmd, dir, t.agent, limit)
     }
@@ -245,7 +268,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.status = "Session changed"
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() { checkpoint(mut reply, cwd, root, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if !root.is_empty() { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }

@@ -1,0 +1,133 @@
+namespace threadlane
+
+// A project can cover more repositories than its own folder. The person links them, and every task then works in
+// a copy of each, on a branch with the same name. Only runs on this computer have them, because the folders are here.
+const OTHERS_MOST: u64 = 8
+
+@derive(std.Json) struct Beside {
+    // Short and unique in its project. Changes and GitHub requests name the repository with it.
+    name: str
+    dir: str
+    @std.Json(omit_empty) base: str = ""
+}
+
+/// One repository of a task: its checkout and the task's copy of it. The task's own folder has no name.
+struct Part { name: str = "", cwd: str, path: str }
+
+fn only(cwd: str, path: str) -> Vec<Part> { [Part { cwd: cwd.clone(), path: path.clone() }] }
+
+/// The repositories linked to a project, with the branch that work in each starts from.
+fn besides(s: State, p: Project) -> Vec<Beside> {
+    let out: Vec<Beside> = []
+    for dir in p.others {
+        let short = ""
+        for c in (std.path.file_name(dir) ?? "").split("") { if short.len() < 40 && !c.is_empty() { short.push(if valid_label(c) { c.clone() } else { "-" }) } }
+        if !valid_label(short) || short.starts_with("-") { short = "repo$short" }
+        let name = short.clone()
+        for n in 2..OTHERS_MOST + 2 { if out.any(|b| b.name == name) { name = "$short-$n" } }
+        let base = ""
+        for x in s.projects { if x.directory == dir && x.gone_as == 0 { base = x.base.clone() } }
+        out.push(Beside { name, dir: dir.clone(), base })
+    }
+    move out
+}
+
+/// Where the copies of a linked repository are, as the `home` that tree_path() and prepare() take.
+fn annex(home: str, b: Beside) -> str { "$home/.threadlane-worktrees/.also/${b.name}-${std.hash.wyhash(std.bytes.of_str(b.dir).view_of(), 0) % 1000000}" }
+
+/// The task's copies that exist.
+fn parts_of(home: str, t: Ticket, cwd: str, path: str) -> Vec<Part> needs { std.sys.Fs } {
+    let out = only(cwd, path)
+    if t.tree.is_empty() { return move out }
+    for b in t.also {
+        let at = tree_path(annex(home, b), t.tree)
+        if std.sys.Fs.exists("$at/.git") ?? false { out.push(Part { name: b.name.clone(), cwd: b.dir.clone(), path: at }) }
+    }
+    move out
+}
+
+/// What the agent hears about the other repositories. `edit` says whether it has copies to work in.
+fn beside_words(parts: Vec<Part>, edit: bool) -> str {
+    let rows: Vec<str> = []
+    for p in parts { if !p.name.is_empty() { rows.push("- ${p.name}: ${if edit { p.path.clone() } else { p.cwd.clone() }}") } }
+    if rows.is_empty() { return "" }
+    "\n\n---\nThis project covers more repositories than this folder. ${if edit { "Each path below is this task's own copy, on a branch of its own. Change them if the work needs it" } else { "You can read them at these paths, and every task gets a copy of each to change" }}:\n${std.text.join(rows, "\n")}\nA pull_request request opens one pull request for each repository that changed. Any other GitHub request is about this folder's repository, unless you add \"repo\" with a name from this list to it."
+}
+
+/// Link a folder to a project. Returns why not, or empty.
+fn link_folder(mut db: bsqlite.Database, p: Project, folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bsqlite.Error } {
+    if p.others.len() >= OTHERS_MOST { return "A project can have $OTHERS_MOST other repositories." }
+    let top = git(folder, ["rev-parse", "--show-toplevel"])
+    if top.status != "Done" { return "$folder is not a Git repository." }
+    if top.output != real_path(folder) { return "Link the whole repository, which is ${top.output}." }
+    if "${real_path(std.os.env("HOME") ?? "/")}/".starts_with("${top.output}/") { return "$folder holds your home folder, so agents cannot have it." }
+    if git(top.output, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != "Done" { return "$folder has no commit yet." }
+    let where = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+    let own = git(top.output, where.to_vec()).output
+    for dir in [p.directory.clone()] { if git(dir, where.to_vec()).output == own { return "This project already works in that repository." } }
+    for dir in p.others { if git(dir, where.to_vec()).output == own { return "That repository is linked already." } }
+    let others = p.others.clone()
+    others.push(top.output.clone())
+    let _ = run_sql(mut db, "UPDATE projects SET others = ? WHERE id = ?", [txt(std.json.encode(others)), num(p.id)])?
+    ""
+}
+
+fn unlink_folder(mut db: bsqlite.Database, s: State, p: Project, name: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let left: Vec<str> = []
+    for b in besides(s, p) { if b.name != name && b.dir != name { left.push(b.dir.clone()) } }
+    if left.len() == p.others.len() { return "This project has no other repository $name." }
+    let _ = run_sql(mut db, "UPDATE projects SET others = ? WHERE id = ?", [txt(std.json.encode(left)), num(p.id)])?
+    ""
+}
+
+/// The copies that a task has in linked repositories, also in those that are no longer linked.
+fn annexed(home: str, tree: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all = "$home/.threadlane-worktrees/.also"
+    let found = std.sys.Fs.list(all) ?? return move out
+    for entry in found {
+        let path = tree_path("$all/${entry.name}", tree)
+        if std.sys.Fs.exists("$path/.git") ?? false { out.push(path) }
+    }
+    move out
+}
+
+test "a task works in every linked repository, and its changes are one review" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-beside-")?
+        defer tmp.close_quiet()
+        let home = real_path(tmp.path())
+        for name in ["web", "api", "x/api"] {
+            std.sys.Fs.make_dir_all("$home/$name")?
+            for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec()] { assert git("$home/$name", args).status == "Done" }
+        }
+        std.sys.Fs.make_dir_all("$home/board")?
+        std.sys.Fs.make_dir_all("$home/api/part")?
+        let db = open_store("$home/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$home/web")?
+        let s = State { projects: [], home: "$home/board" }
+        for folder in ["api", "x/api"] {
+            let _ = load_rules(mut db, mut s)?
+            let _ = sync(mut db, mut s)?
+            assert link_folder(mut db, s.projects[0], "$home/$folder")?.is_empty()
+        }
+        let _ = load_rules(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert link_folder(mut db, p, "$home/web")?.contains("already") && link_folder(mut db, p, "$home/api")?.contains("already") && link_folder(mut db, p, "$home/api/part")?.contains("whole") && link_folder(mut db, p, home)?.contains("not a Git")
+        let also = besides(s, p)
+        assert also.len() == 2 && also[0].name == "api" && also[1].name == "api-2"
+        let t = Ticket { node: "Local", agent: 0, prompt: "go", tree: "T-1-a", also: also.clone() }
+        let own = prepare(home, "$home/web", t.tree, [], "").output
+        for b in also { assert prepare(annex(home, b), b.dir, t.tree, [], b.base).status == "Done" }
+        let parts = parts_of(home, t, "$home/web", own)
+        assert parts.len() == 3 && beside_words(parts, true).contains("- api-2: ${parts[2].path}") && beside_words(only("a", "b"), true).is_empty()
+        assert changes_of(parts).is_empty() && save_projects("${parts[0].path}/a.txt", "one\n") && save_projects("${parts[2].path}/b.txt", "two\n")
+        let r = Reply { status: "Done", output: "" }
+        checkpoint(mut r, parts, "Add both")
+        let d = read_diff(r.changes)
+        assert d.files.len() == 2 && d.files[0].path == "a.txt" && d.files[1].path == "api-2/b.txt" && left_out(r.changes).is_empty()
+        assert changed_parts(parts).len() == 2 && annexed(home, t.tree).len() == 2
+        assert unlink_folder(mut db, s, p, "api")?.is_empty() && !unlink_folder(mut db, s, p, "nope")?.is_empty()
+    }
+}
