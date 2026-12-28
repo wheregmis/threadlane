@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), BaseText(str), SaveBase }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), MentionStep(i64), MentionPick(str, ui.Id), MentionShut, BaseText(str), SaveBase }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -34,7 +34,8 @@ struct State {
     save_error: bool = false
     project: u64 = 0
     page: u64 = 2
-    list: bool = false
+    // How the Tasks page shows them: as a board, a list or a graph.
+    layout: u64 = 0
     creating: bool = false
     workspace: str = "."
     desktop: bool = false
@@ -61,6 +62,7 @@ struct State {
     picks: Vec<str> = ["", "", "", ""]
     menu: Menu = Menu {}
     review: Review = Review {}
+    mention: Mention = Mention {}
     settings: Settings = Settings {}
     // Whether the window is light now, which follows the system when the person chose that.
     light: bool = false
@@ -119,9 +121,19 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette => {}
         _ => s.menu = Menu {}
     }
+    match msg {
+        .Tick | .MentionStep(_) | .MentionPick(_, _) => {}
+        _ => s.mention = Mention {}
+    }
     match move msg {
+        .MentionStep(by) => step_mention(mut s, by)
+        .MentionPick(value, field) => { pick_mention(mut s, value); cmds.focus(field) }
+        .MentionShut => {}
         .Target(n) => s.target = n
-        .Follow(value) => s.follow = move value
+        .Follow(value) => {
+            s.mention = seek_mention(REPLY_BOX, s.follow, value)
+            s.follow = move value
+        }
         .Tick => settle_ask(mut s)
         .Scan | .Auto | .Run | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep | .Look(_) | .SaveBase => {}
         .BaseText(value) => { s.notice = ""; s.base_text = move value }
@@ -186,7 +198,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Go(page) => navigate(mut s, page)
         .Pick(index) => select_project(mut s, index)
-        .List => s.list = !s.list
+        .Layout(n) => s.layout = n
         .AddFolder => {
             navigate(mut s, 2)
             s.adding = true
@@ -203,12 +215,17 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.notice = ""
             s.follow = ""
             s.creating = !s.creating
-            if s.creating { cmds.focus(ui.key("window").child("middle").child("project").child("composer").child("task-entry")) }
+            if s.creating { cmds.focus(ui.key("window").child("middle").child("project").child("composer").child("task-entry").child("text")) }
         }
         .Edit(value) => {
             s.notice = ""
-            if s.creating { s.projects[i].task_draft = move value }
-            else { s.projects[i].draft = move value }
+            if s.creating {
+                s.mention = seek_mention(TASK_BOX, s.projects[i].task_draft, value)
+                s.projects[i].task_draft = move value
+            } else {
+                s.mention = seek_mention(CHAT_BOX, s.projects[i].draft, value)
+                s.projects[i].draft = move value
+            }
         }
     }
 }

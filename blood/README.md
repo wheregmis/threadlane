@@ -51,6 +51,21 @@ version 2, installed as `opencode2`.
 While an agent works, its task shows its latest messages and steps. The final
 answer replaces them. `threadlane show T-1` prints the same.
 
+## Find your way around the app
+
+**Home** lists what needs you, what is running and what finished, in every
+project. **⌘K** searches tasks, projects and commands. **Settings** (⌘,) holds
+the light and dark theme, starting at login, updates and all shortcuts.
+
+- In Inbox, one question is open at a time. ⌘↩ approves it, ⌘⌫ declines it, the
+  number keys pick an answer, and ↑ and ↓ move to another question.
+- **Review** on a run shows every changed file. Click a line to quote it in your
+  reply, shift-click to quote up to another line, or click a `@@` line to quote
+  that whole part.
+- The Tasks page has a board, a list and a graph of which task waits for which.
+- Type `@` in a chat, a new task or a reply to name another task. In a chat or a
+  new task it can also pick the agent.
+
 ## The Mac app and notifications
 
 `scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.

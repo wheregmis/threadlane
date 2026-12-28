@@ -262,6 +262,14 @@ test "keys open the palette, run its rows and answer only the question on screen
         assert s.menu.kind == 0 && s.project == 1 && s.task == .Some(1) && s.selected == "Add logout"
         press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
         assert s.task is .None
+        // A picked mention leaves the caret behind it, so typing goes on.
+        press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 110 }, mods: CMD })
+        press_on(mut s, mut scene, mut sh, .Commit { text: "Like @lo" })
+        press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+        press_on(mut s, mut scene, mut sh, .Commit { text: "but faster" })
+        assert s.projects[1].task_draft == "Like T-3 but faster"
+        s.projects[1].task_draft = ""
+        press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
         // A new task can be typed right after its shortcut.
         press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 110 }, mods: CMD })
         press_on(mut s, mut scene, mut sh, .Commit { text: "Ship it" })

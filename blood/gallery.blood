@@ -98,7 +98,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         }
         let s = sample()
         shot(mut s, dir, "small", 860.0, 560.0)
-        on(mut s, .List, mut cmds)
+        on(mut s, .Layout(1), mut cmds)
         shot(mut s, dir, "list", 1240.0, 760.0)
         for k in [0u64, 1, 2, 3] {
             on(mut s, .Task(k), mut cmds)
@@ -119,6 +119,20 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "copies", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
         shot(mut s, dir, "new-task", 860.0, 560.0)
+        let at = sample()
+        at.team = [Member { name: "Reviewer", agent: "Claude" }]
+        navigate(mut at, 1)
+        on(mut at, .Edit("Compare with @"), mut cmds)
+        shot(mut at, dir, "mention", 1240.0, 760.0)
+        on(mut at, .Task(0), mut cmds)
+        on(mut at, .Follow("Do it like @re"), mut cmds)
+        shot(mut at, dir, "mention-small", 860.0, 560.0)
+        let plan = sample()
+        plan.projects[0].after = [[], [1, 3], [], [1], [2, 4], [2], []]
+        navigate(mut plan, 2)
+        on(mut plan, .Layout(2), mut cmds)
+        shot(mut plan, dir, "graph", 1240.0, 760.0)
+        shot(mut plan, dir, "graph-small", 860.0, 560.0)
         let keys = sample()
         navigate(mut keys, SETTINGS)
         shot(mut keys, dir, "settings", 1240.0, 760.0)
