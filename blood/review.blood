@@ -1,0 +1,310 @@
+namespace threadlane
+
+/// The changes of one run, opened for reading. `marked` holds the rows quoted in the next reply.
+struct Review { open: bool = false, run: u64 = 0, file: u64 = 0, marked: Vec<u64> = [], anchor: u64 = 0 }
+
+@derive(Copy, Eq) enum Side { Same, Added, Removed, Hunk, Note }
+/// One line of a diff. `no` is its line number in the new file, or in the old one when it was removed.
+priv struct Row { side: Side, text: str, no: u64 = 0 }
+/// One changed file and its rows, from `first` up to `end`.
+priv struct Changed { path: str, added: u64 = 0, removed: u64 = 0, first: u64, end: u64 }
+priv struct Diff { files: Vec<Changed> = [], rows: Vec<Row> = [] }
+
+const FILE_ROWS: u64 = 1500
+
+/// Reads `git diff` output. The summary that git prints first is left out.
+fn read_diff(text: str) -> Diff {
+    let d = Diff {}
+    // How many lines of the current hunk are still to come. A removed "-- x" looks like a header otherwise.
+    let old_left = 0u64
+    let new_left = 0u64
+    let old_no = 0u64
+    let new_no = 0u64
+    for line in std.text.lines(text) {
+        let first = if line.is_empty() { 32u8 } else { line.byte(0) }
+        let inside = (old_left > 0 || new_left > 0) && (first == 32 || first == 43 || first == 45 || first == 92)
+        if !inside && line.starts_with("diff --git ") {
+            let at = line.rfind(" b/") ?? line.len()
+            d.files.push(Changed { path: if at + 3 < line.len() { line[at + 3..line.len()].clone() } else { line.clone() }, first: d.rows.len(), end: d.rows.len() })
+            old_left = 0
+            new_left = 0
+            continue
+        }
+        if d.files.is_empty() { continue }
+        let f = d.files.len() - 1
+        if inside {
+            let words = if line.is_empty() { "" } else { line[line.floor_char_boundary(1)..line.len()].clone() }
+            if line.starts_with("+") {
+                d.rows.push(Row { side: .Added, text: words, no: new_no })
+                d.files[f].added += 1
+                new_no += 1
+                if new_left > 0 { new_left -= 1 }
+            } else if line.starts_with("-") {
+                d.rows.push(Row { side: .Removed, text: words, no: old_no })
+                d.files[f].removed += 1
+                old_no += 1
+                if old_left > 0 { old_left -= 1 }
+            } else if line.starts_with("\\") { d.rows.push(Row { side: .Note, text: words.trim() }) }
+            else {
+                d.rows.push(Row { side: .Same, text: words, no: new_no })
+                old_no += 1
+                new_no += 1
+                if old_left > 0 { old_left -= 1 }
+                if new_left > 0 { new_left -= 1 }
+            }
+        } else if line.starts_with("@@ ") {
+            let parts = std.text.split(line, " ")
+            if parts.len() < 3 { continue }
+            let (a, b) = span_of(parts[1])
+            let (c, e) = span_of(parts[2])
+            old_no = a
+            old_left = b
+            new_no = c
+            new_left = e
+            d.rows.push(Row { side: .Hunk, text: line.clone() })
+        } else if line.starts_with("new file") { d.rows.push(Row { side: .Note, text: "New file" }) }
+        else if line.starts_with("deleted file") { d.rows.push(Row { side: .Note, text: "Deleted file" }) }
+        else if line.starts_with("rename from ") { d.rows.push(Row { side: .Note, text: "Renamed from ${line[12..line.len()]}" }) }
+        else if line.starts_with("Binary files") { d.rows.push(Row { side: .Note, text: "Binary file, not shown" }) }
+        else if line.starts_with("\\") { d.rows.push(Row { side: .Note, text: "No newline at the end of the file" }) }
+        d.files[f].end = d.rows.len()
+    }
+    move d
+}
+
+/// "-12,3" is (12, 3), and "+12" is (12, 1).
+priv fn span_of(part: str) -> (u64, u64) {
+    let digits = if part.is_empty() { "" } else { part[1..part.len()].clone() }
+    let pair = std.text.split(digits, ",")
+    (std.text.parse_u64(pair[0]) ?? 0, if pair.len() > 1 { std.text.parse_u64(pair[1]) ?? 0 } else { 1 })
+}
+
+fn open_review(mut s: State, run: u64, file: u64) {
+    if s.review.run != run { s.review = Review { run } }
+    s.review.open = true
+    s.review.file = file
+}
+
+/// Marks one row, or every row since the last marked one. A hunk's header marks the hunk.
+fn mark_row(mut s: State, row: u64, extend: bool) {
+    if s.review.run >= s.projects[s.project].runs.len() { return }
+    let d = read_diff(s.projects[s.project].runs[s.review.run].changes)
+    if row >= d.rows.len() { return }
+    let from = row
+    let to = row + 1
+    if d.rows[row].side == .Hunk {
+        from = row + 1
+        while to < d.rows.len() && d.rows[to].side != .Hunk && !d.files.any(|f| f.first == to) { to += 1 }
+    } else if extend {
+        if s.review.anchor < row { from = s.review.anchor } else { to = s.review.anchor + 1 }
+    }
+    let on = extend || !s.review.marked.contains(from)
+    let kept: Vec<u64> = []
+    for m in s.review.marked { if m < from || m >= to { kept.push(m) } }
+    if on { for n in from..to { if n < d.rows.len() && d.rows[n].side != .Hunk && d.rows[n].side != .Note { kept.push(n) } } }
+    kept.sort()
+    s.review.marked = move kept
+    s.review.anchor = row
+}
+
+/// The marked rows as text that goes in front of the reply, with the file and lines each came from.
+fn quotes(s: State) -> str {
+    if s.review.marked.is_empty() || s.review.run >= s.projects[s.project].runs.len() { return "" }
+    let d = read_diff(s.projects[s.project].runs[s.review.run].changes)
+    let out = ""
+    for f in d.files {
+        let last: Option<u64> = .None
+        for n in f.first..f.end {
+            if !s.review.marked.contains(n) { continue }
+            let r = d.rows[n]
+            // Rows that touch make one quote.
+            if last != .Some(n - 1) || n == 0 {
+                let gone = if r.side == .Removed { " (removed)" } else { "" }
+                out = "$out${if out.is_empty() { "" } else { "\n" }}${f.path}, line ${r.no}$gone:\n"
+            }
+            out = "$out> ${match r.side { .Added => "+", .Removed => "-", _ => " " }}${r.text}\n"
+            last = .Some(n)
+        }
+    }
+    if out.is_empty() { "" } else { "$out\n" }
+}
+
+priv fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
+    let plus = face(mut v, 12.0, ui.FACE_MEDIUM, GREEN)
+    let minus = face(mut v, 12.0, ui.FACE_MEDIUM, RED)
+    if added > 0 || removed == 0 { v.text("added", "+$added", plus) }
+    if removed > 0 { v.text("removed", "−$removed", minus) }
+}
+
+/// A run's changed files, each one a way into the review.
+fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
+    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), j * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
+    v.col_rev("changes", themed(v, rev), ui.Box {}) { mut v =>
+        let d = read_diff(run.changes)
+        let added = 0u64
+        let removed = 0u64
+        for f in d.files { added += f.added; removed += f.removed }
+        let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 8.0, clip_children: true })
+        v.col("well", ui.Box { style: well }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+                icon(mut v, "icon", "arrow.triangle.branch", 12.0, MUTED)
+                let name = face(mut v, 12.0, ui.FACE_MONO, INK)
+                if !narrow(mut v) { v.text("branch", short_label(branch(run.tree), 40), name) }
+                counts(mut v, added, removed)
+                push(mut v)
+                if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
+                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else { "Open draft pull request" }, .Secondary, .Publish(j)) }
+            }
+            for n in 0..d.files.len() {
+                rule(mut v, "rule$n")
+                if n == 8 {
+                    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(12.0, 7.0) })
+                    v.text("more", "${d.files.len() - 8} more in the review", quiet)
+                    break
+                }
+                file_row(mut v, "file$n", d.files[n], false, .Review(j, n))
+            }
+        }
+    }
+}
+
+priv fn file_row(mut v: ui.View<Msg>, key: str, f: Changed, here: bool, move msg: Msg) {
+    let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), pad: ui.Insets.xy(12.0, 0.0) }
+    press(mut v, key, "${f.path}, ${f.added} added, ${f.removed} removed", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
+        let ink = face(mut v, 12.0, ui.FACE_MONO, if here { INK } else { CODE_INK })
+        v.text("path", tail_label(f.path, if here || key.starts_with("pick") { 22 } else { 58 }), ink)
+        push(mut v)
+        counts(mut v, f.added, f.removed)
+    }
+}
+
+/// Keeps the end of a path, where the file name is.
+fn tail_label(path: str, limit: u64) -> str {
+    if path.len() <= limit { return path.clone() }
+    "…${path[path.floor_char_boundary(path.len() - limit)..path.len()]}"
+}
+
+/// Every changed file on the left and one of them on the right.
+fn review_pane(s: State, mut v: ui.View<Msg>) {
+    let run = s.projects[s.project].runs[s.review.run]
+    let d = read_diff(run.changes)
+    if d.files.is_empty() { return }
+    let at = if s.review.file < d.files.len() { s.review.file } else { 0 }
+    let f = d.files[at]
+    let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, clip_children: true })
+    v.row("review", ui.Box { h: .Fill, style: well }) { mut v =>
+        let side = v.style(ui.Style { bg: .Some(rgb(v, CARD)) })
+        v.col("files", ui.Box { w: .Fixed(250.0), h: .Fill, style: side }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+                let name = strong(mut v)
+                v.text("count", if d.files.len() == 1 { "1 changed file" } else { "${d.files.len()} changed files" }, name)
+            }
+            rule(mut v, "rule")
+            v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                for n in 0..d.files.len() { file_row(mut v, "pick$n", d.files[n], n == at, .Review(s.review.run, n)) }
+            }
+        }
+        let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+        v.col("file", ui.Box { h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 14.0, right: 6.0 } }) { mut v =>
+                let name = face(mut v, 12.0, ui.FACE_MONO, INK)
+                v.text("path", tail_label(f.path, if v.width() > 810.0 { ((v.width() - 745.0) / 7.3).to_u64() } else { 9 }), name)
+                counts(mut v, f.added, f.removed)
+                push(mut v)
+                if d.files.len() > 1 {
+                    ui.kit.icon_button(mut v, "prev", "Previous file", "chevron.up", .Sm, .Ghost, theme(v), .Review(s.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
+                    ui.kit.icon_button(mut v, "next", "Next file", "chevron.down", .Sm, .Ghost, theme(v), .Review(s.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
+                }
+                button(mut v, "close", "", "Close", .Quiet, .CloseReview)
+            }
+            rule(mut v, "rule")
+            // A new key for each file starts it at the top.
+            v.scroll("rows$at", ui.Box { h: .Fill, w: .Fill }) { mut v => file_rows(s, d, f, mut v) }
+        }
+    }
+}
+
+priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
+    // The rows are many and rarely change, so they are built again only when one is marked.
+    let seen = std.json.encode(s.review.marked)
+    let rev = std.hash.wyhash(std.bytes.of_str(seen).view_of(), std.hash.wyhash(std.bytes.of_str(s.projects[s.project].runs[s.review.run].changes).view_of(), f.first * 65536 + v.width().to_u64()))
+    v.col_rev("all", themed(v, rev), ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        let end = if f.end - f.first > FILE_ROWS { f.first + FILE_ROWS } else { f.end }
+        for n in f.first..end { diff_row(mut v, n, d.rows[n], s.review.marked.contains(n)) }
+        if end < f.end {
+            let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(14.0, 8.0) })
+            para(mut v, "more", "${f.end - end} more lines. Open the file in the task's copy to read them.", quiet)
+        }
+    }
+}
+
+priv fn diff_row(mut v: ui.View<Msg>, n: u64, r: Row, marked: bool) {
+    let (ink, fill) = match r.side {
+        .Added => (ADDED, wash(v, BG, GREEN, 0.12))
+        .Removed => (GONE, wash(v, BG, RED, 0.12))
+        .Hunk => (FAINT, rgb(v, CARD))
+        .Note => (MUTED, ui.Color.clear())
+        .Same => (MUTED, ui.Color.clear())
+    }
+    let edge = ui.Insets.xy(0.0, 1.0)
+    let st = v.style(ui.Style { bg: .Some(if marked { wash(v, BG, BLUE, 0.30) } else { fill }), hover_bg: .Some(if marked { wash(v, BG, BLUE, 0.36) } else { wash(v, BG, BLUE, 0.16) }), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+    if r.side == .Note {
+        v.row("row$n", ui.Box { style: v.style(ui.Style { pad: edge }) }) { mut v => diff_line(mut v, r, marked, ink) }
+        return
+    }
+    v.stack("row$n", ui.Box {}) { mut v =>
+        let said = match r.side { .Added => "Added: ${r.text}", .Removed => "Removed: ${r.text}", .Hunk => "Whole part ${r.text}", _ => "Line: ${r.text}" }
+        v.button_box("action", said, .Fill, .Fill, st, .Mark(n, false))
+        v.describe(if marked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        // VoiceOver presses the button. The mouse comes through here, because only this knows about Shift.
+        v.on_input { move e => match e.kind { .Down { button, clicks: _ } => if button is .Left { .Send(.Mark(n, e.mods.shift)) } else { .Pass }, _ => .Pass } }
+        v.row("face", ui.Box { style: v.style(ui.Style { pad: edge }) }) { mut v =>
+            v.decorative()
+            diff_line(mut v, r, marked, ink)
+        }
+    }
+}
+
+priv fn diff_line(mut v: ui.View<Msg>, r: Row, marked: bool, ink: u32) {
+    let quiet = v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, align: .Right }, color: .Some(rgb(v, if marked { INK } else { DIM })) })
+    v.text_box("no", if r.no == 0 { " " } else { "${r.no}" }, .Fixed(44.0), .Hug, quiet)
+    let mono = face(mut v, 12.0, ui.FACE_MONO, ink)
+    v.text_box("sign", match r.side { .Added => "+", .Removed => "−", _ => " " }, .Fixed(22.0), .Hug, v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, align: .Center }, color: .Some(rgb(v, ink)) }))
+    para(mut v, "text", if r.text.is_empty() { " " } else { r.text.replace("\t", "    ") }, mono)
+}
+
+/// What the next reply quotes, with a way to drop it.
+fn quoted_chip(s: State, mut v: ui.View<Msg>) {
+    if s.review.marked.is_empty() && !s.review.open { return }
+    v.row("quoted", ui.Box { align: .Center, gap: 8.0, h: .Fixed(28.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        icon(mut v, "icon", "text.quote", 12.0, BLUE)
+        let words = muted(mut v)
+        if s.review.marked.is_empty() { v.text("hint", "Click a line to quote it, Shift-click for several, or a grey header for its whole part.", words); return }
+        v.text("words", if s.review.marked.len() == 1 { "1 line quoted in your reply" } else { "${s.review.marked.len()} lines quoted in your reply" }, words)
+        button(mut v, "clear", "", "Clear", .Quiet, .Unmark)
+    }
+}
+
+test "a diff is read by file with line numbers, and marked lines are quoted with their place" {
+    let text = " a.sql | 4 ++--\n 2 files changed\ndiff --git a/a.sql b/a.sql\nindex 1..2 100644\n--- a/a.sql\n+++ b/a.sql\n@@ -10,3 +10,3 @@ create\n one\n--- old note\n+++ new note\n two\ndiff --git a/b b.txt b/b b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b b.txt\n@@ -0,0 +1 @@\n+hi\n\\ No newline at end of file\ndiff --git a/x.png b/x.png\nBinary files a/x.png and b/x.png differ"
+    let d = read_diff(text)
+    assert d.files.len() == 3 && d.files[0].path == "a.sql" && d.files[1].path == "b b.txt" && d.files[2].path == "x.png"
+    // Lines that look like headers inside a hunk are changes.
+    assert d.files[0].added == 1 && d.files[0].removed == 1 && d.rows[2].text == "-- old note" && d.rows[2].no == 11 && d.rows[4].no == 12
+    let s = State {}
+    s.projects[0].runs.push(Run { task: 0, agent: "Claude", status: "Done", changes: text })
+    open_review(mut s, 0, 0)
+    assert quotes(s).is_empty()
+    mark_row(mut s, 2, false)
+    mark_row(mut s, 3, true)
+    assert quotes(s) == "a.sql, line 11 (removed):\n> --- old note\n> +++ new note\n\n"
+    mark_row(mut s, 2, false)
+    assert s.review.marked == [3]
+    // The hunk's header marks all of it and stops before the next file.
+    mark_row(mut s, 0, false)
+    assert s.review.marked == [1, 2, 3, 4]
+    mark_row(mut s, 0, false)
+    assert s.review.marked.is_empty()
+    assert tail_label("src/audit/export.ts", 9) == "…export.ts"
+}

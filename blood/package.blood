@@ -4,6 +4,7 @@ Package {
     entry: "threadlane.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "md", source: .Blood }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }

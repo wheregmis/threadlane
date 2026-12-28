@@ -1,0 +1,171 @@
+namespace threadlane
+
+const PALETTE: u8 = 3
+const PAGE_ICONS: [str; 11] = ["tray", "bubble.left", "checklist", "clock.arrow.circlepath", "desktopcomputer", "clock", "person.2", "checkmark.shield", "note.text", "house", "gearshape"]
+const SETTINGS: u64 = 10
+// The pages that belong to no project, in the order of their shortcuts.
+const PLACES: [u64; 5] = [9, 0, 6, 4, SETTINGS]
+const CMD: ui.Mods = ui.Mods { cmd: true }
+
+/// Something the palette can do. `keys` shows its shortcut.
+priv struct Act { symbol: str, label: str, detail: str = "", keys: str = "", msg: Msg }
+
+/// Everything the palette offers for what is typed, best places first. Each typed word must appear somewhere in the row.
+priv fn acts(s: State) -> Vec<Act> {
+    let all: Vec<Act> = []
+    let i = s.project
+    let here = project_name(s.projects[i])
+    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.page == 2 && !s.creating && !s.adding {
+        let last = last_run(s.projects[i], k)
+        if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(j) }) } }
+        else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
+        if last is .Some(j) && !s.projects[i].runs[j].changes.is_empty() { all.push(Act { symbol: "doc.text", label: "Review changes", detail: tag(s.projects[i], k), msg: .Review(j, 0) }) }
+    }
+    if !s.creating { all.push(Act { symbol: "plus", label: "New task", detail: here.clone(), keys: "⌘N", msg: .NewTask }) }
+    for n in 0..PLACES.len() {
+        let page = PLACES[n]
+        all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: if page == 0 && waiting(s) > 0 { "${waiting(s)} waiting" } else { "" }, keys: if page == SETTINGS { "⌘," } else { "⌘${n + 1}" }, msg: .Go(page) })
+    }
+    for page in [2u64, 1, 5, 8, 3, 7] { all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: here.clone(), msg: .Go(page) }) }
+    for n in 0..s.projects.len() { if n != i { all.push(Act { symbol: "folder", label: project_name(s.projects[n]), detail: "Project", msg: .Pick(n) }) } }
+    all.push(Act { symbol: "folder.badge.plus", label: "Open a project folder", keys: "⌘O", msg: .AddFolder })
+    // The newest tasks come first, this project's before the others'.
+    for turn in 0..s.projects.len() {
+        let n = if turn == 0 { i } else if turn <= i { turn - 1 } else { turn }
+        let p = s.projects[n]
+        for m in 0..p.tasks.len() {
+            let k = p.tasks.len() - 1 - m
+            if away(p, k) > 0 { continue }
+            all.push(Act { symbol: "checklist", label: headline(p.tasks[k], 90), detail: "${project_name(p)} · ${tag(p, k)} · ${state(p, k)}", msg: .Open(n, k) })
+        }
+    }
+    let words = std.text.split(s.menu.text.trim().lower(), " ")
+    let out: Vec<Act> = []
+    for a in all {
+        let row = "${a.label} ${a.detail}".lower()
+        if words.all(|w| row.contains(w)) { out.push(a.clone()) }
+        // shortcut: 200 rows, type more to narrow a longer list.
+        if out.len() == 200 { break }
+    }
+    move out
+}
+
+/// Whether a page shows every project rather than the chosen one.
+fn shared_page(page: u64) -> bool { for p in PLACES { if p == page { return true } }; false }
+
+/// How many rows the open list has.
+fn menu_rows(s: State) -> u64 { if s.menu.kind == PALETTE { acts(s).len() } else { offered(s).len() } }
+
+/// Shortcuts that work on every page. A field being typed in keeps its own keys.
+fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 107 }, CMD, .Palette)
+    v.key(.Char { ch: 110 }, CMD, .NewTask)
+    v.key(.Char { ch: 111 }, CMD, .AddFolder)
+    for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == SETTINGS { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
+    if s.menu.kind != 0 { return }
+    if s.review.open { v.key(.Escape, ui.Mods {}, .CloseReview) }
+    else if s.creating || s.adding { v.key(.Escape, ui.Mods {}, .Go(s.page)) }
+    // Leaving a task drops the reply being written, so Escape does not do that.
+    else if s.page == 2 && s.task.is_some() && s.rewrite.is_empty() && s.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(2)) }
+}
+
+fn palette(s: State, mut v: ui.View<Msg>) {
+    if s.menu.kind != PALETTE { return }
+    let (w, h) = (v.width(), v.height())
+    let rows = acts(s)
+    let seen = room(rows.len(), h)
+    let top = scrolled(s, rows.len(), h)
+    // Covering the window keeps the keyboard and the mouse in here.
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.45)) })
+    v.stack("palette", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
+        v.col("back", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, pad: ui.Insets { top: h * 0.14 }, style: back }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 12.0, pad: ui.Insets.all(6.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+            v.col("find", ui.Box { w: .Fixed(600.0), style: st }) { mut v =>
+                entry(mut v, "search", "Search tasks, projects and commands", s.menu.text) { move text => .MenuText(move text) }
+                v.on_key(.Down, ui.Mods {}, .MenuStep(1, h))
+                v.on_key(.Up, ui.Mods {}, .MenuStep(-1, h))
+                v.on_key(.Escape, ui.Mods {}, .MenuShut)
+                if s.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, rows[s.menu.at].msg.clone()) }
+                rule(mut v, "rule")
+                v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
+                if rows.is_empty() {
+                    let quiet = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(10.0, 7.0) })
+                    v.text("none", "Nothing matches.", quiet)
+                    return
+                }
+                let first = (top / ROW).to_u64()
+                let last = first + (seen / ROW).to_u64() + 2
+                let end = if last > rows.len() { rows.len() } else { last }
+                v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
+                    for n in first..end { act_row(mut v, "row$n", rows[n], n == s.menu.at) }
+                }
+                v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
+            }
+            // A click on the panel stays in it.
+            v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Take, _ => .Pass } }
+        }
+        v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(.MenuShut), _ => .Pass } }
+    }
+}
+
+priv fn act_row(mut v: ui.View<Msg>, key: str, a: Act, lit: bool) {
+    let st = ui.Style { bg: .Some(if lit { rgb(v, EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, EDGE)), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    press(mut v, key, "${a.label}, ${a.detail}", if lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 10.0 }, st, a.msg.clone()) { mut v =>
+        icon(mut v, "icon", a.symbol, 12.0, MUTED)
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+        let quiet = meta(mut v)
+        v.text("label", short_label(a.label, 56), ink)
+        push(mut v)
+        v.text("detail", short_label(a.detail, 36), quiet)
+        if !a.keys.is_empty() { v.text("keys", a.keys, quiet) }
+    }
+}
+
+/// Names a question, so that a key never answers another one that took its place.
+fn ask_id(s: State, job: Live) -> str { "${s.projects[job.project].runs[job.index].id}-${job.request}" }
+
+/// The question that is open in Inbox: the chosen one, or the first while that is gone.
+fn open_ask(s: State) -> Option<u64> {
+    let first: Option<u64> = .None
+    for n in 0..s.live.len() {
+        if s.live[n].request.is_empty() { continue }
+        if ask_id(s, s.live[n]) == s.ask { return .Some(n) }
+        if first is .None { first = .Some(n) }
+    }
+    first
+}
+
+/// Opens the next question once the chosen one is answered. Keys answer it only from the following tick,
+/// so one that was meant for the last question does not land on this one.
+fn settle_ask(mut s: State) {
+    let next = if open_ask(s) is .Some(n) { ask_id(s, s.live[n]) } else { "" }
+    s.ask_ready = next == s.ask && !next.is_empty()
+    s.ask = move next
+}
+
+fn step_ask(mut s: State, by: i64) {
+    let .Some(at) = open_ask(s) else { return }
+    let n = at.to_i64() + by
+    while n >= 0 && n.to_u64() < s.live.len() {
+        if !s.live[n.to_u64()].request.is_empty() { s.ask = ask_id(s, s.live[n.to_u64()]); return }
+        n += by
+    }
+}
+
+/// The keys that move between questions and answer the open one.
+fn ask_keys(s: State, mut v: ui.View<Msg>) {
+    let .Some(n) = open_ask(s) else { return }
+    // Someone writing why they decline must not approve by a slip.
+    if s.why_for == s.live[n].request { return }
+    v.key(.Down, ui.Mods {}, .AskStep(1))
+    v.key(.Up, ui.Mods {}, .AskStep(-1))
+    let job = s.live[n]
+    if !s.ask_ready || ask_id(s, job) != s.ask { return }
+    if job.request == ASK_REQUEST {
+        let offered = choices(s.projects[job.project].runs[job.index])
+        for c in 0..offered.len() { if c < 9 { v.key(.Char { ch: 49 + c.to_u32() }, ui.Mods {}, .Reply(job.project, job.index, offered[c].clone())) } }
+        return
+    }
+    v.key(.Enter, CMD, .Answer(job.project, job.index, job.request.clone(), true))
+    v.key(.Backspace, CMD, .Answer(job.project, job.index, job.request.clone(), false))
+}

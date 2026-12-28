@@ -58,12 +58,27 @@ version 2, installed as `opencode2`.
 While an agent works, its task shows its latest messages and steps. The final
 answer replaces them. `threadlane show T-1` prints the same.
 
+## Find your way around the app
+
+**Home** lists what needs you, what is running and what finished, in every
+project. **⌘K** searches tasks, projects and commands. **Settings** (⌘,) holds
+the light and dark theme, starting at login, updates and all shortcuts.
+
+- In Inbox, one question is open at a time. ⌘↩ approves it, ⌘⌫ declines it, the
+  number keys pick an answer, and ↑ and ↓ move to another question.
+- **Review** on a run shows every changed file. Click a line to quote it in your
+  reply, shift-click to quote up to another line, or click a `@@` line to quote
+  that whole part.
+- The Tasks page has a board, a list and a graph of which task waits for which.
+- Type `@` in a chat, a new task or a reply to name another task. In a chat or a
+  new task it can also pick the agent.
+
 ## Install, update and notifications
 
 `scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
 Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
 to the Rust app, and links the terminal command as `threadlane-blood` in
-`~/.local/bin`. **Machines** in the app, or `threadlane update`, looks for a new
+`~/.local/bin`. **Settings** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's signature. `install.sh` only
 compares the download with the checksum in the same GitHub release, because
 systems have no built-in tool for this kind of signature, so use the app or
@@ -439,7 +454,7 @@ on your answers. The desktop and the terminal commands start it when needed. It
 keeps going when the window closes, and there is one per account.
 
 - After a restart, the hub starts when you open Threadlane. To start it at login,
-  so routines continue, turn on **Start at login** on the Machines page, or run
+  so routines continue, turn on **Start at login** in Settings, or run
   `threadlane hub login on`. It remembers the program's location and your current
   PATH, so turn it off and on again after you move either. This works on macOS and on
   Linux with systemd. There, `loginctl enable-linger` makes it start with the computer,
