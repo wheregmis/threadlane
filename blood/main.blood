@@ -79,6 +79,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         shortcuts(s, mut v)
         menu_shade(s, mut v)
         project_dialog(s, mut v)
+        member_dialog(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)

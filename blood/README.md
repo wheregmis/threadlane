@@ -295,7 +295,8 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 
 ## Give agents a role
 
-**Team** holds agents with a role: a name, instructions, a CLI, a model and an effort. Pick one
+**Team** holds agents with a role: a name, instructions, a CLI, a model and an effort.
+**Add agent** and **Edit** open the same dialog, which says what each choice means. Pick an agent
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
@@ -367,7 +368,7 @@ and goal. Each member keeps its own model and approval limit. This explicit
 assignment works in all modes. The results are separate branches.
 
 An agent with a role can be stricter than the project, never looser. In **Team**, choose
-what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
+its **Approval**, or add `--mode ask` or `--mode start` to `threadlane team add`.
 Commands you always allow in a project stay allowed.
 
 To keep an agent out of one project, switch it off under **Approvals**, or with

@@ -87,7 +87,14 @@ fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails
     move found
 }
 
-const MEMBER_LIMITS: [str; 4] = ["Every start", "Claude's tools", "Trust", "Auto"]
+// For each of MODES, its name in the form and what it means for a member.
+const MEMBER_LIMITS: [str; 4] = ["Ask every start", "Ask before tools", "Trust", "Auto"]
+const MEMBER_LIMIT_WORDS: [str; 4] = [
+    "Each run and each message in Chat waits for your yes in Inbox."
+    "Work you ask for starts at once. Claude asks before it uses a tool. A project can be stricter."
+    "Work you ask for starts at once, and Claude uses its tools without asking. A project can be stricter."
+    "Like Trust, and a lead can also give it work without asking, in projects set to delegate."
+]
 
 /// The mode for a run: the project's, or a stricter one of the team member who does it.
 fn mode_for(team: Vec<Member>, p: Project, role: str) -> u64 {
@@ -114,58 +121,15 @@ fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 }
 
 fn team_page(s: State, mut v: ui.View<Msg>) {
-    let form = s.view.member_open
     v.row("part", ui.Box { gap: 2.0 }) { mut v =>
         pill(mut v, "Agents", !s.view.skills_shown, .Skills(false))
         pill(mut v, "Skills", s.view.skills_shown, .Skills(true))
         push(mut v)
-        if !s.view.skills_shown && !form && !s.team.is_empty() { button(mut v, "new", "plus", "Add agent", .Secondary, .EditMember("")) }
+        if !s.view.skills_shown && !s.team.is_empty() { button(mut v, "new", "plus", "Add agent", .Secondary, .EditMember("")) }
     }
     if s.view.skills_shown { skills_page(s, mut v); return }
-    let box = framed(mut v, 12.0)
-    if form { v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
-        entry(mut v, "name", "Name, such as Reviewer", s.view.member.name) { move text => .MemberName(move text) }
-        entry(mut v, "about", "What it does and how. It reads this before each task.", s.view.member.about) { move text => .MemberAbout(move text) }
-        v.on_key(.Enter, ui.Mods {}, .AddMember)
-        rule(mut v, "rule")
-        v.row("foot", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.agent == i, .Agent(i), AGENTS[i]) }
-        }
-        model_menu(s, mut v)
-        v.row("backup", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            let quiet = meta(mut v)
-            v.text_box("label", "At a usage limit", .Fixed(100.0), .Hug, quiet)
-            pill(mut v, "Wait", s.view.member.backup.is_empty(), .MemberBackup(""))
-            for i in 0..AGENTS.len() { if i != s.view.agent { pill(mut v, "Use ${AGENTS[i]}", s.view.member.backup == AGENTS[i], .MemberBackup(AGENTS[i])) } }
-        }
-        v.row("limit", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            let quiet = meta(mut v)
-            v.text_box("label", "Asks before", .Fixed(100.0), .Hug, quiet)
-            for n in 0..MODES.len() { pill(mut v, MEMBER_LIMITS[MODES.len() - 1 - n], s.view.member.mode == MODES.len() - 1 - n, .MemberMode(MODES.len() - 1 - n)) }
-        }
-        v.row("most", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            let quiet = meta(mut v)
-            v.text_box("label", "Runs at once", .Fixed(100.0), .Hug, quiet)
-            for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, s.view.member.most == n, .MemberMost(n)) }
-        }
-        let at = 0u64
-        while at < s.skills.len() {
-            v.row("skills$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                let quiet = meta(mut v)
-                v.text_box("label", if at == 0 { "Skills" } else { " " }, .Fixed(100.0), .Hug, quiet)
-                for n in at..s.skills.len() { if n < at + 4 { pill(mut v, short_label(s.skills[n].name, 24), s.skills[n].everyone || s.view.member.skills.contains(s.skills[n].name), .MemberSkill(s.skills[n].name.clone())) } }
-            }
-            at += 4
-        }
-        v.row("end", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
-            let known = find_member(s.team, s.view.member.name) is .Some(_)
-            button(mut v, "cancel", "", "Cancel", .Quiet, .EditMember(""))
-            button(mut v, "Save", if known { "" } else { "plus" }, if known { "Save" } else { "Add" }, .Primary, .AddMember)
-        }
-    } }
-    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    if !s.view.member_open && !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.team.is_empty() {
-        if form { return }
         nothing(mut v, "person.2", "No team yet", "Give an agent a role once, then pick it for tasks, chat and routines. A lead can hand it work too.") { mut v =>
             button(mut v, "starters", "plus", "Add starter agents", .Secondary, .Starters)
             button(mut v, "new", "", "Add your own", .Quiet, .EditMember(""))
@@ -190,6 +154,116 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+// The height of the part of the form that does not scroll: its title, name, CLI and model.
+const MEMBER_TOP: f32 = 188.0
+
+/// The form for a new agent, or for the one with the name in it, over the Team page.
+fn member_dialog(s: State, mut v: ui.View<Msg>) {
+    if !s.view.member_open || s.view.page != .Team || s.view.skills_shown || s.view.adding || s.view.creating { return }
+    let listing = s.view.menu.kind != 0
+    // An open list closes first, and the dialog stays.
+    sheet(mut v, "member", 620.0, 20.0, if listing { .MenuShut } else { .EditMember("") }) { mut v =>
+        v.stack("form", ui.Box {}) { mut v =>
+            // What comes last is drawn on top, and an open list hangs over the rest of the form.
+            if !listing { member_top(s, mut v) }
+            v.col("rest", ui.Box { pad: ui.Insets { top: MEMBER_TOP } }) { mut v => member_rest(s, mut v) }
+            if listing { member_top(s, mut v) }
+        }
+        if listing { v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(.MenuShut), _ => .Pass } } }
+    }
+}
+
+priv fn known_member(s: State) -> bool { find_member(s.team, s.view.member.name) is .Some(_) }
+
+priv fn member_top(s: State, mut v: ui.View<Msg>) {
+    v.col("top", ui.Box { h: .Fixed(MEMBER_TOP), gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(44.0), align: .Start, gap: 12.0 }) { mut v =>
+            portrait(mut v, "face", s.view.member.name, 38.0)
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("title", if known_member(s) { "Edit agent" } else { "Add agent" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+                v.describe_heading()
+                v.text("detail", "It has the same role in every project.", muted(mut v))
+            }
+        }
+        setting(mut v, "name", "Name", "") { mut v =>
+            let field = inset(mut v)
+            v.row("field", ui.Box { style: field }) { mut v =>
+                entry(mut v, "text", "A name, such as Reviewer", s.view.member.name) { move text => .MemberName(move text) }
+                v.on_key(.Enter, ui.Mods {}, .AddMember)
+            }
+        }
+        setting(mut v, "agent", "Runs on", "") { mut v => tray(mut v) { mut v =>
+            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.agent == i, .Agent(i), AGENTS[i]) }
+        } }
+        setting(mut v, "model", "Model", "") { mut v => model_menu(s, mut v) }
+    }
+}
+
+/// What scrolls in a low window, and the buttons below it.
+priv fn member_rest(s: State, mut v: ui.View<Msg>) {
+    let room = v.height() * 0.86 - MEMBER_TOP - 120.0 - if s.view.notice.is_empty() { 0.0 } else { 44.0 }
+    v.scroll("more", ui.Box { max_h: room, gap: 12.0 }) { mut v => member_fields(s, mut v) }
+    v.spacer("under", .Fixed(1.0), .Fixed(14.0))
+    rule(mut v, "foot")
+    if !s.view.notice.is_empty() {
+        v.spacer("over", .Fixed(1.0), .Fixed(12.0))
+        para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
+    }
+    v.spacer("below", .Fixed(1.0), .Fixed(14.0))
+    v.row("actions", ui.Box { align: .Center, gap: 8.0, justify: .End }) { mut v =>
+        button(mut v, "cancel", "", "Cancel", .Secondary, .EditMember(""))
+        button(mut v, "save", "", if known_member(s) { "Save" } else { "Add agent" }, .Primary, .AddMember)
+    }
+}
+
+priv fn member_fields(s: State, mut v: ui.View<Msg>) {
+    let m = s.view.member
+    // The field has one line, so longer instructions are also shown in full.
+    let long = v.measure_text(m.about, ui.Font.sized(14.0, ui.FACE_REGULAR)) > 420.0
+    setting(mut v, "about", "Instructions", if long { m.about } else { "It reads this before each task." }) { mut v =>
+        let field = inset(mut v)
+        v.row("field", ui.Box { style: field }) { mut v =>
+            entry(mut v, "text", "What it does and how", m.about) { move text => .MemberAbout(move text) }
+            v.on_key(.Enter, ui.Mods {}, .AddMember)
+        }
+    }
+    let at = 0u64
+    while at < s.skills.len() {
+        setting(mut v, "skills$at", if at == 0 { "Skills" } else { " " }, "") { mut v => v.row("row", ui.Box { gap: 2.0 }) { mut v =>
+            for n in at..s.skills.len() { if n < at + 3 { pill(mut v, short_label(s.skills[n].name, 18), s.skills[n].everyone || m.skills.contains(s.skills[n].name), .MemberSkill(s.skills[n].name.clone())) } }
+        } }
+        at += 3
+    }
+    rule(mut v, "rule")
+    setting(mut v, "limit", "Approval", MEMBER_LIMIT_WORDS[m.mode]) { mut v => tray(mut v) { mut v =>
+        for n in 0..MODES.len() { pill(mut v, MEMBER_LIMITS[n], m.mode == n, .MemberMode(n)) }
+    } }
+    setting(mut v, "backup", "At a usage limit", if m.backup.is_empty() { "New runs wait until the limit resets." } else { "${m.backup} takes over new runs, with its own default model." }) { mut v => tray(mut v) { mut v =>
+        pill(mut v, "Wait", m.backup.is_empty(), .MemberBackup(""))
+        for i in 0..AGENTS.len() { if i != s.view.agent { pill(mut v, "Use ${AGENTS[i]}", m.backup == AGENTS[i], .MemberBackup(AGENTS[i])) } }
+    } }
+    setting(mut v, "most", "Runs at once", if m.most == 0 { "Only the limit of each machine counts." } else { "At most ${m.most}. The next ones wait." }) { mut v => tray(mut v) { mut v =>
+        for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, m.most == n, .MemberMost(n)) }
+    } }
+}
+
+/// One line of the form: its name on the left, its control, and what that means below.
+priv fn setting(mut v: ui.View<Msg>, key: str, label: str, detail: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 12.0 }) { mut v =>
+        v.col("label", ui.Box { w: .Fixed(108.0), pad: ui.Insets { top: 8.0 } }) { mut v => v.text("text", label, muted(mut v)) }
+        v.col("value", ui.Box { gap: 6.0 }) { mut v =>
+            control(mut v)
+            if !detail.is_empty() { para(mut v, "detail", detail, meta(mut v)) }
+        }
+    }
+}
+
+/// Holds choices of which one is on.
+priv fn tray(mut v: ui.View<Msg>, choices: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.all(2.0) })
+    v.row("tray", ui.Box { w: .Hug, gap: 2.0, style: st }) { mut v => choices(mut v) }
 }
 
 /// The team as a row of choices, for places without room for a list.

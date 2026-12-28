@@ -436,6 +436,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut g, .Menu(EFFORT, 0), mut cmds)
         shot(mut g, dir, "team-effort", 1240.0, 760.0)
         on(mut g, .MenuShut, mut cmds)
+        on(mut g, .EditMember(""), mut cmds)
+        on(mut g, .EditMember(""), mut cmds)
+        shot(mut g, dir, "team-add", 1240.0, 760.0)
+        g.view.notice = "Use letters, digits, spaces, - or _ for the name, and not the name of a CLI."
+        shot(mut g, dir, "team-add-small", 860.0, 560.0)
+        on(mut g, .EditMember(""), mut cmds)
         navigate(mut g, .Chat)
         on(mut g, .Role("Reviewer"), mut cmds)
         shot(mut g, dir, "team-chat", 860.0, 560.0)

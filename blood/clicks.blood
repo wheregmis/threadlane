@@ -191,6 +191,9 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Edit")
     let name = h.s.view.member.name.clone()
     assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "low")
+    // In the small window, the end of the form has to be scrolled into view.
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Wheel { x: w / 2.0, y: high * 0.6, dy: 400.0, precise: true })
     assert tap(mut h, mut db, mut scene, mut sh, "Use Codex") && tap(mut h, mut db, mut scene, mut sh, "Save")
     let m = find_member(h.s.team, name) ?? Member {}
     assert m.agent == "Claude" && m.model == "opus#low" && m.backup == "Codex" && h.s.team.len() == STARTERS.len()
@@ -293,6 +296,54 @@ test "the project settings open over the page with the name filled in, and close
         assert put_project(mut db, h.s.projects[0], ARCHIVED)?.is_empty()
         let _ = sync(mut db, mut h.s)?
         assert !h.s.view.managing
+    }
+}
+
+test "an agent is added and changed in a dialog, whose open list closes before it does" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 760.0 }
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut h.s)?
+        assert save_projects("/board/models.json", "[[{\"id\":\"gpt-6\",\"efforts\":[\"low\"]}]]")
+        navigate(mut h.s, .Team)
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        // A name that cannot be used is explained in the dialog, and nothing is saved.
+        assert tap(mut h, mut db, mut scene, mut sh, "Add your own") && h.s.view.member_open
+        assert tap(mut h, mut db, mut scene, mut sh, "Add agent") && h.s.view.member_open && !h.s.view.notice.is_empty() && h.s.team.is_empty()
+        assert write(mut h, mut db, mut scene, mut sh, "A name, such as Reviewer", "Tester") && h.s.view.notice.is_empty()
+        // A click on a blank part of the dialog, then Escape, close only the list.
+        for key in [false, true] {
+            assert tap(mut h, mut db, mut scene, mut sh, "Model") && h.s.view.menu.kind == MODEL
+            look(h, mut scene, mut sh)
+            if key { send(mut h, mut scene, .Key { key: .Escape }) }
+            else { send(mut h, mut scene, .Down { x: 340.0, y: 330.0 }); send(mut h, mut scene, .Up { x: 340.0, y: 330.0 }) }
+            handle(mut h, mut db)
+            assert h.s.view.menu.kind == 0 && h.s.view.member_open
+        }
+        assert tap(mut h, mut db, mut scene, mut sh, "Model") && tap(mut h, mut db, mut scene, mut sh, "gpt-6") && picked(h.s) == "gpt-6" && h.s.view.member_open
+        // What is not touched keeps its default.
+        assert tap(mut h, mut db, mut scene, mut sh, "Add agent") && !h.s.view.member_open
+        let _ = sync(mut db, mut h.s)?
+        let m = find_member(h.s.team, "Tester") ?? Member {}
+        assert m.agent == "Codex" && m.model == "gpt-6" && m.backup.is_empty() && m.mode == 2 && m.most == 0
+        for (label, mode) in [("Ask every start", 0u64), ("Ask before tools", 1), ("Auto", 3), ("Trust", 2)] {
+            assert tap(mut h, mut db, mut scene, mut sh, "Edit") && tap(mut h, mut db, mut scene, mut sh, label) && tap(mut h, mut db, mut scene, mut sh, "3") && tap(mut h, mut db, mut scene, mut sh, "Save")
+            let _ = sync(mut db, mut h.s)?
+            assert h.s.team.len() == 1 && h.s.team[0].mode == mode && h.s.team[0].most == 3
+        }
+        // Escape and Cancel leave it as it was.
+        for key in [false, true] {
+            assert tap(mut h, mut db, mut scene, mut sh, "Edit") && tap(mut h, mut db, mut scene, mut sh, "Auto")
+            look(h, mut scene, mut sh)
+            if key { send(mut h, mut scene, .Key { key: .Escape }); handle(mut h, mut db) } else { assert tap(mut h, mut db, mut scene, mut sh, "Cancel") }
+            let _ = sync(mut db, mut h.s)?
+            assert !h.s.view.member_open && h.s.team[0].mode == 2
+        }
     }
 }
 
