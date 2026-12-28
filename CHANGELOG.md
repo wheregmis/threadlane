@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.85](https://github.com/wheregmis/threadlane/compare/v0.1.84...v0.1.85) (2026-12-28)
+
+
+### Features
+
+* **blood:** delegate bounded local Codex goals and review finished changes ([3b0a2ad](https://github.com/wheregmis/threadlane/commit/3b0a2ad6c9a3aac6b2d4860c95990c692357c374))
+* **blood:** delegate tasks, run the whole team and review GitHub news ([471b8b5](https://github.com/wheregmis/threadlane/commit/471b8b52f35749e07beaf47ebc084492da369afc))
+
+
+### Bug Fixes
+
+* **hub:** recheck repository choices when accepting lead proposals ([7f0f6f2](https://github.com/wheregmis/threadlane/commit/7f0f6f21b0dd2d6cb08ec1e270924cf857e86950))
+* **hub:** require leads to choose repositories before creating tasks ([bd189ca](https://github.com/wheregmis/threadlane/commit/bd189ca694649cdde4d1025570303fe09af03a9f))
+* **hub:** require leads to choose repositories before creating tasks ([9c31105](https://github.com/wheregmis/threadlane/commit/9c311056a5c0e9c3414dc656f0a0282e0bdaffa1))
+
+
+### CI
+
+* build, test and lint the Blood app ([a5d3537](https://github.com/wheregmis/threadlane/commit/a5d353797a7293264ae88ac656fd547f05dec997))
+
 ## [0.1.84](https://github.com/wheregmis/threadlane/compare/v0.1.83...v0.1.84) (2026-12-24)
 
 
