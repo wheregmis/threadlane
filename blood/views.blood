@@ -370,12 +370,18 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
         nothing(mut v, "tray", "Nothing needs you", "Agents ask here before they start, run a command or open a pull request, and when they need a decision.") { mut _v => }
         return
     }
+    let many = 0u64
+    for job in s.live { if !job.request.is_empty() { many += 1 } }
+    if s.menu.kind == 0 { ask_keys(s, mut v) }
     v.scroll("requests", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
-        for job in s.live {
+        for at in 0..s.live.len() {
+            let job = s.live[at]
             if job.request.is_empty() { continue }
             let i = job.project
             let j = job.index
             let run = s.projects[i].runs[j]
+            // One question is open at a time, so what a key answers is always on screen in full.
+            if open_ask(s) != .Some(at) { ask_line(s, job, mut v); continue }
             let card = framed(mut v, 16.0)
             v.col("request$i-$j", ui.Box { style: card, gap: 12.0 }) { mut v =>
                 v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -401,7 +407,11 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
                 if job.request == ASK_REQUEST {
                     // Each choice has its own line, because it can be long.
                     for o in offered { button(mut v, "choice-$o", "", short_label(o, 90), .Secondary, .Reply(i, j, o.clone())) }
-                    v.row("words", ui.Box {}) { mut v => button(mut v, "write", "", "Write an answer", .Quiet, .Open(i, run.task)) }
+                    v.row("words", ui.Box { align: .Center }) { mut v =>
+                        button(mut v, "write", "", "Write an answer", .Quiet, .Open(i, run.task))
+                        push(mut v)
+                        if !offered.is_empty() { hint(mut v, if offered.len() == 1 { "Press 1 to answer" } else { "Press 1 to ${if offered.len() > 9 { 9 } else { offered.len() }} to answer" }) }
+                    }
                     return
                 }
                 v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
@@ -412,6 +422,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
                         button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(i, j, job.request.clone()))
                     }
                 }
+                hint(mut v, "⌘↩ approves, ⌘⌫ declines${if many > 1 { ", ↑ and ↓ move between questions" } else { "" }}")
             }
         }
         for x in s.pulls {
@@ -422,6 +433,28 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
 }
 
 /// The project's schedules, with a line to add one.
+priv fn hint(mut v: ui.View<Msg>, words: str) {
+    let quiet = meta(mut v)
+    v.text("hint", words, quiet)
+}
+
+/// A question that waits behind the open one.
+priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
+    let p = s.projects[job.project]
+    let run = p.runs[job.index]
+    let st = ui.Style { bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(HOVER)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0) }
+    let lines = std.text.lines(job.question)
+    let title = if lines.is_empty() { "" } else { lines[0].clone() }
+    press(mut v, "line${job.project}-${job.index}", title, 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
+        icon(mut v, "icon", "hand.raised.fill", 12.0, AMBER)
+        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+        let quiet = meta(mut v)
+        v.text("title", short_label(title, 70), ink)
+        push(mut v)
+        v.text("where", "${project_name(p)} · ${tag(p, run.task)}", quiet)
+    }
+}
+
 fn routines(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let box = framed(mut v, 10.0)

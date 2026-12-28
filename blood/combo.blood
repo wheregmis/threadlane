@@ -15,7 +15,7 @@ const EFFORT: u8 = 2
 const ROW: f32 = 30.0
 
 /// How many rows show at once. The half row at the edge tells there is more.
-priv fn room(rows: u64, high: f32) -> f32 {
+fn room(rows: u64, high: f32) -> f32 {
     let most: f32 = if high < 700.0 { 5.5 } else { 8.5 }
     if rows.to_f32() < most { rows.to_f32() * ROW } else { most * ROW }
 }
@@ -56,7 +56,7 @@ fn open_menu(mut s: State, kind: u8, from: ui.Id, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn shut_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.menu.kind != 0 { cmds.focus(s.menu.from.child("open").child("action")) }
+    if s.menu.kind != 0 && s.menu.kind != PALETTE { cmds.focus(s.menu.from.child("open").child("action")) }
     s.menu = Menu {}
 }
 
@@ -74,7 +74,7 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
 
 /// Move the highlight and keep it in view.
 fn step_menu(mut s: State, by: i64, high: f32) {
-    let count = offered(s).len()
+    let count = menu_rows(s)
     if count == 0 { return }
     let next = s.menu.at.to_i64() + by
     s.menu.at = if next < 0 { count - 1 } else if next.to_u64() >= count { 0 } else { next.to_u64() }
@@ -84,7 +84,7 @@ fn step_menu(mut s: State, by: i64, high: f32) {
     if y + ROW > s.menu.top + seen { s.menu.top = y + ROW - seen }
 }
 
-priv fn scrolled(s: State, rows: u64, high: f32) -> f32 {
+fn scrolled(s: State, rows: u64, high: f32) -> f32 {
     let most = rows.to_f32() * ROW - room(rows, high)
     if s.menu.top < 0.0 { 0.0 } else if s.menu.top > most { most } else { s.menu.top }
 }
@@ -182,7 +182,7 @@ fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
 
 /// While a list is open, a click anywhere else only closes it.
 fn menu_shade(s: State, mut v: ui.View<Msg>) {
-    if s.menu.kind == 0 { return }
+    if s.menu.kind == 0 || s.menu.kind == PALETTE { return }
     let (w, h) = (v.width(), v.height())
     let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
     v.stack("shade", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
@@ -236,7 +236,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
     }
 }
 
-priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: ui.Input) needs { ui.WindowHost } {
+fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: ui.Input) needs { ui.WindowHost } {
     for _ in 0..3u64 {
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw)

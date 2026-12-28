@@ -96,6 +96,14 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             on(mut s, .Task(k), mut cmds)
             shot(s, dir, "task-$k", 1240.0, 760.0)
         }
+        let keys = sample()
+        keys.live.push(Live { project: 0, index: 1, dir: "", request: "p", question: "Open a draft pull request from threadlane-blood/T-1-x?" })
+        navigate(mut keys, 0)
+        shot(keys, dir, "inbox-two", 1240.0, 760.0)
+        on(mut keys, .Palette, mut cmds)
+        shot(keys, dir, "palette", 1240.0, 760.0)
+        on(mut keys, .MenuText("export"), mut cmds)
+        shot(keys, dir, "palette-small", 860.0, 560.0)
         let g = sample()
         g.projects[0].leads = [4]
         g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
