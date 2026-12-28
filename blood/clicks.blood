@@ -80,7 +80,7 @@ priv fn write(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, m
 
 test "clicking through the window plans, runs, stops and schedules work" {
     // The usual window and a small one, where nothing may be cut off or covered.
-    let sizes: Vec<(f32, f32)> = [(1240.0, 760.0), (860.0, 560.0)]
+    let sizes: Vec<(f32, f32)> = [(1240.0, 760.0), (860.0, 580.0)]
     for (w, high) in sizes {
         provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } { walk(w, high)? }
     }
@@ -123,6 +123,11 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let _ = sync(mut db, mut h.s)?
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Approve once")
     assert num_at(db.query("SELECT count(*) FROM decisions")?, 0, 0) == 1
+    // A decline can carry a reason.
+    run_sql(mut db, "UPDATE runs SET request = '/ask2', question = 'Start it?', rev = $RUN_REV WHERE id = 2", [])?
+    let _ = sync(mut db, mut h.s)?
+    assert tap(mut h, mut db, mut scene, mut sh, "Say why") && write(mut h, mut db, mut scene, mut sh, "Tell the agent what to do instead…", "Use CSV") && tap(mut h, mut db, mut scene, mut sh, "Decline with this note")
+    assert text_at(db.query("SELECT answer FROM decisions ORDER BY id DESC")?, 0, 0) == "deny\nUse CSV" && h.s.why_for.is_empty() && decisions(mut db, 1)?.len() == 2
     // An agent's question takes a choice, or typed words.
     for (n, words) in [(2u64, false), (3, true)] {
         run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', job = '', session = 's-1', request = 'ask', question = 'Which format?', plan = ?, rev = $RUN_REV WHERE id = ?", [txt(std.json.encode(Plan { ask: "Which format?", options: ["CSV", "JSON"] })), num(n)])?

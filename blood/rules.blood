@@ -78,6 +78,29 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
     changed
 }
 
+/// One answered question, in words.
+struct Decided { task: u64, when: str, words: str }
+
+const DECISIONS_SHOWN: u64 = 40
+
+fn decisions(mut db: bsqlite.Database, project: u64) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project)])?
+    let found: Vec<Decided> = []
+    for i in 0..rows.len() {
+        let at = num_at(rows, i, 1)
+        found.push(Decided { task: num_at(rows, i, 0), when: if at == 0 { "" } else { day_label(at.to_i64()) }, words: decided_words(text_at(rows, i, 3), text_at(rows, i, 4), num_at(rows, i, 2) == 1) })
+    }
+    move found
+}
+
+fn decided_words(question: str, said: str, auto: bool) -> str {
+    let asked = headline(question.replace("\n", " "), 160)
+    if said == "allow" { return "${if auto { "Allowed by your settings" } else { "Approved" }}: $asked" }
+    if said == "deny" { return "Declined: $asked" }
+    if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\": $asked" }
+    "Answered \"${headline(said, 120)}\": $asked"
+}
+
 fn approvals_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     v.scroll("approvals", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
@@ -116,6 +139,21 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         if !any { para(mut v, "none", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) }
+        if !s.decided.is_empty() {
+            v.spacer("space3", .Fixed(1.0), .Fixed(8.0))
+            let title = strong(mut v)
+            v.text("history", "Decisions", title)
+            for n in 0..s.decided.len() {
+                let d = s.decided[n]
+                v.row("decided$n", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(4.0, 5.0) }) { mut v =>
+                    let quiet = muted(mut v)
+                    let ink = body(mut v)
+                    v.text_box("when", d.when, .Fixed(130.0), .Hug, quiet)
+                    v.text_box("task", "T-${d.task}", .Fixed(44.0), .Hug, quiet)
+                    para(mut v, "words", d.words, ink)
+                }
+            }
+        }
     }
 }
 

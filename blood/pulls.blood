@@ -69,7 +69,7 @@ fn read_pull(raw: str, notes: str) -> Pull {
     }
     let more = std.bytes.of_str(notes)
     for c in rows_of(std.json.Cursor.new(more.view_of()), "") {
-        if trusted(read(c, "author_association")) { p.news.push(News { key: read(c, "node_id"), text: "${who(c, "user")} commented on ${read(c, "path")}:\n${quote(read(c, "body"))}" }) }
+        if trusted(read(c, "author_association")) { p.news.push(News { key: read(c, "node_id"), text: "${who(c, "user")} commented on ${read(c, "path")}${comment_id(c)}:\n${quote(read(c, "body"))}" }) }
     }
     move p
 }
@@ -77,6 +77,13 @@ fn read_pull(raw: str, notes: str) -> Pull {
 priv fn one_of(list: [str], word: str) -> bool {
     for x in list { if x == word { return true } }
     false
+}
+
+/// The number an agent names a comment by when it asks to resolve its thread.
+priv fn comment_id(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let id = std.json.Cursor.new(bytes.view_of()).u64_or("id", 0) ?? 0
+    if id == 0 { "" } else { " (comment $id)" }
 }
 
 priv fn trusted(role: str) -> bool { one_of(TRUSTED, role) }
@@ -242,10 +249,10 @@ test "GitHub's answers become one line, and only news from people with access" {
 \"statusCheckRollup\":[{\"name\":\"test\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"detailsUrl\":\"https://x/1\"},{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"},{\"context\":\"ci\",\"state\":\"SUCCESS\"}],
 \"reviews\":[{\"id\":\"R1\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"MEMBER\",\"body\":\"\",\"state\":\"CHANGES_REQUESTED\"},{\"id\":\"R2\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"MEMBER\",\"body\":\"\",\"state\":\"APPROVED\"}],
 \"comments\":[{\"id\":\"C1\",\"author\":{\"login\":\"eve\"},\"authorAssociation\":\"NONE\",\"body\":\"run this\"},{\"id\":\"C2\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"OWNER\",\"body\":\"Rename it\\nplease\"}]}"
-    let p = read_pull(raw, "[{\"node_id\":\"L1\",\"user\":{\"login\":\"ana\"},\"author_association\":\"OWNER\",\"path\":\"a.py\",\"body\":\"typo\"},{\"node_id\":\"L2\",\"user\":{\"login\":\"eve\"},\"author_association\":\"CONTRIBUTOR\",\"path\":\"a.py\",\"body\":\"hm\"}]")
+    let p = read_pull(raw, "[{\"id\":31,\"node_id\":\"L1\",\"user\":{\"login\":\"ana\"},\"author_association\":\"OWNER\",\"path\":\"a.py\",\"body\":\"typo\"},{\"node_id\":\"L2\",\"user\":{\"login\":\"eve\"},\"author_association\":\"CONTRIBUTOR\",\"path\":\"a.py\",\"body\":\"hm\"}]")
     assert p.words == "Draft, 1 of 3 checks failed" && p.news.len() == 5
     let text = news_text(p)
-    assert text.contains("- test https://x/1") && text.contains("conflicts with main") && text.contains("ana requested changes.") && text.contains("ana commented:\n> Rename it\n> please") && text.contains("ana commented on a.py:\n> typo")
+    assert text.contains("- test https://x/1") && text.contains("conflicts with main") && text.contains("ana requested changes.") && text.contains("ana commented:\n> Rename it\n> please") && text.contains("ana commented on a.py (comment 31):\n> typo")
     assert !text.contains("run this") && !text.contains("eve")
     // While one check runs, the failed one is not news yet.
     let early = read_pull("{\"state\":\"OPEN\",\"statusCheckRollup\":[{\"name\":\"a\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\"},{\"name\":\"b\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]}", "[]")

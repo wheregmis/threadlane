@@ -19,6 +19,8 @@ namespace threadlane
     @std.Json(omit_empty) bases: Vec<str> = []
     // The branch or commit to start from. Empty means the checkout's own.
     @std.Json(omit_empty) base: str = ""
+    // What a pull request's title has to start with, if the project has such a rule.
+    @std.Json(omit_empty) titles: Vec<str> = []
 }
 
 /// A ticket with a worktree may edit it. Every other run only reads.
@@ -163,9 +165,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
     let question = if !t.deeds.is_empty() { wanted.question.clone() } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
-    if (t.review || t.publish || !t.deeds.is_empty()) && !ask(dir, question, 86400) {
+    let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400) } else { "allow" }
+    if said != "allow" {
         let halted = std.sys.Fs.exists("$dir/stop") ?? false
-        let denied = Reply { status: if halted { "Stopped" } else { "Declined" }, output: if halted { "Stopped before launch." } else { "Denied or expired before launch." } }
+        let denied = Reply { status: if halted { "Stopped" } else { "Declined" }, output: if halted { "Stopped before launch." } else { if refusal(said).is_empty() { "Denied or expired before launch." } else { "$REFUSED${refusal(said)}" } } }
         if save_projects("$dir/result", std.json.encode(denied)) { return 0u8 }
         return 2u8
     }
@@ -197,7 +200,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
         hook_settings(exe, dir, !root.is_empty(), memory_dir())
     } else { "" }
     let cmd = turn(t, settings, place, memory_dir())
-    if t.agent == 1 || t.agent == 2 { cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root }) }
+    if t.agent == 1 || t.agent == 2 {
+        let problem = guard_problem()
+        if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }
+        cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root })
+    }
     std.sys.in_dir(mut cmd, place)
     let reply = supervise(cmd, dir, t.agent, 7200000000000)
     unpack(mut reply, t.agent)
@@ -319,6 +326,7 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
             status = exit_words(x)
             ended = true
         }
+        collect_questions(dir)
         if std.sys.Clock.now() - last < 1000000000 { continue }
         last = std.sys.Clock.now()
         read = follow(out, read, agent, mut trail)

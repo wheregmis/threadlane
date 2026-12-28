@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 11
+const SCHEMA_VERSION: u64 = 12
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -32,6 +32,8 @@ const SCHEMA_9: str = "CREATE TABLE pulls(task INTEGER PRIMARY KEY, url TEXT NOT
 const SCHEMA_10: str = "ALTER TABLE team ADD COLUMN mode INTEGER NOT NULL DEFAULT 2"
 // Whether a task is archived or deleted, see tasks.blood, and the branch that work starts from.
 const SCHEMA_11: [str; 3] = ["ALTER TABLE tasks ADD COLUMN gone INTEGER NOT NULL DEFAULT 0", "ALTER TABLE tasks ADD COLUMN base TEXT NOT NULL DEFAULT ''", "ALTER TABLE projects ADD COLUMN base TEXT NOT NULL DEFAULT ''"]
+// When each decision was made, and whether a rule or an earlier yes made it.
+const SCHEMA_12: [str; 2] = ["ALTER TABLE decisions ADD COLUMN at INTEGER NOT NULL DEFAULT 0", "ALTER TABLE decisions ADD COLUMN auto INTEGER NOT NULL DEFAULT 0"]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -78,6 +80,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 9 { let _ = tx.exec(SCHEMA_9)? }
         if found < 10 { let _ = tx.exec(SCHEMA_10)? }
         if found < 11 { for sql in SCHEMA_11 { let _ = tx.exec(sql)? } }
+        if found < 12 { for sql in SCHEMA_12 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -140,12 +143,12 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run) -> u64 needs { std.sys.F
 }
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
-fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // An agent's question needs words, see reply_to.
     if request.is_empty() || request == ASK_REQUEST { return false }
     db.transaction_immediate { mut tx =>
-        let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer) SELECT id, request, question, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
-            [txt(if ok { "allow" } else { "deny" }), num(run), txt(request)])?
+        let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at) SELECT id, request, question, ?, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
+            [txt(if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
         if made == 1 {
             let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ?, rev = $RUN_REV WHERE id = ?",
                 [txt(if ok { "Approved" } else { "Declining" }), num(run)])?

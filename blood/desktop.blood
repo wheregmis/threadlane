@@ -29,7 +29,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     let _ = queue(mut db, mut s, i, k, run)?
 }
 
-fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     if j >= s.projects[i].runs.len() { return }
     let r = s.projects[i].runs[j].clone()
@@ -52,6 +52,11 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.F
     if j >= s.projects[i].runs.len() { return }
     let r = s.projects[i].runs[j].clone()
     if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
+    let rule = title_prefixes(s, s.projects[i].id)
+    if !title_fits(rule, subject(s.projects[i].tasks[r.task])) {
+        s.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
+        return
+    }
     let run = Run { task: r.task, agent: r.agent.clone(), status: "Queued", node: r.node.clone(), prompt: s.projects[i].tasks[r.task].clone(), tree: r.tree.clone(), publish: true }
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
@@ -127,6 +132,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .Go(page) => {
             if page == 4 { sweep_later("look") }
+            if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
             if page == SETTINGS { s.login = at_login() }
         }
         .Look(n) => {
@@ -198,6 +204,13 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 let _ = answer(mut db, s.projects[p].runs[j].id, path, ok)?
             }
         }
+        .Refuse(p, j, path) => {
+            if p < s.projects.len() && j < s.projects[p].runs.len() && !s.why.trim().is_empty() {
+                let _ = answer(mut db, s.projects[p].runs[j].id, path, false, s.why)?
+                s.why = ""
+                s.why_for = ""
+            }
+        }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
         .Always(p, j, path) => {
@@ -242,7 +255,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let _ = sync(mut db, mut s)?
             return
         }
-        .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
+        .Why(_) | .WhyText(_) | .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette | .AskStep(_) | .AskOpen(_) | .MentionStep(_) | .MentionPick(_, _) | .MentionShut => { return }
         _ => {}
     }
     save_drafts(mut db, s.projects[i])?
@@ -287,10 +300,11 @@ fn shell_path(output: str) -> str {
     std.text.split(parts[parts.len() - 1], "\n")[0].trim().clone()
 }
 
-/// An app opened from the Finder has a bare PATH. The hub it starts must find the agents, git and gh as a terminal does.
+/// An app opened from the Finder has a bare PATH, and so has a worker started over SSH. The hub it starts must find the agents, git and gh as a terminal does.
 fn adopt_path() needs { std.sys.Process, std.sys.Env, Setenv } {
+    // Without input, because a startup file that reads would take the messages a worker gets there.
     // Interactive, because many people set their PATH in .zshrc or .bashrc.
-    let cmd = std.sys.argv_command([std.os.env("SHELL") ?? "/bin/sh", "-lic", "printf 'THREADLANE_PATH=%s' \"$$(printenv PATH)\""])
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", "exec \"$$0\" -lic \"$$1\" </dev/null", std.os.env("SHELL") ?? "/bin/sh", "printf 'THREADLANE_PATH=%s' \"$$(printenv PATH)\""])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     std.sys.timeout(mut cmd, 10000000000)
@@ -359,7 +373,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 state.notice = bsqlite.error_text(e)
             } }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
-            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
+            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
