@@ -481,7 +481,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
 /// The project's schedules, with a line to add one.
 priv fn hint(mut v: ui.View<Msg>, words: str) {
     let quiet = meta(mut v)
-    v.text("hint", words, quiet)
+    v.text("hint", key_names(words, std.os.macos()), quiet)
 }
 
 /// A question that waits behind the open one.

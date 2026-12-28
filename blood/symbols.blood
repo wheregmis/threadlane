@@ -1,0 +1,94 @@
+namespace threadlane
+
+// macOS has these symbols. Elsewhere the UI library puts a stand-in letter for them, so they are drawn here on a 16 by 16 grid.
+// `l` joins points, `o` is a ring and `d` a disc (x, y, radius), `a` part of a ring (then from and to, in degrees),
+// `f` fills a shape, and `k` is a line in the background colour over what is under it.
+fn drawing(symbol: str) -> str {
+    match symbol {
+        "tray" => "l 2 9 4 3 12 3 14 9 14 13 2 13 2 9 5.5 9 6.5 11 9.5 11 10.5 9 14 9"
+        "person.2" => "o 6 5 2.4|a 6 13.5 4.6 180 360|l 1.4 13.5 10.6 13.5|a 10.8 5 2.4 -110 110|a 10.8 13.5 4.2 285 360|l 12.6 13.5 15 13.5"
+        "folder" => "l 2 13 2 3.5 6 3.5 7.5 5.2 14 5.2 14 13 2 13"
+        "folder.fill" => "f 2 3.5 6 3.5 7.5 5.2 7.5 13 2 13|f 7 5.2 14 5.2 14 13 7 13"
+        "desktopcomputer" => "l 2 3 14 3 14 11 2 11 2 3|l 8 11 8 13.5|l 5 13.7 11 13.7"
+        "laptopcomputer" => "l 3.5 11 3.5 4 12.5 4 12.5 11|l 1 12.3 15 12.3"
+        "server.rack" => "l 2.5 2.5 13.5 2.5 13.5 7 2.5 7 2.5 2.5|l 2.5 9 13.5 9 13.5 13.5 2.5 13.5 2.5 9|d 5 4.75 0.9|d 5 11.25 0.9"
+        "internaldrive" => "l 2 9 4 4 12 4 14 9 14 12.5 2 12.5 2 9 14 9|d 11.5 10.8 0.8"
+        "cpu" => "l 4 4 12 4 12 12 4 12 4 4|l 6.7 6.7 9.3 6.7 9.3 9.3 6.7 9.3 6.7 6.7|l 6.2 4 6.2 1.8|l 9.8 4 9.8 1.8|l 6.2 12 6.2 14.2|l 9.8 12 9.8 14.2|l 4 6.2 1.8 6.2|l 4 9.8 1.8 9.8|l 12 6.2 14.2 6.2|l 12 9.8 14.2 9.8"
+        "gauge.with.dots.needle.50percent" => "a 8 9 6 150 390|l 8 9 8 5|d 8 9 1.2"
+        "plus" => "l 8 3 8 13|l 3 8 13 8"
+        "pencil" => "l 3 13 3.7 10 11 2.7 13.3 5 6 12.3 3 13|l 9.5 4.2 11.8 6.5"
+        "checkmark" => "l 3 8.5 6.5 12 13 4"
+        "checklist" => "l 1.5 4 3 5.5 5.5 2.7|l 8 4 14.5 4|l 1.5 10.5 3 12 5.5 9.2|l 8 10.7 14.5 10.7"
+        "circle" => "o 8 8 6"
+        "circle.dashed" => "a 8 8 6 0 35|a 8 8 6 60 95|a 8 8 6 120 155|a 8 8 6 180 215|a 8 8 6 240 275|a 8 8 6 300 335"
+        "largecircle.fill.circle" => "o 8 8 6|d 8 8 3.4"
+        "checkmark.circle.fill" => "d 8 8 6.8|k 4.8 8.3 7.1 10.6 11.3 5.6"
+        "square" => "l 2.5 2.5 13.5 2.5 13.5 13.5 2.5 13.5 2.5 2.5"
+        "checkmark.square.fill" => "f 2 2 14 2 14 14 2 14|k 4.8 8.3 7.1 10.6 11.3 5.4"
+        "clock" => "o 8 8 6|l 8 4.5 8 8 10.5 9.5"
+        "clock.arrow.circlepath" => "a 8 8 6 -150 130|l 2 2.5 2.7 5.2 5.4 4.6|l 8 4.8 8 8 10.3 9.4"
+        "play.fill" => "f 4 2.5 13.5 8 4 13.5"
+        "pause.fill" => "f 3.5 3 6.5 3 6.5 13 3.5 13|f 9.5 3 12.5 3 12.5 13 9.5 13"
+        "stop.fill" => "f 3 3 13 3 13 13 3 13"
+        "hand.raised.fill" => "l 5 8 5 4|l 7.2 8 7.2 2.6|l 9.4 8 9.4 3|l 11.6 8 11.6 4.6|f 4.2 7.5 12.4 7.5 12.4 11 10.8 14 6.8 14 4.2 11|l 5 11 2.4 8.4"
+        "exclamationmark.triangle.fill" => "f 8 1.8 15 14 1 14|k 8 6 8 10|k 8 11.4 8 12.6"
+        "info.circle" => "o 8 8 6|l 8 7.3 8 11.3|d 8 5 0.9"
+        "chevron.left" => "l 10 3 5 8 10 13"
+        "chevron.up.chevron.down" => "l 4.5 6 8 2.5 11.5 6|l 4.5 10 8 13.5 11.5 10"
+        "note.text" => "l 2.5 2.5 13.5 2.5 13.5 13.5 2.5 13.5 2.5 2.5|l 5 6 11 6|l 5 8.5 11 8.5|l 5 11 8.5 11"
+        "arrow.up" => "l 8 13.5 8 3|l 3.5 7.3 8 2.8 12.5 7.3"
+        "arrow.triangle.pull" => "o 4 3.8 1.8|l 4 5.6 4 10.4|o 4 12.2 1.8|o 12 12.2 1.8|l 12 10.4 12 4 8 4|l 10 2 8 4 10 6"
+        "arrow.triangle.branch" => "o 4.5 3.8 1.8|l 4.5 5.6 4.5 10.4|o 4.5 12.2 1.8|o 11.8 5 1.8|l 11.8 6.8 11.8 8 4.5 10"
+        "archivebox" => "l 1.8 3 14.2 3 14.2 6 1.8 6 1.8 3|l 3 6 3 13.3 13 13.3 13 6|l 6.3 8.7 9.7 8.7"
+        "sparkle" => "f 8 1.5 9.6 6.4 8 8 6.4 6.4|f 14.5 8 9.6 9.6 8 8 9.6 6.4|f 8 14.5 6.4 9.6 8 8 9.6 9.6|f 1.5 8 6.4 6.4 8 8 6.4 9.6"
+        "bubble.left.and.bubble.right" => "l 1.5 2.5 10 2.5 10 8.5 5 8.5 3 10.5 3 8.5 1.5 8.5 1.5 2.5|l 12 5.5 14.5 5.5 14.5 11.5 13 11.5 13 13.5 11 11.5 7 11.5 7 10.5"
+        "house" => "l 2 8 8 2.5 14 8|l 3.8 7 3.8 13.5 12.2 13.5 12.2 7|l 6.8 13.5 6.8 9.8 9.2 9.8 9.2 13.5"
+        "gearshape" => "o 8 8 4.4|o 8 8 1.7|l 8 3.6 8 1.6|l 8 12.4 8 14.4|l 3.6 8 1.6 8|l 12.4 8 14.4 8|l 4.9 4.9 3.5 3.5|l 11.1 4.9 12.5 3.5|l 4.9 11.1 3.5 12.5|l 11.1 11.1 12.5 12.5"
+        "text.quote" => "l 2 3 2 13|l 5 4 14 4|l 5 8 14 8|l 5 12 11 12"
+        "bubble.left" => "l 2 3 14 3 14 11 7 11 4 13.8 4 11 2 11 2 3"
+        "checkmark.shield" => "l 8 1.8 13.5 3.8 13.5 8 11.5 11.8 8 14.2 4.5 11.8 2.5 8 2.5 3.8 8 1.8|l 5.3 8 7.3 10 10.8 5.8"
+        "chevron.down" => "l 3 5.5 8 10.5 13 5.5"
+        "chevron.up" => "l 3 10.5 8 5.5 13 10.5"
+        "doc.text" => "l 3 1.8 9.5 1.8 13 5.3 13 14.2 3 14.2 3 1.8|l 5.5 7.5 10.5 7.5|l 5.5 10.5 10.5 10.5"
+        "folder.badge.plus" => "l 8 13 2 13 2 3.5 6 3.5 7.5 5.2 14 5.2 14 8|l 12 9.5 12 14.5|l 9.5 12 14.5 12"
+        _ => ""
+    }
+}
+
+priv fn at(n: Vec<f32>, i: u64) -> ui.canvas.Pt { ui.canvas.Pt { x: n[i], y: n[i + 1] } }
+
+/// A symbol drawn in a square of `side` points.
+fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32) {
+    let steps = drawing(symbol)
+    let (ink, gap) = (rgb(v, color), rgb(v, BG))
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
+        let k = side / 16.0
+        let width = std.f32.max(1.1, side * 0.085)
+        for step in steps.split("|") {
+            let words = step.split(" ")
+            let n: Vec<f32> = []
+            for i in 1..words.len() { n.push((std.num.parse_f64(words[i]) ?? 0.0).to_f32() * k) }
+            let st = ui.canvas.StrokeStyle { width, ink: if words[0] == "k" { gap } else { ink } }
+            match words[0] {
+                "o" => c.arc(at(n, 0), n[2], 0.0, 6.2832, st)
+                "d" => c.arc(at(n, 0), n[2] / 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: n[2], ..st })
+                "a" => c.arc(at(n, 0), n[2], n[3] / k * 0.0174533, n[4] / k * 0.0174533, st)
+                "f" => { for i in 1..n.len() / 2 - 1 { c.tri_solid(at(n, 0), at(n, i * 2), at(n, i * 2 + 2), ink, 0u32) } }
+                _ => { for i in 0..n.len() / 2 - 1 { c.line(at(n, i * 2), at(n, i * 2 + 2), st) } }
+            }
+        }
+    }
+}
+
+test "every drawn symbol has whole steps, and unknown ones are left to the library" {
+    for symbol in ["tray", "person.2", "folder.fill", "gauge.with.dots.needle.50percent", "checkmark.circle.fill", "hand.raised.fill", "sparkle", "clock.arrow.circlepath"] {
+        assert !drawing(symbol).is_empty()
+        for step in drawing(symbol).split("|") {
+            let words = step.split(" ")
+            let n = words.len() - 1
+            for i in 1..words.len() { let _ = std.num.parse_f64(words[i])? }
+            assert match words[0] { "o" | "d" => n == 3, "a" => n == 5, "f" => n >= 6 && n % 2 == 0, "l" | "k" => n >= 4 && n % 2 == 0, _ => false }
+        }
+    }
+    assert drawing("not.a.symbol").is_empty()
+}

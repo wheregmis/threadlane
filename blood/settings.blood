@@ -27,10 +27,10 @@ fn apply_look(mut s: State) needs { std.sys.Process } {
 fn settings_page(s: State, mut v: ui.View<Msg>) {
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-        option(mut v, "look", "Appearance", "System follows the light and dark mode of this Mac.") { mut v =>
+        option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
             ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
         }
-        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
             button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
         }
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
@@ -46,7 +46,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
                     let ink = face(mut v, 12.0, ui.FACE_MONO, SOFT)
                     v.text("what", what, quiet)
                     push(mut v)
-                    v.text("keys", keys, ink)
+                    v.text("keys", key_names(keys, std.os.macos()), ink)
                 }
             }
         }

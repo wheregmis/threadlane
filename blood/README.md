@@ -9,12 +9,15 @@ blood pkg fetch
 blood run
 ```
 
-On Linux, `make build` needs clang 18 or later and the development packages for
+On Linux, `make build` needs clang 19 or later and the development packages for
 Wayland, xkbcommon, xcb, HarfBuzz, FontConfig and FreeType. On Ubuntu 24.04:
-`clang pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
-libharfbuzz-dev libfontconfig-dev libfreetype-dev`. This gives you the worker, the hub
-and the terminal commands. The window does not open there yet, because its renderer
-on Linux is a separate library, wgpu-native, that this build does not include.
+`clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
+libharfbuzz-dev libfontconfig-dev libfreetype-dev`. Set `BLOOD_CC=/usr/bin/clang-19`.
+The window's renderer there is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+29.0.1.1. Copy `include/webgpu` from its release to `/usr/local/include` and
+`lib/libwgpu_native.a` to `/usr/local/lib`. Leave out the `.so`, so that the renderer
+ends up inside the program. Without it you get the worker, the hub and the terminal
+commands, and no window.
 
 ## Run and resume a task
 
@@ -86,8 +89,12 @@ systems have no built-in tool for this kind of signature, so use the app or
 restarts with it, and running agents continue.
 
 On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
-`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the worker, the hub and
-the terminal commands, without the window. Update it with `threadlane-blood update`.
+`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the window, the worker,
+the hub and the terminal commands. It also adds **Threadlane Blood** to the application
+menu. The window needs a Vulkan driver, such as Ubuntu's `mesa-vulkan-drivers`. Choosing
+the first folder from the menu needs `zenity`. Pressing a notification does not open the
+task there yet. GNOME on Wayland draws no title bar for it, so move the window with
+Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane-blood`.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
 it, and run the **Blood** workflow on `main`.

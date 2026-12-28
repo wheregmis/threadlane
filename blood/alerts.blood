@@ -81,8 +81,14 @@ fn open_alert(s: State, id: str) -> Msg {
     .Go(0)
 }
 
+/// The UI library has no notifications on Linux, so the desktop's own service shows them there. Pressing one does nothing.
+priv fn notify_linux(a: Alert) needs { std.sys.Process } {
+    let body = a.body.replace("&", "&amp;").replace("<", "&lt;")
+    let _ = detached(std.sys.argv_command(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "--", "Threadlane", "0", "threadlane-blood", std.json.encode(a.title), std.json.encode(body), "[]", "{}", "-1"]))
+}
+
 /// Outside an app bundle, macOS shows no notifications and every call here fails. The Dock badge still works.
-fn alert(mut s: State, now: i64) -> Option<Msg> needs { ui.desktop.Host } {
+fn alert(mut s: State, now: i64) -> Option<Msg> needs { ui.desktop.Host, std.sys.Process } {
     let count = waiting(s)
     if count != s.badge {
         s.badge = count
@@ -90,7 +96,10 @@ fn alert(mut s: State, now: i64) -> Option<Msg> needs { ui.desktop.Host } {
     }
     let (post, gone) = announce(mut s, now)
     for id in gone { ui.desktop.dismiss_notification(id) ?? {} }
-    for a in post { ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some(a.id.clone()) }) ?? {} }
+    for a in post {
+        if !std.os.macos() { notify_linux(a); continue }
+        ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some(a.id.clone()) }) ?? {}
+    }
     let clicked = ui.desktop.poll_notification_click() ?? .None
     let .Some(id) = clicked else { return .None }
     .Some(open_alert(s, id))

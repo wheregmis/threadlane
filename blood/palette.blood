@@ -117,7 +117,7 @@ priv fn act_row(mut v: ui.View<Msg>, key: str, a: Act, lit: bool) {
         v.text("label", short_label(a.label, 56), ink)
         push(mut v)
         v.text("detail", short_label(a.detail, 36), quiet)
-        if !a.keys.is_empty() { v.text("keys", a.keys, quiet) }
+        if !a.keys.is_empty() { v.text("keys", key_names(a.keys, std.os.macos()), quiet) }
     }
 }
 
