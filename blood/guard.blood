@@ -163,7 +163,7 @@ fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 /// `also` has copies of other repositories. If the run may only read (`edit` is false), `root` and `also` are the person's own folders.
-fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true, delegated: bool = false) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true, delegated: str = "") -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let home = std.os.env("HOME") ?? "/"
     let job = real_path(dir)
@@ -214,7 +214,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         for path in hooked { closed.push(path.clone()) }
         // The password of OpenCode's background service, which could run something outside.
         for path in ["$state/opencode", "$config/opencode/service.json"] { shut.push(path.clone()) }
-        return confined(cmd, job, agent_env(agent, port, cache, delegated), [open, shut, read, write, closed], port, door)
+        return confined(cmd, job, agent_env(agent, port, cache, !delegated.is_empty()), [open, shut, read, write, closed], port, door)
     }
     let safe = std.sys.argv_command([SANDBOX.clone()])
     let services = ""
@@ -252,7 +252,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     }
     for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
     let tools = if agent == CLAUDE { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
-    for a in agent_env(agent, port, cache, delegated) { std.sys.arg(mut safe, a) }
+    for a in agent_env(agent, port, cache, !delegated.is_empty()) { std.sys.arg(mut safe, a) }
     if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
     for a in ["THREADLANE_PROXY=$port"] { std.sys.arg(mut safe, a) }
     std.sys.arg(mut safe, cmd.program)

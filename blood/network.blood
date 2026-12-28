@@ -386,7 +386,7 @@ priv fn open_proxy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError 
 }
 
 /// Run an agent with this proxy as its only way to the internet.
-fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = [], delegated: bool = false) -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64, also: Vec<str> = [], delegated: str = "") -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let over = std.sync.Atomic.new(false)
     let door = std.sync.Mutex.new(Door {})
     defer { let _ = std.sync.Mutex.into_inner(move door) }
@@ -407,7 +407,7 @@ fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root
             doors.push(fork {
                 while !over.load(.Acquire) {
                     let fd = std.sys.Net.accept(listener) ?? { std.sys.Clock.sleep(std.time.millis(50)); continue }
-                    serve_one(fd, door, dir, agent, commands, delegated)
+                    serve_one(fd, door, dir, agent, commands, !delegated.is_empty())
                     std.sys.Net.close_quiet(move fd)
                 }
             })
