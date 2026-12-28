@@ -251,6 +251,22 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 1)
         on(mut g, .Menu(MODEL, 0), mut cmds)
         shot(mut g, dir, "models-chat", 860.0, 560.0)
+        // Images for the next message, and one that was sent and can still be taken back.
+        let before = g.projects[0].clone()
+        on(mut g, .MenuShut, mut cmds)
+        for name in ["Pasted image 1", "login-page-error-on-monday.png", "graph.webp"] { g.pics.push(Pic { name: name.clone(), path: "" }) }
+        g.projects[0].runs.push(Run { id: 90, task: before.turns[0], agent: "Claude", status: "Queued", live: true, prompt: "Why is this button red?", names: ["button.png", "theme.png"], due: 102, waiting: SOON, session: "s" })
+        g.now = 100
+        shot(mut g, dir, "images-chat", 1240.0, 760.0)
+        shot(mut g, dir, "images-chat-small", 860.0, 560.0)
+        on(mut g, .Task(before.turns[0]), mut cmds)
+        shot(mut g, dir, "unread-task-small", 860.0, 560.0)
+        g.projects[0] = move before
+        on(mut g, .Task(5), mut cmds)
+        shot(mut g, dir, "images-task-small", 860.0, 560.0)
+        g.pics = []
+        navigate(mut g, 1)
+        on(mut g, .Menu(MODEL, 0), mut cmds)
         g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
         g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false, idle: "Sun Dec 27, 09:00" }
             Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]

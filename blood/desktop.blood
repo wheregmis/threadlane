@@ -35,7 +35,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
 priv fn hold_back(mut r: Run) needs { std.sys.Clock } {
     if !r.approved { return }
     r.due = unix_now().to_u64() + HOLD_BACK
-    r.waiting = "Starts in a moment."
+    r.waiting = SOON
 }
 
 fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
@@ -667,6 +667,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
             let waited = state.asked is .Some(_)
+            if msg is .Tick { state.now = unix_now() }
             if msg is .Scan { state.scanning = false }
             state.save_error = false
             if msg is .Link(url) {

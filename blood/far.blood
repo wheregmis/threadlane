@@ -173,7 +173,7 @@ priv fn view_only(s: State) -> State {
 priv fn put_view(mut s: State, view: State) {
     let own = s.clone()
     s = State {
-        pics: own.pics, projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
+        now: own.now, pics: own.pics, projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
         catalog: own.catalog, setups: own.setups, clis: own.clis, told: own.told, held: own.held, watched: own.watched, badge: own.badge, gathered: own.gathered, options: own.options
         home: own.home, links: own.links, pool: own.pool, nodes: own.nodes, ssh: own.ssh, machines: own.machines, updates: own.updates, space: own.space, settings: own.settings, light: own.light, desktop: own.desktop
         seen_project: own.seen_project, seen_task: own.seen_task, seen_run: own.seen_run, free: own.free, upgrade: own.upgrade, upgrading: own.upgrading, workspace: own.workspace

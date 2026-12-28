@@ -210,7 +210,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 16.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(2))
+                if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(2)) }
+                else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(2)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
                 chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { state(p, k) })
@@ -230,7 +231,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             let waits = last is .Some(j) && waits_only(p.runs[j])
             if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
                 quoted_chip(s, mut v)
-                waiting_pictures(s, mut v)
+                waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
@@ -238,6 +239,12 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                     button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics)
                     button(mut v, "send", "arrow.up", if asked { "Answer" } else { "Resume" }, .Primary, .Resume(j))
                 }
+            }
+            // Without a reply box they go with the next run.
+            else if away(p, k) == 0 && !running && !reviewing && !s.pics.is_empty() {
+                let quiet = muted(mut v)
+                v.text("with", "These go with the next run:", quiet)
+                waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
             }
             if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
@@ -265,6 +272,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
                 pickers(s, mut v)
                 if !p.turns.contains(k) && !lead { order(s, k, mut v) }
+                if narrow(mut v) { run_policy(lead, mut v) }
             }
             model_menu(s, mut v, true)
             if running {
@@ -281,15 +289,19 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 let quiet = muted(mut v)
                 para(mut v, "archived", if away(p, k) == LATER { "Set aside for later. Move it to the tasks to run it." } else { "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch." }, quiet)
             } else {
-                if last_run(p, k) is .None { waiting_pictures(s, mut v) }
                 button_sized(mut v, "attach", "photo", "Attach images", .Quiet, .Fill, .AddPics)
                 button_sized(mut v, "Run task", "play.fill", if lead { "Plan again" } else { "Run task" }, .Primary, .Fill, .Run)
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
             }
-            let quiet = meta(mut v)
-            para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "You approve the launch in Inbox. The agent works on its own branch, in a separate copy of the project." }, quiet)
+            // In the small window it scrolls, so the choices keep their room.
+            if !narrow(mut v) { run_policy(lead, mut v) }
         }
     }
+}
+
+priv fn run_policy(lead: bool, mut v: ui.View<Msg>) {
+    let quiet = meta(mut v)
+    para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "You approve the launch in Inbox. The agent works on its own branch, in a separate copy of the project." }, quiet)
 }
 
 priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<Msg>) {
@@ -305,19 +317,36 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if !run.model.is_empty() { v.text("model", model_words(run.model), quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(j)) }
-            if unread(run) && !run.session.is_empty() { button(mut v, "back", "", "Take back", .Quiet, .TakeBack(j)) }
             chip(mut v, "status", run.status)
         }
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
         else if run.auto { by_itself(mut v, run.prompt) }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
-        if !run.names.is_empty() { let quiet = meta(mut v); para(mut v, "images", picture_words(run.names), quiet) }
-        if !run.waiting.is_empty() {
+        sent_pictures(mut v, run.names)
+        if !run.session.is_empty() { unread_strip(s, run, j, mut v) }
+        if !run.waiting.is_empty() && run.waiting != SOON {
             let quiet = muted(mut v)
             para(mut v, "waiting", run.waiting, quiet)
         }
         if !run.output.trim().is_empty() { prose(mut v, "output", run.output, text_room(mut v, 0.0, 290.0)) }
         if !run.changes.is_empty() { changes(run, j, idle, besides(s, s.projects[s.project]), mut v) }
+    }
+}
+
+/// Shown below a message until an agent reads it, because its writer has only seconds for a second thought.
+priv fn unread_strip(s: State, r: Run, j: u64, mut v: ui.View<Msg>) {
+    if !unread(r) { return }
+    let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+    let left = r.due.to_i64() - s.now
+    // The clock of another computer can differ, and then no number is better than a wrong one.
+    let words = if !r.request.is_empty() { "Waits for your approval in Inbox. $who has not read it." }
+        else if r.due > 0 && left > 0 && left <= HOLD_BACK.to_i64() { "$who reads this in $left second${if left == 1 { "" } else { "s" }}." }
+        else { "$who has not read this yet." }
+    let st = v.style(ui.Style { bg: .Some(wash(v, BG, BLUE, 0.12)), border_w: 1.0, border: .Some(wash(v, BG, BLUE, 0.45)), radius: 9.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } })
+    v.row("unread", ui.Box { align: .Center, gap: 9.0, style: st }) { mut v =>
+        icon(mut v, "icon", "clock", 13.0, BLUE)
+        v.text_box("words", words, .Fill, .Hug, body(mut v))
+        button(mut v, "back", "", "Take back", .Secondary, .TakeBack(j))
     }
 }
 
@@ -351,7 +380,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
         v.col("column", ui.Box { h: .Fill, gap: 14.0, max_w: 780.0 }) { mut v =>
             let box = framed(mut v, 10.0)
             v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
-                waiting_pictures(s, mut v)
+                waiting_pictures(s, text_room(mut v, 780.0, 20.0), mut v)
                 talk(s, mut v, "chat-entry", CHAT_BOX, "Message ${chosen(s)} about this project…", p.draft, .Submit) { move value => .Edit(move value) }
                 v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v =>
                     for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.role.is_empty() && s.agent == i, .Agent(i)) }
@@ -374,7 +403,8 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     if !p.turns.contains(r.task) || away(p, r.task) > 0 || taken_back(r) { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
                         if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, 780.0, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { said(mut v, r.prompt) }
-                        if !r.names.is_empty() { let quiet = meta(mut v); para(mut v, "images", picture_words(r.names), quiet) }
+                        sent_pictures(mut v, r.names)
+                        unread_strip(s, r, i, mut v)
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             icon(mut v, "icon", "sparkle", 13.0, MUTED)
                             let name = strong(mut v)
@@ -383,10 +413,9 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                             if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
                             if r.status != "Done" { chip(mut v, "state", r.status) }
                             push(mut v)
-                            if unread(r) { button(mut v, "back", "", "Take back", .Quiet, .TakeBack(i)) }
                             button(mut v, "open", "", "Open ${tag(p, r.task)}", .Quiet, .Task(r.task))
                         }
-                        if !r.waiting.is_empty() { let quiet = muted(mut v); para(mut v, "waiting", r.waiting, quiet) }
+                        if !r.waiting.is_empty() && r.waiting != SOON { let quiet = muted(mut v); para(mut v, "waiting", r.waiting, quiet) }
                         if !r.output.trim().is_empty() { prose(mut v, "output", r.output, text_room(mut v, 780.0, 0.0)) }
                     }
                 }

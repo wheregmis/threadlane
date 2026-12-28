@@ -7,6 +7,7 @@ const PICTURES: u64 = 8
 const PICTURE_BYTES: u64 = 2097152
 // Models look at less detail than this anyway.
 const PICTURE_SIDE: str = "1600"
+const PICTURE_TILE: f32 = 236.0
 
 @derive(std.Json) struct Pic { name: str, path: str }
 
@@ -110,18 +111,38 @@ fn hang(images: Vec<Paper>, mut shelf: Vec<Paper>) -> str {
 
 fn picture_words(names: Vec<str>) -> str { "${if names.len() == 1 { "1 image" } else { "${names.len()} images" }}: ${std.text.join(names, ", ")}" }
 
-/// The images waiting for the next message, above its box.
-fn waiting_pictures(s: State, mut v: ui.View<Msg>) {
+/// The images waiting for the next message, side by side in `room`.
+fn waiting_pictures(s: State, room: f32, mut v: ui.View<Msg>) {
     if s.pics.is_empty() { return }
+    let across = ((room + 6.0) / (PICTURE_TILE + 6.0)).to_u64()
+    if across == 0 { across = 1 }
     v.col("pictures", ui.Box { gap: 6.0 }) { mut v =>
-        for i in 0..s.pics.len() {
-            v.row("picture$i", ui.Box { align: .Center, gap: 5.0, h: .Fixed(28.0) }) { mut v =>
-                icon(mut v, "icon", "photo", 12.0, BLUE)
-                let words = muted(mut v)
-                v.text("name", short_label(s.pics[i].name, 32), words)
-                row_button(mut v, "drop", "Remove", "Remove ${s.pics[i].name}", .DropPic(i))
+        for first in 0..s.pics.len() {
+            if first % across != 0 { continue }
+            v.row("line$first", ui.Box { gap: 6.0 }) { mut v =>
+                for i in first..first + across {
+                    if i >= s.pics.len() { break }
+                    let tile = v.style(ui.Style { bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 7.0, pad: ui.Insets { left: 9.0 } })
+                    v.row("picture$i", ui.Box { w: .Fixed(PICTURE_TILE), h: .Fixed(32.0), align: .Center, gap: 7.0, style: tile }) { mut v =>
+                        icon(mut v, "icon", "photo", 13.0, BLUE)
+                        let words = body(mut v)
+                        v.text("name", short_label(s.pics[i].name, 17), words)
+                        push(mut v)
+                        row_button(mut v, "drop", "Remove", "Remove ${s.pics[i].name}", .DropPic(i))
+                    }
+                }
             }
         }
+    }
+}
+
+/// The names of the images that went with a message, below its bubble.
+fn sent_pictures(mut v: ui.View<Msg>, names: Vec<str>) {
+    if names.is_empty() { return }
+    v.row("images", ui.Box { justify: .End, align: .Center, gap: 6.0 }) { mut v =>
+        icon(mut v, "icon", "photo", 12.0, MUTED)
+        let quiet = meta(mut v)
+        v.text("names", short_label(picture_words(names), 90), quiet)
     }
 }
 
