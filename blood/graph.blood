@@ -94,8 +94,15 @@ fn graph(p: Project, mut v: ui.View<Msg>) {
                 }
             }
             v.decorative()
-            for at in places {
-                v.col("at${at.task}", ui.Box { w: .Hug, pad: ui.Insets { left: at.x, top: at.y } }) { mut v => node(p, at.task, mut v) }
+            v.col("rows", ui.Box {}) { mut v =>
+                let below: f32 = 0.0
+                for n in 0..places.len() {
+                    // Each line starts at the left edge.
+                    if places[n].x > 0.0 { continue }
+                    if n > 0 { v.spacer("gap$n", .Fixed(1.0), .Fixed(places[n].y - below)) }
+                    below = places[n].y + NODE_H
+                    v.row("row$n", ui.Box { gap: NODE_GAP }) { mut v => for at in places { if at.y == places[n].y { node(p, at.task, mut v) } } }
+                }
             }
         }
         let quiet = meta(mut v)
@@ -110,7 +117,7 @@ priv fn node(p: Project, k: u64, mut v: ui.View<Msg>) {
     let need = waits_for(p, k)
     let names: Vec<str> = []
     for other in need { names.push(tag(p, other)) }
-    press(mut v, "node", "${tag(p, k)}, ${headline(p.tasks[k], 90)}, $status${if names.is_empty() { "" } else { ", after ${std.text.join(names, ", ")}" }}", 0u8, ui.Box { w: .Fixed(NODE_W), h: .Fixed(NODE_H), align: .Center, gap: 9.0 }, st, .Task(k)) { mut v =>
+    press(mut v, "node$k", "${tag(p, k)}, ${headline(p.tasks[k], 90)}, $status${if names.is_empty() { "" } else { ", after ${std.text.join(names, ", ")}" }}", 0u8, ui.Box { w: .Fixed(NODE_W), h: .Fixed(NODE_H), align: .Center, gap: 9.0 }, st, .Task(k)) { mut v =>
         icon(mut v, "state", symbol, 12.0, color)
         v.col("words", ui.Box { gap: 2.0 }) { mut v =>
             let title = face(mut v, 12.0, ui.FACE_MEDIUM, INK)

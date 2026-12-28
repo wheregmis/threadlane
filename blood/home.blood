@@ -76,11 +76,16 @@ priv fn last_line(text: str) -> str {
     short_label(out, 120)
 }
 
-/// The first line with words, without the Markdown marks around it.
+/// The first words of a Markdown text, as plain text.
 priv fn plain_line(text: str) -> str {
-    let line = headline(text.replace("**", "").replace("`", ""), 140)
-    while line.starts_with("#") { line = "${line[1..]}" }
-    "${line.trim()}"
+    for leaf in parse(text) {
+        if leaf.body is .Words { line, level: _ } {
+            let out = ""
+            for piece in line { out.push(piece.text) }
+            if !out.trim().is_empty() { return headline(out, 140) }
+        }
+    }
+    ""
 }
 
 priv fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.View<Msg>| -> ()) {
@@ -117,5 +122,5 @@ test "Home lists the latest end of each task, newest first, and leaves out what 
         Project { tasks: ["c"], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
     assert ended(s, 12) == [(1u64, 0u64), (0u64, 1u64)] && ended(s, 1).len() == 1
-    assert plain_line("\n## **Done** with `x`") == "Done with x"
+    assert plain_line("\n## **Done** with `x`, see [this](https://a.b)") == "Done with x, see this (a.b)"
 }

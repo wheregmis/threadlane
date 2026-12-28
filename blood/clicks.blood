@@ -121,8 +121,15 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // The Inbox shows what the hub asked. Both answers reach the run.
     run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', request = '/ask', question = 'Start Claude?\nAlso test it', rev = $RUN_REV WHERE id = ?", [num(2)])?
     let _ = sync(mut db, mut h.s)?
-    assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Approve once")
-    assert num_at(db.query("SELECT count(*) FROM decisions")?, 0, 0) == 1
+    assert tap(mut h, mut db, mut scene, mut sh, "Inbox")
+    // The key works only once the question has been on screen.
+    for wanted in [0u64, 1] {
+        look(h, mut scene, mut sh)
+        send(mut h, mut scene, .Key { key: .Enter, mods: CMD })
+        handle(mut h, mut db)
+        assert num_at(db.query("SELECT count(*) FROM decisions")?, 0, 0) == wanted
+        for _ in 0..2u64 { on(mut h.s, .Tick, mut ui.Cmds.new<Msg>()) }
+    }
     // A decline can carry a reason.
     run_sql(mut db, "UPDATE runs SET request = '/ask2', question = 'Start it?', rev = $RUN_REV WHERE id = 2", [])?
     let _ = sync(mut db, mut h.s)?
