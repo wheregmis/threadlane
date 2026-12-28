@@ -38,6 +38,10 @@ struct State {
     links: str = ""
     machines: Vec<str> = []
     scanning: bool = false
+    // What the system notifications and the Dock badge last showed, see alerts.blood.
+    told: Vec<Told> = []
+    watched: Vec<u64> = []
+    badge: u64 = 0
     ssh: Vec<str> = []
     nodes: Vec<str> = ["Local"]
     target: u64 = 0

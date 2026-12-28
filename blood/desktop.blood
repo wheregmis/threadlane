@@ -232,7 +232,38 @@ fn workspace() -> str needs { std.sys.Fs, std.sys.Env } {
     std.path.normalize(if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
 }
 
-fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+extern service Setenv {
+    fn set(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+/// What a shell printed after the last mark. Its startup files may print text of their own.
+fn shell_path(output: str) -> str {
+    let parts = std.text.split(output, "THREADLANE_PATH=")
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[parts.len() - 1], "\n")[0].trim().clone()
+}
+
+/// An app opened from the Finder has a bare PATH. The hub it starts must find the agents, git and gh as a terminal does.
+fn adopt_path() needs { std.sys.Process, std.sys.Env, Setenv } {
+    // Interactive, because many people set their PATH in .zshrc or .bashrc.
+    let cmd = std.sys.argv_command([std.os.env("SHELL") ?? "/bin/sh", "-lic", "printf 'THREADLANE_PATH=%s' \"$$(printenv PATH)\""])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 10000000000)
+    let path = shell_path(execute(cmd).output)
+    if path.is_empty() { return }
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(path) ?? return
+        let _ = Setenv.set(c"PATH", text, 1i32)
+    }
+}
+
+test "the PATH is read after whatever a shell prints first" {
+    assert shell_path("Welcome\nTHREADLANE_PATH=/opt/bin:/usr/bin\nBye") == "/opt/bin:/usr/bin"
+    assert shell_path("no such shell").is_empty()
+}
+
+fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
     let s = State { desktop: true }
     let cwd = workspace()
     let db = open_board(cwd, mut s) catch { e => {
@@ -240,6 +271,17 @@ fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Proce
         return 2u8
     } }
     defer bsqlite.Database.close(move db)
+    // The Finder starts apps in the root folder, which is nobody's project.
+    if cwd == "/" {
+        adopt_path()
+        if !s.projects.is_empty() { cwd = s.projects[s.projects.len() - 1].directory.clone() }
+        else {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None
+            let .Some(paths) = picked else { return 0u8 }
+            if paths.is_empty() { return 0u8 }
+            cwd = std.path.normalize(paths[0])
+        }
+    }
     try {
         add_project(mut db, cwd)?
         let _ = sync(mut db, mut s)?
@@ -268,6 +310,7 @@ fn desktop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Proce
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }
+            if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
             ticks += 1
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.

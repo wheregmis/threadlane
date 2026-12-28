@@ -51,6 +51,20 @@ version 2, installed as `opencode2`.
 While an agent works, its task shows its latest messages and steps. The final
 answer replaces them. `threadlane show T-1` prints the same.
 
+## The Mac app and notifications
+
+`scripts/bundle-blood.sh` builds `blood/Threadlane.app` for macOS 15 or later.
+Opened from the Finder, it starts on the project you added last, or asks for a
+folder, and takes the PATH of your login shell so that it finds your agents.
+
+The app shows a notification when an agent has a question, when GitHub has news
+about a pull request and when a run fails. A question gets one reminder after 10
+minutes, and its notification goes away once you answer it anywhere. Click a
+notification to open the Inbox or the failed task. The Dock icon counts what
+waits for you. macOS shows none of these while Threadlane is in front, and there
+are none while it is closed. It also refuses them for an app in a temporary
+folder or started with `make run`; the Dock count still works there.
+
 ## Choose a model
 
 Runs use the default model of the agent's CLI. To pick another, open **Default

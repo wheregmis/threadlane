@@ -4,7 +4,7 @@ const PAGES: [str; 9] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "R
 const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Setenv } {
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--threadlane-worker" { return work(args[1], "Local", std.path.resolve(".") ?? ".") }
         if args.len() == 2 && args[0] == "--claude-hook" { return claude_hook(args[1]) }
@@ -52,9 +52,6 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 fn sidebar(s: State, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(rgb(SIDE)), pad: ui.Insets.all(10.0) })
-    let waiting = 0u64
-    for job in s.live { if !job.request.is_empty() { waiting += 1 } }
-    for p in s.pulls { if !p.news.is_empty() { waiting += 1 } }
     v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
         // The window buttons sit over this corner.
         v.spacer("traffic", .Fixed(1.0), .Fixed(24.0))
@@ -64,7 +61,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.text("name", "Threadlane", name)
         }
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
-        nav(mut v, "Inbox", "tray", "Inbox", waiting, false, s.page == 0 && !s.adding && !s.creating, .Go(0))
+        nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.page == 0 && !s.adding && !s.creating, .Go(0))
         nav(mut v, "Team", "person.2", "Team", 0, false, s.page == 6 && !s.adding && !s.creating, .Go(6))
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
