@@ -88,7 +88,7 @@ priv fn plain_line(text: str) -> str {
     ""
 }
 
-priv fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.View<Msg>| -> ()) {
+fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
         v.row("title", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             let name = strong(mut v)

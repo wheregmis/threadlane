@@ -86,6 +86,7 @@ fn unpack(mut reply: Reply, a: u64) {
         let id = value(row, key)
         if !id.is_empty() && !id.starts_with("-") { reply.session = id.clone() }
         let kind = value(row, if a == 3 { "event" } else { "type" })
+        count_use(row, a, kind, mut reply)
         if kind == "error" {
             let error = row.field("error") ?? row
             reply.error = value(error, "message")

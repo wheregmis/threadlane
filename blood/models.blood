@@ -96,18 +96,24 @@ fn list_models(agent: u64) -> Vec<Model> needs { std.sys.Process, std.sys.Clock 
 
 /// Claude lists its models in the reply that opens a session. No turn is sent.
 fn claude_catalog() -> str needs { std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.argv_command(["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
+    converse(["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
+        "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n", "\"control_response\"")
+}
+
+/// Write to a program and return the first line of its answer that contains `mark`.
+fn converse(args: Vec<str>, say: str, mark: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.argv_command(args)
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) ?? return ""
     defer child.abort()
-    let ask = std.bytes.of_str("{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n")
+    let ask = std.bytes.of_str(say)
     child.write_all(ask.view_of()) ?? return ""
     let out = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + 20000000000
     while std.sys.Clock.now() < until && out.len() < CAPTURE {
         if (child.read_stdout_within(mut out, 500000000) ?? 1) == 0 { break }
         if out.is_empty() || out.byte(out.len() - 1) != 10 { continue }
-        for line in std.text.lines(out.to_str() ?? "") { if line.contains("\"control_response\"") { return line.clone() } }
+        for line in std.text.lines(out.to_str() ?? "") { if line.contains(mark) { return line.clone() } }
     }
     ""
 }

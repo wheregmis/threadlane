@@ -218,6 +218,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "routines-small", 860.0, 560.0)
         g.routine_edit = 0
         g.routine_text = ""
+        let spent = g.clone()
+        for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
+        spent.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
+        navigate(mut spent, USAGE)
+        shot(mut spent, dir, "usage", 1240.0, 760.0)
+        shot(mut spent, dir, "usage-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
         g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }]
         navigate(mut g, 0)

@@ -1,6 +1,6 @@
 namespace threadlane
 
-const PAGES: [str; 11] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines", "Team", "Approvals", "Notes", "Home", "Settings"]
+const PAGES: [str; 12] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines", "Team", "Approvals", "Notes", "Home", "Settings", "Usage"]
 const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
 
 pub fn main() -> u8 {
@@ -22,6 +22,7 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
+        if args.len() == 1 && args[0] == "--limits" { return save_limits() }
         if args.len() == 1 && args[0] == "--models" { return save_models() }
         if args.len() == 1 && (args[0] == "--check-update" || args[0] == "--install-update") { return if update(base_dir(), args[0] == "--install-update").problem.is_empty() { 0u8 } else { 1u8 } }
         if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
@@ -49,6 +50,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 else if s.creating { task_form(s, mut v) }
                 else if s.page == 0 { inbox(s, mut v) }
                 else if s.page == SETTINGS { settings_page(s, mut v) }
+                else if s.page == USAGE { usage_page(s, mut v) }
                 else if s.page == 9 { home_page(s, mut v) }
                 else if s.page == 1 { transcript(s, mut v) }
                 else if s.page == 3 { history(s.projects[s.project], mut v) }
@@ -78,6 +80,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         nav(mut v, "Home", "house", "Home", 0, false, s.page == 9 && !s.adding && !s.creating, .Go(9))
         nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.page == 0 && !s.adding && !s.creating, .Go(0))
         nav(mut v, "Team", "person.2", "Team", 0, false, s.page == 6 && !s.adding && !s.creating, .Go(6))
+        nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.page == USAGE && !s.adding && !s.creating, .Go(USAGE))
         nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.page == SETTINGS && !s.adding && !s.creating, .Go(SETTINGS))
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
@@ -126,6 +129,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             else if s.page == 0 { ("Inbox", "Agents wait here until you answer.") }
             else if s.page == 9 { ("Home", "What needs you, what is running and what finished, in every project.") }
             else if s.page == SETTINGS { ("Settings", "How Threadlane looks and starts on this computer.") }
+            else if s.page == USAGE { ("Usage", "What agents used, in every project.") }
             else if s.page == 6 { ("Team", "Agents with a role, for every project.") }
             else { ("Machines", "The selected machine runs the next task.") }
         v.row("header", ui.Box { align: .Center }) { mut v =>
@@ -180,7 +184,7 @@ fn banner(mut v: ui.View<Msg>, key: str, symbol: str, color: u32, text: str, lab
 fn banners(s: State, mut v: ui.View<Msg>) {
     if s.save_error { banner(mut v, "error", "exclamationmark.triangle.fill", RED, "Could not save changes to disk.", "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.page == 4 { "" } else { "See copies" }, .Go(4)) }
-    if s.page == 0 || s.page == 9 || s.page == SETTINGS || s.adding || s.creating { return }
+    if s.page == 0 || s.page == 9 || s.page == USAGE || s.page == SETTINGS || s.adding || s.creating { return }
     for job in s.live {
         if job.request.is_empty() { continue }
         let run = s.projects[job.project].runs[job.index]

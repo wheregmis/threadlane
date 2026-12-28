@@ -134,11 +134,17 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Go(page) => {
             if page == 4 { sweep_later("look") }
             if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
+            if page == USAGE {
+                show_usage(mut s)
+                let exe = std.sys.Process.self_path() ?? return
+                let _ = detached(std.sys.argv_command([exe.clone(), "--limits"]))
+            }
             if page == SETTINGS { s.login = at_login(); s.quiet_text = hours_text(s.settings) }
         }
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
+        .Period(n) => { s.period = n; show_usage(mut s) }
         .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
         .SaveQuiet => {
             let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }
@@ -411,6 +417,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
+            if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }

@@ -105,7 +105,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
 }
 
 priv const KEYS: [(str, str); 8] = [
-    ("Search tasks, projects and commands", "⌘K"), ("New task", "⌘N"), ("Open a project folder", "⌘O"), ("Home, Inbox, Team and Machines", "⌘1 to ⌘4")
+    ("Search tasks, projects and commands", "⌘K"), ("New task", "⌘N"), ("Open a project folder", "⌘O"), ("Home, Inbox, Team, Machines and Usage", "⌘1 to ⌘5")
     ("Settings", "⌘,"), ("Approve or decline the open question in Inbox", "⌘↩ and ⌘⌫"), ("Pick an answer in Inbox", "1 to 9"), ("Leave a task or a review", "esc")
 ]
 

@@ -660,7 +660,8 @@ fn history(p: Project, mut v: ui.View<Msg>) {
                 let small = meta(mut v)
                 v.text_box("id", tag(p, run.task), .Fixed(44.0), .Hug, small)
                 v.text_box("task", name, .Fill, .Hug, ink)
-                v.text("details", worker(run), small)
+                let used = use_words(run.used)
+                v.text("details", if used.is_empty() { worker(run) } else { "${worker(run)} · $used" }, small)
                 v.row("slot", ui.Box { w: .Fixed(130.0) }) { mut v => chip(mut v, "state", run.status) }
             }
         }

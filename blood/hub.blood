@@ -33,6 +33,9 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     @std.Json(omit_empty) role: str = ""
     // Threadlane started this turn, not a message from the person.
     auto: bool = false
+    // What it used, and when its last answer came.
+    used: Used = Used {}
+    at: u64 = 0
 }
 
 struct Live {
@@ -52,6 +55,9 @@ struct Live {
     @std.Json(omit_empty) error: str = ""
     limit: bool = false
     wait: u64 = 0
+    // What the turn used, and how full the plan's limits are.
+    used: Used = Used {}
+    @std.Json(omit_empty) windows: Vec<Window> = []
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -286,6 +292,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
+        note_use(mut db, s.home, r, reply)?
         if postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }

@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 14
+const SCHEMA_VERSION: u64 = 15
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -38,6 +38,8 @@ const SCHEMA_12: [str; 2] = ["ALTER TABLE decisions ADD COLUMN at INTEGER NOT NU
 const SCHEMA_13: [str; 2] = ["ALTER TABLE runs ADD COLUMN auto INTEGER NOT NULL DEFAULT 0", "ALTER TABLE projects ADD COLUMN paused INTEGER NOT NULL DEFAULT 0"]
 // What a routine found when it last ran, so that it can skip a time when nothing changed.
 const SCHEMA_14: [str; 5] = ["ALTER TABLE routines ADD COLUMN now INTEGER NOT NULL DEFAULT 0", "ALTER TABLE routines ADD COLUMN seen TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN ran INTEGER NOT NULL DEFAULT 0", "ALTER TABLE routines ADD COLUMN idle TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN github TEXT NOT NULL DEFAULT ''"]
+// What each run used, see usage.blood, and choices for the hub, see options.blood.
+const SCHEMA_15: [str; 3] = ["ALTER TABLE runs ADD COLUMN used TEXT NOT NULL DEFAULT ''", "ALTER TABLE runs ADD COLUMN at INTEGER NOT NULL DEFAULT 0", "CREATE TABLE options(name TEXT PRIMARY KEY, value TEXT NOT NULL)"]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -87,6 +89,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 12 { for sql in SCHEMA_12 { let _ = tx.exec(sql)? } }
         if found < 13 { for sql in SCHEMA_13 { let _ = tx.exec(sql)? } }
         if found < 14 { for sql in SCHEMA_14 { let _ = tx.exec(sql)? } }
+        if found < 15 { for sql in SCHEMA_15 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -278,7 +281,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                 break
             }
         }
-        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
         for i in 0..runs.len() {
             changed = true
             if num_at(runs, i, 16) > s.seen_run { s.seen_run = num_at(runs, i, 16) }
@@ -288,7 +291,8 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
                     session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
                     publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
                     waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
-                    stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1 }
+                    stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
+                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26) }
                 place(mut s, n, move run)
                 break
             }

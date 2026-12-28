@@ -1,10 +1,10 @@
 namespace threadlane
 
 const PALETTE: u8 = 3
-const PAGE_ICONS: [str; 11] = ["tray", "bubble.left", "checklist", "clock.arrow.circlepath", "desktopcomputer", "clock", "person.2", "checkmark.shield", "note.text", "house", "gearshape"]
+const PAGE_ICONS: [str; 12] = ["tray", "bubble.left", "checklist", "clock.arrow.circlepath", "desktopcomputer", "clock", "person.2", "checkmark.shield", "note.text", "house", "gearshape", "chart.bar"]
 const SETTINGS: u64 = 10
 // The pages that belong to no project, in the order of their shortcuts.
-const PLACES: [u64; 5] = [9, 0, 6, 4, SETTINGS]
+const PLACES: [u64; 6] = [9, 0, 6, 4, USAGE, SETTINGS]
 const CMD: ui.Mods = ui.Mods { cmd: true }
 
 /// Something the palette can do. `keys` shows its shortcut.

@@ -140,6 +140,21 @@ it does not ask again. Stop withdraws a waiting run, for example to give the tas
 another agent. Any other failure, such as an expired login, ends the run and shows
 the CLI's own message.
 
+## See what agents used
+
+**Usage** in the sidebar shows tokens and cost for the last 7 days, 30 days or all
+time, by agent, by project and for the ten tasks that used the most. Run history and
+`threadlane show T-1` give it for each run. A follow-up counts only its own share.
+
+- Claude and OpenCode report a price. It is what the API would charge, also when you
+  have a plan. Codex and Antigravity report only tokens.
+- Plan limits show how much of Codex's and Claude's limits is used. Threadlane asks
+  Codex when you open the page. Claude tells it with every run on this computer, so its
+  numbers are as old as the last run.
+- Runs from before this existed are not counted.
+
+In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage all`.
+
 ## Give agents a role
 
 **Team** holds agents with a role: a name, instructions, a CLI, a model and an effort. Pick one
