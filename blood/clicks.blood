@@ -254,10 +254,10 @@ test "deleting a space first says what will be lost" {
         let other = open_store("$root/spaces/Acme")?
         defer bsqlite.Database.close(move other)
         add_project(mut other, "/client")?
-        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 760.0 }
-        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 1300.0 }
+        let sh = ui.Window.open(1240.0, 1300.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
-        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 1300.0)
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.view.space_sure == "Acme" && h.s.view.space_loss == "1 project"
         assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.view.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")

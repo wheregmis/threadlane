@@ -66,43 +66,54 @@ fn apply_look(mut s: State) needs { std.sys.Process } {
 
 fn settings_page(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
-    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-        option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
-            ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
-        }
-        space_card(s, mut v)
-        option(mut v, "login", "Start at login", if s.view.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
-            button(mut v, "toggle", "", if s.view.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
-        }
-        if std.os.macos() {
-            option(mut v, "awake", "Keep this Mac awake", if stays_awake(s) { "While agents work, it does not go to sleep by itself. Closing the lid still puts it to sleep." } else { "Off. Agents stop while this Mac sleeps." }) { mut v =>
-                button(mut v, "toggle", "", if stays_awake(s) { "Turn off" } else { "Turn on" }, .Secondary, .Option("awake", if stays_awake(s) { "off" } else { "" }))
+    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 20.0 }) { mut v =>
+        section(mut v, "this", "This computer", 0) { mut v =>
+            option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
+                ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
+            }
+            rule(mut v, "line1")
+            option(mut v, "login", "Start at login", if s.view.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+                button(mut v, "toggle", "", if s.view.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+            }
+            if std.os.macos() {
+                rule(mut v, "r1")
+                option(mut v, "awake", "Keep this Mac awake", if stays_awake(s) { "While agents work, it does not go to sleep by itself. Closing the lid still puts it to sleep." } else { "Off. Agents stop while this Mac sleeps." }) { mut v =>
+                    button(mut v, "toggle", "", if stays_awake(s) { "Turn off" } else { "Turn on" }, .Secondary, .Option("awake", if stays_awake(s) { "off" } else { "" }))
+                }
+            }
+            rule(mut v, "line3")
+            option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
+                if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
             }
         }
-        let hours = hours_text(s.settings)
-        option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
-            let field = inset(mut v)
-            v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
-                entry(mut v, "hours", "22:00-07:00", s.view.quiet_text) { move text => .QuietText(move text) }
-                v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
+        section(mut v, "work", "Work", 0) { mut v =>
+            option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
+                v.row("hours", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
             }
-            button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet)
+            rule(mut v, "line1")
+            option(mut v, "tidy", "Archive finished tasks", "After this time, a task that is done leaves the board. Tasks with an open pull request stay. You can restore an archived task.") { mut v =>
+                v.row("days", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    for n in TIDY_DAYS { pill(mut v, match n { 0 => "Never", 1 => "1 day", 7 => "1 week", _ => "30 days" }, (std.json.decode<u64>(option_of(s, "tidy")) ?? 0) == n, .Option("tidy", if n == 0 { "" } else { "$n" })) }
+                }
+            }
         }
-        option(mut v, "gather", "News notifications", "Finished work and news from GitHub can wait to be shown together. Questions always come at once.") { mut v =>
-            ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
-        }
-        option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
-            v.row("hours", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
-        }
-        option(mut v, "tidy", "Archive finished tasks", "After this time, a task that is done leaves the board. Tasks with an open pull request stay. You can restore an archived task.") { mut v =>
-            v.row("days", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
-                for n in TIDY_DAYS { pill(mut v, match n { 0 => "Never", 1 => "1 day", 7 => "1 week", _ => "30 days" }, (std.json.decode<u64>(option_of(s, "tidy")) ?? 0) == n, .Option("tidy", if n == 0 { "" } else { "$n" })) }
+        section(mut v, "news", "Notifications", 0) { mut v =>
+            let hours = hours_text(s.settings)
+            option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
+                let field = inset(mut v)
+                v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
+                    entry(mut v, "hours", "22:00-07:00", s.view.quiet_text) { move text => .QuietText(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
+                }
+                button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet)
+            }
+            rule(mut v, "line1")
+            option(mut v, "gather", "News notifications", "Finished work and news from GitHub can wait to be shown together. Questions always come at once.") { mut v =>
+                ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
             }
         }
         cli_card(s, mut v)
-        option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
-            if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
-        }
+        space_card(s, mut v)
         let box = framed(mut v, 14.0)
         v.col("keys", ui.Box { style: box, gap: 9.0 }) { mut v =>
             let title = strong(mut v)
@@ -127,8 +138,7 @@ priv const KEYS: [(str, str); 8] = [
 
 /// One setting: its name, what it does and its control.
 priv fn option(mut v: ui.View<Msg>, key: str, name: str, about: str, control: |mut ui.View<Msg>| -> ()) {
-    let box = framed(mut v, 14.0)
-    v.row(key, ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+    v.row(key, ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.all(10.0) }) { mut v =>
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             let title = strong(mut v)
             let quiet = muted(mut v)

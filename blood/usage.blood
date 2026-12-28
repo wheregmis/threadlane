@@ -253,6 +253,7 @@ fn usage_page(s: State, mut v: ui.View<Msg>) {
                     press(mut v, "row$n", "${g.name}, ${group_line(g)}", 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
                         let ink = body(mut v)
                         let small = meta(mut v)
+                        if by == 0 { portrait(mut v, "face", g.name, 20.0) }
                         v.text_box("name", g.name, .Fill, .Hug, ink)
                         v.text("used", group_line(g), small)
                     }

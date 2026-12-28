@@ -320,7 +320,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             m.agent = AGENTS[s.view.agent].clone()
             m.model = picked(s)
             s.view.notice = save_member(mut db, s.team, m)?
-            if s.view.notice.is_empty() { s.view.member = Member {} }
+            if s.view.notice.is_empty() { s.view.member = Member {}; s.view.member_open = false }
         }
         .DropMember(name) => {
             let _ = drop_member(mut db, name)?
