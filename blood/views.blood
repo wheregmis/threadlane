@@ -12,8 +12,7 @@ fn state(p: Project, k: u64) -> str {
     if p.leads.contains(k) && latest(p, k) == "Done" {
         for run in p.runs { if run.live && run.task < p.goals.len() && p.goals[run.task] == p.ids[k] { return "Running" } }
     }
-    for run in p.runs { if run.task == k && !taken_back(run) { return latest(p, k) } }
-    "Not started"
+    if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
 }
 
 /// The task's number, the same one the terminal commands use.
@@ -158,11 +157,12 @@ fn board(s: State, mut v: ui.View<Msg>) {
 /// The agent and machine for the next run.
 fn pickers(s: State, mut v: ui.View<Msg>) {
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+    let off = s.projects[s.project].off.clone()
     v.col("agents", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Agent", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
-        for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], "", s.role.is_empty() && s.agent == a, .Agent(a)) }
-        for m in s.team { choice(mut v, "team-${m.name}", short_label(m.name, 18), m.agent, s.role == m.name, .Role(m.name.clone())) }
+        for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], if off.contains(AGENTS[a]) { "Off here" } else { "" }, s.role.is_empty() && s.agent == a, .Agent(a)) }
+        for m in s.team { choice(mut v, "team-${m.name}", short_label(m.name, 18), if off.contains(m.name) || off.contains(m.agent) { "Off here" } else { m.agent.clone() }, s.role == m.name, .Role(m.name.clone())) }
     }
     v.col("targets", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Machine", quiet)

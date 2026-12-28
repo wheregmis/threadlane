@@ -108,6 +108,7 @@ fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     if r.role.is_empty() || !r.session.is_empty() { return "" }
     let m = find_member(s.team, r.role) ?? return ""
     if m.backup.is_empty() || m.backup == r.agent || !offers(s, r.node, agent_index(m.backup)) { return "" }
+    if project_of(s, r.id) is .Some(i) && s.projects[i].off.contains(m.backup) { return "" }
     move m.backup
 }
 
@@ -224,6 +225,19 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         r.tree = "*"
         let _ = enqueue(mut db, task, r)?
         let s = State { projects: [], home: "/board" }
+        // Someone who is off here gets nothing new, by role or by CLI, and is no backup.
+        let _ = sync(mut db, mut s)?
+        for name in ["reviewer", "claude"] {
+            assert switch_agent(mut db, s, s.projects[0], name, false)?.is_empty()
+            hub_step(mut db, mut s)?
+            hub_step(mut db, mut s)?
+            assert s.live[0].dir.is_empty() && s.projects[0].runs[0].waiting == "${s.projects[0].off[0]} is switched off in this project"
+            let _ = switch_agent(mut db, s, s.projects[0], name, true)?
+        }
+        assert !switch_agent(mut db, s, s.projects[0], "nobody", false)?.is_empty()
+        let away = s.clone()
+        away.projects[0].off = ["Codex"]
+        assert stand_in(s, s.projects[0].runs[0]) == "Codex" && stand_in(away, s.projects[0].runs[0]).is_empty()
         hub_step(mut db, mut s)?
         let .Some(first) = read_ticket(s.live[0].dir) else { assert false; return }
         assert first.agent == 1 && first.model == "opus#high" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}"

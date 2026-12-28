@@ -322,6 +322,10 @@ An agent with a role can be stricter than the project, never looser. In **Team**
 what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
 Commands you always allow in a project stay allowed.
 
+To keep an agent out of one project, switch it off under **Approvals**, or with
+`threadlane project off codex`. It gets no new work there, a lead does not plan with it,
+and it does not step in for another agent. What it is doing goes on.
+
 A lead's plan, any change on GitHub and an agent's question wait for you in every mode.
 
 Agents cannot approve or start work in your name. The system lets Claude and

@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 20
+const SCHEMA_VERSION: u64 = 21
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -54,6 +54,7 @@ const SCHEMA_20: [str; 3] = ["CREATE TABLE images(id INTEGER PRIMARY KEY, run IN
 const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INTEGER NOT NULL, at INTEGER NOT NULL, what TEXT NOT NULL, live INTEGER NOT NULL)", "CREATE INDEX steps_run ON steps(run)"
     "CREATE TRIGGER run_added AFTER INSERT ON runs WHEN NEW.live = 1 BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"
     "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
+const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAULT '[]'"
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -109,6 +110,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 18 { for sql in SCHEMA_18 { let _ = tx.exec(sql)? } }
         if found < 19 { for sql in SCHEMA_19 { let _ = tx.exec(sql)? } }
         if found < 20 { for sql in SCHEMA_20 { let _ = tx.exec(sql)? } }
+        if found < 21 { let _ = tx.exec(SCHEMA_21)? }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -403,7 +405,7 @@ test "a message is taken back until an agent reads it" {
             // What the worker's refusal is stored as.
             if n == 1 { let _ = run_sql(mut db, "UPDATE runs SET status = 'Declined', output = ?, live = 0, rev = $RUN_REV WHERE live = 1", [txt("$REFUSED$TAKEN")])? }
             let _ = sync(mut db, mut s)?
-            assert taken_back(s.projects[0].runs[n]) == (n < 2)
+            assert taken_back(s.projects[0].runs[n]) == (n < 2) && (state(s.projects[0], 0) == "Not started") == (n < 2)
         }
     }
 }

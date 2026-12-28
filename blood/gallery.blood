@@ -295,6 +295,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "pull-task", 860.0, 560.0)
         navigate(mut g, 7)
         g.projects[0].mode = 1
+        g.projects[0].off = ["Antigravity"]
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
         g.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined, \"Leave the title alone\": Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed by your settings: Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }]
         shot(mut g, dir, "approvals", 1240.0, 760.0)
