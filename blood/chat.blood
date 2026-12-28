@@ -61,12 +61,12 @@ fn meet(mut s: State, keep: bool) {
 /// Not `picked`, which may hold a choice made for a task.
 fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m) { m.model.clone() } else { "" } }
 
-/// The conversation with whoever is chosen, on the chosen machine.
+/// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node == s.nodes[s.target] && r.agent == AGENTS[s.view.agent] && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
+        if r.node == s.nodes[s.target] && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
     }
     .None
 }

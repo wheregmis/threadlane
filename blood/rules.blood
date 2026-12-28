@@ -168,12 +168,14 @@ priv fn verdict_mark(words: str) -> (str, u32) {
         else if words.starts_with("Declined") { ("xmark.circle.fill", MUTED) } else if words.starts_with("Saved") { ("clock", MUTED) } else { ("bubble.left", MUTED) }
 }
 
-/// What agents do in a mode: each thing, a note on it, and whether they do it without asking. `plans` says whether any plan may start.
-priv fn mode_effects(m: u64, plans: bool) -> Vec<(str, str, bool)> {
+/// What may start automatically: the lead and goal switches are independent.
+priv fn mode_effects(m: u64, lead: bool, plans: bool, paused: bool) -> Vec<(str, str, bool)> {
+    let eligible = m == 3 && !paused
     [
-        ("Start the tasks you ask for", if m == 0 { "Each one waits in Inbox. Chat starts at once, except with Antigravity." } else { "Follow-ups and messages too." }, m > 0)
+        ("Start the tasks you ask for", if m == 0 { "Each one waits in Inbox. Chat starts at once, except with Antigravity." } else { "Follow-ups and messages too. Team and machine limits apply." }, m > 0 && !paused)
         ("Claude reads files and runs commands", if m < 2 { "It asks each time, except for what you always allow below." } else { "Within the machine's file and network limits. A new site may still ask. Use this only for projects you trust." }, m >= 2)
-        ("Start more work from a plan", if m < 3 { "Plans wait in Inbox." } else if !plans { "Plans wait in Inbox, because you switched this off below." } else { "Up to 12 tasks at a time, from Chat or a goal. This uses your quota." }, m == 3 && plans)
+        ("Start work from Chat", if paused { "This project is paused." } else if m < 3 || !lead { "The lead's plans wait in Inbox." } else { "Up to 12 eligible tasks from your message to the lead. Team, machine and worker limits apply." }, eligible && lead)
+        ("Start more work from a goal", if paused { "This project is paused." } else if m < 3 || !plans { "Goal plans wait in Inbox." } else { "Up to 12 eligible tasks from a new goal. Team, machine and worker limits apply." }, eligible && plans)
         ("Change anything on GitHub", "This asks in every mode.", false)
     ].to_vec()
 }
@@ -211,19 +213,19 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
             let box = framed(mut v, 4.0)
             v.col("effects", ui.Box { style: box }) { mut v =>
-                let all = mode_effects(now, auto_enabled(s, p.id, "lead") || auto_enabled(s, p.id, "plans"))
+                let all = mode_effects(now, auto_enabled(s, p.id, "lead"), auto_enabled(s, p.id, "plans"), p.paused || p.gone_as > 0)
                 for n in 0..all.len() {
                     let (name, note, free) = all[n]
                     if n > 0 { rule(mut v, "line$n") }
                     option(mut v, "effect$n", name, note) { mut v =>
                         v.row("answer", ui.Box { w: .Fixed(92.0), align: .Center, gap: 6.0 }) { mut v =>
                             icon(mut v, "icon", if free { "checkmark.circle.fill" } else { "questionmark.circle.fill" }, 12.0, if free { GREEN } else { AMBER })
-                            v.text("words", if free { "On its own" } else { "Asks you" }, face(mut v, 13.0, ui.FACE_MEDIUM, SOFT))
+                            v.text("words", if free { "May start" } else { "Asks you" }, face(mut v, 13.0, ui.FACE_MEDIUM, SOFT))
                         }
                     }
                 }
             }
-            para(mut v, "always", "Agents' own questions always wait for you. An agent on your team can be stricter than this.", meta(mut v))
+            para(mut v, "always", "GitHub changes always wait for you. Agent questions also wait, except those the lead can answer in Auto. Team, machine and space limits can be stricter.", meta(mut v))
         }
         group(mut v, "rules", "Always allowed", "Agents do these here without asking. Choose Always allow on a question in Inbox to add one.") { mut v =>
             let any = false
@@ -287,4 +289,16 @@ test "a rule covers one exact command in one project" {
     // No mode or rule covers a launch or a push.
     for text in ["Start Claude on Local?\nClaude wants to run a command", "Push threadlane/x from Local to origin?"] { assert !granted(s, Project { id: 1, mode: 2 }, "", text) && rule_for(text).is_empty() }
     assert granted(s, Project { id: 2, mode: 2 }, "", q)
+}
+
+
+test "approval summary represents the independent Chat and goal settings" {
+    for (lead, plans) in [(true, false), (false, true), (true, true), (false, false)] {
+        let rows = mode_effects(3, lead, plans, false)
+        assert rows[2].2 == lead && rows[3].2 == plans && !rows[4].2
+        let paused = mode_effects(3, lead, plans, true)
+        assert !paused[2].2 && !paused[3].2
+        let trust = mode_effects(2, lead, plans, false)
+        assert !trust[2].2 && !trust[3].2
+    }
 }

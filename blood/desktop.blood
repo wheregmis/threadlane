@@ -84,11 +84,11 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
     if !pressed && !model_ready(mut s) { return }
     let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
-    // Keep a conversation on the same project, machine and provider.
+    // Keep a conversation on the same project and machine, with the same member or CLI. `seat` decides which CLI a member has.
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
+        if r.node != run.node || (r.role.is_empty() && r.agent != run.agent) || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
         // The answer itself decides, not what waits behind it.
         if r.status == NEXT && p.runs.any(|x| x.task == r.task && x.live && x.id != r.id) { continue }
         if r.live && !waits_only(r) {

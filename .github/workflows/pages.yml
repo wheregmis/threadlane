@@ -1,0 +1,47 @@
+name: Website
+
+on:
+  pull_request:
+    paths: ["website/**", "blood/icon.png", ".github/workflows/pages.yml"]
+  push:
+    branches: [main]
+    paths: ["website/**", "blood/icon.png", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Build static site
+        run: |
+          mkdir "$RUNNER_TEMP/site"
+          cp website/index.html website/style.css blood/icon.png "$RUNNER_TEMP/site/"
+          python3 website/test_site.py "$RUNNER_TEMP/site"
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name != 'pull_request'
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy website
+        id: deployment
+        uses: actions/deploy-pages@v5

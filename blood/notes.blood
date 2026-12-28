@@ -88,6 +88,7 @@ fn past_text(s: State, p: Project, j: u64) -> str {
     let r = p.runs[j]
     // A routine has its own way to say this.
     for x in s.routines { if x.task == p.tasks[r.task].id { return "" } }
+    if p.tasks[r.task].kind == CHAT { return handover(s, p, j) }
     let rows: Vec<str> = []
     for n in 0..j {
         let old = p.runs[j - 1 - n]

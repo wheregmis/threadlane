@@ -44,6 +44,8 @@ const PLAN_LIMIT: u64 = 12
     @std.Json(omit_empty) text: str = ""
     // Threadlane writes this one: the numbers of the tasks that came of the plan.
     @std.Json(omit_empty) made: Vec<u64> = []
+    // And the ones that the lead sent back in this turn, see wakes.blood.
+    @std.Json(omit_empty) fixed: Vec<u64> = []
 }
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
@@ -329,7 +331,10 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 if p.runs[j].live { ready = false }
                 if !p.runs[j].publish { lead = .Some(j) }
             }
-            let lines: Vec<str> = ["The tasks from your plan have ended. Results:"]
+            let lines: Vec<str> = [REPORT.clone()]
+            let told_runs: Vec<u64> = []
+            let left = FIX_LIMIT
+            let mine = false
             for id in children {
                 // A goal for another project is a task there.
                 let home = p.clone()
@@ -339,6 +344,10 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 let names = unmet(home, k)
                 let status = if last_work(home, k) is .Some(j) && !home.runs[j].live { "${home.runs[j].status}\n${if guest_of(s, home.runs[j].node) > 0 { GUEST_NOTE } else { "" }}${short_label(home.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
                 lines.push("\n## T-$id ${headline(home.tasks[k].text, 100)}\nStatus: $status")
+                if p.tasks[g].kind != CHAT { continue }
+                if review_runs(home, k) { ready = false; break }
+                if review_of(home, k) is .Some(at) { lines.push("Its review: ${if home.runs[at].live { "Has not started. ${home.runs[at].waiting}" } else { "${home.runs[at].status}\n${short_label(home.runs[at].output, 3000)}" }}"); if !home.runs[at].live { told_runs.push(home.runs[at].id) } }
+                if followed(home, k) { mine = true; if last_work(home, k) is .Some(j) { told_runs.push(home.runs[j].id) }; if fixes_left(home, k) < left { left = fixes_left(home, k) } }
             }
             let .Some(j) = lead else { break }
             if !ready { break }
@@ -346,10 +355,13 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             if parts.len() > 1 { lines.push("\nThe person did not want these tasks from your plan, so do not propose them again: ${parts[parts.len() - 1]}") }
             lines.push("\nTell the person what was achieved, what failed and what they should check, in a few sentences. Each task's changes are on its own branch, not merged. Propose more tasks only if the goal is not met.\n\n$PLAN_FORM")
             let r = p.runs[j].clone()
+            if mine && may_follow(s, p, r) { lines.push("\n${leeway(left)}") }
             told.push(goal)
             db.transaction_immediate { mut tx =>
-                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true, auto: true })?
+                // Someone may have written to it a moment ago. Then this goes in later.
+                if enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true, auto: true })? == 0 { return }
                 let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1 WHERE goal = ? AND reported = 0", [num(goal)])?
+                mark_told(mut tx, told_runs)?
             }?
             break
         }
