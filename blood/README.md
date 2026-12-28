@@ -28,7 +28,7 @@ root, `make run` targets the checkout. Override it with
 `THREADLANE_WORKSPACE=/absolute/path/to/repo make run`. Launching the binary
 directly uses its working directory by default. This setting applies to Local. Each SSH worker has its own workspace.
 
-The **Tasks** board opens with your own saved cards or an empty checkout.
+A project opens on **Chat**, with its tasks on the next tab. The **Tasks** board starts with your own saved cards or an empty checkout.
 The **+** beside **Projects** adds an existing local directory by absolute path. Switching
 folders changes the local working directory and isolates tasks, drafts and
 history. On startup, the launch directory selects the active project. Existing

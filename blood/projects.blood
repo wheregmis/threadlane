@@ -38,7 +38,7 @@ fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { s
 /// Another project for the window, when the open one has left the sidebar.
 fn next_project(mut s: State) {
     if s.projects[s.project].gone_as == 0 { return }
-    for n in 0..s.projects.len() { if s.projects[n].gone_as == 0 { select_project(mut s, n); return } }
+    for n in 0..s.projects.len() { if s.projects[n].gone_as == 0 { select_project(mut s, n); open_chat(mut s); return } }
     // The last one stays open, with a way to bring it back.
     navigate(mut s, .Tasks)
 }

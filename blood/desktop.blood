@@ -422,7 +422,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if select_folder(mut s, path) {
                 s.target = 0
                 s.view.folder = ""
-                navigate(mut s, .Tasks)
+                open_chat(mut s)
             }
         }
         .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {

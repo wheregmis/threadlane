@@ -342,6 +342,13 @@ test "agent detail offers Run and keeps results tied to the original project" {
     s.projects.push(Project {})
     on(mut s, .Pick(1), mut cmds)
     assert s.task.is_none()
+    // A project opens on Chat, its first tab. A link to a task still opens the task, and an archived project its tasks.
+    assert s.view.page == .Chat && PROJECT_PAGES[0] == .Chat && PROJECT_PAGES[1] == .Tasks
+    on(mut s, .Open(0, 0), mut cmds)
+    assert s.view.page == .Tasks && s.task == .Some(0)
+    s.projects[1].gone_as = ARCHIVED
+    on(mut s, .Pick(1), mut cmds)
+    assert s.view.page == .Tasks && s.task.is_none()
     assert s.live[0].project == 0
     assert latest(s.projects[0], 0) == "Running"
 }
