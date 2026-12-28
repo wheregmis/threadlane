@@ -122,6 +122,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
         .Go(page) => { if page == 4 { s.login = at_login() } }
+        .AddNote => { if add_note(mut db, s.projects[i].id, 0, s.note)? { s.note = "" } }
+        .KeepNote(id, kept) => { let _ = keep_note(mut db, s.projects[i].id, id, kept)? }
         .Login => {
             s.notice = set_login(s.home, !s.login)
             s.login = at_login()
@@ -191,7 +193,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .ModelText(_) | .MemberName(_) | .MemberAbout(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .ModelText(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .Scan => {
             let _ = sync(mut db, mut s)?
             return
         }

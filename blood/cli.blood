@@ -21,6 +21,8 @@ const HELP: str = "Threadlane
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
   threadlane routine run | pause | resume | remove R-1
+  threadlane notes                           List what every agent in this folder is told
+  threadlane notes add TEXT | remove N | restore N
   threadlane team                            List agents with a role
   threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT]
                                              Add one, or change it. The backup takes over at a usage limit
@@ -105,12 +107,13 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "approvals", "routine", "routines", "team", "models", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "machines", "status", "hub"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
         return if asked { 0u8 } else { 2u8 }
     }
+    if from_agent() { return problem("An agent cannot use Threadlane's commands. Ask or suggest tasks at the end of your reply instead.") }
     let s = State {}
     let cwd = workspace()
     let db = open_board(cwd, mut s) catch { e => return problem("Cannot open the Threadlane database: ${bsqlite.error_text(e)}") }
@@ -258,6 +261,26 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let wrong = save_member(mut db, s.team, Member { name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
         if !wrong.is_empty() { return problem(wrong) }
         say("Saved ${args[2]}.")
+        return 0u8
+    }
+    if verb == "notes" {
+        if n == 2 || n > 3 { return problem(usage) }
+        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+        let project = s.projects[s.project].id
+        if n == 3 {
+            let id = std.json.decode<u64>(args[2]) ?? 0
+            let done = match args[1] {
+                "add" => add_note(mut db, project, 0, args[2])?
+                "remove" => keep_note(mut db, project, id, false)?
+                "restore" => keep_note(mut db, project, id, true)?
+                _ => return problem(usage)
+            }
+            if !done { return problem(if args[1] == "add" { "That note is empty or already there." } else { "There is no such note ${args[2]}." }) }
+        }
+        let _ = sync(mut db, mut s)?
+        let any = false
+        for x in s.notes { if x.project == project && !x.removed { any = true; say("${x.id}  ${note_source(x)}  ${x.text}") } }
+        if !any { say("No notes.") }
         return 0u8
     }
     if verb == "approvals" {

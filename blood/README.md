@@ -103,10 +103,15 @@ Each project has an **Approvals** tab with three modes:
 - **Ask before every start** is the default. Everything waits in Inbox.
 - **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
   still asks before it uses a tool.
-- **Also let Claude use its tools** stops those questions too. Claude's commands are not
-  sandboxed, so use it only for projects you trust.
+- **Also let Claude use its tools** stops those questions too. Claude's commands can reach
+  the rest of your files, so use it only for projects you trust.
 
 A lead's plan, a draft pull request and an agent's question wait for you in every mode.
+
+Agents cannot approve or start work in your name. On macOS the system keeps them, and
+everything they start, from writing to Threadlane's board, whatever command they use. On
+Linux that depends on each CLI's own sandbox, and Claude and OpenCode have none here.
+Threadlane still refuses its own commands there when an agent runs them.
 
 When Claude asks to run a command, **Always allow this command here** also answers later
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
@@ -124,6 +129,17 @@ without another approval. While it waits, it does not hold a machine.
 An agent can also suggest separate tasks at the end of a run or a chat. Its own task
 is done, and Inbox asks once whether to start the suggestions. Tasks suggested by a
 task start from its changes.
+
+## Notes for every agent
+
+The **Notes** tab holds what agents should know about a project, one note per line, such
+as "Use pnpm, not npm". Each new session reads them. Agents also add notes about what
+they learned, and can retire a note that an agent wrote. They cannot remove yours. Each
+note shows which task it came from, and you can remove or restore any of them.
+A conversation that is already open keeps the notes it started with.
+
+Instructions that belong in the repository still work: each CLI reads its own file, such
+as `AGENTS.md` or `CLAUDE.md`. In the terminal, use `threadlane notes`.
 
 ## Give a goal to a lead
 

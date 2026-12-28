@@ -142,6 +142,9 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "Claude wants to run a command\nnpm test")
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start what I ask for")
     assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.rules.is_empty()
+    // Notes: write one, remove it, bring it back.
+    assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
+    assert h.s.notes.len() == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.notes[0].removed && tap(mut h, mut db, mut scene, mut sh, "Restore") && !h.s.notes[0].removed
     // A goal goes to a lead.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Claude (opus#max)")

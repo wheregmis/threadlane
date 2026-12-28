@@ -20,6 +20,9 @@ const PLAN_LIMIT: u64 = 12
     tasks: Vec<Step> = []
     @std.Json(omit_empty) ask: str = ""
     @std.Json(omit_empty) options: Vec<str> = []
+    // Notes for the project to add, and the numbers of ones to retire.
+    @std.Json(omit_empty) remember: Vec<str> = []
+    @std.Json(omit_empty) forget: Vec<u64> = []
 }
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
@@ -46,7 +49,9 @@ $PLAN_FORM
 
 Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks for another, or an agent with a role in parentheses fits the task better. Name an agent without its role. Before the block, say in two or three sentences how you split the work. If the goal is only a question, answer it without a block.
 
-$ASK_FORM$routine$known"
+$ASK_FORM
+
+$NOTE_FORM$routine$known"
 }
 
 fn read_plan(text: str, team: Vec<Member>) -> Answer {
@@ -113,7 +118,10 @@ fn settle_lead(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, mo
         if !a.problem.is_empty() {
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
-        } else if hold(mut db, team, r, dir, reply, a, "Waiting on you")? { return }
+        } else {
+            note_down(mut db, r, mut reply, mut a)?
+            if hold(mut db, team, r, dir, reply, a, "Waiting on you")? { return }
+        }
     }
     settle(mut db, r, dir, reply)?
 }

@@ -120,6 +120,9 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
         shot(g, dir, "approvals", 1240.0, 760.0)
         shot(g, dir, "approvals-small", 860.0, 560.0)
+        navigate(mut g, 8)
+        g.notes = [Note { id: 1, project: 1, text: "Use pnpm, not npm." }, Note { id: 2, project: 1, text: "The login tests need Redis on port 6380, or they time out after a minute.", task: 3 }, Note { id: 3, project: 1, text: "Staging runs Node 18.", task: 2, removed: true }]
+        shot(g, dir, "notes", 860.0, 560.0)
         navigate(mut g, 4)
         shot(g, dir, "nodes", 860.0, 560.0)
         navigate(mut g, 6)

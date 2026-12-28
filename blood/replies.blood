@@ -11,11 +11,10 @@ const ASK_FORM: str = "If you cannot go on without a decision from the person, s
 const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not start it. Suggest it by ending your reply with one block in exactly this form:
 ```threadlane
 {\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\"}]}
-```
-Most replies need no block."
+```"
 
 /// What an agent is told after its first message, so it can ask or suggest. A chat needs no form to ask.
-fn manners(chat: bool) -> str { if chat { "\n\n---\n$SUGGEST_FORM" } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM" } }
+fn manners(chat: bool) -> str { if chat { "\n\n---\n$SUGGEST_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } }
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]
@@ -28,9 +27,20 @@ fn settle_turn(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, mo
     if reply.status == "Done" && !r.publish {
         let a = read_plan(reply.output, team)
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent suggested tasks, but they could not be used. ${a.problem}" }
-        else if hold(mut db, team, r, dir, reply, a, "Done")? { return }
+        else {
+            note_down(mut db, r, mut reply, mut a)?
+            if hold(mut db, team, r, dir, reply, a, "Done")? { return }
+        }
     }
     settle(mut db, r, dir, reply)?
+}
+
+/// Save the notes in a reply, and show them in place of the block.
+fn note_down(mut db: bsqlite.Database, r: Run, mut reply: Reply, mut a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if a.plan.remember.is_empty() && a.plan.forget.is_empty() { return }
+    let task = num_at(read_sql(mut db, "SELECT task FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
+    a.message = "${a.message}\n\n${learn(mut db, task, a.plan)?}".trim()
+    if a.plan.tasks.is_empty() && a.plan.ask.trim().is_empty() { reply.output = a.message.clone() }
 }
 
 /// Keep a run open for the person when its answer has a question or tasks.

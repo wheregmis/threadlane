@@ -215,6 +215,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 for m in s.team { if installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task), routine_note(s, p, r.task))
             }
+            if r.session.is_empty() && !r.publish { prompt = "$prompt${notes_text(s, p.id)}" }
             if r.session.is_empty() && !r.publish && !p.leads.contains(r.task) { prompt = "$prompt${manners(p.turns.contains(r.task))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}$prompt"

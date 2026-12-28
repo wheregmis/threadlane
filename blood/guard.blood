@@ -1,0 +1,82 @@
+namespace threadlane
+
+// An agent must not answer its own questions or start work as if the person had asked. Codex and Antigravity
+// run commands in their own sandbox, which keeps them out of the board. Claude and OpenCode have none, so
+// macOS keeps them, and everything they start, from writing there. How a command is written does not matter.
+// shortcut: macOS only, add Landlock or bubblewrap for agents on Linux machines.
+const SANDBOX: str = "/usr/bin/sandbox-exec"
+// The later rule wins. Claude's hook writes its questions, and only the hub writes the answers.
+// The first line stops launchd, Terminal or Finder from being asked to run something outside.
+const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleevent-send)(deny lsopen)
+(deny file-write* (subpath (param \"BOARD\")) (subpath (param \"POOL\")) (subpath (param \"LINKS\")) (literal (param \"APP\")))
+(allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
+(deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
+
+/// The path as the kernel sees it, without links. A path that does not exist yet stays as it is.
+fn real_path(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/realpath", path.clone()])
+    cmd.stdout = .Capture
+    let found = execute(cmd)
+    if found.status == "Done" && found.output.starts_with("/") { found.output.trim() } else { path.clone() }
+}
+
+fn guarded(cmd: std.sys.Command, dir: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(std.sys.Fs.exists(SANDBOX) ?? false) { return cmd.clone() }
+    let job = real_path(dir)
+    let safe = std.sys.argv_command([SANDBOX.clone(), "-D", "BOARD=${real_path(base_dir())}", "-D", "POOL=${std.path.parent(job) ?? job}", "-D", "LINKS=${real_path(links_dir())}",
+        "-D", "APP=${real_path(std.sys.Process.self_path() ?? "/")}", "-D", "JOB=$job", "-p", PROFILE.clone(), cmd.program.clone()])
+    for a in cmd.args { std.sys.arg(mut safe, a) }
+    move safe
+}
+
+/// Whether an agent that Threadlane runs started this process, however many shells are in between.
+fn from_agent() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/ps", "-axo", "pid=,ppid=,command="])
+    cmd.stdout = .Capture
+    under_worker(execute(cmd).output, std.sys.Process.pid().to_u64())
+}
+
+fn under_worker(listing: str, start: u64) -> bool {
+    let at = start
+    for _ in 0..64u64 {
+        let up = 0u64
+        for line in std.text.lines(listing) {
+            let words: Vec<str> = []
+            for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            if words.len() < 3 || (std.json.decode<u64>(words[0]) ?? 0) != at { continue }
+            if at != start { for flag in ["--threadlane-worker", "--relay-job", "--serve"] { if words.contains(flag) { return true } } }
+            up = std.json.decode<u64>(words[1]) ?? 0
+        }
+        if up < 2 { return false }
+        at = up
+    }
+    false
+}
+
+test "a command knows when an agent's worker is above it" {
+    let list = " 10 1 /apps/threadlane --threadlane-worker /jobs/a\n 11 10 claude --print\n 12 11 /bin/sh -c x\n 13 12 ./threadlane approve T-1\n 20 1 -zsh\n 21 20 threadlane approve T-1"
+    assert under_worker(list, 13) && !under_worker(list, 21) && !under_worker(list, 10) && !under_worker("", 13)
+}
+
+test "an agent cannot write to the board or answer its own question" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists(SANDBOX) ?? false) { return }
+        let tmp = std.test.TempDir.new()?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+        std.sys.Fs.make_dir_all("$root/pool/job/.ask-1")?
+        std.sys.Fs.make_dir_all("$root/pool/other/.ask-1")?
+        std.sys.Fs.make_dir_all("$root/tree")?
+        assert save_projects("$root/pool/threadlane.db", "x") && save_projects("$root/pool/job/.ask-1/old", "x")
+        // Each line is a way around a rule that only reads command text.
+        let script = "cd '$root/pool'; echo x > job/.ask-1/question; echo ok > ../tree/file; rm job/.ask-1/old
+echo y > threadlane.db; echo allow > job/.ask-1/answer; echo allow > job/.ask-1/t; mv job/.ask-1/t job/.ask-1/answer; ln job/.ask-1/question job/.ask-1/answer
+echo allow > other/.ask-1/answer; echo z > job/result; ln -s . ../tree/way; mv ../pool ../moved; echo allow > ../tree/../pool/other/.ask-1/answer
+sh -c 'nohup sh -c \"echo y > threadlane.db\" &'; true"
+        let done = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", script]), "$root/pool/job"))
+        assert done.status == "Done"
+        for path in ["job/.ask-1/answer", "job/result", "other/.ask-1/answer", "job/.ask-1/old"] { assert !(std.sys.Fs.exists("$root/pool/$path") ?? true) }
+        assert std.sys.Fs.read_text("$root/pool/threadlane.db")? == "x"
+        assert (std.sys.Fs.exists("$root/pool/job/.ask-1/question") ?? false) && (std.sys.Fs.exists("$root/tree/file") ?? false)
+    }
+}
