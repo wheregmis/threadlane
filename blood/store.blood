@@ -402,7 +402,7 @@ test "a message is taken back until an agent reads it" {
             // What the worker's refusal is stored as.
             if n == 1 { let _ = run_sql(mut db, "UPDATE runs SET status = 'Declined', output = ?, live = 0, rev = $RUN_REV WHERE live = 1", [txt("$REFUSED$TAKEN")])? }
             let _ = sync(mut db, mut s)?
-            assert taken_back(s.projects[0].runs[n]) == (n < 2)
+            assert taken_back(s.projects[0].runs[n]) == (n < 2) && (state(s.projects[0], 0) == "Not started") == (n < 2)
         }
     }
 }

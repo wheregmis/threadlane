@@ -12,8 +12,7 @@ fn state(p: Project, k: u64) -> str {
     if p.leads.contains(k) && latest(p, k) == "Done" {
         for run in p.runs { if run.live && run.task < p.goals.len() && p.goals[run.task] == p.ids[k] { return "Running" } }
     }
-    for run in p.runs { if run.task == k { return latest(p, k) } }
-    "Not started"
+    if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
 }
 
 /// The task's number, the same one the terminal commands use.
