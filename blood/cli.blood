@@ -46,8 +46,8 @@ const HELP: str = "Threadlane
   threadlane machines [forget NAME]          List machines, or remove one
   threadlane status                          Show the hub and everything in progress
   threadlane hub start | stop                Control the background hub. Running agents continue
-  threadlane hub login on | off              Start the hub when you log in to this Mac, or do not
-  threadlane update [check]                  Install the newest version of the Mac app, or only look for it
+  threadlane hub login on | off              Start the hub when you log in to this computer, or do not
+  threadlane update [check]                  Install the newest version, or only look for it
 
 AGENT is codex, claude, opencode, antigravity or, except in team and models, a name from your team.
 run, assign, goal, routine and reply take --model NAME or NAME#EFFORT, such as --model gpt-6#high.

@@ -558,7 +558,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                 let title = strong(mut v)
                 let quiet = muted(mut v)
                 v.text("name", "Start at login", title)
-                para(mut v, "about", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }, quiet)
+                para(mut v, "about", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }, quiet)
             }
             button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
         }
