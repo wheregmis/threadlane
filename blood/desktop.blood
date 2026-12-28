@@ -305,6 +305,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     let _ = detached(std.sys.argv_command([exe.clone(), "--models"]))
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
+    r.font(FACE_ITALIC, ITALIC)
     while r.next(mut s,
         |_state, mut sh| {
             sh.window(ui.app.MAIN, "Threadlane", 1240.0, 760.0)
@@ -314,6 +315,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         |mut state, move msg, mut cmds| {
             if msg is .Scan { state.scanning = false }
             state.save_error = false
+            if msg is .Link(url) { ui.desktop.open_url(url) ?? { state.notice = "Could not open $url." } }
             act(mut db, mut state, msg) catch { e => {
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)

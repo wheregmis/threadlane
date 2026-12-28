@@ -30,6 +30,7 @@ priv fn sample() -> State {
 priv fn shot(s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.Fs, ui.WindowHost } {
     let sh = ui.Window.open(w, h, "Threadlane", .Dark, .Headless)
     defer sh.close()
+    let _ = sh.font(FACE_ITALIC, ITALIC, 0u8)
     let scene = ui.Scene.open<Msg>(4096, w, h)
     let kind = ui.engine.FrameKind.Idle
     for _ in 0..3u64 {
@@ -62,6 +63,14 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let cmds = ui.Cmds.new<Msg>()
         let empty = State { workspace: "/Users/you/code/web" }
         empty.projects[0].directory = "/Users/you/code/web"
+        let rich = sample()
+        rich.projects[0].runs[1].output = "## What changed\n\nThe export now **streams**, so a large log *never* loads into memory. See [the guide](https://blood-lang.org/docs), `src/audit/export.ts` and https://github.com/you/web/pull/42.\n\n1. Added the button\n2. Added the endpoint, with **one important limit**: it stops at ten million rows, and tells the person who asked how to narrow the dates\n   - Tested empty logs\n   - [x] Tested commas\n\n| File | Change | Tests |\n|---|---|---|\n| `src/audit/export.ts` | Streams rows instead of **building one string** in memory, then closes the file | 4 |\n| `button.tsx` | New | 1 |\n\n> Reviewers asked for ~~JSON~~ CSV first.\n\n```ts\nfor await (const row of rows()) yield csv(row)\n```\n### Next\nNothing."
+        rich.projects[0].runs[2].output = rich.projects[0].runs[1].output.clone()
+        on(mut rich, .Task(0), mut cmds)
+        shot(rich, dir, "rich", 1240.0, 760.0)
+        shot(rich, dir, "rich-small", 860.0, 560.0)
+        navigate(mut rich, 1)
+        shot(rich, dir, "rich-chat", 1240.0, 760.0)
         for i in 0..PAGES.len() {
             let s = sample()
             navigate(mut s, i)

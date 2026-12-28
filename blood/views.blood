@@ -214,7 +214,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
                 if k < p.ids.len() && pull_of(s, p.ids[k]) is .Some(x) { pull_card(s, x, "", mut v) }
-                if name != task.trim() { prose(mut v, "brief", task) }
+                if name != task.trim() { prose(mut v, "brief", task, text_room(mut v, 0.0, 260.0)) }
                 if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { task_row(p, c, mut v) } } }
                 let any = false
                 for n in 0..p.runs.len() {
@@ -270,13 +270,13 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(j)) }
             chip(mut v, "status", run.status)
         }
-        if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt) } }
+        if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
         if !run.waiting.is_empty() {
             let quiet = muted(mut v)
             para(mut v, "waiting", run.waiting, quiet)
         }
-        if !run.output.trim().is_empty() { prose(mut v, "output", run.output) }
+        if !run.output.trim().is_empty() { prose(mut v, "output", run.output, text_room(mut v, 0.0, 290.0)) }
         if !run.changes.is_empty() { changes(run, j, idle, mut v) }
     }
 }
@@ -292,37 +292,11 @@ fn said(mut v: ui.View<Msg>, text: str) {
     }
 }
 
-/// Agent output with its headings, bullets and code blocks told apart.
-// shortcut: emphasis, links and tables stay plain text, add pkg/md when they matter.
-fn prose(mut v: ui.View<Msg>, key: str, text: str) {
-    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
-        let plain = body(mut v)
-        let head = face(mut v, 14.0, ui.FACE_SEMIBOLD, INK)
-        let mono = face(mut v, 12.0, ui.FACE_MONO, 0xd4d4d8)
-        let lines = std.text.lines(text.trim())
-        let code = false
-        for n in 0..lines.len() {
-            let line = lines[n]
-            let lean = line.trim()
-            if lean.starts_with("```") { code = !code }
-            else if code { para(mut v, "line$n", if line.is_empty() { " " } else { line.clone() }, mono) }
-            else if lean.is_empty() { v.spacer("line$n", .Fixed(1.0), .Fixed(4.0)) }
-            else if heading_text(lean) is .Some(title) { para(mut v, "line$n", title, head) }
-            else if lean.starts_with("- ") || lean.starts_with("* ") {
-                v.row("line$n", ui.Box { gap: 8.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
-                    v.text("dot", "•", plain)
-                    para(mut v, "text", lean[2..lean.len()].clone().replace("**", ""), plain)
-                }
-            } else { para(mut v, "line$n", line.replace("**", ""), plain) }
-        }
-    }
-}
-
-fn heading_text(line: str) -> Option<str> {
-    let n = 0u64
-    while n < line.len() && line.byte(n) == 35 { n += 1 }
-    if n == 0 || n > 6 || n >= line.len() || line.byte(n) != 32 { return .None }
-    .Some(line[n..line.len()].trim())
+/// The room text has on a page that is `max` wide at most, inside `less` of padding and side panels.
+fn text_room(mut v: ui.View<Msg>, max: f32, less: f32) -> f32 {
+    let page = v.width() - 277.0
+    let room = (if max > 0.0 && page > max { max } else { page }) - less
+    if room < 120.0 { 120.0 } else { room }
 }
 
 fn transcript(s: State, mut v: ui.View<Msg>) {
@@ -352,7 +326,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     let r = p.runs[i]
                     if !p.turns.contains(r.task) { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
-                        if r.publish { prose(mut v, "asked", r.prompt) } else { said(mut v, r.prompt) }
+                        if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, 780.0, 0.0)) } else { said(mut v, r.prompt) }
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             icon(mut v, "icon", "sparkle", 13.0, MUTED)
                             let name = strong(mut v)
@@ -363,7 +337,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                             push(mut v)
                             button(mut v, "open", "", "Open ${tag(p, r.task)}", .Quiet, .Task(r.task))
                         }
-                        if !r.output.trim().is_empty() { prose(mut v, "output", r.output) }
+                        if !r.output.trim().is_empty() { prose(mut v, "output", r.output, text_room(mut v, 780.0, 0.0)) }
                     }
                 }
                 let quiet = muted(mut v)
@@ -648,13 +622,6 @@ fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
     }
 }
 
-test "headings are recognised and other lines are left alone" {
-    assert heading_text("## Result") is .Some("Result")
-    assert heading_text("#123 is fixed").is_none()
-    assert heading_text("#").is_none()
-    assert headline("\n  First line\nSecond", 40) == "First line"
-}
-
 test "a new checkout renders an empty state and newly created cards are actionable in every lane" {
     let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
     let sh = ui.Window.headless(.Dark)
@@ -690,3 +657,5 @@ test "a new checkout renders an empty state and newly created cards are actionab
     on(mut s, .Task(3), mut cmds)
     assert s.selected == "Run check 3"
 }
+
+test "a task's headline is its first line with words" { assert headline("\n  First line\nSecond", 40) == "First line" }
