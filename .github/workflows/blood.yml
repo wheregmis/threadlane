@@ -80,7 +80,7 @@ jobs:
         working-directory: blood
       - name: Pack the Mac app
         if: runner.os == 'macOS'
-        run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane Blood.app" package
+        run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane.app" package
       - name: Pack the Linux program
         if: runner.os == 'Linux'
         run: make build && scripts/pack-blood.sh blood/threadlane package
@@ -89,6 +89,8 @@ jobs:
           name: blood-${{ matrix.platform }}
           path: package
           if-no-files-found: error
+      - name: Install the package, also over version 0.2.0
+        run: scripts/install-blood.sh package
       - name: Use the built program
         working-directory: blood
         run: |
@@ -129,11 +131,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          cargo packager signer sign threadlane-release.json
           cargo packager signer sign threadlane-blood-update.json
           # The Rust app reads its update file from the latest release too. Its own last one, with the signature it
           # already has, keeps it on v0.1.84 instead of showing an error.
           gh release download v0.1.84 --pattern 'threadlane-update.json*'
-          version=$(jq -r .version threadlane-blood-update.json)
+          version=$(jq -r .version threadlane-release.json)
           if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published" >&2; exit 1; fi
           # The beta, 0.1.0, looks for updates only here. The manifest goes last, so it always names a complete download.
           # It comes before the stable release, so that this job can run again if either fails.
@@ -142,4 +145,4 @@ jobs:
           # The stable release becomes public only once every file is there.
           gh release create "v$version" --latest --target "$GITHUB_SHA" --title "Threadlane $version" --generate-notes \
             --notes "For Macs with Apple silicon and for Linux. [How to install it](https://github.com/wheregmis/threadlane#install). The Rust app stays at v0.1.84 and does not update to this version." \
-            Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz threadlane-blood-update.json* threadlane-update.json*
+            Threadlane-*.zip Threadlane-*.tar.gz threadlane-release.json* threadlane-blood-update.json* threadlane-update.json*

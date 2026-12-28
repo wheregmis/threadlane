@@ -21,7 +21,7 @@ For Macs with Apple silicon and macOS 15 or later, and for Linux with glibc 2.38
 curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/blood/install.sh | sh
 ```
 
-This installs **Threadlane Blood** and the `threadlane-blood` command. Update it later in **Settings**, or with `threadlane-blood update`. You also need at least one agent CLI (`codex`, `claude`, `opencode2` or `agy`), installed and signed in.
+This installs **Threadlane** and the `threadlane` command. Update it later in **Settings**, or with `threadlane update`. You also need at least one agent CLI (`codex`, `claude`, `opencode2` or `agy`), installed and signed in.
 
 [The guide](blood/README.md) covers [what Linux needs](blood/README.md#install-update-and-notifications), [running tasks](blood/README.md#run-and-resume-a-task), [approvals](blood/README.md#decide-what-needs-your-approval) and [other machines over SSH](blood/README.md#run-over-ssh).
 

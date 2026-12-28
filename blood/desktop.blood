@@ -527,7 +527,7 @@ priv fn linux_pick(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, 
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
     let answer = execute(cmd)
-    if answer.status == NO_START { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
+    if answer.status == NO_START { std.sys.Stdio.eprintln("Install zenity to choose a folder, or start Threadlane in a terminal, in your project's folder.") }
     if answer.status != DONE || !answer.output.starts_with("/") { return .None }
     let paths: Vec<str> = []
     for line in std.text.lines(answer.output.trim()) { paths.push(line.clone()) }

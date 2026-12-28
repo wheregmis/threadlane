@@ -280,7 +280,8 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
     }
 }
 
-// Not "threadlane", which is the Rust app's command and may be there too.
+// install.sh puts this name beside `threadlane`. It stays, because machines with version 0.2.0 or earlier have only
+// this one, SSH keys can be limited to it, and `threadlane` can still be the Rust app there.
 const WORKER_PROGRAM: str = ".local/bin/threadlane-blood"
 // How the program there ends without a usable setup. It ends with 2 when it does not understand this computer.
 const NOT_SET_UP: u8 = 3
