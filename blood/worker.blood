@@ -142,7 +142,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     .Some(move t)
 }
 
-fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(t) = read_ticket(dir) else { return 2u8 }
     if t.node != node { return 2u8 }
     // Held until this process ends, so the hub can tell a slow agent from a dead worker.
@@ -196,7 +196,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Dns, s
         }
     }
     let settings = if t.agent == 1 && t.review {
-        let exe = std.sys.Process.self_path() ?? return 2u8
+        let exe = own_path()
         hook_settings(exe, dir, !root.is_empty(), memory_dir())
     } else { "" }
     let cmd = turn(t, settings, place, memory_dir())
@@ -205,11 +205,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Dns, s
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }
     }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
-    let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let bare = t.agent != 1 && t.agent != 2
-    // shortcut: on Linux the network and the home folder stay open to Claude and OpenCode.
-    let reply = if !bare && mac { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), 7200000000000) } else {
-        if !bare { cmd = guarded(cmd, t.agent, dir, place, kept_to) }
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), 7200000000000) } else {
         std.sys.in_dir(mut cmd, place)
         supervise(cmd, dir, t.agent, 7200000000000)
     }
@@ -224,7 +221,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Dns, s
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
 
-fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.os.env("THREADLANE_POOL") ?? return 2u8
     let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
     if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }

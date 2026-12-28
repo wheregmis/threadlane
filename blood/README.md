@@ -164,9 +164,8 @@ Each project has an **Approvals** tab with three modes:
 - **Ask before every start** is the default. Everything waits in Inbox.
 - **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
   still asks before it uses a tool.
-- **Also let Claude use its tools** stops those questions too. On a Mac, Claude
-  still asks before it connects to a new site. On Linux its commands can read your other
-  files and use the network. Use it only for projects you trust.
+- **Also let Claude use its tools** stops those questions too. Claude
+  still asks before it connects to a new site. Use it only for projects you trust.
 
 An agent with a role can be stricter than the project, never looser. In **Team**, choose
 what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
@@ -180,21 +179,24 @@ files and their own session store. Your settings, login items, Git hooks and Thr
 board stay closed, whatever command they use. Codex and Antigravity use their own
 sandbox.
 
-On a Mac, Claude and OpenCode are limited in two more ways:
+Claude and OpenCode are limited in two more ways:
 
 - **Reading.** Your home folder is closed, except for the project, your Git settings, the
   agent's own files and the folders of tools such as Node, Rust or Python. SSH keys, shell
   settings, documents and what you did in other Claude sessions stay closed. Files outside
-  your home folder and the Keychain can still be reached. Variables that look like secrets
-  are left out. OpenCode keeps those that end in `_API_KEY`, because it signs in with them.
+  your home folder can still be read, and on a Mac the Keychain can be reached. Variables
+  that look like secrets are left out. OpenCode keeps those that end in `_API_KEY`, because
+  it signs in with them.
 - **The internet.** They reach their AI services, and in tasks also GitHub and the usual package
   registries. For any other site, Inbox asks **Let agents connect to example.com?** Your
   answer counts for that run, and **Always allow** for the project. Threadlane sees the
-  name of a site and not what is sent there, and programs on this computer stay
-  reachable. A tool that ignores the usual proxy settings has no connection.
+  name of a site and not what is sent there. On a Mac, programs on this computer stay
+  reachable. On Linux they are not, so a test that needs a database or another server has to
+  start it in the same run. A tool that ignores the usual proxy settings has no connection.
 
 npm, Cargo, pip and similar tools get a cache for each project in
-`~/Library/Caches/threadlane-blood`. You can delete it when no agent is running.
+`~/Library/Caches/threadlane-blood`, or `~/.cache/threadlane-blood` on Linux. You can delete it
+when no agent is running.
 
 macOS has what this needs. On Linux, install the package `bubblewrap`. Without it, or if the
 system does not let it start, Claude and OpenCode do not run and the task says why. Ubuntu
