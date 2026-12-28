@@ -210,7 +210,7 @@ computer only: on another machine a task has just the project's own repository.
 ## Keep work apart with spaces
 
 A space is a board of its own, for a client or for private work: its own projects, tasks,
-notes, team, machines, rules and CLI sign-in folders. Make one in **Settings**, and switch
+notes, team, machines, rules and CLI sign-in folders. Make one in **Settings → Spaces**, and switch
 in the sidebar, which also shows how many things wait in each. A notification tells you
 when another space needs you. All spaces share this computer's run slots, and an agent in
 one cannot read the board of another.
@@ -222,8 +222,8 @@ threadlane space export work work.tlspace
 threadlane space import work.tlspace          # on the other computer
 ```
 
-**Settings** has the same: **Export** and **Delete** beside each space, and **Import from
-file** beside **New space**. Deleting first shows what will be lost.
+**Settings → Spaces** has the same: **Export** and **Delete** beside each space, and **Import from
+file** under **Add a space**. Deleting first shows what will be lost.
 
 Without `-s`, a command works in the space that has this folder, or else in the one you
 looked at last. An export holds your prompts, results and rules, so keep it private, and
@@ -240,7 +240,7 @@ threadlane -s desk tasks                  # runs over there
 threadlane space delete desk              # removes only the link
 ```
 
-In the window, type the host under **Spaces** in Settings and press **Link its board**.
+In the window, type the host under **Settings → Spaces** and press **Link its board**.
 **Unlink** removes only the link. The sidebar names the computer beside the space and warns
 when it cannot be reached. If a click takes longer there, the window says that it waits.
 
@@ -255,7 +255,7 @@ Signing in to a CLI opens a browser, so do that over there.
 
 ## Set up the agent CLIs
 
-**Settings** lists the agent CLIs on this computer with their version, whether you are
+**Settings → Agent CLIs** lists the agent CLIs on this computer with their version, whether you are
 signed in, and a newer version if npm's registry has one. **Update** runs the CLI's own
 update command, and waits until no run here uses it. **Sign in** starts the CLI's own
 sign-in in your browser. Threadlane never sees your password.
@@ -338,14 +338,15 @@ threadlane run T-1 reviewer
 
 ## Decide what needs your approval
 
-New projects start in **Auto**. Open **Settings → Agent autonomy** to choose
+New projects start in **Auto**. Open **Settings → Agents** to choose
 the default for future projects and a maximum for the entire space. Existing
 projects and team members keep their saved limits. To start new projects in
 Ask mode, run `threadlane approvals default ask`. To restrict every project,
 run `threadlane approvals ceiling ask`. Lowering a limit leaves active runs
 alone and blocks new delegation beyond that limit.
 
-Each project's **Approvals** tab offers four modes.
+Each project's **Approvals** tab offers four modes, **Ask**, **Start**, **Trust** and **Auto**, and
+shows what agents then do without asking. If the space's maximum is lower, it says so.
 
 - **Ask before every start**. Tasks and follow-ups wait in Inbox. A
   message you send in Chat starts at once, because the agent only reads there.
@@ -374,7 +375,7 @@ Each project's **Approvals** tab offers four modes.
   your own, sending findings back is manual. Delegated runs use quota and have no automatic retry
   or backup CLI.
 
-In **Approvals → Automatic work in this project**, each feature can be
+In **Approvals → Automatic work**, each feature can be
 turned off independently. New projects start with all five enabled. These
 choices apply only in Auto. Existing projects keep their worker and news
 preferences. New team members follow the project's mode unless you choose
@@ -418,8 +419,8 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes and questions from agents always wait for you. The automatic
-review on GitHub requests is a rules-based warning about the proposed actions.
+GitHub changes always wait for you. Agent questions also wait, except those the
+lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
 It cannot approve them.
 
 Agents cannot approve or start work in your name. The system lets Claude and

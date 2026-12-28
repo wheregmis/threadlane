@@ -2,6 +2,8 @@ namespace threadlane
 
 // How much a project may do without asking. Changes on GitHub always ask.
 const MODES: [str; 4] = ["ask", "start", "trust", "auto"]
+// The same in the window, where each has a sentence beside it.
+const MODE_LABELS: [str; 4] = ["Ask", "Start", "Trust", "Auto"]
 const MODE_NAMES: [str; 4] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools", "Delegate work automatically"]
 const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
@@ -118,7 +120,8 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
 }
 
 /// One answered question, in words.
-@derive(std.Json) struct Decided { task: u64, when: str, words: str }
+/// `verdict` and `asked` are the two halves of its words.
+@derive(std.Json) struct Decided { task: u64, when: str, words: str, verdict: str = "", asked: str = "" }
 
 const DECISIONS_SHOWN: u64 = 40
 
@@ -128,95 +131,149 @@ fn decisions(mut db: bsqlite.Database, project: u64, task: u64 = 0) -> Vec<Decid
     let found: Vec<Decided> = []
     for i in 0..rows.len() {
         let at = num_at(rows, i, 1)
-        found.push(Decided { task: num_at(rows, i, 0), when: if at == 0 { "" } else { day_label(at.to_i64()) }, words: decided_words(text_at(rows, i, 3), text_at(rows, i, 4), num_at(rows, i, 2) == 1) })
+        let (question, said, auto) = (text_at(rows, i, 3), text_at(rows, i, 4), num_at(rows, i, 2) == 1)
+        found.push(Decided { task: num_at(rows, i, 0), when: if at == 0 { "" } else { day_label(at.to_i64()) }, words: decided_words(question, said, auto), verdict: verdict(said, auto), asked: asked_words(question, verdict(said, auto)) })
     }
     move found
 }
 
 fn decided_words(question: str, said: str, auto: bool) -> str {
-    let asked = headline(question.replace("\n", " "), 160)
-    if said == "allow" { return "${if auto { "Allowed by your settings" } else { "Approved" }}: $asked" }
-    if said == "later" { return "Saved for later: $asked" }
+    let said_so = verdict(said, auto)
+    "$said_so: ${asked_words(question, said_so)}"
+}
+
+/// The question on one line. When it was answered with a choice, the choices that follow it are left out.
+priv fn asked_words(question: str, verdict: str) -> str {
+    let end = if verdict.starts_with("Answered") { question.find("\n- ") ?? question.len() } else { question.len() }
+    let plain = question[0..end].clone()
+    headline(plain.replace("\n", " "), 160)
+}
+
+/// What was said to it.
+priv fn verdict(said: str, auto: bool) -> str {
+    if said == "allow" { return if auto { "Allowed by your settings" } else { "Approved" } }
+    if said == "later" { return "Saved for later" }
     if !only_of(said).is_empty() {
         let parts: Vec<str> = []
         for n in only_of(said) { parts.push("$n") }
-        return "Approved only ${std.text.join(parts, " and ")}: $asked"
+        return "Approved only ${std.text.join(parts, " and ")}"
     }
-    if said == "deny" { return "Declined: $asked" }
-    if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\": $asked" }
-    // The choices follow the question, one per line.
-    let plain = question[0..question.find("\n- ") ?? question.len()].clone()
-    "Answered \"${headline(said, 120)}\": ${headline(plain.replace("\n", " "), 160)}"
+    if said == "deny" { return "Declined" }
+    if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\"" }
+    "Answered \"${headline(said, 120)}\""
+}
+
+priv fn verdict_mark(words: str) -> (str, u32) {
+    if words.starts_with("Allowed") { ("gearshape", MUTED) } else if words.starts_with("Approved") { ("checkmark.circle.fill", GREEN) }
+        else if words.starts_with("Declined") { ("xmark.circle.fill", MUTED) } else if words.starts_with("Saved") { ("clock", MUTED) } else { ("bubble.left", MUTED) }
+}
+
+/// What may start automatically: the lead and goal switches are independent.
+priv fn mode_effects(m: u64, lead: bool, plans: bool, paused: bool) -> Vec<(str, str, bool)> {
+    let eligible = m == 3 && !paused
+    [
+        ("Start the tasks you ask for", if paused { "This project is paused." } else if m == 0 { "Each one waits in Inbox. Chat starts at once, except with Antigravity." } else { "Follow-ups and messages too. Team and machine limits apply." }, m > 0 && !paused)
+        ("Claude reads files and runs commands", if m < 2 { "It asks each time, except for what you always allow below." } else { "Within the machine's file and network limits. A new site may still ask. Use this only for projects you trust." }, m >= 2)
+        ("Start work from Chat", if paused { "This project is paused." } else if m < 3 || !lead { "The lead's plans wait in Inbox." } else { "Up to 12 eligible tasks from your message to the lead. Team, machine and worker limits apply." }, eligible && lead)
+        ("Start more work from a goal", if paused { "This project is paused." } else if m < 3 || !plans { "Goal plans wait in Inbox." } else { "Up to 12 eligible tasks from a new goal. Team, machine and worker limits apply." }, eligible && plans)
+        ("Change anything on GitHub", "This asks in every mode.", false)
+    ].to_vec()
+}
+
+priv fn mode_card(p: Project, m: u64, mut v: ui.View<Msg>) {
+    let on = p.mode == m
+    let st = ui.Style {
+        bg: .Some(if on { wash(v, CARD, BLOOD, 0.14) } else { rgb(v, CARD) }), hover_bg: .Some(if on { wash(v, CARD, BLOOD, 0.14) } else { rgb(v, HOVER) })
+        border_w: 1.0, border: .Some(rgb(v, if on { BLOOD } else { LINE })), radius: 10.0, pad: ui.Insets.all(12.0)
+    }
+    press(mut v, "mode$m", MODE_LABELS[m], if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(88.0) }, st, .Mode(m)) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("top", ui.Box { align: .Center }) { mut v =>
+                v.text("name", MODE_LABELS[m], face(mut v, 14.0, ui.FACE_SEMIBOLD, INK))
+                push(mut v)
+                icon(mut v, "on", if on { "largecircle.fill.circle" } else { "circle" }, 13.0, if on { BLOOD } else { FAINT })
+            }
+            para(mut v, "about", MODE_NAMES[m], muted(mut v))
+        }
+    }
+}
+
+priv fn rule_mark(text: str) -> (str, str) {
+    if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
 }
 
 fn approvals_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
-    v.scroll("approvals", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-        section(mut v, "modes", "When agents ask", 0) { mut v => for m in 0..MODES.len() {
-            let on = p.mode == m
-            let st = ui.Style { bg: .Some(if on { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(10.0, 10.0) }
-            press(mut v, "mode$m", MODE_NAMES[m], if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Mode(m)) { mut v =>
-                icon(mut v, "on", if on { "largecircle.fill.circle" } else { "circle" }, 14.0, if on { BLOOD } else { FAINT })
-                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                    let title = strong(mut v)
-                    let quiet = muted(mut v)
-                    v.text("name", MODE_NAMES[m], title)
-                    if on || m >= 2 { para(mut v, "about", if m > p.ceiling { "Limited by this space to ${MODES[p.ceiling]}. ${MODE_WORDS[m]}" } else { MODE_WORDS[m] }, quiet) }
+    let now = mode_for(s.team, p, "")
+    v.scroll("approvals", ui.Box { h: .Fill, w: .Fill }) { mut v => v.col("page", ui.Box { max_w: 780.0, gap: 28.0, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+        v.col("mode", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("name", "What agents may do without asking", face(mut v, 14.0, ui.FACE_SEMIBOLD, INK))
+            v.describe_heading()
+            v.row("modes", ui.Box { gap: 8.0 }) { mut v => for m in 0..MODES.len() { mode_card(p, m, mut v) } }
+            if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
+            let box = framed(mut v, 4.0)
+            v.col("effects", ui.Box { style: box }) { mut v =>
+                let paused = p.paused || p.gone_as > 0
+                let can_lead = auto_enabled(s, p.id, "lead") && lead_of(s, p) is .Some(m) && mode_for(s.team, p, m.name) == 3 && switched_off(p, m.agent, m.name).is_empty()
+                let all = mode_effects(now, can_lead, auto_enabled(s, p.id, "plans"), paused)
+                for n in 0..all.len() {
+                    let (name, note, free) = all[n]
+                    if n > 0 { rule(mut v, "line$n") }
+                    option(mut v, "effect$n", name, note) { mut v =>
+                        v.row("answer", ui.Box { w: .Fixed(116.0), align: .Center, gap: 6.0 }) { mut v =>
+                            icon(mut v, "icon", if free { "checkmark.circle.fill" } else { "questionmark.circle.fill" }, 12.0, if free { GREEN } else { AMBER })
+                            v.text("words", if paused && (n == 0 || n == 2 || n == 3) { "Paused" } else if free { "May proceed" } else { "Asks you" }, face(mut v, 13.0, ui.FACE_MEDIUM, SOFT))
+                        }
+                    }
                 }
             }
-        } }
-        let quiet = muted(mut v)
-        let any = s.rules.any(|r| r.project == p.id)
-        section(mut v, "rules", "Always allowed here", 0) { mut v => for r in s.rules {
-            if r.project != p.id { continue }
-            v.row("rule${r.id}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 4.0, top: 3.0, bottom: 3.0 } }) { mut v =>
-                v.col("words", ui.Box { w: .Fill }) { mut v =>
-                    let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
-                    para(mut v, "text", rule_label(r.text), mono)
+            para(mut v, "always", "GitHub changes always wait for you. Agent questions also wait, except those the lead can answer in Auto. Team, machine and space limits can be stricter.", meta(mut v))
+        }
+        group(mut v, "rules", "Always allowed", "Agents do these here without asking. Choose Always allow on a question in Inbox to add one.") { mut v =>
+            let any = false
+            for r in s.rules {
+                if r.project != p.id { continue }
+                if any { rule(mut v, "line${r.id}") }
+                any = true
+                let (symbol, sort) = rule_mark(r.text)
+                v.row("rule${r.id}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 4.0, top: 6.0, bottom: 6.0 } }) { mut v =>
+                    icon(mut v, "icon", symbol, 13.0, MUTED)
+                    v.col("words", ui.Box { w: .Fill }) { mut v => para(mut v, "text", rule_label(r.text), face(mut v, 12.0, ui.FACE_MONO, INK)) }
+                    v.text("sort", sort, meta(mut v))
+                    row_button(mut v, "forget", "Remove", "Remove ${rule_label(r.text)}", .Forget(r.id))
                 }
-                button(mut v, "forget", "", "Remove", .Quiet, .Forget(r.id))
             }
+            if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet.", muted(mut v)) } }
         }
-        if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) } } }
-        v.spacer("space2", .Fixed(1.0), .Fixed(8.0))
-        para(mut v, "always", "GitHub changes always wait for you. So do agent questions, except those the lead can answer in Auto. Space and team limits can restrict this mode.", quiet)
-        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
-        let label = strong(mut v)
-        v.text("cap", "Maximum for every project in this space", label)
-        v.row("ceiling", ui.Box { gap: 4.0 }) { mut v =>
-            for n in 0..MODES.len() { pill(mut v, MODES[n], p.ceiling == n, .Option("ceiling", MODES[n])) }
-        }
-        section(mut v, "automatic", "Automatic work in this project", 0) { mut v =>
+        group(mut v, "automatic", "Automatic work", if now < 3 { "These count once this project is in Auto." } else if p.paused { "This project is paused, so nothing starts now." } else { "Agents can send project data to their providers, so use projects and accounts you trust." }) { mut v =>
             for i in 0..AUTO_FEATURES.len() {
                 let key = "auto-${AUTO_FEATURES[i]}:${p.id}"
                 let on = auto_enabled(s, p.id, AUTO_FEATURES[i])
-                choice(mut v, key, AUTO_LABELS[i], if on { "On" } else { "Off" }, on, .Option(key.clone(), if on { "0" } else { "1" }), true)
+                if i > 0 { rule(mut v, "line$i") }
+                switch_row(mut v, key, AUTO_LABELS[i], auto_words(AUTO_FEATURES[i]), on, .Option(key.clone(), if on { "0" } else { "1" }))
             }
         }
-        let active = mode_for(s.team, p, "") == 3 && !p.paused
-        para(mut v, "trust", if active { "Use trusted projects and accounts. Agents can send project data to their providers. Reviews and GitHub updates are read-only." } else { "These settings take effect when the project is running in Auto and the space allows Auto." }, quiet)
-        let title2 = strong(mut v)
-        v.text("who", "Who works here", title2)
-        para(mut v, "whom", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.", quiet)
-        let who = framed(mut v, 6.0)
-        v.col("workers", ui.Box { style: who, gap: 2.0 }) { mut v =>
-            for a in AGENTS { choice(mut v, a, a, if p.off.contains(a) { "Off" } else { "" }, !p.off.contains(a), .Switch(a.clone()), true) }
-            for m in s.team { choice(mut v, "team-${m.name}", m.name, if p.off.contains(m.name) { "Off" } else if p.off.contains(m.agent) { "Waits, ${m.agent} is off" } else { m.agent.clone() }, !p.off.contains(m.name), .Switch(m.name.clone()), true) }
+        group(mut v, "workers", "Who works here", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.") { mut v =>
+            for a in AGENTS { switch_row(mut v, a, a, "", !p.off.contains(a), .Switch(a.clone()), a) }
+            if !s.team.is_empty() { rule(mut v, "line") }
+            for m in s.team { switch_row(mut v, "team-${m.name}", m.name, if p.off.contains(m.agent) && !p.off.contains(m.name) { "Waits, because ${m.agent} is off" } else { "Runs on ${m.agent}" }, !p.off.contains(m.name), .Switch(m.name.clone()), m.name) }
         }
-        if !s.view.decided.is_empty() {
-            v.spacer("space3", .Fixed(1.0), .Fixed(8.0))
-            section(mut v, "history", "Decisions", 0) { mut v => for n in 0..s.view.decided.len() {
-                let d = s.view.decided[n]
-                v.row("decided$n", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
-                    let quiet = muted(mut v)
-                    let ink = body(mut v)
-                    v.text_box("when", d.when, .Fixed(130.0), .Hug, quiet)
-                    v.text_box("task", "T-${d.task}", .Fixed(44.0), .Hug, quiet)
-                    para(mut v, "words", d.words, ink)
+        if s.view.decided.is_empty() { return }
+        group(mut v, "history", "Past decisions", "") { mut v => for n in 0..s.view.decided.len() {
+            let d = s.view.decided[n]
+            let (symbol, color) = verdict_mark(d.verdict)
+            let name = if d.asked.is_empty() { d.words.clone() } else { d.asked.clone() }
+            let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(10.0, 9.0) }
+            let go: Msg = if spot(p, d.task) is .Some(k) { .Open(s.project, k) } else { .Refresh }
+            press(mut v, "decided$n", "T-${d.task}, ${d.words}", 0u8, ui.Box { gap: 12.0, align: .Center }, st, go) { mut v =>
+                icon(mut v, "icon", symbol, 13.0, color)
+                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    para(mut v, "asked", name, body(mut v))
+                    para(mut v, "verdict", "${if d.verdict.is_empty() { "" } else { "${d.verdict} · " }}T-${d.task}${if d.when.is_empty() { "" } else { " · ${d.when}" }}", meta(mut v))
                 }
-            } }
-        }
-    }
+            }
+        } }
+    } }
 }
 
 test "a rule covers one exact command in one project" {
@@ -234,4 +291,16 @@ test "a rule covers one exact command in one project" {
     // No mode or rule covers a launch or a push.
     for text in ["Start Claude on Local?\nClaude wants to run a command", "Push threadlane/x from Local to origin?"] { assert !granted(s, Project { id: 1, mode: 2 }, "", text) && rule_for(text).is_empty() }
     assert granted(s, Project { id: 2, mode: 2 }, "", q)
+}
+
+
+test "approval summary represents the independent Chat and goal settings" {
+    for (lead, plans) in [(true, false), (false, true), (true, true), (false, false)] {
+        let rows = mode_effects(3, lead, plans, false)
+        assert rows[2].2 == lead && rows[3].2 == plans && !rows[4].2
+        let paused = mode_effects(3, lead, plans, true)
+        assert !paused[2].2 && !paused[3].2
+        let trust = mode_effects(2, lead, plans, false)
+        assert !trust[2].2 && !trust[3].2
+    }
 }

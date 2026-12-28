@@ -147,7 +147,7 @@ fn score_words(s: State) -> str {
 fn guess_line(g: Guess) -> str { "${g.question.split("\n")[0]} You: ${headline(g.answer, 60)}. ${if g.choice == g.answer { "It guessed that" } else { "It guessed ${headline(g.choice, 60)}" }}${if g.why.is_empty() { "." } else { ": ${g.why}" }}" }
 
 fn judge_card(s: State, mut v: ui.View<Msg>) {
-    section(mut v, JUDGE, "Practice judge", 0) { mut v =>
+    group(mut v, JUDGE, "Practice judge", "") { mut v =>
         option(mut v, "who", "Guess my answers", "When an agent asks you something with choices, a second agent guesses what you will say. It never answers for you. Each guess uses that agent's plan.") { mut _v => }
         // Under the words, because five choices leave them no room in a small window.
         v.row("agents", ui.Box { gap: 2.0, align: .Center, pad: ui.Insets { left: 2.0, bottom: 8.0 } }) { mut v =>
