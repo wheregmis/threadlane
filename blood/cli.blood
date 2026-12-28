@@ -143,8 +143,9 @@ fn appoint(mut s: State, name: str, model: str) -> bool {
     true
 }
 
+/// A message that was taken back counts as never sent.
 fn last_run(p: Project, k: u64) -> Option<u64> {
-    for n in 0..p.runs.len() { if p.runs[p.runs.len() - 1 - n].task == k { return .Some(p.runs.len() - 1 - n) } }
+    for n in 0..p.runs.len() { if p.runs[p.runs.len() - 1 - n].task == k && !taken_back(p.runs[p.runs.len() - 1 - n]) { return .Some(p.runs.len() - 1 - n) } }
     .None
 }
 
@@ -823,6 +824,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
         let r = p.runs[j]
         if verb == "unsend" {
+            if !r.live { return problem("T-${p.ids[k]} has no message to take back.") }
             if !take_back(mut db, r)? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.ids[k]}") }
             let _ = ensure_hub(s.home)
             say("Taken back:\n${r.prompt}")
