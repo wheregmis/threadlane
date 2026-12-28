@@ -369,7 +369,8 @@ protocol.
 
 ## Optional shared-directory workers
 
-Build the native app on each machine with `make build`. Mount the same private
+Build the native app on each machine with `make build`, from the same revision. A
+worker with another protocol version shows as not connected. Mount the same private
 directory on the desktop and the workers. Use a filesystem with atomic directory
 creation and rename, including visibility of hidden entries. Give participating
 processes access to each other's private job directories, for example by using

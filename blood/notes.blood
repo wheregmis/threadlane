@@ -121,7 +121,7 @@ test "notes reach new sessions, and agents cannot retire the person's" {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
         let agents: Vec<str> = ["Codex"]
-        assert save_projects("/pool/worker-mac", std.json.encode(agents))
+        assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?

@@ -211,7 +211,7 @@ fn serve(node: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.
     let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
     if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }
     let installed = installed_agents()
-    let stamp = "$pool/worker-$node"
+    let stamp = stamp_path(pool, node)
     let last = 0i64
     loop {
         let now = std.sys.Clock.wall().ns
@@ -357,8 +357,11 @@ fn valid_label(name: str) -> bool {
     true
 }
 
+/// Where a worker says that it is there. The version keeps a hub away from a mounted worker of another build.
+fn stamp_path(pool: str, node: str) -> str { "$pool/worker$RELAY_VERSION-$node" }
+
 fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
-    let path = "$pool/worker-$node"
+    let path = stamp_path(pool, node)
     let meta = std.sys.Fs.stat(path) ?? return .None
     if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
     let raw = std.sys.Fs.read_text(path) ?? return .None

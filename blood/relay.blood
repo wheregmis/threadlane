@@ -2,7 +2,8 @@ namespace threadlane
 
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
-const RELAY_VERSION: u64 = 6
+// Raise this whenever a worker of an earlier build would do something else with the same ticket.
+const RELAY_VERSION: u64 = 7
 const FRAME_LIMIT: u64 = 1048576
 
 @derive(std.Json) struct Exchange {
@@ -234,7 +235,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
         let now = std.sys.Clock.now()
         if last == 0 || now - last > 5000000000 {
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
-            if !save_projects("$pool/worker-$node", std.json.encode(u.installed)) { return }
+            if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
             last = now
         }
         let entries = std.sys.Fs.list(pool) ?? return
@@ -302,8 +303,8 @@ fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         }
         sync_link(mut child, pool, node, owner)
         child.abort()
-        if std.sys.Fs.exists("$pool/worker-$node") ?? false {
-            std.sys.Fs.remove("$pool/worker-$node") ?? return 2u8
+        if std.sys.Fs.exists(stamp_path(pool, node)) ?? false {
+            std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8
         }
         if owner == 0 {
             std.sys.Stdio.write_out("SSH link closed. Check host, worker configuration and version. Retrying…\n") ?? return 2u8
@@ -376,4 +377,30 @@ test "network and mounted machines use separate directories" {
     assert !ssh_label("host;pwd")
     assert !ssh_label("root@host")
     assert ssh_label("build_2")
+}
+
+priv fn field_names(source: str, name: str) -> str {
+    let names: Vec<str> = [name.clone()]
+    let inside = false
+    for line in std.text.lines(source) {
+        if line.contains("struct $name {") { inside = true; continue }
+        if !inside { continue }
+        if line == "}" { break }
+        let row = line.replace("@std.Json(omit_empty)", "").trim()
+        if row.starts_with("//") { continue }
+        let end = row.find(":") ?? continue
+        names.push(row[0..end].clone())
+    }
+    std.text.join(names, " ")
+}
+
+test "a change to what workers receive comes with a new version" {
+    provide { std.sys.Host } {
+        let rows: Vec<str> = ["$RELAY_VERSION"]
+        for (file, name) in [("worker", "Ticket"), ("actions", "Deed"), ("hub", "Reply"), ("relay", "Exchange"), ("relay", "Update")] {
+            rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
+        }
+        // If this fails, raise RELAY_VERSION, then write the new version and fields here.
+        assert std.text.join(rows, "\n") == "7\nTicket node agent prompt session title asked review tree publish deeds model bases\nDeed act number title text method labels remove tag at\nReply status output session changes error limit wait\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
+    }
 }
