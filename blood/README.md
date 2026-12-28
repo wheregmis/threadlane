@@ -861,3 +861,13 @@ run, or 1 to 24 if you change **Longest run** in Settings or use `threadlane hou
 Its captured output is limited to 16 MiB.
 
 Run `make test`, `make check` and `make build` from the repository root.
+
+## Releases
+
+`gh workflow run blood.yml --ref main` tests `main` on every platform. If all of it passes, the
+workflow signs the builds and publishes them on the `blood` prerelease on GitHub, which the first run creates.
+It is a beta, so it never becomes the latest release. Release Please, `release.yml` and `v` tags
+belong to the Rust app.
+
+Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
+merge that first. The workflow never replaces an archive that is already published.
