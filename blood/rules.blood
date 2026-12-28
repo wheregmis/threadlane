@@ -38,7 +38,8 @@ fn rule_label(text: str) -> str {
 /// Whether the project's mode or one of its rules already answers this question.
 fn granted(s: State, p: Project, role: str, question: str) -> bool {
     if !question.starts_with(TOOL_ASK) { return false }
-    if mode_for(s.team, p, role) == 2 { return true }
+    // Claude starts without connectors. If one appears anyway, it reaches other accounts, so it always asks.
+    if mode_for(s.team, p, role) == 2 { return !question.starts_with("${TOOL_ASK}use mcp__") }
     let text = rule_for(question)
     for r in s.rules { if r.project == p.id && !text.is_empty() && r.text == text { return true } }
     false
@@ -66,12 +67,13 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
         s.rules = move found
         changed = true
     }
-    let modes = db.query("SELECT id, mode, base FROM projects")?
+    let modes = db.query("SELECT id, mode, base, paused FROM projects")?
     for i in 0..modes.len() {
         for p in mut s.projects {
-            if p.id != num_at(modes, i, 0) || (p.mode == num_at(modes, i, 1) && p.base == text_at(modes, i, 2)) { continue }
+            if p.id != num_at(modes, i, 0) || (p.mode == num_at(modes, i, 1) && p.base == text_at(modes, i, 2) && p.paused == (num_at(modes, i, 3) == 1)) { continue }
             p.mode = num_at(modes, i, 1)
             p.base = text_at(modes, i, 2)
+            p.paused = num_at(modes, i, 3) == 1
             changed = true
         }
     }
@@ -96,6 +98,7 @@ fn decisions(mut db: bsqlite.Database, project: u64) -> Vec<Decided> needs { std
 fn decided_words(question: str, said: str, auto: bool) -> str {
     let asked = headline(question.replace("\n", " "), 160)
     if said == "allow" { return "${if auto { "Allowed by your settings" } else { "Approved" }}: $asked" }
+    if said == "later" { return "Saved for later: $asked" }
     if said == "deny" { return "Declined: $asked" }
     if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\": $asked" }
     "Answered \"${headline(said, 120)}\": $asked"
@@ -121,7 +124,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         let quiet = muted(mut v)
-        para(mut v, "always", "A lead's plan, anything on GitHub and an agent's question always wait for you. An agent with a role can be told on the Team page to ask more than this, never less.", quiet)
+        para(mut v, "always", "A lead's plan, any change on GitHub and an agent's question always wait for you. An agent with a role can be told on the Team page to ask more than this, never less.", quiet)
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
         let title = strong(mut v)
         v.text("rules", "Always allowed here", title)

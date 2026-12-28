@@ -6,10 +6,13 @@ const HELP: str = "Threadlane
   threadlane add TITLE [--after T-1,T-2] [--base BRANCH]
                                              Add a task for this folder
   threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead, which proposes tasks for one approval
+  threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
   threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
   threadlane edit T-1 TEXT                   Change what a task asks for
   threadlane assign T-1 AGENT [--on MACHINE] Give a run that has not started to another agent
   threadlane archive T-1 | restore T-1       Take a finished or unwanted task off the board, or bring it back
+  threadlane later T-1                       Set a task aside for later. Bring it back with restore
+  threadlane pause [all] | resume [all]      Start nothing new in this folder, or anywhere, until you resume
   threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
   threadlane base [BRANCH | current]         Show or set what this folder's tasks start from, such as origin/main
   threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
@@ -24,6 +27,7 @@ const HELP: str = "Threadlane
   threadlane approve T-1 | decline T-1 [NOTE] Answer a task's question. The note tells the agent why
   threadlane approve T-1 --always            Also allow this command or reading tool in this folder from now on
   threadlane approvals [ask | start | trust] Show or set what this folder's agents may do without asking
+  threadlane approve T-1 --later             Keep the tasks it suggests for later instead of starting them
   threadlane decisions                       List what was decided in this folder
   threadlane approvals remove N              Remove something that is always allowed
   threadlane routine WHEN AGENT TEXT [--on MACHINE]
@@ -105,7 +109,7 @@ fn last_run(p: Project, k: u64) -> Option<u64> {
 }
 
 fn describe(p: Project, k: u64) -> str {
-    let state = if away(p, k) == ARCHIVED { "Archived" } else { state(p, k) }
+    let state = if away(p, k) == ARCHIVED { "Archived" } else if away(p, k) == LATER { "Later" } else { state(p, k) }
     let detail = ""
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
@@ -119,7 +123,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["decisions", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -147,16 +151,17 @@ fn enter(mut s: State, cwd: str) -> bool {
 fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let verb = args[0].clone()
-    let node = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" { flag(mut args, "--on") } else { "" }
+    let node = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "chat" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
-    let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" { flag(mut args, "--model") } else { "" }
+    let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" || verb == "chat" { flag(mut args, "--model") } else { "" }
     let base = if verb == "add" { flag(mut args, "--base") } else { "" }
     if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
     let limit = if verb == "team" { flag(mut args, "--mode") } else { "" }
     let always = verb == "approve" && args[args.len() - 1] == "--always"
-    if always { let _ = args.pop() ?? "" }
+    let later = verb == "approve" && args[args.len() - 1] == "--later"
+    if always || later { let _ = args.pop() ?? "" }
     let n = args.len()
     let usage = "Run threadlane help to see how to use $verb."
     if verb == "hub" {
@@ -388,6 +393,33 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         say("Tasks in ${p.directory} start from ${if now.is_empty() { "the folder's current commit" } else { now }}.")
         return 0u8
     }
+    if verb == "pause" || verb == "resume" {
+        if n > 2 || (n == 2 && args[1] != "all") { return problem(usage) }
+        if n == 1 && !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+        for i in 0..s.projects.len() { if n == 2 || i == s.project { set_paused(mut db, s.projects[i].id, verb == "pause")? } }
+        let _ = ensure_hub(s.home)
+        say(if verb == "pause" { "Paused. Running agents finish, and nothing new starts." } else { "Resumed." })
+        return 0u8
+    }
+    if verb == "chat" {
+        if n != 3 { return problem(usage) }
+        if !appoint(mut s, args[2], model) { return problem(WHO) }
+        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        if !enter(mut s, cwd) {
+            add_project(mut db, cwd)?
+            let _ = sync(mut db, mut s)?
+            if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
+        }
+        let i = s.project
+        for x in 0..s.nodes.len() { if s.nodes[x] == node { s.target = x } }
+        // The window's unsent message stays as it is.
+        s.projects[i].draft = args[1].clone()
+        send_chat(mut db, mut s)?
+        if !s.notice.is_empty() { return problem(s.notice) }
+        let _ = sync(mut db, mut s)?
+        for job in s.live { if job.project == i && s.projects[i].turns.contains(s.projects[i].runs[job.index].task) { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
+        return if ensure_hub(s.home) { 0u8 } else { problem("Queued, but the hub could not start.") }
+    }
     if verb == "decisions" {
         if n != 1 { return problem(usage) }
         if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
@@ -412,7 +444,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let p = s.projects[s.project]
         let count = 0u64
         for k in 0..p.tasks.len() {
-            if p.turns.contains(k) || away(p, k) == DELETED || (away(p, k) == ARCHIVED && !all) { continue }
+            if p.turns.contains(k) || away(p, k) == DELETED || (away(p, k) > 0 && !all) { continue }
             count += 1
             say(describe(p, k))
         }
@@ -469,7 +501,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         for r in p.runs {
             if r.task != k { continue }
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}")
-            if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${r.prompt}") }
+            if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if !r.question.is_empty() { say(r.question) }
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
@@ -477,15 +509,15 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) != DELETED { say(describe(p, c)) } } }
         return 0u8
     }
-    if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" {
+    if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" || verb == "later" {
         let wrong = if verb == "edit" { edit_task(mut db, p, k, args[2])? }
-            else { put_away(mut db, s, at.project, k, if verb == "archive" { ARCHIVED } else if verb == "delete" { DELETED } else { 0 })? }
+            else { put_away(mut db, s, at.project, k, if verb == "archive" { ARCHIVED } else if verb == "delete" { DELETED } else if verb == "later" { LATER } else { 0 })? }
         if !wrong.is_empty() { return problem(wrong) }
         if verb == "archive" || verb == "delete" { sweep_later("archived") }
         say("Done.")
         return 0u8
     }
-    if away(p, k) > 0 { return problem("T-${p.ids[k]} is archived. Bring it back with: threadlane restore T-${p.ids[k]}") }
+    if away(p, k) > 0 { return problem("T-${p.ids[k]} is not on the board. Bring it back with: threadlane restore T-${p.ids[k]}") }
     if verb == "assign" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !model_ready(mut s) { return problem(s.notice) }
@@ -542,7 +574,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if verb == "approve" || verb == "decline" {
             if r.request == ASK_REQUEST { return problem("T-${p.ids[k]} asks for an answer in words: threadlane reply T-${p.ids[k]} TEXT") }
             if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.ids[k]}.") }
-            if !answer(mut db, r.id, r.request, verb == "approve", if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.ids[k]} has no open question.") }
+            if !answer(mut db, r.id, r.request, verb == "approve", if later { if r.request != PLAN_REQUEST { return problem("T-${p.ids[k]} does not suggest any tasks.") }; "later" } else if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.ids[k]} has no open question.") }
             let _ = ensure_hub(s.home)
             if always { add_rule(mut db, p.id, r.question)? }
             say(if verb == "approve" { "Approved." } else { "Declined." })

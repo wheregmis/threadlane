@@ -42,14 +42,14 @@ const GH_ALLOWED: [str; 6] = [
 ]
 // These read a file, open a browser or an editor, or name another repository.
 const GH_FLAGS: [str; 16] = ["--", "--repo", "--hostname", "--web", "--editor", "--body-file", "--notes-file", "--template", "--field", "--checkout", "--recover", "-R", "-w", "-e", "-F", "-T"]
-// Flags whose value is always free text. Links are fine there and nowhere else, because `gh` follows a link to any repository.
+// Links are fine only as `--body=...` and the like, because `gh` follows a link to any repository. In a word of its own, only `gh` knows what it is.
 const GH_TEXT: [str; 4] = ["--body", "--title", "--notes", "--description"]
 
 const DEED_FORM: str = "If the work needs a change on GitHub, do not make it yourself. Ask for it by ending your reply with one block in exactly this form. The person sees all of it and decides, and it is done in this order:
 ```threadlane
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
-The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
+The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
 const PULL_FORM: str = " To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
@@ -92,11 +92,17 @@ priv fn gh_problem(args: Vec<str>) -> str {
         let flag = a[0..a.find("=") ?? a.len()].clone()
         // Short flags can be joined to each other or to a value, which would hide one.
         if one_of(GH_FLAGS, flag) || (a.starts_with("-") && !a.starts_with("--") && a.len() > 2) { return "gh with $flag is not allowed." }
-        let text = one_of(GH_TEXT, if a.starts_with("--") { flag } else { args[n - 1].clone() })
-        if !text && (a.contains("://") || a.lower().contains("github.com") || (a.contains("/") && a.contains("#"))) { return "gh takes numbers here, not links, so that it stays in this repository." }
+        let text = a.contains("=") && one_of(GH_TEXT, flag)
+        if !text && (a.contains("://") || a.lower().contains("github.com") || (a.contains("/") && a.contains("#"))) { return "gh takes numbers here, not links, so that it stays in this repository. Text with a link has to be one word, such as --body=TEXT." }
         if args[0] == "release" && (a.starts_with("/") || a.starts_with("~") || a.contains("..")) { return "A release can only have files from the project." }
     }
     ""
+}
+
+/// Whether these requests only read.
+fn reads_github(deeds: Vec<Deed>) -> bool {
+    for d in deeds { if d.act != "gh" || d.args.len() < 2 || !one_of(["list", "view", "status", "diff", "checks"], d.args[1]) { return false } }
+    !deeds.is_empty()
 }
 
 /// The words a pull request's title has to start with, from a note such as `PR title prefixes: feat, fix`.
@@ -200,14 +206,18 @@ fn deeds_text(deeds: Vec<Deed>, about: Vec<str> = []) -> str {
 }
 
 /// End the agent's run and queue what it asked for, as a run that waits for the person. Both land together.
-fn hand_over(mut db: bsqlite.Database, r: Run, dir: str, move reply: Reply, a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply, move a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
     let words = deeds_text(a.plan.github)
     reply.output = if a.message.trim().is_empty() { "Asked for on GitHub:\n$words" } else { a.message.clone() }
+    // Looking at this repository's own page changes nothing, so it needs no answer unless the person wants to be asked about every start.
+    let look = reads_github(a.plan.github)
+    if look { a.plan.resume = true }
+    let free = look && project_of(s, r.id) is .Some(i) && mode_for(s.team, s.projects[i], r.role) > 0
     db.transaction_immediate { mut tx =>
         let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1", [num(r.id)])?, 0, 0)
         if task != 0 {
             finish(mut tx, r, reply)?
-            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true })?
+            let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
         }
     }?
@@ -236,7 +246,8 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
             if last.session.is_empty() { continue }
             // One correction. An agent that fails twice in a row needs the person.
             if reply.status == DEED_FAILED && last.prompt == prompt { continue }
-            let _ = enqueue(mut tx, p.ids[r.task], Run { task: 0, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+            if !may_go_on(mut tx, p.ids[r.task])? { continue }
+            let _ = enqueue(mut tx, p.ids[r.task], Run { task: 0, auto: true, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
         }
     }?
     discard(dir)
@@ -393,7 +404,7 @@ fn perform(home: str, dir: str, t: Ticket, q: Request) -> Reply needs { std.sys.
             "assign" => "Changed who is assigned to #${d.number}."
             "review" => "Asked ${std.text.join(d.people, ", ")} to review #${d.number}."
             "resolve" => "Resolved the review threads on #${d.number}."
-            "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, 2000)}" }}"
+            "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, if reads_github([d.clone()]) { 20000 } else { 2000 })}" }}"
             "label" => "Changed the labels on #${d.number}."
             _ => "Created the tag ${d.tag}."
         })
@@ -476,10 +487,10 @@ test "a title rule comes from the person's note, and gh stays in the project" {
     assert rule == ["feat", "fix"] && title_prefixes(s, 2).is_empty() && title_fits([], "Anything")
     for good in ["feat: add export", "fix(hub)!: stop twice"] { assert title_fits(rule, good) }
     for bad in ["Add export", "feat:add", "feat: ", "docs: x", "feat(): x", "feat(a: x"] { assert !title_fits(rule, bad) }
-    for ok in [["issue", "close", "5", "--reason", "not planned"].to_vec(), ["workflow", "run", "ci.yml", "-f", "level=high"].to_vec(), ["issue", "comment", "5", "--body", "See https://github.com/a/b/pull/1"].to_vec(), ["issue", "edit", "5", "--title=Read a/b#1"].to_vec()] { assert gh_problem(ok).is_empty() }
+    for ok in [["issue", "close", "5", "--reason", "not planned"].to_vec(), ["workflow", "run", "ci.yml", "-f", "level=high"].to_vec(), ["issue", "comment", "5", "--body=See https://github.com/a/b/pull/1"].to_vec(), ["issue", "edit", "5", "--title=Read a/b#1"].to_vec()] { assert gh_problem(ok).is_empty() }
     for bad in [["api", "x"].to_vec(), ["issue"].to_vec(), ["pr", "merge", "7"].to_vec(), ["issue", "edit", "1", "--repo=a/b"].to_vec(), ["issue", "edit", "1", "-Ra/b"].to_vec(), ["pr", "edit", "1", "--body-file", "/etc/passwd"].to_vec(), ["release", "create", "v1", "../secret"].to_vec(), ["pr", "view", "1", "-wc"].to_vec(), ["pr", "close", "https://github.com/a/b/pull/1"].to_vec(), ["pr", "close", "-d", "HTTPS://github.com/a/b/pull/1"].to_vec()
         ["pr", "review", "--comment", "https://x.co/a/b/pull/1"].to_vec(), ["issue", "close", "a/b#1"].to_vec(), ["issue", "transfer", "1", "a/b"].to_vec(), ["issue", "develop", "1", "--branch-repo", "a/b"].to_vec(), ["label", "clone", "a/b"].to_vec(), ["issue", "close", "1", "--"].to_vec()
-        ["issue", "edit", "1", "--parent=https://github.com/a/b/issues/2"].to_vec(), ["issue", "issue"].to_vec(), ["alias", "set", "x", "y"].to_vec(), ["extension", "install", "a/b"].to_vec(), ["issue", "comment", "1", "--body", "x", "https://github.com/a/b/issues/2"].to_vec()] { assert !gh_problem(bad).is_empty() }
+        ["issue", "edit", "1", "--parent=https://github.com/a/b/issues/2"].to_vec(), ["issue", "issue"].to_vec(), ["issue", "close", "--comment", "--title", "https://github.com/a/b/issues/1"].to_vec(), ["issue", "close", "--comment", "--title", "a/b#1"].to_vec(), ["alias", "set", "x", "y"].to_vec(), ["extension", "install", "a/b"].to_vec(), ["issue", "comment", "1", "--body", "x", "https://github.com/a/b/issues/2"].to_vec()] { assert !gh_problem(bad).is_empty() }
     assert deed_words(Deed { act: "gh", args: ["issue", "close", "5", "--reason", "not planned"] }) == "Run: gh issue close 5 --reason 'not planned'"
     assert refusal("deny\nUse CSV") == "Use CSV" && refusal("deny").is_empty() && refusal("allow").is_empty() && valid_answer("deny\nx") && !valid_answer("denyx")
 }

@@ -11,10 +11,15 @@ namespace threadlane
     mode: u64 = 2
 }
 
-const STARTERS: [(str, str); 3] = [
+const STARTERS: [(str, str); 8] = [
     ("Engineer", "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect."),
     ("Reviewer", "You check work that is finished. Look for bugs, missing cases and untested risk in the code you are given. Report what you find, most serious first, and change nothing."),
     ("Architect", "You decide how something should be built. Read the code that matters, compare the realistic options, and recommend one with its trade-offs. Change nothing."),
+    ("Frontend Developer", "You build interfaces: layout, interactions, accessibility and their tests. Follow the components and styles already in the project, and say so when the work also needs a change to the backend."),
+    ("Backend Developer", "You build services, APIs, storage and their tests. Follow the project's own conventions, keep existing data and callers working, and say so when the work also needs a change to the interface."),
+    ("Fullstack Developer", "You make changes that span the interface and the backend. Agree on the data between them first, then build and test both sides."),
+    ("Chief of Staff", "You turn open threads into a short menu of next steps. Look at tasks that failed, wait or were set aside, at the project's notes and at recent Git history, and never invent work. Offer four to six concrete choices in one question, your recommendation first, each with its result, its effort and why now. Then propose tasks for what the person picks."),
+    ("Reporter", "You write a short summary of what was done since your last report, or over the time you are asked about. Use only what the board, the tasks' results and the Git history show. Start with what was finished and what it changed, then what failed or is stuck, then what waits for the person. Keep it to two minutes of reading."),
 ]
 
 fn find_member(team: Vec<Member>, name: str) -> Option<Member> {
@@ -56,7 +61,7 @@ fn pick_agent(mut s: State, name: str) {
 /// Add a member, or change the one with this name. Returns what is wrong with it, or empty.
 fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let name = m.name.trim()
-    if !valid_label(name) || agent_index(name) < AGENTS.len() { return "Use letters, digits, - or _ for the name, and not the name of a CLI." }
+    if name.contains("  ") || !valid_label(name.replace(" ", "-")) || agent_index(name) < AGENTS.len() { return "Use letters, digits, spaces, - or _ for the name, and not the name of a CLI." }
     if agent_index(m.agent) >= AGENTS.len() || (!m.backup.is_empty() && agent_index(m.backup) >= AGENTS.len()) { return "Choose codex, claude, opencode or antigravity." }
     if m.backup.lower() == m.agent.lower() { return "The backup must be another CLI." }
     let wrong = model_problem(agent_index(m.agent), m.model)
@@ -127,7 +132,7 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     if s.team.is_empty() {
         nothing(mut v, "person.2", "No team yet", "Give an agent a role once, then pick it for tasks, chat and routines. A lead can hand it work too.") { mut v =>
-            button(mut v, "starters", "plus", "Add Engineer, Reviewer and Architect", .Secondary, .Starters)
+            button(mut v, "starters", "plus", "Add starter agents", .Secondary, .Starters)
         }
         return
     }
@@ -155,9 +160,9 @@ fn team_pills(s: State, mut v: ui.View<Msg>) {
     let at = 0u64
     while at < s.team.len() {
         v.row("team$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            for n in at..s.team.len() { if n < at + 5 { pill(mut v, short_label(s.team[n].name, 16), s.role == s.team[n].name, .Role(s.team[n].name.clone())) } }
+            for n in at..s.team.len() { if n < at + 4 { pill(mut v, short_label(s.team[n].name, 20), s.role == s.team[n].name, .Role(s.team[n].name.clone())) } }
         }
-        at += 5
+        at += 4
     }
 }
 
@@ -173,7 +178,7 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         add_project(mut db, "/code")?
         let m = Member { name: "Reviewer", about: "Check it.", agent: "Claude", model: "opus#high", backup: "Codex" }
         assert save_member(mut db, [], m)?.is_empty()
-        for bad in ["", "codex", "two words"] { assert !save_member(mut db, [], Member { name: bad.clone() })?.is_empty() }
+        for bad in ["", "codex", "two  words"] { assert !save_member(mut db, [], Member { name: bad.clone() })?.is_empty() }
         assert !save_member(mut db, [], Member { name: "X", agent: "Codex", backup: "Codex" })?.is_empty()
         // Another spelling changes the same member.
         m.name = "reviewer"

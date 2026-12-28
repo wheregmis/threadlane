@@ -14,7 +14,7 @@ const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not
 ```"
 
 /// What an agent is told after its first message, so it can ask or suggest. A chat needs no form to ask.
-fn manners(chat: bool) -> str { if chat { "\n\n---\n$SUGGEST_FORM\n\n$DEED_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } }
+fn manners(chat: bool) -> str { if chat { "\n\n---\nIn this chat you are also the person's lead for this project. Answer questions yourself, from the code when needed, but do not change anything. When they want work done, propose tasks for it.\n\n$PLAN_FORM\n\n$BOARD_FORM\n\n$DEED_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM\n\n$DEED_FORM$PULL_FORM\n\n$WAKE_FORM\n\n$NOTE_FORM\n\nMost replies need no block." } }
 
 fn ask_text(plan: Plan) -> str {
     let rows: Vec<str> = [plan.ask.trim()]
@@ -23,14 +23,15 @@ fn ask_text(plan: Plan) -> str {
 }
 
 /// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
-fn settle_turn(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if reply.status == "Done" {
-        let a = read_plan(reply.output, team)
+        let a = read_plan(reply.output, s.team)
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
             note_down(mut db, r, mut reply, mut a)?
-            if !a.plan.github.is_empty() { hand_over(mut db, r, dir, move reply, a)?; return }
-            if hold(mut db, team, r, dir, reply, a, "Done")? { return }
+            if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
+            if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
+            if hold(mut db, s, r, dir, reply, a, "Done")? { return }
         }
     }
     settle(mut db, r, dir, reply)?
@@ -41,16 +42,16 @@ fn note_down(mut db: bsqlite.Database, r: Run, mut reply: Reply, mut a: Answer) 
     if a.plan.remember.is_empty() && a.plan.forget.is_empty() { return }
     let task = num_at(read_sql(mut db, "SELECT task FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
     a.message = "${a.message}\n\n${learn(mut db, task, a.plan)?}".trim()
-    if a.plan.tasks.is_empty() && a.plan.ask.trim().is_empty() { reply.output = a.message.clone() }
+    if a.plan.tasks.is_empty() && a.plan.ask.trim().is_empty() && a.plan.board.is_empty() { reply.output = a.message.clone() }
 }
 
 /// Keep a run open for the person when its answer has a question or tasks.
-fn hold(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, reply: Reply, a: Answer, status: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: Answer, status: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let asks = !a.plan.ask.trim().is_empty()
     // Without a session there is nothing an answer could continue.
-    if (asks && session.is_empty()) || (!asks && a.plan.tasks.is_empty()) { return false }
-    let question = if asks { ask_text(a.plan) } else { plan_question(a.plan, r, team) }
+    if (asks && session.is_empty()) || (!asks && a.plan.tasks.is_empty() && a.plan.board.is_empty()) { return false }
+    let question = if asks { ask_text(a.plan) } else { whole_question(if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }, a.plan, r, s.team) }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, job = '', rev = $RUN_REV WHERE id = ? AND live = 1",
         [txt(if asks { "Waiting on you" } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(a.plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
@@ -114,7 +115,7 @@ test "an agent's question waits for words, and its suggestions build on its work
         let again = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "More", tree: "*", session: "s-1" })?
         let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = '{\"tasks\":[{\"title\":\"x\"}]}', job = '', rev = $RUN_REV WHERE id = ?", [num(again)])?
         assert answer(mut db, again, PLAN_REQUEST, false, "Do it here")?
-        deliver(mut db)?
+        deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         let last = s.projects[0].runs[s.projects[0].runs.len() - 1]
         assert last.id > again && last.session == "s-1" && last.prompt.ends_with("Do it here") && last.approved && s.projects[0].tasks.len() == 2

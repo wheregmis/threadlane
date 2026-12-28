@@ -86,7 +86,14 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut s, .Task(0), mut cmds)
         shot(s, dir, "archived-task", 860.0, 560.0)
         navigate(mut s, 2)
+        s.projects[0].gone = [ARCHIVED, ARCHIVED, LATER, 0, 0, 0, 0]
         shot(s, dir, "archived", 1240.0, 760.0)
+        on(mut s, .Task(2), mut cmds)
+        shot(s, dir, "later-task", 860.0, 560.0)
+        s.projects[0].paused = true
+        navigate(mut s, 2)
+        s.list = false
+        shot(s, dir, "paused", 860.0, 560.0)
         navigate(mut s, 4)
         s.copies = Copies { count: 7, kb: 5200000, checked: true }
         shot(s, dir, "copies", 1240.0, 760.0)
@@ -97,11 +104,16 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
         let steps: Vec<Step> = [Step { title: "Add the endpoint", goal: "Stream the audit log as CSV from /audit/export." }
             Step { title: "Test the endpoint", goal: "Cover an empty log and a value with a comma.", agent: "Codex", after: [1] }]
-        g.live[2].question = plan_question(Plan { tasks: steps }, Run { task: 0, agent: "Claude", status: "", node: "Local" }, [])
+        g.live[2].question = plan_question(Plan { tasks: steps.clone() }, Run { task: 0, agent: "Claude", status: "", node: "Local" }, [])
         on(mut g, .Task(4), mut cmds)
         shot(g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
+        g.projects[g.live[2].project].runs[g.live[2].index].plan = std.json.encode(Plan { tasks: steps })
+        let was_path = g.live[2].request.clone()
+        g.live[2].request = PLAN_REQUEST
         shot(g, dir, "plan", 1240.0, 760.0)
+        shot(g, dir, "plan-small", 860.0, 560.0)
+        g.live[2].request = move was_path
         let wanted = Plan { github: [Deed { act: "pull_request", title: "Add a CSV export to the audit log", text: "Streams the log from /audit/export.\n\nTested with an empty log and with commas in values." }, Deed { act: "comment", number: 41, text: "The export is ready for a first look." }, Deed { act: "merge", number: 40, method: "squash" }] }
         let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
         g.live[2].question = "Do this on GitHub in you/web from Local?\n${deeds_text(wanted.github, pinned)}"

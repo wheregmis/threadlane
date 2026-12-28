@@ -1,0 +1,328 @@
+namespace threadlane
+
+// What an agent can do besides its own answer: change the board, read other tasks, and come back later.
+// A value of tasks.gone, next to ARCHIVED and DELETED: worth keeping, but not now.
+const LATER: u64 = 3
+// How many turns in a row an agent may take without a message from the person.
+const AUTO_LIMIT: u64 = 10
+const CHANGE_LIMIT: u64 = 20
+
+/// One change to the board that a lead asks for.
+@derive(std.Json) struct Change {
+    act: str = ""
+    task: u64 = 0
+    @std.Json(omit_empty) text: str = ""
+    @std.Json(omit_empty) agent: str = ""
+}
+
+const BOARD_FORM: str = "To change tasks that are already on the board, end your reply with one block in exactly this form, with their numbers. It can stand beside \"tasks\". Only do what the person asked for:
+```threadlane
+{\"board\":[{\"act\":\"archive\",\"task\":5}]}
+```
+The other acts are \"run\" to start a task or try it again, with an \"agent\" if it should be another one, \"message\" with a \"text\" for the task's agent, \"edit\" with the task's whole new \"text\", \"stop\", \"restore\", \"later\" to set a task aside, and \"pause\" or \"resume\" without a task for the whole project. Use {\"act\":\"read\",\"task\":5} alone or with other reads to see what a task's agent did. You get it at once and can go on."
+const WAKE_FORM: str = "If you have to look again later, for example when checks have finished, end your reply with a block such as `{\"wake\":\"30m\",\"text\":\"What to do then\"}`. The time is in m, h or d, from 5m to 30d. You then continue in this session."
+
+/// The seconds in a wait such as 30m, 6h or 2d, or 0.
+fn wait_seconds(text: str) -> u64 {
+    let lean = text.trim().lower()
+    if lean.len() < 2 { return 0 }
+    let unit = if lean.ends_with("m") { 60u64 } else if lean.ends_with("h") { 3600 } else if lean.ends_with("d") { 86400 } else { return 0 }
+    let .Some(n) = digits(lean[0..lean.len() - 1].clone()) else { return 0 }
+    let all = n.to_u64() * unit
+    if all < 300 || all > 30 * 86400 { 0 } else { all }
+}
+
+fn reads_only(changes: Vec<Change>) -> bool {
+    for c in changes { if c.act != "read" { return false } }
+    !changes.is_empty()
+}
+
+/// Whether these changes start nothing and can be taken back.
+priv fn gentle(changes: Vec<Change>) -> bool {
+    for c in changes { if !one_of(["stop", "archive", "restore", "later", "pause"], c.act) { return false } }
+    !changes.is_empty()
+}
+
+/// Why a block's changes or wait cannot be used, or empty.
+fn board_problem(plan: Plan, team: Vec<Member>) -> str {
+    if !plan.wake.is_empty() {
+        if wait_seconds(plan.wake) == 0 { return "It wants to wait ${short_label(plan.wake, 40)}. A wait is from 5m to 30d." }
+        if !plan.tasks.is_empty() || !plan.ask.trim().is_empty() || !plan.github.is_empty() || !plan.board.is_empty() { return "It mixes a wait with other requests." }
+    }
+    if plan.board.is_empty() { return "" }
+    if plan.board.len() > CHANGE_LIMIT { return "It asks for more than $CHANGE_LIMIT changes to the board." }
+    if !plan.ask.trim().is_empty() || !plan.github.is_empty() { return "It mixes changes to the board with a question or GitHub requests." }
+    let reads = 0u64
+    for c in plan.board {
+        if !one_of(["run", "message", "edit", "stop", "archive", "restore", "later", "read", "pause", "resume"], c.act) { return "It asks for an unknown change to the board, ${short_label(c.act, 40)}." }
+        if c.task == 0 && c.act != "pause" && c.act != "resume" { return "A ${c.act} request names no task." }
+        if (c.act == "message" || c.act == "edit") && c.text.trim().is_empty() { return "A ${c.act} request has no text." }
+        if !c.agent.is_empty() && cast(team, c.agent, "").is_none() { return "It names an unknown agent, ${short_label(c.agent, 40)}." }
+        if c.act == "read" { reads += 1 }
+    }
+    if reads > 0 && (reads != plan.board.len() || !plan.tasks.is_empty()) { return "It mixes reading tasks with changes." }
+    ""
+}
+
+/// One change in words, for the question.
+priv fn change_words(p: Project, c: Change) -> str {
+    let name = if spot(p, c.task) is .Some(k) { "T-${c.task} \"${headline(p.tasks[k], 80)}\"" } else { "T-${c.task}" }
+    let text = "\n   ${c.text.trim().replace("\n", "\n   ")}"
+    match c.act {
+        "run" => if c.agent.is_empty() { "Run $name" } else { "Run $name with ${c.agent}" }
+        "message" => "Send this to the agent of $name:$text"
+        "edit" => "Change $name to:$text"
+        "stop" => "Stop $name"
+        "archive" => "Archive $name"
+        "restore" => "Bring back $name"
+        "later" => "Set $name aside for later"
+        "pause" => "Pause this project"
+        _ => "Let this project's tasks start again"
+    }
+}
+
+/// The question that covers a plan's tasks and its changes to the board.
+fn whole_question(p: Project, plan: Plan, r: Run, team: Vec<Member>) -> str {
+    if plan.board.is_empty() { return plan_question(plan, r, team) }
+    let rows: Vec<str> = [if plan.tasks.is_empty() { "Change the board like this? What it starts launches without asking again." } else { plan_question(plan, r, team) }]
+    if !plan.tasks.is_empty() { rows.push("Also change the board:") }
+    for c in plan.board { rows.push("- ${change_words(p, c)}") }
+    std.text.join(rows, "\n")
+}
+
+/// Do one change. Returns what happened.
+fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let p = s.projects[i]
+    if c.act == "pause" || c.act == "resume" {
+        set_paused(mut db, p.id, c.act == "pause")?
+        return if c.act == "pause" { "Paused this project." } else { "This project's tasks start again." }
+    }
+    let name = "T-${c.task}"
+    let k = spot(p, c.task) ?? p.tasks.len()
+    if k == p.tasks.len() || away(p, k) == DELETED || p.turns.contains(k) { return "$name is not a task of this project." }
+    let busy = "$name has a run in progress."
+    let last = last_run(p, k)
+    match c.act {
+        "stop" => { if last is .Some(j) && stop_run(mut db, p.runs[j].id)? { "Stopping $name." } else { "$name has nothing to stop." } }
+        "edit" => { let wrong = edit_task(mut db, p, k, c.text)?; if wrong.is_empty() { "Changed $name." } else { wrong } }
+        "archive" | "restore" | "later" => {
+            let wrong = put_away(mut db, s, i, k, if c.act == "archive" { ARCHIVED } else if c.act == "later" { LATER } else { 0 })?
+            if !wrong.is_empty() { wrong } else if c.act == "archive" { "Archived $name." } else if c.act == "later" { "Set $name aside for later." } else { "Brought back $name." }
+        }
+        "message" => {
+            let .Some(j) = last_work(p, k) else { return "$name has not run yet." }
+            let r = p.runs[j]
+            if r.session.is_empty() || away(p, k) > 0 { return "$name has no session to continue." }
+            if r.request == ASK_REQUEST { return if reply_to(mut db, c.task, r, c.text)? { "Answered $name." } else { busy } }
+            clear_wait(mut db, c.task)?
+            let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), tree: r.tree.clone(), prompt: c.text.trim(), approved: true }
+            if enqueue(mut db, c.task, next)? == 0 { busy } else { "Sent your message to $name." }
+        }
+        _ => {
+            let r = Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), status: "", node: lead.node.clone() }
+            if !c.agent.is_empty() { r = cast(s.team, c.agent, "") ?? move r; r.node = lead.node.clone() }
+            else if last_work(p, k) is .Some(j) { r = Run { task: 0, agent: p.runs[j].agent.clone(), role: p.runs[j].role.clone(), model: p.runs[j].model.clone(), status: "", node: p.runs[j].node.clone() } }
+            if last is .Some(j) && unstarted(p.runs[j]) && !c.agent.is_empty() {
+                return if assign(mut db, s.team, p, p.runs[j], r)? { "Gave $name to ${run_name(r)}." } else { busy }
+            }
+            if away(p, k) > 0 { let wrong = put_away(mut db, s, i, k, 0)?; if !wrong.is_empty() { return move wrong } }
+            r.prompt = p.tasks[k].clone()
+            r.tree = if p.leads.contains(k) { "" } else { "*" }
+            r.approved = true
+            clear_wait(mut db, c.task)?
+            if enqueue(mut db, c.task, r)? == 0 { busy } else { "Started $name with ${run_name(r)}." }
+        }
+    }
+}
+
+/// Carry out what needs no answer from the person: a wait, a look at other tasks, or changes they just asked for in Chat.
+/// Returns false when the reply still has to be stored.
+fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply, mut a: Answer) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(i) = project_of(s, r.id) else { return false }
+    let p = s.projects[i]
+    let chat = p.turns.contains(r.task)
+    for t in a.plan.tasks {
+        if !t.project.is_empty() && (named_project(s, t.project).is_none() || (!chat && !p.leads.contains(r.task))) {
+            reply.output = "${a.message}\n\nIt proposed work for ${short_label(t.project, 40)}, which is not a project it can give goals to."
+            a.plan = Plan {}
+            return false
+        }
+    }
+    if !a.plan.board.is_empty() && !chat && !p.leads.contains(r.task) {
+        a.message = "${a.message}\n\nIt asked to change other tasks. Only the lead can do that."
+        a.plan.board = []
+        reply.output = a.message.clone()
+        return false
+    }
+    let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+    let look = reads_only(a.plan.board)
+    if look || !a.plan.wake.is_empty() {
+        reply.output = a.message.clone()
+        if session.is_empty() { return false }
+        let due = if look { 0u64 } else { unix_now().to_u64() + wait_seconds(a.plan.wake) }
+        let parts: Vec<str> = ["Here is what you asked to read."]
+        if look { for c in a.plan.board { parts.push(digest(p, c.task)) } }
+        let prompt = if look { std.text.join(parts, "\n\n") } else if a.plan.text.trim().is_empty() { "Go on." } else { a.plan.text.trim() }
+        let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), prompt, changes: reply.changes.clone(), due
+            waiting: if look { "" } else { "Goes on by itself ${day_label(due.to_i64())}." }, approved: mode_for(s.team, p, r.role) > 0 }
+        db.transaction_immediate { mut tx =>
+            if !may_go_on(mut tx, p.ids[r.task])? { reply.output = "${reply.output}\n\nIt went on by itself $AUTO_LIMIT times in a row, so it stops here. Send it a message to let it continue.".trim() }
+            else {
+                finish(mut tx, r, reply)?
+                next.auto = true
+                let _ = enqueue(mut tx, p.ids[r.task], next)?
+                look = true
+            }
+        }?
+        if !look { return false }
+        discard(dir)
+        return true
+    }
+    if chat && a.plan.tasks.is_empty() && gentle(a.plan.board) {
+        let said: Vec<str> = []
+        for c in a.plan.board { said.push(change_board(mut db, s, i, r, c)?) }
+        reply.output = "${a.message}\n\n${std.text.join(said, "\n")}".trim()
+        settle(mut db, r, dir, reply)?
+        return true
+    }
+    false
+}
+
+/// Whether the task's agent may take another turn before the person writes.
+fn may_go_on(mut db: bsqlite.Database, task: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    num_at(read_sql(mut db, "SELECT COALESCE(SUM(auto), 0) FROM (SELECT auto FROM runs WHERE task = ? AND publish = 0 ORDER BY id DESC LIMIT $AUTO_LIMIT)", [num(task)])?, 0, 0) < AUTO_LIMIT
+}
+
+/// Whether a run only waits for its time, so the person's own message can go first.
+fn waits_only(r: Run) -> bool { r.live && r.auto && r.job.is_empty() && r.due > 0 && r.tries == 0 }
+
+fn clear_wait(mut db: bsqlite.Database, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "UPDATE runs SET status = 'Done', waiting = '', output = 'Not needed. You wrote first.', live = 0, rev = $RUN_REV WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [num(task)])?
+}
+
+/// What a lead sees of one task.
+priv fn digest(p: Project, id: u64) -> str {
+    let k = spot(p, id) ?? return "T-$id is not a task of this project."
+    if away(p, k) == DELETED { return "T-$id is not a task of this project." }
+    let rows: Vec<str> = ["## T-$id (${state(p, k)})\n${short_label(p.tasks[k], 3000)}"]
+    let shown = 0u64
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if r.task != k || shown == 3 { continue }
+        shown += 1
+        rows.push("### ${if r.publish { publish_name(r) } else { run_name(r) }}: ${r.status}\n${short_label(if r.question.is_empty() { r.output } else { r.question }, 4000)}")
+        if shown == 1 && !r.changes.is_empty() { rows.push("Changes:\n${short_label(r.changes, 6000)}") }
+    }
+    std.text.join(rows, "\n")
+}
+
+fn named_project(s: State, name: str) -> Option<u64> {
+    for i in 0..s.projects.len() { if project_name(s.projects[i]).lower() == name.trim().lower() { return .Some(i) } }
+    .None
+}
+
+fn set_paused(mut db: bsqlite.Database, project: u64, paused: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "UPDATE projects SET paused = ? WHERE id = ?", [num(if paused { 1 } else { 0 }), num(project)])?
+}
+
+/// What a lead knows beyond its own project's files.
+fn lead_context(s: State, i: u64, k: u64) -> str {
+    let p = s.projects[i]
+    let rows: Vec<str> = []
+    let board = board_lines(p, k, true)
+    if !board.is_empty() { rows.push("Tasks on the board, newest first:\n$board") }
+    if p.paused { rows.push("The person paused this project, so nothing starts until they resume it.") }
+    let others: Vec<str> = []
+    for n in 0..s.projects.len() { if n != i && others.len() < 30 { others.push(project_name(s.projects[n])) } }
+    if !others.is_empty() { rows.push("The person's other projects: ${std.text.join(others, ", ")}. To hand a goal to one of them, add `\"project\":\"${others[0]}\"` to a task and leave out `after`. A lead there splits it up, and you hear back when it is done.") }
+    std.text.join(rows, "\n\n")
+}
+
+priv fn told_test(text: str) -> Reply { Reply { status: "Done", output: text.clone(), session: "s-1" } }
+
+test "a lead's changes are checked, shown and done" {
+    let bad = ["{\"board\":[{\"act\":\"delete\",\"task\":1}]}", "{\"board\":[{\"act\":\"stop\"}]}", "{\"board\":[{\"act\":\"edit\",\"task\":1}]}", "{\"board\":[{\"act\":\"run\",\"task\":1,\"agent\":\"Bob\"}]}", "{\"board\":[{\"act\":\"read\",\"task\":1},{\"act\":\"stop\",\"task\":1}]}", "{\"wake\":\"1m\"}", "{\"wake\":\"1h\",\"ask\":\"Which?\"}", "{\"wake\":\"40d\"}"]
+    for b in bad { assert !read_plan("x\n```threadlane\n$b\n```", []).problem.is_empty() }
+    assert wait_seconds("30m") == 1800 && wait_seconds(" 2D ") == 172800 && wait_seconds("h") == 0 && wait_seconds("") == 0
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        add_project(mut db, "/api")?
+        let done = add_task(mut db, 1, "Old export", TASK, [])?
+        let open = add_task(mut db, 1, "New export", TASK, [])?
+        let chat = add_task(mut db, 1, "Tidy up", CHAT, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = enqueue(mut db, chat, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "Tidy up" })?
+        hub_step(mut db, mut s)?
+        let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert t.prompt.contains("T-$open New export (Not started)") && t.prompt.contains("other projects: api") && t.prompt.contains("\"board\"")
+        // Reading comes straight back, in the same session.
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(told_test("Looking.\n```threadlane\n{\"board\":[{\"act\":\"read\",\"task\":$done}]}\n```")))
+        hub_step(mut db, mut s)?
+        let r = s.projects[0].runs[1].clone()
+        assert r.auto && r.session == "s-1" && r.prompt.contains("Old export") && s.projects[0].runs[0].output == "Looking."
+        // Archiving is done at once, because the person asked for it here.
+        assert save_projects("${r.job}/result", std.json.encode(told_test("Done.\n```threadlane\n{\"board\":[{\"act\":\"archive\",\"task\":$done},{\"act\":\"stop\",\"task\":99}]}\n```")))
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[1].output == "Done.\n\nArchived T-$done.\nT-99 is not a task of this project." && away(s.projects[0], 0) == ARCHIVED
+        // Starting work asks once, and hands a goal to another project.
+        let _ = enqueue(mut db, chat, Run { task: 0, agent: "Codex", status: "", node: "mac", session: "s-1", prompt: "Go" })?
+        hub_step(mut db, mut s)?
+        let id = s.projects[0].runs[2].id
+        assert save_projects("${s.projects[0].runs[2].job}/result", std.json.encode(told_test("Go.\n```threadlane\n{\"tasks\":[{\"title\":\"Ship API\",\"project\":\"API\"}],\"board\":[{\"act\":\"run\",\"task\":$open,\"agent\":\"Codex\"}]}\n```")))
+        hub_step(mut db, mut s)?
+        assert s.live[0].question.contains("Ship API (Codex, as a goal for API)") && s.live[0].question.contains("- Run T-$open \"New export\" with Codex")
+        assert answer(mut db, id, PLAN_REQUEST, true)?
+        hub_step(mut db, mut s)?
+        assert s.projects[1].tasks == ["Ship API"] && s.projects[1].leads == [0] && s.projects[1].goals == [chat] && s.projects[0].runs[2].output.ends_with("Started T-$open with Codex.")
+        assert latest(s.projects[0], 1) != "" && s.projects[0].runs[3].approved
+        // A paused project starts nothing.
+        set_paused(mut db, 2, true)?
+        for r in s.projects[0].runs { let _ = stop_run(mut db, r.id)? }
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE task IN (?, ?)", [num(open), num(chat)])?
+        let _ = run_sql(mut db, "UPDATE runs SET job = '', rev = $RUN_REV WHERE live = 1", [])?
+        hub_step(mut db, mut s)?
+        assert s.projects[1].paused && s.projects[1].runs[0].job.is_empty() && s.projects[1].runs[0].waiting == "This project is paused"
+        // The goal in the other project ends, and the chat hears about it.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'API is out.', rev = $RUN_REV WHERE live = 1", [])?
+        hub_step(mut db, mut s)?
+        let last = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+        assert last.auto && last.session == "s-1" && last.prompt.contains("API is out.")
+    }
+}
+
+test "an agent comes back at its time, unless the person writes first or it never stops" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Watch CI", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "a" })?
+        for n in 0..AUTO_LIMIT + 1 {
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[n].clone()
+            settle_turn(mut db, s, r, "/none", Reply { status: "Done", output: "Not yet.\n```threadlane\n{\"wake\":\"1h\",\"text\":\"Look again\"}\n```", session: "s-1", changes: "a.txt" })?
+        }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.runs.len() == AUTO_LIMIT + 1 && !p.runs[AUTO_LIMIT].live && p.runs[AUTO_LIMIT].output.contains("in a row")
+        let r = p.runs[1]
+        assert r.prompt == "Look again" && r.due == unix_now().to_u64() + 3600 && r.changes == "a.txt" && r.tree == "a"
+        // The person's message starts the count again and takes the place of a wait.
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", prompt: "Go on" })?
+        assert may_go_on(mut db, task)?
+        let _ = run_sql(mut db, "UPDATE runs SET auto = 1, due = 9, rev = $RUN_REV WHERE live = 1", [])?
+        let _ = sync(mut db, mut s)?
+        assert waits_only(s.projects[0].runs[AUTO_LIMIT + 1]) && queue(mut db, mut s, 0, 0, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Stop looking" })?
+        let _ = sync(mut db, mut s)?
+        assert finished(s.projects[0], 0) == false && s.projects[0].runs[AUTO_LIMIT + 1].status == "Done"
+    }
+}

@@ -13,6 +13,8 @@ const PLAN_LIMIT: u64 = 12
     goal: str = ""
     agent: str = ""
     after: Vec<u64> = []
+    // Another project's name. The step is then a goal for a lead there.
+    @std.Json(omit_empty) project: str = ""
 }
 
 /// What the block at the end of an agent's reply asks for: tasks to approve, or an answer.
@@ -26,6 +28,10 @@ const PLAN_LIMIT: u64 = 12
     @std.Json(omit_empty) github: Vec<Deed> = []
     // The agent has more to do once its GitHub requests are done.
     resume: bool = false
+    @std.Json(omit_empty) board: Vec<Change> = []
+    // When the agent wants to go on by itself, and what it does then.
+    @std.Json(omit_empty) wake: str = ""
+    @std.Json(omit_empty) text: str = ""
 }
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
@@ -42,7 +48,7 @@ const PLAN_FORM: str = "To propose tasks, end your reply with one block in exact
 `after` lists the numbers of earlier tasks in this block, starting at 1, that must finish first. A task starts from the changes of the tasks it waits for. Tasks without `after` run at the same time in separate copies of the project, so tasks that edit the same lines must wait for each other."
 
 fn lead_prompt(goal: str, agents: Vec<str>, own: str, board: str, routine: str) -> str {
-    let known = if board.is_empty() { "" } else { "\n\nTasks already on the board, for context only:\n$board" }
+    let known = if board.is_empty() { "" } else { "\n\n$board" }
     "$goal
 
 ---
@@ -54,7 +60,11 @@ Available agents: ${std.text.join(agents, ", ")}. Use $own unless the goal asks 
 
 $ASK_FORM
 
+$BOARD_FORM
+
 $DEED_FORM
+
+$WAKE_FORM
 
 $NOTE_FORM$routine$known"
 }
@@ -83,11 +93,14 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
         let t = plan.tasks[i]
         if t.title.trim().is_empty() { problem = "Task ${i + 1} in the plan has no title." }
         if !t.agent.is_empty() && cast(team, t.agent, "").is_none() { problem = "The plan names an unknown agent, ${short_label(t.agent, 40)}." }
+        if !t.project.is_empty() && !t.after.is_empty() { problem = "Task ${i + 1} in the plan is for another project and cannot wait for others." }
+        for n in t.after { if n > 0 && n <= i && !plan.tasks[n - 1].project.is_empty() { problem = "Task ${i + 1} in the plan waits for a goal in another project." } }
         for n in t.after { if n == 0 || n > i { problem = "Task ${i + 1} in the plan waits for a task that does not come before it." } }
     }
     if !plan.github.is_empty() {
         problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
+    if problem.is_empty() { problem = board_problem(plan, team) }
     if !problem.is_empty() { plan = Plan {} }
     Answer { message, plan, problem }
 }
@@ -113,40 +126,42 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
         let by = step_run(t, r, team)
         let model = if by.model.is_empty() { "" } else { ", ${model_words(by.model)}" }
         let after = if wait.is_empty() { "" } else { ", after ${std.text.join(wait, " and ")}" }
-        rows.push("${i + 1}. ${t.title.trim()} (${run_name(by)}$model$after)")
+        rows.push("${i + 1}. ${t.title.trim()} (${run_name(by)}$model$after${if t.project.is_empty() { "" } else { ", as a goal for ${t.project.trim()}" }})")
         if !t.goal.trim().is_empty() { rows.push("   ${t.goal.trim().replace("\n", "\n   ")}") }
     }
     std.text.join(rows, "\n")
 }
 
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
-fn settle_lead(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if reply.status == "Done" {
-        let a = read_plan(reply.output, team)
+        let a = read_plan(reply.output, s.team)
         if !a.problem.is_empty() {
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
             note_down(mut db, r, mut reply, mut a)?
-            if !a.plan.github.is_empty() { hand_over(mut db, r, dir, move reply, a)?; return }
-            if hold(mut db, team, r, dir, reply, a, "Waiting on you")? { return }
+            if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
+            if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
+            if hold(mut db, s, r, dir, reply, a, "Waiting on you")? { return }
         }
     }
     settle(mut db, r, dir, reply)?
 }
 
 /// Turn an approved plan into queued tasks. The answer, the tasks and their runs land together, so it happens once.
-fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, said: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ok = said == "allow"
+fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let ok = said == "allow" || said == "later"
+    let changes: Vec<Change> = []
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
         let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
         if rows.is_empty() { return }
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
+            if said == "allow" { changes = plan.board.clone() }
             // Tasks that a task suggests start from its changes, and count toward the same goal.
-            let lead = num_at(rows, 0, 7) == GOAL
-            let goal = if lead { num_at(rows, 0, 1) } else { num_at(rows, 0, 6) }
+            let goal = if said == "later" { 0 } else if num_at(rows, 0, 7) != TASK { num_at(rows, 0, 1) } else { num_at(rows, 0, 6) }
             let own = Run { task: 0, agent: text_at(rows, 0, 2), status: "", node: text_at(rows, 0, 3), model: text_at(rows, 0, 5) }
             let team = load_team(mut tx)?
             let ids: Vec<u64> = []
@@ -155,15 +170,25 @@ fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, said: str) nee
                 if num_at(rows, 0, 7) == TASK { after.push(num_at(rows, 0, 1)) }
                 for n in t.after { after.push(ids[n - 1]) }
                 let text = step_text(t)
-                let id = add_task(mut tx, num_at(rows, 0, 4), text, TASK, after, goal)?
+                let other: Option<u64> = if t.project.is_empty() { .None } else { named_project(s, t.project) }
+                let id = add_task(mut tx, if other is .Some(n) { s.projects[n].id } else { num_at(rows, 0, 4) }, text, if other.is_some() { GOAL } else { TASK }, after, goal)?
                 ids.push(id)
+                if said == "later" { let _ = run_sql(mut tx, "UPDATE tasks SET gone = $LATER WHERE id = ?", [num(id)])? }
+                if other.is_some() {
+                    let r = step_run(t, own, team)
+                    r.node = own.node.clone()
+                    r.prompt = move text
+                    r.approved = true
+                    if said != "later" { let _ = enqueue(mut tx, id, r)? }
+                    continue
+                }
                 let _ = run_sql(mut tx, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(num_at(rows, 0, 1)), num(id)])?
                 let r = step_run(t, own, team)
                 r.node = own.node.clone()
                 r.prompt = move text
                 r.tree = "*"
                 r.approved = true
-                let _ = enqueue(mut tx, id, r)?
+                if said != "later" { let _ = enqueue(mut tx, id, r)? }
             }
         }
         let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0, rev = $RUN_REV WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { "Done" } else { "Declined" }), num(run)])?
@@ -173,6 +198,13 @@ fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, said: str) nee
                 prompt: "I declined the tasks you proposed. ${refusal(said)}" })?
         }
     }?
+    // These may fail one by one, so each says how it went.
+    let .Some(i) = project_of(s, run) else { return }
+    let r = Run { task: 0, agent: "", status: "" }
+    for x in s.projects[i].runs { if x.id == run { r = x.clone() } }
+    let lines: Vec<str> = []
+    for c in changes { lines.push(change_board(mut db, s, i, r, c)?) }
+    if !lines.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET output = trim(output || ?), rev = $RUN_REV WHERE id = ?", [txt("\n\n${std.text.join(lines, "\n")}"), num(run)])? }
 }
 
 fn last_work(p: Project, k: u64) -> Option<u64> {
@@ -186,7 +218,11 @@ fn last_work(p: Project, k: u64) -> Option<u64> {
 /// Whether nothing more will happen to a task by itself: it ended, or it waits for one that will not finish.
 fn at_rest(p: Project, k: u64) -> bool {
     let .Some(j) = last_work(p, k) else { return true }
-    if !p.runs[j].live { return true }
+    if !p.runs[j].live {
+        // A goal goes on while tasks from its plan do.
+        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && !at_rest(p, c) { return false } } }
+        return true
+    }
     if !p.runs[j].job.is_empty() || k >= p.after.len() { return false }
     for id in p.after[k] {
         let .Some(other) = spot(p, id) else { continue }
@@ -198,7 +234,9 @@ fn at_rest(p: Project, k: u64) -> bool {
 
 /// Tell a lead how its tasks went once all of them are at rest. It answers in the same session.
 fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT id, goal FROM tasks WHERE goal <> 0 AND reported = 0 ORDER BY goal, id")?
+    let rows = db.query("SELECT id, goal FROM tasks WHERE goal <> 0 AND reported = 0 ORDER BY goal DESC, id")?
+    // Leads that hear something now, so a goal above them waits for their answer.
+    let told: Vec<u64> = []
     let n = 0u64
     while n < rows.len() {
         let goal = num_at(rows, n, 1)
@@ -218,18 +256,22 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             }
             let lines: Vec<str> = ["The tasks from your plan have ended. Results:"]
             for id in children {
-                let .Some(k) = spot(p, id) else { ready = false; break }
-                if !at_rest(p, k) { ready = false; break }
-                let names = unmet(p, k)
-                let status = if last_work(p, k) is .Some(j) && !p.runs[j].live { "${p.runs[j].status}\n${short_label(p.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
-                lines.push("\n## T-$id ${headline(p.tasks[k], 100)}\nStatus: $status")
+                // A goal for another project is a task there.
+                let home = p.clone()
+                if spot(p, id).is_none() { for q in s.projects { if spot(q, id).is_some() { home = q.clone() } } }
+                let .Some(k) = spot(home, id) else { ready = false; break }
+                if !at_rest(home, k) || told.contains(id) { ready = false; break }
+                let names = unmet(home, k)
+                let status = if last_work(home, k) is .Some(j) && !home.runs[j].live { "${home.runs[j].status}\n${short_label(home.runs[j].output, 3000)}" } else { "Did not start. It waits for $names." }
+                lines.push("\n## T-$id ${headline(home.tasks[k], 100)}\nStatus: $status")
             }
             let .Some(j) = lead else { break }
             if !ready { break }
             lines.push("\nTell the person what was achieved, what failed and what they should check, in a few sentences. Each task's changes are on its own branch, not merged. Propose more tasks only if the goal is not met.\n\n$PLAN_FORM")
             let r = p.runs[j].clone()
+            told.push(goal)
             db.transaction_immediate { mut tx =>
-                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true })?
+                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true, auto: true })?
                 let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1, rev = $TASK_REV WHERE goal = ? AND reported = 0", [num(goal)])?
             }?
             break
@@ -237,12 +279,19 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
     }
 }
 
-/// The open tasks, one per line, so a new plan does not repeat them.
-fn board_lines(p: Project, skip: u64) -> str {
+/// The board's tasks, one per line and newest first. `all` adds the ones that are done or set aside.
+fn board_lines(p: Project, skip: u64, all: bool) -> str {
     let rows: Vec<str> = []
-    for k in 0..p.tasks.len() {
-        if k == skip || p.turns.contains(k) || away(p, k) > 0 || finished(p, k) || rows.len() == 30 { continue }
-        rows.push("- ${headline(p.tasks[k], 100)} (${state(p, k)})")
+    let old = 0u64
+    for n in 0..p.tasks.len() {
+        let k = p.tasks.len() - 1 - n
+        if k == skip || p.turns.contains(k) || away(p, k) == ARCHIVED || away(p, k) == DELETED || rows.len() == 45 { continue }
+        if finished(p, k) || away(p, k) > 0 {
+            if !all || old == 15 { continue }
+            old += 1
+        }
+        let who = worker_line(p, k)
+        rows.push("- ${tag(p, k)} ${headline(p.tasks[k], 100)} (${if away(p, k) > 0 { "Later" } else { state(p, k) }}${if who.is_empty() { "" } else { ", $who" }})")
     }
     std.text.join(rows, "\n")
 }

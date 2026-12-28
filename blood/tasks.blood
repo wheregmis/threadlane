@@ -164,10 +164,12 @@ fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
     if running { return }
     push(mut v)
     if away(s.projects[s.project], k) > 0 {
-        button(mut v, "restore", "", "Restore", .Secondary, .PutAway(k, 0))
-        button(mut v, "delete", "", "Delete", .Quiet, .PutAway(k, DELETED))
+        let later = away(s.projects[s.project], k) == LATER
+        button(mut v, "restore", "", if later { "Move to tasks" } else { "Restore" }, .Secondary, .PutAway(k, 0))
+        if later { button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(k, ARCHIVED)) } else { button(mut v, "delete", "", "Delete", .Quiet, .PutAway(k, DELETED)) }
     } else if s.rewrite.is_empty() {
         button(mut v, "edit", "pencil", "Edit", .Quiet, .Rewrite)
+        if last_run(s.projects[s.project], k).is_none() { button(mut v, "later", "", "Later", .Quiet, .PutAway(k, LATER)) }
         button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(k, ARCHIVED))
     }
 }

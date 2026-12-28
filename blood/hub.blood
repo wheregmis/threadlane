@@ -31,6 +31,8 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     tries: u64 = 0
     // The team member it runs as, or empty for a plain CLI.
     @std.Json(omit_empty) role: str = ""
+    // Threadlane started this turn, not a message from the person.
+    auto: bool = false
 }
 
 struct Live {
@@ -143,6 +145,7 @@ struct Choice { node: str = "", reason: str = "" }
 fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
+    if s.projects[i].paused { return Choice { reason: "This project is paused" } }
     if r.due > unix_now().to_u64() { return Choice { reason: r.waiting.clone() } }
     if !r.publish && !s.projects[i].turns.contains(r.task) {
         let names = unmet(s.projects[i], r.task)
@@ -215,10 +218,20 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
                 for m in s.team { if installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
-                lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task), routine_note(s, p, r.task))
+                lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
             if r.session.is_empty() && !r.publish { prompt = "$prompt${notes_text(s, p.id)}" }
-            if r.session.is_empty() && !r.publish && !p.leads.contains(r.task) { prompt = "$prompt${manners(p.turns.contains(r.task))}" }
+            if r.session.is_empty() && !r.publish && !p.leads.contains(r.task) {
+                let chat = p.turns.contains(r.task)
+                let board = if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
+                if !chat && !board.is_empty() { board = "Other open tasks in this project, for context only:\n$board" }
+                prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${manners(chat)}"
+            }
+            // A lead that continues sees the board as it is now.
+            if !r.session.is_empty() && !r.publish && (p.turns.contains(r.task) || p.leads.contains(r.task)) {
+                let board = lead_context(s, i, r.task)
+                if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
+            }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
             let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone() }
@@ -273,7 +286,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
-        if lead { settle_lead(mut db, s.team, r, dir, move reply)? } else { settle_turn(mut db, s.team, r, dir, move reply)? }
+        if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
         return
     }
     if gone {
@@ -318,12 +331,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?
 }
 
-fn deliver(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rows = db.query("SELECT id, request, answer, run FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
         if path == PLAN_REQUEST {
-            accept_plan(mut db, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))?
+            accept_plan(mut db, s, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))?
             continue
         }
         // The worker removes a question that expired. Nothing is left to answer then.
@@ -337,7 +350,7 @@ fn deliver(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error 
 /// One pass: hand over answers, collect results, then fill free slots in the order runs were added.
 fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let _ = sync(mut db, mut s)?
-    deliver(mut db)?
+    deliver(mut db, s)?
     for job in s.live.clone() {
         let r = s.projects[job.project].runs[job.index]
         if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].leads.contains(r.task))? }
@@ -367,6 +380,7 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
     let home = base_dir()
     if home.is_empty() { return 2u8 }
     std.sys.Fs.make_dir_all(home) ?? return 2u8
+    let began = std.sys.Clock.wall().ns
     // Another hub already does the work, or is just closing.
     let guard = std.sys.Fs.lock_path_within("$home/hub.lock", std.time.seconds(3)) ?? return 0u8
     defer guard.release()
@@ -375,7 +389,8 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
         return 2u8
     } }
     defer bsqlite.Database.close(move db)
-    if std.sys.Fs.exists("$home/stop") ?? false { std.sys.Fs.remove("$home/stop") ?? {} }
+    // A leftover from an earlier hub. A newer one is meant for this hub, which stops after its first pass.
+    if stamp("$home/stop") < began && (std.sys.Fs.exists("$home/stop") ?? false) { std.sys.Fs.remove("$home/stop") ?? {} }
     let s = State { projects: [], home: home.clone(), links: links_dir() }
     let exe = std.sys.Process.self_path() ?? return 2u8
     let built = stamp(exe)

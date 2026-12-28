@@ -2,9 +2,10 @@ namespace threadlane
 
 fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
-        s.notice = "Restore ${tag(s.projects[i], k)} first. It is archived."
+        s.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
     }
+    clear_wait(mut db, s.projects[i].ids[k])?
     if enqueue(mut db, s.projects[i].ids[k], r)? == 0 {
         s.notice = "This task already has a run in progress."
         return false
@@ -75,7 +76,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
         if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || !p.turns.contains(r.task) { continue }
-        if r.live {
+        if r.live && !waits_only(r) {
             s.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
             return
         }
@@ -201,6 +202,17 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 s.why_for = ""
             }
         }
+        .Save(p, j) => { if p < s.projects.len() && j < s.projects[p].runs.len() { let _ = answer(mut db, s.projects[p].runs[j].id, PLAN_REQUEST, true, "later")? } }
+        .Never(p, j) => {
+            if p < s.projects.len() && j < s.projects[p].runs.len() {
+                let r = s.projects[p].runs[j]
+                let titles: Vec<str> = []
+                for t in (std.json.decode<Plan>(r.plan) ?? Plan {}).tasks { titles.push(t.title.trim()) }
+                if answer(mut db, r.id, PLAN_REQUEST, false)? { let _ = add_note(mut db, s.projects[p].id, 0, "Do not suggest tasks like these: ${std.text.join(titles, "; ")}")? }
+            }
+        }
+        .Hold(paused) => set_paused(mut db, s.projects[i].id, paused)?
+        .HoldAll(paused) => { for p in s.projects { set_paused(mut db, p.id, paused)? } }
         .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
         .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
         .Always(p, j, path) => {
@@ -359,7 +371,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 state.notice = bsqlite.error_text(e)
             } }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
-            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Submit => true, _ => false }
+            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.

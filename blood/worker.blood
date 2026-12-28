@@ -31,7 +31,7 @@ fn turn(t: Ticket, settings: str, cwd: str, memory: str = "/nowhere") -> std.sys
     let cmd = match t.agent {
         0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
-        1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
+        1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
         2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, memory)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
