@@ -51,7 +51,7 @@ fn headline(prompt: str, limit: u64) -> str {
 fn worker_line(p: Project, k: u64) -> str {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k { return worker(r) }
+        if r.task == k && !taken_back(r) { return worker(r) }
     }
     ""
 }
@@ -245,7 +245,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
-                    if p.runs[j].task != k { continue }
+                    if p.runs[j].task != k || taken_back(p.runs[j]) { continue }
                     any = true
                     run_card(s, j, !running && last != .Some(j), !running, mut v)
                 }
@@ -301,6 +301,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if !run.model.is_empty() { v.text("model", model_words(run.model), quiet) }
             push(mut v)
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(j)) }
+            if unread(run) && !run.session.is_empty() { button(mut v, "back", "", "Take back", .Quiet, .TakeBack(j)) }
             chip(mut v, "status", run.status)
         }
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
@@ -363,7 +364,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 for n in 0..p.runs.len() {
                     let i = p.runs.len() - 1 - n
                     let r = p.runs[i]
-                    if !p.turns.contains(r.task) || away(p, r.task) > 0 { continue }
+                    if !p.turns.contains(r.task) || away(p, r.task) > 0 || taken_back(r) { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
                         if r.publish { prose(mut v, "asked", r.prompt, text_room(mut v, 780.0, 0.0)) } else if r.auto { by_itself(mut v, r.prompt) } else { said(mut v, r.prompt) }
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -374,6 +375,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                             if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
                             if r.status != "Done" { chip(mut v, "state", r.status) }
                             push(mut v)
+                            if unread(r) { button(mut v, "back", "", "Take back", .Quiet, .TakeBack(i)) }
                             button(mut v, "open", "", "Open ${tag(p, r.task)}", .Quiet, .Task(r.task))
                         }
                         if !r.waiting.is_empty() { let quiet = muted(mut v); para(mut v, "waiting", r.waiting, quiet) }

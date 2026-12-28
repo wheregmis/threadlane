@@ -126,10 +126,7 @@ fn retrace(mut db: bsqlite.Database, p: Project, k: u64) -> Vec<str> needs { std
         if all.is_empty() { all.push(Moment { at: r.at.to_i64(), text: r.status.clone() }) }
         let said = read_sql(mut db, "SELECT at, question, answer, auto FROM decisions WHERE run = ? ORDER BY id", [num(r.id)])?
         for i in 0..said.len() {
-            let m = Moment { at: num_at(said, i, 0).to_i64(), text: decided_words(text_at(said, i, 1), text_at(said, i, 2), num_at(said, i, 3) == 1) }
-            let spot = all.len()
-            while spot > 0 && all[spot - 1].at > m.at { spot -= 1 }
-            all.insert(spot, m) ?? {}
+            put_moment(mut all, Moment { at: num_at(said, i, 0).to_i64(), text: decided_words(text_at(said, i, 1), text_at(said, i, 2), num_at(said, i, 3) == 1) })
         }
         for m in all { out.push("  ${if m.at == 0 { "               " } else { clock_label(m.at) }}  ${m.text}") }
         if r.used.input > 0 { out.push("  ${use_words(r.used)}") }
@@ -140,6 +137,64 @@ fn retrace(mut db: bsqlite.Database, p: Project, k: u64) -> Vec<str> needs { std
 priv fn clock_label(at: i64) -> str needs { std.sys.Clock } {
     let t = std.time.local(std.time.Timestamp { ns: at * 1000000000 }) ?? return ""
     std.time.format_civil(t, "%b %d %H:%M:%S")
+}
+
+/// The last status change and answer that the feed has shown.
+@derive(Copy) struct Shown { step: u64 = 0, said: u64 = 0 }
+
+/// What happened since `from`, oldest first, one line each.
+fn feed_lines(mut db: bsqlite.Database, s: State, mut from: Shown) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let all: Vec<Moment> = []
+    let rows = read_sql(mut db, "SELECT id, run, at, what, live FROM steps WHERE id > ? ORDER BY id", [num(from.step)])?
+    for i in 0..rows.len() {
+        from.step = num_at(rows, i, 0)
+        let .Some(at) = run_spot(s, num_at(rows, i, 1)) else { continue }
+        let r = s.projects[at.0].runs[at.1]
+        let what = text_at(rows, i, 3)
+        // The answer has a line of its own.
+        if one_of(["Approved", "Declining"], what) { continue }
+        let more = if num_at(rows, i, 4) == 0 { r.output.clone() } else if what == "Waiting on you" { r.question.clone() } else { "" }
+        all.push(Moment { at: num_at(rows, i, 2).to_i64(), text: "${feed_name(s, at)}  $what${if r.node.is_empty() { "" } else { " on ${r.node}" }}${if more.trim().is_empty() { "" } else { ": ${headline(more.trim(), 120)}" }}" })
+    }
+    let said = read_sql(mut db, "SELECT id, run, at, question, answer, auto FROM decisions WHERE id > ? ORDER BY id", [num(from.said)])?
+    for i in 0..said.len() {
+        from.said = num_at(said, i, 0)
+        let .Some(at) = run_spot(s, num_at(said, i, 1)) else { continue }
+        put_moment(mut all, Moment { at: num_at(said, i, 2).to_i64(), text: "${feed_name(s, at)}  ${decided_words(text_at(said, i, 3), text_at(said, i, 4), num_at(said, i, 5) == 1)}" })
+    }
+    let out: Vec<str> = []
+    for m in all { out.push("${clock_label(m.at)}  ${m.text}") }
+    move out
+}
+
+priv fn run_spot(s: State, id: u64) -> Option<(u64, u64)> {
+    for i in 0..s.projects.len() { for j in 0..s.projects[i].runs.len() { if s.projects[i].runs[j].id == id && away(s.projects[i], s.projects[i].runs[j].task) != DELETED { return .Some((i, j)) } } }
+    .None
+}
+
+priv fn feed_name(s: State, at: (u64, u64)) -> str {
+    let p = s.projects[at.0]
+    let r = p.runs[at.1]
+    "${project_name(p)}  ${tag(p, r.task)}  ${if r.publish { publish_name(r) } else { run_name(r) }}"
+}
+
+/// After everything that is not newer.
+priv fn put_moment(mut all: Vec<Moment>, move m: Moment) {
+    let spot = all.len()
+    while spot > 0 && all[spot - 1].at > m.at { spot -= 1 }
+    all.insert(spot, m) ?? {}
+}
+
+/// `threadlane feed`: the last few things that happened, and then each new one until the person stops it.
+fn feed(mut db: bsqlite.Database, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let last = db.query("SELECT COALESCE(MAX(id), 0) FROM steps")?
+    let from = Shown { said: num_at(db.query("SELECT COALESCE(MAX(id), 0) FROM decisions")?, 0, 0) }
+    from.step = if num_at(last, 0, 0) > 10 { num_at(last, 0, 0) - 10 } else { 0 }
+    loop {
+        for line in feed_lines(mut db, s, mut from)? { std.sys.Stdio.write_out("$line\n") ?? return 0u8 }
+        std.sys.Clock.sleep(std.time.millis(500))
+        let _ = sync(mut db, mut s)?
+    }
 }
 
 test "each change of a run is kept, and adds up to figures and a history" {
@@ -163,6 +218,9 @@ test "each change of a run is kept, and adds up to figures and a history" {
         assert figures(mut db, s, 4500, 5000)?.is_empty()
         let told = retrace(mut db, s.projects[0], 0)?
         assert told.len() == 6 && told[0].starts_with("Run 1  Claude on Local") && told[4].ends_with("Approved: Start Claude?") && told[5].ends_with("Done")
+        let from = Shown { step: 2 }
+        let lines = feed_lines(mut db, s, mut from)?
+        assert lines.len() == 3 && lines[1].ends_with("code  T-1  Claude  Approved: Start Claude?") && lines[2].ends_with("Done on Local") && feed_lines(mut db, s, mut from)?.is_empty()
         assert database_problems(mut db)?.is_empty()
         // The number of a new run is its own, not that of the row that the database adds for it.
         assert enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "Queued", node: "Local" })? == 2

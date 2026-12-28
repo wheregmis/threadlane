@@ -21,6 +21,7 @@ const HELP: str = "Threadlane
   threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
   threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside
+  threadlane unsend T-1                      Take back your last message, as long as no agent has read it
   threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
   threadlane inbox                           List questions that wait for you
@@ -79,6 +80,7 @@ const HELP: str = "Threadlane
   threadlane clis folder AGENT DIR | none    Give Codex or Claude its own settings and sign-in here
   threadlane hours N                         Choose how long an agent may take, 1 to 24
   threadlane awake on | off                  Keep this Mac awake while agents work
+  threadlane feed                            Follow everything that happens in this space, until you press Control-C
   threadlane history T-1                     Show when each of a task's runs waited, asked, worked and ended
   threadlane check                           Check the database, the hub, the disk and the machines
   threadlane status                          Show the hub and everything in progress
@@ -160,7 +162,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -692,6 +694,10 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         for f in all { say("  ${f.name}  ${f.value}") }
         return 0u8
     }
+    if verb == "feed" {
+        if n != 1 { return problem(usage) }
+        return feed(mut db, mut s)?
+    }
     if verb == "check" {
         if n != 1 { return problem(usage) }
         return check_all(mut db, mut s)?
@@ -804,6 +810,12 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     } else {
         let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }
         let r = p.runs[j]
+        if verb == "unsend" {
+            if !take_back(mut db, r)? { return problem("${run_name(r)} has already started on it. Stop it with: threadlane stop T-${p.ids[k]}") }
+            let _ = ensure_hub(s.home)
+            say("Taken back:\n${r.prompt}")
+            return 0u8
+        }
         if verb == "stop" {
             if !stop_run(mut db, r.id)? { return problem("T-${p.ids[k]} has nothing to stop.") }
             let _ = ensure_hub(s.home)

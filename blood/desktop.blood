@@ -30,6 +30,13 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     let _ = queue(mut db, mut s, i, k, run)?
 }
 
+/// What starts without a question starts a moment later, see take_back.
+priv fn hold_back(mut r: Run) needs { std.sys.Clock } {
+    if !r.approved { return }
+    r.due = unix_now().to_u64() + HOLD_BACK
+    r.waiting = "Starts in a moment."
+}
+
 fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     if j >= s.projects[i].runs.len() { return }
@@ -45,6 +52,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         return
     }
     let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
+    hold_back(mut run)
     if queue(mut db, mut s, i, r.task, run)? { s.follow = ""; s.review = Review {} }
 }
 
@@ -62,7 +70,7 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.F
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
 
-fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     let p = s.projects[i].clone()
     let text = p.draft.trim()
@@ -72,6 +80,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
     }
     if !model_ready(mut s) { return }
     let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone(), approved: mode_for(s.team, p, s.role) > 0 }
+    hold_back(mut run)
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
@@ -106,6 +115,8 @@ fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.
     set_after(mut db, p.ids[k], kept)?
 }
 
+priv fn joined(first: str, then: str) -> str { if then.trim().is_empty() { first.clone() } else { "$first\n\n$then" } }
+
 fn own_process(verb: str, arg: str) -> bool needs { std.sys.Process } {
     let exe = std.sys.Process.self_path() ?? return false
     let cmd = std.sys.argv_command([exe.clone(), verb.clone()])
@@ -121,6 +132,13 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
         .Auto => start(mut db, mut s, "")?
         .Resume(j) => resume_run(mut db, mut s, j)?
+        .TakeBack(j) => {
+            if j >= s.projects[i].runs.len() { return }
+            let r = s.projects[i].runs[j].clone()
+            if !take_back(mut db, r)? { s.notice = "${run_name(r)} has already started on it. Stop it instead."; return }
+            // Back into the box it came from, above what was written since.
+            if s.projects[i].turns.contains(r.task) && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.follow = joined(r.prompt, s.follow) }
+        }
         .Publish(j) => publish_run(mut db, mut s, j)?
         .Stop(j) => { if j < s.projects[i].runs.len() { let _ = stop_run(mut db, s.projects[i].runs[j].id)? } }
         .Plan => {
@@ -638,7 +656,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 else if state.notice.is_empty() { state.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
-            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }

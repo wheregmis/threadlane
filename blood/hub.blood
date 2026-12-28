@@ -90,7 +90,7 @@ fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
 fn latest(p: Project, k: u64) -> str {
     for n in 0..p.runs.len() {
         let run = p.runs[p.runs.len() - 1 - n]
-        if run.task == k { return run.status.clone() }
+        if run.task == k && !taken_back(run) { return run.status.clone() }
     }
     "Queued"
 }

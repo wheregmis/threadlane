@@ -61,6 +61,10 @@ version 2, installed as `opencode2`.
 While an agent works, its task shows its latest messages and steps. The final
 answer replaces them. `threadlane show T-1` prints the same.
 
+**Take back** puts a message back in its box, as long as no agent has read it. A message
+that starts without a question waits three seconds for that. In the terminal:
+`threadlane unsend T-1`.
+
 ## Find your way around the app
 
 **Home** lists what needs you, what is running and what finished, in every
@@ -260,6 +264,7 @@ worked, how long runs waited to start and how long your answers took. Each is th
 value, with the longest beside it. Times are kept from this version on.
 
 In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage all`.
+`threadlane feed` follows everything as it happens, in every project of the space.
 `threadlane history T-1` lists when each run of one task waited, asked, worked and ended.
 
 ## Give agents a role
