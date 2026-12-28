@@ -386,10 +386,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
     let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && granted(s, s.projects[i], r.role, job.question)
+    // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
+    let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
     if covered || (r.approved && !job.request.is_empty()) {
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
-            let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, 1)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64())])?
+            let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, ?)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 })])?
             let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = '$APPROVED' WHERE id = ?", [num(r.id)])?
         }?
         return
@@ -657,3 +659,29 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
     }
 }
 
+
+test "a message you sent counts as your own yes, and other starts by themselves do not" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let s = State { projects: [], home: "/board" }
+        for (n, kind, by_itself) in [(0u64, CHAT, false), (1, CHAT, true), (2, TASK, false)] {
+            let task = add_task(mut db, 1, "Say hi $n", kind, [])?
+            assert enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "go", node: "mac", approved: true, auto: by_itself })? > 0
+            hub_step(mut db, mut s)?
+            let job = s.projects[0].runs[n].job.clone()
+            std.sys.Fs.make_dir_all("$job/.ask-1") ?? fail bsqlite.Error.Io
+            assert save_projects("$job/.ask-1/question", "Start Codex on mac in /code?")
+            hub_step(mut db, mut s)?
+            assert decisions(mut db, 1)?[0].words.starts_with(if n == 0 { "Approved: " } else { "Allowed by your settings: " })
+            assert save_projects("$job/result", std.json.encode(Reply { status: "Done", output: "ok" }))
+            hub_step(mut db, mut s)?
+        }
+    }
+}
