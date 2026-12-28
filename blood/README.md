@@ -336,6 +336,10 @@ A background process, the hub, starts queued runs, collects results and passes
 on your answers. The desktop and the terminal commands start it when needed. It
 keeps going when the window closes, and there is one per account.
 
+- After a restart, the hub starts when you open Threadlane. To start it at login,
+  so routines continue, turn on **Start at login** on the Machines page, or run
+  `threadlane hub login on`. It remembers the program's location and your current
+  PATH, so turn it off and on again after you move either. This works on macOS only.
 - Runs queue instead of being refused. This machine runs two agents at a time.
   Every question shows in the Inbox at once, and approved runs take turns.
 - A task added with `--after` starts when the tasks it names are done, and its

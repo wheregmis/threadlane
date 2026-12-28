@@ -517,7 +517,18 @@ fn routines(s: State, mut v: ui.View<Msg>) {
 }
 
 fn machines(s: State, mut v: ui.View<Msg>) {
+    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        let box = framed(mut v, 14.0)
+        v.row("login", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title = strong(mut v)
+                let quiet = muted(mut v)
+                v.text("name", "Start at login", title)
+                para(mut v, "about", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }, quiet)
+            }
+            button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+        }
         for i in 0..s.nodes.len() {
             let name = s.nodes[i]
             let picked = s.target == i

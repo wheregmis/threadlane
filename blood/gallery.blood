@@ -120,6 +120,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
         shot(g, dir, "approvals", 1240.0, 760.0)
         shot(g, dir, "approvals-small", 860.0, 560.0)
+        navigate(mut g, 4)
+        shot(g, dir, "nodes", 860.0, 560.0)
         navigate(mut g, 6)
         shot(g, dir, "team-empty", 1240.0, 760.0)
         g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }

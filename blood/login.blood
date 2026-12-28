@@ -1,0 +1,46 @@
+namespace threadlane
+
+// Starting the hub when the person logs in to this Mac, so routines continue after a restart.
+// shortcut: macOS only, write a systemd user unit when the desktop runs on Linux.
+const LOGIN_LABEL: str = "dev.threadlane.blood"
+
+fn login_file() -> str needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? return ""
+    if home.starts_with("/") { "$home/Library/LaunchAgents/$LOGIN_LABEL.plist" } else { "" }
+}
+
+fn at_login() -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(login_file()) ?? false }
+
+fn xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// The job macOS reads at login. It gets this PATH, because the usual one there does not have the agent CLIs.
+fn login_job(exe: str, home: str, path: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>Label</key><string>$LOGIN_LABEL</string>
+<key>ProgramArguments</key><array><string>${xml(exe)}</string><string>--hub</string></array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(path)}</string><key>THREADLANE_BLOOD_HOME</key><string>${xml(home)}</string></dict>
+<key>RunAtLoad</key><true/>
+<key>AbandonProcessGroup</key><true/>
+</dict></plist>
+"
+}
+
+/// Turn starting at login on or off. Returns what went wrong, or empty.
+fn set_login(home: str, on: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let file = login_file()
+    if file.is_empty() || !(std.sys.Fs.exists("/System/Library/LaunchAgents") ?? false) { return "Starting at login works only on macOS." }
+    if !on {
+        if at_login() { std.sys.Fs.remove(file) ?? return "Cannot remove $file." }
+        return ""
+    }
+    let exe = std.sys.Process.self_path() ?? return "Cannot find this program's path."
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/") ?? {}
+    if save_projects(file, login_job(exe, home, std.os.env("PATH") ?? "")) { "" } else { "Cannot write $file." }
+}
+
+test "the login job keeps the CLIs' PATH and escapes what it holds" {
+    let job = login_job("/Apps/A & B/threadlane", "/board", "/opt/bin:/usr/bin")
+    assert job.contains("<string>/Apps/A &amp; B/threadlane</string><string>--hub</string>") && job.contains("<string>/opt/bin:/usr/bin</string>")
+}

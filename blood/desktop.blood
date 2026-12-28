@@ -97,7 +97,7 @@ fn toggle_after(mut db: bsqlite.Database, mut s: State, other: u64) needs { std.
 }
 
 /// Apply the messages that change shared work. Everything else only moves around the window.
-fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let i = s.project
     match msg {
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
@@ -120,6 +120,11 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.task = .Some(k)
             s.selected = s.projects[i].tasks[k].clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
+        }
+        .Go(page) => { if page == 4 { s.login = at_login() } }
+        .Login => {
+            s.notice = set_login(s.home, !s.login)
+            s.login = at_login()
         }
         .ModelMenu => s.catalog = stored_models(s.home)
         .AddRoutine => {
