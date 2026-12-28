@@ -161,7 +161,7 @@ fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply,
         if session.is_empty() { return false }
         let due = if look { 0u64 } else { unix_now().to_u64() + wait_seconds(a.plan.wake) }
         let parts: Vec<str> = ["Here is what you asked to read."]
-        if look { for c in a.plan.board { parts.push(digest(p, c.task)) } }
+        if look { for c in a.plan.board { parts.push(digest(p, c.task, guests(s))) } }
         let prompt = if look { std.text.join(parts, "\n\n") } else if a.plan.text.trim().is_empty() { "Go on." } else { a.plan.text.trim() }
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), prompt, changes: reply.changes.clone(), due
             waiting: if look { "" } else { "Goes on by itself ${day_label(due.to_i64())}." }, approved: mode_for(s.team, p, r.role) > 0 }
@@ -201,7 +201,7 @@ fn clear_wait(mut db: bsqlite.Database, task: u64) needs { std.sys.Fs } fails { 
 }
 
 /// What a lead sees of one task.
-priv fn digest(p: Project, id: u64) -> str {
+priv fn digest(p: Project, id: u64, outside: Vec<str>) -> str {
     let k = spot(p, id) ?? return "T-$id is not a task of this project."
     if away(p, k) == DELETED { return "T-$id is not a task of this project." }
     let rows: Vec<str> = ["## T-$id (${state(p, k)})\n${short_label(p.tasks[k], 3000)}"]
@@ -210,14 +210,14 @@ priv fn digest(p: Project, id: u64) -> str {
         let r = p.runs[p.runs.len() - 1 - n]
         if r.task != k || shown == 3 { continue }
         shown += 1
-        rows.push("### ${if r.publish { publish_name(r) } else { run_name(r) }}: ${r.status}\n${short_label(if r.question.is_empty() { r.output } else { r.question }, 4000)}")
+        rows.push("### ${if r.publish { publish_name(r) } else { run_name(r) }}: ${r.status}\n${if outside.contains(r.node) { GUEST_NOTE } else { "" }}${short_label(if r.question.is_empty() { r.output } else { r.question }, 4000)}")
         if shown == 1 && !r.changes.is_empty() { rows.push("Changes:\n${short_label(r.changes, 6000)}") }
     }
     std.text.join(rows, "\n")
 }
 
 /// The tasks that a message names, such as `T-7`, for the agent that gets the message.
-fn mentioned(p: Project, own: u64, text: str) -> str {
+fn mentioned(p: Project, own: u64, text: str, outside: Vec<str> = []) -> str {
     let ids: Vec<u64> = []
     for n in 0..text.len() {
         if text.byte(n) != 84 || n + 2 >= text.len() || text.byte(n + 1) != 45 { continue }
@@ -231,7 +231,7 @@ fn mentioned(p: Project, own: u64, text: str) -> str {
     }
     if ids.is_empty() { return "" }
     let rows: Vec<str> = ["The message above names these tasks. This is how they stand now, for information only:"]
-    for id in ids { rows.push(digest(p, id)) }
+    for id in ids { rows.push(digest(p, id, outside)) }
     "\n\n---\n${std.text.join(rows, "\n\n")}"
 }
 

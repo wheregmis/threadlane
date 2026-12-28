@@ -163,6 +163,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let only = if r.node.is_empty() { home_of(s, s.projects[i].id) } else { r.node.clone() }
     let full = false
     let paused = ""
+    let guest = ""
     // Prefer a machine that has the changes this task builds on.
     let order: Vec<str> = []
     if r.task < s.projects[i].after.len() {
@@ -174,6 +175,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     for node in order {
         if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
         if !offers(s, node, agent) { continue }
+        let refused = guest_refuses(s, node, s.projects[i], r, only)
+        if !refused.is_empty() { guest = move refused; continue }
         // Sending a branch to GitHub is something the person asked for, so it goes on.
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { return Choice { reason: "This computer has only ${size_words(s.free)} free" } }
@@ -182,7 +185,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         full = true
     }
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "$paused is paused" } } else if full { "$place is busy" } else { "${r.agent} is not available on $place" } }
+    Choice { reason: if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "$paused is paused" } } else if full { "$place is busy" } else if !guest.is_empty() { guest } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -231,12 +234,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 for m in s.team { if installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
-            if r.session.is_empty() && !r.publish { prompt = "$prompt${notes_text(s, p.id)}" }
+            let guest = guest_of(s, r.node) > 0
+            if r.session.is_empty() && !r.publish && !guest { prompt = "$prompt${notes_text(s, p.id)}" }
             if r.session.is_empty() && !r.publish && !p.leads.contains(r.task) {
                 let chat = p.turns.contains(r.task)
-                let board = if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
+                let board = if guest { "" } else if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
                 if !chat && !board.is_empty() { board = "Other open tasks in this project, for context only:\n$board" }
-                prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${manners(chat)}"
+                prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${if guest { manners(chat).replace("\n\n$NOTE_FORM", "") } else { manners(chat) }}"
             }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.turns.contains(r.task) || p.leads.contains(r.task)) {
@@ -244,7 +248,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
             }
             // What Threadlane wrote itself says already how the tasks stand.
-            if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.ids[r.task], r.prompt)}" }
+            if !r.publish && !r.auto { prompt = "$prompt${mentioned(p, p.ids[r.task], r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
             prompt = "${briefing(s.team, r)}${if r.publish { "" } else { github_results(p, j) }}$prompt"
             let ticket = Ticket { review: true, title: headline(p.tasks[r.task], 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else { r.prompt.clone() }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), model: r.model.clone(), hours: hours_of(s) }
@@ -297,6 +301,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
+        if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
         if postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }

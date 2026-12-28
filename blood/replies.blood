@@ -28,7 +28,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         let a = read_plan(reply.output, s.team)
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
-            note_down(mut db, r, mut reply, mut a)?
+            note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
             if hold(mut db, s, r, dir, reply, a, "Done")? { return }
@@ -38,10 +38,10 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
 }
 
 /// Save the notes in a reply, and show them in place of the block.
-fn note_down(mut db: bsqlite.Database, r: Run, mut reply: Reply, mut a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn note_down(mut db: bsqlite.Database, s: State, r: Run, mut reply: Reply, mut a: Answer) needs { std.sys.Fs } fails { bsqlite.Error } {
     if a.plan.remember.is_empty() && a.plan.forget.is_empty() { return }
     let task = num_at(read_sql(mut db, "SELECT task FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)
-    a.message = "${a.message}\n\n${learn(mut db, task, a.plan)?}".trim()
+    a.message = "${a.message}\n\n${if guest_of(s, r.node) > 0 { "It asked to change the project's notes. A guest cannot do that." } else { learn(mut db, task, a.plan)? }}".trim()
     if a.plan.tasks.is_empty() && a.plan.ask.trim().is_empty() && a.plan.board.is_empty() { reply.output = a.message.clone() }
 }
 

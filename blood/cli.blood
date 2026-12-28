@@ -49,6 +49,8 @@ const HELP: str = "Threadlane
   threadlane machines pause | resume NAME    Start nothing new on a machine, or go on. This computer is Local
   threadlane machines slots NAME N           Choose how many agents a machine runs at once
   threadlane machines home NAME | any        Run this project's work on one machine
+  threadlane machines guest | own NAME       Treat a machine over SSH as someone else's, for this project only, or as yours
+  threadlane machines update NAME            Update Threadlane on a machine over SSH
   threadlane clis [update AGENT]             Show the agent CLIs' versions, or update one
   threadlane clis model AGENT MODEL | none   Use a model for every new run that names none
   threadlane clis path AGENT DIR | none      Look for a CLI in this folder first
@@ -572,7 +574,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         }
         if n > 1 {
             if n < 3 || !s.nodes.contains(args[2]) { return problem(if n < 3 { usage } else { "There is no machine ${args[2]}." }) }
-            if n == 3 && (args[1] == "pause" || args[1] == "resume") { pause_machine(mut db, args[2], args[1] == "pause")? }
+            if n == 3 && args[1] == "own" { set_option(mut db, "guest:${args[2]}", "")? }
+            else if n == 3 && (args[1] == "update" || args[1] == "guest") {
+                if !s.ssh.contains(args[2]) { return problem("${args[2]} is not a machine over SSH.") }
+                if args[1] == "update" { say(update_machine(args[2])); return 0u8 }
+                if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+                set_option(mut db, "guest:${args[2]}", "${s.projects[s.project].id}")?
+            }
+            else if n == 3 && (args[1] == "pause" || args[1] == "resume") { pause_machine(mut db, args[2], args[1] == "pause")? }
             else if n == 4 && args[1] == "slots" {
                 let count = std.json.decode<u64>(args[3]) ?? 0
                 if count < 1 || count > 16 { return problem("Choose 1 to 16.") }
@@ -583,7 +592,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             return 0u8
         }
         update_machines(mut s)
-        for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}") }
+        for i in 0..s.nodes.len() { say("${s.nodes[i]}  ${s.machines[i]}  ${slots_of(s, s.nodes[i])} at once${if is_paused(s, s.nodes[i]) { ", paused" } else { "" }}${if guest_of(s, s.nodes[i]) > 0 { ", guest" } else { "" }}") }
         return 0u8
     }
     // The rest act on one task.

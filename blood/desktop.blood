@@ -160,6 +160,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .Period(n) => { s.period = n; show_usage(mut s) }
         .Option(name, value) => set_option(mut db, name, value)?
+        .UpdateMachine(node) => { if own_process("--update-machine", node) { s.notice = "" } }
         .UpdateCli(a) => {
             if in_use(s, a) { s.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
             if own_process("--update-cli", AGENTS[a]) { s.renewal = Renewal { agent: AGENTS[a] }; let _ = save_projects("${s.home}/cli-update.json", std.json.encode(s.renewal)) }

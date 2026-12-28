@@ -80,7 +80,7 @@ fn detached(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
 }
 
 fn launch_remote(dir: str, cfg: Station) -> bool needs { std.sys.Process } {
-    let exe = std.sys.Process.self_path() ?? return false
+    let exe = own_path()
     let cmd = std.sys.argv_command([exe.clone(), "--relay-job", dir.clone(), cfg.node.clone(), cfg.workspace.clone()])
     std.sys.in_dir(mut cmd, cfg.workspace)
     detached(cmd)
@@ -134,17 +134,20 @@ fn relay_stdio(node: str) -> u8 needs { Setenv, std.sys.Env, std.sys.Fs, std.sys
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
-    let raw = std.sys.Fs.read_text("$home/.threadlane-worker.json") ?? return 2u8
-    let cfg = std.json.decode<Station>(raw) ?? return 2u8
-    if cfg.node != node || !cfg.workspace.starts_with("/") { return 2u8 }
+    let raw = std.sys.Fs.read_text("$home/.threadlane-worker.json") ?? return NOT_SET_UP
+    let cfg = std.json.decode<Station>(raw) ?? return NOT_SET_UP
+    if cfg.node != node || !cfg.workspace.starts_with("/") { return NOT_SET_UP }
     let root = "$home/.threadlane-jobs"
     if !(std.sys.Fs.exists(root) ?? return 2u8) { std.sys.Fs.create_dir_mode(root, 448u32) ?? return 2u8 }
-    let lock = std.sys.Fs.try_lock_path("$root/link") ?? return 2u8
-    let .Some(guard) = move lock else { return 2u8 }
+    let lock = std.sys.Fs.try_lock_path("$root/link") ?? return 4u8
+    // An earlier link that has not noticed its end yet.
+    let .Some(guard) = move lock else { return 4u8 }
     defer guard.release()
     // A command over SSH gets a bare PATH, often without ~/.local/bin, where Claude and Codex install themselves.
     adopt_path()
     let installed = installed_agents()
+    let exe = std.sys.Fs.resolve(own_path()) ?? own_path()
+    let built = stamp(exe)
     loop {
         let buf = std.bytes.Bytes.new()
         loop {
@@ -152,6 +155,8 @@ fn relay_stdio(node: str) -> u8 needs { Setenv, std.sys.Env, std.sys.Fs, std.sys
             if buf.len() > FRAME_LIMIT { return 2u8 }
             if buf.byte(buf.len() - 1) == 10 { break }
         }
+        // After an update the desktop connects again, to the new version.
+        if stamp(exe) != built { return 5u8 }
         let line = buf.to_str() ?? return 2u8
         let q = std.json.decode<Exchange>(line) ?? return 2u8
         let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
@@ -266,7 +271,22 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
     }
 }
 
-fn ssh_command(node: str, config: str) -> std.sys.Command {
+// Not "threadlane", which is the Rust app's command and may be there too.
+const WORKER_PROGRAM: str = ".local/bin/threadlane-blood"
+// How the program there ends without a usable setup. It ends with 2 when it does not understand this computer.
+const NOT_SET_UP: u8 = 3
+
+/// Why a link ended, for the Machines page. Empty when the machine is only away.
+fn trouble_words(code: i64) -> str {
+    match code {
+        2 => "Has another version of Threadlane. Both need the same one"
+        3 => "Its ~/.threadlane-worker.json is missing or names another machine"
+        127 => "Threadlane is not installed there"
+        _ => ""
+    }
+}
+
+fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.argv_command(["/usr/bin/ssh", "-T", "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
@@ -276,10 +296,8 @@ fn ssh_command(node: str, config: str) -> std.sys.Command {
         std.sys.arg(mut cmd, "-F")
         std.sys.arg(mut cmd, config)
     }
-    // Not "threadlane", which is the Rust app's command and may be there too.
-    for arg in ["--", node.clone(), ".local/bin/threadlane-blood", "--relay-stdio", node.clone()] {
-        std.sys.arg(mut cmd, arg)
-    }
+    for arg in ["--", node.clone(), WORKER_PROGRAM.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
     move cmd
 }
 
@@ -294,7 +312,7 @@ fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(8)) ?? return 2u8
     defer guard.release()
     while alive(owner) {
-        let cmd = ssh_command(node, config)
+        let cmd = ssh_command(node, config, ["--relay-stdio", node.clone()])
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
             own_group: true, reset_sigpipe: true
@@ -307,7 +325,9 @@ fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             }
         }
         sync_link(mut child, pool, node, owner)
+        let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => trouble_words(n.to_i64()), _ => "" }
         child.abort()
+        if (std.sys.Fs.read_text("$pool/trouble") ?? "") != why { let _ = save_projects("$pool/trouble", why) }
         if std.sys.Fs.exists(stamp_path(pool, node)) ?? false {
             std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8
         }
@@ -328,12 +348,47 @@ fn links_dir() -> str needs { std.sys.Env } {
     if base.starts_with("/") { "$base/.threadlane-links" } else { "" }
 }
 
+/// Install the newest release on a machine over SSH. It takes the release's own checks there, and does not need the
+/// two versions to understand each other. Returns how that went.
+fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pool = "${links_dir()}/$node"
+    if !ssh_label(node) || !pool.starts_with("/") { return "Only a machine over SSH can be updated from here." }
+    std.sys.Fs.make_dir_all(pool) ?? return "Cannot write to $pool."
+    let _ = save_projects("$pool/update", "Updating Threadlane there…")
+    let cmd = ssh_command(node, std.os.env("THREADLANE_SSH_CONFIG") ?? "", ["--install-update"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 900000000000)
+    let words = update_answer(node, execute(cmd))
+    let _ = save_projects("$pool/update", words)
+    move words
+}
+
+/// What the other machine said about its update, in words.
+fn update_answer(node: str, r: Reply) -> str {
+    for line in std.text.lines(r.output) {
+        let found = std.json.decode<Upgrade>(line) ?? continue
+        if !found.checked { continue }
+        if !found.problem.is_empty() { return "$node could not update: ${short_label(found.problem, 400)}" }
+        if !found.installed { return "$node already has the newest version." }
+        if version_parts(found.version).is_empty() { continue }
+        return "$node now has Threadlane ${found.version}.${if found.version == VERSION { "" } else { " This computer has $VERSION, and both need the same one." }}"
+    }
+    if r.status == "Failed (exit 127)" { return "Threadlane is not installed on $node. Run install.sh there once." }
+    if r.status == "Failed (exit 255)" { return "Cannot reach $node: ${short_label(last_line(r.output), 200)}" }
+    // A key that may only start work gets no further.
+    if r.status == "Timed out" { "$node did not finish the update in 15 minutes." } else { "$node did not answer. If its SSH key may only start work, run install.sh there." }
+}
+
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s.machines.clear()
+    s.updates.clear()
     for name in s.nodes {
+        s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
-                s.machines.push("Offline")
+                let why = if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/trouble") ?? "" } else { "" }
+                s.machines.push(if why.is_empty() { "Offline" } else { why })
                 continue
             } }
         let label = if installed.is_empty() { "No agent CLIs found" } else { std.text.join(installed, ", ") }
@@ -372,6 +427,15 @@ test "remote RPC rejects unattended execution, reattaches by ticket and retains 
         assert worker_sync(ack, cfg, root, agents).is_some()
         assert !(std.sys.Fs.exists(dir) ?? true)
     }
+}
+
+priv fn told(out: str, status: str) -> str { update_answer("build", Reply { status: status.clone(), output: out.clone() }) }
+
+test "another machine's update is told in words, whatever it answers" {
+    assert told("motd\n${std.json.encode(Upgrade { checked: true, installed: true, version: "9.0.0" })}\n", "Done").contains("9.0.0. This computer has")
+    assert told(std.json.encode(Upgrade { checked: true }), "Done").contains("already") && told(std.json.encode(Upgrade { checked: true, problem: "No disk." }), "Failed (exit 1)").ends_with("No disk.")
+    // A key that is limited to the relay ends without a word.
+    assert told("", "Done").contains("install.sh") && told("sh: not found", "Failed (exit 127)").contains("not installed") && told("", "Failed (exit 255)").starts_with("Cannot reach")
 }
 
 test "network and mounted machines use separate directories" {

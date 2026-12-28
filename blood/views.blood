@@ -597,6 +597,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                     let way = if i == 0 { "Local" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
                     para(mut v, "agents", "$way · $status", quiet)
                 }
+                if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }
                 if is_paused(s, name) { chip(mut v, "paused", "Paused") }
                 if busy(s, name) { chip(mut v, "state", "Running") }
                 if picked { icon(mut v, "on", "checkmark.circle.fill", 15.0, GREEN) }
