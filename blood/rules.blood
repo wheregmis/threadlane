@@ -6,7 +6,7 @@ const MODE_NAMES: [str; 3] = ["Ask before every start", "Start what I ask for", 
 const MODE_WORDS: [str; 3] = [
     "Each task, follow-up and message waits in Inbox before an agent starts.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
-    "Claude also reads files and runs commands without asking. Its commands can reach your other files, so use this only for projects you trust.",
+    "Claude also reads files and runs commands without asking. Its commands can read your other files and use the network, so use this only for projects you trust.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "

@@ -2,7 +2,7 @@ namespace threadlane
 
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
-const RELAY_VERSION: u64 = 5
+const RELAY_VERSION: u64 = 6
 const FRAME_LIMIT: u64 = 1048576
 
 @derive(std.Json) struct Exchange {

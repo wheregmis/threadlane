@@ -103,15 +103,18 @@ Each project has an **Approvals** tab with three modes:
 - **Ask before every start** is the default. Everything waits in Inbox.
 - **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
   still asks before it uses a tool.
-- **Also let Claude use its tools** stops those questions too. Claude's commands can reach
-  the rest of your files, so use it only for projects you trust.
+- **Also let Claude use its tools** stops those questions too. Claude's commands can read
+  your other files and use the network, so use it only for projects you trust.
 
 A lead's plan, a draft pull request and an agent's question wait for you in every mode.
 
-Agents cannot approve or start work in your name. On macOS the system keeps them, and
-everything they start, from writing to Threadlane's board, whatever command they use. On
-Linux that depends on each CLI's own sandbox, and Claude and OpenCode have none here.
-Threadlane still refuses its own commands there when an agent runs them.
+Agents cannot approve or start work in your name. On macOS the system lets Claude and
+OpenCode, and everything they start, write only to their copy of the project, temporary
+files and their own session store. Your settings, login items, Git hooks and Threadlane's
+board stay closed, whatever command they use. A tool that keeps a cache in your home folder
+may need to be told to use a folder in the project. Codex and Antigravity use their own
+sandbox. On Linux, Claude and OpenCode have none here, and Threadlane only refuses its own
+commands when an agent runs them.
 
 When Claude asks to run a command, **Always allow this command here** also answers later
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
