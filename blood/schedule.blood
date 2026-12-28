@@ -173,15 +173,22 @@ fn edit_routine(mut s: State, id: u64) {
     s.view.routine_node = r.node.clone()
 }
 
+/// Saving a different provider explicitly drops a model pin intended for the old provider.
+priv fn routine_saved_model(s: State, who: Run) -> str {
+    if find_routine(s, s.view.routine_edit) is .Some(old) && old.agent != who.agent { return "" }
+    s.view.routine_model.clone()
+}
+
 /// Add or change the routine in the dialog, which closes when that worked.
 fn save_routine(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let made = rule_of(s.view.routine_time)
     let .Ok(rule) = made else { if made is .Err(wrong) { s.view.notice = wrong.clone() }; return }
     let .Some(who) = cast(s.team, s.view.routine_who, "") else { s.view.notice = "Choose who does it."; return }
     if !s.nodes.contains(s.view.routine_node) { s.view.notice = "Choose an available machine."; return }
-    s.view.notice = model_problem(agent_index(who.agent), if s.view.routine_model.is_empty() { who.model.clone() } else { s.view.routine_model.clone() })
+    let model = routine_saved_model(s, who)
+    s.view.notice = model_problem(agent_index(who.agent), if model.is_empty() { who.model.clone() } else { model.clone() })
     if !s.view.notice.is_empty() { return }
-    let r = Routine { id: s.view.routine_edit, project: s.projects[s.project].id, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: s.view.routine_model.clone(), node: s.view.routine_node.clone() }
+    let r = Routine { id: s.view.routine_edit, project: s.projects[s.project].id, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: model.clone(), node: s.view.routine_node.clone() }
     s.view.notice = if find_routine(s, r.id) is .Some(old) {
         r.task = old.task
         change_routine(mut db, s, r, s.view.routine_text)?
@@ -400,7 +407,7 @@ fn routine_dialog(s: State, mut v: ui.View<Msg>) {
 priv fn who_words(s: State) -> str {
     let own = s.view.routine_model
     if find_routine(s, s.view.routine_edit) is .Some(old) && find_member(s.team, s.view.routine_who) is .Some(m) && old.agent != m.agent && old.role == m.name {
-        return "Saving switches this routine from ${old.agent} to ${m.agent}."
+        return "Saving switches this routine from ${old.agent} to ${m.agent}${if own.is_empty() { "." } else { " and uses the model in Team." }}"
     }
     if !own.is_empty() { return "Uses ${model_words(own)}, only in this routine." }
     let m = find_member(s.team, s.view.routine_who) ?? return "Uses its default model."
@@ -481,4 +488,11 @@ test "a routine follows its member's model, unless it has its own" {
         let runs = s.projects[0].runs.clone()
         assert runs.len() == 3 && runs[0].agent == "Claude" && runs[0].model.is_empty() && runs[1].agent == "Claude" && runs[1].model == "opus" && runs[2].agent == "Claude" && runs[2].model == "haiku" && runs[0].role == "Reviewer"
     }
+}
+
+
+test "explicit routine edit resets a pin only when its provider changes" {
+    let s = State { view: View { routine_edit: 1, routine_model: "opus" }, routines: [Routine { id: 1, project: 1, rule: "every 1h", agent: "Claude", node: "Local", model: "opus" }] }
+    assert routine_saved_model(s, Run { task: 0, status: "", agent: "Claude" }) == "opus"
+    assert routine_saved_model(s, Run { task: 0, status: "", agent: "Codex" }).is_empty()
 }
