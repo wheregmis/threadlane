@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 6
+const SCHEMA_VERSION: u64 = 7
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -25,6 +25,7 @@ const SCHEMA_3: str = "CREATE TABLE routines(id INTEGER PRIMARY KEY, project INT
 const SCHEMA_4: [str; 2] = ["ALTER TABLE runs ADD COLUMN model TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN model TEXT NOT NULL DEFAULT ''"]
 const SCHEMA_5: [str; 2] = ["ALTER TABLE runs ADD COLUMN due INTEGER NOT NULL DEFAULT 0", "ALTER TABLE runs ADD COLUMN tries INTEGER NOT NULL DEFAULT 0"]
 const SCHEMA_6: [str; 3] = ["CREATE TABLE team(name TEXT PRIMARY KEY, about TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, backup TEXT NOT NULL)", "ALTER TABLE runs ADD COLUMN role TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN role TEXT NOT NULL DEFAULT ''"]
+const SCHEMA_7: [str; 2] = ["ALTER TABLE projects ADD COLUMN mode INTEGER NOT NULL DEFAULT 0", "CREATE TABLE rules(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE(project, text))"]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -66,6 +67,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 4 { for sql in SCHEMA_4 { let _ = tx.exec(sql)? } }
         if found < 5 { for sql in SCHEMA_5 { let _ = tx.exec(sql)? } }
         if found < 6 { for sql in SCHEMA_6 { let _ = tx.exec(sql)? } }
+        if found < 7 { for sql in SCHEMA_7 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -268,6 +270,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
             }
         }
     }?
+    if load_rules(mut db, mut s)? { changed = true }
     changed
 }
 

@@ -96,6 +96,24 @@ threadlane team add Reviewer claude "Look for bugs. Change nothing." --model opu
 threadlane run T-1 reviewer
 ```
 
+## Decide what needs your approval
+
+Each project has an **Approvals** tab with three modes:
+
+- **Ask before every start** is the default. Everything waits in Inbox.
+- **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
+  still asks before it uses a tool.
+- **Also let Claude use its tools** stops those questions too. Claude's commands are not
+  sandboxed, so use it only for projects you trust.
+
+A lead's plan, a draft pull request and an agent's question wait for you in every mode.
+
+When Claude asks to run a command, **Always allow this command here** also answers later
+requests for exactly the same command in this project. For Read, Grep and Glob it covers
+the tool, on any file your account can read. The Approvals tab lists what you
+allowed and can remove it. In the terminal, use `threadlane approvals` and
+`threadlane approve T-1 --always`.
+
 ## Questions and suggestions from agents
 
 An agent that needs a decision stops and asks. Inbox shows its question with the

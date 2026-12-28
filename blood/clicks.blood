@@ -135,10 +135,17 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost
         let now = h.s.projects[0].runs[n]
         assert now.prompt == (if words { "Both" } else { "JSON" }) && now.approved && !h.s.projects[0].runs[n - 1].live
     }
+    // "Always allow" answers this question and later ones like it. A mode covers starts.
+    run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', request = '/tool', question = 'Claude wants to run a command\nnpm test', rev = $RUN_REV WHERE id = 4", [])?
+    let _ = sync(mut db, mut h.s)?
+    assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Always allow this command here")
+    assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "Claude wants to run a command\nnpm test")
+    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start what I ask for")
+    assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.rules.is_empty()
     // A goal goes to a lead.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Claude (opus#max)")
-    assert h.s.projects[0].leads.len() == 1 && h.s.projects[0].runs[4].model == "opus#max"
+    assert h.s.projects[0].leads.len() == 1 && h.s.projects[0].runs[4].model == "opus#max" && h.s.projects[0].runs[4].approved
     assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && h.s.task is .None
     // Chat.
     assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "Codex")

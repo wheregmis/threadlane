@@ -252,6 +252,11 @@ fn abandoned(dir: str) -> bool needs { std.sys.Fs } {
     true
 }
 
+fn project_of(s: State, run: u64) -> Option<u64> {
+    for i in 0..s.projects.len() { for r in s.projects[i].runs { if r.id == run { return .Some(i) } } }
+    .None
+}
+
 fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let dir = r.job.clone()
     // Look before reading the result: a worker saves its result first and only then lets go.
@@ -285,8 +290,9 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let job = Live { project: 0, index: 0, dir: dir.clone() }
     pending(mut job)
-    if r.approved && !job.request.is_empty() {
-        // The person approved this launch with the plan or the routine. Record it like any answer, for this question only.
+    let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && granted(s, s.projects[i], job.question)
+    if covered || (r.approved && !job.request.is_empty()) {
+        // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer) VALUES(?, ?, ?, 'allow')", [num(r.id), txt(job.request), txt(job.question)])?
             let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved', rev = $RUN_REV WHERE id = ?", [num(r.id)])?

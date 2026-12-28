@@ -1,0 +1,136 @@
+namespace threadlane
+
+// How much a project may do without asking. Pushing a branch and a lead's plan always ask.
+const MODES: [str; 3] = ["ask", "start", "trust"]
+const MODE_NAMES: [str; 3] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools"]
+const MODE_WORDS: [str; 3] = [
+    "Each task, follow-up and message waits in Inbox before an agent starts.",
+    "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
+    "Claude also reads files and runs commands without asking. Its commands are not sandboxed, so use this only for projects you trust.",
+]
+// What every question about one of Claude's tools starts with. No launch or push question does.
+const TOOL_ASK: str = "Claude wants to "
+
+@derive(std.Json) struct Grant { id: u64 = 0, project: u64 = 0, text: str = "" }
+
+/// The question for a tool call. The same command always gives the same text, so a rule can match it.
+fn tool_question(tool: str, input: std.json.Cursor, raw: str) -> str {
+    let command = value(input, "command")
+    // An input with a field this does not know is shown whole, and then matches no rule for the plain command.
+    let plain = true
+    for key in ["dangerouslyDisableSandbox", "run_in_background"] { if input.bool_or(key, false) ?? true { plain = false } }
+    if tool == "Bash" && plain && !command.trim().is_empty() { "${TOOL_ASK}run a command\n$command" } else { "${TOOL_ASK}use $tool\n$raw" }
+}
+
+/// What "Always allow" would cover: this exact command, or a tool that only reads. Empty when it is not offered.
+fn rule_for(question: str) -> str {
+    if question.starts_with("${TOOL_ASK}run a command\n") { return question.clone() }
+    for tool in ["Read", "Grep", "Glob"] { if question.starts_with("${TOOL_ASK}use $tool\n") { return "${TOOL_ASK}use $tool" } }
+    ""
+}
+
+/// The rule in words, for its button and the list.
+fn rule_label(text: str) -> str {
+    let at = text.find("\n") ?? return "${text.replace("${TOOL_ASK}use ", "")} on any file"
+    text[at + 1..text.len()].clone()
+}
+
+/// Whether the project's mode or one of its rules already answers this question.
+fn granted(s: State, p: Project, question: str) -> bool {
+    if !question.starts_with(TOOL_ASK) { return false }
+    if p.mode == 2 { return true }
+    let text = rule_for(question)
+    for r in s.rules { if r.project == p.id && !text.is_empty() && r.text == text { return true } }
+    false
+}
+
+fn add_rule(mut db: bsqlite.Database, project: u64, question: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let text = rule_for(question)
+    if !text.is_empty() { let _ = run_sql(mut db, "INSERT OR IGNORE INTO rules(project, text) VALUES(?, ?)", [num(project), txt(text)])? }
+}
+
+fn drop_rule(mut db: bsqlite.Database, project: u64, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db, "DELETE FROM rules WHERE id = ? AND project = ?", [num(id), num(project)])? == 1
+}
+
+fn set_mode(mut db: bsqlite.Database, project: u64, mode: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "UPDATE projects SET mode = ? WHERE id = ?", [num(mode), num(project)])?
+}
+
+fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = false
+    let rows = db.query("SELECT id, project, text FROM rules ORDER BY id")?
+    let found: Vec<Grant> = []
+    for i in 0..rows.len() { found.push(Grant { id: num_at(rows, i, 0), project: num_at(rows, i, 1), text: text_at(rows, i, 2) }) }
+    if std.json.encode(found) != std.json.encode(s.rules) {
+        s.rules = move found
+        changed = true
+    }
+    let modes = db.query("SELECT id, mode FROM projects")?
+    for i in 0..modes.len() {
+        for p in mut s.projects {
+            if p.id != num_at(modes, i, 0) || p.mode == num_at(modes, i, 1) { continue }
+            p.mode = num_at(modes, i, 1)
+            changed = true
+        }
+    }
+    changed
+}
+
+fn approvals_page(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    v.scroll("approvals", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        for m in 0..MODES.len() {
+            let on = p.mode == m
+            let st = ui.Style {
+                bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(if on { MUTED } else { LINE }))
+                radius: 10.0, pad: ui.Insets.all(14.0)
+            }
+            press(mut v, "mode$m", MODE_NAMES[m], if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Mode(m)) { mut v =>
+                icon(mut v, "on", if on { "checkmark.circle.fill" } else { "circle" }, 15.0, if on { GREEN } else { FAINT })
+                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    let title = strong(mut v)
+                    let quiet = muted(mut v)
+                    v.text("name", MODE_NAMES[m], title)
+                    para(mut v, "about", MODE_WORDS[m], quiet)
+                }
+            }
+        }
+        let quiet = muted(mut v)
+        para(mut v, "always", "A lead's plan, a draft pull request and an agent's question always wait for you.", quiet)
+        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
+        let title = strong(mut v)
+        v.text("rules", "Always allowed here", title)
+        let any = false
+        for r in s.rules {
+            if r.project != p.id { continue }
+            any = true
+            let card = framed(mut v, 12.0)
+            v.row("rule${r.id}", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
+                v.col("words", ui.Box { w: .Fill }) { mut v =>
+                    let mono = face(mut v, 12.0, ui.FACE_MONO, 0xd4d4d8)
+                    para(mut v, "text", rule_label(r.text), mono)
+                }
+                button(mut v, "forget", "", "Remove", .Quiet, .Forget(r.id))
+            }
+        }
+        if !any { para(mut v, "none", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) }
+    }
+}
+
+test "a rule covers one exact command in one project" {
+    let raw = "{\"command\":\"npm test\",\"description\":\"Run tests\"}"
+    let bytes = std.bytes.of_str(raw)
+    let q = tool_question("Bash", std.json.Cursor.new(bytes.view_of()), raw)
+    assert q == "Claude wants to run a command\nnpm test" && rule_for(q) == q && rule_label(q) == "npm test"
+    let risky = "{\"command\":\"npm test\",\"dangerouslyDisableSandbox\":true}"
+    let more = std.bytes.of_str(risky)
+    assert rule_for(tool_question("Bash", std.json.Cursor.new(more.view_of()), risky)).is_empty()
+    let s = State { rules: [Grant { id: 1, project: 1, text: q.clone() }, Grant { id: 2, project: 1, text: "Claude wants to use Read" }] }
+    let here = Project { id: 1 }
+    assert granted(s, here, q) && !granted(s, Project { id: 2 }, q) && granted(s, here, "Claude wants to use Read\n{}")
+    assert !granted(s, here, "$q; rm -rf /") && !granted(s, here, "Claude wants to use Readme\n{}")
+    // No mode or rule covers a launch or a push.
+    for text in ["Start Claude on Local?\nClaude wants to run a command", "Push threadlane/x from Local to origin?"] { assert !granted(s, Project { id: 1, mode: 2 }, text) && rule_for(text).is_empty() }
+    assert granted(s, Project { id: 2, mode: 2 }, q)
+}

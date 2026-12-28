@@ -37,7 +37,8 @@ fn claude_hook(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     let event = std.json.Cursor.new(raw.view_of())
     if value(event, "hook_event_name") != "PreToolUse" { return 2u8 }
     let tool = value(event, "tool_name")
-    let allowed = ask(dir, "Claude wants to use $tool\n$data", 3600)
+    let input = event.field("tool_input") ?? event
+    let allowed = ask(dir, tool_question(tool, input, data), 3600)
     let decision = if allowed { "allow" } else { "deny" }
     std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\"}}\n") ?? return 2u8
     0u8

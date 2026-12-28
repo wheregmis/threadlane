@@ -454,6 +454,10 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
                 v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
                     button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(i, j, job.request.clone(), true))
                     button(mut v, "Decline", "", "Decline", .Secondary, .Answer(i, j, job.request.clone(), false))
+                    if !rule_for(job.question).is_empty() {
+                        push(mut v)
+                        button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(i, j, job.request.clone()))
+                    }
                 }
             }
         }

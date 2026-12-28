@@ -22,7 +22,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     // A lead reads the checkout and never edits it.
     let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
     if !model_ready(mut s) { return }
-    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree }
+    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree, approved: s.projects[i].mode > 0 }
     let _ = queue(mut db, mut s, i, k, run)?
 }
 
@@ -39,7 +39,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         if reply_to(mut db, s.projects[i].ids[r.task], r, s.follow)? { s.follow = "" }
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone(), approved: s.projects[i].mode > 0 }
     if queue(mut db, mut s, i, r.task, run)? { s.follow = "" }
 }
 
@@ -61,7 +61,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
         return
     }
     if !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone() }
+    let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone(), approved: p.mode > 0 }
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
@@ -146,6 +146,15 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Answer(p, j, path, ok) => {
             if p < s.projects.len() && j < s.projects[p].runs.len() {
                 let _ = answer(mut db, s.projects[p].runs[j].id, path, ok)?
+            }
+        }
+        .Mode(m) => set_mode(mut db, s.projects[i].id, m)?
+        .Forget(id) => { let _ = drop_rule(mut db, s.projects[i].id, id)? }
+        .Always(p, j, path) => {
+            if p < s.projects.len() && j < s.projects[p].runs.len() {
+                let r = s.projects[p].runs[j]
+                // The rule covers the question that was on screen, and only if it is still the open one.
+                if answer(mut db, r.id, path, true)? { add_rule(mut db, s.projects[p].id, r.question)? }
             }
         }
         .Reply(p, j, text) => {
