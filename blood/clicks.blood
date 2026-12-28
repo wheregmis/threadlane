@@ -257,5 +257,14 @@ test "deleting a space first says what will be lost" {
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.space_sure == "Acme" && h.s.space_loss == "1 project"
         assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
+        // A board on another computer is only unlinked, and nothing can be pressed while a click waits for it.
+        h.s.spaces.push(Space { name: "Desk", host: "my-mac" })
+        h.s.space_sure = "Desk"
+        assert !tap(mut h, mut db, mut scene, mut sh, "Delete for good") && !tap(mut h, mut db, mut scene, mut sh, "Export Desk")
+        h.s.asked = .Some(Asked { id: "", host: "my-mac", until: 0, msg: .Tick })
+        let _ = tap(mut h, mut db, mut scene, mut sh, "Keep link")
+        assert h.s.space_sure == "Desk"
+        h.s.asked = .None
+        assert tap(mut h, mut db, mut scene, mut sh, "Keep link") && h.s.space_sure.is_empty()
     }
 }

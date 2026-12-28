@@ -177,6 +177,8 @@ priv fn put_view(mut s: State, view: State) {
         catalog: own.catalog, setups: own.setups, clis: own.clis, told: own.told, held: own.held, watched: own.watched, badge: own.badge, gathered: own.gathered, options: own.options
         home: own.home, links: own.links, pool: own.pool, nodes: own.nodes, ssh: own.ssh, machines: own.machines, updates: own.updates, space: own.space, settings: own.settings, light: own.light, desktop: own.desktop
         seen_project: own.seen_project, seen_task: own.seen_task, seen_run: own.seen_run, free: own.free, upgrade: own.upgrade, upgrading: own.upgrading, workspace: own.workspace
+        // Linking can end while a click waits.
+        linking: own.linking, linking_to: own.linking_to, space_name: own.space_name, space_host: own.space_host
         ..view.clone()
     }
     if s.project >= s.projects.len() { s.project = 0 }
@@ -389,7 +391,13 @@ priv fn shared_wish(msg: Msg) -> bool {
     }
 }
 
-/// What act() does, on the computer that has the board.
+/// A click that went to the other computer. `sheet` is the file of a text that was edited here.
+@derive(std.Json) struct Asked { id: str, host: str, until: u64, msg: Msg, sheet: str = "" }
+
+// A quick answer needs no words on screen. After this long the window goes on and says that it waits.
+const FAR_QUICK: u64 = 300000000
+
+/// What act() does, on the computer that has the board. If the answer takes long, `s.asked` is set and take_answer() ends it.
 fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     if msg is .LinkFolder(_) { s.notice = "Do that on ${f.host}, or with: threadlane -s ${s.space} -C FOLDER project with OTHER-FOLDER"; return }
     if msg is .SignIn(_) { s.notice = "Sign in on ${f.host}, because its browser opens."; return }
@@ -403,28 +411,57 @@ fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std
     let w = Wish { msg: msg.clone(), view: view_only(s), seen: order_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s), text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
     let id = "${s.home}/calls/${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
     if !save_projects("$id.json", std.json.encode(w)) { s.notice = "Cannot write to ${s.home}."; return }
-    // shortcut: the window waits for the answer, let it go on if slow connections make that a nuisance.
-    let until = std.sys.Clock.now() + FAR_WAIT * 1000000000
-    while std.sys.Clock.now() < until {
-        if std.sys.Fs.exists("$id.done") ?? false {
-            let back = std.json.decode<Wish>(std.sys.Fs.read_text("$id.done") ?? "") ?? { s.notice = "${f.host} gave no usable answer."; return }
-            std.sys.Fs.remove("$id.done") ?? {}
-            let _ = sync(mut db, mut s)?
-            put_view(mut s, back.view)
-            if !back.view.notice.starts_with("The board has just changed.") {
-                s.projects[s.project].draft = back.draft.clone()
-                drop_pictures(mut s)
-                bring_back(mut s, back.images)
-                s.projects[s.project].task_draft = back.task_draft.clone()
-            }
-            if msg is .SaveDraft { if s.notice.is_empty() { std.sys.Fs.remove(sheet) ?? {} } else { s.sheet.path = move sheet } }
-            return
-        }
+    let start = std.sys.Clock.now()
+    let q = Asked { id, host: f.host.clone(), until: start + FAR_WAIT * 1000000000, msg: msg.clone(), sheet }
+    while std.sys.Clock.now() < start + FAR_QUICK {
+        if take_answer(mut db, mut s, q)? { return }
         std.sys.Clock.sleep(std.time.millis(15))
     }
-    let unsent = std.sys.Fs.exists("$id.json") ?? false
-    if unsent { std.sys.Fs.remove("$id.json") ?? { unsent = false } }
-    s.notice = if unsent { "${f.host} did not answer. Nothing was done." } else { "${f.host} did not answer in time. Look whether it was done before you try again." }
+    s.asked = .Some(q)
+}
+
+/// Whether the wait for a click is over, with its result or with what went wrong in `s`.
+fn take_answer(mut db: bsqlite.Database, mut s: State, q: Asked) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !(std.sys.Fs.exists("${q.id}.done") ?? false) {
+        // act_far() asks nothing while there is trouble, so this is new.
+        let trouble = std.sys.Fs.read_text("${s.home}/trouble") ?? ""
+        if trouble.is_empty() && std.sys.Clock.now() < q.until { return false }
+        s.asked = .None
+        let unsent = std.sys.Fs.exists("${q.id}.json") ?? false
+        if unsent { std.sys.Fs.remove("${q.id}.json") ?? { unsent = false } }
+        s.notice = if unsent { "${q.host} did not answer. Nothing was done." } else { "${q.host} did not answer in time. Look whether it was done before you try again." }
+        return true
+    }
+    s.asked = .None
+    let back = std.json.decode<Wish>(std.sys.Fs.read_text("${q.id}.done") ?? "") ?? { s.notice = "${q.host} gave no usable answer."; return true }
+    std.sys.Fs.remove("${q.id}.done") ?? {}
+    let _ = sync(mut db, mut s)?
+    put_view(mut s, back.view)
+    if !back.view.notice.starts_with("The board has just changed.") {
+        s.projects[s.project].draft = back.draft.clone()
+        drop_pictures(mut s)
+        bring_back(mut s, back.images)
+        s.projects[s.project].task_draft = back.task_draft.clone()
+    }
+    if q.msg is .SaveDraft { if s.notice.is_empty() { std.sys.Fs.remove(q.sheet) ?? {} } else { s.sheet.path = q.sheet.clone() } }
+    true
+}
+
+/// Shown while another computer does what was clicked. Until then nothing else can be pressed.
+fn waiting_for(s: State, mut v: ui.View<Msg>) {
+    let .Some(q) = s.asked else { return }
+    let (w, h) = (v.width(), v.height())
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()), pad: ui.Insets.all(24.0) })
+    v.stack("asked", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
+        v.col("over", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .End, style: over }) { mut v =>
+            let pill = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 10.0, pad: ui.Insets.xy(14.0, 10.0) })
+            v.row("pill", ui.Box { w: .Hug, align: .Center, gap: 9.0, style: pill }) { mut v =>
+                ui.kit.spinner(mut v, "busy", 12.0, rgb(v, BLUE))
+                v.text("words", "Waiting for ${q.host}…", body(mut v))
+                v.describe_live_polite()
+            }
+        }
+    }
 }
 
 test "a linked space has the other computer's board, and a click is done there" {

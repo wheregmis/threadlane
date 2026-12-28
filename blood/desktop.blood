@@ -529,6 +529,35 @@ priv fn ask_space(args: Vec<str>) -> Reply needs { std.sys.Process } {
     Reply { status: r.status.clone(), output: r.output.trim() }
 }
 
+/// Read another computer's board in a process of its own, because SSH can take many seconds. Returns what is wrong.
+priv fn begin_link(mut s: State) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let host = s.space_host.trim().clone()
+    let typed = s.space_name.trim().replace(" ", "-")
+    let name = if typed.is_empty() { host.replace(".", "-") } else { typed }
+    if host.is_empty() { return "Type the computer's host name from your SSH settings first." }
+    if !valid_label(name) { return "Use letters, digits and dashes for the name of a space." }
+    if find_space(root_dir(), name) is .Some(_) { return "There is already a space $name. Type another name beside New space, then link again." }
+    let exe = std.sys.Process.self_path() ?? return "Could not start threadlane."
+    let told = "${root_dir()}/linking"
+    std.sys.Fs.remove(told) ?? {}
+    // The answer appears under its name only when it is whole.
+    if !detached(std.sys.argv_command(["/bin/sh", "-c", "\"$$1\" space link \"$$2\" \"$$3\" > \"$$4.part\" 2>&1; mv \"$$4.part\" \"$$4\"", "sh", exe.clone(), name.clone(), host.clone(), told])) { return "Could not start threadlane." }
+    s.linking = move name
+    s.linking_to = move host
+    ""
+}
+
+priv fn end_link(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let told = "${root_dir()}/linking"
+    let words = std.sys.Fs.read_text(told) ?? return
+    std.sys.Fs.remove(told) ?? {}
+    s.spaces = list_spaces(root_dir())
+    let there = s.spaces.any(|x| x.name == s.linking)
+    s.notice = if there { "Linked ${s.linking}. What you do there is done on ${s.linking_to}." } else { words.trim().clone() }
+    if there { s.space_name = ""; s.space_host = "" }
+    s.linking = ""
+}
+
 /// Show another space in this window. An empty one needs a folder first, and without that nothing changes.
 priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.desktop.Host } fails { bsqlite.Error } {
     let root = root_dir()
@@ -614,7 +643,6 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     let ticks = 0u64
     let _ = ensure_hub(s.home)
     start_mirrors(root_dir())
-    let trouble = ""
     // Each CLI takes seconds to list its models, so another process asks them.
     let exe = std.sys.Process.self_path() ?? return 2u8
     if far is .None { let _ = detached(std.sys.argv_command([exe.clone(), "--models"])) }
@@ -628,6 +656,17 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         },
         |_id, state, mut v| draw(state, mut v),
         |mut state, move msg, mut cmds| {
+            // A click that another computer is still busy with goes on here once it has answered.
+            let answered = false
+            if state.asked.clone() is .Some(q) {
+                if msg is .Asked {
+                    let over = take_answer(mut db, mut state, q) catch { e => { state.asked = .None; state.notice = bsqlite.error_text(e); true } }
+                    if !over { cmds.after(std.time.millis(100), .Asked); return }
+                    answered = true
+                    msg = q.msg.clone()
+                } else if !(msg is .Tick || msg is .Scan) { return }
+            }
+            let waited = state.asked is .Some(_)
             if msg is .Scan { state.scanning = false }
             state.save_error = false
             if msg is .Link(url) {
@@ -638,10 +677,11 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
             let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
-            try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
+            if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
-            } }
+            } } }
+            if !waited && state.asked is .Some(_) { cmds.after(std.time.millis(50), .Asked); return }
             let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim().replace(" ", "-") } else { "" }
             if !go.is_empty() { state.notice = "" }
             let made = msg is .NewSpace && find_space(root_dir(), go) is .None
@@ -655,6 +695,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 for file in pick_pictures() { if state.notice.is_empty() { state.notice = add_picture(mut state, file, std.path.file_name(file) ?? file) } }
             }
             if msg is .PastePic { state.notice = ""; paste_picture(mut state) }
+            if msg is .LinkSpace { state.notice = begin_link(mut state) }
+            if msg is .Tick && !state.linking.is_empty() { end_link(mut state) }
             if msg is .ExportSpace(name) {
                 let file = pick_export(name)
                 if !file.is_empty() {
@@ -690,11 +732,6 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
             if msg is .Tick && ticks % 20 == 2 { start_mirrors(root_dir()) }
-            if msg is .Tick && ticks % 4 == 0 && away is .Some(_) {
-                let now = std.sys.Fs.read_text("${state.home}/trouble") ?? ""
-                if !now.is_empty() { state.notice = now.clone() } else if !trouble.is_empty() && state.notice == trouble { state.notice = "" }
-                trouble = move now
-            }
             if msg is .Tick && ticks % 6 == 1 {
                 let was = has_space(state)
                 state.spaces = list_spaces(root_dir())

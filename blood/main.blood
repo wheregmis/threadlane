@@ -67,6 +67,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         menu_shade(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
+        waiting_for(s, mut v)
         let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         // Boards use the whole width. Pages that are read keep one line length.
@@ -164,8 +165,8 @@ fn header(s: State, mut v: ui.View<Msg>) {
         let (name, detail) = if s.adding { ("Open a project", "Add a folder on this computer to the sidebar.") }
             else if s.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
             else if s.page == 0 { ("Inbox", "Agents wait here until you answer.") }
-            else if s.page == 9 { ("Home", "What needs you, what is running and what finished, in every project.") }
-            else if s.page == SETTINGS { ("Settings", "How Threadlane looks and starts on this computer.") }
+            else if s.page == 9 { ("Home", if linked(s) is .Some(x) { "What needs you, runs and finished on ${x.host}." } else { "What needs you, what is running and what finished, in every project." }) }
+            else if s.page == SETTINGS { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "How Threadlane looks and starts on this computer." }) }
             else if s.page == USAGE { ("Usage", "What agents used, in every project.") }
             else if s.page == 6 { ("Team", "Agents with a role, for every project.") }
             else { ("Machines", "The selected machine runs the next task.") }
@@ -183,7 +184,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
         v.col("words", ui.Box { gap: 4.0 }) { mut v =>
             v.text("name", short_label(project_name(s.projects[s.project]), 40), title)
             v.describe_heading()
-            v.text("path", short_label(s.workspace, 80), quiet)
+            v.text("path", if linked(s) is .Some(x) { "On ${x.host}: ${short_label(s.workspace, 64)}" } else { short_label(s.workspace, 80) }, quiet)
         }
         if s.projects[s.project].gone_as > 0 { return }
         ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
@@ -222,6 +223,10 @@ fn banner(mut v: ui.View<Msg>, key: str, symbol: str, color: u32, text: str, lab
 
 fn banners(s: State, mut v: ui.View<Msg>) {
     if s.save_error { banner(mut v, "error", "exclamationmark.triangle.fill", RED, "Could not save changes to disk.", "", .Refresh) }
+    if linked(s) is .Some(x) && !x.trouble.is_empty() { banner(mut v, "lost", "exclamationmark.triangle.fill", AMBER, "${x.trouble} This is the last copy of its board. You can read it, and change it once the connection is back.", "", .Refresh) }
+    // The other pages show it themselves, beside what it is about.
+    let quiet = s.page == 0 || s.page == 3 || s.page == 7 || s.page == USAGE || (s.page == 2 && s.task is .None)
+    if quiet && !s.adding && !s.creating && !s.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.notice, "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.page == 4 { "" } else { "See copies" }, .Go(4)) }
     if s.page == 0 || s.page == 9 || s.page == USAGE || s.page == SETTINGS || s.adding || s.creating { return }
     for job in s.live {
