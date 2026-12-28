@@ -358,7 +358,8 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             if mine && may_follow(s, p, r) { lines.push("\n${leeway(left)}") }
             told.push(goal)
             db.transaction_immediate { mut tx =>
-                let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true, auto: true })?
+                // Someone may have written to it a moment ago. Then this goes in later.
+                if enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true, auto: true })? == 0 { return }
                 let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1 WHERE goal = ? AND reported = 0", [num(goal)])?
                 mark_told(mut tx, told_runs)?
             }?

@@ -57,7 +57,8 @@ const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INT
 const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAULT '[]'"
 const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEFAULT 0"
 // Whether a project's lead has heard of how a run went, see wakes.blood.
-const SCHEMA_29: str = "ALTER TABLE runs ADD COLUMN told INTEGER NOT NULL DEFAULT 0"
+// What ended before that is old news.
+const SCHEMA_29: [str; 2] = ["ALTER TABLE runs ADD COLUMN told INTEGER NOT NULL DEFAULT 0", "UPDATE runs SET told = 1 WHERE live = 0"]
 // The practice judge's guesses, one for each question an agent asked.
 const SCHEMA_27: str = "CREATE TABLE guesses(run INTEGER PRIMARY KEY, choice TEXT NOT NULL, own TEXT NOT NULL, why TEXT NOT NULL, options TEXT NOT NULL)"
 const SCHEMA_26: str = "CREATE TABLE flags(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, task INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0)"
@@ -143,7 +144,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             if !todo { let _ = tx.exec(SCHEMA_24)? }
             if !delegated { let _ = tx.exec("ALTER TABLE runs ADD COLUMN delegated TEXT NOT NULL DEFAULT ''")? }
         }
-        if found < 29 { let _ = tx.exec(SCHEMA_29)? }
+        if found < 29 { for sql in SCHEMA_29 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }

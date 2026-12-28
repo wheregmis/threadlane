@@ -298,12 +298,14 @@ test "both version 24 layouts retain their data after the worker merge" {
         for column in ["todo", "delegated"] {
             let db = bsqlite.Database.open_rw_trusted("/$column.db")?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec("CREATE TABLE runs(id INTEGER PRIMARY KEY, $column TEXT NOT NULL DEFAULT '')")?
+            let _ = db.exec("CREATE TABLE runs(id INTEGER PRIMARY KEY, live INTEGER NOT NULL DEFAULT 0, $column TEXT NOT NULL DEFAULT '')")?
             let _ = db.exec("INSERT INTO runs($column) VALUES('kept')")?
             let _ = db.exec("PRAGMA user_version=24")?
             setup(mut db)?
             setup(mut db)?
-            let rows = db.query("SELECT todo, delegated FROM runs")?
+            let rows = db.query("SELECT todo, delegated, told FROM runs")?
+            // What had ended before the lead followed its tasks does not wake it now.
+            assert num_at(rows, 0, 2) == 1
             assert text_at(rows, 0, 0) == (if column == "todo" { "kept" } else { "" })
             assert text_at(rows, 0, 1) == (if column == "delegated" { "kept" } else { "" })
         }

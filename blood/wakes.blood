@@ -8,13 +8,17 @@ const REPORT: str = "The tasks from your plan have ended. Results:"
 const NEWS: str = "News from your tasks: "
 // How often it may send work back for one message of the person.
 const FIX_LIMIT: u64 = 2
+// The value of tasks.reported after Stop all. The lead does not start such a task again by itself.
+const STAYS_STOPPED: u64 = 2
+const ASKS: str = "Its agent stopped to ask:"
 const LEAD_SAYS: str = "The project's lead writes: "
 
 /// The first run of the turn that this run belongs to. Reading tasks and correcting a block do not begin a new one.
+/// A message that still waits its turn is not part of it.
 fn root_of(p: Project, r: Run) -> Run {
     if !r.auto || (!r.prompt.starts_with(READ_BACK) && !r.prompt.starts_with(SENT_BACK)) { return r.clone() }
     let before: Option<u64> = .None
-    for n in 0..p.runs.len() { if p.runs[n].task == r.task && p.runs[n].id < r.id && !p.runs[n].publish && !taken_back(p.runs[n]) { before = .Some(n) } }
+    for n in 0..p.runs.len() { if p.runs[n].task == r.task && p.runs[n].id < r.id && p.runs[n].status != NEXT && !p.runs[n].publish && !taken_back(p.runs[n]) { before = .Some(n) } }
     if before is .Some(n) { root_of(p, p.runs[n]) } else { r.clone() }
 }
 
@@ -39,7 +43,7 @@ fn review_of(p: Project, k: u64) -> Option<u64> {
 /// Whether a review begins by saying that nothing has to change.
 fn says_ready(text: str) -> bool {
     let line = std.text.lines(text.trim()).get(0) ?? ""
-    line.replace("*", "").replace("#", "").trim().lower().starts_with("ready")
+    line.replace("*", "").replace("#", "").replace(".", "").trim().lower() == "ready"
 }
 
 /// Whether a report should wait for this task's review. One that cannot start now does not hold it up.
@@ -79,7 +83,7 @@ fn mark_told(mut db: bsqlite.Database, runs: Vec<u64>) needs { std.sys.Fs } fail
 fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
     for p in s.projects {
         for g in 0..p.tasks.len() {
-            if p.tasks[g].kind != CHAT || p.runs.any(|r| r.task == g && r.live) { continue }
+            if p.tasks[g].kind != CHAT || p.runs.any(|r| r.task == g && r.live && !waits_only(r)) { continue }
             let .Some(j) = last_work(p, g) else { continue }
             let lead = p.runs[j].clone()
             if !may_follow(s, p, lead) { continue }
@@ -93,7 +97,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bs
                 let title = "## $name ${headline(p.tasks[k].text, 100)}"
                 let before = told.len()
                 if r.live {
-                    if r.request == ASK_REQUEST && !r.told { heads.push("$name asks something"); parts.push("$title\nIts agent stopped to ask:\n${short_label(r.output, 4000)}"); told.push(r.id) }
+                    if r.request == ASK_REQUEST && !r.told { heads.push("$name asks something"); parts.push("$title\n$ASKS\n${short_label(r.output, 4000)}"); told.push(r.id) }
                     continue
                 }
                 if !r.told && column(r.status) == 2 && !one_of([CANCELLED, STOPPED, DECLINED], r.status) {
@@ -109,8 +113,12 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bs
                 if told.len() > before && fixes_left(p, k) < left { left = fixes_left(p, k) }
             }
             if told.is_empty() || !may_go_on(mut db, p.tasks[g].id)? { continue }
-            let prompt = "$NEWS${std.text.join(heads, ", ")}.\n\n${std.text.join(parts, "\n\n")}\n\n${leeway(left)}"
+            // A timer of its own gives way, and the lead can set it again.
+            let timer = ""
+            for r in p.runs { if r.task == g && waits_only(r) { timer = "\n\nYou were waiting to go on later. That wait is over now, so ask for it again if you still need it. You wanted to: ${short_label(r.prompt, 1000)}" } }
+            let prompt = "$NEWS${std.text.join(heads, ", ")}.\n\n${std.text.join(parts, "\n\n")}$timer\n\n${leeway(left)}"
             db.transaction_immediate { mut tx =>
+                if !timer.is_empty() { clear_wait(mut tx, p.tasks[g].id, "Not needed. Its tasks had news first.")? }
                 if enqueue(mut tx, p.tasks[g].id, Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), role: lead.role.clone(), status: "", node: lead.node.clone(), session: lead.session.clone(), prompt, approved: true, auto: true })? != 0 { mark_told(mut tx, told)? }
             }?
         }
@@ -121,7 +129,8 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bs
 fn lead_reads(p: Project, r: Run) -> bool {
     if !r.told || r.request != ASK_REQUEST || r.task >= p.tasks.len() { return false }
     let g = spot(p, p.tasks[r.task].goal) ?? return false
-    p.runs.any(|x| x.task == g && x.live && x.auto && !x.job.is_empty() && x.request.is_empty())
+    // Only the turn that brought the question counts. One that the lead left alone is the person's.
+    p.runs.any(|x| x.task == g && x.live && x.auto && !x.job.is_empty() && x.request.is_empty() && root_of(p, x).prompt.starts_with(NEWS) && root_of(p, x).prompt.contains("\n## ${tag(p, r.task)} ${headline(p.tasks[r.task].text, 100)}\n$ASKS"))
 }
 
 /// The next run of a task to which the lead writes. It is a new session in the same folder, because work that nobody
@@ -168,7 +177,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
         if p.tasks[k].kind != TASK || away(p, k) > 0 { return false }
         if news && !own { why = "T-${c.task} is not a task that it started for you" }
         let asks = last_work(p, k) is .Some(j) && p.runs[j].live && p.runs[j].request == ASK_REQUEST
-        if own && !asks { fixed.push(c.task); if news && fixes_left(p, k) == 0 { why = "it has already sent work back $FIX_LIMIT times for this request" } }
+        if news && own && !asks && fixes_left(p, k) == 0 { why = "it has already sent work back $FIX_LIMIT times for this request" }
         let by = sent_run(s, p, k, r, c)
         if why.is_empty() && !can_delegate(s, p, by) { why = blocked_words(s, p, by) }
         next.push(move by)
@@ -181,13 +190,17 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
             let c = a.plan.board[n]
             let name = "T-${c.task}"
             let words = if c.text.trim().is_empty() { "" } else { ":\n> ${c.text.trim().replace("\n", "\n> ")}" }
+            // The person may have stopped it while the lead was thinking.
+            if news && num_at(read_sql(mut tx, "SELECT reported FROM tasks WHERE id = ?", [num(c.task)])?, 0, 0) == STAYS_STOPPED { said.push("$name stays stopped, because you stopped it."); continue }
             let asked = false
             if last_work(p, next[n].task) is .Some(j) && p.runs[j].live && p.runs[j].request == ASK_REQUEST {
+                if words.is_empty() { said.push("$name waits for an answer, so it was not started again."); continue }
                 let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto) SELECT id, request, question, ?, 1, ?, 1 FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
                 asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
             }
             if enqueue(mut tx, c.task, next[n])? == 0 { said.push("$name is busy, so nothing was sent to it."); continue }
             let _ = run_sql(mut tx, "UPDATE tasks SET reported = 0 WHERE id = ? AND goal = ?", [num(c.task), num(goal)])?
+            if !asked { fixed.push(c.task) }
             said.push("${if asked { "Answered $name" } else if c.act == "run" { "Started $name again with ${run_name(next[n])}" } else { "Sent $name back to ${run_name(next[n])}" }}${if words.is_empty() { "." } else { words }}")
         }
         let done = reply.clone()
@@ -307,5 +320,65 @@ test "the report waits for reviews, a failure can be tried again, and other task
         report_goals(mut db, s)?
         let _ = sync(mut db, mut s)?
         assert lead_turn(s).live && lead_turn(s).prompt.contains("Its review: Done\nReady") && lead_turn(s).prompt.contains("1 more time ")
+    }
+}
+
+test "news ends a timer, a waiting message does not lift the limits, and stopped work stays stopped" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
+        let talk = add_task(mut db, 1, "Add export", CHAT, [])?
+        let ask = Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Add export" }
+        let _ = enqueue(mut db, talk, ask)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        settle_turn(mut db, s, s.projects[0].runs[0].clone(), "/none", Reply { status: DONE, output: "```threadlane\n{\"tasks\":[{\"title\":\"Build\"},{\"title\":\"Test\"},{\"title\":\"Document\"}]}\n```", session: "s" })?
+        // The lead waits for something of its own when one task fails and another asks.
+        let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", session: "s", prompt: "Look at the site", auto: true, due: 9999999999 })?
+        let _ = sync(mut db, mut s)?
+        let ids: Vec<u64> = []
+        for t in s.projects[0].tasks { ids.push(t.id) }
+        settle_turn(mut db, s, s.projects[0].runs[1].clone(), "/none", Reply { status: "Failed (exit 1)", output: "No disk" })?
+        settle_turn(mut db, s, s.projects[0].runs[2].clone(), "/none", Reply { status: DONE, output: "```threadlane\n{\"ask\":\"Which runner?\"}\n```", session: "b" })?
+        let _ = sync(mut db, mut s)?
+        follow_up(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let turn = lead_turn(s)
+        assert !s.projects[0].runs[4].live && turn.live && turn.prompt.contains("T-${ids[1]} failed, T-${ids[2]} asks something") && turn.prompt.contains("You wanted to: Look at the site")
+        // Only the turn that brought the question keeps it from the person.
+        let _ = run_sql(mut db, "UPDATE runs SET job = '/none' WHERE id = ?", [num(turn.id)])?
+        let _ = sync(mut db, mut s)?
+        assert lead_reads(s.projects[0], s.projects[0].runs[2])
+        let other = s.projects[0].clone()
+        other.runs[5].prompt = "${NEWS}T-${ids[1]} failed."
+        assert !lead_reads(other, other.runs[2])
+        // A message that waits its turn is not what the lead goes on from.
+        let p = s.projects[0].clone()
+        p.runs.push(Run { id: 90, task: 0, agent: "Codex", role: LEAD, status: NEXT, live: true, prompt: "Thanks" })
+        p.runs.push(Run { id: 91, task: 0, agent: "Codex", role: LEAD, status: "", auto: true, prompt: "$READ_BACK\n\n## T-2" })
+        assert root_of(p, p.runs[7]).id == turn.id && !answers_person(p, p.runs[7])
+        // Trying a task that asks again is no answer, and a busy one costs no round.
+        let block = "```threadlane\n{\"board\":[{\"act\":\"run\",\"task\":${ids[2]}},{\"act\":\"message\",\"task\":${ids[3]},\"text\":\"Hurry\"}]}\n```"
+        settle_turn(mut db, s, lead_turn(s), "/none", Reply { status: DONE, output: block, session: "s" })?
+        let _ = sync(mut db, mut s)?
+        assert lead_turn(s).output.contains("T-${ids[2]} waits for an answer") && lead_turn(s).output.contains("T-${ids[3]} is busy") && s.projects[0].runs[2].request == ASK_REQUEST && rounds(s.projects[0], 1) == 0
+        // The person stops everything while the lead thinks about the next failure.
+        settle_turn(mut db, s, s.projects[0].runs[3].clone(), "/none", Reply { status: "Failed (exit 2)", output: "Broken" })?
+        let _ = sync(mut db, mut s)?
+        follow_up(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        stop_all(mut db, s, s.projects[0].runs[0].id)?
+        let count = s.projects[0].runs.len()
+        settle_turn(mut db, s, lead_turn(s), "/none", Reply { status: DONE, output: "```threadlane\n{\"board\":[{\"act\":\"run\",\"task\":${ids[3]}}]}\n```", session: "s" })?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == count && lead_turn(s).output.contains("T-${ids[3]} stays stopped") && rounds(s.projects[0], 3) == 0
+        report_goals(mut db, s)?
+        follow_up(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == count
+        assert says_ready("**Ready**\nFine") && says_ready("Ready.") && !says_ready("Ready: no") && !says_ready("Not ready")
     }
 }

@@ -180,7 +180,7 @@ fn stop_all(mut db: bsqlite.Database, s: State, run: u64) needs { std.sys.Fs } f
     let i = project_of(s, run) ?? return
     let j = run_in(s.projects[i], run) ?? return
     let made = made_by(s.projects[i].runs[j])
-    for id in made { let _ = run_sql(mut db, "UPDATE tasks SET reported = 1 WHERE id = ?", [num(id)])? }
+    for id in made { let _ = run_sql(mut db, "UPDATE tasks SET reported = $STAYS_STOPPED WHERE id = ?", [num(id)])? }
     // The last ones first, so that none starts when the one before it stops. A goal in another project counts too.
     for p in s.projects {
         let ids = under_way(p, made)
