@@ -253,7 +253,7 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
 }
 
 /// One line of the form: its name on the left, its control, and what that means below.
-priv fn setting(mut v: ui.View<Msg>, key: str, label: str, detail: str, control: |mut ui.View<Msg>| -> ()) {
+fn setting(mut v: ui.View<Msg>, key: str, label: str, detail: str, control: |mut ui.View<Msg>| -> ()) {
     v.row(key, ui.Box { gap: 12.0 }) { mut v =>
         v.col("label", ui.Box { w: .Fixed(108.0), pad: ui.Insets { top: 8.0 } }) { mut v => v.text("text", label, muted(mut v)) }
         v.col("value", ui.Box { gap: 6.0 }) { mut v =>
@@ -264,7 +264,7 @@ priv fn setting(mut v: ui.View<Msg>, key: str, label: str, detail: str, control:
 }
 
 /// Holds choices of which one is on.
-priv fn tray(mut v: ui.View<Msg>, choices: |mut ui.View<Msg>| -> ()) {
+fn tray(mut v: ui.View<Msg>, choices: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.all(2.0) })
     v.row("tray", ui.Box { w: .Hug, gap: 2.0, style: st }) { mut v => choices(mut v) }
 }

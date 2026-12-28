@@ -335,15 +335,10 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if !save_projects("${s.home}/update.json", "{}") { return }
             s.upgrading = detached(std.sys.argv_command([exe.clone(), if s.upgrade.version.is_empty() { "--check-update" } else { "--install-update" }]))
         }
-        .AddRoutine => {
-            if !model_ready(mut s) { return }
-            let r = Routine { id: s.view.routine_edit, project: s.projects[i].id, rule: s.view.routine_when.clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }
-            s.view.notice = if find_routine(s, s.view.routine_edit) is .Some(old) {
-                r.task = old.task
-                change_routine(mut db, s, r, s.view.routine_text)?
-            } else { add_routine(mut db, r, s.view.routine_text)? }
-            if s.view.notice.is_empty() { s.view.routine_text = ""; s.view.routine_edit = 0 }
-        }
+        .AddRoutine => save_routine(mut db, mut s)?
+        .RoutineWhen(t) => { s.view.routine_next = preview(s, t); return }
+        .NewRoutine(n) => { let all = ideas(); s.view.routine_next = preview(s, if n > 0 && n <= all.len() { timing_of(all[n - 1].rule) } else { Timing {} }); return }
+        .EditRoutine(id) => { if find_routine(s, id) is .Some(r) { s.view.routine_next = preview(s, timing_of(r.rule)) }; return }
         .AddMember => {
             let m = s.view.member.clone()
             m.agent = AGENTS[s.view.agent].clone()
@@ -367,7 +362,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .Wake(id) => { if find_routine(s, id) is .Some(r) { s.view.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
-        .Drop(id) => drop_routine(mut db, id)?
+        .Drop(id) => { drop_routine(mut db, id)?; s.view.routine_open = false; s.view.routine_edit = 0 }
         .After(id) => toggle_after(mut db, mut s, spot(s.projects[i], id) ?? return)?
         .Answer(id, path, ok) => { let _ = answer(mut db, id, path, ok)? }
         .Refuse(id, path) => {
@@ -453,7 +448,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 open_chat(mut s)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
             // The effort choice needs the list before anything is opened.
             if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
             let _ = sync(mut db, mut s)?

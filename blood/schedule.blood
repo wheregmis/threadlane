@@ -1,0 +1,475 @@
+namespace threadlane
+
+// The Routines page and its dialog. A schedule is kept as the words that the terminal takes, see read_rule(), and
+// the dialog shows the same words as choices.
+
+const HOURLY: u64 = 0
+const EVERY_DAY: u64 = 1
+const WORKDAYS: u64 = 2
+const SOME_DAYS: u64 = 3
+const MONTHLY: u64 = 4
+const REPEATS: [str; 5] = ["Every few hours", "Every day", "Weekdays", "Some days", "Every month"]
+const DAY_NAMES: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+const STEPS: [str; 7] = ["15m", "30m", "1h", "2h", "4h", "8h", "12h"]
+
+/// When a routine runs, as the dialog holds it. A choice that is not in use keeps its value, so that it is still there on the way back.
+@derive(std.Json, std.Eq) struct Timing {
+    kind: u64 = WORKDAYS
+    every: str = "2h"
+    days: Vec<bool> = [true, false, false, false, false, false, false]
+    month: str = "1"
+    time: str = "09:00"
+    zone: str = ""
+}
+
+/// A routine to start from: its name, what the agent is asked, the picture and the schedule.
+struct Idea { name: str, about: str, symbol: str, rule: str, text: str }
+
+fn ideas() -> Vec<Idea> {
+    [
+        Idea { name: "Morning summary", about: "What changed since yesterday, and what needs you.", symbol: "text.quote", rule: "weekdays 09:00"
+            text: "Summarize what changed since your last answer: commits, finished tasks, pull requests and issues. Start with what needs my attention." }
+        Idea { name: "Pull request check", about: "Failing checks, conflicts and reviews that wait.", symbol: "arrow.triangle.pull", rule: "weekdays 14:00"
+            text: "Check the open pull requests. List the ones with failing checks, conflicts or review comments without an answer, and propose a task for each one that needs work." }
+        Idea { name: "Issue triage", about: "Which new issues matter, and which are doubles.", symbol: "tray", rule: "daily 10:00"
+            text: "Read the open issues. Say which ones matter most and which ones are doubles, and propose tasks for those that are clear enough to start." }
+        Idea { name: "Loose ends", about: "Old TODOs, skipped tests and outdated docs.", symbol: "checklist", rule: "mon 09:00"
+            text: "Look for TODO comments, skipped tests and documentation that no longer matches the code. Propose tasks for the few that are most worth fixing." }
+    ]
+}
+
+/// A time the way people type it, as 09:00: 9, 9:00, 17.30, 5pm or 5:30 pm.
+fn clock_of(text: str) -> Option<str> {
+    let t = text.trim().lower().replace(" ", "").replace(".", ":")
+    let late = t.ends_with("pm")
+    let half = late || t.ends_with("am")
+    if half { t = t[0..t.len() - 2].clone() }
+    let parts = t.split(":")
+    if parts.len() > 2 || (parts.len() == 2 && parts[1].len() != 2) { return .None }
+    let .Some(hour) = digits(parts[0].clone()) else { return .None }
+    let minute = 0i64
+    if parts.len() == 2 { minute = digits(parts[1].clone()) ?? return .None }
+    if half {
+        if hour < 1 || hour > 12 { return .None }
+        hour = hour % 12 + if late { 12 } else { 0 }
+    }
+    if hour > 23 || minute > 59 { return .None }
+    .Some(clock_words(hour * 60 + minute))
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn clock_words(minute: i64) -> str { "${two_digits(minute / 60)}:${two_digits(minute % 60)}" }
+
+/// The schedule in the words of read_rule(), or what is missing.
+fn rule_of(t: Timing) -> Result<str, str> {
+    if t.kind == HOURLY { return .Ok("every ${t.every}") }
+    let .Some(time) = clock_of(t.time) else { return .Err("Write the time as 09:00 or 5:30pm.") }
+    let zone = t.zone.trim()
+    if !zone.is_empty() && (zone.contains(" ") || !(zone.contains("/") || zone == "UTC")) { return .Err("There is no time zone ${short_label(zone, 60)}. Use a name such as Europe/Berlin.") }
+    let tail = if zone.is_empty() { time } else { "$time $zone" }
+    if t.kind == EVERY_DAY { return .Ok("daily $tail") }
+    if t.kind == WORKDAYS { return .Ok("weekdays $tail") }
+    if t.kind == MONTHLY {
+        let day = digits(t.month.trim()) ?? 0
+        if day < 1 || day > 31 { return .Err("Choose a day of the month from 1 to 31.") }
+        return .Ok("monthly $day $tail")
+    }
+    let names = day_names(t.days, DAYS)
+    if names.is_empty() { return .Err("Choose at least one day.") }
+    .Ok("${if names.len() == 7 { "daily" } else { std.text.join(names, ",") }} $tail")
+}
+
+priv fn day_names(days: Vec<bool>, names: [str; 7]) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in 0..7u64 { if d < days.len() && days[d] { out.push(names[d].clone()) } }
+    move out
+}
+
+/// A schedule as the dialog's choices.
+fn timing_of(text: str) -> Timing {
+    let t = Timing {}
+    let .Some(r) = read_rule(text) else { return move t }
+    if r.every > 0 {
+        t.kind = HOURLY
+        t.every = if r.every % 3600 == 0 { "${r.every / 3600}h" } else { "${r.every / 60}m" }
+        return move t
+    }
+    t.time = clock_words(r.minute)
+    t.zone = r.zone.clone()
+    if r.month > 0 { t.kind = MONTHLY; t.month = "${r.month}"; return move t }
+    let on = day_names(r.days, DAYS)
+    t.kind = if on.len() == 7 { EVERY_DAY } else if on.len() == 5 && !r.days[5] && !r.days[6] { WORKDAYS } else { SOME_DAYS }
+    if t.kind == SOME_DAYS { t.days = r.days.clone() }
+    move t
+}
+
+priv fn step_words(every: i64) -> str {
+    if every == 3600 { "hour" } else if every % 3600 == 0 { "${every / 3600} hours" } else { "${every / 60} minutes" }
+}
+
+/// A schedule for reading, such as "Mon and Thu at 08:00".
+fn rule_words(text: str) -> str {
+    let .Some(r) = read_rule(text) else { return text.clone() }
+    if r.every > 0 { return "Every ${step_words(r.every)}" }
+    let on = day_names(r.days, DAY_NAMES)
+    let days = if r.month > 0 { "Day ${r.month} of each month" }
+        else if on.len() == 7 { "Every day" }
+        else if on.len() == 5 && !r.days[5] && !r.days[6] { "Weekdays" }
+        else if on.len() == 2 && r.days[5] && r.days[6] { "Weekends" }
+        else if on.len() == 1 { "Every ${on[0]}" }
+        else { "${std.text.join(on[0..on.len() - 1].to_vec(), ", ")} and ${on[on.len() - 1]}" }
+    "$days at ${clock_words(r.minute)}${if r.zone.is_empty() { "" } else { ", ${r.zone}" }}"
+}
+
+/// When the schedule in the dialog runs first, or what is wrong with it.
+fn preview(s: State, t: Timing) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let made = rule_of(t)
+    match made {
+        .Err(wrong) => wrong.clone()
+        // The other computer's clock decides, and it can be in another time zone.
+        .Ok(text) => if linked(s) is .Some(_) { "${rule_words(text)}." } else { match first_due(text) { .Err(wrong) => wrong.clone(), .Ok(due) => "${rule_words(text)}. Next on ${day_label(due)}." } }
+    }
+}
+
+/// How long until something is due.
+fn until_due(now: i64, due: u64) -> str {
+    if now == 0 || due == 0 { return "" }
+    let left = due.to_i64() - now
+    if left < 60 { "any moment" } else if left < 3600 { "in ${left / 60} min" } else if left < 86400 { "in ${left / 3600} h" } else if left < 172800 { "in 1 day" } else { "in ${left / 86400} days" }
+}
+
+/// Open the dialog for a new routine, empty or from an idea, which count from 1.
+fn new_routine(mut s: State, idea: u64) {
+    let all = ideas()
+    s.view.notice = ""
+    s.view.routine_open = true
+    s.view.routine_edit = 0
+    s.view.routine_text = ""
+    s.view.routine_time = Timing {}
+    if idea > 0 && idea <= all.len() {
+        s.view.routine_text = all[idea - 1].text.clone()
+        s.view.routine_time = timing_of(all[idea - 1].rule)
+    }
+    let p = s.projects[s.project]
+    let names = talkers(s)
+    s.view.routine_who = if lead_of(s, p) is .Some(m) { m.name.clone() } else if names.contains(chosen(s)) { chosen(s) } else if names.is_empty() { "" } else { names[0].clone() }
+    s.view.routine_model = ""
+    s.view.routine_node = s.nodes[s.target].clone()
+}
+
+fn edit_routine(mut s: State, id: u64) {
+    s.view.notice = ""
+    s.view.routine_open = false
+    s.view.routine_edit = 0
+    let .Some(r) = find_routine(s, id) else { return }
+    let .Some(k) = spot(s.projects[s.project], r.task) else { return }
+    s.view.routine_open = true
+    s.view.routine_edit = id
+    s.view.routine_text = s.projects[s.project].tasks[k].text.clone()
+    s.view.routine_time = timing_of(r.rule)
+    s.view.routine_who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+    s.view.routine_model = r.model.clone()
+    s.view.routine_node = r.node.clone()
+}
+
+/// Add or change the routine in the dialog, which closes when that worked.
+fn save_routine(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let made = rule_of(s.view.routine_time)
+    let .Ok(rule) = made else { if made is .Err(wrong) { s.view.notice = wrong.clone() }; return }
+    let .Some(who) = cast(s.team, s.view.routine_who, "") else { s.view.notice = "Choose who does it."; return }
+    s.view.notice = model_problem(agent_index(who.agent), s.view.routine_model)
+    if !s.view.notice.is_empty() { return }
+    let r = Routine { id: s.view.routine_edit, project: s.projects[s.project].id, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: s.view.routine_model.clone(), node: s.view.routine_node.clone() }
+    s.view.notice = if find_routine(s, r.id) is .Some(old) {
+        r.task = old.task
+        change_routine(mut db, s, r, s.view.routine_text)?
+    } else { add_routine(mut db, r, s.view.routine_text)? }
+    if s.view.notice.is_empty() { s.view.routine_open = false; s.view.routine_edit = 0; s.view.routine_text = "" }
+}
+
+// No time comes near this one, so paused routines stay behind all others.
+priv fn place_in_turn(r: Routine) -> u64 { if r.paused { r.due + 1000000000000 } else { r.due } }
+
+/// This project's routines, the next one first and the paused ones last.
+priv fn in_turn(s: State) -> Vec<Routine> {
+    let p = s.projects[s.project]
+    let all: Vec<Routine> = []
+    for r in s.routines { if r.project == p.id && spot(p, r.task) is .Some(_) { all.push(r.clone()) } }
+    all.sort_by(|a, b| place_in_turn(a).cmp(place_in_turn(b)))
+    move all
+}
+
+fn routines(s: State, mut v: ui.View<Msg>) {
+    let all = in_turn(s)
+    if !s.view.routine_open && !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    if all.is_empty() { first_routine(mut v); return }
+    v.row("top", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        para(mut v, "about", "They only read the project, and ask before any work starts. When nothing changed, they skip a turn.", muted(mut v))
+        button(mut v, "new", "plus", "New routine", .Secondary, .NewRoutine(0))
+    }
+    v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v => for r in all { routine_card(s, r, mut v) } }
+}
+
+/// The page without routines: what they are, and some to start from.
+priv fn first_routine(mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { bottom: 30.0 } }) { mut v =>
+        v.text("title", "Let an agent check in on a schedule", face(mut v, 18.0, ui.FACE_SEMIBOLD, INK))
+        v.describe_heading()
+        v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
+        let quiet = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(v, MUTED)) })
+        v.text_box("detail", "It reads the project and reports back. It asks before any work starts, and skips a turn when nothing changed.", .Fixed(420.0), .Hug, quiet)
+        v.spacer("gap2", .Fixed(1.0), .Fixed(24.0))
+        let all = ideas()
+        v.col("ideas", ui.Box { w: .Fixed(580.0), gap: 10.0 }) { mut v =>
+            for at in 0..2u64 {
+                v.row("pair$at", ui.Box { gap: 10.0 }) { mut v => for n in at * 2..at * 2 + 2 { idea_card(mut v, all[n], n + 1) } }
+            }
+        }
+        v.spacer("gap3", .Fixed(1.0), .Fixed(18.0))
+        button(mut v, "new", "plus", "Write your own", .Secondary, .NewRoutine(0))
+    }
+}
+
+priv fn idea_card(mut v: ui.View<Msg>, idea: Idea, n: u64) {
+    let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.all(14.0) }
+    press(mut v, "idea$n", "${idea.name}, ${idea.about}", 0u8, ui.Box { w: .Fill, h: .Fixed(108.0), gap: 12.0 }, st, .NewRoutine(n)) { mut v =>
+        icon(mut v, "icon", idea.symbol, 14.0, BLOOD)
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("name", idea.name, strong(mut v))
+            para(mut v, "about", idea.about, muted(mut v))
+            v.spacer("gap", .Fixed(1.0), .Fixed(2.0))
+            v.text("when", rule_words(idea.rule), meta(mut v))
+        }
+    }
+}
+
+priv fn routine_card(s: State, r: Routine, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let .Some(k) = spot(p, r.task) else { return }
+    let small = narrow(mut v)
+    let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
+    let busy = last_run(p, k) is .Some(j) && p.runs[j].live
+    let name = headline(p.tasks[k].text, 60)
+    // The buttons have the same place in both, so that the keyboard finds its way back to them.
+    if small {
+        v.col("routine${r.id}", ui.Box { style: framed(mut v, 12.0), gap: 8.0 }) { mut v =>
+            routine_about(s, r, k, who, mut v)
+            routine_buttons(r, k, name, busy, mut v)
+        }
+    } else {
+        v.row("routine${r.id}", ui.Box { style: framed(mut v, 12.0), align: .Center, gap: 12.0 }) { mut v =>
+            routine_about(s, r, k, who, mut v)
+            routine_buttons(r, k, name, busy, mut v)
+        }
+    }
+}
+
+priv fn routine_about(s: State, r: Routine, k: u64, who: str, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let small = narrow(mut v)
+    v.row("about", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+        portrait(mut v, "face", who, 32.0)
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            // What the sidebar, the page's edges and the rest of the card leave for the title.
+            v.text("title", fitted(mut v, headline(p.tasks[k].text, 120), ui.Font.sized(13.0, ui.FACE_SEMIBOLD), v.width() - if small { 440.0 } else { 760.0 }), strong(mut v))
+            let place = if r.node == "Local" { "" } else { " on ${r.node}" }
+            let next = if small && !r.paused { " · next ${until_due(s.now, r.due)}" } else { "" }
+            para(mut v, "when", "${rule_words(r.rule)}$next · ${agent_words(who, r.model)}$place", muted(mut v))
+            routine_news(s, p, k, r, mut v)
+        }
+        if r.paused { chip(mut v, "paused", "Paused") }
+        else if !small && !r.next.is_empty() {
+            v.col("next", ui.Box { w: .Hug, align: .End, gap: 3.0 }) { mut v =>
+                v.text("left", "Next ${until_due(s.now, r.due)}", body(mut v))
+                v.text("at", r.next, meta(mut v))
+            }
+        }
+    }
+}
+
+priv fn routine_buttons(r: Routine, k: u64, name: str, busy: bool, mut v: ui.View<Msg>) {
+    v.row("buttons", ui.Box { w: .Hug, align: .Center, gap: 2.0, pad: ui.Insets { left: if narrow(mut v) { 44.0 } else { 0.0 } } }) { mut v =>
+        if !busy && !r.now { button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id)) }
+        row_button(mut v, "open", "Open", "Open, $name", .Task(k))
+        row_button(mut v, "pause", if r.paused { "Resume" } else { "Pause" }, "${if r.paused { "Resume" } else { "Pause" }}, $name", .Pause(r.id))
+        row_button(mut v, "edit", "Edit", "Edit, $name", .EditRoutine(r.id))
+    }
+}
+
+/// What came of it last, in one line.
+priv fn routine_news(s: State, p: Project, k: u64, r: Routine, mut v: ui.View<Msg>) {
+    let (symbol, color, text) = if r.now { ("clock", MUTED, "Starts in a moment") }
+        else if last_run(p, k) is .Some(j) {
+            let run = p.runs[j]
+            let (symbol, color) = tone(run.status)
+            if run.live {
+                (symbol, color, if run.status == RUNNING { "Running now" } else if run.status == WAITING { "Waits for your answer in Inbox" } else if run.waiting.is_empty() { run.status.clone() } else { run.waiting.clone() })
+            } else {
+                let said = if run.output.is_empty() { run.status.clone() } else { plain_line(run.output) }
+                let when = ago(s.now, run.at)
+                (symbol, color, if when.is_empty() { said } else { "$when: $said" })
+            }
+        }
+        else { ("circle.dashed", FAINT, "Has not run yet") }
+    v.row("news", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        icon(mut v, "icon", symbol, 10.0, color)
+        para(mut v, "text", text, meta(mut v))
+    }
+    if !r.idle.is_empty() { para(mut v, "idle", "Skipped ${r.idle}, because nothing was new", meta(mut v)) }
+}
+
+/// The form for a new routine or for one that is changed, over the Routines page.
+fn routine_dialog(s: State, mut v: ui.View<Msg>) {
+    if !s.view.routine_open || s.view.page != .Routines || s.view.adding || s.view.creating || s.view.managing { return }
+    let listing = s.view.menu.kind != 0
+    let t = s.view.routine_time
+    let old = s.view.routine_edit > 0
+    // An open list closes first, and the dialog stays.
+    sheet(mut v, "routine", 620.0, 20.0, if listing { .MenuShut } else { .EditRoutine(0) }) { mut v =>
+        v.col("form", ui.Box { gap: if v.height() < 700.0 { 8.0 } else { 12.0 } }) { mut v =>
+            v.text("title", if old { "Edit routine" } else { "New routine" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+            v.describe_heading()
+            // The field has one line, so a longer text is also shown in full.
+            let long = v.measure_text(s.view.routine_text, ui.Font.sized(14.0, ui.FACE_REGULAR)) > 420.0
+            setting(mut v, "what", "What to do", if long { short_label(s.view.routine_text, 320) } else { "" }) { mut v =>
+                v.row("field", ui.Box { style: inset(mut v) }) { mut v =>
+                    entry(mut v, "text", "What should it check or prepare each time?", s.view.routine_text) { move text => .RoutineText(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+                }
+            }
+            setting(mut v, "repeat", "Repeat", "") { mut v => tray(mut v) { mut v =>
+                for n in 0..REPEATS.len() { pill(mut v, REPEATS[n], t.kind == n, .RoutineWhen(Timing { kind: n, ..t.clone() })) }
+            } }
+            if t.kind == HOURLY {
+                setting(mut v, "every", "Every", "") { mut v => tray(mut v) { mut v =>
+                    let steps: Vec<str> = STEPS.to_vec()
+                    if !steps.contains(t.every) { steps.push(t.every.clone()) }
+                    for step in steps { pill(mut v, step.replace("m", " min").replace("h", " h"), t.every == step, .RoutineWhen(Timing { every: step.clone(), ..t.clone() })) }
+                } }
+            }
+            if t.kind == SOME_DAYS {
+                setting(mut v, "days", "On", "") { mut v => tray(mut v) { mut v =>
+                    for d in 0..7u64 {
+                        let days = t.days.clone()
+                        days[d] = !days[d]
+                        pill(mut v, DAY_NAMES[d], t.days[d], .RoutineWhen(Timing { days, ..t.clone() }))
+                    }
+                } }
+            }
+            if t.kind != HOURLY {
+                setting(mut v, "at", if t.kind == MONTHLY { "On day" } else { "At" }, "") { mut v => v.row("row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    if t.kind == MONTHLY {
+                        v.row("month", ui.Box { w: .Fixed(56.0), style: inset(mut v) }) { mut v =>
+                            entry(mut v, "text", "1", t.month) { move text => .RoutineWhen(Timing { month: move text, ..t.clone() }) }
+                            v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+                        }
+                        v.text("then", "at", muted(mut v))
+                    }
+                    v.row("time", ui.Box { w: .Fixed(84.0), style: inset(mut v) }) { mut v =>
+                        entry(mut v, "text", "09:00", t.time) { move text => .RoutineWhen(Timing { time: move text, ..t.clone() }) }
+                        v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+                    }
+                    v.row("zone", ui.Box { w: .Fill, style: inset(mut v) }) { mut v =>
+                        entry(mut v, "text", "This computer's time zone, or Europe/Berlin", t.zone) { move text => .RoutineWhen(Timing { zone: move text, ..t.clone() }) }
+                        v.on_key(.Enter, ui.Mods {}, .AddRoutine)
+                    }
+                } }
+            }
+            setting(mut v, "next", "", "") { mut v => v.row("line", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                icon(mut v, "icon", "clock", 11.0, MUTED)
+                para(mut v, "text", s.view.routine_next, muted(mut v))
+            } }
+            rule(mut v, "rule")
+            setting(mut v, "who", "Who does it", who_words(s)) { mut v => runner_menu(s, mut v) }
+            if s.nodes.len() > 1 { setting(mut v, "where", "Runs on", "") { mut v => place_menu(s, mut v) } }
+            if !s.view.notice.is_empty() { para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER)) }
+            v.row("actions", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                if old { button(mut v, "drop", "", "Remove routine", .Quiet, .Drop(s.view.routine_edit)) }
+                push(mut v)
+                button(mut v, "cancel", "", "Cancel", .Secondary, .EditRoutine(0))
+                button(mut v, "save", "", if old { "Save" } else { "Add routine" }, .Primary, .AddRoutine)
+            }
+        }
+        if listing { v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(.MenuShut), _ => .Pass } } }
+    }
+}
+
+/// Which model does the work. A member's own is set in Team, so it is only named here.
+priv fn who_words(s: State) -> str {
+    let own = s.view.routine_model
+    if !own.is_empty() { return "Uses ${model_words(own)}, only in this routine." }
+    let m = find_member(s.team, s.view.routine_who) ?? return "Uses its default model."
+    "Uses ${agent_words(m.agent, m.model)}, as set in Team."
+}
+
+test "the dialog's choices and the schedule's words are the same thing" {
+    for text in ["every 2h", "every 90m", "daily 09:00", "weekdays 17:30", "mon,thu 08:00", "sat,sun 10:00", "monthly 31 09:00", "daily 09:00 Europe/Berlin", "monthly 1 09:00 UTC"] { assert rule_of(timing_of(text)) == .Ok(text.clone()) }
+    assert rule_of(timing_of("weekends 10:00")) == .Ok("sat,sun 10:00") && rule_of(Timing { kind: SOME_DAYS, days: Vec.filled(7, true) }) == .Ok("daily 09:00")
+    for (text, want) in [("9", "09:00"), ("9:05", "09:05"), ("5pm", "17:00"), ("5:30 PM", "17:30"), ("12am", "00:00"), ("12pm", "12:00"), ("17.30", "17:30")] { assert clock_of(text) == .Some(want.clone()) }
+    for bad in ["", "24", "9:5", "13pm", "0am", "noon", "9:00:00", "pm"] { assert clock_of(bad) is .None }
+    for t in [Timing { time: "" }, Timing { kind: SOME_DAYS, days: Vec.filled(7, false) }, Timing { kind: MONTHLY, month: "32" }, Timing { zone: "Berlin" }, Timing { zone: "Europe/Berlin now" }] { assert rule_of(t) is .Err(_) }
+    for (text, want) in [("every 1h", "Every hour"), ("every 30m", "Every 30 minutes"), ("weekends 10:00", "Weekends at 10:00"), ("mon 09:00", "Every Mon at 09:00"), ("mon,wed,fri 09:00", "Mon, Wed and Fri at 09:00"), ("monthly 1 09:00 UTC", "Day 1 of each month at 09:00, UTC")] { assert rule_words(text) == want }
+    assert until_due(100, 0).is_empty() && until_due(100, 90) == "any moment" && until_due(100, 7300) == "in 2 h"
+    for idea in ideas() { assert read_rule(idea.rule).is_some() }
+}
+
+test "the keyboard goes to the new routine and back, and a list in it closes first" {
+    provide { ui.WindowHost } {
+        let s = State { view: View { page: .Routines }, projects: [Project { id: 1, directory: "/code", tasks: [Task { id: 1, text: "Look", kind: GOAL }] }], team: [Member { name: LEAD, agent: "Claude", model: "opus" }, Member { name: "Reviewer", agent: "Codex" }] }
+        let edit = ui.key("window").child("middle").child("project").child("list").child("routine1").child("buttons").child("edit").child("action")
+        for wide in [1240.0f32, 860.0] {
+            s.routines = []
+            let sh = ui.Window.open(wide, 760.0, "Threadlane", .Dark, .Headless)
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(4096, wide, 760.0)
+            press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("middle").child("project").child("empty").child("new").child("action") })
+            press_on(mut s, mut scene, mut sh, .Commit { text: "Check it" })
+            assert s.view.routine_text == "Check it" && s.view.routine_who == LEAD
+            press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("routine").child("back").child("panel").child("form").child("who").child("value").child("runner").child("open").child("action") })
+            assert s.view.menu.kind == RUNNER
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+            assert s.view.menu.kind == 0 && s.view.routine_open
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+            assert !s.view.routine_open
+            press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+            assert s.view.routine_open && s.view.routine_text.is_empty()
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+            s.routines = [Routine { id: 1, project: 1, task: 1, rule: "daily 09:00", agent: "Claude", role: LEAD, model: "haiku", node: "Local" }]
+            press_on(mut s, mut scene, mut sh, .Activate { id: edit })
+            assert s.view.routine_edit == 1 && s.view.routine_model == "haiku"
+            press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
+            press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
+            assert s.view.routine_edit == 1
+            // Someone else does not get the model that was meant for the one before.
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .Menu(RUNNER, 0), mut cmds)
+            on(mut s, .MenuPick("Reviewer"), mut cmds)
+            assert s.view.routine_who == "Reviewer" && s.view.routine_model.is_empty() && s.view.routine_open
+            on(mut s, .EditRoutine(0), mut cmds)
+        }
+    }
+}
+
+test "a routine follows its member's model, unless it has its own" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let m = Member { name: "Reviewer", agent: "Claude", model: "opus" }
+        assert save_member(mut db, [], m)?.is_empty()
+        for model in ["opus", "haiku"] { assert add_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Claude", role: "Reviewer", model: model.clone(), node: "Local" }, "Look $model")?.is_empty() }
+        m.agent = "Codex"
+        m.model = "gpt-6"
+        assert save_member(mut db, load_team(mut db)?, m)?.is_empty()
+        let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        for r in s.routines { assert run_routine(mut db, s, r)? }
+        let _ = sync(mut db, mut s)?
+        fire_routines(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let runs = s.projects[0].runs.clone()
+        assert runs.len() == 2 && runs[0].agent == "Codex" && runs[0].model == "gpt-6" && runs[1].agent == "Claude" && runs[1].model == "haiku" && runs[0].role == "Reviewer"
+    }
+}
