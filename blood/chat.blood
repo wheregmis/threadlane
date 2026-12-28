@@ -77,7 +77,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
     v.row("page", ui.Box { h: .Fill, justify: .Center }) { mut v =>
         v.col("column", ui.Box { h: .Fill, gap: 12.0, max_w: CHAT_WIDE }) { mut v =>
             if !p.runs.any(|r| in_talk(p, r)) && p.messages.is_empty() {
-                nothing(mut v, "bubble.left.and.bubble.right", "Talk about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here. When there is work to do, it proposes tasks.${if asks_first(s) { " You approve each message before it is read." } else { "" }}") { mut _v => }
+                nothing(mut v, "bubble.left.and.bubble.right", "Talk about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here. When there is work to do, it proposes tasks.${if !send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) { " You approve each message before it is read." } else { "" }}") { mut _v => }
             } else {
                 // The scroll itself cannot tell that it was turned, so a box around it does.
                 v.col("talk", ui.Box { h: .Fill }) { mut v =>
