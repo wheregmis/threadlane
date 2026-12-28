@@ -11,7 +11,7 @@ priv fn look(h: Hand, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.Wi
 }
 
 /// The middle of the control with this label, the last one in the window if several share it.
-priv fn find_label(scene: ui.Scene<Msg>, label: str, high: f32) -> Option<(f32, f32)> {
+fn find_label(scene: ui.Scene<Msg>, label: str, high: f32) -> Option<(f32, f32)> {
     let nodes: Vec<ui.engine.A11yNode> = []
     let gone: Vec<u64> = []
     let bytes: Vec<u8> = []
@@ -141,7 +141,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
         let _ = sync(mut db, mut h.s)?
         assert tap(mut h, mut db, mut scene, mut sh, "Inbox")
         if words {
-            assert tap(mut h, mut db, mut scene, mut sh, "Write an answer") && h.s.task == .Some(0)
+            assert tap(mut h, mut db, mut scene, mut sh, "Answer in your own words")
             assert write(mut h, mut db, mut scene, mut sh, "Answer Claude…", "Both") && tap(mut h, mut db, mut scene, mut sh, "Answer")
         } else { assert tap(mut h, mut db, mut scene, mut sh, "JSON") }
         let now = h.s.projects[0].runs[n]

@@ -181,7 +181,7 @@ fn step_ask(mut s: State, by: i64) {
 fn ask_keys(s: State, mut v: ui.View<Msg>) {
     let .Some(n) = open_ask(s) else { return }
     // Someone writing why they decline must not approve by a slip.
-    if s.view.why_for == s.live[n].request { return }
+    if s.view.why_for == ask_id(s, s.live[n]) { return }
     v.key(.Down, ui.Mods {}, .AskStep(1))
     v.key(.Up, ui.Mods {}, .AskStep(-1))
     let job = s.live[n]

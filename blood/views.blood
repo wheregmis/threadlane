@@ -250,6 +250,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+                for at in 0..s.live.len() { if s.live[at].project == s.project && !s.live[at].request.is_empty() && p.runs[s.live[at].index].task == k { request_card(s, at, 0, mut v) } }
                 if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
                 let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
                 if s.view.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
@@ -349,7 +350,7 @@ priv fn unread_strip(s: State, r: Run, j: u64, mut v: ui.View<Msg>) {
     let who = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
     let left = r.due.to_i64() - s.now
     // The clock of another computer can differ, and then no number is better than a wrong one.
-    let words = if !r.request.is_empty() { "Waits for your approval in Inbox. $who has not read it." }
+    let words = if !r.request.is_empty() { "Waits for your approval. $who has not read it." }
         else if r.due > 0 && left > 0 && left <= HOLD_BACK.to_i64() { "$who reads this in $left second${if left == 1 { "" } else { "s" }}." }
         else { "$who has not read this yet." }
     let st = v.style(ui.Style { bg: .Some(wash(v, BG, BLUE, 0.12)), border_w: 1.0, border: .Some(wash(v, BG, BLUE, 0.45)), radius: 9.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } })
@@ -461,66 +462,8 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
         for at in 0..s.live.len() {
             let job = s.live[at]
             if job.request.is_empty() { continue }
-            let i = job.project
-            let j = job.index
-            let run = s.projects[i].runs[j]
             // One question is open at a time, so what a key answers is always on screen in full.
-            if open_ask(s) != .Some(at) { ask_line(s, job, mut v); continue }
-            let card = framed(mut v, 16.0)
-            v.col("request$i-$j", ui.Box { style: card, gap: 12.0 }) { mut v =>
-                v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
-                    let quiet = muted(mut v)
-                    v.text("words", "${project_name(s.projects[i])} · ${tag(s.projects[i], run.task)} · ${worker(run)}", quiet)
-                }
-                let lines = std.text.lines(job.question)
-                let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
-                if !lines.is_empty() { para(mut v, "title", lines[0], title) }
-                // The buttons already show an agent's choices, unless one is cut short.
-                let offered = choices(run)
-                let shown = !offered.is_empty() && lines.len() == offered.len() + 1
-                for o in offered { if o.len() > 90 { shown = false } }
-                if lines.len() > 1 && !shown {
-                    // Approving runs exactly this text, so show all of it unformatted.
-                    let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
-                    v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
-                        let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
-                        for n in 1..lines.len() { para(mut v, "part$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
-                    }
-                }
-                if job.request == ASK_REQUEST {
-                    // Each choice has its own line, because it can be long.
-                    for o in offered { button(mut v, "choice-$o", "", short_label(o, 90), .Secondary, .Reply(run.id, o.clone())) }
-                    v.row("words", ui.Box { align: .Center }) { mut v =>
-                        button(mut v, "write", "", "Write an answer", .Quiet, .Open(i, run.task))
-                        push(mut v)
-                        if !offered.is_empty() { hint(mut v, if offered.len() == 1 { "Press 1 to answer" } else { "Press 1 to ${if offered.len() > 9 { 9 } else { offered.len() }} to answer" }) }
-                    }
-                    return
-                }
-                v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
-                    button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(run.id, job.request.clone(), true))
-                    button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, job.request.clone(), false))
-                    button(mut v, "why", "", if s.view.why_for == job.request { "Cancel" } else { "Say why" }, .Quiet, .Why(job.request.clone()))
-                    if job.request == PLAN_REQUEST && run.plan.contains("\"title\"") {
-                        push(mut v)
-                        button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
-                        button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))
-                    }
-                    if !rule_for(job.question).is_empty() {
-                        push(mut v)
-                        button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, job.request.clone()))
-                    }
-                }
-                if s.view.why_for == job.request {
-                    let box = framed(mut v, 8.0)
-                    v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
-                        entry(mut v, "text", "Tell the agent what to do instead…", s.view.why) { move text => .WhyText(move text) }
-                        v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, job.request.clone()))
-                        button(mut v, "send", "", "Decline with this note", .Primary, .Refuse(run.id, job.request.clone()))
-                    }
-                } else { hint(mut v, "⌘↩ approves, ⌘⌫ declines${if many > 1 { ", ↑ and ↓ move between questions" } else { "" }}") }
-            }
+            if open_ask(s) == .Some(at) { request_card(s, at, many, mut v) } else { ask_line(s, job, mut v) }
         }
         for x in s.pulls {
             if x.news.is_empty() { continue }
@@ -529,7 +472,95 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// The project's schedules, with a line to add one.
+/// An open question with everything that can answer it. Without `many` it stands on its task's page, where the reply box takes words.
+fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
+    let job = s.live[at]
+    let i = job.project
+    let j = job.index
+    let run = s.projects[i].runs[j]
+    let name = ask_id(s, job)
+    let writing = s.view.why_for == name
+    let card = framed(mut v, 16.0)
+    v.col("request$i-$j", ui.Box { style: card, gap: 12.0 }) { mut v =>
+        v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
+            let quiet = muted(mut v)
+            v.text("words", if many == 0 { "${worker(run)} is waiting for you" } else { "${project_name(s.projects[i])} · ${tag(s.projects[i], run.task)} · ${worker(run)}" }, quiet)
+        }
+        let lines = std.text.lines(job.question)
+        let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
+        if !lines.is_empty() { para(mut v, "title", ask_title(lines[0]), title) }
+        // The rows below already show an agent's choices.
+        let offered = choices(run)
+        let shown = !offered.is_empty() && lines.len() == offered.len() + 1
+        if lines.len() > 1 && !shown {
+            // Approving runs exactly this text, so show all of it unformatted.
+            let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
+            v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
+                let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
+                for n in 1..lines.len() { para(mut v, "part$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
+            }
+        }
+        if job.request == ASK_REQUEST {
+            v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, .Reply(run.id, offered[n].clone())) } }
+            if many == 0 { return }
+            if writing {
+                let box = framed(mut v, 8.0)
+                v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
+                    entry(mut v, "text", "Answer ${run_name(run)}…", s.view.why) { move text => .WhyText(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .Reply(run.id, s.view.why.clone()))
+                    button(mut v, "cancel", "", "Cancel", .Quiet, .Why(name.clone()))
+                    button(mut v, "send", "arrow.up", "Answer", .Primary, .Reply(run.id, s.view.why.clone()))
+                }
+                return
+            }
+            v.row("words", ui.Box { align: .Center }) { mut v =>
+                button(mut v, "write", "pencil", if offered.is_empty() { "Write an answer" } else { "Answer in your own words" }, .Secondary, .Why(name.clone()))
+                push(mut v)
+                if !offered.is_empty() { hint(mut v, if offered.len() == 1 { "Press 1 to answer" } else { "Press 1 to ${if offered.len() > 9 { 9 } else { offered.len() }} to answer" }) }
+            }
+            return
+        }
+        v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(run.id, job.request.clone(), true))
+            button(mut v, "Decline", "", "Decline", .Secondary, .Answer(run.id, job.request.clone(), false))
+            button(mut v, "why", "", if writing { "Cancel" } else { "Say why" }, .Quiet, .Why(name.clone()))
+            if job.request == PLAN_REQUEST && run.plan.contains("\"title\"") {
+                push(mut v)
+                button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
+                button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))
+            }
+            if !rule_for(job.question).is_empty() {
+                push(mut v)
+                button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(run.id, job.request.clone()))
+            }
+        }
+        if writing {
+            let box = framed(mut v, 8.0)
+            v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
+                entry(mut v, "text", "Tell the agent what to do instead…", s.view.why) { move text => .WhyText(move text) }
+                v.on_key(.Enter, ui.Mods {}, .Refuse(run.id, job.request.clone()))
+                button(mut v, "send", "", "Decline with this note", .Primary, .Refuse(run.id, job.request.clone()))
+            }
+        } else if many > 0 { hint(mut v, "⌘↩ approves, ⌘⌫ declines${if many > 1 { ", ↑ and ↓ move between questions" } else { "" }}") }
+    }
+}
+
+/// A question's first line without what goes without saying on this computer.
+fn ask_title(line: str) -> str {
+    if !line.starts_with("Start ") && !line.starts_with("Resume ") { return line.clone() }
+    line.replace(" on Local in ", " in ").replace(" in a worktree of ", " in its own copy of ")
+}
+
+/// One of an agent's choices, over the full width because it can be long.
+priv fn answer_row(mut v: ui.View<Msg>, label: str, number: u64, move msg: Msg) {
+    let st = ui.Style { bg: .Some(rgb(v, RAISED)), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) }
+    press(mut v, "choice-$label", label, 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
+        para(mut v, "label", label, face(mut v, 13.0, ui.FACE_MEDIUM, INK))
+        if number > 0 { v.text("key", "$number", face(mut v, 12.0, ui.FACE_MONO, FAINT)) }
+    }
+}
+
 priv fn hint(mut v: ui.View<Msg>, words: str) {
     let quiet = meta(mut v)
     v.text("hint", key_names(words, std.os.macos()), quiet)
@@ -541,7 +572,7 @@ priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
     let run = p.runs[job.index]
     let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0) }
     let lines = std.text.lines(job.question)
-    let title = if lines.is_empty() { "" } else { lines[0].clone() }
+    let title = if lines.is_empty() { "" } else { ask_title(lines[0]) }
     press(mut v, "line${job.project}-${job.index}", title, 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
         icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)

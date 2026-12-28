@@ -228,7 +228,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
         g.live[2].question = "Do this on GitHub in you/web from Local?\n${deeds_text(wanted.github, pinned)}"
         shot(mut g, dir, "github", 1240.0, 760.0)
-        on(mut g, .Why(g.live[2].request.clone()), mut cmds)
+        on(mut g, .Why(ask_id(g, g.live[2])), mut cmds)
         shot(mut g, dir, "decline", 860.0, 560.0)
         let done = Run { id: 90, task: 0, agent: "Codex", status: "Done", node: "Local", publish: true, plan: std.json.encode(wanted), prompt: deeds_text(wanted.github), output: "${PULL_LINE}https://github.com/you/web/pull/42\nCommented: https://github.com/you/web/issues/41#issuecomment-1\nMerged #40." }
         g.projects[0].runs.push(move done)
@@ -245,6 +245,11 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[was.project].runs[at].request = ASK_REQUEST
         g.projects[was.project].runs[at].plan = std.json.encode(asked)
         shot(mut g, dir, "ask", 860.0, 560.0)
+        on(mut g, .Why(ask_id(g, g.live[2])), mut cmds)
+        shot(mut g, dir, "ask-words", 1240.0, 760.0)
+        on(mut g, .Task(3), mut cmds)
+        shot(mut g, dir, "ask-task", 1240.0, 760.0)
+        navigate(mut g, .Inbox)
         g.projects[was.project].runs[at] = before.clone()
         g.live[2] = was.clone()
         g.projects[0].id = 1

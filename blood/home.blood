@@ -18,7 +18,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
                     let lines = std.text.lines(job.question)
-                    event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { lines[0].clone() }, WAITING, "", .AskOpen(ask_id(s, job)))
+                    event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { ask_title(lines[0]) }, WAITING, "", .AskOpen(ask_id(s, job)))
                 }
                 for x in s.pulls {
                     if x.news.is_empty() { continue }

@@ -256,6 +256,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Why(request) => {
             s.view.why = ""
             s.view.why_for = if s.view.why_for == request { "" } else { move request }
+            for job in s.live {
+                if ask_id(s, job) != s.view.why_for { continue }
+                let page = ui.key("window").child("middle").child("project")
+                let cards = if s.view.page == .Inbox { page.child("requests") } else { page.child("task").child("main").child("history") }
+                cmds.focus(cards.child("request${job.project}-${job.index}").child("reason").child("text"))
+            }
         }
         .WhyText(value) => s.view.why = move value
         .BaseText(value) => { s.view.notice = ""; s.view.base_text = move value }

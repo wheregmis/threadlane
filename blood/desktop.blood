@@ -364,7 +364,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let j = run_in(s.projects[n], id) ?? return
             let p = s.projects[n]
             let r = p.runs[j]
-            let _ = reply_to(mut db, p.tasks[r.task].id, r, text)?
+            if reply_to(mut db, p.tasks[r.task].id, r, text)? { s.view.why = ""; s.view.why_for = "" }
         }
         .FollowLink => {
             let (wrong, _) = follow_thread(mut db, s, i, s.projects[i].task_draft, 0)?
