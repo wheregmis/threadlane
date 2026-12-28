@@ -184,14 +184,18 @@ On a Mac, Claude and OpenCode are limited in two more ways:
 
 - **Reading.** Your home folder is closed, except for the project, your Git settings, the
   agent's own files and the folders of tools such as Node, Rust or Python. SSH keys, shell
-  settings, documents and what you did in other Claude sessions stay closed. Files outside
-  your home folder and the Keychain can still be reached. Variables that look like secrets
-  are left out. OpenCode keeps those that end in `_API_KEY`, because it signs in with them.
+  settings, documents and what you did in other Claude sessions stay closed. So do
+  the clipboard, Spotlight, the iOS Simulator and the Keychain, except for Claude's own
+  sign-in. Files outside your home folder can still be read. Variables that look like secrets
+  are left out, except those ending in `_API_KEY` for OpenCode, because it signs in with them.
+  macOS lets programs see each other's variables, so a key in another program's can be found.
 - **The internet.** They reach their AI services, and in tasks also GitHub and the usual package
   registries. For any other site, Inbox asks **Let agents connect to example.com?** Your
-  answer counts for that run, and **Always allow** for the project. Threadlane sees the
-  name of a site and not what is sent there, and programs on this computer stay
-  reachable. A tool that ignores the usual proxy settings has no connection.
+  answer counts for that run, and **Always allow** for the project. Threadlane checks
+  that a connection names the site you allowed, but does not see what is sent there. Programs
+  on this computer stay reachable, and others on your network can reach a server that an agent
+  starts. A tool that ignores the usual proxy settings has no connection. Before macOS 27, Go
+  and newer versions of pip cannot check certificates here, so they cannot download.
 
 npm, Cargo, pip and similar tools get a cache for each project in
 `~/Library/Caches/threadlane-blood`. You can delete it when no agent is running.
