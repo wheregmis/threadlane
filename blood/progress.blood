@@ -5,7 +5,8 @@ const TRAIL: u64 = 12
 // Marks a message that Claude is still writing. No message starts with this character.
 const DRAFT: str = "\u{1}"
 // How much is shown of the last entry, which may still be growing. It shows the end, and with the others it fits in PROGRESS_LIMIT.
-const NEWEST: u64 = 8000
+const NEWEST: u64 = 16000
+const STEP: u64 = 2000
 const PROGRESS_LIMIT: u64 = 32768
 
 /// Add one event of an agent's stream to its trail of messages and steps. A step starts with "› ".
@@ -103,11 +104,18 @@ fn keep_draft(mut kept: std.bytes.Bytes, trail: Vec<str>) {
     kept.push_str("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(trail[trail.len() - 1].replace(DRAFT, ""))}}]}}\n")
 }
 
+/// The end of a long entry. Its start is cut by a whole STEP at a time, so the text does not slide away under a reader with every word.
+priv fn recent(entry: str) -> str {
+    if entry.len() <= NEWEST { return entry.clone() }
+    let cut = ((entry.len() - NEWEST - 1) / STEP + 1) * STEP
+    "…${entry[entry.floor_char_boundary(cut)..entry.len()]}"
+}
+
 fn trail_text(trail: Vec<str>) -> str {
     let rows: Vec<str> = []
     for n in 0..trail.len() {
         let entry = trail[n].replace(DRAFT, "")
-        rows.push(if n + 1 < trail.len() { short_label(entry, 1200) } else if entry.len() > NEWEST { "…${entry[entry.floor_char_boundary(entry.len() - NEWEST)..entry.len()]}" } else { entry })
+        rows.push(if n + 1 < trail.len() { short_label(entry, 1200) } else { recent(entry) })
     }
     std.text.join(rows, "\n")
 }
@@ -152,4 +160,6 @@ test "a message that Claude is writing grows, and the whole one takes its place"
     unpack(mut r, 1)
     assert r.output == "One two three\nNext"
     assert trail_text(["é".repeat(NEWEST)].to_vec()).len() < NEWEST + 8
+    let long = "a".repeat(NEWEST + 1)
+    assert recent("${long}b") == "${recent(long)}b" && recent(long).len() > NEWEST - STEP
 }

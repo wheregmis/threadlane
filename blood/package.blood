@@ -9,6 +9,10 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["setenv"], linux: Link { c_sources: ["confine.c"] } }
+    ffi: Ffi {
+        symbols: ["setenv", "threadlane_notices_start", "threadlane_notices_next", "threadlane_notices_remove", "threadlane_notices_show"]
+        linux: Link { c_sources: ["confine.c", "notify_linux.c"] }
+        macos: Link { c_sources: ["notify.m"], c_flags: ["-fobjc-arc"], frameworks: ["Foundation", "UserNotifications"] }
+    }
     toolchain: "0.0.25"
 }

@@ -115,10 +115,20 @@ The app shows a notification when an agent has a question, when GitHub has news
 about a pull request and when a run fails. A question gets one reminder after 10
 minutes, and its notification goes away once you answer it anywhere. Click a
 notification to open the Inbox or the failed task. The Dock icon counts what
-waits for you. In **Settings** you can set quiet hours, during which notifications wait,
+waits for you.
+
+On a Mac you can answer in the notification: **Approve once** and **Decline**, the choices an
+agent offers, or your own words. These buttons appear only when the whole question fits in the
+notification. Otherwise its button opens the question in the app. An answer counts only for the
+question that was shown, and a locked Mac asks you to unlock it first.
+
+While the window is closed, the hub shows the notifications of each space on this computer,
+and pressing one opens the app. A board linked from another computer shows none then. macOS asks
+for permission the first time the window has something to show, and the hub never asks.
+
+In **Settings** you can set quiet hours, during which notifications wait,
 and have finished work and GitHub news shown together every 30 minutes or every hour. More
-than three at once become one. macOS shows none of these while Threadlane is in front, and there
-are none while it is closed. It also refuses them for an app in a temporary
+than three at once become one. macOS shows none of these while Threadlane is in front. It also refuses them for an app in a temporary
 folder or started with `make run`; the Dock count still works there.
 
 ## Choose a model
