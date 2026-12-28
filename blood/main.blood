@@ -129,7 +129,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             v.describe_heading()
             v.text("path", short_label(s.workspace, 80), quiet)
         }
-        button(mut v, "New task", "plus", "New task", .Primary, .NewTask)
+        button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>
         v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
@@ -139,7 +139,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
                     v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED })
                         v.text("label", PAGES[i], ink)
-                        let line = v.style(ui.Style { bg: .Some(if here { rgb(INK) } else { ui.Color.clear() }), radius: 1.0 })
+                        let line = v.style(ui.Style { bg: .Some(if here { rgb(BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
                         v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
                     }
                 }
