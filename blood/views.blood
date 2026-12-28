@@ -98,8 +98,8 @@ fn board(s: State, mut v: ui.View<Msg>) {
     let later: Vec<u64> = []
     for k in 0..p.tasks.len() { if away(p, k) == 0 { open.push(k) } else if away(p, k) == LATER { later.push(k) } else if away(p, k) == ARCHIVED { old.push(k) } }
     if open.is_empty() && old.is_empty() && later.is_empty() {
-        nothing(mut v, "checklist", "No tasks yet", "Describe a piece of work. An agent does it on its own branch, and you review the result.") { mut v =>
-            button(mut v, "create", "plus", "Create first task", .Accent, .NewTask)
+        nothing(mut v, "checklist", "No tasks yet", if p.gone_as > 0 { "Restore the project to add one." } else { "Describe a piece of work. An agent does it on its own branch, and you review the result." }) { mut v =>
+            if p.gone_as == 0 { button(mut v, "create", "plus", "Create first task", .Accent, .NewTask) }
         }
         return
     }

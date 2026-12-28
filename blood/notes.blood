@@ -295,7 +295,7 @@ priv fn note_card(s: State, n: Note, mut v: ui.View<Msg>) {
                 let quiet = meta(mut v)
                 let plain = muted(mut v)
                 if !n.name.is_empty() { v.text("name", n.name, ink) }
-                if n.name.is_empty() { para(mut v, "text", n.text, ink) } else if !open { para(mut v, "text", headline(n.text, 160), plain) }
+                if n.name.is_empty() { para(mut v, "text", n.text, ink) } else if !open { para(mut v, "text", plain_line(n.text), plain) }
                 v.text("source", "${if n.offered { "Offered after tidying the notes" } else { note_source(n) }}${if n.project == 0 { ", for every project" } else { "" }}", quiet)
             }
             if link { button(mut v, "visit", "", "Open", .Secondary, .Link(n.text.clone())) }
@@ -311,7 +311,7 @@ priv fn note_card(s: State, n: Note, mut v: ui.View<Msg>) {
                 let old = s.note_past[i]
                 v.row("old$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     let quiet = meta(mut v)
-                    v.text_box("when", "Until ${old.when}, from ${if old.task == 0 { "you" } else { "T-${old.task}" }}: ${headline(old.text, 100)}", .Fill, .Hug, quiet)
+                    v.text_box("when", "Until ${old.when}, from ${if old.task == 0 { "you" } else { "T-${old.task}" }}: ${plain_line(old.text)}", .Fill, .Hug, quiet)
                     if !n.removed { button(mut v, "back", "", "Use this version", .Quiet, .RevertPage(n.id, old.id)) }
                 }
             }
