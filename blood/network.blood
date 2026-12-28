@@ -1,0 +1,222 @@
+namespace threadlane
+
+// On a Mac, Claude and OpenCode and all they start reach the internet only through this proxy, because the sandbox
+// closes every other way out. It lets through the hosts below and asks the person about any other one.
+// It sees names and not what is sent, so an agent can still put data into a service that is on the list.
+// shortcut: programs on this computer stay reachable, so a proxy of the person's own would be a way around this.
+const AI_HOSTS: [str; 5] = ["anthropic.com", "claude.ai", "claude.com", "opencode.ai", "models.dev"]
+// OpenCode works with the person's own accounts at these.
+const MODEL_HOSTS: [str; 14] = ["api.openai.com", "auth.openai.com", "chatgpt.com", "openrouter.ai", "generativelanguage.googleapis.com", "oauth2.googleapis.com", "api.githubcopilot.com",
+    "api.x.ai", "api.groq.com", "api.deepseek.com", "api.mistral.ai", "api.moonshot.ai", "api.z.ai", "ollama.com"]
+// Where package managers and Git get what a project builds on.
+const PACKAGE_HOSTS: [str; 33] = ["registry.npmjs.org", "registry.yarnpkg.com", "repo.yarnpkg.com", "jsr.io", "npm.jsr.io", "nodejs.org", "bun.sh", "deno.land", "esm.sh"
+    "crates.io", "index.crates.io", "static.crates.io", "static.rust-lang.org", "pypi.org", "files.pythonhosted.org", "proxy.golang.org", "sum.golang.org", "go.dev"
+    "rubygems.org", "index.rubygems.org", "repo.maven.apache.org", "repo1.maven.org", "plugins.gradle.org", "services.gradle.org", "packagist.org", "repo.packagist.org", "pub.dev", "api.nuget.org", "hex.pm"
+    "github.com", "codeload.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com"]
+// Usage reports of the agents themselves. They work without, and a question about it would only confuse.
+const REPORT_HOSTS: [str; 4] = ["datadoghq.com", "sentry.io", "statsig.com", "posthog.com"]
+const HOSTS_ASKED: u64 = 20
+// How many connections are open at once. Another one waits.
+const CONNECTIONS: u64 = 64
+
+// What every question about a connection starts with. The first line is also its rule.
+const NET_ASK: str = "Let agents connect to "
+
+/// Which hosts were asked about in this run: 0 while the question is open, 1 allowed, 2 refused.
+priv struct Door { asked: Vec<(str, u8)> = [] }
+
+priv fn listed(hosts: [str], host: str) -> bool {
+    for h in hosts { if h == host { return true } }
+    false
+}
+
+/// A host itself or anything below it.
+priv fn within(hosts: [str], host: str) -> bool {
+    for h in hosts { if h == host || host.ends_with(".$h") { return true } }
+    false
+}
+
+/// 1 to let it through, 2 to refuse it, and 0 to ask.
+fn known_host(agent: u64, commands: bool, host: str, port: u64) -> u8 {
+    // Such a service also has names like browser-intake-us5-datadoghq.com.
+    for h in REPORT_HOSTS { if host == h || host.ends_with(".$h") || host.ends_with("-$h") { return 2 } }
+    if port != 443 && port != 80 { return 0 }
+    if within(AI_HOSTS, host) || (agent == 2 && listed(MODEL_HOSTS, host)) || (commands && listed(PACKAGE_HOSTS, host)) { return 1 }
+    0
+}
+
+/// `host:port` in lower case, if both can be used.
+fn host_port(text: str, usual: u64) -> Option<(str, u64)> {
+    let colon = text.rfind(":") ?? text.len()
+    let host = text[0..colon].lower()
+    let port = if colon == text.len() { usual } else { std.text.parse_u64(text[colon + 1..text.len()]) ?? 0 }
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    // shortcut: no IPv6 addresses. A program that uses one directly gets a refusal.
+    if host.is_empty() || host.len() > 253 || port == 0 || port > 65535 { return .None }
+    for i in 0..host.len() { let b = host.byte(i); if !(b >= 48 && b <= 57 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95) { return .None } }
+    .Some((host, port))
+}
+
+fn net_question(who: str, host: str, port: u64) -> str {
+    "$NET_ASK${if port == 443 || port == 80 { host.clone() } else { "$host:$port" }}?\n$who, or a command it runs, wants to send and receive data there. Your answer counts for the rest of this run."
+}
+
+/// Whether the person lets this run reach a host. The first connection asks, and others to the same host wait for that answer.
+priv fn may_reach(door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, host: str, port: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let known = known_host(agent, commands, host, port)
+    if known != 0 { return known == 1 }
+    let key = "$host:$port"
+    // 3 is for the one that has to ask.
+    let first = door.with { mut d =>
+        for a in d.asked { if a.0 == key { return a.1 } }
+        if d.asked.len() >= HOSTS_ASKED { return 2u8 }
+        d.asked.push((key.clone(), 0u8))
+        3u8
+    }
+    if first == 1 || first == 2 { return first == 1 }
+    if first == 3 {
+        let said = ask(dir, net_question(AGENTS[agent], host, port), 7200) == "allow"
+        door.with { mut d => for a in mut d.asked { if a.0 == key { a.1 = if said { 1u8 } else { 2u8 } } } }
+        return said
+    }
+    for _ in 0..1200u64 {
+        if std.sys.Fs.exists("$dir/over") ?? true { return false }
+        let now = door.with { mut d => for a in d.asked { if a.0 == key { return a.1 } }; 2u8 }
+        if now != 0 { return now == 1 }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    false
+}
+
+/// Pass on everything until the sender is done.
+priv fn pump(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let got = std.sys.Net.recv(from, mut buf) ?? 0
+        if got == 0 { break }
+        std.sys.Net.send(to, buf.view_of()) ?? { break }
+    }
+    std.sys.Net.shutdown_write(to) ?? {}
+}
+
+priv fn refuse(fd: std.os.Fd, status: str, why: str) needs { std.sys.Net } {
+    let text = "$why\n"
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text").view_of()) ?? {}
+}
+
+/// Where a request to the proxy goes, and what to send there first. A plain HTTP request is sent on as if the program had connected itself.
+fn proxied(head: str) -> Option<(str, u64, str)> {
+    let end = head.find("\r\n") ?? return .None
+    let words = std.text.split(head[0..end].clone(), " ")
+    if words.len() != 3 { return .None }
+    if words[0] == "CONNECT" {
+        let .Some(at) = host_port(words[1], 443) else { return .None }
+        return .Some((at.0.clone(), at.1, ""))
+    }
+    if !words[1].starts_with("http://") { return .None }
+    let rest = words[1][7..words[1].len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let .Some(at) = host_port(rest[0..slash].clone(), 80) else { return .None }
+    let first = "${words[0]} ${if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() }} HTTP/1.1\r\nConnection: close"
+    for line in std.text.split(head[end + 2..head.len()].clone(), "\r\n") {
+        let name = line.lower()
+        // One connection serves one request, because the next one could name another host.
+        if !name.starts_with("connection:") && !name.starts_with("proxy-") { first = "$first\r\n$line" }
+    }
+    .Some((at.0.clone(), at.1, first))
+}
+
+priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    let end = 0u64
+    while end == 0 {
+        if (std.sys.Net.recv(fd, mut got) ?? 0) == 0 || got.len() > 65536 { return }
+        for i in 3..got.len() { if end == 0 && got.byte(i) == 10 && got.byte(i - 1) == 13 && got.byte(i - 2) == 10 && got.byte(i - 3) == 13 { end = i - 3 } }
+    }
+    let head = std.bytes.to_str(got.view_of()[0..end + 4]) ?? { refuse(fd, "400 Bad Request", "Threadlane cannot read this request."); return }
+    let .Some(way) = proxied(head) else { refuse(fd, "403 Forbidden", "Threadlane passes on only connections to named hosts."); return }
+    if !may_reach(door, dir, agent, commands, way.0, way.1) { refuse(fd, "403 Forbidden", "Threadlane does not let this run connect to ${way.0}. Work without it, or tell the person why you need it."); return }
+    let found = std.sys.Dns.resolve(way.0) ?? []
+    for text in found {
+        let ip = std.sys.IpAddr.parse(text) ?? continue
+        let up = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, way.1.to_u16()), .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
+        defer std.sys.Net.close_quiet(move up)
+        if way.2.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n").view_of()) ?? { return } }
+        else { std.sys.Net.send(up, std.bytes.of_str(way.2).view_of()) ?? { return } }
+        if got.len() > end + 4 { std.sys.Net.send(up, got.view_of()[end + 4..got.len()]) ?? { return } }
+        scope {
+            let back = fork { pump(up, fd) }
+            pump(fd, up)
+            std.tasks.Task.join_ok(move back)
+        }
+        return
+    }
+    refuse(fd, "502 Bad Gateway", "Threadlane cannot reach ${way.0}.")
+}
+
+/// Run an agent with this proxy as its only way to the internet.
+fn supervise_online(cmd: std.sys.Command, dir: str, agent: u64, place: str, root: str, commands: bool, limit: u64) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let over = std.sync.Atomic.new(false)
+    let door = std.sync.Mutex.new(Door {})
+    defer { let _ = std.sync.Mutex.into_inner(move door) }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return Reply { status: "Launch failed", output: "Cannot open the connection that this agent's network goes through." }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let ready = guarded(cmd, agent, dir, place, root, port.to_u64())
+    std.sys.in_dir(mut ready, place)
+    scope {
+        let doors: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..CONNECTIONS {
+            doors.push(fork {
+                while !over.load(.Acquire) {
+                    let fd = std.sys.Net.accept(listener) ?? { std.sys.Clock.sleep(std.time.millis(50)); continue }
+                    serve_one(fd, door, dir, agent, commands)
+                    std.sys.Net.close_quiet(move fd)
+                }
+            })
+        }
+        let reply = supervise(ready, dir, agent, limit)
+        // Ends the questions about connections, which nobody waits for any more.
+        let _ = save_projects("$dir/over", "")
+        over.store(true, .Release)
+        std.tasks.scope_token().cancel()
+        for one in move doors { std.tasks.Task.join_ok(move one) }
+        reply
+    }
+}
+
+test "a run reaches known hosts, and others only through a question" {
+    assert known_host(1, true, "registry.npmjs.org", 443) == 1 && known_host(1, false, "registry.npmjs.org", 443) == 0 && known_host(1, false, "api.anthropic.com", 443) == 1
+    assert known_host(1, false, "api.openai.com", 443) == 0 && known_host(2, false, "api.openai.com", 443) == 1 && known_host(1, true, "intake.datadoghq.com", 443) == 2 && known_host(1, true, "browser-intake-us5-datadoghq.com", 443) == 2
+    for host in ["evil.com", "notanthropic.com", "anthropic.com.evil.com", "gist.github.com"] { assert known_host(1, true, host, 443) == 0 }
+    assert known_host(1, true, "github.com", 22) == 0
+    assert host_port("Example.COM.:8443", 443) is .Some(a) && a.0 == "example.com" && a.1 == 8443
+    for bad in ["", ":443", "a b:1", "x:0", "x:70000", "[::1]:443", "x@y:443"] { assert host_port(bad, 443) is .None }
+    assert proxied("CONNECT a.com:443 HTTP/1.1\r\nHost: b.com\r\n\r\n") is .Some(way) && way.0 == "a.com" && way.2.is_empty()
+    assert proxied("GET http://a.com/x?y HTTP/1.1\r\nHost: a.com\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n") is .Some(got) && got.1 == 80 && got.2 == "GET /x?y HTTP/1.1\r\nConnection: close\r\nHost: a.com\r\n\r\n"
+    assert proxied("GET / HTTP/1.1\r\n\r\n") is .None
+    let q = net_question("Claude", "a.com", 443)
+    assert rule_for(q) == "${NET_ASK}a.com?" && rule_label(rule_for(q)) == "a.com" && rule_for(net_question("Codex", "a.com", 443)) == rule_for(q)
+    // Trust in a project's tools does not cover new places on the internet.
+    assert !granted(State {}, Project { id: 1, mode: 2 }, "", q) && granted(State { rules: [Grant { project: 1, text: rule_for(q) }] }, Project { id: 1 }, "", q)
+}
+
+test "on a Mac an agent reads its copy and tools, and has no way out but the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.sys.Fs.exists(SANDBOX) ?? false) { return }
+        let home = std.os.env("HOME") ?? return
+        let root = "$home/.threadlane-guard-test-net-${std.sys.Process.pid()}"
+        for path in ["pool/job", "pool/other", "tree"] { std.sys.Fs.make_dir_all("$root/$path")? }
+        defer { let _ = execute(std.sys.argv_command(["/bin/rm", "-r", root.clone()])) }
+        assert save_projects("$root/pool/other/ticket", "PRIVATE") && save_projects("$root/note", "PRIVATE") && save_projects("$root/tree/file", "MINE")
+        // The host with a refusal of its own needs no question, and no internet either.
+        let script = "cat file; cat ../note ../pool/other/ticket; ls ..; ls $$HOME/Documents; git --version
+curl -sS -m 5 http://x.datadoghq.com/; curl -sS -m 5 --noproxy '*' http://1.1.1.1/ && echo OUT; /usr/bin/python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80); print(\"LOOKED UP\")'
+echo \"$$CARGO_HOME\"; mkdir -p \"$$CARGO_HOME\" && echo CACHED"
+        let done = supervise_online(std.sys.argv_command(["/bin/sh", "-c", script]), "$root/pool/job", 1, "$root/tree", "$root/tree", true, 60000000000)
+        let out = done.output
+        assert out.contains("MINE") && out.contains("git version") && out.contains("does not let this run connect to x.datadoghq.com") && out.contains("CACHED")
+        assert !out.contains("PRIVATE") && !out.contains("OUT") && !out.contains("LOOKED UP")
+    }
+}

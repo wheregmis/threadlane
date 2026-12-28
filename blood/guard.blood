@@ -9,16 +9,98 @@ const SANDBOX: str = "/usr/bin/sandbox-exec"
 // The later rule wins. The first lines stop launchd, Terminal, tmux or OpenCode's background service from being
 // asked to run something outside. A copy's .git decides which hooks run when Threadlane commits, so it is closed.
 // Claude's hook writes its questions in the job folder, and only the hub writes the answers.
+// The home folder is closed for reading, except for what is listed in guarded(). The only way to the internet is the
+// proxy in network.blood, and names are looked up there too, because a lookup can carry data out as well.
+// shortcut: the Keychain stays reachable, because Claude gets its sign-in there. macOS asks before it gives out most other items.
 const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleevent-send)(deny lsopen)(deny file-write*)
-(deny network-outbound (remote unix-socket))
-(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (remote unix-socket (subpath (param \"PLACE\"))))
+(deny network-outbound)
+(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket (subpath (param \"PLACE\"))))
+(deny file-read-data (subpath (param \"HOME\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (subpath (param \"POOL\")))
+(allow file-read-data (literal (param \"HOME\"))OPEN)
+(deny file-read-dataSHUT)
+(allow file-read-data (subpath (param \"PLACE\")) (subpath (param \"TOP\")) (subpath (param \"SHARED\")) (subpath (param \"JOB\")) (subpath (param \"TMP\")) (subpath (param \"NOTES\")) (subpath (param \"CACHE\"))
+ (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")) (literal (param \"APP\")))
 (deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
-(allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\"))
+(allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\")) (subpath (param \"CACHE\"))
  (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")))
 (deny file-write* (subpath (param \"GIT\")) (subpath (param \"SHARED\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
  (require-all (subpath (param \"POOL\")) (require-not (subpath (param \"PLACE\")))))
 (allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
 (deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
+
+// What agents may read in the home folder, besides their copy: tools, and the settings those need.
+const TOOL_PLACES: [str; 63] = ["Library/Application Support/mbx", ".gitconfig", ".gitignore", ".gitignore_global", ".gitattributes", ".config/git", ".agents", ".local/bin", ".local/lib", ".local/share/mise", ".local/share/uv", ".local/share/fnm", ".local/share/pnpm", ".local/share/rtx", ".config/mise"
+    ".rustup", ".cargo", ".nvm", ".bun", ".deno", ".volta", ".npm-global", ".pyenv", ".rbenv", ".rvm", ".asdf", ".sdkman", ".jenv", ".goenv", "go", ".gem", ".bundle", ".m2", ".gradle", ".ivy2", ".sbt", ".pub-cache", ".flutter", ".dart-tool", ".swiftpm", ".cocoapods"
+    ".blood", ".foundry", ".ghcup", ".cabal", ".stack", ".opam", ".juliaup", ".julia", ".elan", ".dotnet", ".nuget", ".conda", "miniconda3", "anaconda3", "miniforge3", ".opencode", "Library/pnpm", "Library/Python", "Library/Developer", "Library/Android", "Library/Fonts", "Library/Caches/ms-playwright"]
+// Passwords and tokens inside those.
+const SECRET_PLACES: [str; 17] = [".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials", ".bundle/config", ".m2/settings.xml", ".m2/settings-security.xml", ".gradle/gradle.properties", ".gradle/init.gradle", ".ivy2/.credentials", ".sbt/.credentials", ".nuget/NuGet", ".config/git/credentials", ".pub-cache/credentials.json"
+    ".foundry/keystores", ".cabal/config", ".stack/upload", "Library/Developer/Xcode/UserData"]
+// Of Claude's own folder: what the person did elsewhere.
+const CLAUDE_PRIVATE: [str; 6] = ["projects", "history.jsonl", "file-history", "uploads", "paste-cache", "todos"]
+// Tools that keep a cache in the home folder get one for the project instead.
+const CACHES: [(str, str); 17] = [("MBX_CACHE_DIR", "mbx"), ("npm_config_cache", "npm"), ("YARN_CACHE_FOLDER", "yarn"), ("YARN_GLOBAL_FOLDER", "yarn-berry"), ("npm_config_store_dir", "pnpm"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("DENO_DIR", "deno"), ("CARGO_HOME", "cargo"), ("PIP_CACHE_DIR", "pip"), ("UV_CACHE_DIR", "uv"), ("POETRY_CACHE_DIR", "poetry")
+    ("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GRADLE_USER_HOME", "gradle"), ("COMPOSER_CACHE_DIR", "composer"), ("PUB_CACHE", "pub"), ("NUGET_PACKAGES", "nuget")]
+
+/// Folders of tools on PATH in the home folder. A tool deeper inside comes with the folder around its `bin`, if it keeps parts there.
+fn tool_folders(path: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for dir in path.split(":") {
+        if !dir.starts_with("$home/") || dir.len() < home.len() + 2 { continue }
+        let inside = dir[home.len() + 1..if dir.ends_with("/") { dir.len() - 1 } else { dir.len() }].clone()
+        let parts = std.text.split(inside, "/")
+        if inside.is_empty() || parts.contains("..") || parts.contains(".") { continue }
+        // The folder around ~/.x/bin can hold sign-ins, and the one around ~/bin is the home folder.
+        let around = if parts.len() > 2 && parts[parts.len() - 1] == "bin" { std.path.parent("$home/$inside") ?? "" } else { "" }
+        let whole = !around.is_empty() && ((std.sys.Fs.exists("$around/lib") ?? false) || (std.sys.Fs.exists("$around/packages") ?? false))
+        let kept = if whole { move around } else { "$home/$inside" }
+        if !found.contains(kept) { found.push(kept) }
+    }
+    move found
+}
+
+/// Whether a variable of the worker looks like a secret that an agent has no use for.
+fn secret_name(name: str, agent: u64) -> bool {
+    let n = name.upper()
+    if n.starts_with("ANTHROPIC_") || n.starts_with("CLAUDE_") { return false }
+    // OpenCode signs in to its models with keys from here.
+    if agent == 2 && (n.ends_with("_API_KEY") || n.starts_with("AWS_") || n.starts_with("OPENCODE_") || n == "GITHUB_TOKEN") { return false }
+    for part in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"] { if n.contains(part) { return true } }
+    n.ends_with("_KEY") || n.ends_with("_PAT") || n == "DATABASE_URL"
+}
+
+/// Arguments for `env`: which variables go, and what tools need to use the proxy and the cache.
+priv fn agent_env(agent: u64, port: u64, cache: str) -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = ["/usr/bin/env"]
+    for raw in std.os.environ_bytes() {
+        let pair = std.text.from_utf8_lossy(raw.view_of())
+        let name = pair[0..pair.find("=") ?? pair.len()].clone()
+        if secret_name(name, agent) { args.push("-u"); args.push(name) }
+    }
+    if port > 0 {
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] { args.push("$name=http://127.0.0.1:$port") }
+        for name in ["NO_PROXY", "no_proxy"] { args.push("$name=localhost,127.0.0.1,::1") }
+        args.push("NODE_USE_ENV_PROXY=1")
+    }
+    for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
+    // The person's own file can hold a token, so it is closed.
+    args.push("npm_config_userconfig=$cache/npmrc")
+    if agent == 1 { args.push("XDG_CACHE_HOME=$cache/other") }
+    move args
+}
+
+test "an agent gets the tools on PATH, and no secrets" {
+    provide { std.sys.Host } {
+        let me = std.test.TempDir.new()?
+        defer me.close_quiet()
+        let h = me.path()
+        std.sys.Fs.make_dir_all("$h/.nvm/node/v24/lib")?
+        let found = tool_folders("/usr/bin:$h/bin:$h/.docker/bin:$h/.nvm/node/v24/bin:$h/.editor/x/bin:$h/../you/a/b/bin:$h/", h)
+        assert found == ["$h/bin", "$h/.docker/bin", "$h/.nvm/node/v24", "$h/.editor/x/bin"]
+    }
+    for bad in ["NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "db_password", "STRIPE_KEY", "OPENAI_API_KEY"] { assert secret_name(bad, 1) }
+    for fine in ["PATH", "ANTHROPIC_API_KEY", "KEYBOARD", "HOME"] { assert !secret_name(fine, 1) }
+    assert !secret_name("OPENAI_API_KEY", 2) && secret_name("NPM_TOKEN", 2)
+}
 
 const BWRAP: str = "/usr/bin/bwrap"
 
@@ -80,7 +162,7 @@ fn claude_folder(path: str) -> str {
     out.to_str() ?? "-"
 }
 
-fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let home = std.os.env("HOME") ?? "/"
     let job = real_path(dir)
@@ -104,15 +186,40 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str) -> s
         let closed: Vec<str> = ["$place/.git", if shared.status == "Done" { shared.output.trim() } else { "$place/.git" }, "${stores[0]}/memory", base_dir(), links_dir(), (std.path.parent(job) ?? job).clone()]
         return confined(cmd, job, if wide { "" } else { place.clone() }, stores, closed, "$state/opencode", "$config/opencode/service.json")
     }
+    // A project in a part of a repository may read the rest of it.
+    let top = git(cwd, ["rev-parse", "--show-toplevel"])
+    let whole = if wide || top.status != "Done" || "${real_path(home)}/".starts_with("${top.output}/") { place.clone() } else { top.output.clone() }
+    let cache = "$home/Library/Caches/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(if shared.status == "Done" { shared.output.clone() } else { place.clone() }).view_of(), 0)}"
+    std.sys.Fs.make_dir_all(cache) ?? {}
+    let open: Vec<str> = tool_folders(std.os.env("PATH") ?? "", home)
+    for path in TOOL_PLACES { open.push("$home/$path") }
+    let shut: Vec<str> = []
+    for path in SECRET_PLACES { shut.push("$home/$path") }
+    if agent == 1 {
+        let own = std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+        for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude", "$home/Library/Keychains", "$home/Library/Preferences/com.apple.security.plist"] { open.push(path.clone()) }
+        for path in CLAUDE_PRIVATE { shut.push("$own/$path") }
+    } else { for path in ["$config/opencode", "$state/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode"] { open.push(path.clone()) } }
     let safe = std.sys.argv_command([SANDBOX.clone()])
-    let params: Vec<(str, str)> = [("BOARD", base_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
+    let lists = ["", ""]
+    for (n, paths) in [(0u64, open), (1u64, shut)] {
+        for i in 0..paths.len() {
+            if n == 0 && !(std.sys.Fs.exists(paths[i]) ?? false) { continue }
+            std.sys.arg(mut safe, "-D")
+            std.sys.arg(mut safe, "L$n-$i=${std.path.resolve(paths[i]) ?? paths[i].clone()}")
+            lists[n] = "${lists[n]} (subpath (param \"L$n-$i\"))"
+        }
+    }
+    let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", base_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
         ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == "Done" { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
         std.sys.arg(mut safe, "-D")
         std.sys.arg(mut safe, "${p.0}=${real_path(p.1)}")
     }
-    for a in ["-p", PROFILE.clone(), cmd.program.clone()] { std.sys.arg(mut safe, a) }
+    for a in ["-p", PROFILE.replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})")] { std.sys.arg(mut safe, a) }
+    for a in agent_env(agent, port, cache) { std.sys.arg(mut safe, a) }
+    std.sys.arg(mut safe, cmd.program)
     for a in cmd.args { std.sys.arg(mut safe, a) }
     move safe
 }

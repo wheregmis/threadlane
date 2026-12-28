@@ -26,20 +26,23 @@ fn tool_question(tool: str, input: std.json.Cursor, raw: str) -> str {
 fn rule_for(question: str) -> str {
     if question.starts_with("${TOOL_ASK}run a command\n") { return question.clone() }
     for tool in ["Read", "Grep", "Glob"] { if question.starts_with("${TOOL_ASK}use $tool\n") { return "${TOOL_ASK}use $tool" } }
+    // One host, whichever agent or command asked for it.
+    if question.starts_with(NET_ASK) { return question[0..question.find("\n") ?? question.len()].clone() }
     ""
 }
 
 /// The rule in words, for its button and the list.
 fn rule_label(text: str) -> str {
+    if text.starts_with(NET_ASK) { return text[NET_ASK.len()..text.len() - 1].clone() }
     let at = text.find("\n") ?? return "${text.replace("${TOOL_ASK}use ", "")} on any file"
     text[at + 1..text.len()].clone()
 }
 
 /// Whether the project's mode or one of its rules already answers this question.
 fn granted(s: State, p: Project, role: str, question: str) -> bool {
-    if !question.starts_with(TOOL_ASK) { return false }
+    if !question.starts_with(TOOL_ASK) && !question.starts_with(NET_ASK) { return false }
     // Claude starts without connectors. If one appears anyway, it reaches other accounts, so it always asks.
-    if mode_for(s.team, p, role) == 2 { return !question.starts_with("${TOOL_ASK}use mcp__") }
+    if mode_for(s.team, p, role) == 2 && question.starts_with(TOOL_ASK) { return !question.starts_with("${TOOL_ASK}use mcp__") }
     let text = rule_for(question)
     for r in s.rules { if r.project == p.id && !text.is_empty() && r.text == text { return true } }
     false
