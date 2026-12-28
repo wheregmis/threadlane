@@ -183,7 +183,7 @@ fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.s
 fn enqueue(mut db: bsqlite.Database, task: u64, r: Run) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     // The person's own default. A session goes on with the model it has.
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
-    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, rev) SELECT ?, ?, 'Queued', ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, rev) SELECT ?, ?, '$QUEUED', ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
         [num(task), txt(r.agent), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), num(task)])?
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
@@ -200,7 +200,7 @@ fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str 
             [txt(if ok && note == "later" { "later" } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
         if made == 1 {
             let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ? WHERE id = ?",
-                [txt(if ok { "Approved" } else { "Declining" }), num(run)])?
+                [txt(if ok { APPROVED } else { DECLINING }), num(run)])?
         }
         made == 1
     }?
@@ -217,12 +217,12 @@ fn unread(r: Run) -> bool {
     r.job.is_empty() || (r.request != ASK_REQUEST && r.request != PLAN_REQUEST && (r.question.starts_with("Start ") || r.question.starts_with("Resume session ")))
 }
 
-fn taken_back(r: Run) -> bool { (r.status == "Cancelled" && r.output == TAKEN) || (r.status == "Declined" && r.output == "$REFUSED$TAKEN") }
+fn taken_back(r: Run) -> bool { (r.status == CANCELLED && r.output == TAKEN) || (r.status == DECLINED && r.output == "$REFUSED$TAKEN") }
 
 /// Take a message back before an agent reads it. False when that is too late.
 fn take_back(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !unread(r) { return false }
-    if run_sql(mut db, "UPDATE runs SET status = 'Cancelled', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
+    if run_sql(mut db, "UPDATE runs SET status = '$CANCELLED', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
     // A worker already asks whether to start it.
     answer(mut db, r.id, r.request, false, TAKEN)?
 }
@@ -234,7 +234,7 @@ fn stop_run(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fai
 }
 
 fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "UPDATE runs SET status = CASE WHEN status = 'Done' OR (auto = 1 AND due > 0) THEN 'Done' ELSE 'Cancelled' END, waiting = '', request = '', question = '', plan = CASE publish WHEN 1 THEN plan ELSE '' END, live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
+    run_sql(mut db, "UPDATE runs SET status = CASE WHEN status = '$DONE' OR (auto = 1 AND due > 0) THEN '$DONE' ELSE '$CANCELLED' END, waiting = '', request = '', question = '', plan = CASE publish WHEN 1 THEN plan ELSE '' END, live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
 }
 
 /// Register the machines named by the environment, so a hub that is already running learns of them.
@@ -268,7 +268,7 @@ fn import_board(mut db: bsqlite.Database, path: str, cwd: str) needs { std.sys.F
             for r in p.runs {
                 if r.task >= ids.len() { continue }
                 let live = !r.job.is_empty()
-                let status = if !live && r.status == "Running" { "Disconnected" } else { r.status.clone() }
+                let status = if !live && r.status == RUNNING { "Disconnected" } else { r.status.clone() }
                 let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, 0",
                     [num(ids[r.task]), txt(r.agent), txt(status), txt(r.node), txt(r.session), txt(r.job), txt(r.prompt), txt(r.tree), txt(r.changes), num(if r.publish { 1 } else { 0 }), txt(r.output), num(if live { 1 } else { 0 })])?
             }

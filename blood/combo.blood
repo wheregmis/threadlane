@@ -198,7 +198,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
     provide { ui.WindowHost } {
         let many: Vec<Model> = []
         for n in 0..30u64 { many.push(Model { id: "model-$n", efforts: ["low", "high"] }) }
-        let s = State { page: 6, catalog: [move many] }
+        let s = State { page: .Team, catalog: [move many] }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
@@ -227,7 +227,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
                 press_on(mut s, mut scene, mut sh, .Down { x: 110.0, y: 96.0 })
                 press_on(mut s, mut scene, mut sh, .Up { x: 110.0, y: 96.0 })
             } else { press_on(mut s, mut scene, mut sh, .Key { key: .Escape }) }
-            assert s.menu.kind == 0 && s.page == 6
+            assert s.menu.kind == 0 && s.page == .Team
         }
         press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
         let cmds = ui.Cmds.new<Msg>()
@@ -251,7 +251,7 @@ priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: 
 
 test "keys open the palette, run its rows and answer only the question on screen" {
     provide { ui.WindowHost } {
-        let s = State { page: 2 }
+        let s = State { page: .Tasks }
         s.projects = [Project { id: 1, directory: "/code/web", tasks: ["Fix export"], ids: [1] }, Project { id: 2, directory: "/code/api", tasks: ["Add login", "Add logout"], ids: [2, 3] }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
@@ -298,7 +298,7 @@ test "keys open the palette, run its rows and answer only the question on screen
 
 test "every card of the graph can be clicked" {
     provide { ui.WindowHost } {
-        let s = State { page: 2, layout: 2 }
+        let s = State { page: .Tasks, layout: 2 }
         s.projects[0] = Project { directory: "/code/web", tasks: ["a", "b", "c"], ids: [1, 2, 3], after: [[], [1], [1]] }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
@@ -309,7 +309,7 @@ test "every card of the graph can be clicked" {
             press_on(mut s, mut scene, mut sh, .Down { x, y })
             press_on(mut s, mut scene, mut sh, .Up { x, y })
             assert s.task == .Some(k)
-            on(mut s, .Go(2), mut cmds)
+            on(mut s, .Go(.Tasks), mut cmds)
         }
     }
 }
@@ -342,7 +342,7 @@ priv fn row_called(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, la
 
 test "one click quotes one changed line and Shift extends it" {
     provide { ui.WindowHost } {
-        let s = State { page: 2, task: .Some(0) }
+        let s = State { page: .Tasks, task: .Some(0) }
         s.projects[0] = Project { directory: "/code/web", tasks: ["a"], ids: [1] }
         s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", session: "s", changes: "diff --git a/x b/x\n@@ -1,1 +1,3 @@\n a\n+b\n+c" }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
@@ -366,7 +366,7 @@ test "one click quotes one changed line and Shift extends it" {
 
 test "pressing a link in an agent's text asks for that page" {
     provide { ui.WindowHost } {
-        let s = State { page: 2, task: .Some(0) }
+        let s = State { page: .Tasks, task: .Some(0) }
         s.projects[0] = Project { directory: "/code/web", tasks: ["a"], ids: [1] }
         s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", output: "See [the docs](https://blood-lang.org)." }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)

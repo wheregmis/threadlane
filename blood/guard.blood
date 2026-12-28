@@ -81,7 +81,7 @@ fn secret_name(name: str, agent: u64) -> bool {
     let n = name.upper()
     if n.starts_with("ANTHROPIC_") || n.starts_with("CLAUDE_") { return false }
     // OpenCode signs in to its models with keys from here.
-    if agent == 2 && (n.ends_with("_API_KEY") || n.starts_with("AWS_") || n.starts_with("OPENCODE_") || n == "GITHUB_TOKEN") { return false }
+    if agent == OPENCODE && (n.ends_with("_API_KEY") || n.starts_with("AWS_") || n.starts_with("OPENCODE_") || n == "GITHUB_TOKEN") { return false }
     for part in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"] { if n.contains(part) { return true } }
     n.ends_with("_KEY") || n.ends_with("_PAT") || n == "DATABASE_URL"
 }
@@ -102,7 +102,7 @@ priv fn agent_env(agent: u64, port: u64, cache: str) -> Vec<str> needs { std.sys
     for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
     // The person's own file can hold a token, so it is closed.
     args.push("npm_config_userconfig=$cache/npmrc")
-    if agent == 1 { args.push("XDG_CACHE_HOME=$cache/other") }
+    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other") }
     move args
 }
 
@@ -128,7 +128,7 @@ fn guard_problem() -> str needs { std.sys.Fs, std.sys.Process } {
     if std.sys.Fs.exists(SANDBOX) ?? false { return "" }
     if !(std.sys.Fs.exists(BWRAP) ?? false) { return "Claude and OpenCode need bubblewrap on this machine, which keeps them to their copy of the project. Install the package named bubblewrap, then run this again." }
     let tried = execute(std.sys.argv_command([BWRAP.clone(), "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "/bin/true"]))
-    if tried.status == "Done" { "" } else { "Bubblewrap cannot start on this machine, so Claude and OpenCode would not be kept to their copy of the project. The system may not allow user namespaces.\n${tried.output.trim()}" }
+    if tried.status == DONE { "" } else { "Bubblewrap cannot start on this machine, so Claude and OpenCode would not be kept to their copy of the project. The system may not allow user namespaces.\n${tried.output.trim()}" }
 }
 
 /// The path as the kernel sees it, without links. A path that does not exist yet stays as it is.
@@ -136,7 +136,7 @@ fn real_path(path: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/bin/realpath", path.clone()])
     cmd.stdout = .Capture
     let found = execute(cmd)
-    if found.status == "Done" && found.output.starts_with("/") { found.output.trim() } else { path.clone() }
+    if found.status == DONE && found.output.starts_with("/") { found.output.trim() } else { path.clone() }
 }
 
 /// Claude's folder for the sessions of one directory. The others hold the person's own sessions and memory.
@@ -155,7 +155,7 @@ fn claude_folder(path: str) -> str {
 /// Where tools keep downloads and build results for a project. All tasks of the project share it.
 fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
     let shared = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-    let key = if shared.status == "Done" { shared.output.clone() } else { real_path(cwd) }
+    let key = if shared.status == DONE { shared.output.clone() } else { real_path(cwd) }
     let home = real_path(std.os.env("HOME") ?? "/")
     let base = if std.os.macos() { "$home/Library/Caches" } else { real_path(std.os.env("XDG_CACHE_HOME") ?? "$home/.cache") }
     "$base/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(key).view_of(), 0)}"
@@ -175,23 +175,23 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     let data = std.os.env("XDG_DATA_HOME") ?? "$home/.local/share"
     let state = std.os.env("XDG_STATE_HOME") ?? "$home/.local/state"
     let config = std.os.env("XDG_CONFIG_HOME") ?? "$home/.config"
-    let stores: [str; 3] = if agent == 1 {
+    let stores: [str; 3] = if agent == CLAUDE {
         let own = "${std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"}/projects/${claude_folder(real_path(cwd))}"
         [own.clone(), own.clone(), own.clone()]
     } else { ["$data/opencode", "$state/opencode/locks", "$state/opencode/latest"] }
     // An agent on its first run cannot make these itself.
     for store in stores { std.sys.Fs.make_dir_all(store) ?? {} }
-    if agent == 2 { for own in ["$config/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode/bin"] { std.sys.Fs.make_dir_all(own) ?? {} } }
+    if agent == OPENCODE { for own in ["$config/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode/bin"] { std.sys.Fs.make_dir_all(own) ?? {} } }
     // A project in a part of a repository may read the rest of it.
     let top = git(cwd, ["rev-parse", "--show-toplevel"])
-    let whole = if wide || top.status != "Done" || "${real_path(home)}/".starts_with("${top.output}/") { place.clone() } else { top.output.clone() }
+    let whole = if wide || top.status != DONE || "${real_path(home)}/".starts_with("${top.output}/") { place.clone() } else { top.output.clone() }
     let cache = cache_for(cwd)
     std.sys.Fs.make_dir_all(cache) ?? {}
     let open: Vec<str> = tool_folders(std.os.env("PATH") ?? "", home)
     for path in TOOL_PLACES { open.push("$home/$path") }
     let shut: Vec<str> = []
     for path in SECRET_PLACES { shut.push("$home/$path") }
-    if agent == 1 {
+    if agent == CLAUDE {
         let own = std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
         for path in [own.clone(), "$home/.claude.json", "$home/.local/share/claude", "$home/.local/state/claude"] { open.push(path.clone()) }
         for path in CLAUDE_PRIVATE { shut.push("$own/$path") }
@@ -201,7 +201,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     if !mac {
         // Under its own name, because show() follows links.
         let spot = if wide { place.clone() } else { root.clone() }
-        let hooks = if shared.status == "Done" { shared.output.trim() } else { "$spot/.git" }
+        let hooks = if shared.status == DONE { shared.output.trim() } else { "$spot/.git" }
         let read: Vec<str> = [whole, hooks.clone(), memory_dir(), own_path()]
         let write: Vec<str> = [cache.clone()]
         if !wide { if edit { write.push(spot.clone()) } else { read.push(spot.clone()) } }
@@ -231,7 +231,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     system.stdout = .Capture
     if trust_open(execute(system).output) { services = "$services (global-name \"$TRUST_SERVICE\")" }
     let params: Vec<(str, str)> = [("HOME", home.clone()), ("TOP", whole), ("NOTES", memory_dir()), ("CACHE", cache.clone()), ("BOARD", root_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
-        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == "Done" { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
+        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("SHARED", if shared.status == DONE { shared.output.trim() } else { "$place/.git" }), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
         std.sys.arg(mut safe, "-D")
@@ -250,7 +250,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         }
     }
     for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
-    let tools = if agent == 1 { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
+    let tools = if agent == CLAUDE { item_tools(job, std.sys.Process.self_path() ?? "") } else { "" }
     for a in agent_env(agent, port, cache) { std.sys.arg(mut safe, a) }
     if !tools.is_empty() { std.sys.arg(mut safe, "PATH=$tools:${std.os.env("PATH") ?? "/usr/bin:/bin"}") }
     for a in ["THREADLANE_PROXY=$port"] { std.sys.arg(mut safe, a) }

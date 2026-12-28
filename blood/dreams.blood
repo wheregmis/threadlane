@@ -32,7 +32,7 @@ fn dream_of(s: State, project: u64) -> Option<Routine> {
 /// The runs that ended and that no finished tidying has read, newest first. One may end while a tidying works, so its
 /// number does not say this.
 priv fn day_runs(mut db: bsqlite.Database, p: Project, task: u64) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT r.id FROM runs r JOIN runs d ON d.id = r.tidied WHERE d.task = ? AND d.status = 'Done'", [num(task)])?
+    let rows = read_sql(mut db, "SELECT r.id FROM runs r JOIN runs d ON d.id = r.tidied WHERE d.task = ? AND d.status = '$DONE'", [num(task)])?
     let read: Vec<u64> = []
     for i in 0..rows.len() { read.push(num_at(rows, i, 0)) }
     let out: Vec<u64> = []

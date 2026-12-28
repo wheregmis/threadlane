@@ -19,7 +19,7 @@ priv fn middle(mut all: Vec<i64>) -> str {
     "${time_words(all[all.len() / 2])}${if all.len() > 1 { ", at most ${time_words(last)}" } else { "" }}"
 }
 
-priv fn result_kind(status: str) -> u64 { if status == "Done" { 0 } else if one_of(["Stopped", "Declined", "Cancelled"], status) { 2 } else { 1 } }
+priv fn result_kind(status: str) -> u64 { if status == DONE { 0 } else if one_of([STOPPED, DECLINED, CANCELLED], status) { 2 } else { 1 } }
 
 /// How runs went since a time, over all projects.
 fn figures(mut db: bsqlite.Database, s: State, since: i64, now: i64) -> Vec<Figure> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -38,7 +38,7 @@ fn figures(mut db: bsqlite.Database, s: State, since: i64, now: i64) -> Vec<Figu
         else if same {
             let gap = num_at(rows, i + 1, 1).to_i64() - num_at(rows, i, 1).to_i64()
             if gap < 0 { gap = 0 }
-            if what == "Queued" { g.start += gap } else if what == "Waiting on you" { g.answer += gap; g.asked = true } else if what == "Running" { g.work += gap }
+            if what == QUEUED { g.start += gap } else if what == WAITING { g.answer += gap; g.asked = true } else if what == RUNNING { g.work += gap }
         }
         if !same {
             // One that still goes on has no length yet.
@@ -64,8 +64,8 @@ fn figures(mut db: bsqlite.Database, s: State, since: i64, now: i64) -> Vec<Figu
     let oldest = now
     for job in s.live {
         let r = s.projects[job.project].runs[job.index]
-        if r.status == "Queued" { queued += 1 }
-        if r.status != "Waiting on you" { continue }
+        if r.status == QUEUED { queued += 1 }
+        if r.status != WAITING { continue }
         waits += 1
         let at = num_at(read_sql(mut db, "SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64()
         if at > 0 && at < oldest { oldest = at }
@@ -140,7 +140,7 @@ priv fn clock_label(at: i64) -> str needs { std.sys.Clock } {
 }
 
 /// A status that only follows an answer, which has a line of its own.
-priv fn answered(what: str) -> bool { one_of(["Approved", "Declining"], what) }
+priv fn answered(what: str) -> bool { one_of([APPROVED, DECLINING], what) }
 
 /// The last status change and answer that the feed has shown.
 @derive(Copy) struct Shown { step: u64 = 0, said: u64 = 0 }
@@ -155,7 +155,7 @@ fn feed_lines(mut db: bsqlite.Database, s: State, mut from: Shown) -> Vec<str> n
         let r = s.projects[at.0].runs[at.1]
         let what = text_at(rows, i, 3)
         if answered(what) { continue }
-        let more = if num_at(rows, i, 4) == 0 { r.output.clone() } else if what == "Waiting on you" { r.question.clone() } else { "" }
+        let more = if num_at(rows, i, 4) == 0 { r.output.clone() } else if what == WAITING { r.question.clone() } else { "" }
         all.push(Moment { at: num_at(rows, i, 2).to_i64(), text: "${feed_name(s, at)}  $what${if r.node.is_empty() { "" } else { " on ${r.node}" }}${if more.trim().is_empty() { "" } else { ": ${headline(more.trim(), 120)}" }}" })
     }
     let said = read_sql(mut db, "SELECT id, run, at, question, answer, auto FROM decisions WHERE id > ? ORDER BY id", [num(from.said)])?

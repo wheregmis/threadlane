@@ -101,7 +101,7 @@ fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str
     let id = p.ids[k]
     let .Some(j) = last_work(p, k) else { s.notice = "${tag(p, k)} has no work to review."; return 0 }
     let r = p.runs[j].clone()
-    if r.status != "Done" || r.tree.is_empty() { s.notice = "${tag(p, k)} has no finished work to review."; return 0 }
+    if r.status != DONE || r.tree.is_empty() { s.notice = "${tag(p, k)} has no finished work to review."; return 0 }
     review(mut db, mut s, i, name, "Review ${tag(p, k)}: ${short_label(subject(p.tasks[k]), 90)}", Run { task: 0, agent: "", status: "", node: r.node, prompt: "The work of ${tag(p, k)} is in this folder. See its changes with `$REVIEW_DIFF`, which also shows work that it built on. This was the task:\n\n${p.tasks[k].trim()}" }, "", [id])?
 }
 
@@ -150,7 +150,7 @@ fn send_review(mut db: bsqlite.Database, mut s: State, i: u64, k: u64) -> bool n
     let (.Some(j), .Some(from)) = (reviewed(p, k), last_work(p, k)) else { s.notice = "There is no review here to send, or its agent has it or is busy."; return false }
     let r = p.runs[j]
     let prompt = "$REVIEW_BACK, by ${run_name(p.runs[from])}:\n\n${p.runs[from].output.trim()}\n\nFix what it is right about. Where it is wrong, change nothing and say why."
-    queue(mut db, mut s, i, r.task, Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, p, r.role) > 0 })?
+    queue(mut db, mut s, i, r.task, Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, p, r.role) > 0 })?
 }
 
 /// What can be done with a link instead of a task.
@@ -166,7 +166,7 @@ fn link_buttons(s: State, mut v: ui.View<Msg>) {
 fn review_buttons(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if reviewed(p, k) is .Some(j) { button(mut v, "sendback", "", "Send to ${tag(p, p.runs[j].task)}", .Secondary, .SendReview(k)) }
-    else if last_work(p, k) is .Some(j) && p.runs[j].status == "Done" && !p.runs[j].changes.is_empty() { button(mut v, "check", if narrow(mut v) { "" } else { "text.magnifyingglass" }, if narrow(mut v) { "Get review" } else { "Let ${reviewer(s)} review it" }, .Quiet, .ReviewWork(k)) }
+    else if last_work(p, k) is .Some(j) && p.runs[j].status == DONE && !p.runs[j].changes.is_empty() { button(mut v, "check", if narrow(mut v) { "" } else { "text.magnifyingglass" }, if narrow(mut v) { "Get review" } else { "Let ${reviewer(s)} review it" }, .Quiet, .ReviewWork(k)) }
 }
 
 test "a followed thread tells only what is new, and a review goes back to its author" {

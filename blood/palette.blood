@@ -1,10 +1,10 @@
 namespace threadlane
 
 const PALETTE: u8 = 3
-const PAGE_ICONS: [str; 12] = ["tray", "bubble.left", "checklist", "clock.arrow.circlepath", "desktopcomputer", "clock", "person.2", "checkmark.shield", "note.text", "house", "gearshape", "chart.bar"]
-const SETTINGS: u64 = 10
-// The pages that belong to no project, in the order of their shortcuts.
-const PLACES: [u64; 6] = [9, 0, 6, 4, USAGE, SETTINGS]
+const PAGES: [Page; 12] = [.Inbox, .Chat, .Tasks, .History, .Machines, .Routines, .Team, .Approvals, .Notes, .Home, .Settings, .Usage]
+// The pages that belong to no project, in the order of their shortcuts. Then a project's, in the order of its tabs.
+const PLACES: [Page; 6] = [.Home, .Inbox, .Team, .Machines, .Usage, .Settings]
+const PROJECT_PAGES: [Page; 6] = [.Tasks, .Chat, .Routines, .Notes, .History, .Approvals]
 const CMD: ui.Mods = ui.Mods { cmd: true }
 
 /// Something the palette can do. `keys` shows its shortcut.
@@ -15,7 +15,7 @@ priv fn acts(s: State) -> Vec<Act> {
     let all: Vec<Act> = []
     let i = s.project
     let here = project_name(s.projects[i])
-    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.page == 2 && !s.creating && !s.adding {
+    if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.page == .Tasks && !s.creating && !s.adding {
         let last = last_run(s.projects[i], k)
         if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(j) }) } }
         else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
@@ -24,9 +24,10 @@ priv fn acts(s: State) -> Vec<Act> {
     if !s.creating && s.projects[i].gone_as == 0 { all.push(Act { symbol: "plus", label: "New task", detail: here.clone(), keys: "⌘N", msg: .NewTask }) }
     for n in 0..PLACES.len() {
         let page = PLACES[n]
-        all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: if page == 0 && waiting(s) > 0 { "${waiting(s)} waiting" } else { "" }, keys: if page == SETTINGS { "⌘," } else { "⌘${n + 1}" }, msg: .Go(page) })
+        let (name, symbol) = page_words(page)
+        all.push(Act { symbol, label: name, detail: if page == .Inbox && waiting(s) > 0 { "${waiting(s)} waiting" } else { "" }, keys: if page == .Settings { "⌘," } else { "⌘${n + 1}" }, msg: .Go(page) })
     }
-    for page in [2u64, 1, 5, 8, 3, 7] { all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: here.clone(), msg: .Go(page) }) }
+    for page in PROJECT_PAGES { let (name, symbol) = page_words(page); all.push(Act { symbol, label: name, detail: here.clone(), msg: .Go(page) }) }
     for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as != DELETED { all.push(Act { symbol: "folder", label: project_name(s.projects[n]), detail: if s.projects[n].gone_as > 0 { "Archived project" } else { "Project" }, msg: .Pick(n) }) } }
     all.push(Act { symbol: "folder.badge.plus", label: "Open a project folder", keys: "⌘O", msg: .AddFolder })
     // The newest tasks come first, this project's before the others'.
@@ -56,8 +57,26 @@ priv fn acts(s: State) -> Vec<Act> {
     move out
 }
 
+/// A page's name and symbol.
+fn page_words(page: Page) -> (str, str) {
+    match page {
+        .Inbox => ("Inbox", "tray")
+        .Chat => ("Chat", "bubble.left")
+        .Tasks => ("Tasks", "checklist")
+        .History => ("Run history", "clock.arrow.circlepath")
+        .Machines => ("Machines", "desktopcomputer")
+        .Routines => ("Routines", "clock")
+        .Team => ("Team", "person.2")
+        .Approvals => ("Approvals", "checkmark.shield")
+        .Notes => ("Notes", "note.text")
+        .Home => ("Home", "house")
+        .Settings => ("Settings", "gearshape")
+        .Usage => ("Usage", "chart.bar")
+    }
+}
+
 /// Whether a page shows every project rather than the chosen one.
-fn shared_page(page: u64) -> bool { for p in PLACES { if p == page { return true } }; false }
+fn shared_page(page: Page) -> bool { for p in PLACES { if p == page { return true } }; false }
 
 /// How many rows the open list has.
 fn menu_rows(s: State) -> u64 { if s.menu.kind == PALETTE { acts(s).len() } else { offered(s).len() } }
@@ -67,12 +86,12 @@ fn shortcuts(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 107 }, CMD, .Palette)
     v.key(.Char { ch: 110 }, CMD, .NewTask)
     v.key(.Char { ch: 111 }, CMD, .AddFolder)
-    for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == SETTINGS { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
+    for n in 0..PLACES.len() { v.key(.Char { ch: if PLACES[n] == .Settings { 44u32 } else { 49 + n.to_u32() } }, CMD, .Go(PLACES[n])) }
     if s.menu.kind != 0 { return }
     if s.review.open { v.key(.Escape, ui.Mods {}, .CloseReview) }
     else if s.creating || s.adding { v.key(.Escape, ui.Mods {}, .Go(s.page)) }
     // Leaving a task drops the reply being written, so Escape does not do that.
-    else if s.page == 2 && s.task.is_some() && s.rewrite.is_empty() && s.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(2)) }
+    else if s.page == .Tasks && s.task.is_some() && s.rewrite.is_empty() && s.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(.Tasks)) }
 }
 
 fn palette(s: State, mut v: ui.View<Msg>) {

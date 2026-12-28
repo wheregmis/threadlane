@@ -7,13 +7,13 @@ priv fn sample() -> State {
     p.tasks = ["Add a CSV export to the audit log page", "Write tests for the export endpoint", "Fix the flaky login test that fails on Mondays when the session cookie has expired before the redirect", "Review the auth middleware", "Upgrade the date picker", "Rename the billing columns", "Explain how the job queue retries"]
     p.runs = [
         Run { task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
-        Run { task: 0, agent: "Claude", node: "Local", status: "Done", session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
+        Run { task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
             output: "Added the export button and the `/audit/export` endpoint.\n\nThe endpoint streams rows, so a large log does not load into memory. I added tests for an empty log and for a value that contains a comma."
             changes: " src/audit/export.ts | 14 ++++++++++++++\n 1 file changed, 12 insertions(+), 2 deletions(-)\ndiff --git a/src/audit/export.ts b/src/audit/export.ts\n@@ -1,4 +1,8 @@\n import { rows } from './rows'\n-export function dump() {\n+export async function* dump() {\n+  yield header.join(',')\n+  for await (const row of rows()) yield csv(row)\n }" }
-        Run { task: 6, agent: "Codex", node: "Local", status: "Done", prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
-        Run { task: 2, agent: "Codex", node: "build-1", status: "Running", prompt: p.tasks[2].clone() }
-        Run { task: 3, agent: "Claude", node: "Local", status: "Waiting on you", prompt: "Review the auth middleware" }
-        Run { task: 1, agent: "Codex", status: "Queued", waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }
+        Run { task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
+        Run { task: 2, agent: "Codex", node: "build-1", status: RUNNING, prompt: p.tasks[2].clone() }
+        Run { task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
+        Run { task: 1, agent: "Codex", status: QUEUED, waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }
     ]
     p.ids = [1, 2, 3, 4, 5, 6, 7]
     p.after = [[], [3], [], [], [], [], []]
@@ -97,13 +97,13 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut rich, dir, "review-long", 1240.0, 760.0)
         rich.projects[0].runs[1].changes = "${rich.projects[0].runs[1].changes}\n${LEFT_OUT}42 files changed, 31840 insertions(+), 902 deletions(-)"
         shot(mut rich, dir, "review-cut", 860.0, 560.0)
-        navigate(mut rich, 1)
+        navigate(mut rich, .Chat)
         shot(mut rich, dir, "rich-chat", 1240.0, 760.0)
         for i in 0..PAGES.len() {
             let s = sample()
-            navigate(mut s, i)
+            navigate(mut s, PAGES[i])
             shot(mut s, dir, "page-$i", 1240.0, 760.0)
-            navigate(mut empty, i)
+            navigate(mut empty, PAGES[i])
             shot(mut empty, dir, "empty-$i", 1240.0, 760.0)
         }
         let s = sample()
@@ -133,16 +133,16 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         s.projects[0].gone = [ARCHIVED, ARCHIVED, 0, 0, 0, 0, 0]
         on(mut s, .Task(0), mut cmds)
         shot(mut s, dir, "archived-task", 860.0, 560.0)
-        navigate(mut s, 2)
+        navigate(mut s, .Tasks)
         s.projects[0].gone = [ARCHIVED, ARCHIVED, LATER, 0, 0, 0, 0]
         shot(mut s, dir, "archived", 1240.0, 760.0)
         on(mut s, .Task(2), mut cmds)
         shot(mut s, dir, "later-task", 860.0, 560.0)
         s.projects[0].paused = true
-        navigate(mut s, 2)
+        navigate(mut s, .Tasks)
         s.layout = 0
         shot(mut s, dir, "paused", 860.0, 560.0)
-        navigate(mut s, 4)
+        navigate(mut s, .Machines)
         s.copies = Copies { count: 7, kb: 5200000, checked: true }
         shot(mut s, dir, "copies", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
@@ -151,7 +151,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "new-link", 860.0, 560.0)
         s.projects[s.project].task_draft = ""
         let far = sample()
-        far.page = 4
+        far.page = .Machines
         far.target = 1
         far.updates = ["", "build-1 now has Threadlane 0.2.0. This computer has 0.1.0, and both need the same one."]
         shot(mut far, dir, "machine", 1240.0, 760.0)
@@ -160,7 +160,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut far, dir, "guest-small", 860.0, 560.0)
         let at = sample()
         at.team = [Member { name: "Reviewer", agent: "Claude" }]
-        navigate(mut at, 1)
+        navigate(mut at, .Chat)
         on(mut at, .Edit("Compare with @"), mut cmds)
         shot(mut at, dir, "mention", 1240.0, 760.0)
         on(mut at, .Task(0), mut cmds)
@@ -168,19 +168,19 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut at, dir, "mention-small", 860.0, 560.0)
         let plan = sample()
         plan.projects[0].after = [[], [1, 3], [], [1], [2, 4], [2], []]
-        navigate(mut plan, 2)
+        navigate(mut plan, .Tasks)
         on(mut plan, .Layout(2), mut cmds)
         shot(mut plan, dir, "graph", 1240.0, 760.0)
         shot(mut plan, dir, "graph-small", 860.0, 560.0)
         let keys = sample()
         keys.clis = [Cli { version: "0.167.0", latest: "0.180.0", signed: "yes" }, Cli { version: "2.1.358", latest: "2.1.358", signed: "no" }, Cli { version: "2.4.1", latest: "2.6.7" }, Cli {}]
-        navigate(mut keys, SETTINGS)
+        navigate(mut keys, .Settings)
         shot(mut keys, dir, "settings", 1240.0, 760.0)
         shot(mut keys, dir, "settings-small", 860.0, 560.0)
         shot(mut keys, dir, "settings-tall", 1240.0, 1300.0)
         let own = sample()
         own.projects[2].gone_as = ARCHIVED
-        navigate(mut own, 2)
+        navigate(mut own, .Tasks)
         own.managing = true
         own.old_shown = true
         shot(mut own, dir, "project", 1240.0, 760.0)
@@ -193,12 +193,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut own, .MenuText("test"), mut cmds)
         shot(mut own, dir, "search", 1240.0, 760.0)
         keys.live.push(Live { project: 0, index: 1, dir: "", request: "p", question: "Open a draft pull request from threadlane-blood/T-1-x?" })
-        navigate(mut keys, 0)
+        navigate(mut keys, .Inbox)
         shot(mut keys, dir, "inbox-two", 1240.0, 760.0)
         keys.projects[1].tasks = ["Rotate the signing keys"]
         keys.projects[1].ids = [12]
         keys.projects[1].runs = [Run { id: 40, task: 0, agent: "OpenCode", node: "Local", status: "Done", output: "**Rotated** both keys. The old ones stop working on Friday." }]
-        navigate(mut keys, 9)
+        navigate(mut keys, .Home)
         shot(mut keys, dir, "home", 1240.0, 760.0)
         shot(mut keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)
@@ -213,7 +213,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.live[2].question = plan_question(Plan { tasks: steps.clone() }, Run { task: 0, agent: "Claude", status: "", node: "Local" }, [])
         on(mut g, .Task(4), mut cmds)
         shot(mut g, dir, "goal", 1240.0, 760.0)
-        navigate(mut g, 0)
+        navigate(mut g, .Inbox)
         g.projects[g.live[2].project].runs[g.live[2].index].plan = std.json.encode(Plan { tasks: steps })
         let was_path = g.live[2].request.clone()
         g.live[2].request = PLAN_REQUEST
@@ -231,7 +231,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut g, .Task(0), mut cmds)
         shot(mut g, dir, "github-task", 1240.0, 760.0)
         let _ = g.projects[0].runs.pop()?
-        navigate(mut g, 0)
+        navigate(mut g, .Inbox)
         let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"] }
         let at = g.live[2].index
         let kept = (g.live[2].clone(), g.projects[g.live[2].project].runs[at].clone())
@@ -251,7 +251,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "models", 1240.0, 760.0)
         shot(mut g, dir, "models-small", 860.0, 560.0)
         on(mut g, .MenuPick("gpt-6.3-astra"), mut cmds)
-        navigate(mut g, 1)
+        navigate(mut g, .Chat)
         on(mut g, .Menu(MODEL, 0), mut cmds)
         shot(mut g, dir, "models-chat", 860.0, 560.0)
         // Images for the next message, and one that was sent and can still be taken back.
@@ -268,12 +268,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut g, .Task(5), mut cmds)
         shot(mut g, dir, "images-task-small", 860.0, 560.0)
         g.pics = []
-        navigate(mut g, 1)
+        navigate(mut g, .Chat)
         on(mut g, .Menu(MODEL, 0), mut cmds)
         g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
         g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false, idle: "Sun Dec 27, 09:00" }
             Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]
-        navigate(mut g, 5)
+        navigate(mut g, .Routines)
         shot(mut g, dir, "routines", 1240.0, 760.0)
         g.routine_edit = 1
         g.routine_text = "Summarize what changed yesterday"
@@ -286,24 +286,24 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let spent = g.clone()
         for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
         spent.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
-        navigate(mut spent, USAGE)
+        navigate(mut spent, .Usage)
         spent.figures = [Figure { name: "Runs that ended", value: "42: 36 done, 4 failed, 2 stopped or declined" }, Figure { name: "An agent worked for", value: "6 min, at most 1 h 12 min" }, Figure { name: "Your answer took", value: "3 min, at most 9 h 20 min" }]
         shot(mut spent, dir, "usage", 1240.0, 760.0)
         shot(mut spent, dir, "usage-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
         g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }, Pull { task: 1, url: "https://github.com/other/lib/issues/3", state: "OPEN", words: "Open", follow: true }]
-        navigate(mut g, 0)
+        navigate(mut g, .Inbox)
         shot(mut g, dir, "pull-inbox", 1240.0, 760.0)
         on(mut g, .Task(0), mut cmds)
         shot(mut g, dir, "pull-task", 860.0, 560.0)
-        navigate(mut g, 7)
+        navigate(mut g, .Approvals)
         g.projects[0].mode = 1
         g.projects[0].off = ["Antigravity"]
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
         g.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined, \"Leave the title alone\": Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed by your settings: Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }]
         shot(mut g, dir, "approvals", 1240.0, 760.0)
         shot(mut g, dir, "approvals-small", 860.0, 560.0)
-        navigate(mut g, 8)
+        navigate(mut g, .Notes)
         g.notes = [Note { id: 1, project: 1, text: "Use pnpm, not npm." }, Note { id: 2, project: 1, text: "The login tests need Redis on port 6380, or they time out after a minute.", task: 3 }, Note { id: 3, project: 1, text: "Staging runs Node 18.", task: 2, removed: true }]
         shot(mut g, dir, "notes", 860.0, 560.0)
         g.space = "Work"
@@ -317,10 +317,10 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.sheet = Draft { name: "Deploy", path: "/tmp/deploy.md", project: 1 }
         shot(mut g, dir, "notes-pages", 1240.0, 760.0)
         shot(mut g, dir, "notes-pages-small", 860.0, 560.0)
-        navigate(mut g, 9)
+        navigate(mut g, .Home)
         g.notice = "The space Copy was deleted."
         shot(mut g, dir, "home-spaces-small", 860.0, 560.0)
-        navigate(mut g, SETTINGS)
+        navigate(mut g, .Settings)
         g.notice = ""
         shot(mut g, dir, "spaces", 1240.0, 760.0)
         g.space_sure = "Acme"
@@ -335,22 +335,22 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "spaces-linking", 1240.0, 760.0)
         g.linking = ""
         g.space = "Desk"
-        navigate(mut g, 2)
+        navigate(mut g, .Tasks)
         g.asked = .Some(Asked { id: "", host: "my-mac", until: 0, msg: .Tick })
         shot(mut g, dir, "far-waiting-small", 860.0, 560.0)
         g.asked = .None
         g.spaces[3].trouble = "Cannot reach my-mac with SSH."
         shot(mut g, dir, "far-lost", 1240.0, 760.0)
         g.space_sure = "Desk"
-        g.page = SETTINGS
+        g.page = .Settings
         shot(mut g, dir, "spaces-unlink-small", 860.0, 560.0)
         g.space_sure = ""
         g.space = MAIN
         g.spaces = move near
         g.sheet = Draft {}
-        navigate(mut g, 4)
+        navigate(mut g, .Machines)
         shot(mut g, dir, "nodes", 860.0, 560.0)
-        navigate(mut g, 6)
+        navigate(mut g, .Team)
         shot(mut g, dir, "team-empty", 1240.0, 760.0)
         g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }
             Member { name: "Reviewer", about: "You check work that is finished. Report what you find, most serious first, and change nothing.", agent: "Claude", model: "opus#high", mode: 1 }]
@@ -380,7 +380,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut g, .Menu(EFFORT, 0), mut cmds)
         shot(mut g, dir, "team-effort", 1240.0, 760.0)
         on(mut g, .MenuShut, mut cmds)
-        navigate(mut g, 1)
+        navigate(mut g, .Chat)
         on(mut g, .Role("Reviewer"), mut cmds)
         shot(mut g, dir, "team-chat", 860.0, 560.0)
         on(mut g, .Task(1), mut cmds)

@@ -271,7 +271,7 @@ fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: R
     let prompt = if !why.is_empty() { if plan.github.is_empty() { "I did not publish your work. $why" } else { "I declined your GitHub request. $why" } }
         else if plan.github.is_empty() { "" }
         else if reply.status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." }
-        else if reply.status == "Done" && plan.resume { "Your GitHub request is done. Continue." }
+        else if reply.status == DONE && plan.resume { "Your GitHub request is done. Continue." }
         else { "" }
     db.transaction_immediate { mut tx =>
         finish(mut tx, r, reply)?
@@ -355,7 +355,7 @@ const THREAD_ROWS: str = ".data.repository.pullRequest.reviewThreads.nodes[] | [
 priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.Process } {
     let gap = repo.find("/") ?? 0
     let r = gh(dir, ["api", "graphql", "-f", "query=$THREADS", "-f", "owner=${repo[0..gap]}", "-f", "name=${repo[gap + 1..repo.len()]}", "-F", "number=${d.number}", "--jq", THREAD_ROWS.clone()])
-    if r.status != "Done" { s.problem = "Cannot read the reviews of #${d.number}: ${gh_reason(r.output)}"; return }
+    if r.status != DONE { s.problem = "Cannot read the reviews of #${d.number}: ${gh_reason(r.output)}"; return }
     let ids: Vec<str> = []
     let about: Vec<str> = []
     for c in d.comments {
@@ -378,11 +378,11 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
     if d.act == "tag" {
         let at = if d.at.is_empty() { "HEAD" } else { d.at.clone() }
         let r = gh(dir, ["api", "repos/$repo/commits/$at", "--jq", ".sha"])
-        if r.status != "Done" { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
+        if r.status != DONE { return Seen { problem: "Cannot find $at: ${gh_reason(r.output)}" } }
         return Seen { about: "${if d.at.is_empty() { "the default branch" } else { at }}, commit ${r.output}", sha: r.output.clone() }
     }
     let known = gh(dir, ["api", "repos/$repo/issues/${d.number}"])
-    if known.status != "Done" { return Seen { problem: "Cannot find #${d.number}: ${gh_reason(known.output)}" } }
+    if known.status != DONE { return Seen { problem: "Cannot find #${d.number}: ${gh_reason(known.output)}" } }
     let bytes = std.bytes.of_str(known.output)
     let row = std.json.Cursor.new(bytes.view_of())
     let pull = has(row, "pull_request")
@@ -397,7 +397,7 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
     if d.act == "resolve" { see_threads(dir, repo, d, mut s) }
     if d.act == "merge" {
         let head = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.sha + \" \" + .base.ref"])
-        let gap = if head.status == "Done" { head.output.find(" ") ?? 0 } else { 0 }
+        let gap = if head.status == DONE { head.output.find(" ") ?? 0 } else { 0 }
         if gap == 0 { return Seen { problem: "Cannot read #${d.number}: ${gh_reason(head.output)}" } }
         s.sha = head.output[0..gap].clone()
         s.about = "${s.about} into ${head.output[gap + 1..head.output.len()]}, at commit ${s.sha}"
@@ -424,7 +424,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
         for b in t.also { if b.name == name { dir = b.dir.clone() } }
         if dir.is_empty() { return Request { problem: "This project has no other repository $name here." } }
         let named = gh(dir, ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
-        if named.status != "Done" { return Request { problem: "Cannot tell which GitHub repository ${if name.is_empty() { "this" } else { name.clone() }} is: ${gh_reason(named.output)}" } }
+        if named.status != DONE { return Request { problem: "Cannot tell which GitHub repository ${if name.is_empty() { "this" } else { name.clone() }} is: ${gh_reason(named.output)}" } }
         known.push((name.clone(), dir, named.output.clone()))
     }
     let own: Vec<str> = []
@@ -436,7 +436,7 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
         for b in t.also {
             own.push(b.name.clone())
             let named = gh(b.dir, ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
-            if named.status == "Done" { own.push(named.output.clone()) }
+            if named.status == DONE { own.push(named.output.clone()) }
         }
     }
     for d in t.deeds {
@@ -465,8 +465,8 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
         let r = do_deed(home, t, q, i, copies, opened)
-        if d.act == "pull_request" && r.status == "Done" { opened = pull_number(r.output.lines()[0]) }
-        if r.status != "Done" {
+        if d.act == "pull_request" && r.status == DONE { opened = pull_number(r.output.lines()[0]) }
+        if r.status != DONE {
             for url in opened_pulls(r.output) { rows.push("$PULL_LINE$url") }
             rows.push("Failed: ${deed_words(d).lines()[0]}\n${gh_reason(r.output)}")
             if i + 1 < t.deeds.len() { rows.push("The rest was not done:\n${deeds_text(t.deeds[i + 1..t.deeds.len()].to_vec())}") }
@@ -490,7 +490,7 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
             _ => "Created the tag ${d.tag}."
         })
     }
-    Reply { status: "Done", output: std.text.join(rows, "\n") }
+    Reply { status: DONE, output: std.text.join(rows, "\n") }
 }
 
 // What `gh` needs to sign in and connect. The worker's other variables can hold secrets.
@@ -539,12 +539,12 @@ priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, ope
             for id in q.seen[i].sha.split(" ") {
                 if !d.text.trim().is_empty() {
                     let said = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"])
-                    if said.status != "Done" { return move said }
+                    if said.status != DONE { return move said }
                 }
                 let done = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"])
-                if done.status != "Done" { return move done }
+                if done.status != DONE { return move done }
             }
-            Reply { status: "Done", output: "" }
+            Reply { status: DONE, output: "" }
         }
         "gh" => {
             let args = d.args.clone()

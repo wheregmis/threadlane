@@ -17,7 +17,6 @@ namespace threadlane
 @derive(std.Json) struct Window { name: str = "", percent: u64 = 0, resets: i64 = 0 }
 @derive(std.Json) struct Limits { at: i64 = 0, windows: Vec<Window> = [] }
 
-const USAGE: u64 = 11
 const PERIODS: [str; 3] = ["7 days", "30 days", "All time"]
 const PERIOD_DAYS: [i64; 3] = [7, 30, 0]
 
@@ -25,11 +24,11 @@ fn dollars(value: f64) -> u64 { if value > 0.0 && value < 1000000.0 { (value * 1
 
 /// Take what one line of a CLI's output says about usage.
 fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
-    if agent == 0 && kind == "turn.completed" {
+    if agent == CODEX && kind == "turn.completed" {
         let u = row.field("usage") ?? return
         reply.used = Used { input: u.u64_or("input_tokens", 0) ?? 0, output: u.u64_or("output_tokens", 0) ?? 0, cached: u.u64_or("cached_input_tokens", 0) ?? 0 }
     }
-    if agent == 1 && kind == "result" {
+    if agent == CLAUDE && kind == "result" {
         reply.used.cost = dollars(row.f64_or("total_cost_usd", 0.0) ?? 0.0)
         let u = row.field("usage") ?? return
         let cached = u.u64_or("cache_read_input_tokens", 0) ?? 0
@@ -37,7 +36,7 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         reply.used.output = u.u64_or("output_tokens", 0) ?? 0
         reply.used.cached = cached
     }
-    if agent == 1 && kind == "rate_limit_event" {
+    if agent == CLAUDE && kind == "rate_limit_event" {
         let info = row.field("rate_limit_info") ?? return
         let all = info.field("unifiedWindows") ?? return
         let found: Vec<Window> = []
@@ -47,7 +46,7 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         }
         reply.windows = move found
     }
-    if agent == 2 && kind == "step_finish" {
+    if agent == OPENCODE && kind == "step_finish" {
         let part = row.field("part") ?? return
         reply.used.cost += dollars(part.f64_or("cost", 0.0) ?? 0.0)
         let t = part.field("tokens") ?? return
@@ -58,7 +57,7 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         reply.used.output += (t.u64_or("output", 0) ?? 0) + (t.u64_or("reasoning", 0) ?? 0)
         reply.used.cached += cached
     }
-    if agent == 3 && kind == "result" {
+    if agent == ANTIGRAVITY && kind == "result" {
         let result = row.field("result") ?? return
         let u = result.field("usage") ?? return
         reply.used = Used { input: u.u64_or("input_tokens", 0) ?? 0, output: u.u64_or("output_tokens", 0) ?? 0, cached: u.u64_or("cache_read_tokens", 0) ?? 0 }
@@ -72,8 +71,8 @@ priv fn rise(now: u64, before: u64) -> u64 { if before <= now { now - before } e
 
 /// What one turn used. Codex counts the tokens of the whole session, and Claude its cost.
 fn turn_use(agent: u64, now: Used, before: Used) -> Used {
-    if agent == 0 { return Used { input: rise(now.input, before.input), output: rise(now.output, before.output), cached: rise(now.cached, before.cached) } }
-    if agent == 1 { return Used { cost: rise(now.cost, before.cost), ..now } }
+    if agent == CODEX { return Used { input: rise(now.input, before.input), output: rise(now.output, before.output), cached: rise(now.cached, before.cached) } }
+    if agent == CLAUDE { return Used { cost: rise(now.cost, before.cost), ..now } }
     now
 }
 
@@ -249,7 +248,7 @@ fn usage_page(s: State, mut v: ui.View<Msg>) {
                 for n in 0..groups.len() {
                     if n >= 10 { break }
                     let g = groups[n]
-                    let msg: Msg = match by { 0 => .Go(6), 1 => .Pick(g.project), _ => .Open(g.project, g.task) }
+                    let msg: Msg = match by { 0 => .Go(.Team), 1 => .Pick(g.project), _ => .Open(g.project, g.task) }
                     let st = ui.Style { hover_bg: .Some(rgb(v, RAISED)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 9.0) }
                     press(mut v, "row$n", "${g.name}, ${group_line(g)}", 0u8, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
                         let ink = body(mut v)

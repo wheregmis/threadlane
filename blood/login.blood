@@ -53,7 +53,7 @@ WantedBy=default.target
 fn systemctl(args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["systemctl", "--user"])
     for a in args { std.sys.arg(mut cmd, a) }
-    execute(cmd).status == "Done"
+    execute(cmd).status == DONE
 }
 
 /// Turn starting at login on or off. Returns what went wrong, or empty.

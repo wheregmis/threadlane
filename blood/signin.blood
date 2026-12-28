@@ -81,7 +81,7 @@ fn item_tools(dir: str, exe: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let tools = "$dir/tools"
     std.sys.Fs.make_dir_all(tools) ?? {}
     if exe.contains("'") || !save_projects("$tools/security", "#!/bin/sh\nexec '$exe' --claude-item \"$$@\"\n") { return "" }
-    if execute(std.sys.argv_command(["/bin/chmod", "755", "$tools/security"])).status == "Done" { move tools } else { "" }
+    if execute(std.sys.argv_command(["/bin/chmod", "755", "$tools/security"])).status == DONE { move tools } else { "" }
 }
 
 // On Linux, Claude keeps its sign-in in a file. It lasts some hours, and an agent cannot renew it, because its own

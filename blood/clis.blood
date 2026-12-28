@@ -99,8 +99,8 @@ fn check_clis() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
                 c.latest = version_in(value(std.json.Cursor.new(bytes.view_of()), "version"))
             }
             c.signed = match a {
-                0 => if ask_cli(["codex", "login", "status"], 20).status == "Done" { "yes" } else { "no" }
-                1 => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
+                CODEX => if ask_cli(["codex", "login", "status"], 20).status == DONE { "yes" } else { "no" }
+                CLAUDE => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
                 _ => ""
             }
         }
@@ -121,9 +121,9 @@ fn stored_renewal(home: str) -> Renewal needs { std.sys.Fs } { std.json.decode<R
 fn update_cli(home: str, a: u64) -> str needs { std.sys.Fs, std.sys.Process } {
     let _ = save_projects("$home/cli-update.json", std.json.encode(Renewal { agent: AGENTS[a] }))
     let before = version_in(ask_cli([BINS[a], "--version"], 20).output)
-    let done = ask_cli([BINS[a], if a == 2 { "upgrade" } else { "update" }], 600)
+    let done = ask_cli([BINS[a], if a == OPENCODE { "upgrade" } else { "update" }], 600)
     let after = version_in(ask_cli([BINS[a], "--version"], 20).output)
-    let words = if done.status != "Done" { "${AGENTS[a]} could not update: ${last_line(done.output)}" }
+    let words = if done.status != DONE { "${AGENTS[a]} could not update: ${last_line(done.output)}" }
         else if newer(after, before) { "${AGENTS[a]} is now version $after." }
         else { "${AGENTS[a]} still has version $after. If a newer one is out, update it the way you installed it." }
     let _ = own_process("--clis", "")
@@ -141,7 +141,7 @@ fn in_use(s: State, a: u64) -> bool {
 }
 
 /// Start the CLI's own sign-in, which opens a browser. Threadlane sees nothing of it.
-fn sign_in(a: u64) -> bool needs { std.sys.Process } { ask_cli(if a == 0 { ["codex", "login"] } else { ["claude", "auth", "login"] }, 600).status == "Done" }
+fn sign_in(a: u64) -> bool needs { std.sys.Process } { ask_cli(if a == CODEX { ["codex", "login"] } else { ["claude", "auth", "login"] }, 600).status == DONE }
 
 fn cli_words(c: Cli) -> str {
     if c.version.is_empty() { return "Not found on this computer" }

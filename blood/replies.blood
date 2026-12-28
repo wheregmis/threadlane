@@ -24,14 +24,14 @@ fn ask_text(plan: Plan) -> str {
 
 /// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
 fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if reply.status == "Done" {
+    if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
-            if hold(mut db, s, r, dir, reply, a, "Done")? { return }
+            if hold(mut db, s, r, dir, reply, a, DONE)? { return }
         }
     }
     settle(mut db, r, dir, reply)?
@@ -55,7 +55,7 @@ fn hold(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply, a: A
     let question = if asks { ask_text(a.plan) } else { whole_question(if project_of(s, r.id) is .Some(i) { s.projects[i].clone() } else { Project {} }, a.plan, r, s.team) }
     let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, job = '' WHERE id = ? AND live = 1",
-        [txt(if asks { "Waiting on you" } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(a.plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
+        [txt(if asks { WAITING } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(a.plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
     discard(dir)
     true
 }
@@ -65,7 +65,7 @@ fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<
     if text.trim().is_empty() { return false }
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at) SELECT id, request, question, ?, 1, ? FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(text.trim()), num(unix_now().to_u64()), num(r.id)])?
-        if run_sql(mut tx, "UPDATE runs SET status = 'Done', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(r.id)])? == 0 { return false }
+        if run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(r.id)])? == 0 { return false }
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: text.trim(), images: images.clone(), tree: r.tree.clone(), approved: true }
         enqueue(mut tx, task, next)? != 0
     }?

@@ -197,7 +197,7 @@ fn may_go_on(mut db: bsqlite.Database, task: u64) -> bool needs { std.sys.Fs } f
 fn waits_only(r: Run) -> bool { r.live && r.auto && r.job.is_empty() && r.due > 0 && r.tries == 0 }
 
 fn clear_wait(mut db: bsqlite.Database, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE runs SET status = 'Done', waiting = '', output = 'Not needed. You wrote first.', live = 0 WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [num(task)])?
+    let _ = run_sql(mut db, "UPDATE runs SET status = '$DONE', waiting = '', output = 'Not needed. You wrote first.', live = 0 WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [num(task)])?
 }
 
 /// What a lead sees of one task.
@@ -266,7 +266,7 @@ fn lead_context(s: State, i: u64, k: u64) -> str {
     std.text.join(rows, "\n\n")
 }
 
-priv fn told_test(text: str) -> Reply { Reply { status: "Done", output: text.clone(), session: "s-1" } }
+priv fn told_test(text: str) -> Reply { Reply { status: DONE, output: text.clone(), session: "s-1" } }
 
 test "a lead's changes are checked, shown and done" {
     let bad = ["{\"board\":[{\"act\":\"delete\",\"task\":1}]}", "{\"board\":[{\"act\":\"stop\"}]}", "{\"board\":[{\"act\":\"edit\",\"task\":1}]}", "{\"board\":[{\"act\":\"run\",\"task\":1,\"agent\":\"Bob\"}]}", "{\"board\":[{\"act\":\"read\",\"task\":1},{\"act\":\"stop\",\"task\":1}]}", "{\"wake\":\"1m\"}", "{\"wake\":\"1h\",\"ask\":\"Which?\"}", "{\"wake\":\"40d\"}"]

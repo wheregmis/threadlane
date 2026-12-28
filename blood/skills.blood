@@ -122,12 +122,12 @@ fn github_spot(link: str) -> Option<Source> {
 
 priv fn from_github(home: str, spot: Source, mut o: Offer) needs { std.sys.Process } {
     let commit = gh(home, ["api", "repos/${spot.repo}/commits/${spot.at}", "--jq", ".sha"])
-    if commit.status != "Done" || commit.output.len() != 40 { o.problem = "GitHub does not show ${spot.repo} at ${spot.at}: ${headline(commit.output, 200)}"; return }
+    if commit.status != DONE || commit.output.len() != 40 { o.problem = "GitHub does not show ${spot.repo} at ${spot.at}: ${headline(commit.output, 200)}"; return }
     o.rev = commit.output.clone()
     o.license = gh(home, ["api", "repos/${spot.repo}", "--jq", ".license.spdx_id // \"\""]).output
     let tree = gh(home, ["api", "repos/${spot.repo}/git/trees/${o.rev}?recursive=1", "--jq", "(if .truncated then \"cut\" else \"whole\" end), (.tree[] | select(.type == \"blob\") | [.sha, (.size | tostring), .mode, .path] | join(\" \"))"])
     let rows = std.text.lines(tree.output)
-    if tree.status != "Done" || rows.is_empty() { o.problem = "Cannot list the files of ${spot.repo}: ${headline(tree.output, 200)}"; return }
+    if tree.status != DONE || rows.is_empty() { o.problem = "Cannot list the files of ${spot.repo}: ${headline(tree.output, 200)}"; return }
     if rows[0] == "cut" { o.problem = "${spot.repo} has too many files for GitHub to list."; return }
     let found: Vec<(str, u64, str, str)> = []
     let paths: Vec<str> = []
@@ -152,7 +152,7 @@ priv fn from_github(home: str, spot: Source, mut o: Offer) needs { std.sys.Proce
         size += len
         if size > SHELF_LIMIT * 2 || files.len() >= SKILL_FILES * 3 { o.problem = "It is larger than ${SHELF_LIMIT / 524288} MB or ${SKILL_FILES * 3} files. Link to one of its folders."; return }
         let text = gh(home, ["api", "-H", "Accept: application/vnd.github.raw", "repos/${spot.repo}/git/blobs/$sha"])
-        if text.status != "Done" { o.problem = "Cannot read $path from GitHub: ${headline(text.output, 200)}"; return }
+        if text.status != DONE { o.problem = "Cannot read $path from GitHub: ${headline(text.output, 200)}"; return }
         if text.output.contains("\u{FFFD}") || text.output.contains("\0") { o.left.push("$path: it is not text"); continue }
         files.push(Paper { path: path.clone(), text: "${text.output}\n" })
     }

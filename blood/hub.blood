@@ -1,5 +1,25 @@
 namespace threadlane
 const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
+// Each one's place in AGENTS. Tickets to other machines carry it.
+const CODEX: u64 = 0
+const CLAUDE: u64 = 1
+const OPENCODE: u64 = 2
+const ANTIGRAVITY: u64 = 3
+
+// The statuses that code asks about. They are stored, sent to other machines and shown as they are. Any other status is
+// a failure in words, such as "Failed (exit 1)".
+const DONE: str = "Done"
+const QUEUED: str = "Queued"
+const RUNNING: str = "Running"
+const WAITING: str = "Waiting on you"
+const APPROVED: str = "Approved"
+const DECLINING: str = "Declining"
+const STOPPED: str = "Stopped"
+const DECLINED: str = "Declined"
+const CANCELLED: str = "Cancelled"
+const NO_START: str = "Launch failed"
+const TIMED_OUT: str = "Timed out"
+
 
 @derive(std.Json) struct Run {
     task: u64
@@ -73,20 +93,20 @@ const NO_LAUNCH: str = "Check that the agent CLI is installed and on PATH."
 
 fn exit_words(status: std.sys.Exit) -> str {
     match status {
-        .Code { code: n } => if n == 0 { "Done" } else { "Failed (exit $n)" }
+        .Code { code: n } => if n == 0 { DONE } else { "Failed (exit $n)" }
         _ => "Interrupted"
     }
 }
 
 fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
     let result = std.sys.run_bytes(cmd, CAPTURE) ?? return Reply {
-        status: "Launch failed", output: NO_LAUNCH.clone()
+        status: NO_START, output: NO_LAUNCH.clone()
     }
     let status = exit_words(result.status)
     let out = std.text.from_utf8_lossy(result.stdout.view_of())
     let err = std.text.from_utf8_lossy(result.stderr.view_of())
-    let body = if status == "Done" && !out.is_empty() { out.clone() } else { "$out\n$err" }
-    Reply { status: if result.timed_out { "Timed out" } else { move status },
+    let body = if status == DONE && !out.is_empty() { out.clone() } else { "$out\n$err" }
+    Reply { status: if result.timed_out { TIMED_OUT } else { move status },
         output: if result.truncated { "$body\n[Output truncated]" } else { move body } }
 }
 
@@ -95,7 +115,7 @@ fn latest(p: Project, k: u64) -> str {
         let run = p.runs[p.runs.len() - 1 - n]
         if run.task == k && !taken_back(run) { return run.status.clone() }
     }
-    "Queued"
+    QUEUED
 }
 
 test "older project snapshots and duplicate task names" {
@@ -126,7 +146,7 @@ fn busy(s: State, node: str) -> bool {
 fn finished(p: Project, k: u64) -> bool {
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.task == k && !r.publish { return r.status == "Done" }
+        if r.task == k && !r.publish { return r.status == DONE }
     }
     false
 }
@@ -277,7 +297,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
                 else { "" }
-            if !err.is_empty() { settle(mut db, r, dir, Reply { status: "Launch failed", output: move err })? }
+            if !err.is_empty() { settle(mut db, r, dir, Reply { status: NO_START, output: move err })? }
             return
         }
         pick.reason = "Cannot write to $pool"
@@ -346,7 +366,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if since == 0 { let _ = save_projects("$dir/stop", "") }
         // A machine that is away cannot confirm. Give it half a minute.
         else if r.node != "Local" && std.sys.Clock.wall().ns - since > 30000000000 && !offers(s, r.node, agent_index(r.agent)) {
-            settle(mut db, r, dir, Reply { status: "Stopped", output: "${r.node} did not answer, so the agent may still be running there.\n\n${r.output}" })?
+            settle(mut db, r, dir, Reply { status: STOPPED, output: "${r.node} did not answer, so the agent may still be running there.\n\n${r.output}" })?
             return
         }
     }
@@ -357,7 +377,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, 1)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64())])?
-            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved' WHERE id = ?", [num(r.id)])?
+            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = '$APPROVED' WHERE id = ?", [num(r.id)])?
         }?
         return
     }
@@ -365,8 +385,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     if !shown.is_empty() && shown != r.output {
         let _ = run_sql(mut db, "UPDATE runs SET output = ? WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
     }
-    let status = if !job.request.is_empty() { "Waiting on you" } else if std.sys.Fs.exists("$dir/holding") ?? false { "Approved" }
-        else if std.sys.Fs.exists("$dir/claimed") ?? false { "Running" } else { "Queued" }
+    let status = if !job.request.is_empty() { WAITING } else if std.sys.Fs.exists("$dir/holding") ?? false { APPROVED }
+        else if std.sys.Fs.exists("$dir/claimed") ?? false { RUNNING } else { QUEUED }
     if status == r.status && job.request == r.request { return }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND request = ?",
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?

@@ -36,7 +36,7 @@ fn add_picture(mut s: State, path: str, name: str) -> str needs { std.sys.Fs, st
     // A screenshot of a large display is several megabytes.
     if raw.len() > PICTURE_BYTES / 4 && std.os.macos() {
         let small = execute(std.sys.argv_command(["/usr/bin/sips", "-Z", PICTURE_SIDE.clone(), "-s", "format", "jpeg", path.clone(), "--out", copy.clone()]))
-        if small.status == "Done" { raw = std.sys.Fs.read_regular_bounded(copy, 52428800) ?? raw }
+        if small.status == DONE { raw = std.sys.Fs.read_regular_bounded(copy, 52428800) ?? raw }
     }
     let total = raw.len()
     for p in s.pics { total += (std.sys.Fs.lstat(p.path) ?? continue).len }

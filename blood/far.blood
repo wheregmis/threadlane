@@ -398,7 +398,7 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 priv fn stays_with_window(msg: Msg) -> bool {
     match msg {
         .Tick | .AskSpace(_) | .Edit(_) | .Follow(_) | .Look(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
-        .Go(page) => page != 4 && page != SETTINGS && page != USAGE
+        .Go(page) => page != .Machines && page != .Settings && page != .Usage
         _ => false
     }
 }
@@ -497,7 +497,7 @@ test "a linked space has the other computer's board, and a click is done there" 
         assert save_projects("/there/waiting", "3") && save_projects("/there/settings.json", "secret")
         let c = Call {}
         take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
-        let s = State { projects: [], home: "/here", page: 9 }
+        let s = State { projects: [], home: "/here", page: .Home }
         let _ = sync(mut here, mut s)?
         assert s.projects[0].tasks == ["Fix \"export\"\nnow"] && c.task > 0 && (std.sys.Fs.read_text("/here/waiting") ?? "") == "3" && !(std.sys.Fs.exists("/here/settings.json") ?? true)
         // Nothing is sent twice.
@@ -541,7 +541,7 @@ priv fn shape_of(source: str, name: str) -> str {
 test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
-        for (file, names) in [("far", "Mark Table Call Parcel Wish"), ("model", "Msg State"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("settings", "Settings"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("options", "Choose"), ("projects", "Found")
+        for (file, names) in [("far", "Mark Table Call Parcel Wish"), ("model", "Page Msg State"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("settings", "Settings"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("options", "Choose"), ("projects", "Found")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("updates", "Upgrade"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
@@ -551,6 +551,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "2 18412962522072289319"
+        assert "$FAR_VERSION ${hash_of(all)}" == "2 6429956685997850548"
     }
 }

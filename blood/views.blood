@@ -9,8 +9,8 @@ fn short_label(value: str, limit: u64) -> str {
 /// A task that never ran has no status of its own, so it must not read as waiting for a machine.
 fn state(p: Project, k: u64) -> str {
     // A goal is not done while tasks from its plan are.
-    if p.leads.contains(k) && latest(p, k) == "Done" {
-        for run in p.runs { if run.live && run.task < p.goals.len() && p.goals[run.task] == p.ids[k] { return "Running" } }
+    if p.leads.contains(k) && latest(p, k) == DONE {
+        for run in p.runs { if run.live && run.task < p.goals.len() && p.goals[run.task] == p.ids[k] { return RUNNING } }
     }
     if last_run(p, k) is .None { "Not started" } else { latest(p, k) }
 }
@@ -71,7 +71,7 @@ fn task_card(p: Project, k: u64, mut v: ui.View<Msg>) {
             para(mut v, "meta", if worker.is_empty() { tag(p, k) } else { "${tag(p, k)} · $worker" }, quiet)
             // The lane already says the common statuses.
             // The task's page has the exit code. It does not fit on a card in the small window.
-            if !(status == "Not started" || status == "Running" || status == "Waiting on you" || status == "Done") { chip(mut v, "state", if status.starts_with("Failed (") { "Failed" } else { status }) }
+            if !(status == "Not started" || status == RUNNING || status == WAITING || status == DONE) { chip(mut v, "state", if status.starts_with("Failed (") { "Failed" } else { status }) }
         }
     }
 }
@@ -210,8 +210,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 16.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(2)) }
-                else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(2)) }
+                if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(.Tasks)) }
+                else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
                 chip(mut v, "state", if away(p, k) == LATER { "Later" } else if away(p, k) > 0 { "Archived" } else { state(p, k) })
@@ -421,7 +421,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                             let quiet = meta(mut v)
                             v.text("agent", if r.publish { publish_name(r) } else { run_name(r) }, name)
                             if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
-                            if r.status != "Done" { chip(mut v, "state", r.status) }
+                            if r.status != DONE { chip(mut v, "state", r.status) }
                             push(mut v)
                             button(mut v, "open", "", "Open ${tag(p, r.task)}", .Quiet, .Task(r.task))
                         }
@@ -662,7 +662,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                 }
                 if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }
                 if is_paused(s, name) { chip(mut v, "paused", "Paused") }
-                if busy(s, name) { chip(mut v, "state", "Running") }
+                if busy(s, name) { chip(mut v, "state", RUNNING) }
                 if picked { icon(mut v, "on", "checkmark.circle.fill", 15.0, GREEN) }
             }
             if picked {
@@ -744,7 +744,7 @@ fn history(p: Project, mut v: ui.View<Msg>) {
         return
     }
     let done = 0u64
-    for run in p.runs { if run.status == "Done" { done += 1 } }
+    for run in p.runs { if run.status == DONE { done += 1 } }
     let quiet = muted(mut v)
     v.text("summary", "${p.runs.len()} runs · $done done", quiet)
     v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>

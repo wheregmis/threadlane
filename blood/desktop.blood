@@ -26,7 +26,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     // A lead reads the checkout and never edits it.
     let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
     if !model_ready(mut s) { return }
-    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree, approved: mode_for(s.team, s.projects[i], s.role) > 0 }
+    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: QUEUED, node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree, approved: mode_for(s.team, s.projects[i], s.role) > 0 }
     run.images = packed(s)
     if queue(mut db, mut s, i, k, run)? { drop_pictures(mut s) }
 }
@@ -52,7 +52,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         if reply_to(mut db, s.projects[i].ids[r.task], r, text, packed(s))? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
     hold_back(mut run)
     run.images = packed(s)
     if queue(mut db, mut s, i, r.task, run)? { s.follow = ""; s.review = Review {}; drop_pictures(mut s) }
@@ -68,7 +68,7 @@ fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.F
         s.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), status: "Queued", node: r.node.clone(), prompt: s.projects[i].tasks[r.task].clone(), tree: r.tree.clone(), publish: true }
+    let run = Run { task: r.task, agent: r.agent.clone(), status: QUEUED, node: r.node.clone(), prompt: s.projects[i].tasks[r.task].clone(), tree: r.tree.clone(), publish: true }
     let _ = queue(mut db, mut s, i, r.task, run)?
 }
 
@@ -81,7 +81,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys
         return
     }
     if !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone(), approved: mode_for(s.team, p, s.role) > 0 }
+    let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: mode_for(s.team, p, s.role) > 0 }
     hold_back(mut run)
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
@@ -157,20 +157,20 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.projects[i].task_draft = ""
             let _ = sync(mut db, mut s)?
             let k = s.projects[i].tasks.len() - 1
-            navigate(mut s, 2)
+            navigate(mut s, .Tasks)
             s.task = .Some(k)
             s.selected = s.projects[i].tasks[k].clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
         .Go(page) => {
-            if page == 4 { sweep_later("look") }
-            if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
-            if page == USAGE {
+            if page == .Machines { sweep_later("look") }
+            if page == .Approvals { s.decided = decisions(mut db, s.projects[i].id)? }
+            if page == .Usage {
                 show_usage(mut s)
                 s.figures = figures(mut db, s, s.use_from, s.use_now)?
                 let _ = own_process("--limits", "")
             }
-            if page == SETTINGS {
+            if page == .Settings {
                 s.login = at_login()
                 s.quiet_text = hours_text(s.settings)
                 s.setups = stored_setups(s.home)
@@ -225,7 +225,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if k >= s.projects[i].tasks.len() { return }
             let wrong = put_away(mut db, s, i, k, gone)?
             // The task leaves the board, so its page would show nothing that can be done.
-            if wrong.is_empty() && gone > 0 { navigate(mut s, 2); sweep_later("archived") }
+            if wrong.is_empty() && gone > 0 { navigate(mut s, .Tasks); sweep_later("archived") }
             s.notice = move wrong
         }
         .SaveBase => {
@@ -248,7 +248,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .SkipNews(url) => { for p in s.pulls { if p.url == url { settle_news(mut db, p)? } } }
         .AddNote => {
             let project = if s.note_all { 0 } else { s.projects[i].id }
-            if !s.note_name.trim().is_empty() { s.notice = save_page(mut db, project, 0, Page { name: s.note_name.clone(), text: s.note.clone() })? }
+            if !s.note_name.trim().is_empty() { s.notice = save_page(mut db, project, 0, NotePage { name: s.note_name.clone(), text: s.note.clone() })? }
             else if !add_note(mut db, project, 0, s.note, NOTE_SHOWN)? { return }
             if s.notice.is_empty() { s.note = ""; s.note_name = "" }
         }
@@ -374,15 +374,15 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let (wrong, _) = follow_thread(mut db, s, i, s.projects[i].task_draft, 0)?
             if !wrong.is_empty() { s.notice = move wrong; return }
             s.projects[i].task_draft = ""
-            navigate(mut s, 2)
+            navigate(mut s, .Tasks)
         }
         .Unfollow(task, url) => { let _ = unfollow(mut db, task, url)? }
         .ReviewLink(url) => {
             if review_pull(mut db, mut s, i, url, "")? == 0 { return }
             if thread_url(s.projects[i].task_draft) == url { s.projects[i].task_draft = "" }
-            navigate(mut s, 2)
+            navigate(mut s, .Tasks)
         }
-        .ReviewWork(k) => { if k < s.projects[i].ids.len() && review_task(mut db, mut s, i, k, "")? != 0 { navigate(mut s, 2) } }
+        .ReviewWork(k) => { if k < s.projects[i].ids.len() && review_task(mut db, mut s, i, k, "")? != 0 { navigate(mut s, .Tasks) } }
         .SendReview(k) => { if k < s.projects[i].ids.len() && send_review(mut db, mut s, i, k)? { s.task = .Some(spot(s.projects[i], s.projects[i].after[k][0]) ?? k) } }
         .Submit => {
             if s.creating {
@@ -393,8 +393,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 }
                 let _ = add_task(mut db, s.projects[i].id, title, TASK, [])?
                 s.projects[i].task_draft = ""
-                navigate(mut s, 2)
-            } else if s.page == 1 { send_chat(mut db, mut s)? }
+                navigate(mut s, .Tasks)
+            } else if s.page == .Chat { send_chat(mut db, mut s)? }
         }
         .OpenFolder => {
             let path = chosen_folder(mut s)
@@ -404,7 +404,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if select_folder(mut s, path) {
                 s.target = 0
                 s.folder = ""
-                navigate(mut s, 2)
+                navigate(mut s, .Tasks)
             }
         }
         .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
@@ -485,8 +485,8 @@ priv fn linux_pick(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, 
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
     let answer = execute(cmd)
-    if answer.status == "Launch failed" { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
-    if answer.status != "Done" || !answer.output.starts_with("/") { return .None }
+    if answer.status == NO_START { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
+    if answer.status != DONE || !answer.output.starts_with("/") { return .None }
     .Some([answer.output.trim()])
 }
 
@@ -535,7 +535,7 @@ priv fn pick_import() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.
 
 /// What `threadlane space …` answers. Another process does it, because this one has a board open.
 priv fn ask_space(args: Vec<str>) -> Reply needs { std.sys.Process } {
-    let exe = std.sys.Process.self_path() ?? return Reply { status: "Launch failed", output: "Could not start threadlane." }
+    let exe = std.sys.Process.self_path() ?? return Reply { status: NO_START, output: "Could not start threadlane." }
     let cmd = std.sys.argv_command([exe.clone(), "space"])
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
@@ -579,7 +579,7 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     let found = find_space(root, name) ?? { s.notice = "There is no space $name."; return }
     if found == s.space { return }
     enter_space(root, found)
-    let next = State { desktop: true, light: s.light, login: s.login, page: 9 }
+    let next = State { desktop: true, light: s.light, login: s.login, page: .Home }
     let other = open_board("", mut next) catch { e => { enter_space(root, s.space); fail e } }
     let first = ""
     for p in next.projects { if p.gone_as == 0 && !p.directory.is_empty() { first = p.directory.clone() } }
@@ -600,7 +600,7 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
         return
     }
     let _ = save_projects("$root/space", found)
-    next.page = 9
+    next.page = .Home
     take_notices(mut next)
     next.space = move found
     next.spaces = list_spaces(root)
@@ -694,7 +694,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     if x.space == state.space || went {
                         press = .None
                         state.notice = ""
-                        if x.space == state.space { msg = respond(state, x) ?? { late = true; .Go(0) } }
+                        if x.space == state.space { msg = respond(state, x) ?? { late = true; .Go(.Inbox) } }
                     } else { went = true; msg = .Space(x.space.clone()) }
                 }
             }
@@ -745,9 +745,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     // The dialog asked about replacing a file, so an older export stays until the new one is whole.
                     let part = "$file.${std.sys.Process.pid()}"
                     let r = ask_space(["export", name.clone(), part.clone()])
-                    let kept = r.status == "Done"
+                    let kept = r.status == DONE
                     if kept { std.sys.Fs.rename(part, file) ?? { kept = false; std.sys.Fs.remove(part) ?? {} } }
-                    state.notice = if kept { "Exported $name to $file. Keep it private: it holds your prompts, results and rules." } else if r.status == "Done" { "Cannot write $file." } else { r.output.clone() }
+                    state.notice = if kept { "Exported $name to $file. Keep it private: it holds your prompts, results and rules." } else if r.status == DONE { "Cannot write $file." } else { r.output.clone() }
                 }
             }
             if msg is .ImportSpace {
@@ -758,7 +758,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     if !called.is_empty() { args.push(called) }
                     let r = ask_space(args)
                     state.notice = r.output.replace("Choose another name.", "Type another name beside New space, then import again.")
-                    if r.status == "Done" { state.space_name = ""; state.spaces = list_spaces(root_dir()) }
+                    if r.status == DONE { state.space_name = ""; state.spaces = list_spaces(root_dir()) }
                 }
             }
             if msg is .DropSpace(name) {
@@ -772,7 +772,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
-            if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
+            if msg is .Tick && state.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
             // The process of a window that was just closed may have held the place of this one's.
             if msg is .Tick && ticks % (if state.asked is .Some(_) { 2 } else { 20 }) == 0 { start_mirrors(root_dir()) }
             if msg is .Tick && ticks % 6 == 1 {
@@ -792,15 +792,15 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             on(mut state, move msg, mut cmds)
             if late { state.notice = "This question was already answered, or it changed since that notification." }
             if state.offer.busy { state.offer = stored_offer(state.home) }
-            if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
-                if state.page == 4 {
+            if (state.page == .Machines || state.page == .Settings) && !state.scanning {
+                if state.page == .Machines {
                     if away is .Some(_) {
                         let told = std.json.decode<Vec<Vec<str>>>(std.sys.Fs.read_text("${state.home}/machines.json") ?? "") ?? []
                         if told.len() == 2 { state.machines = told[0].clone(); state.updates = told[1].clone() }
                     } else { update_machines(mut state) }
                 }
                 state.copies = stored_copies(state.home)
-                if state.page == SETTINGS { show_clis(mut state) }
+                if state.page == .Settings { show_clis(mut state) }
                 if state.upgrading {
                     let found = stored_update(state.home)
                     if found.checked { state.upgrade = move found; state.upgrading = false }
@@ -849,7 +849,7 @@ test "the window queues work, keeps one chat session and orders tasks" {
         act(mut db, mut s, .Publish(0))?
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
         // Chat: the second message waits for the first answer, then resumes that session.
-        on(mut s, .Go(1), mut cmds)
+        on(mut s, .Go(.Chat), mut cmds)
         on(mut s, .Edit("Explain this checkout"), mut cmds)
         act(mut db, mut s, .Submit)?
         assert s.projects[0].turns == [2] && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()

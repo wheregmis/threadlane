@@ -40,7 +40,7 @@ fn next_project(mut s: State) {
     if s.projects[s.project].gone_as == 0 { return }
     for n in 0..s.projects.len() { if s.projects[n].gone_as == 0 { select_project(mut s, n); return } }
     // The last one stays open, with a way to bring it back.
-    navigate(mut s, 2)
+    navigate(mut s, .Tasks)
 }
 
 /// Archive tasks that were done long enough ago. One with an open pull request, or with work that builds on it, still matters.

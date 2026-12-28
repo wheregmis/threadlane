@@ -119,7 +119,7 @@ test "a mention is found where the text changed and replaced by what was picked"
     assert m.box == TASK_BOX && m.start == 9 && m.end == 13 && m.word == "exp"
     assert seek_mention(TASK_BOX, "a@", "a@b").box == 0 && seek_mention(TASK_BOX, "@a", "@a ").box == 0
     assert seek_mention(TASK_BOX, "@o", "@oo").word == "oo" && seek_mention(TASK_BOX, "é @", "é @é").word == "é"
-    let s = State { page: 1, team: [Member { name: "Reviewer", agent: "Claude" }] }
+    let s = State { page: .Chat, team: [Member { name: "Reviewer", agent: "Claude" }] }
     s.projects[0].tasks = ["Fix export", "Test it"]
     s.projects[0].ids = [4, 9]
     s.projects[0].draft = "Fix like @exp please"

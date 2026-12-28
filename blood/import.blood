@@ -36,7 +36,7 @@ fn copy_space(from: str, to: str) -> str needs { std.sys.Fs, std.sys.Process, st
             let cmd = std.sys.argv_command(["/bin/cp", flag.clone()])
             for f in files { std.sys.arg(mut cmd, f) }
             std.sys.arg(mut cmd, "$to/")
-            done = execute(cmd).status == "Done"
+            done = execute(cmd).status == DONE
         }
         if !done { return "Cannot copy $from/hub.db." }
         if marks(from) == before { return "" }
@@ -175,7 +175,7 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
             let who = cast(team, text_at(tasks, i, 5).trim().replace(" ", "-"), "") ?? Run { task: 0, agent: "Claude", status: "" }
             // There is no session or worktree to continue, only the result.
             let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, 0",
-                [num(id), txt(who.agent), txt(who.role), txt(who.model), txt(if status == "done" { "Done" } else { "Failed" }), txt(result)])?
+                [num(id), txt(who.agent), txt(who.role), txt(who.model), txt(if status == "done" { DONE } else { "Failed" }), txt(result)])?
         }
         for pair in fresh {
             let after: Vec<u64> = []

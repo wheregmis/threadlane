@@ -26,7 +26,7 @@ const PLAN_LIMIT: u64 = 12
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
     // Longer notes, and rules that only a nightly tidying offers the person.
-    @std.Json(omit_empty) pages: Vec<Page> = []
+    @std.Json(omit_empty) pages: Vec<NotePage> = []
     @std.Json(omit_empty) suggest: Vec<str> = []
     @std.Json(omit_empty) github: Vec<Deed> = []
     // The agent has more to do once its GitHub requests are done.
@@ -138,7 +138,7 @@ fn plan_question(plan: Plan, r: Run, team: Vec<Member>) -> str {
 
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if reply.status == "Done" {
+    if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
         if !a.problem.is_empty() {
             reply.status = "Plan unreadable"
@@ -148,7 +148,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
-            if hold(mut db, s, r, dir, reply, a, "Waiting on you")? { return }
+            if hold(mut db, s, r, dir, reply, a, WAITING)? { return }
         }
     }
     settle(mut db, r, dir, reply)?
@@ -196,7 +196,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 if said != "later" { let _ = enqueue(mut tx, id, r)? }
             }
         }
-        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { "Done" } else { "Declined" }), num(run)])?
+        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { DONE } else { DECLINED }), num(run)])?
         // The reason goes back to the same session, so the agent can propose something better.
         if !refusal(said).is_empty() && !text_at(rows, 0, 8).is_empty() {
             let _ = enqueue(mut tx, num_at(rows, 0, 1), Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), approved: true

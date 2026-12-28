@@ -87,7 +87,7 @@ fn free_kb(path: str) -> u64 needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/bin/df", "-Pk", path.clone()])
     cmd.stdout = .Capture
     let r = execute(cmd)
-    if r.status == "Done" { df_free(r.output) } else { 0 }
+    if r.status == DONE { df_free(r.output) } else { 0 }
 }
 
 /// The free space in the last line of `df -Pk`. The columns are counted from the end, because a name can hold spaces.
@@ -139,7 +139,7 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
                     let store = git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
                     // Without --force, Git refuses a copy with changes that are not committed.
                     // Images for a pull request are not work.
-                    if !busy && store.status == "Done" && git(path, ["clean", "-fdxq", "--", IMAGES_DIR.clone()]).status == "Done" && git(store.output, ["worktree", "remove", "--", path.clone()]).status == "Done" { c.removed += 1; continue }
+                    if !busy && store.status == DONE && git(path, ["clean", "-fdxq", "--", IMAGES_DIR.clone()]).status == DONE && git(store.output, ["worktree", "remove", "--", path.clone()]).status == DONE { c.removed += 1; continue }
                     c.kept += 1
                 }
                 left.push(path.clone())

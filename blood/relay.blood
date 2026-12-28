@@ -108,7 +108,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     } else if !save_projects("$dir/ticket", raw) { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
         if !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg) {
-            let err = Reply { status: "Launch failed", output: "Check the worker checkout and CLI installation." }
+            let err = Reply { status: NO_START, output: "Check the worker checkout and CLI installation." }
             u.result = std.json.encode(err)
             if !save_projects("$dir/result", u.result) { return .None }
             return .Some(move u)
@@ -384,7 +384,7 @@ fn update_answer(node: str, r: Reply) -> str {
     if r.status == "Failed (exit 127)" { return "Threadlane is not installed on $node. Run install.sh there once." }
     if r.status == "Failed (exit 255)" { return "Cannot reach $node: ${short_label(last_line(r.output), 200)}" }
     // A key that may only start work gets no further.
-    if r.status == "Timed out" { "$node did not finish the update in 15 minutes." } else { "$node did not answer. If its SSH key may only start work, run install.sh there." }
+    if r.status == TIMED_OUT { "$node did not finish the update in 15 minutes." } else { "$node did not answer. If its SSH key may only start work, run install.sh there." }
 }
 
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {

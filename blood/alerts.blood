@@ -131,7 +131,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
         for p in s.projects {
             for r in p.runs {
                 // The person ended the others.
-                if r.id != id || column(r.status) != 2 || r.status == "Cancelled" || r.status == "Declined" || r.status == "Stopped" { continue }
+                if r.id != id || column(r.status) != 2 || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { continue }
                 post.push(Alert { id: "end-${p.ids[r.task]}", title: "${project_name(p)}: ${r.status}", body: "${task_name(p, r.task)}\n${headline(r.output, 300)}" })
             }
         }
@@ -175,7 +175,7 @@ fn open_alert(s: State, id: str) -> Msg {
         for i in 0..s.projects.len() { if spot(s.projects[i], task) is .Some(k) { return .Open(i, k) } }
     }
     if id.starts_with("space-") { return .Space(id[6..id.len()].clone()) }
-    .Go(0)
+    .Go(.Inbox)
 }
 
 /// What a press on a notification asks for. None if its question is no longer open, or no longer the one that was shown.
@@ -304,7 +304,7 @@ test "a question is announced once, reminded once, and withdrawn when answered" 
     let ended = announce(mut s, 5001)
     assert ended.1.len() == 1 && ended.1[0] == asked.0[0].id && ended.0.len() == 1 && ended.0[0].id == "end-4"
     assert announce(mut s, 5002).0.is_empty()
-    assert open_alert(s, "end-4") is .Open(0, 0) && open_alert(s, "end-99") is .Go(0)
+    assert open_alert(s, "end-4") is .Open(0, 0) && open_alert(s, "end-99") is .Go(.Inbox)
 }
 
 test "a notification answers only the question it showed in full" {

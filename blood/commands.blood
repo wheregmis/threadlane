@@ -251,7 +251,7 @@ priv fn notes_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
         if n != 3 || !add_note(mut db, place, 0, args[2], NOTE_SHOWN)? { return problem("That note is empty or already there.") }
     } else if n == 4 && args[1] == "write" {
         let text = if args[3].starts_with("https://") { args[3].clone() } else { std.sys.Fs.read_text(std.path.resolve(args[3]) ?? args[3].clone()) ?? return problem("Cannot read ${args[3]}.") }
-        let wrong = save_page(mut db, place, 0, Page { name: args[2].clone(), text })?
+        let wrong = save_page(mut db, place, 0, NotePage { name: args[2].clone(), text })?
         if !wrong.is_empty() { return problem(wrong) }
     } else if n == 2 && args[1] == "off" {
         let _ = set_dream(mut db, s, Routine { project, rule: "", agent: "", node: "" }, false)?
@@ -805,7 +805,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 let now = s.projects[at.project].runs[j]
                 if !now.live {
                     say("${now.status}\n${now.output}")
-                    return if now.status == "Done" { 0u8 } else { 1u8 }
+                    return if now.status == DONE { 0u8 } else { 1u8 }
                 }
                 if !now.request.is_empty() && now.request != asked {
                     asked = now.request.clone()
