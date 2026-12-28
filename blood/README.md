@@ -355,9 +355,14 @@ Each project's **Approvals** tab offers four modes.
   In Chat, the project's lead likewise starts up to 12 tasks when it answers
   a message you wrote, and reports once when they have ended. **Stop all** below its
   answer stops them and their reviews without a report. Mixed plans and later
-  proposals still go to Inbox. Eligible tasks that
-  finish with changes get a separate read-only review. Sending findings
-  back is manual. Delegated runs use quota and have no automatic retry
+  proposals still go to Inbox.
+  The lead also hears when one of these tasks fails, asks something or gets review
+  findings. It can answer an agent from your message, the notes or the code, and
+  send work back up to two times for each message of yours. What it says to them is in Chat.
+  A question that it leaves alone waits in Inbox. Tasks you start yourself do not
+  wake it. Eligible tasks that
+  finish with changes get a separate read-only review. For goals and tasks of
+  your own, sending findings back is manual. Delegated runs use quota and have no automatic retry
   or backup CLI.
 
 In **Approvals → Automatic work in this project**, each feature can be

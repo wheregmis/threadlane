@@ -41,6 +41,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if start_asked(mut db, s, r, reply, mut a)? { discard(dir); return }
+            if follow_through(mut db, s, r, reply, mut a)? { discard(dir); return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }
             if hold(mut db, s, r, dir, reply, a, DONE)? { return }
         }

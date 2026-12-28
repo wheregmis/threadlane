@@ -93,6 +93,7 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
         if job.request.is_empty() { continue }
         let p = s.projects[job.project]
         let r = p.runs[job.index]
+        if lead_reads(p, r) { continue }
         open.push(ask_alert(p, r, job))
     }
     for x in s.pulls {

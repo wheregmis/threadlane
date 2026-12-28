@@ -100,7 +100,7 @@ fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env
     let rows: Vec<str> = []
     let who = crew(s, s.projects[i], r)
     if !who.is_empty() { rows.push("Agents you can give tasks to: ${std.text.join(who, ", ")}. Choose one whose role in parentheses fits, and name it without its role.") }
-    if !r.auto && lead_starts(s, s.projects[i], r) { rows.push("Tasks that you propose in answer to the person's own message start at once, without a yes. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
+    if !r.auto && lead_starts(s, s.projects[i], r) { rows.push("Tasks that you propose in answer to the person's own message start at once, without a yes, and so do \"message\" and \"run\" in a board block. So propose them only when the person wants something done, and say how you split the work. If it is unclear what they want, ask first and leave the block out.") }
     let more = lead_context(s, i, r.task)
     if !more.is_empty() { rows.push(move more) }
     std.text.join(rows, "\n\n")
@@ -110,16 +110,19 @@ fn chat_context(s: State, i: u64, r: Run) -> str needs { std.sys.Fs, std.sys.Env
 /// its block. News, reports and timers do not count, and neither does the reason for a no.
 fn answers_person(p: Project, r: Run) -> bool {
     if r.task >= p.tasks.len() || p.tasks[r.task].kind != CHAT || r.publish { return false }
-    if !r.auto { return !r.prompt.starts_with(DECLINED_PLAN) }
-    if !r.prompt.starts_with(READ_BACK) && !r.prompt.starts_with(SENT_BACK) { return false }
-    let before: Option<u64> = .None
-    for n in 0..p.runs.len() { if p.runs[n].task == r.task && p.runs[n].id < r.id && !p.runs[n].publish && !taken_back(p.runs[n]) { before = .Some(n) } }
-    if before is .Some(n) { answers_person(p, p.runs[n]) } else { false }
+    let root = root_of(p, r)
+    !root.auto && !root.prompt.starts_with(DECLINED_PLAN)
 }
 
 /// Whether the project's lead may start what the person asks for in Chat.
 fn lead_starts(s: State, p: Project, r: Run) -> bool {
     if lead_of(s, p) is .Some(m) { m.name == r.role && mode_for(s.team, p, r.role) == 3 && auto_enabled(s, p.id, "lead") && !p.paused && p.gone_as == 0 } else { false }
+}
+
+/// Why this run may not start by itself.
+fn blocked_words(s: State, p: Project, by: Run) -> str {
+    if (by.agent != "Codex" || by.node != "Local") && !auto_enabled(s, p.id, "workers") { return "${run_name(by)} may not work alone here. To allow it, switch on \"${AUTO_LABELS[3]}\" in Approvals" }
+    "the settings for ${run_name(by)} or for ${if by.node == "Local" { "this computer" } else { by.node }} do not let it work alone here"
 }
 
 /// Why a plan of a lead that may start work still waits for a yes, or empty.
@@ -135,9 +138,7 @@ priv fn held_back(s: State, p: Project, r: Run, plan: Plan) -> str {
         all.push(move by)
     }
     for by in all {
-        if can_delegate(s, p, by) { continue }
-        if (by.agent != "Codex" || by.node != "Local") && !auto_enabled(s, p.id, "workers") { return "${run_name(by)} may not work alone here. To allow it, switch on \"${AUTO_LABELS[3]}\" in Approvals" }
-        return "the settings for ${run_name(by)} or for ${if by.node == "Local" { "this computer" } else { by.node }} do not let it work alone here"
+        if !can_delegate(s, p, by) { return blocked_words(s, p, by) }
     }
     ""
 }
@@ -184,6 +185,8 @@ fn stop_all(mut db: bsqlite.Database, s: State, run: u64) needs { std.sys.Fs } f
     for p in s.projects {
         let ids = under_way(p, made)
         for n in 0..ids.len() { let _ = stop_run(mut db, ids[ids.len() - 1 - n])? }
+        // What had already happened is no news anymore either.
+        for r in p.runs { if r.task < p.tasks.len() && (made.contains(p.tasks[r.task].id) || (r.delegated == "review" && p.tasks[r.task].after.any(|id| made.contains(id)))) { mark_told(mut db, [r.id])? } }
     }
 }
 
