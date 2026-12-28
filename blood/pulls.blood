@@ -338,6 +338,7 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
         let task = add_task(mut db, 1, "Add export", TASK, [])?
         for n in 1..3u64 {
             let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", session: "s-1", tree: "T-1-a", publish: n == 2 })?
@@ -380,7 +381,7 @@ fn forward_news(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
     for x in s.pulls {
         if x.news.is_empty() || thread_url(x.url) != x.url || x.url.is_empty() { continue }
         for p in s.projects {
-            if p.mode != 3 || option_of(s, "auto-news:${p.id}") != "1" { continue }
+            if p.mode != 3 || !auto_enabled(s, p.id, "news") { continue }
             let k = spot(p, x.task) ?? continue
             if p.runs.any(|r| r.task == k && r.live) { continue }
             let node = home_of(s, p.id)

@@ -349,7 +349,7 @@ test "an agent is added and changed in a dialog, whose open list closes before i
         assert tap(mut h, mut db, mut scene, mut sh, "Add agent") && !h.s.view.member_open
         let _ = sync(mut db, mut h.s)?
         let m = find_member(h.s.team, "Tester") ?? Member {}
-        assert m.agent == "Codex" && m.model == "gpt-6" && m.backup.is_empty() && m.mode == 2 && m.most == 0
+        assert m.agent == "Codex" && m.model == "gpt-6" && m.backup.is_empty() && m.mode == 3 && m.most == 0
         for (label, mode) in [("Ask every start", 0u64), ("Ask before tools", 1), ("Auto", 3), ("Trust", 2)] {
             assert tap(mut h, mut db, mut scene, mut sh, "Edit") && tap(mut h, mut db, mut scene, mut sh, label) && tap(mut h, mut db, mut scene, mut sh, "3") && tap(mut h, mut db, mut scene, mut sh, "Save")
             let _ = sync(mut db, mut h.s)?
@@ -380,6 +380,10 @@ test "deleting a space first says what will be lost" {
         let sh = ui.Window.open(1240.0, 1500.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 1500.0)
+        // Scroll past the space-wide autonomy controls to the space list.
+        look(h, mut scene, mut sh)
+        send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
+        send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 280.0 })
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.view.space_sure == "Acme" && h.s.view.space_loss == "1 project"
         assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.view.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
@@ -467,5 +471,30 @@ test "the window's loop scrolls Chat to its end" {
         let end = w.session.scene.eph.scroll_of(chat_column().child("talk").child("thread"))
         r.restore_slot(0, move w)
         assert !s.view.jump && end > 1000.0 && end < 100000.0
+    }
+}
+
+test "project approval switches persist independently and the space maximum limits Auto" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let h = Hand { s: State { projects: [], home: "/board" }, high: 1400.0 }
+        let _ = sync(mut db, mut h.s)?
+        h.s.view.page = .Approvals
+        let sh = ui.Window.open(1000.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1000.0, h.high)
+        for i in 0..AUTO_FEATURES.len() {
+            assert auto_enabled(h.s, 1, AUTO_FEATURES[i])
+            assert tap(mut h, mut db, mut scene, mut sh, AUTO_LABELS[i])
+            let _ = sync(mut db, mut h.s)?
+            assert !auto_enabled(h.s, 1, AUTO_FEATURES[i])
+        }
+        h.s.view.page = .Settings
+        assert tap(mut h, mut db, mut scene, mut sh, "start")
+        let _ = sync(mut db, mut h.s)?
+        assert h.s.projects[0].mode == 3 && h.s.projects[0].ceiling == 1
     }
 }

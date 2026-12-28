@@ -7,7 +7,7 @@ const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
     "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
-    "Includes Trust. Starts up to 12 tasks per goal and reviews changes. Local Codex by default. Uses quota. GitHub writes still ask.",
+    "Includes Trust. Automatic work uses quota and can start up to 12 tasks per goal. GitHub writes still ask.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "
@@ -186,14 +186,15 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         v.row("ceiling", ui.Box { gap: 4.0 }) { mut v =>
             for n in 0..MODES.len() { pill(mut v, MODES[n], p.ceiling == n, .Option("ceiling", MODES[n])) }
         }
-        if p.mode == 3 {
-            for pair in [("workers", "Other agents and pinned SSH workers"), ("news", "Review GitHub news automatically")] {
-                let key = "auto-${pair.0}:${p.id}"
-                let on = option_of(s, key) == "1"
-                choice(mut v, key, pair.1, if on { "On" } else { "Off" }, on, .Option(key.clone(), if on { "" } else { "1" }), true)
+        section(mut v, "automatic", "Automatic work in this project", 0) { mut v =>
+            for i in 0..AUTO_FEATURES.len() {
+                let key = "auto-${AUTO_FEATURES[i]}:${p.id}"
+                let on = auto_enabled(s, p.id, AUTO_FEATURES[i])
+                choice(mut v, key, AUTO_LABELS[i], if on { "On" } else { "Off" }, on, .Option(key.clone(), if on { "0" } else { "1" }), true)
             }
-            para(mut v, "trust", "Use only with trusted projects, machines and agent accounts. Other agents have different sandbox and network permissions.", quiet)
         }
+        let active = mode_for(s.team, p, "") == 3 && !p.paused
+        para(mut v, "trust", if active { "Use trusted projects and accounts. Agents can send project data to their providers. Reviews and GitHub updates are read-only." } else { "These settings take effect when the project is running in Auto and the space allows Auto." }, quiet)
         let title2 = strong(mut v)
         v.text("who", "Who works here", title2)
         para(mut v, "whom", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.", quiet)

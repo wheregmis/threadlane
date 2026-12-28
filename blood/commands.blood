@@ -217,7 +217,7 @@ priv fn team_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     }
     if n != 5 || args[1] != "add" { return problem(usage) }
     // Left out, a member keeps its limit, so another change never loosens it.
-    let old = find_member(s.team, args[2]) ?? Member {}
+    let old = find_member(s.team, args[2]) ?? new_member()
     let mode = old.mode
     let at_once = if most.is_empty() { old.most } else { std.json.decode<u64>(most) ?? return problem(usage) }
     if !limit.is_empty() {
@@ -332,20 +332,21 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("approvals")
-    if n == 3 && args[1] == "ceiling" {
+    if n == 3 && (args[1] == "ceiling" || args[1] == "default") {
         let valid = false
         for name in MODES { if name == args[2] { valid = true } }
         if !valid { return problem(usage) }
-        set_option(mut db, "ceiling", args[2])?
-        say("Space approval ceiling set to ${args[2]}.")
+        let ceiling = args[1] == "ceiling"
+        set_option(mut db, if ceiling { "ceiling" } else { "default-mode" }, args[2])?
+        say(if ceiling { "Space approval ceiling set to ${args[2]}." } else { "New projects will use ${args[2]}." })
         return 0u8
     }
     if n > 3 { return problem(usage) }
     if !enter(mut s, cwd) { return no_folder(cwd) }
     let id = s.projects[s.project].id
-    if n == 3 && (args[1] == "workers" || args[1] == "news") {
+    if n == 3 && listed(AUTO_FEATURES, args[1]) {
         if args[2] != "on" && args[2] != "off" { return problem(usage) }
-        set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "" })?
+        set_option(mut db, "auto-${args[1]}:$id", if args[2] == "on" { "1" } else { "0" })?
     } else if n == 3 {
         if args[1] != "remove" || !drop_rule(mut db, id, std.json.decode<u64>(args[2]) ?? 0)? { return problem("There is no rule ${args[2]}.") }
     } else if n == 2 {
@@ -357,7 +358,9 @@ priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec
     let _ = sync(mut db, mut s)?
     let mode = s.projects[s.project].mode
     say("${MODE_NAMES[mode]}. Space ceiling: ${MODES[approval_ceiling(s)]}. ${MODE_WORDS[mode]}")
-    for key in ["workers", "news"] { say("Auto $key: ${if option_of(s, "auto-$key:$id") == "1" { "on" } else { "off" }}") }
+    say("New projects: ${MODES[approval_setting(option_of(s, "default-mode"))]}")
+    if mode_for(s.team, s.projects[s.project], "") != 3 || s.projects[s.project].paused { say("Automatic work is inactive for this project.") }
+    for key in AUTO_FEATURES { say("Auto $key: ${if auto_enabled(s, id, key) { "on" } else { "off" }}") }
     for r in s.rules { if r.project == id { say("${r.id}  ${rule_label(r.text)}") } }
     0u8
 }

@@ -188,7 +188,16 @@ fn base_dir() -> str needs { std.sys.Env } {
 fn add_project(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     // An archived one comes back. A deleted one does not, and starts anew.
     if run_sql(mut db, "UPDATE projects SET gone = 0 WHERE directory = ? AND title = '' AND gone = $ARCHIVED", [txt(path)])? > 0 { return }
-    let _ = run_sql(mut db, "INSERT INTO projects(directory) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM projects WHERE directory = ? AND title = '' AND gone = 0)", [txt(path), txt(path)])?
+    // Snapshot the space default once. An older project with no worker or news
+    // option had those permissions off, including when explicitly switched off.
+    db.transaction_immediate { mut tx =>
+        let rows = tx.query("SELECT value FROM options WHERE name = 'default-mode'")?
+        let mode = approval_setting(text_at(rows, 0, 0))
+        if run_sql(mut tx, "INSERT INTO projects(directory, mode) SELECT ?, ? WHERE NOT EXISTS(SELECT 1 FROM projects WHERE directory = ? AND title = '' AND gone = 0)", [txt(path), num(mode), txt(path)])? > 0 {
+            let id = tx.last_insert_rowid().to_u64()
+            for key in ["workers", "news"] { set_option(mut tx, "auto-$key:$id", "1")? }
+        }
+    }?
 }
 
 fn add_task(mut db: bsqlite.Database, project: u64, title: str, kind: u64, after: Vec<u64>, goal: u64 = 0) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {

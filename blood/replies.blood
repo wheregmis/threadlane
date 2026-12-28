@@ -197,6 +197,7 @@ test "a request that cannot be used goes back to the agent once" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
         let s = State { projects: [], home: "/board" }
         let bad = Reply { status: "Done", session: "s-1", output: "Looking.\n```threadlane\n{\"github\":[{\"act\":\"gh\",\"args\":[\"api\",\"x\"]}]}\n```" }
         for kind in [CHAT, TASK, GOAL] {

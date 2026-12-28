@@ -15,6 +15,9 @@ namespace threadlane
     @std.Json(omit_empty) skills: Vec<str> = []
 }
 
+// Keep the older fallback for imported and decoded members.
+fn new_member() -> Member { Member { mode: 3 } }
+
 const STARTERS: [(str, str); 8] = [
     ("Engineer", "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect."),
     ("Reviewer", "You check work that is finished. Look for bugs, missing cases and untested risk in the code you are given. Report what you find, most serious first, and change nothing."),

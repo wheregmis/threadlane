@@ -333,6 +333,7 @@ test "an agent comes back at its time, unless the person writes first or it neve
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
         let task = add_task(mut db, 1, "Watch CI", TASK, [])?
         let s = State { projects: [], home: "/board" }
         let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "a" })?

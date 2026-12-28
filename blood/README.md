@@ -45,8 +45,8 @@ messages stay visible and are never sent automatically.
 
 1. Choose **New task**, enter a prompt, select **Create task** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
-3. Open **Inbox**. Check the machine, workspace and prompt, then approve once
-   or decline. A run waits up to 24 hours for its first answer, and Claude's tool
+3. If approval is required, open **Inbox**. Check the machine, workspace and
+   prompt, then approve once or decline. A run waits up to 24 hours for its first answer, and Claude's tool
    calls wait up to one hour. A missing answer expires closed.
 4. Reopen the task for the result. Enter a follow-up and choose **Resume**
    on a specific run. Starting a new task run creates a fresh session.
@@ -56,8 +56,9 @@ the original CLI and machine. Keep the same login, checkout and worker name.
 The CLI must still retain that session. The worker flags a changed session ID
 in history. Older runs without a session ID can only start fresh.
 
-All desktop agents wait for launch approval, including resumed turns. Tasks of a
-plan you approved and routines you added start without asking again. A CLI
+New projects use Auto. To require launch approval, choose **Ask before every
+start** in **Approvals**. Tasks of a plan you approved and routines you added
+start without asking again. A CLI
 requiring a terminal can fail in this noninteractive worker. OpenCode needs
 version 2, installed as `opencode2`.
 
@@ -320,9 +321,16 @@ threadlane run T-1 reviewer
 
 ## Decide what needs your approval
 
-Each project has an **Approvals** tab with four modes:
+New projects start in **Auto**. Open **Settings → Agent autonomy** to choose
+the default for future projects and a maximum for the entire space. Existing
+projects and team members keep their saved limits. To start new projects in
+Ask mode, run `threadlane approvals default ask`. To restrict every project,
+run `threadlane approvals ceiling ask`. Lowering a limit leaves active runs
+alone and blocks new delegation beyond that limit.
 
-- **Ask before every start** is the default. Tasks and follow-ups wait in Inbox. A
+Each project's **Approvals** tab offers four modes.
+
+- **Ask before every start**. Tasks and follow-ups wait in Inbox. A
   message you send in Chat starts at once, because the agent only reads there.
   Antigravity still asks, because it has no read-only switch, and so does
   `threadlane chat` in the terminal.
@@ -331,7 +339,7 @@ Each project has an **Approvals** tab with four modes:
 - **Also let Claude use its tools** stops those questions too. Claude
   still asks before it connects to a new site. Use it only for projects you trust.
 
-- **Delegate work automatically** includes Trust. In a trusted project,
+- **Delegate work automatically** (Auto) includes Trust. In a trusted project,
   `threadlane approvals auto` lets a new goal start its first plan of up to
   12 tasks. The plan must stay on the same worker and in this project.
   Mixed plans and later proposals still go to Inbox. Eligible tasks that
@@ -339,18 +347,21 @@ Each project has an **Approvals** tab with four modes:
   back is manual. Delegated runs use quota and have no automatic retry
   or backup CLI.
 
-Set a maximum in Approvals or with `threadlane approvals ceiling start` for
-every project in this space. Choose `ask`, `start`, `trust` or `auto`. The default
-ceiling is `auto`, while each project still defaults to `ask`. Lowering the ceiling
-does not interrupt running agents. Team members default to `trust` and must
-opt in with `--mode auto` to participate. A configured Reviewer must also
-allow Auto and support read-only runs.
+In **Approvals → Automatic work in this project**, each feature can be
+turned off independently. New projects start with all four enabled. These
+choices apply only in Auto. Existing projects keep their worker and news
+preferences. New team members follow the project's mode unless you choose
+a stricter limit. A configured Reviewer must allow Auto and support read-only
+runs.
 
-Auto starts with local Codex only. Two additional switches in Approvals are
-off by default. Use the following commands in the project folder.
+Run `threadlane approvals` to see the current settings. Use `on` or `off`
+to change one of them.
 
+- `threadlane approvals plans off` sends goal plans to Inbox for approval.
+- `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Guest machines and
+  an SSH worker pinned to this project in Machines. Turning this off limits
+  delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -361,8 +372,7 @@ off by default. Use the following commands in the project folder.
 - `threadlane approvals news on` sends each batch of GitHub news to a new
   read-only task for the original agent. An unassigned follow or an agent
   without a read-only mode uses the Lead profile or Codex. The update is
-  marked seen when queued. The reply cannot trigger actions. Use `off` in
-  place of `on` to disable either switch.
+  marked seen when queued. The reply cannot trigger actions.
 
 **Run with whole team** or `threadlane run T-1 --team [--on MACHINE]` gives
 the original task to the first enabled member and an independent copy to
