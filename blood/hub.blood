@@ -416,7 +416,6 @@ fn stamp(path: str) -> i64 needs { std.sys.Fs } {
     meta.modified.ns
 }
 
-/// The background process that starts queued runs. One per account, whatever windows are open.
 /// Clear the programs that `detached` started and that ended. The system keeps each until its parent asks, and a hub runs for weeks.
 /// It takes any child, so call it only while nothing else here waits for one.
 // shortcut: the window does not do this, because it starts only a few. Add it there if they add up.
@@ -425,6 +424,7 @@ priv fn reap() needs { std.sys.ProcSys } {
     loop { if (std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG) ?? 0) <= 0 { return } }
 }
 
+/// The background process that starts queued runs. One per account, whatever windows are open.
 fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let home = base_dir()
     if home.is_empty() { return 2u8 }
