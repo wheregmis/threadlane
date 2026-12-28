@@ -399,6 +399,9 @@ fn routine_dialog(s: State, mut v: ui.View<Msg>) {
 /// Which model does the work. A member's own is set in Team, so it is only named here.
 priv fn who_words(s: State) -> str {
     let own = s.view.routine_model
+    if find_routine(s, s.view.routine_edit) is .Some(old) && find_member(s.team, s.view.routine_who) is .Some(m) && old.agent != m.agent && old.role == m.name {
+        return "Saving switches this routine from ${old.agent} to ${m.agent}."
+    }
     if !own.is_empty() { return "Uses ${model_words(own)}, only in this routine." }
     let m = find_member(s.team, s.view.routine_who) ?? return "Uses its default model."
     "Uses ${agent_words(m.agent, m.model)}, as set in Team."

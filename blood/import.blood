@@ -200,7 +200,7 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
             said.push("Routine already here: $rule  ${headline(text, 80)}")
             continue
         }
-        let r = Routine { project: to, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: who.model.clone(), node: "Local" }
+        let r = Routine { project: to, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: "", node: "Local" }
         let wrong = add_routine(mut db, r, text)?
         if !wrong.is_empty() { said.push("Routine left out: $wrong  ${headline(text, 80)}"); continue }
         // The Rust app may still run it, and doing it twice would be worse than not at all.
