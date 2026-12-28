@@ -1,0 +1,147 @@
+namespace threadlane
+
+/// The app as the window runs it, with a mouse and keyboard but nothing on screen.
+priv struct Hand { s: State, sent: Vec<Msg> = [] }
+
+priv fn look(h: Hand, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    for _ in 0..3u64 {
+        scene.invalidate()
+        let _ = scene.step_host_with(h.s, mut sh, draw)
+    }
+}
+
+/// The middle of the control with this label, the last one drawn if several share it.
+priv fn find_label(scene: ui.Scene<Msg>, label: str) -> Option<(f32, f32)> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    let hit: Option<(f32, f32)> = .None
+    let all = ""
+    for n in nodes {
+        let text = std.bytes.to_str(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
+        all = "$all\n${n.role} $text"
+        if !(text == label || text.starts_with("$label,")) || !(n.role == 7u8 || n.role == 8u8 || n.role == 12u8) { continue }
+        let x = n.x + n.w / 2.0
+        let y = n.y + n.h / 2.0
+        // Each position is relative to the parent's.
+        let up = n.parent
+        for _ in 0..64u64 {
+            let next = up
+            for p in nodes { if p.id == up { x += p.x; y += p.y; next = p.parent } }
+            if next == up { break }
+            up = next
+        }
+        hit = .Some((x, y))
+    }
+    if hit is .None { let _ = dbg("no $label in:$all") }
+    hit
+}
+
+priv fn send(mut h: Hand, mut scene: ui.Scene<Msg>, ev: ui.Input) {
+    scene.input_with(mut h, ev, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| {
+        a.sent.push(move msg)
+        move cmds
+    })
+}
+
+/// Click a control and let the app act on it, as the window's loop does.
+priv fn tap(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut sh: ui.Window, label: str) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    look(h, mut scene, mut sh)
+    let .Some((x, y)) = find_label(scene, label) else { return false }
+    send(mut h, mut scene, .Move { x, y })
+    send(mut h, mut scene, .Down { x, y })
+    send(mut h, mut scene, .Up { x, y })
+    let heard = !h.sent.is_empty()
+    handle(mut h, mut db)
+    heard
+}
+
+priv fn handle(mut h: Hand, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } {
+    let sent = std.mem.take(mut h.sent)
+    for msg in sent {
+        act(mut db, mut h.s, msg) catch { e => h.s.notice = bsqlite.error_text(e) }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut h.s, msg.clone(), mut cmds)
+    }
+}
+
+priv fn write(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut sh: ui.Window, label: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    look(h, mut scene, mut sh)
+    let .Some((x, y)) = find_label(scene, label) else { return false }
+    send(mut h, mut scene, .Down { x, y })
+    send(mut h, mut scene, .Up { x, y })
+    send(mut h, mut scene, .Commit { text: text.clone() })
+    let heard = !h.sent.is_empty()
+    handle(mut h, mut db)
+    heard
+}
+
+test "clicking through the window plans, runs, stops and schedules work" {
+    // The usual window and a small one, where nothing may be cut off or covered.
+    let sizes: Vec<(f32, f32)> = [(1240.0, 760.0), (860.0, 560.0)]
+    for (w, high) in sizes {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } { walk(w, high)? }
+    }
+}
+
+priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } fails { bsqlite.Error } {
+    std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+    std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+    std.sys.Fs.make_dir_all("/other") ?? fail bsqlite.Error.Io
+    assert save_projects("/board/models.json", "[[{\"id\":\"gpt-6\",\"efforts\":[\"low\"]}],[{\"id\":\"opus\",\"efforts\":[\"low\",\"max\"]},{\"id\":\"haiku\"}]]")
+    let db = open_store("/board")?
+    defer bsqlite.Database.close(move db)
+    let h = Hand { s: State { projects: [], home: "/board" } }
+    add_project(mut db, "/code")?
+    let _ = sync(mut db, mut h.s)?
+    assert select_folder(mut h.s, "/code")
+    let sh = ui.Window.open(w, high, "Threadlane", .Dark, .Headless)
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096, w, high)
+    // A task: create it, open it, pick an agent and a model, run it, then stop it.
+    assert tap(mut h, mut db, mut scene, mut sh, "New task")
+    assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Fix export")
+    assert tap(mut h, mut db, mut scene, mut sh, "Create task") && h.s.projects[0].tasks == ["Fix export"]
+    assert tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
+    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Model")
+    assert write(mut h, mut db, mut scene, mut sh, "Type to search", "op") && suggestions(h.s).len() == 2
+    assert tap(mut h, mut db, mut scene, mut sh, "opus") && tap(mut h, mut db, mut scene, mut sh, "opus#max")
+    assert tap(mut h, mut db, mut scene, mut sh, "Run task")
+    let r = h.s.projects[0].runs[0]
+    assert r.agent == "Claude" && r.model == "opus#max" && r.live
+    assert tap(mut h, mut db, mut scene, mut sh, "Stop")
+    assert !h.s.projects[0].runs[0].live
+    // A finished run takes a follow-up.
+    run_sql(mut db, "UPDATE runs SET session = 's-1', status = 'Done', rev = $RUN_REV WHERE id = ?", [num(1)])?
+    let _ = sync(mut db, mut h.s)?
+    assert write(mut h, mut db, mut scene, mut sh, "Ask Claude for a change…", "Also test it") && tap(mut h, mut db, mut scene, mut sh, "Resume")
+    assert h.s.projects[0].runs[1].session == "s-1" && h.s.projects[0].runs[1].model == "opus#max"
+    // The Inbox shows what the hub asked. Both answers reach the run.
+    run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', request = 'ask', question = 'Start Claude?\nAlso test it', rev = $RUN_REV WHERE id = ?", [num(2)])?
+    let _ = sync(mut db, mut h.s)?
+    assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Approve once")
+    assert num_at(db.query("SELECT count(*) FROM decisions")?, 0, 0) == 1
+    // A goal goes to a lead.
+    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
+    assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Claude (opus#max)")
+    assert h.s.projects[0].leads.len() == 1 && h.s.projects[0].runs[2].model == "opus#max"
+    assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && h.s.task is .None
+    // Chat.
+    assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "Codex")
+    assert write(mut h, mut db, mut scene, mut sh, "Message Codex about this project…", "Explain this") && tap(mut h, mut db, mut scene, mut sh, "Send")
+    assert h.s.projects[0].runs[3].agent == "Codex" && h.s.projects[0].draft.is_empty()
+    // A routine: add, run, pause, resume, remove.
+    assert tap(mut h, mut db, mut scene, mut sh, "Routines")
+    assert write(mut h, mut db, mut scene, mut sh, "What should Codex check or prepare each time?", "List failing tests") && tap(mut h, mut db, mut scene, mut sh, "Add")
+    assert h.s.routines.len() == 1 && h.s.notice.is_empty()
+    assert tap(mut h, mut db, mut scene, mut sh, "Pause") && h.s.routines[0].paused
+    assert tap(mut h, mut db, mut scene, mut sh, "Resume") && !h.s.routines[0].paused
+    assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.projects[0].runs.len() == 5
+    assert tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.routines.is_empty()
+    // The remaining pages and a second folder.
+    assert tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.page == 3
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.page == 4
+    assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other")
+    assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && h.s.projects.len() == 2 && h.s.workspace == "/other"
+}

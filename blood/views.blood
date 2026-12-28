@@ -140,6 +140,11 @@ fn board(s: State, mut v: ui.View<Msg>) {
 
 /// The agent and machine for the next run.
 fn pickers(s: State, mut v: ui.View<Msg>) {
+    // The model list needs the room, so it takes the place of the other choices.
+    if s.choosing {
+        model_menu(s, mut v)
+        return
+    }
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
     v.col("agents", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Agent", quiet)
@@ -255,7 +260,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             // The choices scroll, so the button below them is always in reach.
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
                 pickers(s, mut v)
-                if !p.turns.contains(k) && !lead { order(s, k, mut v) }
+                if !s.choosing && !p.turns.contains(k) && !lead { order(s, k, mut v) }
             }
             if running {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
