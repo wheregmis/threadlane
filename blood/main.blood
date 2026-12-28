@@ -215,7 +215,9 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
                 let (symbol, color) = tone(r.status)
                 if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
             }
-            v.text("title", short_label(name, if when.is_empty() { 21 } else if when == "now" { 15 } else { 17 }), face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
+            // What the row's padding, mark, gaps and time leave of its 200 points.
+            let room = 144.0 - (if when.is_empty() { 0.0 } else { v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 9.0 })
+            v.text("title", fitted(mut v, name, ui.Font.sized(13.0, ui.FACE_REGULAR), room), face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
             push(mut v)
             if !when.is_empty() { v.text("when", when, meta(mut v)) }
         }

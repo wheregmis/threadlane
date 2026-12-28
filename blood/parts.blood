@@ -73,6 +73,18 @@ fn meta(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 12.0, ui.FACE_REGULAR, 
 fn strong(mut v: ui.View<Msg>) -> ui.StyleId { face(mut v, 13.0, ui.FACE_SEMIBOLD, INK) }
 
 /// Text that fills its container and wraps at the edge.
+/// As much of a text as fits on one line of this width.
+fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${text[0..end].trim()}…"
+        if v.measure_text(cut, font) <= room { return cut }
+    }
+    ""
+}
+
 fn para(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) { v.text_box(key, text, .Fill, .Hug, style) }
 
 /// A clickable surface. A real button underneath owns the name, focus and press, and `body` is drawn over it.

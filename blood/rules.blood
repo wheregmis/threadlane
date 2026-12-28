@@ -135,7 +135,9 @@ fn decided_words(question: str, said: str, auto: bool) -> str {
     }
     if said == "deny" { return "Declined: $asked" }
     if !refusal(said).is_empty() { return "Declined, \"${headline(refusal(said), 120)}\": $asked" }
-    "Answered \"${headline(said, 120)}\": $asked"
+    // The choices follow the question, one per line.
+    let plain = question[0..question.find("\n- ") ?? question.len()].clone()
+    "Answered \"${headline(said, 120)}\": ${headline(plain.replace("\n", " "), 160)}"
 }
 
 fn approvals_page(s: State, mut v: ui.View<Msg>) {
