@@ -207,6 +207,9 @@ npm, Cargo, pip and similar tools get a cache for each project in
 `~/Library/Caches/threadlane-blood`, or `~/.cache/threadlane-blood` on Linux. You can delete it
 when no agent is running.
 
+On Linux, Threadlane has Claude renew its sign-in when that is about to end, because a run
+cannot. If Claude has to sign in again, the task says so.
+
 macOS has what this needs. On Linux, install the package `bubblewrap`. Without it, or if the
 system does not let it start, Claude and OpenCode do not run and the task says why. Ubuntu
 24.04 blocks it until an administrator allows user namespaces for `/usr/bin/bwrap`, with an

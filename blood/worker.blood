@@ -109,7 +109,10 @@ fn unpack(mut reply: Reply, a: u64) {
             }
         }
         if a == 1 && kind == "result" {
-            if row.bool_or("is_error", false) ?? false { reply.error = value(row, "result") } else { body.push(value(row, "result")) }
+            if row.bool_or("is_error", false) ?? false {
+                reply.error = value(row, "result")
+                if reply.error.starts_with("Failed to authenticate") || reply.error.starts_with("Not logged in") { reply.error = "$SIGN_IN_AGAIN\n${reply.error}" }
+            } else { body.push(value(row, "result")) }
         }
         if a == 2 && kind == "text" {
             let part = row.field("part") ?? continue
