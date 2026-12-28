@@ -209,11 +209,15 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
         shot(mut g, dir, "models-chat", 860.0, 560.0)
         g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
-        g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false }
+        g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false, idle: "Sun Dec 27, 09:00" }
             Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]
         navigate(mut g, 5)
         shot(mut g, dir, "routines", 1240.0, 760.0)
+        g.routine_edit = 1
+        g.routine_text = "Summarize what changed yesterday"
         shot(mut g, dir, "routines-small", 860.0, 560.0)
+        g.routine_edit = 0
+        g.routine_text = ""
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
         g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }]
         navigate(mut g, 0)

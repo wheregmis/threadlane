@@ -359,7 +359,6 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     let _ = sync(mut db, mut s)?
     report_goals(mut db, s)?
-    fire_routines(mut db, s)?
     let _ = sync(mut db, mut s)?
     let queue = s.live.clone()
     queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)
@@ -399,6 +398,7 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
+    let fired = 0i64
     let measured = 0i64
     loop {
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
@@ -412,6 +412,10 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
                     let _ = launch(r.job, s.projects[job.project].directory)
                 }
             }
+        }
+        if any_due(s) && unix_now() - fired >= 5 {
+            fired = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--routines"]))
         }
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()

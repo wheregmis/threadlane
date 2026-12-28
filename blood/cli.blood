@@ -33,6 +33,7 @@ const HELP: str = "Threadlane
   threadlane routine WHEN AGENT TEXT [--on MACHINE]
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
+  threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
   threadlane routine run | pause | resume | remove R-1
   threadlane notes                           List what every agent in this folder is told
   threadlane notes add TEXT | remove N | restore N
@@ -225,12 +226,27 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         return 0u8
     }
     if verb == "routine" {
+        if (n == 4 || n == 5) && args[1] == "edit" {
+            let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
+            let .Some(r) = find_routine(s, id) else { return problem("There is no routine ${args[2]}.") }
+            let text = if n == 5 { args[4].clone() } else { "" }
+            if n == 4 { for p in s.projects { if spot(p, r.task) is .Some(k) { text = p.tasks[k].clone() } } }
+            r.rule = args[3].clone()
+            if !model.is_empty() { r.model = model.clone() }
+            if !node.is_empty() { r.node = node.clone() }
+            if !s.nodes.contains(r.node) { return problem("There is no machine ${r.node}.") }
+            let wrong = change_routine(mut db, s, r, text)?
+            if !wrong.is_empty() { return problem(wrong) }
+            let _ = sync(mut db, mut s)?
+            if find_routine(s, id) is .Some(now) { say("R-$id  Next ${now.next}") }
+            return 0u8
+        }
         if n == 3 {
             let name = args[2]
             let id = std.json.decode<u64>(if name.starts_with("R-") || name.starts_with("r-") { name[2..name.len()].clone() } else { name.clone() }) ?? 0
             let .Some(r) = find_routine(s, id) else { return problem("There is no routine $name.") }
             match args[1] {
-                "run" => { if !wake(mut db, s, r)? { return problem("R-$id is still running or waits for your answer.") } }
+                "run" => { if !run_routine(mut db, s, r)? { return problem("R-$id is still running or waits for your answer.") } }
                 "pause" => pause_routine(mut db, r, true)?
                 "resume" => pause_routine(mut db, r, false)?
                 "remove" => drop_routine(mut db, id)?
@@ -265,7 +281,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
                 if r.project != p.id { continue }
                 let .Some(k) = spot(p, r.task) else { continue }
                 count += 1
-                say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}  ${describe(p, k)}")
+                say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${describe(p, k)}")
             }
         }
         if count == 0 { say("No routines for $cwd.") }

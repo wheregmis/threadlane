@@ -516,16 +516,19 @@ fn routines(s: State, mut v: ui.View<Msg>) {
             }
             for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.role.is_empty() && s.agent == i, .Agent(i)) }
             push(mut v)
-            button(mut v, "Add routine", "plus", "Add", .Primary, .AddRoutine)
+            button(mut v, "Add routine", if s.routine_edit > 0 { "" } else { "plus" }, if s.routine_edit > 0 { "Save" } else { "Add" }, .Primary, .AddRoutine)
         }
         team_pills(s, mut v)
-        model_menu(s, mut v)
+        v.row("more", ui.Box { align: .Center }) { mut v =>
+            model_menu(s, mut v)
+            if s.routine_edit > 0 { button(mut v, "cancel", "", "Cancel", .Quiet, .EditRoutine(0)) }
+        }
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     let any = false
     for r in s.routines { if r.project == p.id { any = true } }
     if !any {
-        nothing(mut v, "clock.arrow.circlepath", "No routines yet", "${AGENTS[s.agent]} reads the project on a schedule and reports back. It asks before it starts any work. Try daily 09:00, mon,thu 08:00 or every 2h.") { mut _v => }
+        nothing(mut v, "clock.arrow.circlepath", "No routines yet", "${AGENTS[s.agent]} reads the project on a schedule and reports back. It asks before it starts any work. When nothing changed in the project or on GitHub, it skips that time. Try daily 09:00, mon,thu 08:00, monthly 1 09:00 or every 2h.") { mut _v => }
         return
     }
     v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
@@ -533,20 +536,25 @@ fn routines(s: State, mut v: ui.View<Msg>) {
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             let card = framed(mut v, 12.0)
-            v.row("routine${r.id}", ui.Box { align: .Center, gap: 8.0, style: card }) { mut v =>
-                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-                    let name = strong(mut v)
-                    let quiet = muted(mut v)
-                    para(mut v, "title", headline(p.tasks[k], 90), name)
-                    let who = agent_words(if r.role.is_empty() { r.agent } else { r.role }, r.model)
-                    let where = if r.node == "Local" { who.clone() } else { "$who on ${r.node}" }
-                    para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
+            v.col("routine${r.id}", ui.Box { gap: 10.0, style: card }) { mut v =>
+                v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        let name = strong(mut v)
+                        let quiet = muted(mut v)
+                        para(mut v, "title", headline(p.tasks[k], 90), name)
+                        let who = agent_words(if r.role.is_empty() { r.agent } else { r.role }, r.model)
+                        let where = if r.node == "Local" { who.clone() } else { "$who on ${r.node}" }
+                        para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where${if r.idle.is_empty() { "" } else { " · Nothing new ${r.idle}, not run" }}", quiet)
+                    }
+                    chip(mut v, "state", state(p, k))
                 }
-                chip(mut v, "state", state(p, k))
-                button(mut v, "open", "", "Open", .Secondary, .Task(k))
-                button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id))
-                button(mut v, "pause", "", if r.paused { "Resume" } else { "Pause" }, .Secondary, .Pause(r.id))
-                button(mut v, "drop", "", "Remove", .Quiet, .Drop(r.id))
+                v.row("buttons", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    button(mut v, "open", "", "Open", .Secondary, .Task(k))
+                    button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id))
+                    button(mut v, "edit", "", "Edit", .Secondary, .EditRoutine(r.id))
+                    button(mut v, "pause", "", if r.paused { "Resume" } else { "Pause" }, .Secondary, .Pause(r.id))
+                    button(mut v, "drop", "", "Remove", .Quiet, .Drop(r.id))
+                }
             }
         }
     }

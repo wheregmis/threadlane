@@ -72,6 +72,32 @@ fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
     (move post, move gone)
 }
 
+// More than this at once become one notification.
+const TOGETHER: u64 = 3
+
+/// Hold back what should wait, and return what to show now. Many at once become one.
+fn pace(mut s: State, post: Vec<Alert>, gone: Vec<str>, now: i64, minute: u64) -> Vec<Alert> {
+    let held: Vec<Alert> = []
+    for a in s.held {
+        let old = gone.contains(a.id)
+        for b in post { if b.id == a.id { old = true } }
+        if !old { held.push(a.clone()) }
+    }
+    for a in post { held.push(a.clone()) }
+    let quiet = is_quiet(s.settings, minute)
+    let gather = GATHER_SECONDS[if s.settings.gather < GATHER.len() { s.settings.gather } else { 0 }]
+    let open = now - s.gathered >= gather
+    let show: Vec<Alert> = []
+    let wait: Vec<Alert> = []
+    for a in held { if quiet || (!open && !a.id.starts_with("run-")) { wait.push(a.clone()) } else { show.push(a.clone()) } }
+    s.held = move wait
+    for a in show { if !a.id.starts_with("run-") { s.gathered = now } }
+    if show.len() <= TOGETHER { return move show }
+    let lines: Vec<str> = []
+    for a in show { lines.push("${a.title}: ${headline(a.body, 60)}") }
+    [Alert { id: "together", title: "${show.len()} updates", body: std.text.join(lines, "\n") }]
+}
+
 /// Show what a clicked notification is about.
 fn open_alert(s: State, id: str) -> Msg {
     if id.starts_with("end-") {
@@ -88,7 +114,7 @@ priv fn notify_linux(a: Alert) needs { std.sys.Process } {
 }
 
 /// Outside an app bundle, macOS shows no notifications and every call here fails. The Dock badge still works.
-fn alert(mut s: State, now: i64) -> Option<Msg> needs { ui.desktop.Host, std.sys.Process } {
+fn alert(mut s: State, now: i64) -> Option<Msg> needs { std.sys.Clock, ui.desktop.Host, std.sys.Process } {
     let count = waiting(s)
     if count != s.badge {
         s.badge = count
@@ -96,13 +122,31 @@ fn alert(mut s: State, now: i64) -> Option<Msg> needs { ui.desktop.Host, std.sys
     }
     let (post, gone) = announce(mut s, now)
     for id in gone { ui.desktop.dismiss_notification(id) ?? {} }
-    for a in post {
+    let clock = std.time.local(std.time.Timestamp { ns: now * 1000000000 }) ?? std.time.at_offset(std.time.Timestamp { ns: now * 1000000000 }, 0)
+    for a in pace(mut s, post, gone, now, clock.time.hour.to_u64() * 60 + clock.time.minute.to_u64()) {
         if !std.os.macos() { notify_linux(a); continue }
         ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some(a.id.clone()) }) ?? {}
     }
     let clicked = ui.desktop.poll_notification_click() ?? .None
     let .Some(id) = clicked else { return .None }
     .Some(open_alert(s, id))
+}
+
+priv fn made(id: str) -> Alert { Alert { id: id.clone(), title: "T", body: "$id\nmore" } }
+
+test "notifications wait for quiet hours and news can come together" {
+    assert read_hours("22:00 - 7:00") == .Some((1320u64, 420u64)) && read_hours(" ") == .Some((0u64, 0u64)) && read_hours("22:00").is_none() && read_hours("9:00-9:00").is_none() && read_hours("25:00-7:00").is_none()
+    let s = State { projects: [], settings: Settings { quiet_from: 1320, quiet_to: 420, gather: 1 } }
+    assert hours_text(s.settings) == "22:00-07:00" && is_quiet(s.settings, 1320) && is_quiet(s.settings, 0) && !is_quiet(s.settings, 420) && !is_quiet(Settings {}, 0)
+    // At night everything waits, and a question answered meanwhile is dropped.
+    assert pace(mut s, [made("run-1-a"), made("run-2-b"), made("end-1")], [], 9000, 1330).is_empty() && s.held.len() == 3
+    let morning = pace(mut s, [made("run-2-b")], ["run-1-a"], 9100, 420)
+    assert morning.len() == 2 && s.held.is_empty()
+    // By day a question comes at once, and news waits for its time.
+    assert pace(mut s, [made("run-3-c"), made("end-2")], [], 9200, 600).len() == 1 && s.held.len() == 1
+    for id in ["end-3", "end-4", "pull-5-1"] { assert pace(mut s, [made(id)], [], 9300, 600).is_empty() }
+    let all = pace(mut s, [], [], 10900, 600)
+    assert all.len() == 1 && all[0].title == "4 updates" && all[0].body == "T: end-2\nT: end-3\nT: end-4\nT: pull-5-1" && s.held.is_empty()
 }
 
 test "a question is announced once, reminded once, and withdrawn when answered" {

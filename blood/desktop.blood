@@ -134,12 +134,15 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Go(page) => {
             if page == 4 { sweep_later("look") }
             if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
-            if page == SETTINGS { s.login = at_login() }
+            if page == SETTINGS { s.login = at_login(); s.quiet_text = hours_text(s.settings) }
         }
         .Look(n) => {
-            if !save_projects("${s.home}/settings.json", std.json.encode(Settings { look: n })) { s.notice = "Could not save this setting."; return }
-            s.settings.look = n
-            apply_look(mut s)
+            if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
+        }
+        .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
+        .SaveQuiet => {
+            let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }
+            if keep_settings(mut s, Settings { quiet_from: hours.0, quiet_to: hours.1, ..s.settings }) { s.quiet_text = hours_text(s.settings) }
         }
         .Sweep => { s.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
         .SaveTask => {
@@ -181,8 +184,12 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .AddRoutine => {
             if !model_ready(mut s) { return }
-            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, s.routine_text)?
-            if s.notice.is_empty() { s.routine_text = "" }
+            let r = Routine { id: s.routine_edit, project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }
+            s.notice = if find_routine(s, s.routine_edit) is .Some(old) {
+                r.task = old.task
+                change_routine(mut db, s, r, s.routine_text)?
+            } else { add_routine(mut db, r, s.routine_text)? }
+            if s.notice.is_empty() { s.routine_text = ""; s.routine_edit = 0 }
         }
         .AddMember => {
             let m = s.member.clone()
@@ -196,7 +203,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if s.role == name { s.role = "" }
         }
         .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.agent] })? } }
-        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if wake(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
+        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => drop_routine(mut db, id)?
         .After(k) => toggle_after(mut db, mut s, k)?

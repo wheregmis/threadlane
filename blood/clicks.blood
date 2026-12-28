@@ -170,9 +170,10 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Routines")
     assert write(mut h, mut db, mut scene, mut sh, "What should Codex check or prepare each time?", "List failing tests") && tap(mut h, mut db, mut scene, mut sh, "Add")
     assert h.s.routines.len() == 1 && h.s.notice.is_empty()
+    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && h.s.routine_text == "List failing tests" && tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.routines.len() == 1 && h.s.routine_edit == 0
     assert tap(mut h, mut db, mut scene, mut sh, "Pause") && h.s.routines[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Resume") && !h.s.routines[0].paused
-    assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.projects[0].runs.len() == 7
+    assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.routines[0].now
     assert tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.routines.is_empty()
     // The team: fill it, change a member, give it a task, then remove it.
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Add starter agents") && h.s.team.len() == STARTERS.len()

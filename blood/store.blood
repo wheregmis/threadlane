@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 13
+const SCHEMA_VERSION: u64 = 14
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -36,6 +36,8 @@ const SCHEMA_11: [str; 3] = ["ALTER TABLE tasks ADD COLUMN gone INTEGER NOT NULL
 const SCHEMA_12: [str; 2] = ["ALTER TABLE decisions ADD COLUMN at INTEGER NOT NULL DEFAULT 0", "ALTER TABLE decisions ADD COLUMN auto INTEGER NOT NULL DEFAULT 0"]
 // Turns that Threadlane started by itself, and projects where nothing starts for now.
 const SCHEMA_13: [str; 2] = ["ALTER TABLE runs ADD COLUMN auto INTEGER NOT NULL DEFAULT 0", "ALTER TABLE projects ADD COLUMN paused INTEGER NOT NULL DEFAULT 0"]
+// What a routine found when it last ran, so that it can skip a time when nothing changed.
+const SCHEMA_14: [str; 5] = ["ALTER TABLE routines ADD COLUMN now INTEGER NOT NULL DEFAULT 0", "ALTER TABLE routines ADD COLUMN seen TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN ran INTEGER NOT NULL DEFAULT 0", "ALTER TABLE routines ADD COLUMN idle TEXT NOT NULL DEFAULT ''", "ALTER TABLE routines ADD COLUMN github TEXT NOT NULL DEFAULT ''"]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -84,6 +86,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 11 { for sql in SCHEMA_11 { let _ = tx.exec(sql)? } }
         if found < 12 { for sql in SCHEMA_12 { let _ = tx.exec(sql)? } }
         if found < 13 { for sql in SCHEMA_13 { let _ = tx.exec(sql)? } }
+        if found < 14 { for sql in SCHEMA_14 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
