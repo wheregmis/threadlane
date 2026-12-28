@@ -32,31 +32,73 @@ priv fn read(raw: str, key: str) -> str {
 
 priv fn quote(text: str) -> str { "> ${short_label(text.trim(), 2000).replace("\n", "\n> ")}" }
 
+// How many open pull requests and issues a routine reads, and how many of each its agent gets.
+const LIST: u64 = 100
+const SHOWN: u64 = 30
+
+fn open_rows(raw: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(raw)
+    rows_of(std.json.Cursor.new(bytes.view_of()), "")
+}
+
+/// Open pull requests or issues, one line for each.
+fn list_words(pulls: bool, rows: Vec<str>) -> str {
+    let name = if pulls { "pull request" } else { "issue" }
+    if rows.is_empty() { return "No open ${name}s.\n" }
+    let lines: Vec<str> = ["${rows.len()}${if rows.len() >= LIST { " or more" } else { "" }} open $name${if rows.len() == 1 { "" } else { "s" }}:"]
+    for row in rows {
+        if lines.len() > SHOWN { lines.push("- and ${rows.len() - SHOWN} more"); break }
+        let bytes = std.bytes.of_str(row)
+        let whole = std.json.Cursor.new(bytes.view_of())
+        let more: Vec<str> = ["by ${who(row, "author")}", "updated ${read(row, "updatedAt")}"]
+        if pulls {
+            let c = count_checks(whole)
+            more.push("${if whole.bool_or("isDraft", false) ?? false { "draft, " } else { "" }}${check_words(c)}")
+            if read(row, "reviewDecision") == "CHANGES_REQUESTED" { more.push("changes requested") }
+            if read(row, "reviewDecision") == "APPROVED" { more.push("approved") }
+            if read(row, "mergeable") == "CONFLICTING" { more.push("has conflicts") }
+        } else {
+            for label in rows_of(whole, "labels") { more.push("label ${short_label(read(label, "name"), 40)}") }
+        }
+        lines.push("- #${whole.u64_or("number", 0) ?? 0} ${headline(read(row, "title"), 120)} (${std.text.join(more, ", ")})")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+struct Checks { failed: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
+
+priv fn count_checks(whole: std.json.Cursor) -> Checks {
+    let n = Checks {}
+    for c in rows_of(whole, "statusCheckRollup") {
+        n.total += 1
+        // A check has a conclusion once it is complete. An older kind of status has only a state.
+        let check = !read(c, "name").is_empty()
+        let end = if check { read(c, "conclusion") } else { read(c, "state") }
+        if (check && read(c, "status") != "COMPLETED") || end == "PENDING" || end == "EXPECTED" { n.busy += 1 }
+        else if one_of(BROKEN, end) {
+            n.failed.push(if check { "${read(c, "name")} ${read(c, "detailsUrl")}".trim() } else { "${read(c, "context")} ${read(c, "targetUrl")}".trim() })
+        }
+    }
+    move n
+}
+
+priv fn check_words(n: Checks) -> str {
+    if n.total == 0 { "no checks" } else if n.busy > 0 { "${n.busy} of ${n.total} checks running" } else if n.failed.is_empty() { "checks passed" } else { "${n.failed.len()} of ${n.total} checks failed" }
+}
+
 /// Read GitHub's answers for one pull request. `notes` are the comments on its lines.
 fn read_pull(raw: str, notes: str) -> Pull {
     let bytes = std.bytes.of_str(raw)
     let whole = std.json.Cursor.new(bytes.view_of())
     let p = Pull { state: value(whole, "state") }
     let head = value(whole, "headRefOid")
-    let failed: Vec<str> = []
-    let busy = 0u64
-    let total = 0u64
-    for c in rows_of(whole, "statusCheckRollup") {
-        total += 1
-        // A check has a conclusion once it is complete. An older kind of status has only a state.
-        let check = !read(c, "name").is_empty()
-        let end = if check { read(c, "conclusion") } else { read(c, "state") }
-        if (check && read(c, "status") != "COMPLETED") || end == "PENDING" || end == "EXPECTED" { busy += 1 }
-        else if one_of(BROKEN, end) {
-            failed.push(if check { "${read(c, "name")} ${read(c, "detailsUrl")}".trim() } else { "${read(c, "context")} ${read(c, "targetUrl")}".trim() })
-        }
-    }
+    let n = count_checks(whole)
     let state = match p.state { "MERGED" => "Merged", "CLOSED" => "Closed", _ => if whole.bool_or("isDraft", false) ?? false { "Draft" } else { "Open" } }
-    let checks = if total == 0 { "no checks" } else if busy > 0 { "$busy of $total checks running" } else if failed.is_empty() { "checks passed" } else { "${failed.len()} of $total checks failed" }
+    let checks = check_words(n)
     p.words = if p.state == "OPEN" { "$state, $checks" } else { state }
     if p.state != "OPEN" { return move p }
     // Report the checks once, when all have ended.
-    if busy == 0 && !failed.is_empty() { p.news.push(News { key: "checks $head", text: "Failed checks:\n- ${std.text.join(failed, "\n- ")}" }) }
+    if n.busy == 0 && !n.failed.is_empty() { p.news.push(News { key: "checks $head", text: "Failed checks:\n- ${std.text.join(n.failed, "\n- ")}" }) }
     if value(whole, "mergeable") == "CONFLICTING" { p.news.push(News { key: "conflict $head", text: "The branch conflicts with ${value(whole, "baseRefName")}." }) }
     for r in rows_of(whole, "reviews") {
         let body = read(r, "body")

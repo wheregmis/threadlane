@@ -312,6 +312,32 @@ test "every card of the graph can be clicked" {
     }
 }
 
+/// The row on screen that VoiceOver calls `label`.
+priv fn row_called(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, label: str) -> ui.engine.A11yNode needs { ui.WindowHost } {
+    scene.invalidate()
+    let _ = scene.step_host_with(s, mut sh, draw)
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    let text = bytes.view_of()
+    for n in nodes {
+        if n.role != 7u8 || (std.bytes.to_str(text[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? "") != label { continue }
+        // Each node is placed within its parent.
+        let row = n
+        let up = n.parent
+        for _ in 0..nodes.len() {
+            let next = 0u64
+            for m in nodes { if m.id == up { row.x += m.x; row.y += m.y; next = m.parent } }
+            if next == 0 { break }
+            up = next
+        }
+        return row
+    }
+    assert false
+    nodes[0]
+}
+
 test "one click quotes one changed line and Shift extends it" {
     provide { ui.WindowHost } {
         let s = State { page: 2, task: .Some(0) }
@@ -322,21 +348,16 @@ test "one click quotes one changed line and Shift extends it" {
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .Review(0, 0), mut cmds)
-        press_on(mut s, mut scene, mut sh, .Down { x: 800.0, y: 390.0 })
-        press_on(mut s, mut scene, mut sh, .Up { x: 800.0, y: 390.0 })
+        // Found by name, because fonts and so row heights differ between systems.
+        let first = row_called(mut s, mut scene, mut sh, "Line: a")
+        press_on(mut s, mut scene, mut sh, .Down { x: first.x + 200.0, y: first.y + first.h / 2.0 })
+        press_on(mut s, mut scene, mut sh, .Up { x: first.x + 200.0, y: first.y + first.h / 2.0 })
         assert s.review.marked.len() == 1
         on(mut s, .Mark(3, true), mut cmds)
         assert s.review.marked.len() == 3
         // VoiceOver activates the row itself, and gets the same as a click.
-        let nodes: Vec<ui.engine.A11yNode> = []
-        let gone: Vec<u64> = []
-        let bytes: Vec<u8> = []
-        let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
-        let text = bytes.view_of()
-        for n in nodes {
-            let label = std.bytes.to_str(text[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? ""
-            if n.role == 7u8 && label == "Added: c" { press_on(mut s, mut scene, mut sh, .Activate { id: ui.Id { bits: n.id } }) }
-        }
+        let last = row_called(mut s, mut scene, mut sh, "Added: c")
+        press_on(mut s, mut scene, mut sh, .Activate { id: ui.Id { bits: last.id } })
         assert s.review.marked == [1, 2]
     }
 }

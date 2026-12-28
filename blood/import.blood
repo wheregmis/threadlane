@@ -53,11 +53,14 @@ fn old_rule(json: str) -> str {
     let hour = row.i64_or("hour", 0) ?? 0
     let minute = row.i64_or("minute", 0) ?? 0
     let time = "$hour:${if minute < 10 { "0" } else { "" }}$minute"
+    let zone = value(row, "zone")
+    if !zone.is_empty() { zone = " $zone" }
     let rule = match value(row, "rule") {
-        "daily" => "daily $time"
+        "daily" => "daily $time$zone"
+        "monthly" => "monthly ${row.i64_or("day", 0) ?? 0} $time$zone"
         "weekdays" => {
             let days = row.field("days") ?? return ""
-            "${std.text.join(days.decode<Vec<str>>() ?? return "", ",")} $time"
+            "${std.text.join(days.decode<Vec<str>>() ?? return "", ",")} $time$zone"
         }
         "interval" => {
             let every = row.i64_or("minutes", 0) ?? 0
@@ -106,7 +109,7 @@ fn old_projects(mut old: bsqlite.Database) -> Vec<(u64, str)> needs { std.sys.Fs
 /// Copy one project's work into project `to`. What is already there stays as it is, so this can run again.
 /// Returns what it did, a line for each kind.
 fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, memory: str, space: str = "space") -> Vec<str>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let said: Vec<str> = []
 
     let team = load_team(mut db)?
@@ -198,9 +201,7 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
         if !wrong.is_empty() { said.push("Routine left out: $wrong  ${headline(text, 80)}"); continue }
         // The Rust app may still run it, and doing it twice would be worse than not at all.
         let _ = db.exec("UPDATE routines SET paused = 1 WHERE id = (SELECT MAX(id) FROM routines)")?
-        let bytes = std.bytes.of_str(when)
-        let zone = value(std.json.Cursor.new(bytes.view_of()), "zone")
-        said.push("Routine added, paused: $rule${if rule.starts_with("every") { "" } else { " (it was $zone time, now this computer's)" }}  ${headline(text, 80)}")
+        said.push("Routine added, paused: $rule  ${headline(text, 80)}")
     }
 
     let files = read_sql(mut old, "SELECT path, content FROM memory_files WHERE deleted = 0 AND (path LIKE ? OR path LIKE 'space/%') ORDER BY path", [txt("projects/$from/%")])?
@@ -233,8 +234,9 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
 }
 
 test "a project comes over from the Rust app once, with nothing started" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
-        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess } {
+        for dir in ["/board", ZONES] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        std.sys.write_text("$ZONES/UTC", "") ?? fail bsqlite.Error.Io
         let old = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move old)
         for sql in [
@@ -257,15 +259,15 @@ test "a project comes over from the Rust app once, with nothing started" {
         add_project(mut db, "/shop")?
         let said = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
         assert said.contains("Team: 2 added.") && said.contains("Skipped Odd") && said.contains("Kept your Fullstack-Developer") && said.contains("Tasks: 4 added, 2 archived or cancelled ones left out.")
-        assert said.contains("no such schedule") && said.contains("paused: mon,fri 9:05 (it was UTC time")
+        assert !said.contains("no such schedule") && said.contains("paused: mon,fri 9:05 UTC") && said.contains("paused: monthly 1 10:00 UTC")
         let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
         assert again.contains("Team: 0 added, 2 already here.") && again.contains("Tasks: 0 added, 4 already here") && !again.contains("Routine added") && again.contains("Notes: 0 instructions")
         let s = State { projects: [] }
         let _ = sync(mut db, mut s)?
         let p = s.projects[0]
-        assert p.tasks == ["Add cart\n\nWith a total", "Test cart", "Add cart\n\nWith a total", "Test cart", "Check orders", "Check orders"] && p.after[1] == [p.ids[0]] && p.after[3] == [p.ids[2]]
+        assert p.tasks == ["Add cart\n\nWith a total", "Test cart", "Add cart\n\nWith a total", "Test cart", "Check orders", "Bill", "Check orders"] && p.after[1] == [p.ids[0]] && p.after[3] == [p.ids[2]]
         assert p.runs.len() == 2 && p.runs[1].output == "Built it again" && p.runs[0].status == "Done" && p.runs[0].output == "Built it\n\nhttps://x/pull/1" && p.runs[0].role == "Fullstack-Developer" && s.live.is_empty()
-        assert s.routines.len() == 2 && s.routines[0].paused && s.routines[1].paused && s.routines[1].rule == "daily 17:00" && s.routines[0].role == "Lead" && s.routines[0].model == "opus#medium"
+        assert s.routines.len() == 3 && s.routines[0].paused && s.routines[2].paused && s.routines[1].rule == "monthly 1 10:00 UTC" && s.routines[2].rule == "daily 17:00 UTC" && s.routines[0].role == "Lead" && s.routines[0].model == "opus#medium"
         // An earlier build merged tasks with the same text. Running it again brings the missing one.
         for sql in ["DELETE FROM runs WHERE task = ${p.ids[2]}", "DELETE FROM tasks WHERE id = ${p.ids[2]}"] { let _ = db.exec(sql)? }
         assert std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n").contains("Tasks: 1 added, 3 already here")

@@ -4,10 +4,50 @@ const LOOKS: [str; 3] = ["System", "Light", "Dark"]
 const DARK: u64 = 2
 
 /// What the person chose for this app, kept beside the database.
-@derive(std.Json, Copy) struct Settings { look: u64 = DARK }
+@derive(std.Json, Copy) struct Settings {
+    look: u64 = DARK
+    // Quiet hours as minutes after midnight. The same time twice means none.
+    quiet_from: u64 = 0
+    quiet_to: u64 = 0
+    // How long news waits to be shown together, as an index in GATHER.
+    gather: u64 = 0
+}
+
+const GATHER: [str; 3] = ["At once", "Every 30 min", "Hourly"]
+const GATHER_SECONDS: [i64; 3] = [0, 1800, 3600]
+
+/// Read hours such as 22:00-07:00. Empty text turns them off.
+fn read_hours(text: str) -> Option<(u64, u64)> {
+    if text.trim().is_empty() { return .Some((0u64, 0u64)) }
+    let ends: Vec<u64> = []
+    for part in text.replace("–", "-").replace(" to ", "-").split("-") {
+        let .Some(rule) = read_rule("daily ${part.trim()}") else { return .None }
+        if !rule.zone.is_empty() { return .None }
+        ends.push(rule.minute.to_u64())
+    }
+    if ends.len() != 2 || ends[0] == ends[1] { return .None }
+    .Some((ends[0], ends[1]))
+}
+
+fn hours_text(s: Settings) -> str {
+    if s.quiet_from == s.quiet_to { return "" }
+    let (from, to) = (s.quiet_from.to_i64(), s.quiet_to.to_i64())
+    "${two(from / 60)}:${two(from % 60)}-${two(to / 60)}:${two(to % 60)}"
+}
+
+/// Whether a minute of the day is inside quiet hours, which can pass midnight.
+fn is_quiet(s: Settings, minute: u64) -> bool {
+    if s.quiet_from <= s.quiet_to { minute >= s.quiet_from && minute < s.quiet_to } else { minute >= s.quiet_from || minute < s.quiet_to }
+}
 
 fn stored_settings(home: str) -> Settings needs { std.sys.Fs } {
     std.json.decode<Settings>(std.sys.Fs.read_text("$home/settings.json") ?? "{}") ?? Settings {}
+}
+
+fn keep_settings(mut s: State, next: Settings) -> bool needs { std.sys.Fs } {
+    if !save_projects("${s.home}/settings.json", std.json.encode(next)) { s.notice = "Could not save this setting."; return false }
+    s.settings = next
+    true
 }
 
 /// Whether macOS itself is light. The setting is missing while it is.
@@ -27,10 +67,21 @@ fn apply_look(mut s: State) needs { std.sys.Process } {
 fn settings_page(s: State, mut v: ui.View<Msg>) {
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-        option(mut v, "look", "Appearance", "System follows the light and dark mode of this Mac.") { mut v =>
+        option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
             ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
         }
-        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+        let hours = hours_text(s.settings)
+        option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
+            v.row("hours", ui.Box { w: .Fixed(120.0) }) { mut v =>
+                entry(mut v, "hours", "22:00-07:00", s.quiet_text) { move text => .QuietText(move text) }
+                v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
+            }
+            button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet)
+        }
+        option(mut v, "gather", "News notifications", "Finished work and news from GitHub can wait to be shown together. Questions always come at once.") { mut v =>
+            ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
+        }
+        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
             button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
         }
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
@@ -46,7 +97,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
                     let ink = face(mut v, 12.0, ui.FACE_MONO, SOFT)
                     v.text("what", what, quiet)
                     push(mut v)
-                    v.text("keys", keys, ink)
+                    v.text("keys", key_names(keys, std.os.macos()), ink)
                 }
             }
         }

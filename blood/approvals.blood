@@ -9,7 +9,7 @@ fn ask(dir: str, question: str, seconds: u64, desk: str = "") -> str needs { std
     let path = "$dir/${std.path.file_name(tmp.path()) ?? return ""}"
     if !save_projects("${tmp.path()}/question", question) { return "" }
     for _ in 0..seconds * 4 {
-        if std.sys.Fs.exists("$dir/stop") ?? false { return "" }
+        if (std.sys.Fs.exists("$dir/stop") ?? false) || (std.sys.Fs.exists("$dir/over") ?? false) { return "" }
         if std.sys.Fs.exists("$path/answer") ?? false {
             return std.sys.Fs.read_text("$path/answer") ?? ""
         }

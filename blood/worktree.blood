@@ -72,13 +72,78 @@ fn checkpoint(mut reply: Reply, cwd: str, path: str, prompt: str) needs { std.sy
         reply.output = "The work is uncommitted in $path.\n${saved.output}\n${reply.output}"
         return
     }
+    reply.changes = changes_of(cwd, path)
+}
+
+// How much of a change is kept for the review. A larger one keeps a part of every file.
+const CHANGES_LIMIT: u64 = 1000000
+const LEFT_OUT: str = "\\ Threadlane left out a part of this change. All of it: "
+
+/// Everything the branch in `path` changes, and at the end what the text leaves out. Empty if it changes nothing.
+fn changes_of(cwd: str, path: str) -> str needs { std.sys.Process } {
     let head = git(cwd, ["rev-parse", "HEAD"])
     let base = git(path, ["config", "--get", "branch.${branch(std.path.file_name(path) ?? "")}.threadlane-base"])
     if base.status != "Done" { base = git(path, ["merge-base", "HEAD", head.output]) }
-    if base.status != "Done" { return }
-    let diff = git(path, ["diff", "--no-color", "--no-ext-diff", "--stat", "--patch", base.output, "HEAD"])
-    // shortcut: the snapshot keeps the first 32 KB, read the worktree for more.
-    if diff.status == "Done" { reply.changes = short_label(diff.output, 32000) }
+    if base.status != "Done" { return "${LEFT_OUT}Git cannot tell where this branch began." }
+    let total = git(path, ["diff", "--shortstat", base.output.clone(), "HEAD"])
+    if total.status == "Done" && total.output.is_empty() { return "" }
+    let diff = git(path, ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--stat", "--patch", base.output, "HEAD"])
+    // Git fails here when the change is larger than Threadlane reads.
+    if diff.status != "Done" { return "$LEFT_OUT${total.output}" }
+    fit_changes(diff.output, CHANGES_LIMIT, total.output)
+}
+
+/// Shorten the longest files, so that every changed file is still listed.
+fn fit_changes(text: str, limit: u64, total: str) -> str {
+    if text.len() <= limit {
+        // Whatever the reason, nobody should approve a change with fewer files than Git counts.
+        let count = total.trim().split(" ")[0]
+        return if "${read_diff(text).files.len()}" == count { text.clone() } else { "$text\n$LEFT_OUT$total" }
+    }
+    let parts = std.text.split(text, "\ndiff --git ")
+    let share = limit / parts.len()
+    let out = ""
+    for n in 0..parts.len() {
+        // The rest would not fit, even with one line for each file.
+        if out.len() > limit { break }
+        if n > 0 { out.push("\ndiff --git ") }
+        if parts[n].len() <= share { out.push(parts[n]); continue }
+        let end = parts[n].floor_char_boundary(share)
+        end = parts[n][0..end].rfind("\n") ?? end
+        out.push(parts[n][0..end])
+        out.push("\n\\ The rest of this file is left out.")
+    }
+    "$out\n$LEFT_OUT$total"
+}
+
+/// A sentence for the person when the kept text is not the whole change, or empty.
+fn left_out(changes: str) -> str {
+    let at = changes.rfind(LEFT_OUT) ?? changes.len()
+    if at < changes.len() && (at == 0 || changes.byte(at - 1) == 10) && !changes[at..changes.len()].contains("\n") { return "This is not the whole change. All of it: ${changes[at + LEFT_OUT.len()..changes.len()]}" }
+    // Runs from before this check kept 32000 bytes.
+    if changes.len() > 31990 && changes.len() < 32010 && changes.ends_with("…") { return "This is not the whole change. The rest is in the task's copy of the project." }
+    ""
+}
+
+/// What pushing this branch sends, for the question about it.
+fn push_note(cwd: str, path: str) -> str needs { std.sys.Process } {
+    let changes = changes_of(cwd, path)
+    let total = git(path, ["log", "-1", "--format=%h"])
+    if changes.is_empty() { return "" }
+    let why = left_out(changes)
+    if why.is_empty() { return "\n\nPushes everything up to commit ${total.output}. Read it under Review on the task." }
+    "\n\n$why\nReview on the task does not show all of it. Read the rest in $path before you approve."
+}
+
+test "a large change keeps every file and says what is missing" {
+    let long = "x\ndiff --git a/one b/one\n@@ -0,0 +1,900 @@\n${"+line\n".repeat(900)}diff --git a/two b/two\n@@ -0,0 +1 @@\n+small"
+    assert fit_changes(long, 9000, "2 files changed") == long && left_out(long).is_empty()
+    assert !left_out(fit_changes(long, 9000, " 3 files changed")).is_empty() && !left_out(fit_changes("What is this?", 9000, "1 file changed")).is_empty()
+    let cut = fit_changes(long, 900, " 2 files changed, 901 insertions(+)")
+    let d = read_diff(cut)
+    assert cut.len() < 1200 && d.files.len() == 2 && d.files[1].added == 1 && d.files[0].added > 20 && left_out(cut).ends_with("901 insertions(+)")
+    // A changed line that looks like the note is not one.
+    assert left_out("diff --git a/x b/x\n@@ -0,0 +1 @@\n+$LEFT_OUT").is_empty() && !left_out("${"a".repeat(32000)}…").is_empty()
 }
 
 fn subject(prompt: str) -> str {

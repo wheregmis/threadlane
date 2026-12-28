@@ -134,12 +134,15 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Go(page) => {
             if page == 4 { sweep_later("look") }
             if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
-            if page == SETTINGS { s.login = at_login() }
+            if page == SETTINGS { s.login = at_login(); s.quiet_text = hours_text(s.settings) }
         }
         .Look(n) => {
-            if !save_projects("${s.home}/settings.json", std.json.encode(Settings { look: n })) { s.notice = "Could not save this setting."; return }
-            s.settings.look = n
-            apply_look(mut s)
+            if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
+        }
+        .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
+        .SaveQuiet => {
+            let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }
+            if keep_settings(mut s, Settings { quiet_from: hours.0, quiet_to: hours.1, ..s.settings }) { s.quiet_text = hours_text(s.settings) }
         }
         .Sweep => { s.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
         .SaveTask => {
@@ -181,8 +184,12 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .AddRoutine => {
             if !model_ready(mut s) { return }
-            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, s.routine_text)?
-            if s.notice.is_empty() { s.routine_text = "" }
+            let r = Routine { id: s.routine_edit, project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }
+            s.notice = if find_routine(s, s.routine_edit) is .Some(old) {
+                r.task = old.task
+                change_routine(mut db, s, r, s.routine_text)?
+            } else { add_routine(mut db, r, s.routine_text)? }
+            if s.notice.is_empty() { s.routine_text = ""; s.routine_edit = 0 }
         }
         .AddMember => {
             let m = s.member.clone()
@@ -196,7 +203,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if s.role == name { s.role = "" }
         }
         .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.agent] })? } }
-        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if wake(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
+        .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => drop_routine(mut db, id)?
         .After(k) => toggle_after(mut db, mut s, k)?
@@ -333,20 +340,32 @@ test "the PATH is read after whatever a shell prints first" {
     assert shell_path("no such shell").is_empty()
 }
 
+/// The UI library has no folder dialog on Linux.
+priv fn linux_folder() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.argv_command(["zenity", "--file-selection", "--directory", "--title=Choose a project folder"])
+    cmd.stdout = .Capture
+    let answer = execute(cmd)
+    if answer.status == "Launch failed" { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
+    if answer.status != "Done" || !answer.output.starts_with("/") { return .None }
+    .Some([answer.output.trim()])
+}
+
 fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
     let s = State { desktop: true }
     let cwd = workspace()
+    // Read before an update replaces the file, because Linux then no longer knows its name.
+    let installed = installed_as()
     let db = open_board(cwd, mut s) catch { e => {
         std.sys.Stdio.eprintln("Cannot open the Threadlane database: ${bsqlite.error_text(e)}")
         return 2u8
     } }
     defer bsqlite.Database.close(move db)
-    // The Finder starts apps in the root folder, which is nobody's project.
+    // The Finder and install.sh's Linux launcher start the app in the root folder, which is nobody's project.
     if cwd == "/" {
         adopt_path()
         if !s.projects.is_empty() { cwd = s.projects[s.projects.len() - 1].directory.clone() }
         else {
-            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None
+            let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
             let .Some(paths) = picked else { return 0u8 }
             if paths.is_empty() { return 0u8 }
             cwd = std.path.normalize(paths[0])
@@ -379,7 +398,11 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         |mut state, move msg, mut cmds| {
             if msg is .Scan { state.scanning = false }
             state.save_error = false
-            if msg is .Link(url) { ui.desktop.open_url(url) ?? { state.notice = "Could not open $url." } }
+            if msg is .Link(url) {
+                if std.os.macos() { ui.desktop.open_url(url) ?? { state.notice = "Could not open $url." } }
+                // Messages from agents hold these links, so only web pages open.
+                else if !(url.starts_with("https://") || url.starts_with("http://")) || !detached(std.sys.argv_command(["xdg-open", url.clone()])) { state.notice = "Could not open $url." }
+            }
             act(mut db, mut state, msg) catch { e => {
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
@@ -401,7 +424,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 }
                 if state.upgrade.installed {
                     // A shell outlives this window and opens the new version once it has closed.
-                    let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; exec /usr/bin/open \"$$0\"", own_bundle()]))
+                    let again = if std.os.macos() { "exec /usr/bin/open \"$$0\"" } else { "cd / && exec \"$$0\"" }
+                    let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; $again", installed.clone()]))
                     cmds.quit()
                 }
                 state.scanning = true

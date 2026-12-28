@@ -90,7 +90,8 @@ fn press(mut v: ui.View<Msg>, key: str, label: str, flags: u8, box: ui.Box, st: 
 }
 
 fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: u32) {
-    v.system_symbol(key, symbol, size + 4.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(v, color) })
+    if std.os.macos() || drawing(symbol).is_empty() { v.system_symbol(key, symbol, size + 4.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(v, color) }) }
+    else { draw_symbol(mut v, key, symbol, size + 3.0, color) }
     v.decorative()
 }
 
@@ -226,4 +227,13 @@ fn mark(mut v: ui.View<Msg>) {
         c.line(ui.canvas.Pt { x: 9.0, y: 4.0 }, ui.canvas.Pt { x: 9.0, y: 17.0 }, st)
     }
     v.decorative()
+}
+
+/// Shortcuts as the keyboard shows them. The Command key's place is taken by Ctrl outside macOS.
+fn key_names(words: str, mac: bool) -> str {
+    if mac { words.clone() } else { words.replace("⌘", "Ctrl+").replace("↩", "Enter").replace("⌫", "Backspace") }
+}
+
+test "shortcuts are named after the keys of the system" {
+    assert key_names("⌘↩ and ⌘⌫", false) == "Ctrl+Enter and Ctrl+Backspace" && key_names("⌘K", true) == "⌘K"
 }

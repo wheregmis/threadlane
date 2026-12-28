@@ -9,12 +9,15 @@ blood pkg fetch
 blood run
 ```
 
-On Linux, `make build` needs clang 18 or later and the development packages for
+On Linux, `make build` needs clang 19 or later and the development packages for
 Wayland, xkbcommon, xcb, HarfBuzz, FontConfig and FreeType. On Ubuntu 24.04:
-`clang pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
-libharfbuzz-dev libfontconfig-dev libfreetype-dev`. This gives you the worker, the hub
-and the terminal commands. The window does not open there yet, because its renderer
-on Linux is a separate library, wgpu-native, that this build does not include.
+`clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
+libharfbuzz-dev libfontconfig-dev libfreetype-dev`. Set `BLOOD_CC=/usr/bin/clang-19`.
+The window's renderer there is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+29.0.1.1. Copy `include/webgpu` from its release to `/usr/local/include` and
+`lib/libwgpu_native.a` to `/usr/local/lib`. Leave out the `.so`, so that the renderer
+ends up inside the program. Without it you get the worker, the hub and the terminal
+commands, and no window.
 
 ## Run and resume a task
 
@@ -86,8 +89,12 @@ systems have no built-in tool for this kind of signature, so use the app or
 restarts with it, and running agents continue.
 
 On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
-`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the worker, the hub and
-the terminal commands, without the window. Update it with `threadlane-blood update`.
+`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the window, the worker,
+the hub and the terminal commands. It also adds **Threadlane Blood** to the application
+menu. The window needs a Vulkan driver, such as Ubuntu's `mesa-vulkan-drivers`. Choosing
+the first folder from the menu needs `zenity`. Pressing a notification does not open the
+task there yet. GNOME on Wayland draws no title bar for it, so move the window with
+Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane-blood`.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
 it, and run the **Blood** workflow on `main`.
@@ -99,7 +106,9 @@ The app shows a notification when an agent has a question, when GitHub has news
 about a pull request and when a run fails. A question gets one reminder after 10
 minutes, and its notification goes away once you answer it anywhere. Click a
 notification to open the Inbox or the failed task. The Dock icon counts what
-waits for you. macOS shows none of these while Threadlane is in front, and there
+waits for you. In **Settings** you can set quiet hours, during which notifications wait,
+and have finished work and GitHub news shown together every 30 minutes or every hour. More
+than three at once become one. macOS shows none of these while Threadlane is in front, and there
 are none while it is closed. It also refuses them for an app in a temporary
 folder or started with `make run`; the Dock count still works there.
 
@@ -157,8 +166,8 @@ Each project has an **Approvals** tab with three modes:
 - **Ask before every start** is the default. Everything waits in Inbox.
 - **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
   still asks before it uses a tool.
-- **Also let Claude use its tools** stops those questions too. Claude's commands can read
-  your other files and use the network, so use it only for projects you trust.
+- **Also let Claude use its tools** stops those questions too. Claude
+  still asks before it connects to a new site. Use it only for projects you trust.
 
 An agent with a role can be stricter than the project, never looser. In **Team**, choose
 what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
@@ -169,9 +178,37 @@ A lead's plan, any change on GitHub and an agent's question wait for you in ever
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
 files and their own session store. Your settings, login items, Git hooks and Threadlane's
-board stay closed, whatever command they use. A tool that keeps a cache in your home folder
-may need to be told to use a folder in the project. Codex and Antigravity use their own
+board stay closed, whatever command they use. Codex and Antigravity use their own
 sandbox.
+
+Claude and OpenCode are limited in two more ways:
+
+- **Reading.** Your home folder is closed, except for the project, your Git settings, the
+  agent's own files and the folders of tools such as Node, Rust or Python. SSH keys, shell
+  settings, documents and what you did in other Claude sessions stay closed. So do
+  the clipboard, Spotlight, the iOS Simulator and the Keychain, except for Claude's own
+  sign-in. Files outside your home folder can still be read. Variables that look like secrets
+  are left out, except those ending in `_API_KEY` for OpenCode, because it signs in with them.
+  macOS lets programs see each other's variables, so a key in another program's can be found.
+  Linux keeps other programs out of sight.
+- **The internet.** They reach their AI services, and in tasks also GitHub and the usual package
+  registries. For any other site, Inbox asks **Let agents connect to example.com?** Your
+  answer counts for that run, and **Always allow** for the project. If a site's name leads to
+  your own network, such as a router or a company server, it asks again with the address. Threadlane checks
+  that a connection names the site you allowed, but does not see what is sent there. A tool
+  that ignores the usual proxy settings has no connection.
+  - On a Mac, programs on this computer stay reachable, and others on your network can reach a
+    server that an agent starts. Before macOS 27, Go and newer versions of pip cannot check
+    certificates here, so they cannot download.
+  - On Linux, a run has a network of its own. A test that needs a database or another server
+    has to start it in the same run, and you cannot open a server that an agent starts.
+
+npm, Cargo, pip and similar tools get a cache for each project in
+`~/Library/Caches/threadlane-blood`, or `~/.cache/threadlane-blood` on Linux. You can delete it
+when no agent is running.
+
+On Linux, Threadlane has Claude renew its sign-in when that is about to end, because a run
+cannot. If Claude has to sign in again, the task says so.
 
 macOS has what this needs. On Linux, install the package `bubblewrap`. Without it, or if the
 system does not let it start, Claude and OpenCode do not run and the task says why. Ubuntu
@@ -182,7 +219,7 @@ Docker, does not work inside a run there.
 
 When Claude asks to run a command, **Always allow this command here** also answers later
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
-the tool, on any file your account can read. The Approvals tab lists what you
+the tool, on any file the agent can read. The Approvals tab lists what you
 allowed and can remove it. In the terminal, use `threadlane approvals` and
 `threadlane approve T-1 --always`.
 
@@ -235,8 +272,16 @@ A routine gives a lead the same goal on a schedule. Add one in the project's
 ```
 
 - Write when it runs as `daily 09:00`, `weekdays 17:30`, `weekends 10:00`,
-  `mon,thu 08:00`, `every 30m` or `every 2h`. The shortest interval is 15 minutes.
-  Times follow this computer's time zone, including summer time.
+  `mon,thu 08:00`, `monthly 1 09:00`, `every 30m` or `every 2h`. The shortest interval is
+  15 minutes. A month that is too short uses its last day. Times follow this computer's
+  time zone, including summer time, or one you add, such as `daily 09:00 Europe/Berlin`.
+- If the project is on GitHub, each run gets the open pull requests, with their checks and
+  reviews, and the open issues.
+- When the project's files, Git history, tasks, pull requests and issues are the same as
+  at its last run, the routine skips that time and says so. It runs anyway once 12 hours
+  have passed, and always with **Run now**.
+- Change a routine with **Edit**, or with
+  `threadlane routine edit R-1 "weekdays 10:00" "New text"`. Its history stays.
 - Adding a routine approves the launches of its lead, which only reads the
   project. Work it proposes, and Claude's tool calls, still ask in **Inbox**.
 - Each run sees its last answer, so it can report what is new. The runs are in
@@ -502,14 +547,14 @@ It brings over:
   the others wait until you run them. A session or worktree does not come along.
 - Repeating routines, paused, because the Rust app may still run them. Read each
   one before `threadlane routine resume R-1`: its text can name tools that only
-  the Rust app has, and its time now follows this computer's clock.
+  the Rust app has. Each keeps its time zone.
 - Project and space instructions, as your notes. Notes that agents kept become
   files in `~/.threadlane-blood/memory`, which every agent on this computer may read.
 
 A team member you already have stays as it is. The import names the ones whose
 instructions differ in the Rust app.
 
-Monthly routines have no match here and are listed instead. Approval rules are
+Approval rules are
 left behind, so agents ask again. Running it again adds only what is missing.
 If you removed or changed an imported item, it comes back.
 

@@ -109,7 +109,10 @@ fn unpack(mut reply: Reply, a: u64) {
             }
         }
         if a == 1 && kind == "result" {
-            if row.bool_or("is_error", false) ?? false { reply.error = value(row, "result") } else { body.push(value(row, "result")) }
+            if row.bool_or("is_error", false) ?? false {
+                reply.error = value(row, "result")
+                if reply.error.starts_with("Failed to authenticate") || reply.error.starts_with("Not logged in") { reply.error = "$SIGN_IN_AGAIN\n${reply.error}" }
+            } else { body.push(value(row, "result")) }
         }
         if a == 2 && kind == "text" {
             let part = row.field("part") ?? continue
@@ -142,7 +145,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     .Some(move t)
 }
 
-fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(t) = read_ticket(dir) else { return 2u8 }
     if t.node != node { return 2u8 }
     // Held until this process ends, so the hub can tell a slow agent from a dead worker.
@@ -163,7 +166,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     }
     // Pushing always needs an answer, whoever wrote the ticket.
     let place = if t.tree.is_empty() { cwd.clone() } else { "a worktree of $cwd" }
-    let question = if !t.deeds.is_empty() { wanted.question.clone() } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}" }
+    let question = if !t.deeds.is_empty() { "${wanted.question}${if t.deeds.any(|d| d.act == "pull_request") { push_note(cwd, at) } else { "" }}" } else if t.publish { "Push ${branch(t.tree)} from $node to origin and open a draft pull request?\n${t.prompt}${push_note(cwd, at)}" }
         else { "$mode ${agent_words(AGENTS[t.agent], t.model)} on $node in $place?\n${if t.asked.is_empty() { t.prompt } else { t.asked }}" }
     let said = if t.review || t.publish || !t.deeds.is_empty() { ask(dir, question, 86400) } else { "allow" }
     if said != "allow" {
@@ -196,17 +199,20 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
         }
     }
     let settings = if t.agent == 1 && t.review {
-        let exe = std.sys.Process.self_path() ?? return 2u8
+        let exe = own_path()
         hook_settings(exe, dir, !root.is_empty(), memory_dir())
     } else { "" }
     let cmd = turn(t, settings, place, memory_dir())
     if t.agent == 1 || t.agent == 2 {
         let problem = guard_problem()
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }
-        cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root })
     }
-    std.sys.in_dir(mut cmd, place)
-    let reply = supervise(cmd, dir, t.agent, 7200000000000)
+    let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
+    let bare = t.agent != 1 && t.agent != 2
+    let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, !root.is_empty(), 7200000000000) } else {
+        std.sys.in_dir(mut cmd, place)
+        supervise(cmd, dir, t.agent, 7200000000000)
+    }
     unpack(mut reply, t.agent)
     judge(mut reply)
     if !t.session.is_empty() && !reply.session.is_empty() && t.session != reply.session {
@@ -218,7 +224,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
 
-fn serve(node: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.os.env("THREADLANE_POOL") ?? return 2u8
     let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
     if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }
@@ -342,9 +348,9 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let left: Vec<u64> = if ended { [] } else { family(child.pid().to_u64()) }
     child.abort()
     for pid in left { std.sys.Process.kill(pid, 9) ?? {} }
-    let text = out.to_str() ?? "Invalid UTF-8 in agent output"
+    let text = std.text.from_utf8_lossy(out.view_of())
     if status == "Done" && !text.is_empty() { return Reply { status, output: text.clone() } }
-    Reply { status, output: "$text\n${err.to_str() ?? "Invalid UTF-8 in diagnostics"}" }
+    Reply { status, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
 }
 
 test "ending an agent also ends a command in its own process group" {
