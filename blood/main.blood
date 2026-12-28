@@ -124,6 +124,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
         nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
         space_list(s, mut v)
+        going_list(s, mut v)
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -167,6 +168,59 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+/// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
+fn going(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for turn in 0..3u64 {
+        for n in 0..s.live.len() {
+            let r = s.projects[s.live[n].project].runs[s.live[n].index]
+            let place = if !s.live[n].request.is_empty() { 0u64 } else if r.status == QUEUED { 2 } else { 1 }
+            if place == turn { out.push(n) }
+        }
+    }
+    move out
+}
+
+/// How long something has gone on, as short as a sidebar needs.
+fn lasted(now: i64, since: u64) -> str {
+    if since == 0 || now == 0 { return "" }
+    let gone = now - since.to_i64()
+    if gone < 60 { "now" } else if gone < 3600 { "${gone / 60}m" } else if gone < 86400 { "${gone / 3600}h" } else { "${gone / 86400}d" }
+}
+
+/// Work that needs the person or runs, one click away from every page.
+priv fn going_list(s: State, mut v: ui.View<Msg>) {
+    let all = going(s)
+    if all.is_empty() { return }
+    v.spacer("going gap", .Fixed(1.0), .Fixed(12.0))
+    v.row("going", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0 } }) { mut v =>
+        let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+        v.text("label", "In progress", quiet)
+    }
+    // The projects below keep some room in a low window.
+    let most = if v.height() < 700.0 { 2u64 } else { 6 }
+    for at in 0..all.len() {
+        if at == most { break }
+        let job = s.live[all[at]]
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        let here = s.view.page == .Tasks && s.project == job.project && s.task == .Some(r.task)
+        let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
+        let when = lasted(s.now, r.since)
+        let name = headline(p.tasks[r.task].text, 80)
+        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, .Open(job.project, r.task)) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
+                let (symbol, color) = tone(r.status)
+                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
+            }
+            v.text("title", short_label(name, 17), face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
+            push(mut v)
+            if !when.is_empty() { v.text("when", when, meta(mut v)) }
+        }
+    }
+    if all.len() > most { nav(mut v, "going more", "ellipsis", "${all.len() - most} more", 0, false, false, .Go(.Home)) }
 }
 
 fn header(s: State, mut v: ui.View<Msg>) {
@@ -240,6 +294,15 @@ fn banners(s: State, mut v: ui.View<Msg>) {
     let quiet = s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
     if quiet && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.view.page == .Machines { "" } else { "See copies" }, .Go(.Machines)) }
+}
+
+test "the sidebar puts work that waits before work that runs or is queued" {
+    let s = State {}
+    s.projects[0].tasks = [Task { text: "a" }, Task { text: "b" }, Task { text: "c" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Codex", status: QUEUED }, Run { task: 1, agent: "Codex", status: RUNNING }, Run { task: 2, agent: "Codex", status: WAITING }]
+    s.live = [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "" }, Live { project: 0, index: 2, dir: "", request: "r" }]
+    assert going(s) == [2u64, 1, 0]
+    assert lasted(0, 5).is_empty() && lasted(100, 90) == "now" && lasted(400, 100) == "5m" && lasted(7300, 0).is_empty() && lasted(7300, 50) == "2h"
 }
 
 test "render and navigate the desktop shell" {
