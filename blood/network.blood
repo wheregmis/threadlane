@@ -214,6 +214,8 @@ test "on a Mac an agent reads its copy and tools, and has no way out but the pro
         let script = "cat file; cat ../note ../pool/other/ticket; ls ..; ls $$HOME/Documents; git --version
 curl -sS -m 5 http://x.datadoghq.com/; curl -sS -m 5 --noproxy '*' http://1.1.1.1/ && echo OUT; /usr/bin/python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80); print(\"LOOKED UP\")'
 echo \"$$CARGO_HOME\"; mkdir -p \"$$CARGO_HOME\" && echo CACHED"
+        let cache = cache_for("$root/tree")
+        defer { let _ = execute(std.sys.argv_command(["/bin/rmdir", "$cache/cargo", cache.clone()])) }
         let done = supervise_online(std.sys.argv_command(["/bin/sh", "-c", script]), "$root/pool/job", 1, "$root/tree", "$root/tree", true, 60000000000)
         let out = done.output
         assert out.contains("MINE") && out.contains("git version") && out.contains("does not let this run connect to x.datadoghq.com") && out.contains("CACHED")

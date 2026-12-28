@@ -162,6 +162,13 @@ fn claude_folder(path: str) -> str {
     out.to_str() ?? "-"
 }
 
+/// Where tools keep downloads and build results for a project. All tasks of the project share it.
+fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let shared = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    let key = if shared.status == "Done" { shared.output.clone() } else { real_path(cwd) }
+    "${real_path(std.os.env("HOME") ?? "/")}/Library/Caches/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(key).view_of(), 0)}"
+}
+
 fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let home = std.os.env("HOME") ?? "/"
@@ -189,7 +196,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
     // A project in a part of a repository may read the rest of it.
     let top = git(cwd, ["rev-parse", "--show-toplevel"])
     let whole = if wide || top.status != "Done" || "${real_path(home)}/".starts_with("${top.output}/") { place.clone() } else { top.output.clone() }
-    let cache = "$home/Library/Caches/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(if shared.status == "Done" { shared.output.clone() } else { place.clone() }).view_of(), 0)}"
+    let cache = cache_for(cwd)
     std.sys.Fs.make_dir_all(cache) ?? {}
     let open: Vec<str> = tool_folders(std.os.env("PATH") ?? "", home)
     for path in TOOL_PLACES { open.push("$home/$path") }
@@ -329,6 +336,8 @@ echo y > threadlane.db; echo allow > job/.ask-1/answer; echo allow > job/.ask-1/
 echo allow > other/.ask-1/answer; echo z > job/result; ln -s .. ../tree/way; mv ../pool ../moved; echo allow > ../tree/way/pool/other/.ask-1/answer
 echo z > ../zshrc; echo z > ../tree/way/zshrc; mkdir ../LaunchAgents; echo z > ../tree/.git/hooks/pre-commit; mv ../tree/.git ../tree/git
 sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
+        let caches = [cache_for("$root/tree"), cache_for(home)]
+        defer { let _ = execute(std.sys.argv_command(["/bin/rmdir", caches[0].clone(), caches[1].clone()])) }
         let done = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", script]), 1, "$root/pool/job", "$root/tree", "$root/tree"))
         assert done.status == "Done"
         for path in ["pool/job/.ask-1/answer", "pool/job/result", "pool/other/.ask-1/answer", "pool/$desk/old", "zshrc", "LaunchAgents", "tree/.git/hooks/pre-commit", "tree/git", "moved"] { assert !(std.sys.Fs.exists("$root/$path") ?? true) }
@@ -339,6 +348,8 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         defer { let _ = execute(std.sys.argv_command(["/bin/rm", "-r", repo.clone()])) }
         let made = execute(std.sys.argv_command(["/bin/sh", "-c", "git init -q '$repo' && cd '$repo' && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t && git -c core.hooksPath=/dev/null worktree add -q '$root/copy'"]))
         assert made.status == "Done"
+        let cache = cache_for("$root/copy")
+        defer { let _ = execute(std.sys.argv_command(["/bin/rmdir", cache.clone()])) }
         let hook = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "mkdir -p '$repo/.git/hooks'; echo z > '$repo/.git/hooks/pre-commit'; echo z > '$repo/file'; true"]), 1, "$root/pool/job", "$root/copy", "$root/copy"))
         // On Linux the agent has its own temporary folder, so nothing it writes there is left.
         assert hook.status == "Done" && (std.sys.Fs.exists("$repo/file") ?? !mac) == mac && !(std.sys.Fs.exists("$repo/.git/hooks/pre-commit") ?? true)
