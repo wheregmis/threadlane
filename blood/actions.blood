@@ -47,6 +47,7 @@ const GH_ALLOWED: [str; 6] = [
     "run list view rerun cancel delete"
     "workflow list view run enable disable"
 ]
+const GH_ONLY: str = "It runs gh issue, pr, label, release, run and workflow commands, not gh api. Files are in the project's folder."
 // These read a file or the environment, open a browser or an editor, or name another repository.
 const GH_FLAGS: [str; 18] = ["--jq", "-q", "--", "--repo", "--hostname", "--web", "--editor", "--body-file", "--notes-file", "--template", "--field", "--checkout", "--recover", "-R", "-w", "-e", "-F", "-T"]
 // Links are fine only as `--body=...` and the like, because `gh` follows a link to any repository. In a word of its own, only `gh` knows what it is.
@@ -56,7 +57,7 @@ const DEED_FORM: str = "If the work needs a change on GitHub, do not make it you
 ```threadlane
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
-The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
+The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. $GH_ONLY A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
 const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
@@ -98,7 +99,7 @@ priv fn valid_person(name: str) -> bool {
 priv fn gh_problem(args: Vec<str>) -> str {
     let known = false
     if args.len() >= 2 && args.len() <= 40 { for row in GH_ALLOWED { let words = row.split(" "); if words[0] == args[0] && args[1] != args[0] && words.contains(args[1]) { known = true } } }
-    if !known { return "Threadlane does not run gh ${short_label(std.text.join(args, " "), 60)}." }
+    if !known { return "Threadlane does not run gh ${short_label(std.text.join(args, " "), 60)}. $GH_ONLY" }
     for n in 2..args.len() {
         let a = args[n]
         let flag = a[0..a.find("=") ?? a.len()].clone()

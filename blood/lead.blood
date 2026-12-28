@@ -200,6 +200,7 @@ fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
+        if !a.problem.is_empty() && send_back(mut db, s, r, reply, a)? { discard(dir); return }
         if !a.problem.is_empty() {
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
