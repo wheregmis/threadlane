@@ -129,7 +129,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
     .Some(move u)
 }
 
-fn relay_stdio(node: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn relay_stdio(node: str) -> u8 needs { Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
@@ -141,6 +141,8 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     let lock = std.sys.Fs.try_lock_path("$root/link") ?? return 2u8
     let .Some(guard) = move lock else { return 2u8 }
     defer guard.release()
+    // A command over SSH gets a bare PATH, often without ~/.local/bin, where Claude and Codex install themselves.
+    adopt_path()
     let installed = installed_agents()
     loop {
         let buf = std.bytes.Bytes.new()
@@ -272,7 +274,8 @@ fn ssh_command(node: str, config: str) -> std.sys.Command {
         std.sys.arg(mut cmd, "-F")
         std.sys.arg(mut cmd, config)
     }
-    for arg in ["--", node.clone(), ".local/bin/threadlane", "--relay-stdio", node.clone()] {
+    // Not "threadlane", which is the Rust app's command and may be there too.
+    for arg in ["--", node.clone(), ".local/bin/threadlane-blood", "--relay-stdio", node.clone()] {
         std.sys.arg(mut cmd, arg)
     }
     move cmd

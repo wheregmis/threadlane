@@ -251,10 +251,11 @@ fn shell_path(output: str) -> str {
     std.text.split(parts[parts.len() - 1], "\n")[0].trim().clone()
 }
 
-/// An app opened from the Finder has a bare PATH. The hub it starts must find the agents, git and gh as a terminal does.
+/// An app opened from the Finder has a bare PATH, and so has a worker started over SSH. The hub it starts must find the agents, git and gh as a terminal does.
 fn adopt_path() needs { std.sys.Process, std.sys.Env, Setenv } {
+    // Without input, because a startup file that reads would take the messages a worker gets there.
     // Interactive, because many people set their PATH in .zshrc or .bashrc.
-    let cmd = std.sys.argv_command([std.os.env("SHELL") ?? "/bin/sh", "-lic", "printf 'THREADLANE_PATH=%s' \"$$(printenv PATH)\""])
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", "exec \"$$0\" -lic \"$$1\" </dev/null", std.os.env("SHELL") ?? "/bin/sh", "printf 'THREADLANE_PATH=%s' \"$$(printenv PATH)\""])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     std.sys.timeout(mut cmd, 10000000000)

@@ -192,7 +192,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
         hook_settings(exe, dir, !root.is_empty(), memory_dir())
     } else { "" }
     let cmd = turn(t, settings, place, memory_dir())
-    if t.agent == 1 || t.agent == 2 { cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root }) }
+    if t.agent == 1 || t.agent == 2 {
+        let problem = guard_problem()
+        if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: "Launch failed", output: move problem })) { 0u8 } else { 2u8 } }
+        cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root })
+    }
     std.sys.in_dir(mut cmd, place)
     let reply = supervise(cmd, dir, t.agent, 7200000000000)
     unpack(mut reply, t.agent)
@@ -314,6 +318,7 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
             status = exit_words(x)
             ended = true
         }
+        collect_questions(dir)
         if std.sys.Clock.now() - last < 1000000000 { continue }
         last = std.sys.Clock.now()
         read = follow(out, read, agent, mut trail)
