@@ -150,7 +150,7 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
                     let plain = muted(mut v)
                     v.text("name", m.name, title)
                     if !m.about.is_empty() { para(mut v, "about", short_label(m.about, 240), plain) }
-                    v.text("runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}${if m.skills.is_empty() { "" } else { ", skills: ${std.text.join(m.skills, ", ")}" }}", quiet)
+                    para(mut v, "runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}${if m.skills.is_empty() { "" } else { ", skills: ${std.text.join(m.skills, ", ")}" }}", quiet)
                 }
                 button(mut v, "edit", "", "Edit", .Secondary, .EditMember(m.name.clone()))
                 button(mut v, "drop", "", "Remove", .Quiet, .DropMember(m.name.clone()))
@@ -232,10 +232,21 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
             v.on_key(.Enter, ui.Mods {}, .AddMember)
         }
     }
+    let shared: Vec<str> = []
+    let choices: Vec<str> = []
+    for skill in s.skills {
+        if skill.everyone { shared.push(skill.name.clone()) }
+        else { choices.push(skill.name.clone()) }
+    }
+    if !shared.is_empty() {
+        setting(mut v, "shared-skills", "Shared skills", "Available to every agent. Change sharing in Team → Skills.") { mut v =>
+            para(mut v, "names", std.text.join(shared, ", "), body(mut v))
+        }
+    }
     let at = 0u64
-    while at < s.skills.len() {
+    while at < choices.len() {
         setting(mut v, "skills$at", if at == 0 { "Skills" } else { " " }, "") { mut v => v.row("row", ui.Box { gap: 2.0 }) { mut v =>
-            for n in at..s.skills.len() { if n < at + 3 { pill(mut v, short_label(s.skills[n].name, 18), s.skills[n].everyone || m.skills.contains(s.skills[n].name), .MemberSkill(s.skills[n].name.clone())) } }
+            for n in at..choices.len() { if n < at + 3 { pill(mut v, short_label(choices[n], 18), m.skills.contains(choices[n]), .MemberSkill(choices[n].clone())) } }
         } }
         at += 3
     }
@@ -346,4 +357,17 @@ test "a team member can ask more than the project, never less" {
     // A command the person always allows here stays allowed.
     s.rules = [Grant { id: 1, project: 1, text: q.clone() }]
     assert granted(s, Project { id: 1, mode: 2 }, "Builder", q)
+}
+
+test "shared skills are not editable in the member dialog" {
+    provide { ui.WindowHost } {
+        let s = State { view: View { page: .Team, member_open: true }, projects: [Project { id: 1, directory: "/code" }], skills: [Skill { name: "global-lint", everyone: true }, Skill { name: "local-review" }] }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        let h = Hand { s: s.clone(), high: 760.0 }
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "local-review", 760.0).is_some()
+        assert find_label(scene, "global-lint", 760.0).is_none()
+    }
 }
