@@ -299,6 +299,13 @@ fn leads_home(ip: std.sys.IpAddr, own: Vec<std.sys.Ipv4Addr>) -> bool {
     }
 }
 
+/// Only an address of this computer can be listened on, which also finds its IPv6 ones.
+fn is_own(ip: std.sys.IpAddr) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, 0u16), std.sys.ListenOptions {}) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
 priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let got = std.bytes.Bytes.new()
     let end = read_head(fd, mut got)
@@ -317,7 +324,7 @@ priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u6
     for text in found {
         let ip = std.sys.IpAddr.parse(text) ?? continue
         // Whoever owns a name decides where it leads. The person allowed a site, not a program on this computer.
-        if !is_address(way.host) && way.host != "localhost" && leads_home(ip, own) { continue }
+        if !is_address(way.host) && way.host != "localhost" && (leads_home(ip, own) || is_own(ip)) { continue }
         let up = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, way.port.to_u16()), .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
         defer std.sys.Net.close_quiet(move up)
         if way.first.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n").view_of()) ?? { return } }
@@ -422,6 +429,10 @@ test "a site's name cannot lead back to this computer" {
     let own: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_octets([192, 168, 1, 5])]
     for text in ["127.0.0.1", "127.8.0.1", "0.0.0.0", "192.168.1.5", "::1", "::", "::ffff:127.0.0.1", "::ffff:192.168.1.5"] { assert leads_home(std.sys.IpAddr.parse(text)?, own) }
     for text in ["1.1.1.1", "192.168.1.6", "2606:4700::1111", "::ffff:1.1.1.1"] { assert !leads_home(std.sys.IpAddr.parse(text)?, own) }
+}
+
+test "this computer's own addresses are found by listening on them" {
+    provide { std.sys.Host } { assert is_own(std.sys.IpAddr.parse("::1")?) && !is_own(std.sys.IpAddr.parse("2606:4700::1111")?) && !is_own(std.sys.IpAddr.parse("1.1.1.1")?) }
 }
 
 test "an encrypted connection has to name the host it was opened for" {
