@@ -151,7 +151,7 @@ folder or started with `make run`; the Dock count still works there.
 ## Choose a model
 
 Runs use the default model of the agent's CLI. To pick another, open **Default
-model** on the task page, in Routines or in Team. Chat uses the model of the team member you talk to. Type to search, move with
+model** on the task page or in Team. Chat and routines use the model of the team member you pick. Type to search, move with
 the arrow keys and press Enter. A model with effort levels has a second list for them.
 In the terminal, add `--model` and put the effort after `#`. `#high` alone keeps the
 default model:
@@ -519,15 +519,16 @@ tasks it waits for.
 
 ## Routines
 
-A routine gives a lead the same goal on a schedule. Add one in the project's
-**Routines** tab, or in the terminal:
+A routine gives a lead the same goal on a schedule. In the project's **Routines** tab,
+start from an idea such as **Morning summary**, or choose **New routine**. The dialog asks what
+to do, which days and what time, and who does it, and shows when it runs next. Or use the terminal:
 
 ```sh
 ./blood/threadlane routine "weekdays 09:00" codex "List what changed since your last answer."
 ./blood/threadlane routines
 ```
 
-- Write when it runs as `daily 09:00`, `weekdays 17:30`, `weekends 10:00`,
+- In the terminal, write when it runs as `daily 09:00`, `weekdays 17:30`, `weekends 10:00`,
   `mon,thu 08:00`, `monthly 1 09:00`, `every 30m` or `every 2h`. The shortest interval is
   15 minutes. A month that is too short uses its last day. Times follow this computer's
   time zone, including summer time, or one you add, such as `daily 09:00 Europe/Berlin`.
@@ -536,7 +537,9 @@ A routine gives a lead the same goal on a schedule. Add one in the project's
 - When the project's files, Git history, tasks, pull requests and issues are the same as
   at its last run, the routine skips that time and says so. It runs anyway once 12 hours
   have passed, and always with **Run now**.
-- Change a routine with **Edit**, or with
+- A routine uses the model that its team member has in **Team**, also after you change it
+  there. In the terminal, `--model` gives a routine a model of its own.
+- Change or remove a routine with **Edit**, or change it with
   `threadlane routine edit R-1 "weekdays 10:00" "New text"`. Its history stays.
 - Adding a routine approves the launches of its lead, which only reads the
   project. Work it proposes, and Claude's tool calls, still ask in **Inbox**.

@@ -5,7 +5,7 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 13
+const FAR_VERSION: u64 = 15
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -387,7 +387,7 @@ priv fn for_board(msg: Msg) -> bool {
             | .Period(_) | .SaveBase => true
         .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
-            | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .EditRoutine(_) | .Role(_)
+            | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .NewRoutine(_) | .EditRoutine(_) | .Role(_)
             | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
             | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .NoteText(_) | .Space(_) | .SpaceName(_)
             | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
@@ -531,7 +531,7 @@ priv fn shape_of(source: str, name: str) -> str {
 test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
-        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found")
+        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
@@ -541,6 +541,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "13 14296566654975538745"
+        assert "$FAR_VERSION ${hash_of(all)}" == "15 11164663001936086960"
     }
 }

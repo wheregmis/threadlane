@@ -5,7 +5,7 @@ namespace threadlane
 // What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
 // a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
 // TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
-@derive(std.Json) enum Msg { ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
+@derive(std.Json) enum Msg { ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
 @derive(std.Json) struct Task {
     id: u64 = 0
     text: str = ""
@@ -160,7 +160,14 @@ namespace threadlane
     routine_text: str = ""
     // The routine being changed, or 0 for a new one.
     routine_edit: u64 = 0
-    routine_when: str = "weekdays 09:00"
+    routine_time: Timing = Timing {}
+    // When that is next, or what is wrong with it.
+    routine_next: str = ""
+    routine_who: str = ""
+    // Only a routine with a model of its own has one here. Otherwise its agent's counts.
+    routine_model: str = ""
+    routine_node: str = ""
+    routine_open: bool = false
 }
 
 /// The board of the space on screen, what belongs to this computer, and the view.
@@ -250,6 +257,7 @@ fn navigate(mut s: State, page: Page) {
     s.view.follow = ""
     s.view.managing = false
     s.view.member_open = false
+    s.view.routine_open = false
     s.view.sure = false
     s.view.space_sure = ""
     s.view.merging = Merging {}
@@ -357,19 +365,20 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SavedText(value) => s.view.saved_text = move value
         .QuietText(value) => { s.view.notice = ""; s.view.quiet_text = move value }
         .RoutineText(value) => { s.view.notice = ""; s.view.routine_text = move value }
-        .EditRoutine(id) => {
-            s.view.notice = ""
-            s.view.routine_edit = 0
-            s.view.routine_text = ""
-            let .Some(r) = find_routine(s, id) else { return }
-            let .Some(k) = spot(s.projects[i], r.task) else { return }
-            s.view.routine_edit = id
-            s.view.routine_text = s.projects[i].tasks[k].text.clone()
-            s.view.routine_when = r.rule.clone()
-            let _ = appoint(mut s, if r.role.is_empty() { r.agent } else { r.role }, r.model)
-            for n in 0..s.nodes.len() { if s.nodes[n] == r.node { s.target = n } }
+        .NewRoutine(idea) => {
+            new_routine(mut s, idea)
+            cmds.focus(ui.key("window").child("routine").child("back").child("panel").child("form").child("what").child("value").child("field").child("text"))
         }
-        .RoutineWhen(value) => { s.view.notice = ""; s.view.routine_when = move value }
+        .EditRoutine(id) => {
+            let page = ui.key("window").child("middle").child("project")
+            let was = s.view.routine_edit
+            edit_routine(mut s, id)
+            // The button that opened it takes the keyboard back.
+            cmds.focus(if s.view.routine_open { ui.key("window").child("routine").child("back").child("panel").child("form").child("what").child("value").child("field").child("text") }
+                else if was > 0 { page.child("list").child("routine$was").child("buttons").child("edit").child("action") }
+                else { page.child(if s.routines.any(|r| r.project == s.projects[i].id) { "top" } else { "empty" }).child("new").child("action") })
+        }
+        .RoutineWhen(value) => { s.view.notice = ""; s.view.routine_time = move value }
         .Agent(a) => {
             pick_agent(mut s, AGENTS[a])
             if s.view.member.backup == AGENTS[a] { s.view.member.backup = "" }
