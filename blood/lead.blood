@@ -37,6 +37,8 @@ const PLAN_LIMIT: u64 = 12
     @std.Json(omit_empty) board: Vec<Change> = []
     // When the agent wants to go on by itself, and what it does then.
     @std.Json(omit_empty) wake: str = ""
+    // Something on GitHub that lets it go on earlier, such as "checks 7".
+    @std.Json(omit_empty) until: str = ""
     @std.Json(omit_empty) text: str = ""
 }
 

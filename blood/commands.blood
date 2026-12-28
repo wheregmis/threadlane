@@ -605,6 +605,23 @@ priv fn clis_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     0u8
 }
 
+priv fn saved_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let n = args.len()
+    if n == 4 && args[1] == "add" {
+        let .Some(x) = read_saved("/${args[2]} ${args[3]}") else { return problem("A name has letters, digits, - or _, and the text is up to $SAVED_LIMIT bytes.") }
+        if x.0 != args[2].lower() { return problem("A name is one word of letters, digits, - or _.") }
+        set_option(mut db, "$SAVED${x.0}", x.1)?
+    } else if n == 3 && args[1] == "remove" {
+        if saved_text(s, args[2].lower()).is_empty() { return problem("There is no saved message ${args[2]}.") }
+        set_option(mut db, "$SAVED${args[2].lower()}", "")?
+    } else if n != 1 { return problem(usage_of("saved")) }
+    let _ = sync(mut db, mut s)?
+    for name in saved_names(s) { say("/$name  ${headline(saved_text(s, name), 100)}") }
+    if saved_names(s).is_empty() { say("No saved messages.") }
+    0u8
+}
+
 priv fn hours_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()

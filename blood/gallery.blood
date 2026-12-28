@@ -171,6 +171,13 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut at, .Task(0), mut cmds)
         on(mut at, .Follow("Do it like @re"), mut cmds)
         shot(mut at, dir, "mention-small", 860.0, 560.0)
+        at.options = [Choose { name: "saved:ship", value: "Run all tests, then open a draft pull request and tell me what changed" }, Choose { name: "saved:standup", value: "What changed since yesterday?" }]
+        at.view.follow = ""
+        on(mut at, .Follow("/"), mut cmds)
+        shot(mut at, dir, "saved-small", 860.0, 560.0)
+        navigate(mut at, .Settings)
+        at.view.saved_text = "/tidy Remove code that nothing uses"
+        shot(mut at, dir, "saved", 1240.0, 1100.0)
         let plan = sample()
         for (k, after) in [(1u64, [1u64, 3].to_vec()), (3, [1u64].to_vec()), (4, [2u64, 4].to_vec()), (5, [2u64].to_vec())] { plan.projects[0].tasks[k].after = after.clone() }
         navigate(mut plan, .Tasks)

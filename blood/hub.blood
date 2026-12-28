@@ -257,7 +257,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
-            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { r.prompt.clone() } else {
+            let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
                 for m in s.team { if !p.off.contains(m.name) && installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
@@ -434,7 +434,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     for job in queue {
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
-        if !r.job.is_empty() || (!r.plan.is_empty() && !r.publish) { continue }
+        if !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
         dispatch(mut db, s, job.project, job.index)?
         let _ = sync(mut db, mut s)?
     }
@@ -479,6 +479,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let measured = 0i64
     let awake = 0i64
     let tidied = 0i64
+    let asked = 0i64
     let told = ""
     let looked = 0i64
     let mine = false
@@ -524,6 +525,10 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if waits_outside(s) && unix_now() - asked >= UNTIL_STEP {
+            asked = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--untils"]))
         }
         for node in s.ssh {
             if linked.contains(node) { continue }

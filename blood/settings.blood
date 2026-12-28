@@ -99,6 +99,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
                 for n in TIDY_DAYS { pill(mut v, match n { 0 => "Never", 1 => "1 day", 7 => "1 week", _ => "30 days" }, (std.json.decode<u64>(option_of(s, "tidy")) ?? 0) == n, .Option("tidy", if n == 0 { "" } else { "$n" })) }
             }
         }
+        saved_card(s, mut v)
         cli_card(s, mut v)
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
             if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
