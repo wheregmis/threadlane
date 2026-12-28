@@ -262,6 +262,12 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
     }
 }
 
+/// A task can have one in each of several repositories.
+priv fn pull_title(p: Pull) -> str {
+    let parts = pull_path(p.url).split("/")
+    if parts.len() < 2 { "Pull request" } else { "Pull request in ${parts[1]}" }
+}
+
 /// What GitHub says about the open task's pull request.
 fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
     let card = framed(mut v, 14.0)
@@ -270,7 +276,7 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED)
             let name = strong(mut v)
             let quiet = muted(mut v)
-            v.text("title", if title.is_empty() { "Pull request" } else { title.clone() }, name)
+            v.text("title", if title.is_empty() { pull_title(p) } else { title.clone() }, name)
             v.text("words", if p.words.is_empty() { "Reading GitHub…" } else { p.words.clone() }, quiet)
         }
         let link = meta(mut v)

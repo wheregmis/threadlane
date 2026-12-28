@@ -49,20 +49,28 @@ priv fn shot_as(s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.F
     let size = sh.pixel_size()
     let px = Vec.filled<u8>(size.byte_len(), 0)
     assert sh.read_pixels(mut px) > 0
-    // Top-down 32-bit BMP, which needs no encoder.
-    let out = std.bytes.Bytes.with_capacity(px.len() + 54)
-    out.push_str("BM")
-    out.push_u32_le((px.len() + 54).to_u32())
-    out.push_u32_le(0)
-    out.push_u32_le(54)
-    out.push_u32_le(40)
-    out.push_u32_le(size.w)
-    out.push_u32_le(0u32.wrapping_sub(size.h))
-    out.push_u16_le(1)
-    out.push_u16_le(32)
-    for _ in 0..6u64 { out.push_u32_le(0) }
-    out.push_bytes(px)
-    std.sys.Fs.write_atomic("$dir/$name.bmp", out.view_of()) ?? { assert false }
+    // PNG rows start with a filter byte, and hold red first where the window gives blue first.
+    let row = size.w.to_u64() * 4
+    let raw = Vec.filled<u8>((row + 1) * size.h.to_u64(), 0)
+    for i in 0..px.len() { raw[i + i / row + 1] = px[if i % 4 == 3 || i % 4 == 1 { i } else { i ^ 2 }] }
+    let head = std.bytes.Bytes.with_capacity(13)
+    head.push_u32_be(size.w)
+    head.push_u32_be(size.h)
+    // 8 bits each of red, green, blue and alpha.
+    head.push_bytes([8u8, 6, 0, 0, 0])
+    let out = std.bytes.Bytes.with_capacity(1 << 16)
+    out.push_bytes([0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    chunk(mut out, "IHDR", head.view_of())
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(raw, 1))
+    chunk(mut out, "IEND", [])
+    std.sys.Fs.write_atomic("$dir/$name.png", out.view_of()) ?? { assert false }
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(kind)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(std.bytes.of_str(kind).view_of()), data))
 }
 
 test "gallery renders every screen to THREADLANE_GALLERY" {
@@ -291,6 +299,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 9)
         g.notice = "The space Copy was deleted."
         shot(mut g, dir, "home-spaces-small", 860.0, 560.0)
+        navigate(mut g, SETTINGS)
+        g.notice = ""
+        shot(mut g, dir, "spaces", 1240.0, 760.0)
+        g.space_sure = "Acme"
+        g.space_loss = "2 projects, 14 tasks with their results, 3 notes"
+        shot(mut g, dir, "spaces-delete-small", 860.0, 560.0)
         g.sheet = Draft {}
         navigate(mut g, 4)
         shot(mut g, dir, "nodes", 860.0, 560.0)

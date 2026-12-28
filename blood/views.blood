@@ -311,7 +311,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             para(mut v, "waiting", run.waiting, quiet)
         }
         if !run.output.trim().is_empty() { prose(mut v, "output", run.output, text_room(mut v, 0.0, 290.0)) }
-        if !run.changes.is_empty() { changes(run, j, idle, mut v) }
+        if !run.changes.is_empty() { changes(run, j, idle, besides(s, s.projects[s.project]), mut v) }
     }
 }
 
@@ -636,32 +636,44 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
             button(mut v, "Create", "", "Create task", .Accent, .Submit)
         }
     }
-    let base = s.projects[s.project].base
-    let row = framed(mut v, 8.0)
-    v.row("base", ui.Box { style: row, gap: 10.0, align: .Center }) { mut v =>
+    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    v.scroll("where", ui.Box { h: .Fill, w: .Fill }) { mut v => task_places(s, mut v) }
+}
+
+/// Where this project's tasks start and which other repositories they get.
+priv fn task_places(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let others = besides(s, p)
+    let card = framed(mut v, 12.0)
+    v.col("places", ui.Box { style: card, gap: 8.0 }) { mut v =>
         let quiet = muted(mut v)
-        v.text("label", "Tasks here start from", quiet)
-        entry(mut v, "name", if base.is_empty() { "the folder's current commit, or a branch such as origin/main" } else { "$base, or type current for the folder's commit" }, s.base_text) { move text => .BaseText(move text) }
-        v.on_key(.Enter, ui.Mods {}, .SaveBase)
-        if !s.base_text.trim().is_empty() { button(mut v, "save", "", "Set branch", .Secondary, .SaveBase) }
-    }
-    v.col("others", ui.Box { style: row, gap: 4.0 }) { mut v =>
-        let quiet = muted(mut v)
-        let others = besides(s, s.projects[s.project])
+        v.row("base", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Tasks start from", .Fixed(110.0), .Hug, quiet)
+            let field = inset(mut v)
+            v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "name", if p.base.is_empty() { "The folder's current commit, or a branch such as origin/main" } else { "${p.base}, or type current for the folder's commit" }, s.base_text) { move text => .BaseText(move text) }
+                v.on_key(.Enter, ui.Mods {}, .SaveBase)
+            }
+            if !s.base_text.trim().is_empty() { button(mut v, "save", "", "Set branch", .Secondary, .SaveBase) }
+        }
+        rule(mut v, "rule")
         v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.text_box("label", if others.is_empty() { "Tasks here work in this repository only" } else { "Tasks here also work in" }, .Fill, .Hug, quiet)
+            v.text_box("label", "They work in", .Fixed(110.0), .Hug, quiet)
+            v.text_box("own", if others.is_empty() { "${project_name(p)} only" } else { project_name(p) }, .Fill, .Hug, body(mut v))
             button(mut v, "add", "plus", "Add repository", .Quiet, .LinkFolder(""))
         }
         for b in others {
             v.row("other-${b.name}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                let name = body(mut v)
-                v.text("name", b.name, name)
-                v.text_box("dir", b.dir, .Fill, .Hug, quiet)
-                button(mut v, "drop", "", "Remove", .Quiet, .Unlink(b.name.clone()))
+                v.text_box("label", " ", .Fixed(110.0), .Hug, quiet)
+                v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                    v.text("name", b.name, body(mut v))
+                    para(mut v, "dir", b.dir, meta(mut v))
+                }
+                row_button(mut v, "drop", "Remove", "Remove ${b.name}", .Unlink(b.name.clone()))
             }
         }
+        if !others.is_empty() && s.nodes.len() > 1 { para(mut v, "here", "On another machine, a task has only ${project_name(p)}.", meta(mut v)) }
     }
-    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
 }
 
 fn folder_form(s: State, mut v: ui.View<Msg>) {

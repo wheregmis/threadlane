@@ -234,6 +234,60 @@ fn space_list(s: State, mut v: ui.View<Msg>) {
     for x in s.spaces { nav(mut v, "space-${x.name}", "square.grid.2x2", short_label(x.name, 19), if x.name == s.space { 0 } else { x.waiting }, false, x.name == s.space, .Space(x.name.clone())) }
 }
 
+/// What is lost with a space, such as "2 projects, 14 tasks with their results".
+fn space_holds(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(home)?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<str> = []
+    for (sql, one, many) in [("projects WHERE gone <> $DELETED", "project", "projects"), ("tasks WHERE chat = 0 AND gone <> $DELETED", "task with its results", "tasks with their results"), ("notes WHERE removed = 0", "note", "notes"), ("routines", "routine", "routines"), ("team", "team member", "team members")] {
+        let n = num_at(db.query("SELECT COUNT(*) FROM $sql")?, 0, 0)
+        if n > 0 { out.push("$n ${if n == 1 { one } else { many }}") }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Making, moving and deleting spaces, in Settings.
+fn space_card(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 14.0)
+    v.col("spaces", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            let title = strong(mut v)
+            let quiet = muted(mut v)
+            v.text("name", "Spaces", title)
+            para(mut v, "about", "A space keeps other work apart, such as a client's: its own projects, notes, team, machines and rules.", quiet)
+        }
+        v.row("new", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let field = inset(mut v)
+            v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "name", "Name of a new space", s.space_name) { move text => .SpaceName(move text) }
+                v.on_key(.Enter, ui.Mods {}, .NewSpace)
+            }
+            button(mut v, "new", "", "New space", .Secondary, .NewSpace)
+            button(mut v, "import", "", "Import from file", .Quiet, .ImportSpace)
+        }
+        for x in s.spaces {
+            rule(mut v, "rule-${x.name}")
+            if s.space_sure == x.name {
+                v.row("sure", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("about", "Delete ${x.name} for good?${if s.space_loss.is_empty() { "" } else { " You lose ${s.space_loss}." }} Your folders and their branches stay.", .Fill, .Hug, body(mut v))
+                    // Not where Delete was, so that a double click deletes nothing.
+                    button(mut v, "drop", "", "Delete for good", .Secondary, .DropSpace(x.name.clone()))
+                    button(mut v, "keep", "", "Keep space", .Quiet, .AskSpace(""))
+                }
+                continue
+            }
+            v.row("space-${x.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let name = body(mut v)
+                let quiet = meta(mut v)
+                v.text("name", short_label(x.name, 40), name)
+                v.text_box("state", if x.name == s.space { "On screen" } else if x.waiting > 0 { "${x.waiting} waiting" } else { " " }, .Fill, .Hug, quiet)
+                row_button(mut v, "export", "Export", "Export ${x.name}", .ExportSpace(x.name.clone()))
+                if x.name != MAIN { row_button(mut v, "delete", "Delete", "Delete ${x.name}", .AskSpace(x.name.clone())) }
+            }
+        }
+    }
+}
+
 test "spaces keep boards apart, and one can move to another computer" {
     provide { std.sys.Host } {
         let root = "${std.os.env("TMPDIR") ?? "/tmp"}/threadlane-spaces-${std.sys.Process.pid()}"
@@ -246,6 +300,7 @@ test "spaces keep boards apart, and one can move to another computer" {
         add_project(mut db, "/code/web")?
         let id = add_task(mut db, 1, "Secret plan", TASK, [])?
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        assert space_holds(space_home(root, "Work"))? == "1 project, 1 task with its results"
         let run = enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "Go" })?
         assert run > 0 && export_space(root, "Work", "$root/a.tlspace") == BUSY_SPACE
         let _ = run_sql(mut db, "UPDATE runs SET live = 0", [])?
