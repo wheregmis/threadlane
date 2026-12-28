@@ -11,8 +11,6 @@
 
 Threadlane is a desktop app and a terminal command, written in [Blood](https://github.com/anomalyco/blood). You talk to a project's agents in plain words. They propose tasks, and each task runs in its own Git worktree with the agent CLIs and logins you already have. Questions and approvals wait for you in the Inbox.
 
-This version is a beta.
-
 ## Install
 
 For Macs with Apple silicon and macOS 15 or later, and for Linux with glibc 2.38 or later on x86_64 or arm64:

@@ -4,7 +4,7 @@
 # Env: THREADLANE_BIN_DIR (default ~/.local/bin), THREADLANE_APP_DIR (default ~/Applications, macOS only).
 set -eu
 
-base="${THREADLANE_RELEASES:-https://github.com/wheregmis/threadlane/releases/download/blood}"
+base="${THREADLANE_RELEASES:-https://github.com/wheregmis/threadlane/releases/latest/download}"
 apps="${THREADLANE_APP_DIR:-$HOME/Applications}"
 bin="${THREADLANE_BIN_DIR:-$HOME/.local/bin}"
 name="Threadlane Blood.app"

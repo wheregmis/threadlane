@@ -91,7 +91,7 @@ the light and dark theme, starting at login, updates and all shortcuts.
 ## Install, update and notifications
 
 `scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
-Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
+`blood/install.sh` installs the latest release in `~/Applications`, next
 to the Rust app, and links the terminal command as `threadlane-blood` in
 `~/.local/bin`. **Settings** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's signature. `install.sh` only
@@ -869,9 +869,12 @@ Run `make test`, `make check` and `make build` from the repository root.
 ## Releases
 
 `gh workflow run blood.yml --ref main` tests `main` on every platform. If all of it passes, the
-workflow signs the builds and publishes them on the `blood` prerelease on GitHub, which the first run creates.
-It is a beta, so it never becomes the latest release. Release Please, `release.yml` and `v` tags
-belong to the Rust app.
+workflow signs the builds and publishes them as the latest release on GitHub, with a tag such as `v0.2.0`.
+Merging alone publishes nothing. The workflow also updates the `blood` prerelease, the only place where
+the beta, 0.1.0, looks for updates.
+
+The Rust app looks at the latest release too. Each release therefore carries the signed update file of
+v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
-merge that first. The workflow never replaces an archive that is already published.
+merge that first. The workflow fails if that version is already published.

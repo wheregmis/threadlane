@@ -4,8 +4,8 @@ namespace threadlane
 // each kind of machine.
 
 /// Must match package.blood, which scripts/bundle-blood.sh checks.
-const VERSION: str = "0.1.0"
-const RELEASES: str = "https://github.com/wheregmis/threadlane/releases/download/blood"
+const VERSION: str = "0.2.0"
+const RELEASES: str = "https://github.com/wheregmis/threadlane/releases/latest/download"
 const MANIFEST: str = "threadlane-blood-update.json"
 // The second line of the project's minisign public key.
 const UPDATE_KEY: str = "RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7wM"

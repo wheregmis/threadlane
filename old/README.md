@@ -12,7 +12,7 @@ This is the Rust version of Threadlane. It is no longer developed, and v0.1.84 i
 </p>
 
 <p align="center">
-  <a href="https://github.com/wheregmis/threadlane/releases/latest"><img src="https://img.shields.io/github/v/release/wheregmis/threadlane?label=release" alt="Latest release"></a>
+  <a href="https://github.com/wheregmis/threadlane/releases/tag/v0.1.84"><img src="https://img.shields.io/badge/release-v0.1.84-blue" alt="Last release: v0.1.84"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20(Apple%20Silicon)%20%7C%20Linux-informational" alt="Platforms">
   <a href="https://youtu.be/sXy2axMrHas"><img src="https://img.shields.io/badge/watch-2½%20min%20tour-red?logo=youtube" alt="Watch the tour"></a>
 </p>
@@ -76,7 +76,7 @@ macOS (Apple Silicon) and Linux (x86_64, aarch64):
 curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/old/install.sh | sh
 ```
 
-This installs `threadlane` (and `threadlane-hub`, kept for older scripts) to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). Run the same command again to update to the latest release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
+This installs `threadlane` (and `threadlane-hub`, kept for older scripts) to `~/.local/bin` (plus `threadlane-desktop` on Linux, and `Threadlane.app` to `~/Applications` on macOS). It installs v0.1.84, the last Rust release; your hub data and client config are kept. For a specific version, add `-s -- 0.1.55` after `sh`. Downloads are checked against the release's `SHA256SUMS`. Set `THREADLANE_BIN_DIR` or `THREADLANE_APP_DIR` to install elsewhere.
 
 You also need at least one agent CLI installed and logged in (`claude`, `codex`, `agy` or `opencode2`), and `gh` logged in for tasks that work in repositories.
 

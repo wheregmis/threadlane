@@ -130,9 +130,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cargo packager signer sign threadlane-blood-update.json
-          # A prerelease, so that the Rust app's updater and installer never see it as the latest.
-          gh release view blood >/dev/null 2>&1 ||
-            gh release create blood --prerelease --target "$GITHUB_SHA" --title "Threadlane Blood beta" --notes "A beta of the Blood version of Threadlane for Macs with Apple silicon and for Linux. See blood/README.md."
-          # The archives go first and are never replaced, so the manifest always names a complete download.
-          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz
+          # The Rust app reads its update file from the latest release too. Its own last one, with the signature it
+          # already has, keeps it on v0.1.84 instead of showing an error.
+          gh release download v0.1.84 --pattern 'threadlane-update.json*'
+          version=$(jq -r .version threadlane-blood-update.json)
+          # It becomes public only once every file is there, and fails if this version is already published.
+          gh release create "v$version" --latest --target "$GITHUB_SHA" --title "Threadlane $version" --generate-notes \
+            --notes "For Macs with Apple silicon and for Linux. [How to install it](https://github.com/wheregmis/threadlane#install). The Rust app stays at v0.1.84 and does not update to this version." \
+            Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz threadlane-blood-update.json* threadlane-update.json*
+          # The beta, 0.1.0, looks for updates only here. The manifest goes last, so it always names a complete download.
+          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz --clobber
           gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber

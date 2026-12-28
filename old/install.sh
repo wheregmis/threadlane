@@ -27,9 +27,8 @@ else command -v tar >/dev/null 2>&1 || die "tar is required"; fi
 if [ $# -gt 0 ]; then
   version=${1#v}
 else
-  tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") \
-    || die "could not look up the latest release"
-  version=${tag##*/v}
+  # The last Rust release. Later ones are the Blood version, which has its own install.sh.
+  version=0.1.84
 fi
 case "$version" in
   [0-9]*.[0-9]*.[0-9]*) ;;
