@@ -667,7 +667,6 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 } else if !(msg is .Tick || msg is .Scan) { return }
             }
             let waited = state.asked is .Some(_)
-            if msg is .Tick { state.now = unix_now() }
             if msg is .Scan { state.scanning = false }
             state.save_error = false
             if msg is .Link(url) {
@@ -747,6 +746,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
+            state.now = unix_now()
             on(mut state, move msg, mut cmds)
             if state.offer.busy { state.offer = stored_offer(state.home) }
             if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
