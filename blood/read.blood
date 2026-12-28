@@ -35,7 +35,7 @@ fn count_new(s: State) -> u64 {
 /// The runs whose results are on screen now.
 priv fn in_view(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
-    if s.view.adding || s.view.creating { return move out }
+    if s.view.creating { return move out }
     let p = s.projects[s.project]
     for k in 0..p.tasks.len() {
         let shown = if s.view.page == .Chat { p.tasks[k].kind == CHAT } else { s.view.page == .Tasks && s.task == .Some(k) }

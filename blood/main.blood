@@ -79,20 +79,20 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         shortcuts(s, mut v)
         menu_shade(s, mut v)
         project_dialog(s, mut v)
+        new_project(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)
         let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         // Boards use the whole width. Pages that are read keep one line length.
-        let reading = s.view.adding || s.view.creating || shared_page(s.view.page)
+        let reading = s.view.creating || shared_page(s.view.page)
         v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 16.0, max_w: if reading { 836.0 } else { 0.0 }, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 20.0 } }) { mut v =>
                 header(s, mut v)
                 banners(s, mut v)
-                if !s.view.adding && !s.view.creating && !shared_page(s.view.page) { project_card(s, mut v) }
-                if s.view.adding { folder_form(s, mut v) }
-                else if s.view.creating { task_form(s, mut v) }
+                if !s.view.creating && !shared_page(s.view.page) { project_card(s, mut v) }
+                if s.view.creating { task_form(s, mut v) }
                 else { match s.view.page {
                     .Inbox => inbox(s, mut v)
                     .Chat => transcript(s, mut v)
@@ -124,12 +124,12 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.text("name", "Threadlane", name)
         }
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
-        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home), "", false, s.fresh)
-        nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.adding && !s.view.creating, .Go(.Inbox))
-        nav(mut v, "Pulls", "arrow.triangle.pull", "Pull requests", 0, false, s.view.page == .Pulls && !s.view.adding && !s.view.creating, .Go(.Pulls))
-        nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.adding && !s.view.creating, .Go(.Team))
-        nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
-        nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
+        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.creating, .Go(.Home), "", false, s.fresh)
+        nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.creating, .Go(.Inbox))
+        nav(mut v, "Pulls", "arrow.triangle.pull", "Pull requests", 0, false, s.view.page == .Pulls && !s.view.creating, .Go(.Pulls))
+        nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.creating, .Go(.Team))
+        nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.creating, .Go(.Usage))
+        nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.creating, .Go(.Settings))
         space_list(s, mut v)
         going_list(s, mut v)
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
@@ -137,7 +137,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
             v.text("label", "Projects", quiet)
             push(mut v)
-            ui.kit.icon_button(mut v, "add", "Open folder", "plus", .Sm, .Ghost, theme(v), .AddFolder)
+            ui.kit.icon_button(mut v, "add", "New project", "plus", .Sm, .Ghost, theme(v), .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
             let old: Vec<u64> = []
@@ -149,17 +149,17 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                     if job.project != i { continue }
                     if job.request.is_empty() { running = true } else { count += 1 }
                 }
-                let here = s.project == i && (s.view.creating || (!shared_page(s.view.page) && !s.view.adding))
+                let here = s.project == i && (s.view.creating || !shared_page(s.view.page))
                 nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
             }
             if !old.is_empty() {
                 nav(mut v, "archived", if s.view.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
-                if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page) && !s.view.adding, .Pick(i)) } }
+                if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page), .Pick(i)) } }
             }
         }
         let busy_nodes = 0u64
         for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
-        let here = s.view.page == .Machines && !s.view.adding && !s.view.creating
+        let here = s.view.page == .Machines && !s.view.creating
         let foot = ui.Style {
             bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, CARD) }), hover_bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, HOVER) })
             border_w: 1.0, border: .Some(rgb(v, LINE))
@@ -235,9 +235,8 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
 fn header(s: State, mut v: ui.View<Msg>) {
     let title = face(mut v, 22.0, ui.FACE_BOLD, INK)
     let quiet = muted(mut v)
-    if s.view.adding || s.view.creating || shared_page(s.view.page) {
-        let (name, detail) = if s.view.adding { ("Open a project", "Add a folder on this computer to the sidebar.") }
-            else if s.view.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
+    if s.view.creating || shared_page(s.view.page) {
+        let (name, detail) = if s.view.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
             else if s.view.page == .Inbox { ("Inbox", "Agents wait here until you answer.") }
             else if s.view.page == .Home { ("Home", if linked(s) is .Some(x) { "What needs you, runs and finished on ${x.host}." } else { "What needs you, what is running and what finished, in every project." }) }
             else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "How Threadlane looks and starts on this computer." }) }
@@ -251,8 +250,8 @@ fn header(s: State, mut v: ui.View<Msg>) {
                 v.describe_heading()
                 v.text("detail", detail, quiet)
             }
-            if s.view.page == .Pulls && !s.view.adding && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
-            if s.view.adding || s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
+            if s.view.page == .Pulls && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
+            if s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
         }
         return
     }

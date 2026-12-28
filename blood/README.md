@@ -104,7 +104,7 @@ On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the
 `install.sh` puts one program at `~/.local/bin/threadlane-blood`: the window, the worker,
 the hub and the terminal commands. It also adds **Threadlane Blood** to the application
 menu. The window needs a Vulkan driver, such as Ubuntu's `mesa-vulkan-drivers`. Choosing
-the first folder from the menu needs `zenity`. GNOME on Wayland draws no title bar for it, so move the window with
+folders in a dialog needs `zenity`; you can also type their paths. GNOME on Wayland draws no title bar for it, so move the window with
 Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane-blood`.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
@@ -157,9 +157,11 @@ forgets your pick when it closes.
 
 ## Tidy up projects and tasks
 
-The gear beside **New task** opens a dialog to rename a project or archive it. An archived project
+The **+** beside **Projects**, or ⌘O, makes a project: give it a name and add one or more
+repositories. Without a name it goes by the folder of its main repository. The gear beside
+**New task** changes the name and the other repositories, or archives the project. An archived project
 leaves the sidebar, its routines pause, and nothing runs there until you restore it from
-**Archived** or open its folder again. Only an archived project can be deleted.
+**Archived** or make a project with the same main repository. Only an archived project can be deleted.
 Deleting removes its tasks, results, notes and rules from Threadlane. Your folder and
 its branches stay.
 
@@ -177,8 +179,9 @@ threadlane tidy 7
 
 ## Several repositories in one task
 
-Link the other repositories that a project's work touches, with **Add repository** under
-the new task on the **Tasks** tab or in the terminal:
+Add every repository that a project's work touches when you make it. Later, use the project's
+settings, **Add repository** under the new task on the **Tasks** tab, or the terminal. The main
+one is where Chat runs. You choose it when you make the project, and it stays the same after that:
 
 ```sh
 threadlane project with ../api
@@ -235,8 +238,8 @@ of Threadlane in `~/.local/bin/threadlane-blood`, and SSH has to know its host k
 without asking for a password. Without a connection you can still read the last copy, which
 is kept on this computer. Folders and files that you name are those of the other computer.
 With several projects there, say which one: `threadlane -s desk -C /home/me/app tasks`.
-Linking a second repository and signing in to a CLI open a dialog or a browser, so do those
-over there.
+To give a project a repository of that computer, type its path in the project's dialog.
+Signing in to a CLI opens a browser, so do that over there.
 
 ## Set up the agent CLIs
 

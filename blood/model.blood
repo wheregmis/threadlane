@@ -5,7 +5,7 @@ namespace threadlane
 // What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
 // a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
 // TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
-@derive(std.Json) enum Msg { ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
+@derive(std.Json) enum Msg { ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
 @derive(std.Json) struct Task {
     id: u64 = 0
     text: str = ""
@@ -65,8 +65,11 @@ namespace threadlane
 /// What this window shows and what is being typed. A click for another computer takes all of it along and brings it back.
 /// The few places in lists here, such as review.run, hold there too, because both sides list work in the order of its numbers.
 @derive(std.Json) struct View {
-    folder: str = ""
+    // The dialog for a new project. This one and the one for a project's settings share a name, folders (the main one
+    // first) and a path being typed.
     adding: bool = false
+    folders: Vec<str> = []
+    folder: str = ""
     notice: str = ""
     save_error: bool = false
     // The form on the Team page.
@@ -310,7 +313,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Latest => { show_latest(mut s) }
         .ReadBack => s.view.back = true
         .SpaceHost(value) => { s.view.notice = ""; s.space_host = move value }
-        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .CloseFlag(_, _) | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Switch(_) | .Always(_, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
+        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Asked | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .Unlink(_) | .Scan | .RunTeam | .Auto | .Run | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .TakeBack(_) | .AddPics | .PastePic | .DropPic(_) | .Publish(_) | .Refresh | .ReadAll | .Merge | .CloseFlag(_, _) | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Switch(_) | .Always(_, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .Dream(_) | .Space(_) | .NewSpace | .LookUp(_) | .DropOffer | .TakeSkills | .OpenSkill(_) | .ShareSkill(_, _) | .WriteSkill(_, _, _) | .DropSkill(_) | .OpenNote(_) | .EditPage(_) | .RevertPage(_, _) | .WritePage | .SaveDraft | .DropDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .AddRepos(_) | .MainRepo(_) | .MakeProject | .SaveProject | .PutProject(_) | .UpdateCli(_) | .UpdateMachine(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
         .Submit => { if s.view.page == .Chat && s.view.notice.is_empty() { show_latest(mut s) } }
         .Why(request) => {
             s.view.why = ""
@@ -391,6 +394,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Manage => {
             s.view.managing = !s.view.managing
             s.view.project_text = project_name(s.projects[i])
+            s.view.folders = folders_of(s.projects[i])
+            s.view.folder = ""
             s.view.notice = ""
             let page = ui.key("window")
             cmds.focus(if s.view.managing { page.child("settings").child("back").child("panel").child("name").child("name") } else { page.child("middle").child("project").child("header").child("manage").child("action") })
@@ -450,14 +455,20 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Layout(n) => s.view.layout = n
         .AddFolder => {
-            navigate(mut s, .Tasks)
-            s.view.adding = true
+            s.view.adding = !s.view.adding
+            s.view.managing = false
+            s.view.project_text = ""
+            s.view.folders = []
+            s.view.folder = ""
+            s.view.notice = ""
+            let page = ui.key("window")
+            cmds.focus(if s.view.adding { page.child("new-project").child("back").child("panel").child("name").child("name") } else { page.child("sidebar").child("folders").child("add").child("action") })
         }
+        .DropRepo(n) => { s.view.notice = ""; s.view.folders = without(s.view.folders, n) }
         .Folder(path) => {
             s.view.notice = ""
             s.view.folder = move path
         }
-        .OpenFolder => {}
         .NewTask => {
             // Nothing runs in an archived project.
             if s.projects[i].gone_as > 0 { return }
@@ -506,6 +517,20 @@ fn project_name(p: Project) -> str {
     std.path.file_name(p.directory) ?? p.directory.clone()
 }
 
+/// The list without the item at this place.
+fn without(list: Vec<str>, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in 0..list.len() { if n != at { out.push(list[n].clone()) } }
+    move out
+}
+
+/// Every folder it works in, its own first.
+fn folders_of(p: Project) -> Vec<str> {
+    let out: Vec<str> = [p.directory.clone()]
+    for dir in p.others { out.push(dir.clone()) }
+    move out
+}
+
 fn select_folder(mut s: State, path: str) -> bool {
     for i in 0..s.projects.len() {
         if s.projects[i].directory == path && s.projects[i].title.is_empty() && s.projects[i].gone_as != DELETED {
@@ -536,9 +561,9 @@ fn adopt(mut projects: Vec<Saved>, path: str) {
     }
 }
 
-/// The absolute path of the folder being opened, or empty with a notice.
-fn chosen_folder(mut s: State) -> str needs { std.sys.Fs } {
-    let path = std.path.normalize(s.view.folder.trim())
+/// The absolute path of a folder to add, or empty with a notice.
+fn chosen_folder(mut s: State, typed: str) -> str needs { std.sys.Fs } {
+    let path = std.path.normalize(typed.trim())
     if !path.starts_with("/") {
         s.view.notice = "Enter an absolute path to a local folder."
         return ""

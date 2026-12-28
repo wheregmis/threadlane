@@ -210,9 +210,8 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if s.view.notice.is_empty() { let _ = own_process("--clis", "") }
         }
         .SaveProject => {
-            // The field starts with the folder's name, which is not kept as a name of its own.
-            if s.view.project_text.trim() == project_name(s.projects[i]) { s.view.managing = false; return }
-            s.view.notice = rename_project(mut db, s.projects[i].id, s.view.project_text)?
+            if !take_typed(mut s) { return }
+            s.view.notice = change_project(mut db, s.projects[i], s.view.project_text, s.view.folders)?
             if s.view.notice.is_empty() { s.view.managing = false }
         }
         .PutProject(gone) => {
@@ -417,14 +416,16 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, .Tasks)
             } else if s.view.page == .Chat { send_chat(mut db, mut s, true)? }
         }
-        .OpenFolder => {
-            let path = chosen_folder(mut s)
-            if path.is_empty() { return }
-            add_project(mut db, path)?
+        .AddRepos(paths) => take_folders(mut s, paths)
+        .MainRepo(n) => lead_with(mut s, n)
+        .MakeProject => {
+            if !take_typed(mut s) { return }
+            s.view.notice = make_project(mut db, s, s.view.project_text, s.view.folders)?
+            if !s.view.notice.is_empty() { return }
+            let main = s.view.folders[0].clone()
             let _ = sync(mut db, mut s)?
-            if select_folder(mut s, path) {
+            if select_folder(mut s, main) {
                 s.target = 0
-                s.view.folder = ""
                 open_chat(mut s)
             }
         }
@@ -509,7 +510,9 @@ priv fn linux_pick(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, 
     let answer = execute(cmd)
     if answer.status == NO_START { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
     if answer.status != DONE || !answer.output.starts_with("/") { return .None }
-    .Some([answer.output.trim()])
+    let paths: Vec<str> = []
+    for line in std.text.lines(answer.output.trim()) { paths.push(line.clone()) }
+    .Some(move paths)
 }
 
 /// The folder of a first project, or empty.
@@ -517,6 +520,18 @@ priv fn pick_folder() -> str needs { std.sys.Process, std.sys.Stdio, ui.desktop.
     let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_pick(["--directory", "--title=Choose a project folder"]) }
     let .Some(paths) = picked else { return "" }
     if paths.is_empty() { "" } else { std.path.normalize(paths[0]) }
+}
+
+/// Folders for the project dialog, or none.
+priv fn pick_folders(mut s: State) -> Vec<str> needs { std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    if std.os.macos() {
+        let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose the project's repositories"), prompt: .Some("Add"), allows_multiple: true, can_choose_files: false, can_choose_directories: true }) ?? return []
+        return picked ?? []
+    }
+    let probe = std.sys.argv_command(["zenity", "--version"])
+    probe.stdout = .Capture
+    if execute(probe).status == NO_START { s.view.notice = "Install zenity to choose folders, or type a path."; return [] }
+    linux_pick(["--directory", "--multiple", "--separator=\n", "--title=Choose the project's repositories"]) ?? []
 }
 
 /// The file to write a space to, or empty.
@@ -741,7 +756,8 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             }
             // Linking a folder starts with choosing it, which only this window can show.
             let away = far_of(state.home)
-            let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
+            let picks = if msg is .AddRepos(paths) { paths.is_empty() && away is .None } else { false }
+            let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else if picks { Msg.AddRepos(pick_folders(mut state)) } else { msg.clone() }
             if !answered { try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
                 state.view.save_error = true
                 state.view.notice = bsqlite.error_text(e)
@@ -928,13 +944,16 @@ test "the window queues work, keeps one chat session and orders tasks" {
         on(mut s, .Follow("Why?"), mut cmds)
         act(mut db, mut s, .Resume(1))?
         assert s.projects[0].runs[5].prompt == "x, line 1:\n> +x\n\nWhy?" && s.view.follow.is_empty() && !s.view.review.open
-        // Another folder is its own project, and opening it twice does not add it twice.
-        for path in ["/code/missing", "/code/next", "/code/", "/code/next/"] {
+        // Another folder is its own project, and it is not added twice. A path still in the field counts.
+        for (path, made) in [("/code/missing", false), ("/code/next", true), ("/code/", false), ("/code/next/", false), ("", false)] {
             on(mut s, .AddFolder, mut cmds)
+            on(mut s, .ProjectText(" Next one "), mut cmds)
             on(mut s, .Folder(path.clone()), mut cmds)
-            act(mut db, mut s, .OpenFolder)?
+            act(mut db, mut s, .MakeProject)?
+            assert s.view.adding != made && s.view.notice.is_empty() == made
+            if s.view.adding { on(mut s, .AddFolder, mut cmds) }
         }
-        assert s.projects.len() == 2 && s.workspace == "/code/next" && s.projects[1].tasks.is_empty()
+        assert s.projects.len() == 2 && s.workspace == "/code/next" && s.projects[1].tasks.is_empty() && project_name(s.projects[1]) == "Next one"
     }
 }
 
