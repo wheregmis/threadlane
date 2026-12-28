@@ -71,7 +71,11 @@ fn net_question(who: str, host: str, port: u64) -> str {
 priv fn may_reach(door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bool, host: str, port: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let known = known_host(agent, commands, host, port)
     if known != 0 { return known == 1 }
-    let key = "$host:$port"
+    agree(door, dir, "$host:$port", net_question(AGENTS[agent], host, port))
+}
+
+/// The person's answer for this run.
+priv fn agree(door: std.sync.Mutex<Door>, dir: str, key: str, question: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     // 3 is for the one that has to ask.
     let first = door.with { mut d =>
         for a in d.asked { if a.0 == key { return a.1 } }
@@ -81,7 +85,7 @@ priv fn may_reach(door: std.sync.Mutex<Door>, dir: str, agent: u64, commands: bo
     }
     if first == 1 || first == 2 { return first == 1 }
     if first == 3 {
-        let said = ask(dir, net_question(AGENTS[agent], host, port), 7200) == "allow"
+        let said = ask(dir, question, 7200) == "allow"
         door.with { mut d => for a in mut d.asked { if a.0 == key { a.1 = if said { 1u8 } else { 2u8 } } } }
         return said
     }
@@ -299,6 +303,28 @@ fn leads_home(ip: std.sys.IpAddr, own: Vec<std.sys.Ipv4Addr>) -> bool {
     }
 }
 
+/// Whether an address belongs to the person's own network, such as a router or a company server behind a VPN.
+fn is_near(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => {
+            let b = a.octets()
+            b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] >= 64 && b[1] < 128)
+        }
+        .V6(a) => {
+            let b = a.octets()
+            if b[0] == 0xFC || b[0] == 0xFD || (b[0] == 0xFE && b[1] >= 0x80 && b[1] < 0xC0) { return true }
+            // An IPv4 address inside: ::ffff:a.b.c.d, or 64:ff9b::a.b.c.d on networks without IPv4.
+            let start = if b[0] == 0 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B { 4u64 } else { 0u64 }
+            for i in start..10u64 { if b[i] != 0 { return false } }
+            is_near(.V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])))
+        }
+    }
+}
+
+fn near_question(host: str, address: str) -> str {
+    "$NET_ASK$host at $address?\nThis address is on your own network, such as a router or a company server, and not on the internet. Allow it only if you expect $host to be there. Your answer counts for the rest of this run."
+}
+
 /// Only an address of this computer can be listened on, which also finds its IPv6 ones.
 fn is_own(ip: std.sys.IpAddr) -> bool needs { std.sys.Net } {
     let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, 0u16), std.sys.ListenOptions {}) ?? return false
@@ -325,6 +351,7 @@ priv fn serve_one(fd: std.os.Fd, door: std.sync.Mutex<Door>, dir: str, agent: u6
         let ip = std.sys.IpAddr.parse(text) ?? continue
         // Whoever owns a name decides where it leads. The person allowed a site, not a program on this computer.
         if !is_address(way.host) && way.host != "localhost" && (leads_home(ip, own) || is_own(ip)) { continue }
+        if !is_address(way.host) && way.host != "localhost" && is_near(ip) && !agree(door, dir, "${way.host} $text", near_question(way.host, text)) { continue }
         let up = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, way.port.to_u16()), .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
         defer std.sys.Net.close_quiet(move up)
         if way.first.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n").view_of()) ?? { return } }
@@ -429,6 +456,13 @@ test "a site's name cannot lead back to this computer" {
     let own: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_octets([192, 168, 1, 5])]
     for text in ["127.0.0.1", "127.8.0.1", "0.0.0.0", "192.168.1.5", "::1", "::", "::ffff:127.0.0.1", "::ffff:192.168.1.5"] { assert leads_home(std.sys.IpAddr.parse(text)?, own) }
     for text in ["1.1.1.1", "192.168.1.6", "2606:4700::1111", "::ffff:1.1.1.1"] { assert !leads_home(std.sys.IpAddr.parse(text)?, own) }
+}
+
+test "a site's name that leads into the person's own network asks with the address" {
+    for text in ["10.1.2.3", "172.16.0.1", "172.31.9.9", "192.168.1.1", "169.254.169.254", "100.100.1.1", "fd00::1", "fe80::1", "::ffff:192.168.1.1", "64:ff9b::a00:1"] { assert is_near(std.sys.IpAddr.parse(text)?) }
+    for text in ["1.1.1.1", "172.32.0.1", "192.169.1.1", "100.128.0.1", "2606:4700::1111", "::ffff:1.1.1.1", "64:ff9b::101:101"] { assert !is_near(std.sys.IpAddr.parse(text)?) }
+    let q = near_question("wiki.corp", "10.0.0.5")
+    assert rule_for(q) == "${NET_ASK}wiki.corp at 10.0.0.5?" && rule_label(rule_for(q)) == "wiki.corp at 10.0.0.5" && rule_for(q) != rule_for(net_question("Claude", "wiki.corp", 443))
 }
 
 test "this computer's own addresses are found by listening on them" {
