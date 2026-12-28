@@ -176,6 +176,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut own, dir, "project-small", 860.0, 560.0)
         own.projects[own.project].gone_as = ARCHIVED
         shot(mut own, dir, "project-archived", 860.0, 560.0)
+        own.sure = true
+        shot(mut own, dir, "project-delete", 860.0, 560.0)
         on(mut own, .Palette, mut cmds)
         on(mut own, .MenuText("test"), mut cmds)
         shot(mut own, dir, "search", 1240.0, 760.0)
@@ -283,6 +285,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.note_past = [Version { id: 1, text: "# Release\n\nAsk Kim.", task: 2, when: "Dec 20, 14:02" }]
         g.sheet = Draft { name: "Deploy", path: "/tmp/deploy.md", project: 1 }
         shot(mut g, dir, "notes-pages", 1240.0, 760.0)
+        shot(mut g, dir, "notes-pages-small", 860.0, 560.0)
         g.sheet = Draft {}
         navigate(mut g, 4)
         shot(mut g, dir, "nodes", 860.0, 560.0)
@@ -298,13 +301,16 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.skill_open = "my-release"
         g.skill_text = "Tag the commit, then write the notes."
         shot(mut g, dir, "skills", 1240.0, 760.0)
+        shot(mut g, dir, "skills-small", 860.0, 560.0)
         g.offer = Offer { source: "https://github.com/owner/tools/tree/main/skills", rev: "0fc31a7770751e89b8937629f83a2f87bcdef070", license: "MIT", left: ["logo.png: it is not text"], skills: [Skill { name: "lint", about: "Use when code changed.", source: "https://github.com/owner/tools/tree/main/skills", rev: "0fc31a7770751e89b8937629f83a2f87bcdef070", files: [Paper { path: "SKILL.md", text: "---\nname: lint\n---\nRun scripts/go.sh and fix what it says." }, Paper { path: "scripts/go.sh", text: "npm run lint" }] }] }
         g.skill_open = "new lint"
         shot(mut g, dir, "skills-offer", 1240.0, 760.0)
+        shot(mut g, dir, "skills-offer-small", 860.0, 560.0)
         g.offer = Offer {}
         on(mut g, .Skills(false), mut cmds)
         on(mut g, .EditMember("Reviewer"), mut cmds)
         shot(mut g, dir, "team-edit", 1240.0, 760.0)
+        shot(mut g, dir, "team-edit-small", 860.0, 560.0)
         for n in 0..12u64 { g.catalog[0].push(Model { id: "gpt-5.$n", efforts: ["low"] }) }
         on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
         shot(mut g, dir, "team-model", 1240.0, 760.0)

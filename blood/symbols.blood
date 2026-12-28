@@ -36,6 +36,7 @@ fn drawing(symbol: str) -> str {
         "exclamationmark.triangle.fill" => "f 8 1.8 15 14 1 14|k 8 6 8 10|k 8 11.4 8 12.6"
         "info.circle" => "o 8 8 6|l 8 7.3 8 11.3|d 8 5 0.9"
         "chevron.left" => "l 10 3 5 8 10 13"
+        "chevron.right" => "l 6 3 11 8 6 13"
         "chevron.up.chevron.down" => "l 4.5 6 8 2.5 11.5 6|l 4.5 10 8 13.5 11.5 10"
         "note.text" => "l 2.5 2.5 13.5 2.5 13.5 13.5 2.5 13.5 2.5 2.5|l 5 6 11 6|l 5 8.5 11 8.5|l 5 11 8.5 11"
         "arrow.up" => "l 8 13.5 8 3|l 3.5 7.3 8 2.8 12.5 7.3"

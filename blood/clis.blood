@@ -183,7 +183,7 @@ fn cli_card(s: State, mut v: ui.View<Msg>) {
         let usual = option_of(s, "model:${AGENTS[s.agent]}")
         v.row("model", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text_box("about", if usual.is_empty() { "New runs use the model from ${AGENTS[s.agent]}'s own settings." } else { "New runs use $usual unless you pick another model." }, .Fill, .Hug, quiet)
-            model_menu(s, mut v)
+            v.row("menus", ui.Box { w: .Hug }) { mut v => model_menu(s, mut v) }
             if picked(s) != usual { button(mut v, "usual", "", "Use by default", .Secondary, .Option("model:${AGENTS[s.agent]}", picked(s))) }
         }
         v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>

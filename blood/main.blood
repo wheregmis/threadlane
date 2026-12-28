@@ -115,8 +115,8 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                 nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
             }
             if !old.is_empty() {
-                nav(mut v, "archived", "archivebox", "Archived (${old.len()})", 0, false, false, .OldProjects)
-                if s.old_shown { for i in old { nav(mut v, "project$i", "folder", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.page) && !s.adding, .Pick(i)) } }
+                nav(mut v, "archived", if s.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
+                if s.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.page) && !s.adding, .Pick(i)) } }
             }
         }
         let busy_nodes = 0u64
@@ -166,6 +166,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             v.describe_heading()
             v.text("path", short_label(s.workspace, 80), quiet)
         }
+        if s.projects[s.project].gone_as > 0 { return }
         ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }

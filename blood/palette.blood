@@ -21,7 +21,7 @@ priv fn acts(s: State) -> Vec<Act> {
         else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
         if last is .Some(j) && !s.projects[i].runs[j].changes.is_empty() { all.push(Act { symbol: "doc.text", label: "Review changes", detail: tag(s.projects[i], k), msg: .Review(j, 0) }) }
     }
-    if !s.creating { all.push(Act { symbol: "plus", label: "New task", detail: here.clone(), keys: "⌘N", msg: .NewTask }) }
+    if !s.creating && s.projects[i].gone_as == 0 { all.push(Act { symbol: "plus", label: "New task", detail: here.clone(), keys: "⌘N", msg: .NewTask }) }
     for n in 0..PLACES.len() {
         let page = PLACES[n]
         all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: if page == 0 && waiting(s) > 0 { "${waiting(s)} waiting" } else { "" }, keys: if page == SETTINGS { "⌘," } else { "⌘${n + 1}" }, msg: .Go(page) })

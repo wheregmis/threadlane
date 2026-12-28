@@ -116,8 +116,14 @@ fn project_card(s: State, mut v: ui.View<Msg>) {
         let box = framed(mut v, 12.0)
         v.row("archived", ui.Box { style: box, align: .Center, gap: 8.0 }) { mut v =>
             let quiet = muted(mut v)
+            if s.sure {
+                v.text_box("about", "Delete ${project_name(p)} for good? Its tasks, results, notes and routines go. Its folder stays.", .Fill, .Hug, body(mut v))
+                button(mut v, "keep", "", "Keep project", .Quiet, .SureDelete(false))
+                button(mut v, "sure", "", "Delete for good", .Secondary, .PutProject(DELETED))
+                return
+            }
             v.text_box("about", "This project is archived. Nothing runs here.", .Fill, .Hug, quiet)
-            button(mut v, "delete", "", "Delete project", .Quiet, .PutProject(DELETED))
+            button(mut v, "delete", "", "Delete project", .Quiet, .SureDelete(true))
             button(mut v, "restore", "", "Restore project", .Secondary, .PutProject(0))
         }
         return
@@ -129,7 +135,7 @@ fn project_card(s: State, mut v: ui.View<Msg>) {
         v.text("label", "Name", quiet)
         let field = inset(mut v)
         v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
-            entry(mut v, "name", "The folder's name", s.project_text) { move text => .ProjectText(move text) }
+            entry(mut v, "name", project_name(Project { name: "", ..p.clone() }), s.project_text) { move text => .ProjectText(move text) }
             v.on_key(.Enter, ui.Mods {}, .SaveProject)
         }
         button(mut v, "save", "", "Rename", .Secondary, .SaveProject)

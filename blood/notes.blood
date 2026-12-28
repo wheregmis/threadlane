@@ -252,7 +252,7 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
     v.row("night", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 4.0, right: 4.0 } }) { mut v =>
         let quiet = muted(mut v)
         v.text_box("about", if night is .Some(r) { "${agent_words(r.agent, r.model)} tidies the notes agents wrote, ${r.rule}. Change the time in Routines." } else { "Each night, ${chosen(s)} can put double notes together, retire wrong ones and suggest rules to you." }, .Fill, .Hug, quiet)
-        button(mut v, "tidy", "", if night is .Some(_) { "Stop tidying" } else { "Tidy every night" }, .Quiet, .Dream(night is .None))
+        button(mut v, "tidy", "", if night is .Some(_) { "Stop tidying" } else { "Tidy every night" }, .Secondary, .Dream(night is .None))
     }
     draft_bar(s, mut v)
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
