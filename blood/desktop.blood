@@ -475,7 +475,9 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     next.page = 9
     next.space = move found
     next.spaces = list_spaces(root)
-    next.settings = stored_settings(next.home)
+    // A new space starts with the settings of this one, and the look belongs to the window.
+    let known = std.sys.Fs.exists("${next.home}/settings.json") ?? false
+    let _ = keep_settings(mut next, if known { Settings { look: s.settings.look, ..stored_settings(next.home) } } else { s.settings })
     apply_look(mut next)
     let _ = ensure_hub(next.home)
     // What the earlier one waits for is told apart from here on.
@@ -545,16 +547,29 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }
-            let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim() } else { "" }
+            let go = if msg is .Space(name) { name.clone() } else if msg is .NewSpace { state.space_name.trim().replace(" ", "-") } else { "" }
             if !go.is_empty() { state.notice = "" }
-            if msg is .NewSpace && find_space(root_dir(), go) is .None { state.notice = new_space(root_dir(), go) }
+            let made = msg is .NewSpace && find_space(root_dir(), go) is .None
+            if made { state.notice = new_space(root_dir(), go) }
+            made = made && state.notice.is_empty()
             if !go.is_empty() && state.notice.is_empty() { open_space(mut db, mut state, go) catch { e => state.notice = bsqlite.error_text(e) } }
+            // Without a folder the new space goes again. The window has no other way to remove it.
+            if made && state.space != go && delete_space(root_dir(), go).is_empty() { state.notice = "No folder was chosen, so there is no space $go." }
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
-            if msg is .Tick && ticks % 6 == 1 { state.spaces = list_spaces(root_dir()) }
+            if msg is .Tick && ticks % 6 == 1 {
+                let was = has_space(state)
+                state.spaces = list_spaces(root_dir())
+                // A command deleted the space on screen. What is written here from now on would be lost.
+                if was && !has_space(state) {
+                    let gone = state.space.clone()
+                    open_space(mut db, mut state, MAIN) catch { e => state.notice = bsqlite.error_text(e) }
+                    if state.notice.is_empty() { state.notice = "The space $gone was deleted." }
+                }
+            }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }

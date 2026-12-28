@@ -34,6 +34,12 @@ fn list_spaces(root: str) -> Vec<Space> needs { std.sys.Fs } {
     move out
 }
 
+/// Whether the space on screen is still there.
+fn has_space(s: State) -> bool {
+    for x in s.spaces { if x.name == s.space { return true } }
+    false
+}
+
 /// How many things wait in the other spaces.
 fn elsewhere(s: State) -> u64 {
     let n = 0u64
@@ -225,7 +231,7 @@ fn space_list(s: State, mut v: ui.View<Msg>) {
         let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
         v.text("label", "Spaces", quiet)
     }
-    for x in s.spaces { nav(mut v, "space-${x.name}", "square.stack", short_label(x.name, 19), if x.name == s.space { 0 } else { x.waiting }, false, x.name == s.space, .Space(x.name.clone())) }
+    for x in s.spaces { nav(mut v, "space-${x.name}", "square.grid.2x2", short_label(x.name, 19), if x.name == s.space { 0 } else { x.waiting }, false, x.name == s.space, .Space(x.name.clone())) }
 }
 
 test "spaces keep boards apart, and one can move to another computer" {

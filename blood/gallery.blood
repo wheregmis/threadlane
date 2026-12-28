@@ -288,6 +288,9 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.sheet = Draft { name: "Deploy", path: "/tmp/deploy.md", project: 1 }
         shot(mut g, dir, "notes-pages", 1240.0, 760.0)
         shot(mut g, dir, "notes-pages-small", 860.0, 560.0)
+        navigate(mut g, 9)
+        g.notice = "The space Copy was deleted."
+        shot(mut g, dir, "home-spaces-small", 860.0, 560.0)
         g.sheet = Draft {}
         navigate(mut g, 4)
         shot(mut g, dir, "nodes", 860.0, 560.0)
