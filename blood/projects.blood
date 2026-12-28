@@ -1,0 +1,192 @@
+namespace threadlane
+
+// A project can have its own name, leave the sidebar, and be deleted. Its folder stays as it is in every case.
+
+const TIDY_DAYS: [u64; 4] = [0, 1, 7, 30]
+
+fn rename_project(mut db: bsqlite.Database, project: u64, name: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let to = name.trim()
+    if to.len() > 80 || to.contains("\n") { return "Use a name of up to 80 characters." }
+    let _ = run_sql(mut db, "UPDATE projects SET name = ? WHERE id = ?", [txt(to), num(project)])?
+    ""
+}
+
+/// Archive a project (ARCHIVED), bring it back (0), or delete an archived one (DELETED). Returns what is in the way.
+fn put_project(mut db: bsqlite.Database, p: Project, gone: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if gone == DELETED && p.gone_as != ARCHIVED { return "Archive ${project_name(p)} first." }
+    let id = p.id
+    let done = db.transaction_immediate { mut tx =>
+        if gone > 0 && num_at(read_sql(mut tx, "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task WHERE r.live = 1 AND t.project = ?", [num(id)])?, 0, 0) > 0 { return false }
+        if run_sql(mut tx, "UPDATE projects SET gone = ? WHERE id = ? AND gone < $DELETED", [num(gone), num(id)])? == 0 { return false }
+        if gone == 0 { return true }
+        // A routine that starts again by itself after a month away would surprise the person.
+        let _ = run_sql(mut tx, "UPDATE routines SET paused = 1, now = 0 WHERE project = ?", [num(id)])?
+        let _ = run_sql(mut tx, "UPDATE pulls SET news = '[]' WHERE task IN (SELECT id FROM tasks WHERE project = ?)", [num(id)])?
+        if gone != DELETED { return true }
+        // The rows stay empty, so that an open window never shows one task's text under another's number. A run keeps the name of its
+        // branch, and the project its folder, until the copies are cleaned up.
+        for sql in ["DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task IN (SELECT id FROM tasks WHERE project = ?))", "DELETE FROM pulls WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
+            "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '', rev = $RUN_REV WHERE task IN (SELECT id FROM tasks WHERE project = ?)"
+            "UPDATE tasks SET title = '', gone = $DELETED, rev = $TASK_REV WHERE project = ?", "DELETE FROM routines WHERE project = ?", "DELETE FROM notes WHERE project = ?", "DELETE FROM rules WHERE project = ?"
+            "UPDATE projects SET name = '', draft = '', task_draft = '', messages = '[]', decision = '' WHERE id = ?"] { let _ = run_sql(mut tx, sql, [num(id)])? }
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE name = ?", [txt("machine:$id")])?
+        true
+    }?
+    if done { "" } else { "Stop the agents in ${project_name(p)} first." }
+}
+
+/// Another project for the window, when the open one has left the sidebar.
+fn next_project(mut s: State) {
+    if s.projects[s.project].gone_as == 0 { return }
+    for n in 0..s.projects.len() { if s.projects[n].gone_as == 0 { select_project(mut s, n); return } }
+    // The last one stays open, with a way to bring it back.
+    navigate(mut s, 2)
+}
+
+/// Archive tasks that were done long enough ago. One with an open pull request, or with work that builds on it, still matters.
+fn tidy(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let days = std.json.decode<u64>(option_of(s, "tidy")) ?? 0
+    if days == 0 { return 0 }
+    let before = unix_now() - days.to_i64() * 86400
+    let count = 0u64
+    for i in 0..s.projects.len() {
+        let p = s.projects[i]
+        if p.gone_as > 0 { continue }
+        for k in 0..p.tasks.len() {
+            if away(p, k) > 0 || p.turns.contains(k) || !finished(p, k) { continue }
+            let .Some(j) = last_run(p, k) else { continue }
+            // Runs from before Threadlane kept the time have none.
+            if p.runs[j].at == 0 || p.runs[j].at.to_i64() > before { continue }
+            if pull_of(s, p.ids[k]) is .Some(x) && x.state != "MERGED" && x.state != "CLOSED" { continue }
+            let needed = false
+            for c in 0..p.tasks.len() { if away(p, c) == 0 && !finished(p, c) && (p.goals[c] == p.ids[k] || p.after[c].contains(p.ids[k])) { needed = true } }
+            if !needed && put_away(mut db, s, i, k, ARCHIVED)?.is_empty() { count += 1 }
+        }
+    }
+    count
+}
+
+/// Something said in a task, a message or a result.
+struct Found { project: u64, task: u64, line: str }
+
+const FOUND_MOST: u64 = 40
+
+/// Search what people asked and agents answered, newest first. Every word must be in the same text.
+fn search_work(s: State, text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let words: Vec<str> = []
+    for w in text.trim().lower().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    // One or two letters are in everything.
+    if text.trim().len() < 3 { return move out }
+    let at: Vec<(u64, u64, u64)> = []
+    for i in 0..s.projects.len() { if s.projects[i].gone_as != DELETED { for j in 0..s.projects[i].runs.len() { at.push((s.projects[i].runs[j].id, i, j)) } } }
+    at.sort_by(|a, b| b.0.cmp(a.0))
+    for (_, i, j) in at {
+        let p = s.projects[i]
+        let r = p.runs[j]
+        if out.len() == FOUND_MOST { break }
+        if r.task >= p.tasks.len() || away(p, r.task) == DELETED || out.any(|f| f.project == i && f.task == r.task) { continue }
+        for part in 0..2u64 {
+            let low = if part == 0 { r.output.lower() } else { r.prompt.lower() }
+            if !words.all(|w| low.contains(w)) { continue }
+            let body = if part == 0 { r.output.clone() } else { r.prompt.clone() }
+            let line = ""
+            for l in std.text.lines(body) { if line.is_empty() && l.lower().contains(words[0]) { line = l.trim() } }
+            out.push(Found { project: i, task: r.task, line: plain_line(line) })
+            break
+        }
+    }
+    // A task that has not run yet has only its text.
+    for i in 0..s.projects.len() {
+        let p = s.projects[i]
+        if p.gone_as == DELETED { continue }
+        for k in 0..p.tasks.len() {
+            if out.len() == FOUND_MOST || away(p, k) == DELETED || out.any(|f| f.project == i && f.task == k) { continue }
+            let low = p.tasks[k].lower()
+            if words.all(|w| low.contains(w)) { out.push(Found { project: i, task: k, line: headline(p.tasks[k], 160) }) }
+        }
+    }
+    move out
+}
+
+/// The card with what can be done to the project itself.
+fn project_card(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    if p.gone_as > 0 {
+        let box = framed(mut v, 12.0)
+        v.row("archived", ui.Box { style: box, align: .Center, gap: 8.0 }) { mut v =>
+            let quiet = muted(mut v)
+            v.text_box("about", "This project is archived. Nothing runs here.", .Fill, .Hug, quiet)
+            button(mut v, "delete", "", "Delete project", .Quiet, .PutProject(DELETED))
+            button(mut v, "restore", "", "Restore project", .Secondary, .PutProject(0))
+        }
+        return
+    }
+    if !s.managing { return }
+    let box = framed(mut v, 12.0)
+    v.row("manage", ui.Box { style: box, align: .Center, gap: 10.0 }) { mut v =>
+        let quiet = muted(mut v)
+        v.text("label", "Name", quiet)
+        let field = inset(mut v)
+        v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+            entry(mut v, "name", "The folder's name", s.project_text) { move text => .ProjectText(move text) }
+            v.on_key(.Enter, ui.Mods {}, .SaveProject)
+        }
+        button(mut v, "save", "", "Rename", .Secondary, .SaveProject)
+        button(mut v, "archive", "archivebox", "Archive project", .Quiet, .PutProject(ARCHIVED))
+    }
+}
+
+test "a project is renamed, archived, brought back and deleted, and its folder can be added again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let one = add_task(mut db, 1, "Add export", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let _ = enqueue(mut db, one, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go" })?
+        assert rename_project(mut db, 1, " Shop ")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert project_name(s.projects[0]) == "Shop" && put_project(mut db, s.projects[0], ARCHIVED)?.starts_with("Stop") && put_project(mut db, s.projects[0], DELETED)?.starts_with("Archive")
+        finish(mut db, s.projects[0].runs[0], Reply { status: "Done", output: "Wrote the **CSV** export\nto export.csv" })?
+        assert add_note(mut db, 1, 0, "Use pnpm")? && put_project(mut db, s.projects[0], ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].gone_as == ARCHIVED && named_project(s, "shop") is .None
+        let hits = search_work(s, "csv EXPORT")
+        assert hits.len() == 1 && hits[0].line.contains("CSV") && search_work(s, "xml export").is_empty()
+        // Opening the folder again brings it back.
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut s)?
+        assert s.projects.len() == 1 && s.projects[0].gone_as == 0 && put_project(mut db, s.projects[0], ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert put_project(mut db, s.projects[0], DELETED)?.is_empty()
+        add_project(mut db, "/code")?
+        let _ = sync(mut db, mut s)?
+        assert s.projects.len() == 2 && s.projects[0].tasks[0].is_empty() && s.projects[0].runs[0].output.is_empty() && s.notes.is_empty() && search_work(s, "export").is_empty()
+        assert select_folder(mut s, "/code") && s.project == 1
+    }
+}
+
+test "a task done long ago is archived, unless something still needs it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let s = State { projects: [], home: "/board" }
+        let ids: Vec<u64> = []
+        for name in ["Old", "Needed", "With a pull request", "Open"] { ids.push(add_task(mut db, 1, name, TASK, if name == "Open" { [ids[1]] } else { [] })?) }
+        for n in 0..3u64 { let _ = enqueue(mut db, ids[n], Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go" })? }
+        let _ = run_sql(mut db, "UPDATE runs SET status = 'Done', live = 0, at = 1", [])?
+        let _ = run_sql(mut db, "INSERT INTO pulls(task, url, state) VALUES(?, 'https://github.com/a/b/pull/1', 'OPEN')", [num(ids[2])])?
+        let _ = sync(mut db, mut s)?
+        std.sys.Clock.sleep(std.time.seconds(172800))
+        assert tidy(mut db, s)? == 0
+        set_option(mut db, "tidy", "1")?
+        let _ = sync(mut db, mut s)?
+        assert tidy(mut db, s)? == 1
+        let _ = sync(mut db, mut s)?
+        assert away(s.projects[0], 0) == ARCHIVED && away(s.projects[0], 1) == 0 && away(s.projects[0], 2) == 0
+    }
+}

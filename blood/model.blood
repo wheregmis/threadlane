@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), Hold(bool), HoldAll(bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, ui.Id), MentionShut, BaseText(str), SaveBase }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), Hold(bool), HoldAll(bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, Layout(u64), After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), AddNote, KeepNote(u64, bool), FixPull(u64), SkipNews(u64), Menu(u8, ui.Id), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, ui.Id), MentionShut, BaseText(str), SaveBase }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -27,6 +27,9 @@ enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answ
     @std.Json(omit_empty) base: str = ""
     // Nothing starts here until the person resumes it.
     paused: bool = false
+    // The person's own name for it, and whether it is archived or deleted.
+    @std.Json(omit_empty) name: str = ""
+    gone_as: u64 = 0
 }
 struct State {
     projects: Vec<Project> = [Project {}]
@@ -71,6 +74,11 @@ struct State {
     settings: Settings = Settings {}
     // The Usage page: its period, when that starts, the time now, and plan limits.
     period: u64 = 0
+    // The card for the project itself.
+    managing: bool = false
+    old_shown: bool = false
+    project_text: str = ""
+    found: Vec<Found> = []
     // The CLI card on the Settings page.
     clis: Vec<Cli> = []
     renewal: Renewal = Renewal {}
@@ -126,6 +134,7 @@ fn navigate(mut s: State, page: u64) {
     s.task = .None
     s.notice = ""
     s.follow = ""
+    s.managing = false
     s.menu = Menu {}
     s.review = Review {}
     s.rewrite = []
@@ -160,7 +169,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.follow = move value
         }
         .Tick => settle_ask(mut s)
-        .Scan | .Auto | .Run | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .UpdateCli(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
+        .Scan | .Auto | .Run | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) | .Mode(_) | .Always(_, _, _) | .Forget(_) | .Login | .Upgrade | .AddNote | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .Link(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .SaveQuiet | .Gather(_) | .SaveProject | .PutProject(_) | .UpdateCli(_) | .SignIn(_) | .SaveCli | .Option(_, _) | .Period(_) | .Sweep | .Look(_) | .SaveBase => {}
         .Why(request) => {
             s.why = ""
             s.why_for = if s.why_for == request { "" } else { move request }
@@ -207,6 +216,9 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .MemberBackup(value) => s.member.backup = move value
         .CliPath(text) => s.cli_path = move text
         .CliFolder(text) => s.cli_folder = move text
+        .Manage => { s.managing = !s.managing; s.project_text = s.projects[i].name.clone() }
+        .OldProjects => s.old_shown = !s.old_shown
+        .ProjectText(text) => s.project_text = move text
         .MemberMost(n) => s.member.most = n
         .MemberMode(mode) => s.member.mode = mode
         .EditMember(name) => {
@@ -229,6 +241,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .MenuStep(by, high) => step_menu(mut s, by, high)
         .MenuScroll(top) => s.menu.top = top
         .MenuText(value) => {
+            s.found = if s.menu.kind == PALETTE { search_work(s, value) } else { [] }
             s.menu.text = move value
             s.menu.at = 0
             s.menu.top = 0.0
@@ -296,13 +309,14 @@ fn save_projects(path: str, data: str) -> bool needs { std.sys.Fs } {
 }
 
 fn project_name(p: Project) -> str {
+    if !p.name.is_empty() { return p.name.clone() }
     if !p.title.is_empty() { return p.title.clone() }
     std.path.file_name(p.directory) ?? p.directory.clone()
 }
 
 fn select_folder(mut s: State, path: str) -> bool {
     for i in 0..s.projects.len() {
-        if s.projects[i].directory == path && s.projects[i].title.is_empty() {
+        if s.projects[i].directory == path && s.projects[i].title.is_empty() && s.projects[i].gone_as != DELETED {
             s.project = i
             s.workspace = path.clone()
             return true

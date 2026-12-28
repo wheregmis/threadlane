@@ -159,6 +159,18 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut keys, dir, "settings", 1240.0, 760.0)
         shot(mut keys, dir, "settings-small", 860.0, 560.0)
         shot(mut keys, dir, "settings-tall", 1240.0, 1300.0)
+        let own = sample()
+        own.projects[2].gone_as = ARCHIVED
+        navigate(mut own, 2)
+        own.managing = true
+        own.old_shown = true
+        shot(mut own, dir, "project", 1240.0, 760.0)
+        shot(mut own, dir, "project-small", 860.0, 560.0)
+        own.projects[own.project].gone_as = ARCHIVED
+        shot(mut own, dir, "project-archived", 860.0, 560.0)
+        on(mut own, .Palette, mut cmds)
+        on(mut own, .MenuText("test"), mut cmds)
+        shot(mut own, dir, "search", 1240.0, 760.0)
         keys.live.push(Live { project: 0, index: 1, dir: "", request: "p", question: "Open a draft pull request from threadlane-blood/T-1-x?" })
         navigate(mut keys, 0)
         shot(mut keys, dir, "inbox-two", 1240.0, 760.0)

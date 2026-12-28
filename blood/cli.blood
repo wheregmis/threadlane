@@ -45,6 +45,10 @@ const HELP: str = "Threadlane
   threadlane models AGENT                    List the models an agent offers on this computer
   threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
   threadlane usage [7 | 30 | all]            Show plan limits, tokens and cost for that many days
+  threadlane search WORDS                    Find words in tasks, messages and results
+  threadlane project [name NAME]             List the projects, or rename this one. NAME can be folder
+  threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
+  threadlane tidy DAYS | never               Archive tasks this long after they are done
   threadlane machines [forget NAME]          List machines, or remove one
   threadlane machines pause | resume NAME    Start nothing new on a machine, or go on. This computer is Local
   threadlane machines slots NAME N           Choose how many agents a machine runs at once
@@ -134,7 +138,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["search", "project", "tidy", "clis", "hours", "awake", "usage", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -212,6 +216,8 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if verb == "goal" && !appoint(mut s, args[2], model) { return problem(WHO) }
         if verb == "goal" && !model_ready(mut s) { return problem(s.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        // An archived project comes back when it gets new work.
+        if enter(mut s, cwd) && s.projects[s.project].gone_as > 0 { add_project(mut db, s.projects[s.project].directory)? }
         if !enter(mut s, cwd) {
             add_project(mut db, cwd)?
             let _ = sync(mut db, mut s)?
@@ -498,6 +504,39 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
         }
         if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
+        return 0u8
+    }
+    if verb == "search" {
+        if n < 2 { return problem(usage) }
+        let words = args.clone()
+        let _ = words.remove(0) ?? ""
+        let hits = search_work(s, std.text.join(words, " "))
+        for f in hits { say("${tag(s.projects[f.project], f.task)}  ${project_name(s.projects[f.project])}  ${f.line}") }
+        if hits.is_empty() { say("Nothing found.") }
+        return 0u8
+    }
+    if verb == "tidy" {
+        let days = if n == 2 { if args[1] == "never" { 0 } else { std.json.decode<u64>(args[1]) ?? return problem(usage) } } else { return problem(usage) }
+        if days > 3650 { return problem("Choose up to 3650 days.") }
+        set_option(mut db, "tidy", if days == 0 { "" } else { "$days" })?
+        say(if days == 0 { "Finished tasks stay on the board." } else { "Tasks are archived $days day${if days == 1 { "" } else { "s" }} after they are done." })
+        return 0u8
+    }
+    if verb == "project" {
+        if n == 1 {
+            for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}") } }
+            return 0u8
+        }
+        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+        let p = s.projects[s.project]
+        let wrong = if n == 3 && args[1] == "name" { rename_project(mut db, p.id, if args[2] == "folder" { "" } else { args[2] })? }
+            else if n == 2 && args[1] == "archive" { put_project(mut db, p, ARCHIVED)? }
+            else if n == 2 && args[1] == "restore" { put_project(mut db, p, 0)? }
+            else if n == 2 && args[1] == "delete" { put_project(mut db, p, DELETED)? }
+            else { usage.clone() }
+        if !wrong.is_empty() { return problem(wrong) }
+        if args[1] == "archive" || args[1] == "delete" { sweep_later("archived") }
+        say("Done.")
         return 0u8
     }
     if verb == "clis" {

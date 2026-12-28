@@ -188,14 +188,20 @@ fn cli_card(s: State, mut v: ui.View<Msg>) {
         }
         v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text_box("about", "Folder with ${BINS[s.agent]}", .Fixed(180.0), .Hug, quiet)
-            entry(mut v, "path", "Found by itself", s.cli_path) { move text => .CliPath(move text) }
-            v.on_key(.Enter, ui.Mods {}, .SaveCli)
+            let field = inset(mut v)
+            v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "path", "Found by itself", s.cli_path) { move text => .CliPath(move text) }
+                v.on_key(.Enter, ui.Mods {}, .SaveCli)
+            }
         }
         if !FOLDER_VARS[s.agent].is_empty() {
             v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text_box("about", "Own settings and sign-in in", .Fixed(180.0), .Hug, quiet)
-                entry(mut v, "folder", "The same as in your terminal", s.cli_folder) { move text => .CliFolder(move text) }
-                v.on_key(.Enter, ui.Mods {}, .SaveCli)
+                let field = inset(mut v)
+                v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
+                    entry(mut v, "folder", "The same as in your terminal", s.cli_folder) { move text => .CliFolder(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .SaveCli)
+                }
             }
         }
         v.row("foot", ui.Box { align: .Center }) { mut v =>

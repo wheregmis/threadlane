@@ -91,7 +91,12 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
             ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
         }
         option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
-            v.row("hours", ui.Box { gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
+            v.row("hours", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }
+        }
+        option(mut v, "tidy", "Archive finished tasks", "After this time, a task that is done leaves the board. Tasks with an open pull request stay. You can restore an archived task.") { mut v =>
+            v.row("days", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                for n in TIDY_DAYS { pill(mut v, match n { 0 => "Never", 1 => "1 day", 7 => "1 week", _ => "30 days" }, (std.json.decode<u64>(option_of(s, "tidy")) ?? 0) == n, .Option("tidy", if n == 0 { "" } else { "$n" })) }
+            }
         }
         cli_card(s, mut v)
         option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
@@ -115,7 +120,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
 }
 
 priv const KEYS: [(str, str); 8] = [
-    ("Search tasks, projects and commands", "⌘K"), ("New task", "⌘N"), ("Open a project folder", "⌘O"), ("Home, Inbox, Team, Machines and Usage", "⌘1 to ⌘5")
+    ("Search tasks, results, projects and commands", "⌘K"), ("New task", "⌘N"), ("Open a project folder", "⌘O"), ("Home, Inbox, Team, Machines and Usage", "⌘1 to ⌘5")
     ("Settings", "⌘,"), ("Approve or decline the open question in Inbox", "⌘↩ and ⌘⌫"), ("Pick an answer in Inbox", "1 to 9"), ("Leave a task or a review", "esc")
 ]
 

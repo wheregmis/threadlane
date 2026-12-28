@@ -56,6 +56,7 @@ fn ended(s: State, limit: u64) -> Vec<(u64, u64)> {
     let all: Vec<(u64, u64, u64)> = []
     for n in 0..s.projects.len() {
         let p = s.projects[n]
+        if p.gone_as > 0 { continue }
         for k in 0..p.tasks.len() {
             if away(p, k) > 0 { continue }
             let .Some(j) = last_run(p, k) else { continue }

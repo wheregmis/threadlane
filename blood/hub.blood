@@ -151,6 +151,7 @@ struct Choice { node: str = "", reason: str = "" }
 fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
+    if s.projects[i].gone_as > 0 { return Choice { reason: "This project is archived" } }
     if s.projects[i].paused { return Choice { reason: "This project is paused" } }
     if r.due > unix_now().to_u64() { return Choice { reason: r.waiting.clone() } }
     if !r.publish && !s.projects[i].turns.contains(r.task) {
@@ -413,10 +414,12 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
     let fired = 0i64
     let measured = 0i64
     let awake = 0i64
+    let tidied = 0i64
     loop {
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         tell_slots(s)
+        if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {
             first = false

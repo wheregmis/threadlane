@@ -245,7 +245,7 @@ test "a task named in a message brings its text and result" {
 }
 
 fn named_project(s: State, name: str) -> Option<u64> {
-    for i in 0..s.projects.len() { if project_name(s.projects[i]).lower() == name.trim().lower() { return .Some(i) } }
+    for i in 0..s.projects.len() { if s.projects[i].gone_as == 0 && project_name(s.projects[i]).lower() == name.trim().lower() { return .Some(i) } }
     .None
 }
 
@@ -261,7 +261,7 @@ fn lead_context(s: State, i: u64, k: u64) -> str {
     if !board.is_empty() { rows.push("Tasks on the board, newest first:\n$board") }
     if p.paused { rows.push("The person paused this project, so nothing starts until they resume it.") }
     let others: Vec<str> = []
-    for n in 0..s.projects.len() { if n != i && others.len() < 30 { others.push(project_name(s.projects[n])) } }
+    for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as == 0 && others.len() < 30 { others.push(project_name(s.projects[n])) } }
     if !others.is_empty() { rows.push("The person's other projects: ${std.text.join(others, ", ")}. To hand a goal to one of them, add `\"project\":\"${others[0]}\"` to a task and leave out `after`. A lead there splits it up, and you hear back when it is done.") }
     std.text.join(rows, "\n\n")
 }
