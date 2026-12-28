@@ -462,7 +462,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     send_chat(mut db, mut s, false)?
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     let _ = sync(mut db, mut s)?
-    for job in s.live { if job.project == i && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
+    for job in s.live { if job.project == i && s.projects[i].runs[job.index].status != NEXT && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
     if ensure_hub(s.home) { 0u8 } else { problem("Queued, but the hub could not start.") }
 }
 
@@ -519,7 +519,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
     for job in s.live {
         let p = s.projects[job.project]
         let r = p.runs[job.index]
-        if verb == "inbox" && job.request.is_empty() { continue }
+        if r.status == NEXT || (verb == "inbox" && job.request.is_empty()) { continue }
         count += 1
         say(describe(p, r.task))
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
@@ -562,7 +562,7 @@ priv fn project_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     let n = args.len()
     let usage = usage_of("project")
     if n == 1 {
-        for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}${if p.off.is_empty() { "" } else { "  off: ${std.text.join(p.off, ", ")}" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
+        for p in s.projects { if p.gone_as != DELETED { say("${project_name(p)}  ${p.directory}${if p.gone_as > 0 { "  archived" } else if p.paused { "  paused" } else { "" }}${if p.off.is_empty() { "" } else { "  off: ${std.text.join(p.off, ", ")}" }}${if lead_of(s, p) is .Some(m) && p.gone_as == 0 { "  lead: ${m.name}" } else { "" }}") ; for b in besides(s, p) { say("  with ${b.name}  ${b.dir}") } } }
         return 0u8
     }
     if !enter(mut s, cwd) { return no_folder(cwd) }
@@ -571,6 +571,11 @@ priv fn project_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
         else if n == 3 && args[1] == "with" { link_folder(mut db, p, if args[2].starts_with("/") { args[2].clone() } else { std.path.normalize("$cwd/${args[2]}") })? }
         else if n == 3 && args[1] == "without" { unlink_folder(mut db, s, p, args[2])? }
         else if n == 3 && (args[1] == "off" || args[1] == "on") { switch_agent(mut db, s, p, args[2], args[1] == "on")? }
+        else if n == 3 && args[1] == "lead" {
+            let name = if args[2] == "none" { NO_LEAD } else if find_member(s.team, args[2]) is .Some(m) { m.name.clone() } else { "" }
+            choose_lead(mut db, s, p, name)?
+            if name.is_empty() { "Choose a name from: threadlane team, or none." } else { "" }
+        }
         else if n == 2 && args[1] == "archive" { put_project(mut db, p, ARCHIVED)? }
         else if n == 2 && args[1] == "restore" { put_project(mut db, p, 0)? }
         else if n == 2 && args[1] == "delete" { put_project(mut db, p, DELETED)? }

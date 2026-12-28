@@ -185,8 +185,11 @@ fn start_team(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys
     if k >= p.tasks.len() || p.tasks[k].kind != TASK || away(p, k) != 0 || p.gone_as != 0 { s.view.notice = "Choose an active task."; return }
     let t = p.tasks[k]
     let runs: Vec<Run> = []
+    // The lead hands work out and does not do it, unless it is the only one here.
+    let lead = if lead_of(s, p) is .Some(m) { m.name.clone() } else { "" }
+    let others = s.team.any(|m| m.name != lead && switched_off(p, m.agent, m.name).is_empty())
     for m in s.team {
-        if !switched_off(p, m.agent, m.name).is_empty() { continue }
+        if !switched_off(p, m.agent, m.name).is_empty() || (others && m.name == lead) { continue }
         runs.push(Run { task: k, agent: m.agent.clone(), role: m.name.clone(), model: m.model.clone(), status: QUEUED, node: node.clone(), tree: "*", prompt: t.text.clone(), images: packed(s), approved: mode_for(s.team, p, m.name) > 0 })
     }
     if runs.is_empty() { s.view.notice = "Enable a team member for this project first."; return }

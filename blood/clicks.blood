@@ -316,6 +316,15 @@ test "the project settings open over the page with the name filled in, and close
         assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.project_text == "Shop"
         on(mut h.s, .ProjectText("x".repeat(81)), mut ui.Cmds.new<Msg>())
         assert tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.view.managing && !h.s.view.notice.is_empty()
+        // Who leads it is kept with Save.
+        on(mut h.s, .Manage, mut ui.Cmds.new<Msg>())
+        assert !tap(mut h, mut db, mut scene, mut sh, "Project lead")
+        for name in [LEAD, "Boss"] { assert save_member(mut db, [], Member { name: name.clone() })?.is_empty() }
+        let _ = sync(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Project settings") && h.s.view.project_lead == LEAD && tap(mut h, mut db, mut scene, mut sh, "Project lead")
+        assert write(mut h, mut db, mut scene, mut sh, "Who leads this project?", "boss") && tap(mut h, mut db, mut scene, mut sh, "Boss") && h.s.view.managing
+        assert tap(mut h, mut db, mut scene, mut sh, "Save") && !h.s.view.managing && lead_choice(h.s, h.s.projects[0]) == "Boss"
+        on(mut h.s, .Manage, mut ui.Cmds.new<Msg>())
         // Archived from somewhere else, the project takes its dialog along.
         assert put_project(mut db, h.s.projects[0], ARCHIVED)?.is_empty()
         let _ = sync(mut db, mut h.s)?

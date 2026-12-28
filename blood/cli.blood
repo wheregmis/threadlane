@@ -81,6 +81,7 @@ const HELP: str = "Threadlane
   threadlane search WORDS                    Find words in tasks, messages and results
   threadlane project [name NAME]             List the projects, or rename this one. NAME can be folder
   threadlane project with FOLDER | without NAME   Let its tasks also work in another repository, or stop that
+  threadlane project lead NAME               Choose the team member who leads this project. NAME can be none
   threadlane project off AGENT | on AGENT    Give a CLI or a team member no new work in this project, or work again
   threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
   threadlane tidy DAYS | never               Archive tasks this long after they are done

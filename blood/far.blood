@@ -5,7 +5,7 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 12
+const FAR_VERSION: u64 = 13
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -541,6 +541,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "12 7501450277328031968"
+        assert "$FAR_VERSION ${hash_of(all)}" == "13 14296566654975538745"
     }
 }

@@ -399,7 +399,7 @@ fn forward_news(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             // An unassigned follow, or an agent without a read-only mode, goes
             // to the configured lead. Without a lead, use a fresh Codex reader.
             if last_work(p, k).is_none() || by.agent == "Antigravity" {
-                if find_member(s.team, "Lead") is .Some(lead) {
+                if lead_of(s, p) is .Some(lead) {
                     by.agent = lead.agent.clone()
                     by.role = lead.name.clone()
                     by.model = lead.model.clone()

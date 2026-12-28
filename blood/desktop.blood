@@ -89,12 +89,19 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
         if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || p.tasks[r.task].kind != CHAT { continue }
+        // The answer itself decides, not what waits behind it.
+        if r.status == NEXT && p.runs.any(|x| x.task == r.task && x.live && x.id != r.id) { continue }
         if r.live && !waits_only(r) {
             if r.request == ASK_REQUEST {
                 if reply_to(mut db, p.tasks[r.task].id, r, text, packed(s))? { s.projects[i].draft = ""; drop_pictures(mut s) }
                 return
             }
-            s.view.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)}'s question first." }
+            if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
+            run.images = packed(s)
+            line_up(mut db, p.tasks[r.task].id, run)?
+            s.view.notice = ""
+            s.projects[i].draft = ""
+            drop_pictures(mut s)
             return
         }
         if r.session.is_empty() { continue }
@@ -212,7 +219,10 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .SaveProject => {
             if !take_typed(mut s) { return }
             s.view.notice = change_project(mut db, s.projects[i], s.view.project_text, s.view.folders)?
-            if s.view.notice.is_empty() { s.view.managing = false }
+            if s.view.notice.is_empty() {
+                choose_lead(mut db, s, s.projects[i], s.view.project_lead)?
+                s.view.managing = false
+            }
         }
         .PutProject(gone) => {
             let wrong = put_project(mut db, s.projects[i], gone)?
@@ -932,10 +942,11 @@ test "the window queues work, keeps one chat session and orders tasks" {
         assert !send_starts([], s.projects[0], "", "Antigravity") && !send_starts(strict, s.projects[0], "Careful", "Codex")
         on(mut s, .Edit("Follow up"), mut cmds)
         act(mut db, mut s, .Submit)?
-        assert s.projects[0].runs.len() == 3 && s.projects[0].draft == "Follow up"
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 4 && s.projects[0].draft.is_empty() && s.projects[0].runs[3].status == NEXT && s.projects[0].runs[3].session.is_empty()
         settle(mut db, Run { id: 3, task: 0, agent: "", status: "" }, "/none", Reply { status: "Done", output: "A desktop app.", session: "chat-1" })?
         let _ = sync(mut db, mut s)?
-        act(mut db, mut s, .Submit)?
+        assert take_turns(mut db, s)? && sync(mut db, mut s)?
         assert s.projects[0].tasks.len() == 3 && s.projects[0].runs[3].session == "chat-1" && s.projects[0].runs[3].task == 2
         // It is not on the board, and opening it leads to Chat. Typed words answer a question that waits there.
         on(mut s, .Task(2), mut cmds)

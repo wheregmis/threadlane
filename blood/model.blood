@@ -113,6 +113,14 @@ namespace threadlane
     skill_text: str = ""
     old_shown: bool = false
     project_text: str = ""
+    // The lead chosen in those settings, before they are saved.
+    project_lead: str = ""
+    // Who was picked for tasks, and with which models, before Chat opened on the lead.
+    doer: str = ""
+    greeted: str = ""
+    // Who Chat was with when it was last left.
+    talker: str = ""
+    @std.Json(omit_empty) doer_picks: Vec<str> = []
     found: Vec<Found> = []
     renewal: Renewal = Renewal {}
     cli_path: str = ""
@@ -232,6 +240,7 @@ struct State {
 }
 
 fn navigate(mut s: State, page: Page) {
+    if s.view.page == .Chat && page != .Chat { leave_chat(mut s) }
     s.view.page = page
     s.view.adding = false
     s.view.creating = false
@@ -259,10 +268,14 @@ fn select_project(mut s: State, index: u64) {
 
 /// The Chat of the open project, at its newest message.
 fn open_chat(mut s: State) {
+    let first = s.view.page != .Chat
+    // Someone who has started to write has chosen already.
+    let keep = !s.projects[s.project].draft.is_empty()
+    if first { enter_chat(mut s, keep) }
     navigate(mut s, .Chat)
     show_latest(mut s)
-    // Someone who has started to write has chosen already.
-    meet(mut s, !s.projects[s.project].draft.is_empty())
+    meet(mut s, keep)
+    if first { s.view.greeted = chosen(s) }
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -386,6 +399,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Manage => {
             s.view.managing = !s.view.managing
             s.view.project_text = project_name(s.projects[i])
+            s.view.project_lead = lead_choice(s, s.projects[i])
             s.view.folders = folders_of(s.projects[i])
             s.view.folder = ""
             s.view.notice = ""

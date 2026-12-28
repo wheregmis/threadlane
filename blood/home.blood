@@ -29,13 +29,14 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
         let flags = open_flags(s).len()
         if flags > 0 { section(mut v, "flags", "Flagged by agents", flags) { mut v => flag_rows(s, mut v) } }
         let busy = 0u64
-        for job in s.live { if job.request.is_empty() { busy += 1 } }
+        for job in s.live { if job.request.is_empty() && s.projects[job.project].runs[job.index].status != NEXT { busy += 1 } }
         if busy > 0 {
             section(mut v, "running", "Running", busy) { mut v =>
                 for job in s.live {
                     if !job.request.is_empty() { continue }
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
+                    if r.status == NEXT { continue }
                     // The last thing the agent said is the most telling line.
                     let said = last_line(r.output)
                     event(mut v, "run-${r.id}-${job.index}", p, r.task, if !r.waiting.is_empty() { r.waiting.clone() } else if said.is_empty() { worker(r) } else { "${worker(r)}: $said" }, r.status, "", .Open(job.project, r.task))

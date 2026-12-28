@@ -14,6 +14,8 @@ namespace threadlane
 const MODEL: u8 = 1
 const EFFORT: u8 = 2
 const TALK_TO: u8 = 4
+// Who leads a project, in its settings.
+const LEADER: u8 = 5
 const ROW: f32 = 30.0
 
 /// How many rows show at once. The half row at the edge tells there is more.
@@ -35,6 +37,10 @@ fn offered(s: State) -> Vec<str> {
         for name in talkers(s) { if name.lower().contains(text) { rows.push(name.clone()) } }
         return move rows
     }
+    if s.view.menu.kind == LEADER {
+        for name in lead_choices(s) { if lead_label(name).lower().contains(text) { rows.push(name.clone()) } }
+        return move rows
+    }
     if "default model".contains(text) { rows.push("") }
     let exact = text.is_empty()
     if s.view.agent < s.catalog.len() {
@@ -48,7 +54,7 @@ fn offered(s: State) -> Vec<str> {
     move rows
 }
 
-priv fn current(s: State, kind: u8) -> str { if kind == TALK_TO { chosen(s) } else if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) } }
+priv fn current(s: State, kind: u8) -> str { if kind == TALK_TO { chosen(s) } else if kind == LEADER { s.view.project_lead.clone() } else if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) } }
 
 fn open_menu(mut s: State, kind: u8, from: u64, mut cmds: ui.Cmds<Msg>) {
     let again = s.view.menu.kind == kind
@@ -77,7 +83,8 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(chat_column().child("composer").child("chat-entry").child("text"))
         return
     }
-    if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
+    if s.view.menu.kind == LEADER { s.view.project_lead = value.clone() }
+    else if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
     else {
         // The effort stays if the new model has it.
         let kept = effort_of(now)
@@ -104,6 +111,7 @@ fn scrolled(s: State, rows: u64, high: f32) -> f32 {
 }
 
 priv fn row_label(kind: u8, value: str) -> str {
+    if kind == LEADER { return lead_label(value) }
     if !value.is_empty() { return value.clone() }
     if kind == EFFORT { "Default effort" } else { "Default model" }
 }
@@ -119,8 +127,8 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
             bg: .Some(rgb(v, if open { PICKED } else { RAISED })), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE))
             radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
         }
-        press(mut v, "open", "${if kind == TALK_TO { "To" } else if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from.bits)) { mut v =>
-            if kind == TALK_TO { portrait(mut v, "face", now, 18.0) } else { icon(mut v, "icon", if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED) }
+        press(mut v, "open", "${if kind == TALK_TO { "To" } else if kind == LEADER { "Project lead" } else if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from.bits)) { mut v =>
+            if kind == TALK_TO || (kind == LEADER && now != NO_LEAD) { portrait(mut v, "face", now, 18.0) } else if kind == LEADER { icon(mut v, "icon", "person", 12.0, MUTED) } else { icon(mut v, "icon", if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED) }
             let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if now.is_empty() { MUTED } else { INK })
             let usual = if kind == MODEL && picked(s).is_empty() { option_of(s, "model:${AGENTS[s.view.agent]}") } else { "" }
             v.text("label", short_label(if kind == TALK_TO { "$now${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }}" } else if kind == EFFORT && !now.is_empty() { "$now effort" } else if !usual.is_empty() { "Default, $usual" } else { row_label(kind, now) }, 26), ink)
@@ -144,7 +152,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
     // This box takes no room of its own, so the list hangs out of it over the page.
     v.col("list", ui.Box { w: if wide { .Fill } else { .Fixed(0.0) }, h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 36.0 } } }) { mut v =>
         v.col("find", ui.Box { w: if wide { .Fill } else { .Fixed(280.0) }, h: .Fixed(tall), style: st }) { mut v =>
-            entry(mut v, "search", if kind == TALK_TO { "Who do you want to talk to?" } else if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
+            entry(mut v, "search", if kind == TALK_TO { "Who do you want to talk to?" } else if kind == LEADER { "Who leads this project?" } else if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
             v.on_key(.Down, ui.Mods {}, .MenuStep(1, high))
             v.on_key(.Up, ui.Mods {}, .MenuStep(-1, high))
             v.on_key(.Escape, ui.Mods {}, .MenuShut)
@@ -154,7 +162,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
             v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
             if rows.is_empty() {
                 let quiet = meta(mut v)
-                v.text("none", if kind == TALK_TO { "  Nobody has this name." } else { "  No model matches." }, quiet)
+                v.text("none", if kind == TALK_TO || kind == LEADER { "  Nobody has this name." } else { "  No model matches." }, quiet)
                 return
             }
             let first = (top / ROW).to_u64()
@@ -194,6 +202,9 @@ fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
         }
     }
 }
+
+/// Who leads the project, in its settings.
+fn lead_menu(s: State, mut v: ui.View<Msg>) { combo(s, mut v, "leader", LEADER, true, true) }
 
 /// Who the next message goes to.
 fn who_menu(s: State, mut v: ui.View<Msg>) { combo(s, mut v, "who", TALK_TO, true, false) }
