@@ -133,7 +133,7 @@ jobs:
           cargo packager signer sign threadlane-blood-update.json
           # A prerelease, so that the Rust app's updater and installer never see it as the latest.
           gh release view blood >/dev/null 2>&1 ||
-            gh release create blood --prerelease --target "$GITHUB_SHA" --title "Threadlane Blood" --notes "The Blood version of Threadlane for Macs with Apple silicon and for Linux. See blood/README.md."
+            gh release create blood --prerelease --target "$GITHUB_SHA" --title "Threadlane Blood beta" --notes "A beta of the Blood version of Threadlane for Macs with Apple silicon and for Linux. See blood/README.md."
           # The archives go first and are never replaced, so the manifest always names a complete download.
           gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz
           gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber

@@ -35,6 +35,7 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         if r.delegated == "work" && (!a.plan.until.is_empty() || !a.plan.flag.is_empty() || !a.plan.wake.is_empty() || !a.plan.board.is_empty() || !a.plan.remember.is_empty() || !a.plan.forget.is_empty() || !a.plan.pages.is_empty() || !a.plan.suggest.is_empty()) {
             a.problem = "Delegated work cannot schedule itself or edit the board or memory."
         }
+        if !a.problem.is_empty() && send_back(mut db, s, r, reply, a)? { discard(dir); return }
         if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent asked for something that could not be used. ${a.problem}" }
         else {
             note_down(mut db, s, r, mut reply, mut a)?
@@ -45,6 +46,26 @@ fn settle_turn(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
         if review_changes(mut db, s, r, reply)? { discard(dir); return }
     }
     settle(mut db, r, dir, reply)?
+}
+
+// How the turn begins in which an agent corrects a block.
+const SENT_BACK: str = "Threadlane could not use the block at the end of your last message, and did nothing it asked for. "
+
+/// Tell the agent why its block could not be used, so that it corrects it in the same session. Once: an agent that fails twice in a row needs the person.
+fn send_back(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: Answer) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i = project_of(s, r.id) ?? return false
+    let p = s.projects[i]
+    let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+    if !r.delegated.is_empty() || session.is_empty() || r.prompt.starts_with(SENT_BACK) { return false }
+    let done = reply.clone()
+    done.output = "${a.message}\n\nIts request could not be used, so it was asked to correct it. ${a.problem}".trim()
+    let next = Run { task: 0, auto: true, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), changes: reply.changes.clone(), prompt: "$SENT_BACK${a.problem} Correct it, or say what is in the way.", approved: mode_for(s.team, p, r.role) > 0 }
+    db.transaction_immediate { mut tx =>
+        if !may_go_on(mut tx, p.tasks[r.task].id)? { return false }
+        finish(mut tx, r, done)?
+        let _ = enqueue(mut tx, p.tasks[r.task].id, next)?
+        true
+    }?
 }
 
 /// Save the notes and the flag in a reply, and show them in place of the block.
@@ -167,5 +188,33 @@ test "an agent's question waits for words, and its suggestions build on its work
         assert last.id > again && last.session == "s-1" && last.prompt.ends_with("Do it here") && last.approved && s.projects[0].tasks.len() == 2
         let p = s.projects[0].clone()
         assert p.tasks[1].text == "Document export" && p.tasks[1].after == [task] && p.tasks[1].goal == 0 && p.runs[1].status == "Done" && p.runs[1].changes == "a.txt"
+    }
+}
+
+test "a request that cannot be used goes back to the agent once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let s = State { projects: [], home: "/board" }
+        let bad = Reply { status: "Done", session: "s-1", output: "Looking.\n```threadlane\n{\"github\":[{\"act\":\"gh\",\"args\":[\"api\",\"x\"]}]}\n```" }
+        for kind in [CHAT, TASK, GOAL] {
+            let task = add_task(mut db, 1, "Release", kind, [])?
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Release" })?
+            let _ = sync(mut db, mut s)?
+            let n = s.projects[0].runs.len()
+            for turn in 0..2u64 {
+                let r = s.projects[0].runs[n - 1 + turn].clone()
+                if kind == GOAL { settle_lead(mut db, s, r, "/gone", bad.clone())? } else { settle_turn(mut db, s, r, "/gone", bad.clone())? }
+                let _ = sync(mut db, mut s)?
+            }
+            let runs = s.projects[0].runs.clone()
+            assert runs.len() == n + 1 && !runs[n - 1].live && !runs[n].live
+            assert runs[n - 1].status == "Done" && runs[n - 1].output.starts_with("Looking.\n\nIts request") && !runs[n - 1].output.contains("```")
+            // A project that asks before every start asks about this one too.
+            assert runs[n].auto && runs[n].session == "s-1" && !runs[n].approved && runs[n].prompt.contains("does not run gh api x. $GH_ONLY")
+            assert runs[n].output.contains("gh api x")
+        }
     }
 }
