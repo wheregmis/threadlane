@@ -169,12 +169,12 @@ fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64
             count += 1
             if num_at(tasks, i, 6) == 1 {
                 shelved.push(id)
-                let _ = run_sql(mut tx, "UPDATE tasks SET gone = $ARCHIVED, rev = $TASK_REV WHERE id = ?", [num(id)])?
+                let _ = run_sql(mut tx, "UPDATE tasks SET gone = $ARCHIVED WHERE id = ?", [num(id)])?
             }
             if !ended { continue }
             let who = cast(team, text_at(tasks, i, 5).trim().replace(" ", "-"), "") ?? Run { task: 0, agent: "Claude", status: "" }
             // There is no session or worktree to continue, only the result.
-            let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, $RUN_REV",
+            let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, 0",
                 [num(id), txt(who.agent), txt(who.role), txt(who.model), txt(if status == "done" { "Done" } else { "Failed" }), txt(result)])?
         }
         for pair in fresh {

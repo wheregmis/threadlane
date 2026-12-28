@@ -64,7 +64,7 @@ fn store_thread(mut db: bsqlite.Database, p: Pull, title: str, first: bool) need
     if !first { return }
     settle_news(mut db, p)?
     let name = "Follow ${thread_name(p.url)}"
-    if !title.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET title = ?, rev = $TASK_REV WHERE id = ? AND title = ?", [txt("$name: ${headline(title, 160)}\n${p.url}"), num(p.task), txt("$name\n${p.url}")])? }
+    if !title.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET title = ? WHERE id = ? AND title = ?", [txt("$name: ${headline(title, 160)}\n${p.url}"), num(p.task), txt("$name\n${p.url}")])? }
 }
 
 /// Whether a followed thread is still open on a board that is in use.
@@ -206,20 +206,20 @@ test "a followed thread tells only what is new, and a review goes back to its au
 
         // A review starts from the finished work, and its result goes to the agent who did it.
         assert review_task(mut db, mut s, 0, 0, "codex")? == 0
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', tree = 'T-1-a', output = 'Fixed', rev = $RUN_REV", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', tree = 'T-1-a', output = 'Fixed'", [])?
         let _ = sync(mut db, mut s)?
         assert review_task(mut db, mut s, 0, 0, "codex")? == 2
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[1]
         assert r.agent == "Codex" && r.tree == "*" && s.projects[0].after[1] == [1u64] && r.prompt.contains("The work of T-1 is in this folder") && reviewed(s.projects[0], 1) is .None
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'Line 3 is wrong', rev = $RUN_REV WHERE id = 2", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'Line 3 is wrong' WHERE id = 2", [])?
         let _ = sync(mut db, mut s)?
         assert send_review(mut db, mut s, 0, 1)?
         let _ = sync(mut db, mut s)?
         let back = s.projects[0].runs[2]
         assert back.task == 0 && back.session == "s-1" && back.prompt.contains("Line 3 is wrong") && reviewed(s.projects[0], 1) is .None
         // It goes there once, also after the agent has ended.
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', rev = $RUN_REV WHERE id = 3", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1' WHERE id = 3", [])?
         let _ = sync(mut db, mut s)?
         assert !s.projects[0].runs[2].live && reviewed(s.projects[0], 1) is .None
         // Someone who is switched off here is not asked.

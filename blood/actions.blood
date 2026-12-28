@@ -613,13 +613,13 @@ test "an agent hears how its GitHub request ended, and why it was declined" {
         // What the request was, how it ended, and whether the agent continues.
         for (asked, status, output, next) in [(plan.clone(), "Done", "Closed #7.", ""), (more, "Done", "Closed #7.", "Your GitHub request is done. Continue."), (plan.clone(), "Declined", "Denied or expired before launch.", "")
             (plan.clone(), "Declined", "${REFUSED}Keep it open", "I declined your GitHub request. Keep it open"), ("", "Declined", "${REFUSED}Not yet", "I did not publish your work. Not yet"), (plan.clone(), DEED_FAILED.clone(), "No such number", "Your GitHub request did not go through. Correct it, or say what is in the way."), (plan.clone(), DEED_FAILED.clone(), "No such number", "")] {
-            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE live = 1", [])?
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE live = 1", [])?
             let before = if next.is_empty() && status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." } else { "go" }
             work.prompt = before.clone()
             let first = enqueue(mut db, task, work)?
-            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE id = ?", [num(first)])?
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(first)])?
             let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "a", publish: true })?
-            let _ = run_sql(mut db, "UPDATE runs SET plan = ?, rev = $RUN_REV WHERE id = ?", [txt(asked), num(id)])?
+            let _ = run_sql(mut db, "UPDATE runs SET plan = ? WHERE id = ?", [txt(asked), num(id)])?
             let _ = sync(mut db, mut s)?
             settle_publish(mut db, s, s.projects[0].runs[s.projects[0].runs.len() - 1], "/gone", Reply { status: status.clone(), output: output.clone() })?
             let _ = sync(mut db, mut s)?

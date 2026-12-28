@@ -26,14 +26,14 @@ fn base_of(p: Project, k: u64) -> str { if k < p.bases.len() && !p.bases[k].is_e
 fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if text.trim().is_empty() { return "A task needs a description." }
     // The check and the change are one statement, because the hub can start the task meanwhile.
-    if run_sql(mut db, "UPDATE tasks SET title = ?, rev = $TASK_REV WHERE id = ? AND gone = 0 AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [txt(text.trim()), num(p.ids[k])])? == 1 { "" }
+    if run_sql(mut db, "UPDATE tasks SET title = ? WHERE id = ? AND gone = 0 AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [txt(text.trim()), num(p.ids[k])])? == 1 { "" }
     else { "Stop ${tag(p, k)} before you change it." }
 }
 
 /// Give a run that no machine has started to another agent. The person's rules decide again whether it asks.
 fn assign(mut db: bsqlite.Database, team: Vec<Member>, p: Project, run: Run, to: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let node = if to.node.is_empty() { run.node.clone() } else { to.node.clone() }
-    run_sql(mut db, "UPDATE runs SET agent = ?, role = ?, model = ?, node = ?, approved = ?, waiting = '', due = 0, tries = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
+    run_sql(mut db, "UPDATE runs SET agent = ?, role = ?, model = ?, node = ?, approved = ?, waiting = '', due = 0, tries = 0 WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
         [txt(to.agent), txt(to.role), txt(to.model), txt(node), num(if run.approved && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 1
 }
 
@@ -57,7 +57,7 @@ fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> st
         }
     }
     let done = db.transaction_immediate { mut tx =>
-        if run_sql(mut tx, "UPDATE tasks SET gone = ?, rev = $TASK_REV WHERE id = ? AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [num(gone), num(id)])? == 0 { return false }
+        if run_sql(mut tx, "UPDATE tasks SET gone = ? WHERE id = ? AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [num(gone), num(id)])? == 0 { return false }
         for (other, left) in released { set_after(mut tx, other, left)? }
         if gone > 0 { let _ = run_sql(mut tx, "UPDATE pulls SET news = '[]' WHERE task = ?", [num(id)])? }
         if gone == DELETED {
@@ -65,7 +65,7 @@ fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> st
             let _ = run_sql(mut tx, "DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM pulls WHERE task = ?", [num(id)])?
             let _ = run_sql(mut tx, "DELETE FROM images WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
-            let _ = run_sql(mut tx, "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '', rev = $RUN_REV WHERE task = ?", [num(id)])?
+            let _ = run_sql(mut tx, "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '' WHERE task = ?", [num(id)])?
         }
         true
     }?

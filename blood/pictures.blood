@@ -86,7 +86,7 @@ fn store_pictures(mut db: bsqlite.Database, run: u64, images: Vec<Paper>) needs 
         names.push(i.path.clone())
         let _ = run_sql(mut db, "INSERT INTO images(run, name, data) VALUES(?, ?, ?)", [num(run), txt(i.path), txt(i.text)])?
     }
-    let _ = run_sql(mut db, "UPDATE runs SET images = ?, rev = $RUN_REV WHERE id = ?", [txt(std.json.encode(names)), num(run)])?
+    let _ = run_sql(mut db, "UPDATE runs SET images = ? WHERE id = ?", [txt(std.json.encode(names)), num(run)])?
 }
 
 fn pictures_of(mut db: bsqlite.Database, run: u64) -> Vec<Paper> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -163,7 +163,7 @@ test "images wait for a message, are kept with it, and lie on the agent's shelf"
         for n in 0..2u64 {
             let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "Look", images: if n == 1 { packed(s) } else { [] } })?
             assert run == n + 1
-            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE id = ?", [num(run)])?
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(run)])?
         }
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs[1].names == ["a.png"] && s.projects[0].runs[0].names.is_empty() && picture_words(["a.png"]) == "1 image: a.png"

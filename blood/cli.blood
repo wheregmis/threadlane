@@ -280,7 +280,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             ids.push(s.projects[i].ids[at.task])
         }
         let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids)?
-        if !base.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET base = ?, rev = $TASK_REV WHERE id = ?", [txt(base), num(id)])? }
+        if !base.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET base = ? WHERE id = ?", [txt(base), num(id)])? }
         say("T-$id")
         if verb == "add" { return 0u8 }
         let _ = sync(mut db, mut s)?

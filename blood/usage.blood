@@ -91,7 +91,7 @@ fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { s
         if !session.is_empty() && !r.session.is_empty() { last = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE session = ? AND agent = ? AND used <> '' ORDER BY id DESC LIMIT 1", [txt(session), txt(r.agent)])?, 0, 0)) ?? Spent {} }
         spent = Spent { sum: both(spent.sum, turn_use(agent, now, last.raw)), raw: now }
     }
-    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ?, rev = $RUN_REV WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
+    let _ = run_sql(mut db, "UPDATE runs SET used = ?, at = ? WHERE id = ?", [txt(if spent.sum.input + spent.sum.output + spent.sum.cost == 0 { "" } else { std.json.encode(spent) }), num(unix_now().to_u64()), num(r.id)])?
 }
 
 fn token_words(n: u64) -> str {

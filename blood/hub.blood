@@ -229,7 +229,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 if r.tree.is_empty() { r.tree = tree_name(p.ids[r.task], dir) }
             }
             // Claim the row before a worker can see the ticket, so a cancelled run never starts.
-            if run_sql(mut db, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = '', rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''",
+            if run_sql(mut db, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = '' WHERE id = ? AND live = 1 AND job = ''",
                 [txt(r.node), txt(r.tree), txt(dir), num(r.id)])? == 0 {
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
@@ -283,13 +283,13 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
         pick.reason = "Cannot write to $pool"
     }
     if pick.reason != r.waiting {
-        let _ = run_sql(mut db, "UPDATE runs SET waiting = ?, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [txt(pick.reason), num(r.id)])?
+        let _ = run_sql(mut db, "UPDATE runs SET waiting = ? WHERE id = ? AND live = 1 AND job = ''", [txt(pick.reason), num(r.id)])?
     }
 }
 
 fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1",
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
 }
 
@@ -357,18 +357,18 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, 1)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64())])?
-            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved', rev = $RUN_REV WHERE id = ?", [num(r.id)])?
+            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = 'Approved' WHERE id = ?", [num(r.id)])?
         }?
         return
     }
     let shown = std.sys.Fs.read_text("$dir/progress") ?? ""
     if !shown.is_empty() && shown != r.output {
-        let _ = run_sql(mut db, "UPDATE runs SET output = ?, rev = $RUN_REV WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
+        let _ = run_sql(mut db, "UPDATE runs SET output = ? WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
     }
     let status = if !job.request.is_empty() { "Waiting on you" } else if std.sys.Fs.exists("$dir/holding") ?? false { "Approved" }
         else if std.sys.Fs.exists("$dir/claimed") ?? false { "Running" } else { "Queued" }
     if status == r.status && job.request == r.request { return }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ?, rev = $RUN_REV WHERE id = ? AND live = 1 AND request = ?",
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND request = ?",
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?
 }
 

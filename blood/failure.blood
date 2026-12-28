@@ -109,7 +109,7 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     if reply.wait == 0 || r.stop || r.publish || r.tries >= (if reply.limit { LIMIT_TRIES } else { GLITCH_TRIES }) { return false }
     let next = if reply.limit { stand_in(s, r) } else { "" }
     if !next.is_empty() {
-        let kept = run_sql(mut db, "UPDATE runs SET status = 'Queued', waiting = ?, agent = ?, model = '', tries = tries + 1, approved = 1, output = ?, job = '', request = '', question = '', rev = $RUN_REV WHERE id = ? AND live = 1 AND stop = 0",
+        let kept = run_sql(mut db, "UPDATE runs SET status = 'Queued', waiting = ?, agent = ?, model = '', tries = tries + 1, approved = 1, output = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
             [txt("${r.agent} reached its usage limit. $next takes over."), txt(next), txt(reply.output), num(r.id)])? == 1
         if kept { discard(dir) }
         return kept
@@ -122,7 +122,7 @@ fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) 
     let lead = false
     for p in s.projects { if p.leads.contains(r.task) { for x in p.runs { if x.id == r.id { lead = true } } } }
     let session = if lead || reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let kept = run_sql(mut db, "UPDATE runs SET status = 'Queued', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '', rev = $RUN_REV WHERE id = ? AND live = 1 AND stop = 0",
+    let kept = run_sql(mut db, "UPDATE runs SET status = 'Queued', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '' WHERE id = ? AND live = 1 AND stop = 0",
         [txt(waiting), num(due.to_u64()), txt(session), txt(reply.output), txt(r.node), num(r.id)])? == 1
     if kept { discard(dir) }
     kept
@@ -187,7 +187,7 @@ test "a run that hit a limit waits, then goes on without asking again" {
         let limit = Reply { status: "Failed (exit 1)", output: "Out of usage", session: "s-1", limit: true, wait: 600 }
         let glitch = Reply { status: "Failed (exit 1)", output: "HTTP 503", wait: 30 }
         for n in 0..5u64 {
-            let _ = run_sql(mut db, "UPDATE runs SET job = '/board/jobs/job-1', approved = 0, rev = $RUN_REV WHERE id = 1", [])?
+            let _ = run_sql(mut db, "UPDATE runs SET job = '/board/jobs/job-1', approved = 0 WHERE id = 1", [])?
             assert save_projects("/board/jobs/job-1/ticket", "x") && save_projects("/board/jobs/job-1/result", std.json.encode(if n == 0 { limit } else { glitch }))
             let _ = sync(mut db, mut s)?
             watch(mut db, s, s.projects[0].runs[0], false)?

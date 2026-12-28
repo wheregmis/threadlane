@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 22
+const SCHEMA_VERSION: u64 = 23
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -56,8 +56,13 @@ const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INT
     "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
 const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAULT '[]'"
 const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEFAULT 0"
-const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
-const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
+// Every added or changed task and run gets the next number, so that `sync` finds what is new. The database counts
+// them itself. A row that a linked computer sent keeps the number it came with.
+const SCHEMA_23: [str; 6] = ["CREATE TABLE revs(id INTEGER PRIMARY KEY)", "INSERT INTO revs SELECT MAX((SELECT COALESCE(MAX(rev), 0) FROM tasks), (SELECT COALESCE(MAX(rev), 0) FROM runs))"
+    "CREATE TRIGGER task_new AFTER INSERT ON tasks WHEN NEW.rev = 0 BEGIN INSERT INTO revs VALUES(NULL); UPDATE tasks SET rev = last_insert_rowid() WHERE id = NEW.id; DELETE FROM revs WHERE id < last_insert_rowid(); END"
+    "CREATE TRIGGER task_rev AFTER UPDATE ON tasks WHEN NEW.rev = OLD.rev BEGIN INSERT INTO revs VALUES(NULL); UPDATE tasks SET rev = last_insert_rowid() WHERE id = NEW.id; DELETE FROM revs WHERE id < last_insert_rowid(); END"
+    "CREATE TRIGGER run_new AFTER INSERT ON runs WHEN NEW.rev = 0 BEGIN INSERT INTO revs VALUES(NULL); UPDATE runs SET rev = last_insert_rowid() WHERE id = NEW.id; DELETE FROM revs WHERE id < last_insert_rowid(); END"
+    "CREATE TRIGGER run_rev AFTER UPDATE ON runs WHEN NEW.rev = OLD.rev BEGIN INSERT INTO revs VALUES(NULL); UPDATE runs SET rev = last_insert_rowid() WHERE id = NEW.id; DELETE FROM revs WHERE id < last_insert_rowid(); END"]
 
 fn txt(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
 fn num(value: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(value.to_i64()) }
@@ -113,6 +118,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 20 { for sql in SCHEMA_20 { let _ = tx.exec(sql)? } }
         if found < 21 { let _ = tx.exec(SCHEMA_21)? }
         if found < 22 { let _ = tx.exec(SCHEMA_22)? }
+        if found < 23 { for sql in SCHEMA_23 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -164,20 +170,20 @@ fn add_project(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails {
 }
 
 fn add_task(mut db: bsqlite.Database, project: u64, title: str, kind: u64, after: Vec<u64>, goal: u64 = 0) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "INSERT INTO tasks(project, title, chat, after, goal, rev) SELECT ?, ?, ?, ?, ?, $TASK_REV",
+    let _ = run_sql(mut db, "INSERT INTO tasks(project, title, chat, after, goal, rev) SELECT ?, ?, ?, ?, ?, 0",
         [num(project), txt(title), num(kind), txt(std.json.encode(after)), num(goal)])?
     db.last_insert_rowid().to_u64()
 }
 
 fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE tasks SET after = ?, rev = $TASK_REV WHERE id = ?", [txt(std.json.encode(after)), num(task)])?
+    let _ = run_sql(mut db, "UPDATE tasks SET after = ? WHERE id = ?", [txt(std.json.encode(after)), num(task)])?
 }
 
 /// Add a run for the hub to start. Returns 0 when the task already has one in progress.
 fn enqueue(mut db: bsqlite.Database, task: u64, r: Run) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     // The person's own default. A session goes on with the model it has.
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
-    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, rev) SELECT ?, ?, 'Queued', ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, $RUN_REV WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, rev) SELECT ?, ?, 'Queued', ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1)",
         [num(task), txt(r.agent), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), num(task)])?
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
@@ -193,7 +199,7 @@ fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str 
         let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at) SELECT id, request, question, ?, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
             [txt(if ok && note == "later" { "later" } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
         if made == 1 {
-            let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ?, rev = $RUN_REV WHERE id = ?",
+            let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ? WHERE id = ?",
                 [txt(if ok { "Approved" } else { "Declining" }), num(run)])?
         }
         made == 1
@@ -216,7 +222,7 @@ fn taken_back(r: Run) -> bool { (r.status == "Cancelled" && r.output == TAKEN) |
 /// Take a message back before an agent reads it. False when that is too late.
 fn take_back(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !unread(r) { return false }
-    if run_sql(mut db, "UPDATE runs SET status = 'Cancelled', output = ?, waiting = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
+    if run_sql(mut db, "UPDATE runs SET status = 'Cancelled', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
     // A worker already asks whether to start it.
     answer(mut db, r.id, r.request, false, TAKEN)?
 }
@@ -224,11 +230,11 @@ fn take_back(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs, std.s
 /// End a run. One that no machine has started is withdrawn at once. Its worker ends any other.
 fn stop_run(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if cancel(mut db, run)? { return true }
-    run_sql(mut db, "UPDATE runs SET stop = 1, rev = $RUN_REV WHERE id = ? AND live = 1", [num(run)])? == 1
+    run_sql(mut db, "UPDATE runs SET stop = 1 WHERE id = ? AND live = 1", [num(run)])? == 1
 }
 
 fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "UPDATE runs SET status = CASE WHEN status = 'Done' OR (auto = 1 AND due > 0) THEN 'Done' ELSE 'Cancelled' END, waiting = '', request = '', question = '', plan = CASE publish WHEN 1 THEN plan ELSE '' END, live = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
+    run_sql(mut db, "UPDATE runs SET status = CASE WHEN status = 'Done' OR (auto = 1 AND due > 0) THEN 'Done' ELSE 'Cancelled' END, waiting = '', request = '', question = '', plan = CASE publish WHEN 1 THEN plan ELSE '' END, live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
 }
 
 /// Register the machines named by the environment, so a hub that is already running learns of them.
@@ -263,7 +269,7 @@ fn import_board(mut db: bsqlite.Database, path: str, cwd: str) needs { std.sys.F
                 if r.task >= ids.len() { continue }
                 let live = !r.job.is_empty()
                 let status = if !live && r.status == "Running" { "Disconnected" } else { r.status.clone() }
-                let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, $RUN_REV",
+                let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, 0",
                     [num(ids[r.task]), txt(r.agent), txt(status), txt(r.node), txt(r.session), txt(r.job), txt(r.prompt), txt(r.tree), txt(r.changes), num(if r.publish { 1 } else { 0 }), txt(r.output), num(if live { 1 } else { 0 })])?
             }
         }
@@ -400,12 +406,12 @@ test "a message is taken back until an agent reads it" {
         for n in 0..3u64 {
             let _ = enqueue(mut db, 1, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Hello", approved: n == 0, due: 99, waiting: "Starts in a moment." })?
             // Held, waiting for its approval, and at work.
-            if n > 0 { let _ = run_sql(mut db, "UPDATE runs SET job = '/j', status = 'Waiting on you', request = '/j/q', question = ?, rev = $RUN_REV WHERE live = 1", [txt(if n == 1 { "Start Codex?" } else { "Codex wants to run ls" })])? }
+            if n > 0 { let _ = run_sql(mut db, "UPDATE runs SET job = '/j', status = 'Waiting on you', request = '/j/q', question = ? WHERE live = 1", [txt(if n == 1 { "Start Codex?" } else { "Codex wants to run ls" })])? }
             let _ = sync(mut db, mut s)?
             let r = s.projects[0].runs[n].clone()
             assert (n > 0 || r.due == 99) && take_back(mut db, r)? == (n < 2)
             // What the worker's refusal is stored as.
-            if n == 1 { let _ = run_sql(mut db, "UPDATE runs SET status = 'Declined', output = ?, live = 0, rev = $RUN_REV WHERE live = 1", [txt("$REFUSED$TAKEN")])? }
+            if n == 1 { let _ = run_sql(mut db, "UPDATE runs SET status = 'Declined', output = ?, live = 0 WHERE live = 1", [txt("$REFUSED$TAKEN")])? }
             let _ = sync(mut db, mut s)?
             assert taken_back(s.projects[0].runs[n]) == (n < 2) && (state(s.projects[0], 0) == "Not started") == (n < 2)
         }
@@ -430,7 +436,7 @@ test "two processes see each other's tasks, runs and answers" {
         let id = enqueue(mut db, first, job)?
         assert id > 0 && enqueue(mut db, first, job)? == 0
         assert sync(mut db, mut a)? && a.live.len() == 1 && a.projects[0].runs[0].status == "Queued"
-        let _ = run_sql(mut db, "UPDATE runs SET request = '/q', question = 'Start?', job = '/j', rev = $RUN_REV WHERE id = ?", [num(id)])?
+        let _ = run_sql(mut db, "UPDATE runs SET request = '/q', question = 'Start?', job = '/j' WHERE id = ?", [num(id)])?
         assert sync(mut db, mut a)? && a.live[0].question == "Start?"
         assert !answer(mut db, id, "/other", true)? && answer(mut db, id, "/q", false)? && !answer(mut db, id, "/q", true)?
         assert !cancel(mut db, id)?
@@ -439,6 +445,24 @@ test "two processes see each other's tasks, runs and answers" {
         assert sync(mut db, mut a)? && sync(mut db, mut b)?
         assert b.projects[0].after[1].is_empty() && b.live.len() == 1 && b.live[0].request.is_empty()
         assert std.json.encode(a.projects) == std.json.encode(b.projects)
+    }
+}
+
+test "each change to a task or run gets the next number, whoever makes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Fix it", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "" })?
+        // Rows that triggers write do not count as this statement's.
+        assert task == 1 && id == 1 && run_sql(mut db, "UPDATE runs SET waiting = 'x' WHERE id = 1", [])? == 1
+        set_after(mut db, task, [])?
+        // A copied row keeps its number.
+        let _ = run_sql(mut db, "INSERT OR REPLACE INTO tasks(id, project, title, rev) VALUES(9, 1, 'Copied', 70)", [])?
+        let rows = db.query("SELECT (SELECT rev FROM runs), (SELECT rev FROM tasks WHERE id = 1), (SELECT rev FROM tasks WHERE id = 9), (SELECT COUNT(*) FROM revs)")?
+        assert [num_at(rows, 0, 0), num_at(rows, 0, 1), num_at(rows, 0, 2), num_at(rows, 0, 3)] == [3, 4, 70, 1]
     }
 }
 

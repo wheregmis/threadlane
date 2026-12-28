@@ -197,7 +197,7 @@ fn may_go_on(mut db: bsqlite.Database, task: u64) -> bool needs { std.sys.Fs } f
 fn waits_only(r: Run) -> bool { r.live && r.auto && r.job.is_empty() && r.due > 0 && r.tries == 0 }
 
 fn clear_wait(mut db: bsqlite.Database, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE runs SET status = 'Done', waiting = '', output = 'Not needed. You wrote first.', live = 0, rev = $RUN_REV WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [num(task)])?
+    let _ = run_sql(mut db, "UPDATE runs SET status = 'Done', waiting = '', output = 'Not needed. You wrote first.', live = 0 WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [num(task)])?
 }
 
 /// What a lead sees of one task.
@@ -313,12 +313,12 @@ test "a lead's changes are checked, shown and done" {
         // A paused project starts nothing.
         set_paused(mut db, 2, true)?
         for r in s.projects[0].runs { let _ = stop_run(mut db, r.id)? }
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE task IN (?, ?)", [num(open), num(chat)])?
-        let _ = run_sql(mut db, "UPDATE runs SET job = '', rev = $RUN_REV WHERE live = 1", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE task IN (?, ?)", [num(open), num(chat)])?
+        let _ = run_sql(mut db, "UPDATE runs SET job = '' WHERE live = 1", [])?
         hub_step(mut db, mut s)?
         assert s.projects[1].paused && s.projects[1].runs[0].job.is_empty() && s.projects[1].runs[0].waiting == "This project is paused"
         // The goal in the other project ends, and the chat hears about it.
-        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'API is out.', rev = $RUN_REV WHERE live = 1", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'API is out.' WHERE live = 1", [])?
         hub_step(mut db, mut s)?
         let last = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
         assert last.auto && last.session == "s-1" && last.prompt.contains("API is out.")
@@ -347,7 +347,7 @@ test "an agent comes back at its time, unless the person writes first or it neve
         // The person's message starts the count again and takes the place of a wait.
         let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", prompt: "Go on" })?
         assert may_go_on(mut db, task)?
-        let _ = run_sql(mut db, "UPDATE runs SET auto = 1, due = 9, rev = $RUN_REV WHERE live = 1", [])?
+        let _ = run_sql(mut db, "UPDATE runs SET auto = 1, due = 9 WHERE live = 1", [])?
         let _ = sync(mut db, mut s)?
         assert waits_only(s.projects[0].runs[AUTO_LIMIT + 1]) && queue(mut db, mut s, 0, 0, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "Stop looking" })?
         let _ = sync(mut db, mut s)?

@@ -69,7 +69,7 @@ priv fn news_for(mut db: bsqlite.Database, home: str, c: Call) -> Parcel needs {
         let tables = tx.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         for i in 0..tables.len() {
             let name = text_at(tables, i, 0)
-            if one_of(["runs", "tasks", "steps", "images"], name) { continue }
+            if one_of(["runs", "tasks", "steps", "images", "revs"], name) { continue }
             let sheet = read_sheet(mut tx, name, "ORDER BY rowid", [])?
             sheet.hash = hash_of(std.json.encode(sheet.rows))
             if !c.marks.any(|m| m.name == name && m.hash == sheet.hash) { part.sheets.push(move sheet) }
@@ -133,7 +133,7 @@ priv fn take_part(mut db: bsqlite.Database, home: str, mut c: Call, p: Parcel) n
     c.run = newest(mut db, "runs")?
 }
 
-priv fn newest(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } { num_at(db.query("SELECT COALESCE(MAX(rev), 0) FROM $table")?, 0, 0) }
+priv fn newest(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } { num_at(db.query("SELECT rev FROM $table ORDER BY rev DESC LIMIT 1")?, 0, 0) }
 
 priv fn keep_mark(mut c: Call, s: Table) {
     for m in mut c.marks { if m.name == s.name { m.hash = s.hash.clone(); return } }

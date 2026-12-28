@@ -196,7 +196,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
                 if said != "later" { let _ = enqueue(mut tx, id, r)? }
             }
         }
-        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0, rev = $RUN_REV WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { "Done" } else { "Declined" }), num(run)])?
+        let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { "Done" } else { "Declined" }), num(run)])?
         // The reason goes back to the same session, so the agent can propose something better.
         if !refusal(said).is_empty() && !text_at(rows, 0, 8).is_empty() {
             let _ = enqueue(mut tx, num_at(rows, 0, 1), Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), approved: true
@@ -209,7 +209,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
     for x in s.projects[i].runs { if x.id == run { r = x.clone() } }
     let lines: Vec<str> = []
     for c in changes { lines.push(change_board(mut db, s, i, r, c)?) }
-    if !lines.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET output = trim(output || ?), rev = $RUN_REV WHERE id = ?", [txt("\n\n${std.text.join(lines, "\n")}"), num(run)])? }
+    if !lines.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET output = trim(output || ?) WHERE id = ?", [txt("\n\n${std.text.join(lines, "\n")}"), num(run)])? }
 }
 
 fn last_work(p: Project, k: u64) -> Option<u64> {
@@ -277,7 +277,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             told.push(goal)
             db.transaction_immediate { mut tx =>
                 let _ = enqueue(mut tx, goal, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: std.text.join(lines, "\n"), approved: true, auto: true })?
-                let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1, rev = $TASK_REV WHERE goal = ? AND reported = 0", [num(goal)])?
+                let _ = run_sql(mut tx, "UPDATE tasks SET reported = 1 WHERE goal = ? AND reported = 0", [num(goal)])?
             }?
             break
         }
