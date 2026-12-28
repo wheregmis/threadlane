@@ -29,6 +29,7 @@ const HELP: str = "Threadlane
                                              Add one, or change it. The backup takes over at a usage limit
   threadlane team remove NAME
   threadlane models AGENT                    List the models an agent offers on this computer
+  threadlane import [SPACE [PROJECT]]        Bring a project over from the Rust app, or list what it has
   threadlane machines [forget NAME]          List machines, or remove one
   threadlane status                          Show the hub and everything in progress
   threadlane hub start | stop                Control the background hub. Running agents continue
@@ -108,7 +109,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -309,6 +310,44 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         let found = list_models(agent)
         if found.is_empty() { return problem("${AGENTS[agent]} did not list any models.") }
         for m in found { say(if m.efforts.is_empty() { m.id.clone() } else { "${m.id}  ${std.text.join(m.efforts, ", ")}" }) }
+        return 0u8
+    }
+    if verb == "import" {
+        if n > 3 { return problem(usage) }
+        let names: Vec<str> = []
+        if n > 1 { names.push(args[1].clone()) }
+        else { for entry in std.sys.Fs.list(old_spaces()) ?? [] { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } } }
+        if names.is_empty() { return problem("There are no spaces in ${old_spaces()}. Give the folder that has hub.db.") }
+        // The copy holds everything the original does, so it stays in the private folder and is always deleted.
+        let copy = std.test.TempDir.new_in(s.home, ".import-") ?? return problem("Cannot write to ${s.home}.")
+        defer copy.close_quiet()
+        for name in names {
+            let from = if name.starts_with("/") { name.clone() } else { "${old_spaces()}/$name" }
+            let to = "${copy.path()}/${std.path.file_name(from) ?? "space"}"
+            std.sys.Fs.make_dir_all(to) ?? return problem("Cannot write to ${s.home}.")
+            let wrong = copy_space(from, to)
+            if !wrong.is_empty() { return problem(wrong) }
+            let old = bsqlite.Database.open_rw_trusted("$to/hub.db") catch { e => return problem("Cannot read the copy of $from: ${bsqlite.error_text(e)}") }
+            defer bsqlite.Database.close(move old)
+            let found = old_projects(mut old) catch { e => return problem("$from is not a database this app can read: ${bsqlite.error_text(e)}") }
+            if n < 3 {
+                say(name)
+                for p in found { say("  ${p.1}") }
+                continue
+            }
+            let pick = 0u64
+            for p in found { if p.1.lower() == args[2].trim().lower() { pick = p.0 } }
+            if pick == 0 { return problem("There is no project ${args[2]} in $name. List them with: threadlane import $name") }
+            if !enter(mut s, cwd) {
+                add_project(mut db, cwd)?
+                let _ = sync(mut db, mut s)?
+                if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
+            }
+            let p = s.projects[s.project]
+            for line in bring(mut db, mut old, pick, p.id, memory_dir())? { say(line) }
+            say("Imported into ${p.directory}. The Rust app's data was only read.")
+        }
+        if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }
         return 0u8
     }
     if verb == "tasks" {

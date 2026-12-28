@@ -34,8 +34,8 @@ fn notes_text(s: State, project: u64) -> str {
 }
 
 /// Add a note. Returns false for one that is empty or already there.
-fn add_note(mut db: bsqlite.Database, project: u64, task: u64, text: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let line = short_label(text.trim().replace("\n", " "), NOTE_LIMIT)
+fn add_note(mut db: bsqlite.Database, project: u64, task: u64, text: str, limit: u64 = NOTE_LIMIT) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let line = short_label(text.trim().replace("\n", " "), limit)
     if line.is_empty() { return false }
     run_sql(mut db, "INSERT INTO notes(project, task, text) SELECT ?, ?, ? WHERE NOT EXISTS(SELECT 1 FROM notes WHERE project = ? AND text = ? AND removed = 0)",
         [num(project), num(task), txt(line), num(project), txt(line)])? == 1

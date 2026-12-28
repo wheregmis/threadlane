@@ -17,10 +17,8 @@ namespace threadlane
     @std.Json(omit_empty) bases: Vec<str> = []
 }
 
-const OPENCODE_READ: str = r#"{"agent":{"threadlane-runner":{"mode":"primary","permission":{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow"}}}}"#
-
 /// A ticket with a worktree may edit it. Every other run only reads.
-fn turn(t: Ticket, settings: str, cwd: str) -> std.sys.Command {
+fn turn(t: Ticket, settings: str, cwd: str, memory: str = "/nowhere") -> std.sys.Command {
     let edit = !t.tree.is_empty()
     let sandbox = if edit { "workspace-write" } else { "read-only" }
     let resume = !t.session.is_empty()
@@ -29,7 +27,7 @@ fn turn(t: Ticket, settings: str, cwd: str) -> std.sys.Command {
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
         1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
-        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit)}",
+        2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, memory)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
         _ => std.sys.argv_command(["agy", "--disable-slash-commands", "--output-format", "stream-json"])
     }
@@ -60,10 +58,12 @@ fn turn(t: Ticket, settings: str, cwd: str) -> std.sys.Command {
     move cmd
 }
 
-fn opencode_config(edit: bool) -> str {
-    if !edit { return OPENCODE_READ.clone() }
+fn opencode_config(edit: bool, memory: str) -> str {
+    // Notes from the Rust app are outside the project, see import.blood.
+    let outside = "\"external_directory\":{\"*\":\"deny\",${std.json.encode("$memory/*")}:\"allow\"}"
+    if !edit { return "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"deny\",\"read\":\"allow\",\"grep\":\"allow\",\"glob\":\"allow\",\"list\":\"allow\",$outside}}}}" }
     let shell = denied("\"", "*\":\"deny\"")
-    "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"allow\",\"external_directory\":\"deny\",\"bash\":{\"*\":\"allow\",$shell}}}}}"
+    "{\"agent\":{\"threadlane-runner\":{\"mode\":\"primary\",\"permission\":{\"*\":\"allow\",$outside,\"bash\":{\"*\":\"allow\",$shell}}}}}"
 }
 
 fn value(row: std.json.Cursor, key: str) -> str {
@@ -180,9 +180,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     }
     let settings = if t.agent == 1 && t.review {
         let exe = std.sys.Process.self_path() ?? return 2u8
-        hook_settings(exe, dir, if root.is_empty() { ".*" } else { "Bash" })
+        hook_settings(exe, dir, !root.is_empty(), memory_dir())
     } else { "" }
-    let cmd = turn(t, settings, place)
+    let cmd = turn(t, settings, place, memory_dir())
     if t.agent == 1 || t.agent == 2 { cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root }) }
     std.sys.in_dir(mut cmd, place)
     let reply = supervise(cmd, dir, t.agent, 7200000000000)
@@ -407,7 +407,7 @@ fn claim(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 test "only a ticket with a worktree can edit, and never pushes by itself" {
-    assert hook_settings("/t", "/j", "Bash").contains("Edit(./**)") && !hook_settings("/t", "/j", ".*").contains("Edit(")
+    assert hook_settings("/t", "/j", true).contains("Edit(./**)") && !hook_settings("/t", "/j", false).contains("Edit(")
     for a in 0..AGENTS.len() {
         let read = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go" }, "", "/code").args, " ")
         let edit = std.text.join(turn(Ticket { agent: a, node: "Local", prompt: "go", tree: "T-1-x" }, "", "/code").args, " ")

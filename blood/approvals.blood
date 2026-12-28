@@ -49,9 +49,10 @@ fn quoted(value: str) -> str {
     "'$safe'"
 }
 
-fn hook_settings(exe: str, dir: str, tools: str) -> str {
+fn hook_settings(exe: str, dir: str, edit: bool, memory: str = "/nowhere") -> str {
     let command = std.json.encode("${quoted(exe)} --claude-hook ${quoted(dir)}")
     // Without a terminal, acceptEdits alone refuses every edit. This allows them in the copy and nowhere else.
-    let edits = if tools == "Bash" { "\"permissions\":{\"allow\":[\"Edit(./**)\"]}," } else { "" }
-    "{$edits\"hooks\":{\"PreToolUse\":[{\"matcher\":\"$tools\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
+    // Notes from the Rust app are outside the copy, see import.blood.
+    let edits = if edit { "\"permissions\":{\"allow\":[\"Edit(./**)\",${std.json.encode("Read(/$memory/**)")}]}," } else { "" }
+    "{$edits\"hooks\":{\"PreToolUse\":[{\"matcher\":\"${if edit { "Bash" } else { ".*" }}\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":3660}]}]}}"
 }

@@ -402,6 +402,30 @@ keeps going when the window closes, and there is one per account.
 desktop, so a run started here also waits for approval. `threadlane stop T-1`
 ends a run.
 
+## Move over from the Rust app
+
+`threadlane import` lists the projects in `~/.config/threadlane/spaces`. In the
+folder where a project's work should happen, run
+`threadlane import SPACE PROJECT`. SPACE can also be an absolute path to a folder
+that has `hub.db`. The Rust app may be running: its files are only read, from a
+private copy that is deleted afterwards.
+
+It brings over:
+
+- The team, with each agent's instructions, model and first other CLI as backup.
+  Spaces in names become `-`.
+- Tasks that are not archived or cancelled. Finished ones keep their result, and
+  the others wait until you run them. A session or worktree does not come along.
+- Repeating routines, paused, because the Rust app may still run them. Read each
+  one before `threadlane routine resume R-1`: its text can name tools that only
+  the Rust app has, and its time now follows this computer's clock.
+- Project and space instructions, as your notes. Notes that agents kept become
+  files in `~/.threadlane-blood/memory`, which every agent on this computer may read.
+
+Monthly routines have no match here and are listed instead. Approval rules are
+left behind, so agents ask again. Running it again adds only what is missing.
+If you removed or changed an imported item, it comes back.
+
 ## Data and recovery
 
 Projects, tasks, runs, answers and machines are in a SQLite database,

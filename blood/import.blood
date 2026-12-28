@@ -1,0 +1,257 @@
+namespace threadlane
+
+// Brings a project over from the Rust app. That app may be running, so its files are only read:
+// everything below works on a private copy that is deleted afterwards.
+
+/// Where notes from the Rust app are kept. Agents may read this folder, see `opencode_config` and `hook_settings`.
+fn memory_dir() -> str needs { std.sys.Env } { "${base_dir()}/memory" }
+
+fn old_spaces() -> str needs { std.sys.Env } { "${std.os.env("HOME") ?? ""}/.config/threadlane/spaces" }
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat(path) ?? return 0
+    meta.len
+}
+
+/// Differs if the other app wrote in between.
+priv fn marks(from: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for name in ["hub.db", "hub.db-wal"] {
+        out.push("${stamp("$from/$name")}:${size_of("$from/$name")};")
+    }
+    move out
+}
+
+/// Copy the database into `to`. Returns what went wrong, or empty.
+fn copy_space(from: str, to: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(std.sys.Fs.exists("$from/hub.db") ?? false) { return "There is no Threadlane database in $from." }
+    for _ in 0..20u64 {
+        let before = marks(from)
+        let files: Vec<str> = ["$from/hub.db"]
+        if std.sys.Fs.exists("$from/hub.db-wal") ?? false { files.push("$from/hub.db-wal") }
+        // -c clones on a Mac, which takes no time or space.
+        let done = false
+        for flag in ["-fc", "-f"] {
+            if done { continue }
+            let cmd = std.sys.argv_command(["/bin/cp", flag.clone()])
+            for f in files { std.sys.arg(mut cmd, f) }
+            std.sys.arg(mut cmd, "$to/")
+            done = execute(cmd).status == "Done"
+        }
+        if !done { return "Cannot copy $from/hub.db." }
+        if marks(from) == before { return "" }
+        if files.len() == 2 { std.sys.Fs.remove("$to/hub.db-wal") ?? {} }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    "The other Threadlane is writing to $from all the time. Try again when it is less busy."
+}
+
+/// The schedule in this app's words, or empty when it has none for it.
+fn old_rule(json: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let hour = row.i64_or("hour", 0) ?? 0
+    let minute = row.i64_or("minute", 0) ?? 0
+    let time = "$hour:${if minute < 10 { "0" } else { "" }}$minute"
+    let rule = match value(row, "rule") {
+        "daily" => "daily $time"
+        "weekdays" => {
+            let days = row.field("days") ?? return ""
+            "${std.text.join(days.decode<Vec<str>>() ?? return "", ",")} $time"
+        }
+        "interval" => {
+            let every = row.i64_or("minutes", 0) ?? 0
+            if every % 60 == 0 { "every ${every / 60}h" } else { "every ${every}m" }
+        }
+        _ => ""
+    }
+    if read_rule(rule) is .None { "" } else { rule }
+}
+
+/// One note for each paragraph or list item. A heading alone tells an agent nothing.
+fn split_notes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = false
+    for raw in std.text.lines(text) {
+        let line = raw.trim()
+        let item = line.starts_with("- ") || line.starts_with("* ")
+        if line.is_empty() || line.starts_with("#") { open = false }
+        else if open && !item { out[out.len() - 1] = "${out[out.len() - 1]} $line" }
+        else {
+            out.push(if item { line[2..line.len()].trim() } else { line.clone() })
+            open = true
+        }
+    }
+    move out
+}
+
+/// What the task's agent reported, and the pull request it opened.
+priv fn old_result(json: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    let row = std.json.Cursor.new(bytes.view_of())
+    let text = value(row, "summary")
+    let url = value(row, "pull_request")
+    if text.is_empty() { text = json.clone() }
+    if url.is_empty() || text.contains(url) { text } else { "$text\n\n$url" }
+}
+
+/// The names of the projects in a copy.
+fn old_projects(mut old: bsqlite.Database) -> Vec<(u64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = old.query("SELECT id, name FROM projects WHERE archived_at IS NULL ORDER BY id")?
+    let out: Vec<(u64, str)> = []
+    for i in 0..rows.len() { out.push((num_at(rows, i, 0), text_at(rows, i, 1))) }
+    move out
+}
+
+/// Copy one project's work into project `to`. What is already there stays as it is, so this can run again.
+/// Returns what it did, a line for each kind.
+fn bring(mut db: bsqlite.Database, mut old: bsqlite.Database, from: u64, to: u64, memory: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let said: Vec<str> = []
+
+    let team = load_team(mut db)?
+    let rows = old.query("SELECT name, instructions, backends, models FROM agents WHERE deleted_at IS NULL ORDER BY id")?
+    let count = 0u64
+    let kept = 0u64
+    for i in 0..rows.len() {
+        let name = text_at(rows, i, 0).trim().replace(" ", "-")
+        if find_member(team, name) is .Some(_) { kept += 1; continue }
+        let clis: Vec<str> = []
+        for b in std.json.decode<Vec<str>>(text_at(rows, i, 2)) ?? [] { if agent_index(b) < AGENTS.len() { clis.push(b.clone()) } }
+        if clis.is_empty() { said.push("Skipped $name: it uses none of the agents this app knows."); continue }
+        let bytes = std.bytes.of_str(text_at(rows, i, 3))
+        let model = value(std.json.Cursor.new(bytes.view_of()), clis[0])
+        let wrong = save_member(mut db, team, Member { name: name.clone(), about: text_at(rows, i, 1), agent: full_name(clis[0]), model: if valid_model(model) { model.clone() } else { "" }, backup: if clis.len() > 1 { full_name(clis[1]) } else { "" } })?
+        if wrong.is_empty() { count += 1 } else { said.push("Skipped $name: $wrong") }
+    }
+    said.push("Team: $count added${if kept > 0 { ", $kept already here" } else { "" }}.")
+
+    team = load_team(mut db)?
+    let tasks = read_sql(mut old, "SELECT t.id, t.title, t.goal, t.status, t.result, a.name FROM tasks t LEFT JOIN agents a ON a.id = t.agent_id WHERE t.project_id = ? AND t.archived_at IS NULL AND t.status <> 'cancelled' ORDER BY t.id", [num(from)])?
+    let left = num_at(read_sql(mut old, "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND (archived_at IS NOT NULL OR status = 'cancelled')", [num(from)])?, 0, 0)
+    let links = old.query("SELECT task_id, depends_on FROM task_dependencies")?
+    count = 0
+    kept = 0
+    db.transaction_immediate { mut tx =>
+        let ids: Vec<(u64, u64)> = []
+        let fresh: Vec<(u64, u64)> = []
+        for i in 0..tasks.len() {
+            let title = text_at(tasks, i, 1).trim()
+            let goal = text_at(tasks, i, 2).trim()
+            let text = if goal.is_empty() || goal == title { title.clone() } else { "$title\n\n$goal" }
+            let found = read_sql(mut tx, "SELECT id FROM tasks WHERE project = ? AND title = ?", [num(to), txt(text)])?
+            if found.len() > 0 {
+                ids.push((num_at(tasks, i, 0), num_at(found, 0, 0)))
+                kept += 1
+                continue
+            }
+            let id = add_task(mut tx, to, text, TASK, [])?
+            ids.push((num_at(tasks, i, 0), id))
+            fresh.push((num_at(tasks, i, 0), id))
+            count += 1
+            let status = text_at(tasks, i, 3)
+            if status != "done" && status != "failed" { continue }
+            let who = cast(team, text_at(tasks, i, 5).trim().replace(" ", "-"), "") ?? Run { task: 0, agent: "Claude", status: "" }
+            // There is no session or worktree to continue, only the result.
+            let _ = run_sql(mut tx, "INSERT INTO runs(task, agent, role, model, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT ?, ?, ?, ?, ?, 'Local', '', '', '', '', '', 0, ?, '', '', '', 0, $RUN_REV",
+                [num(id), txt(who.agent), txt(who.role), txt(who.model), txt(if status == "done" { "Done" } else { "Failed" }), txt(old_result(text_at(tasks, i, 4)))])?
+        }
+        for pair in fresh {
+            let after: Vec<u64> = []
+            for i in 0..links.len() {
+                if num_at(links, i, 0) != pair.0 { continue }
+                for known in ids { if known.0 == num_at(links, i, 1) { after.push(known.1) } }
+            }
+            if !after.is_empty() { set_after(mut tx, pair.1, after)? }
+        }
+    }?
+    said.push("Tasks: $count added${if kept > 0 { ", $kept already here" } else { "" }}${if left > 0 { ", $left archived or cancelled ones left out" } else { "" }}.")
+
+    let timers = read_sql(mut old, "SELECT t.instruction, t.recurrence, a.name FROM timers t LEFT JOIN agents a ON a.id = t.agent_id WHERE t.project_id = ? AND t.category = 'schedule' AND t.status IN ('active', 'paused') ORDER BY t.id", [num(from)])?
+    for i in 0..timers.len() {
+        let text = text_at(timers, i, 0).trim()
+        let when = text_at(timers, i, 1)
+        let rule = old_rule(when)
+        if rule.is_empty() { said.push("Routine left out, because this app has no such schedule: $when  ${headline(text, 80)}"); continue }
+        if read_sql(mut db, "SELECT r.id FROM routines r JOIN tasks t ON t.id = r.task WHERE r.project = ? AND t.title = ?", [num(to), txt(text)])?.len() > 0 { continue }
+        let name = text_at(timers, i, 2).trim().replace(" ", "-")
+        let who = cast(team, if name.is_empty() { "Lead" } else { name }, "") ?? Run { task: 0, agent: "Claude", status: "" }
+        let r = Routine { project: to, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: who.model.clone(), node: "Local" }
+        let wrong = add_routine(mut db, r, text)?
+        if !wrong.is_empty() { said.push("Routine left out: $wrong  ${headline(text, 80)}"); continue }
+        // The Rust app may still run it, and doing it twice would be worse than not at all.
+        let _ = db.exec("UPDATE routines SET paused = 1 WHERE id = (SELECT MAX(id) FROM routines)")?
+        let bytes = std.bytes.of_str(when)
+        let zone = value(std.json.Cursor.new(bytes.view_of()), "zone")
+        said.push("Routine added, paused: $rule${if rule.starts_with("every") { "" } else { " (it was $zone time, now this computer's)" }}  ${headline(text, 80)}")
+    }
+
+    let files = read_sql(mut old, "SELECT path, content FROM memory_files WHERE deleted = 0 AND (path LIKE ? OR path LIKE 'space/%') ORDER BY path", [txt("projects/$from/%")])?
+    let dir = "$memory/$to"
+    let start = "projects/$from/"
+    count = 0
+    kept = 0
+    let shared = false
+    for i in 0..files.len() {
+        let path = text_at(files, i, 0)
+        let short = if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+        if short == "instructions.md" || short == "space/instructions.md" {
+            for note in split_notes(text_at(files, i, 1)) { if add_note(mut db, to, 0, note, 4000)? { count += 1 } }
+            continue
+        }
+        if short.contains("..") || short.starts_with("/") { continue }
+        let file = "$dir/$short"
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir) ?? {}
+        if !save_projects(file, text_at(files, i, 1)) { said.push("Cannot write $file."); continue }
+        kept += 1
+        if short == "space/notes/INDEX.md" { shared = true }
+    }
+    if kept > 0 {
+        let also = if shared { " and $dir/space/notes/INDEX.md" } else { "" }
+        let _ = add_note(mut db, to, 0, "Agents kept notes about this project in $dir. Before work that may depend on its history or on my preferences, read $dir/notes/INDEX.md$also, then only the notes that matter.", 4000)?
+    }
+    said.push("Notes: $count instructions added, $kept files copied.")
+    move said
+}
+
+test "a project comes over from the Rust app once, with nothing started" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let old = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        for sql in [
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT, archived_at INTEGER)",
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY, name TEXT, instructions TEXT, backends TEXT, models TEXT, deleted_at INTEGER)",
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, title TEXT, goal TEXT, status TEXT, result TEXT, archived_at INTEGER)",
+            "CREATE TABLE task_dependencies(task_id INTEGER, depends_on INTEGER)",
+            "CREATE TABLE timers(id INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, category TEXT, recurrence TEXT, instruction TEXT, status TEXT)",
+            "CREATE TABLE memory_files(path TEXT PRIMARY KEY, content TEXT, deleted INTEGER)",
+            "INSERT INTO projects VALUES(1, 'General', NULL), (2, 'shop', NULL), (3, 'gone', 5)",
+            "INSERT INTO agents VALUES(1, 'Lead', 'Plan.', '[\"claude\"]', '{\"claude\":\"opus#medium\"}', NULL), (2, 'Fullstack Developer', 'Build.', '[\"codex\",\"claude\"]', '{\"claude\":\"sonnet\"}', NULL), (3, 'Old', '', '[\"claude\"]', '{}', 9), (4, 'Odd', '', '[\"other\"]', '{}', NULL)",
+            "INSERT INTO tasks VALUES(7, 2, 2, 'Add cart', 'With a total', 'done', '{\"summary\":\"Built it\",\"pull_request\":\"https://x/pull/1\"}', NULL), (8, 2, 2, 'Test cart', 'Test cart', 'queued', NULL, NULL), (9, 2, 2, 'Old one', '', 'done', '{}', 4), (10, 2, 2, 'Dropped', '', 'cancelled', NULL, NULL), (11, 1, 1, 'Elsewhere', '', 'queued', NULL, NULL)",
+            "INSERT INTO task_dependencies VALUES(8, 7), (8, 9)",
+            "INSERT INTO timers VALUES(1, 2, NULL, 'schedule', '{\"rule\":\"weekdays\",\"days\":[\"mon\",\"fri\"],\"hour\":9,\"minute\":5,\"zone\":\"UTC\"}', 'Check orders', 'active'), (2, 2, 2, 'schedule', '{\"rule\":\"monthly\",\"day\":1,\"hour\":10,\"minute\":0,\"zone\":\"UTC\"}', 'Bill', 'active'), (3, 2, NULL, 'dreaming', '{\"rule\":\"interval\",\"minutes\":360}', 'Dream', 'active')",
+            "INSERT INTO memory_files VALUES('projects/2/instructions.md', '# Rules\n- Use tabs\n  always\n- Ask first\n\nShip small.', 0), ('projects/2/notes/INDEX.md', 'index', 0), ('projects/2/../../evil', 'x', 0), ('projects/2/notes/gone.md', 'x', 1), ('projects/1/notes/INDEX.md', 'other', 0)",
+        ] { let _ = old.exec(sql)? }
+        assert old_projects(mut old)? == [(1u64, "General"), (2u64, "shop")]
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/shop")?
+        let said = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
+        assert said.contains("Team: 2 added.") && said.contains("Skipped Odd") && said.contains("Tasks: 2 added, 2 archived or cancelled ones left out.")
+        assert said.contains("no such schedule") && said.contains("paused: mon,fri 9:05 (it was UTC time")
+        let again = std.text.join(bring(mut db, mut old, 2, 1, "/board/memory")?, "\n")
+        assert again.contains("Team: 0 added, 2 already here.") && again.contains("Tasks: 0 added, 2 already here") && again.contains("Notes: 0 instructions")
+        let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        assert p.tasks == ["Add cart\n\nWith a total", "Test cart", "Check orders"] && p.after[1] == [p.ids[0]]
+        assert p.runs.len() == 1 && p.runs[0].status == "Done" && p.runs[0].output == "Built it\n\nhttps://x/pull/1" && p.runs[0].role == "Fullstack-Developer" && s.live.is_empty()
+        assert s.routines.len() == 1 && s.routines[0].paused && s.routines[0].role == "Lead" && s.routines[0].model == "opus#medium"
+        let member = find_member(s.team, "Fullstack-Developer") ?? fail bsqlite.Error.Corrupt
+        assert member.agent == "Codex" && member.backup == "Claude" && member.model.is_empty()
+        assert s.notes.len() == 4 && s.notes[0].text == "Use tabs always" && s.notes[2].text == "Ship small." && s.notes[3].text.contains("/board/memory/1/notes/INDEX.md")
+        assert (std.sys.Fs.read_text("/board/memory/1/notes/INDEX.md") ?? "") == "index" && !(std.sys.Fs.exists("/board/memory/1/notes/gone.md") ?? true) && !(std.sys.Fs.exists("/evil") ?? true)
+        assert old_rule("{\"rule\":\"interval\",\"minutes\":2880}") == "every 48h" && old_rule("{\"rule\":\"interval\",\"minutes\":5}").is_empty()
+    }
+}
