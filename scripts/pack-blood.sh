@@ -27,7 +27,8 @@ else
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   install -m 755 "$1" "$tmp/threadlane-blood"
+  install -m 644 "$(dirname "$0")/../blood/icon.png" "$tmp/threadlane-blood.png"
   machine=$(uname -m)
   [ "$machine" != aarch64 ] || machine=arm64
-  tar -czf "$out/Threadlane-Blood-$version-linux-$machine.tar.gz" -C "$tmp" threadlane-blood
+  tar -czf "$out/Threadlane-Blood-$version-linux-$machine.tar.gz" -C "$tmp" threadlane-blood threadlane-blood.png
 fi

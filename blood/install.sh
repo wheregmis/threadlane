@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs or updates the Blood version of Threadlane: the app on a Mac with Apple silicon, or the worker and
-# terminal commands on Linux. It sits beside the Rust app and touches none of its files.
+# Installs or updates the Blood version of Threadlane: the app on a Mac with Apple silicon, or one
+# program with a launcher on Linux. It sits beside the Rust app and touches none of its files.
 # Env: THREADLANE_BIN_DIR (default ~/.local/bin), THREADLANE_APP_DIR (default ~/Applications, macOS only).
 set -eu
 
@@ -38,13 +38,28 @@ if [ "$key" = macos_arm64 ]; then got=$(shasum -a 256 "$tmp/package"); else got=
 [ "${got%% *}" = "$want" ] || die "the download does not match the release"
 
 if [ "$key" != macos_arm64 ]; then
-  tar -xzf "$tmp/package" -C "$tmp" threadlane-blood || die "the download is damaged"
+  tar -xzf "$tmp/package" -C "$tmp" threadlane-blood threadlane-blood.png || die "the download is damaged"
   if ! "$tmp/threadlane-blood" --version >/dev/null 2>"$tmp/error"; then
     cat "$tmp/error" >&2
     die "this system lacks something the program needs. It needs glibc 2.38 or later, and on Debian or Ubuntu these packages: libwayland-client0 libxkbcommon0 libxcb1 libharfbuzz0b libfontconfig1 libfreetype6"
   fi
   mv "$tmp/threadlane-blood" "$bin/threadlane-blood"
-  echo "Installed $bin/threadlane-blood"
+  # Path=/ makes the window open the project added last. Its window class is its title in lower case.
+  share="${XDG_DATA_HOME:-$HOME/.local/share}"
+  mkdir -p "$share/applications" "$share/icons/hicolor/256x256/apps"
+  mv "$tmp/threadlane-blood.png" "$share/icons/hicolor/256x256/apps/"
+  cat > "$share/applications/threadlane-blood.desktop" <<LAUNCHER
+[Desktop Entry]
+Type=Application
+Name=Threadlane Blood
+Comment=Give coding agents tasks and review their work
+Exec="$bin/threadlane-blood"
+Path=/
+Icon=threadlane-blood
+Categories=Development;
+StartupWMClass=threadlane
+LAUNCHER
+  echo "Installed $bin/threadlane-blood, and Threadlane Blood in the application menu"
   [ -x /usr/bin/bwrap ] || echo "Claude and OpenCode also need the package bubblewrap here, which keeps them to their copy of a project."
   exit 0
 fi

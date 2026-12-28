@@ -57,8 +57,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 fn sidebar(s: State, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(rgb(SIDE)), pad: ui.Insets.all(10.0) })
     v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
-        // The window buttons sit over this corner.
-        v.spacer("traffic", .Fixed(1.0), .Fixed(24.0))
+        // The window buttons sit over this corner on a Mac.
+        v.spacer("traffic", .Fixed(1.0), .Fixed(if std.os.macos() { 24.0 } else { 2.0 }))
         v.row("brand", ui.Box { align: .Center, gap: 9.0, h: .Fixed(32.0), pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
             mark(mut v)
             let name = face(mut v, 16.0, ui.FACE_BOLD, INK)
@@ -136,7 +136,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
         v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
             for i in [2u64, 1, 5, 8, 3, 7] {
                 let here = s.page == i
-                press(mut v, PAGES[i], PAGES[i], if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style {}, .Go(i)) { mut v =>
+                press(mut v, PAGES[i], PAGES[i], if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style { bg: .Some(ui.Color.clear()) }, .Go(i)) { mut v =>
                     v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED })
                         v.text("label", PAGES[i], ink)

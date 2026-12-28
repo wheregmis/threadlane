@@ -52,7 +52,8 @@ fn press(mut v: ui.View<Msg>, key: str, label: str, flags: u8, box: ui.Box, st: 
 }
 
 fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: u32) {
-    v.system_symbol(key, symbol, size + 4.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(color) })
+    if std.os.macos() || drawing(symbol).is_empty() { v.system_symbol(key, symbol, size + 4.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(color) }) }
+    else { draw_symbol(mut v, key, symbol, size + 3.0, color) }
     v.decorative()
 }
 

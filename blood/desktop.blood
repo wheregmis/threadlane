@@ -323,20 +323,32 @@ test "the PATH is read after whatever a shell prints first" {
     assert shell_path("no such shell").is_empty()
 }
 
+/// The UI library has no folder dialog on Linux.
+priv fn linux_folder() -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.argv_command(["zenity", "--file-selection", "--directory", "--title=Choose a project folder"])
+    cmd.stdout = .Capture
+    let answer = execute(cmd)
+    if answer.status == "Launch failed" { std.sys.Stdio.eprintln("Install zenity to choose a folder, or run threadlane-blood in your project's folder.") }
+    if answer.status != "Done" || !answer.output.starts_with("/") { return .None }
+    .Some([answer.output.trim()])
+}
+
 fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
     let s = State { desktop: true }
     let cwd = workspace()
+    // Read before an update replaces the file, because Linux then no longer knows its name.
+    let installed = installed_as()
     let db = open_board(cwd, mut s) catch { e => {
         std.sys.Stdio.eprintln("Cannot open the Threadlane database: ${bsqlite.error_text(e)}")
         return 2u8
     } }
     defer bsqlite.Database.close(move db)
-    // The Finder starts apps in the root folder, which is nobody's project.
+    // The Finder and install.sh's Linux launcher start the app in the root folder, which is nobody's project.
     if cwd == "/" {
         adopt_path()
         if !s.projects.is_empty() { cwd = s.projects[s.projects.len() - 1].directory.clone() }
         else {
-            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None
+            let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
             let .Some(paths) = picked else { return 0u8 }
             if paths.is_empty() { return 0u8 }
             cwd = std.path.normalize(paths[0])
@@ -386,7 +398,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 }
                 if state.upgrade.installed {
                     // A shell outlives this window and opens the new version once it has closed.
-                    let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; exec /usr/bin/open \"$$0\"", own_bundle()]))
+                    let again = if std.os.macos() { "exec /usr/bin/open \"$$0\"" } else { "cd / && exec \"$$0\"" }
+                    let _ = detached(std.sys.argv_command(["/bin/sh", "-c", "sleep 1; $again", installed.clone()]))
                     cmds.quit()
                 }
                 state.scanning = true
