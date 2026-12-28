@@ -12,7 +12,6 @@
 ### Bug Fixes
 
 * **hub:** recheck repository choices when accepting lead proposals ([7f0f6f2](https://github.com/wheregmis/threadlane/commit/7f0f6f21b0dd2d6cb08ec1e270924cf857e86950))
-* **hub:** require leads to choose repositories before creating tasks ([bd189ca](https://github.com/wheregmis/threadlane/commit/bd189ca694649cdde4d1025570303fe09af03a9f))
 * **hub:** require leads to choose repositories before creating tasks ([9c31105](https://github.com/wheregmis/threadlane/commit/9c311056a5c0e9c3414dc656f0a0282e0bdaffa1))
 
 
