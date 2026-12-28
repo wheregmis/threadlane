@@ -50,6 +50,13 @@ priv fn shot_as(s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.F
         scene.invalidate()
         kind = scene.step_host_with(s, mut sh, draw)
     }
+    // As the window does, Chat opens at its newest message.
+    if s.view.page == .Chat && !s.view.back {
+        let end = s.clone()
+        show_latest(mut end)
+        keep_latest(mut end, mut scene)
+        for _ in 0..2u64 { kind = scene.step_host_with(end, mut sh, draw) }
+    }
     let _ = sh.present_offscreen(mut scene, kind, true)
     let size = sh.pixel_size()
     let px = Vec.filled<u8>(size.byte_len(), 0)
@@ -441,3 +448,52 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
 }
 
 priv fn sample_open(n: u64, move title: str, move author: str) -> OpenPull { OpenPull { number: n, title, url: "https://github.com/acme/web/pull/$n", author, head: "4f1c2aa9", base: "main", checks: "checks passed" } }
+
+/// A conversation with a hand-off in it, a question, and a message that nobody has read yet.
+priv fn talked() -> State {
+    let s = sample()
+    s.projects[0].draft = ""
+    s.projects[0].tasks.push(Task { id: 8, text: "Cap the wait between attempts at 5 minutes", goal: 7 })
+    s.projects[0].tasks.push(Task { id: 9, text: "Show the number of attempts left on the job page", goal: 7 })
+    s.projects[0].runs = [
+        Run { id: 40, at: 1000000 - 95000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "How does the job queue retry?", output: "Each job gets three attempts. The wait doubles after every failure, starting at 10 seconds.\n\nAfter the third failure the job moves to the `dead` table, and nothing tells the person who queued it.", session: "c" }
+        Run { id: 41, at: 1000000 - 94000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Is there a limit to the wait?", output: "No. It keeps doubling, but with three attempts it never gets past 40 seconds.", session: "c" }
+        Run { id: 42, at: 1000000 - 4000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "I want five attempts, a wait of at most 5 minutes, and the page should show what is left. Can you get that done?", output: "Yes. That is two pieces of work, so I handed them off. The page waits for the new limit.", session: "c", plan: std.json.encode(Plan { made: [8, 9] }) }
+        Run { id: 43, since: 1000000 - 260, at: 1000000 - 200, task: 7, agent: "Codex", node: "Local", status: DONE, prompt: "Cap the wait", tree: "x" }
+        Run { id: 44, since: 1000000 - 100, task: 8, agent: "Claude", node: "Local", status: RUNNING, prompt: "Show the attempts", tree: "y", live: true }
+    ]
+    s.live = [Live { project: 0, index: 4, dir: "unused" }]
+    move s
+}
+
+test "gallery renders Chat to THREADLANE_GALLERY" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let cmds = ui.Cmds.new<Msg>()
+        let s = talked()
+        navigate(mut s, .Chat)
+        shot(mut s, dir, "chat-handed", 1240.0, 760.0)
+        shot(mut s, dir, "chat-handed-small", 860.0, 560.0)
+        on(mut s, .Menu(TALK_TO, 0), mut cmds)
+        shot(mut s, dir, "chat-to", 1240.0, 760.0)
+        on(mut s, .MenuShut, mut cmds)
+        // A message that waits for a yes, then the answer being written.
+        s.projects[0].runs.push(Run { id: 45, task: 6, agent: "Codex", node: "Local", status: WAITING, live: true, session: "c", prompt: "And who hears about a job that failed for good?" })
+        s.live.push(Live { project: 0, index: 5, dir: "unused", request: "/x", question: "Start Codex on Local in /Users/you/code/web?\nAnd who hears about a job that failed for good?" })
+        shot(mut s, dir, "chat-yes", 1240.0, 760.0)
+        shot(mut s, dir, "chat-yes-small", 860.0, 560.0)
+        s.live[1].request = ""
+        s.projects[0].runs[5].status = RUNNING
+        s.projects[0].runs[5].since = 1000000 - 12
+        s.projects[0].runs[5].job = "j"
+        s.projects[0].runs[5].output = "Nobody does today. I am checking whether the mailer can be reused."
+        shot(mut s, dir, "chat-writes", 1240.0, 760.0)
+        s.view.back = true
+        shot(mut s, dir, "chat-back", 1240.0, 760.0)
+        s.projects[0].runs = []
+        s.live = []
+        s.view.back = false
+        shot(mut s, dir, "chat-empty", 1240.0, 760.0)
+        shot(mut s, dir, "chat-empty-small", 860.0, 560.0)
+    }
+}

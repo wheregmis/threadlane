@@ -62,13 +62,13 @@ priv fn ask_alert(p: Project, r: Run, job: Live) -> Alert {
     let first = std.text.lines(question).get(0) ?? ""
     let choices = choices(r)
     let print = std.hash.wyhash(std.bytes.of_str(job.question).view_of(), 0)
-    let a = Alert { id: "run-${r.id}-$print-${job.request}", title: "${project_name(p)} ${tag(p, r.task)}: ${run_name(r)} asks", body: "" }
+    let a = Alert { id: "run-${r.id}-$print-${job.request}", title: "${project_name(p)} ${called(p, r.task)}: ${run_name(r)} asks", body: "" }
     let rest = if first.len() < question.len() { question[first.len() + 1..question.len()].clone() } else { "" }
     if height(first) == 1 {
         a.line = first.clone()
-        a.body = if rest.is_empty() { headline(p.tasks[r.task].text, 60) } else { short_label(rest, 300) }
+        a.body = if rest.is_empty() { headline(topic(p, r.task), 60) } else { short_label(rest, 300) }
     } else {
-        a.line = headline(p.tasks[r.task].text, 60)
+        a.line = headline(topic(p, r.task), 60)
         a.body = short_label(question, 300)
         rest = question.clone()
     }
@@ -84,7 +84,7 @@ priv fn ask_alert(p: Project, r: Run, job: Live) -> Alert {
     move a
 }
 
-priv fn task_name(p: Project, k: u64) -> str { "${tag(p, k)} ${headline(p.tasks[k].text, 60)}" }
+priv fn task_name(p: Project, k: u64) -> str { "${called(p, k)} ${headline(topic(p, k), 60)}" }
 
 /// Everything that needs the person since the last call, and the announcements that no longer apply.
 fn announce(mut s: State, now: i64) -> (Vec<Alert>, Vec<str>) {
