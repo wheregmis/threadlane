@@ -152,7 +152,7 @@ fn judge_card(s: State, mut v: ui.View<Msg>) {
         // Under the words, because five choices leave them no room in a small window.
         v.row("agents", ui.Box { gap: 2.0, align: .Center, pad: ui.Insets { left: 2.0, bottom: 8.0 } }) { mut v =>
             pill(mut v, "Off", judge_of(s).is_none(), .Option(JUDGE, ""))
-            for name in AGENTS { pill(mut v, name, option_of(s, JUDGE) == name, .Option(JUDGE, name.clone())) }
+            for name in AGENTS { pill(mut v, name, option_of(s, JUDGE) == name, .Option(JUDGE, name.clone()), name) }
         }
         if judge_of(s).is_none() && judged(s).is_empty() { return }
         rule(mut v, "line")
