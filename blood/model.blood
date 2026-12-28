@@ -96,6 +96,11 @@ fn select_project(mut s: State, index: u64) {
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let i = s.project
+    // VoiceOver presses a button without a click, so any other action closes the list too.
+    match msg {
+        .Tick | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut => {}
+        _ => s.menu = Menu {}
+    }
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value

@@ -227,6 +227,12 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
             } else { press_on(mut s, mut scene, mut sh, .Key { key: .Escape }) }
             assert s.menu.kind == 0 && s.page == 6
         }
+        press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Tick, mut cmds)
+        assert s.menu.kind == MODEL
+        on(mut s, .Agent(1), mut cmds)
+        assert s.menu.kind == 0
     }
 }
 
