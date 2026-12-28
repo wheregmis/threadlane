@@ -65,9 +65,9 @@ test "a saved message is written as it is typed, and only at the start of a text
     assert seek_mention(CHAT_BOX, "see ", "see /").box == 0
     s.projects[0].draft = "/sh"
     s.view.mention = seek_mention(CHAT_BOX, "/s", "/sh")
-    assert mention_values(s) == ["/ship"]
+    assert named(s).len() == 1 && named(s)[0].value == "/ship"
     pick_mention(mut s, "/ship")
     assert s.projects[0].draft == "Run all tests" && s.view.mention.box == 0
     s.view.mention = seek_mention(CHAT_BOX, "/U", "/Us")
-    assert mention_values(s).is_empty()
+    assert named(s).is_empty()
 }

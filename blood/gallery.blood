@@ -311,6 +311,21 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let spent = g.clone()
         for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
         spent.view.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
+        let opens = sample()
+        opens.opens = [OpenRepo { project: 1, dir: "/web", repo: "acme/web", ways: ["squash", "merge", "rebase"], rows: [
+            OpenPull { review: "APPROVED", ..sample_open(41, "Add a CSV export to the audit log page", "ana") }
+            sample_open(44, "Rotate the signing keys", "bo")
+            OpenPull { checks: "2 of 9 checks failed", failed: 2, ..sample_open(39, "Upgrade the date picker", "ana") }
+            OpenPull { review: "CHANGES_REQUESTED", conflict: true, ..sample_open(36, "Move sessions to Redis", "cleo") }
+            OpenPull { checks: "4 of 9 checks running", busy: 4, ..sample_open(45, "Write tests for the export endpoint", "ana") }
+            OpenPull { draft: true, ..sample_open(46, "Try a smaller session cookie", "bo") }
+        ] }, OpenRepo { project: 2, dir: "/api", repo: "acme/api", problem: "Could not resolve to a Repository" }]
+        navigate(mut opens, .Pulls)
+        shot(mut opens, dir, "pulls", 1240.0, 900.0)
+        ask_merge(mut opens, "https://github.com/acme/web/pull/41", "")
+        opens.opens[0].rows[1].doing = "Merged"
+        opens.opens[0].rows[2].trouble = "GitHub did not merge it: Required status check \"test\" is failing."
+        shot(mut opens, dir, "pulls-ask-small", 860.0, 560.0)
         navigate(mut spent, .Usage)
         spent.view.figures = [Figure { name: "Runs that ended", value: "42: 36 done, 4 failed, 2 stopped or declined" }, Figure { name: "An agent worked for", value: "6 min, at most 1 h 12 min" }, Figure { name: "Your answer took", value: "3 min, at most 9 h 20 min" }]
         shot(mut spent, dir, "usage", 1240.0, 760.0)
@@ -417,3 +432,5 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "folder", 1240.0, 760.0)
     }
 }
+
+priv fn sample_open(n: u64, move title: str, move author: str) -> OpenPull { OpenPull { number: n, title, url: "https://github.com/acme/web/pull/$n", author, head: "4f1c2aa9", base: "main", checks: "checks passed" } }

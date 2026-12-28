@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 24
+const SCHEMA_VERSION: u64 = 25
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -56,6 +56,8 @@ const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INT
     "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
 const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAULT '[]'"
 const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEFAULT 0"
+// Each repository's open pull requests, as JSON, because they are only shown and always read again as a whole.
+const SCHEMA_25: str = "CREATE TABLE open_pulls(project INTEGER NOT NULL, dir TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project, dir))"
 const SCHEMA_24: str = "ALTER TABLE runs ADD COLUMN todo TEXT NOT NULL DEFAULT ''"
 // Every added or changed task and run gets the next number, so that `sync` finds what is new. The database counts
 // them itself. A row that a linked computer sent keeps the number it came with.
@@ -121,6 +123,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 22 { let _ = tx.exec(SCHEMA_22)? }
         if found < 23 { for sql in SCHEMA_23 { let _ = tx.exec(sql)? } }
         if found < 24 { let _ = tx.exec(SCHEMA_24)? }
+        if found < 25 { let _ = tx.exec(SCHEMA_25)? }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -352,6 +355,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
     if load_pulls(mut db, mut s)? { changed = true }
+    if load_opens(mut db, mut s)? { changed = true }
     if load_choices(mut db, mut s)? { changed = true }
     changed
 }

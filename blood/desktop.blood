@@ -164,6 +164,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         }
         .Go(page) => {
             if page == .Machines { sweep_later("look") }
+            if page == .Pulls { let _ = own_process("--opens", "") }
             if page == .Approvals { s.view.decided = decisions(mut db, s.projects[i].id)? }
             if page == .Usage {
                 show_usage(mut s)
@@ -181,6 +182,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             }
         }
         .ReadAll => read_all(mut s)
+        .Merge => start_merge(mut db, mut s)?
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }

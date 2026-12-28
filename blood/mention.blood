@@ -9,7 +9,7 @@ const REPLY_BOX: u8 = 3
 const MENTION_ROWS: u64 = 6
 
 /// What a row puts in: a task's tag, "@" and the agent to pick, or "/" and the saved message.
-priv struct Named { value: str, label: str, detail: str }
+struct Named { value: str, label: str, detail: str }
 
 /// Finds the mention a change of text leaves open. What was typed ends where the old and new text agree again.
 fn seek_mention(box: u8, old: str, now: str) -> Mention {
@@ -30,7 +30,7 @@ fn seek_mention(box: u8, old: str, now: str) -> Mention {
 }
 
 /// The tasks and agents that fit the word, newest tasks first. A reply goes to its own agent, so it offers only tasks.
-priv fn named(s: State) -> Vec<Named> {
+fn named(s: State) -> Vec<Named> {
     let p = s.projects[s.project]
     let word = s.view.mention.word
     let tasks: Vec<Named> = []
@@ -55,12 +55,6 @@ priv fn named(s: State) -> Vec<Named> {
     let out: Vec<Named> = []
     for t in tasks { if out.len() < more { out.push(Named { value: t.value.clone(), label: t.label.clone(), detail: t.detail.clone() }) } }
     for a in agents { if out.len() < MENTION_ROWS { out.push(Named { value: a.value.clone(), label: a.label.clone(), detail: a.detail.clone() }) } }
-    move out
-}
-
-fn mention_values(s: State) -> Vec<str> {
-    let out: Vec<str> = []
-    for x in named(s) { out.push(x.value.clone()) }
     move out
 }
 
