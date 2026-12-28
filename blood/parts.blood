@@ -1,6 +1,6 @@
 namespace threadlane
 
-// One neutral palette with Blood's crimson for the brand, what is selected and making a task.
+// One neutral palette with Blood's crimson for the brand, counts, what is selected and making a task.
 // Other colour is kept for state: blue runs, amber needs you, green is done, red failed.
 const BG: u32 = 0x0b0b0d
 const SIDE: u32 = 0x111114
@@ -107,8 +107,8 @@ priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, 
 }
 
 fn badge(mut v: ui.View<Msg>, count: u64) {
-    let st = v.style(ui.Style { bg: .Some(rgb(AMBER)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
-    let ink = face(mut v, 11.0, ui.FACE_BOLD, BG)
+    let st = v.style(ui.Style { bg: .Some(rgb(BLOOD)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
+    let ink = face(mut v, 11.0, ui.FACE_BOLD, INK)
     v.row("badge", ui.Box { w: .Hug, style: st }) { mut v => v.text("n", "$count", ink) }
 }
 
