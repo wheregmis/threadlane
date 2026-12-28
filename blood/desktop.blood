@@ -701,6 +701,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     // A press on a notification, and whether the window already went to its space for it.
     let press = read_press(pressed)
     let went = false
+    let paste = false
     while r.next(mut s,
         |state, mut sh| {
             sh.window_with(ui.app.MAIN, "Threadlane", ui.app.WindowSpec { theme: if state.light { .Light } else { .Dark }, ..ui.app.WindowSpec.standard(1240.0, 760.0) })
@@ -758,6 +759,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 state.view.notice = ""
                 for file in pick_pictures() { if state.view.notice.is_empty() { state.view.notice = add_picture(mut state, file, std.path.file_name(file) ?? file) } }
             }
+            if msg is .ChatPaste { paste = true; return }
             if msg is .PastePic { state.view.notice = ""; paste_picture(mut state) }
             if msg is .LinkSpace { state.view.notice = begin_link(mut state) }
             if msg is .Tick && !state.linking.is_empty() { end_link(mut state) }
@@ -842,6 +844,19 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 cmds.after(std.time.seconds(2), .Scan)
             }
         }) {
+        // Runner owns the window while dispatching keys. Read the original
+        // clipboard here, before the single-line field can flatten it.
+        if paste {
+            paste = false
+            if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
+                let text = slot.sh.clipboard_read() ?? ""
+                r.restore_slot(ix, move slot)
+                s.view.notice = ""
+                if text.is_empty() { paste_picture(mut s) }
+                else { insert_chat(mut s, text, mut ui.Cmds.new<Msg>()) }
+                r.wake_now()
+            }
+        }
         follow_talk(mut s, mut r)
     }
     0u8
@@ -879,8 +894,11 @@ test "the window queues work, keeps one chat session and orders tasks" {
         assert s.projects[0].runs[1].publish && s.projects[0].runs[1].live
         // Chat: the second message waits for the first answer, then resumes that session.
         on(mut s, .Go(.Chat), mut cmds)
-        on(mut s, .Edit("Explain this checkout"), mut cmds)
+        on(mut s, .Edit("Explain"), mut cmds)
+        on(mut s, .ChatBreak, mut cmds)
+        insert_chat(mut s, "this checkout", mut cmds)
         act(mut db, mut s, .Submit)?
+        assert s.projects[0].runs[2].prompt == "Explain\nthis checkout"
         assert s.projects[0].tasks[2].kind == CHAT && s.projects[0].draft.is_empty() && s.projects[0].runs[2].tree.is_empty()
         // Send is the yes for an agent that only reads, unless a team member always asks.
         assert s.projects[0].mode == 0 && s.projects[0].runs[2].approved && s.projects[0].runs[2].waiting == SOON
