@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -50,6 +50,10 @@ struct State {
     catalog: Vec<Vec<Model>> = []
     picks: Vec<str> = ["", "", "", ""]
     choosing: bool = false
+    // Agents with a role, the one picked for the next run, and the one being written.
+    team: Vec<Member> = []
+    role: str = ""
+    member: Member = Member {}
     routine_text: str = ""
     routine_when: str = "weekdays 09:00"
     // The newest rows already loaded from the database.
@@ -74,12 +78,23 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters => {}
         .RoutineText(value) => { s.notice = ""; s.routine_text = move value }
         .RoutineWhen(value) => { s.notice = ""; s.routine_when = move value }
         .Agent(a) => {
-            s.agent = a
-            s.choosing = false
+            pick_agent(mut s, AGENTS[a])
+            if s.member.backup == AGENTS[a] { s.member.backup = "" }
+        }
+        .Role(name) => pick_agent(mut s, name)
+        .MemberName(value) => { s.notice = ""; s.member.name = move value }
+        .MemberAbout(value) => { s.notice = ""; s.member.about = move value }
+        .MemberBackup(value) => s.member.backup = move value
+        .EditMember(name) => {
+            if find_member(s.team, name) is .Some(m) {
+                pick_agent(mut s, name)
+                s.notice = ""
+                s.member = m.clone()
+            }
         }
         .ModelMenu => s.choosing = !s.choosing
         .ModelText(value) => { s.notice = ""; s.picks[s.agent] = move value }

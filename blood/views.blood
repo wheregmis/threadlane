@@ -38,8 +38,8 @@ fn active(s: State, k: u64) -> bool {
 
 /// Who ran it, naming the machine only when it is another one.
 fn worker(run: Run) -> str {
-    if run.node.is_empty() || run.node == "Local" { return run.agent.clone() }
-    "${run.agent} on ${run.node}"
+    if run.node.is_empty() || run.node == "Local" { return run_name(run) }
+    "${run_name(run)} on ${run.node}"
 }
 
 /// The first line of a prompt, for places that name a task.
@@ -149,7 +149,8 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
     v.col("agents", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Agent", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
-        for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], "", s.agent == a, .Agent(a)) }
+        for a in 0..AGENTS.len() { choice(mut v, AGENTS[a], AGENTS[a], "", s.role.is_empty() && s.agent == a, .Agent(a)) }
+        for m in s.team { choice(mut v, "team-${m.name}", short_label(m.name, 18), m.agent, s.role == m.name, .Role(m.name.clone())) }
     }
     model_menu(s, mut v)
     v.col("targets", ui.Box { gap: 2.0 }) { mut v =>
@@ -234,7 +235,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             if !running && last is .Some(j) {
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
-                    entry(mut v, "follow", "Ask ${p.runs[j].agent} for a change…", s.follow) { move text => .Follow(move text) }
+                    entry(mut v, "follow", "Ask ${if p.runs[j].role.is_empty() { p.runs[j].agent } else { p.runs[j].role }} for a change…", s.follow) { move text => .Follow(move text) }
                     v.on_key(.Enter, ui.Mods {}, .Resume(j))
                     button(mut v, "send", "arrow.up", "Resume", .Primary, .Resume(j))
                 }
@@ -355,18 +356,19 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
         v.col("column", ui.Box { h: .Fill, gap: 14.0, max_w: 780.0 }) { mut v =>
             let box = framed(mut v, 10.0)
             v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
-                entry(mut v, "chat-entry", "Message ${AGENTS[s.agent]} about this project…", p.draft) { move value => .Edit(move value) }
+                entry(mut v, "chat-entry", "Message ${chosen(s)} about this project…", p.draft) { move value => .Edit(move value) }
                 v.on_key(.Enter, ui.Mods {}, .Submit)
                 v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                    for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.agent == i, .Agent(i)) }
+                    for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.role.is_empty() && s.agent == i, .Agent(i)) }
                     push(mut v)
                     button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
                 }
+                team_pills(s, mut v)
                 model_menu(s, mut v)
             }
             if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
             if p.turns.is_empty() && p.messages.is_empty() {
-                nothing(mut v, "bubble.left.and.bubble.right", "Ask about this project", "${AGENTS[s.agent]} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here. You approve each message in Inbox.") { mut _v => }
+                nothing(mut v, "bubble.left.and.bubble.right", "Ask about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here. You approve each message in Inbox.") { mut _v => }
                 return
             }
             v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
@@ -380,7 +382,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                             icon(mut v, "icon", "sparkle", 13.0, MUTED)
                             let name = strong(mut v)
                             let quiet = meta(mut v)
-                            v.text("agent", r.agent, name)
+                            v.text("agent", run_name(r), name)
                             if r.node != "Local" && !r.node.is_empty() { v.text("where", "on ${r.node}", quiet) }
                             if r.status != "Done" { chip(mut v, "state", r.status) }
                             push(mut v)
@@ -451,7 +453,7 @@ fn routines(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
-        entry(mut v, "text", "What should ${AGENTS[s.agent]} check or prepare each time?", s.routine_text) { move text => .RoutineText(move text) }
+        entry(mut v, "text", "What should ${chosen(s)} check or prepare each time?", s.routine_text) { move text => .RoutineText(move text) }
         v.on_key(.Enter, ui.Mods {}, .AddRoutine)
         rule(mut v, "rule")
         v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -460,10 +462,11 @@ fn routines(s: State, mut v: ui.View<Msg>) {
                 entry(mut v, "when", "weekdays 09:00", s.routine_when) { move text => .RoutineWhen(move text) }
                 v.on_key(.Enter, ui.Mods {}, .AddRoutine)
             }
-            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.agent == i, .Agent(i)) }
+            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.role.is_empty() && s.agent == i, .Agent(i)) }
             push(mut v)
             button(mut v, "Add routine", "plus", "Add", .Primary, .AddRoutine)
         }
+        team_pills(s, mut v)
         model_menu(s, mut v)
     }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
@@ -483,7 +486,7 @@ fn routines(s: State, mut v: ui.View<Msg>) {
                     let name = strong(mut v)
                     let quiet = muted(mut v)
                     para(mut v, "title", headline(p.tasks[k], 90), name)
-                    let who = agent_words(r.agent, r.model)
+                    let who = agent_words(if r.role.is_empty() { r.agent } else { r.role }, r.model)
                     let where = if r.node == "Local" { who.clone() } else { "$who on ${r.node}" }
                     para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
                 }
@@ -532,7 +535,7 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             let quiet = meta(mut v)
             para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet)
-            button(mut v, "Plan", "", "Plan with ${agent_words(AGENTS[s.agent], picked(s))}", .Secondary, .Plan)
+            button(mut v, "Plan", "", "Plan with ${agent_words(chosen(s), picked(s))}", .Secondary, .Plan)
             button(mut v, "Create", "", "Create task", .Primary, .Submit)
         }
     }

@@ -77,6 +77,25 @@ it does not ask again. Stop withdraws a waiting run, for example to give the tas
 another agent. Any other failure, such as an expired login, ends the run and shows
 the CLI's own message.
 
+## Give agents a role
+
+**Team** holds agents with a role: a name, instructions, a CLI and a model. Pick one
+wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
+instructions before the first message of each session. A lead sees your team and
+can give each task to the member that fits. The plan you approve names them.
+
+A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
+over at once in the same worktree, with the same instructions and its own default
+model. You approved the run already, so it does not ask again. A follow-up waits for the
+limit instead, because only its own CLI knows the conversation.
+
+The team is the same for every project. In the terminal:
+
+```sh
+threadlane team add Reviewer claude "Look for bugs. Change nothing." --model opus --backup codex
+threadlane run T-1 reviewer
+```
+
 ## Give a goal to a lead
 
 In **New task**, describe what you want and choose **Plan with** your agent, or

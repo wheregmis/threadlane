@@ -1,0 +1,183 @@
+namespace threadlane
+
+/// An agent with a role: which CLI and model it uses, what it is told first, and who takes over at a usage limit.
+@derive(std.Json) struct Member {
+    name: str = ""
+    about: str = ""
+    agent: str = "Codex"
+    @std.Json(omit_empty) model: str = ""
+    @std.Json(omit_empty) backup: str = ""
+}
+
+const STARTERS: [(str, str); 3] = [
+    ("Engineer", "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect."),
+    ("Reviewer", "You check work that is finished. Look for bugs, missing cases and untested risk in the code you are given. Report what you find, most serious first, and change nothing."),
+    ("Architect", "You decide how something should be built. Read the code that matters, compare the realistic options, and recommend one with its trade-offs. Change nothing."),
+]
+
+fn find_member(team: Vec<Member>, name: str) -> Option<Member> {
+    for m in team { if m.name.lower() == name.trim().lower() { return .Some(m.clone()) } }
+    .None
+}
+
+/// A run by a team member or a plain CLI, whichever has this name. A model given here wins over the member's.
+fn cast(team: Vec<Member>, name: str, model: str) -> Option<Run> {
+    let a = agent_index(name.trim())
+    if a < AGENTS.len() { return .Some(Run { task: 0, agent: AGENTS[a], status: "", model: model.clone() }) }
+    let m = find_member(team, name) ?? return .None
+    .Some(Run { task: 0, agent: m.agent.clone(), status: "", role: m.name.clone(), model: if model.is_empty() { m.model.clone() } else { model.clone() } })
+}
+
+/// What a new session is told about its role before its task.
+fn briefing(team: Vec<Member>, r: Run) -> str {
+    if r.role.is_empty() || !r.session.is_empty() { return "" }
+    let m = find_member(team, r.role) ?? return ""
+    if m.about.is_empty() { "" } else { "Your role is ${m.name}. ${m.about}\n\n---\n\n" }
+}
+
+fn run_name(r: Run) -> str { if r.role.is_empty() { r.agent.clone() } else { "${r.role} (${r.agent})" } }
+
+/// Who is picked for the next run.
+fn chosen(s: State) -> str { if s.role.is_empty() { AGENTS[s.agent].clone() } else { s.role.clone() } }
+
+/// Pick a team member, or a plain CLI, for the next run.
+fn pick_agent(mut s: State, name: str) {
+    let r = cast(s.team, name, "") ?? return
+    // A member's model leaves with it.
+    if !s.role.is_empty() { s.picks[s.agent] = "" }
+    s.agent = agent_index(r.agent)
+    if !r.role.is_empty() { s.picks[s.agent] = r.model.clone() }
+    s.role = r.role.clone()
+    s.choosing = false
+}
+
+/// Add a member, or change the one with this name. Returns what is wrong with it, or empty.
+fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = m.name.trim()
+    if !valid_label(name) || agent_index(name) < AGENTS.len() { return "Use letters, digits, - or _ for the name, and not the name of a CLI." }
+    if agent_index(m.agent) >= AGENTS.len() || (!m.backup.is_empty() && agent_index(m.backup) >= AGENTS.len()) { return "Choose codex, claude, opencode or antigravity." }
+    if m.backup.lower() == m.agent.lower() { return "The backup must be another CLI." }
+    if !valid_model(m.model) { return "${m.model} is not a model name." }
+    let old = find_member(team, name) ?? Member { name: name.clone() }
+    let _ = run_sql(mut db, "INSERT INTO team(name, about, agent, model, backup) VALUES(?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET about = excluded.about, agent = excluded.agent, model = excluded.model, backup = excluded.backup",
+        [txt(old.name), txt(m.about.trim()), txt(m.agent), txt(m.model), txt(m.backup)])?
+    ""
+}
+
+fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db, "DELETE FROM team WHERE name = ?", [txt(name)])? == 1
+}
+
+fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT name, about, agent, model, backup FROM team ORDER BY name", [])?
+    let found: Vec<Member> = []
+    for i in 0..rows.len() { found.push(Member { name: text_at(rows, i, 0), about: text_at(rows, i, 1), agent: text_at(rows, i, 2), model: text_at(rows, i, 3), backup: text_at(rows, i, 4) }) }
+    move found
+}
+
+/// The CLI that takes over a run that reached its limit. A follow-up stays, because only its own CLI knows the session.
+fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if r.role.is_empty() || !r.session.is_empty() { return "" }
+    let m = find_member(s.team, r.role) ?? return ""
+    if m.backup.is_empty() || m.backup == r.agent || !offers(s, r.node, agent_index(m.backup)) { return "" }
+    move m.backup
+}
+
+fn team_page(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 12.0)
+    v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        entry(mut v, "name", "Name, such as Reviewer", s.member.name) { move text => .MemberName(move text) }
+        entry(mut v, "about", "What it does and how. It reads this before each task.", s.member.about) { move text => .MemberAbout(move text) }
+        v.on_key(.Enter, ui.Mods {}, .AddMember)
+        rule(mut v, "rule")
+        v.row("foot", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.agent == i, .Agent(i)) }
+            push(mut v)
+            button(mut v, "Save", "plus", if find_member(s.team, s.member.name) is .Some(_) { "Save" } else { "Add" }, .Primary, .AddMember)
+        }
+        model_menu(s, mut v)
+        v.row("backup", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            let quiet = meta(mut v)
+            v.text("label", "At a usage limit:", quiet)
+            pill(mut v, "Wait", s.member.backup.is_empty(), .MemberBackup(""))
+            for i in 0..AGENTS.len() { if i != s.agent { pill(mut v, "Use ${AGENTS[i]}", s.member.backup == AGENTS[i], .MemberBackup(AGENTS[i])) } }
+        }
+    }
+    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    if s.team.is_empty() {
+        nothing(mut v, "person.2", "No team yet", "Give an agent a role once, then pick it for tasks, chat and routines. A lead can hand it work too.") { mut v =>
+            button(mut v, "starters", "plus", "Add Engineer, Reviewer and Architect", .Secondary, .Starters)
+        }
+        return
+    }
+    v.scroll("members", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        for m in s.team {
+            let card = framed(mut v, 14.0)
+            v.row("member-${m.name}", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    let title = strong(mut v)
+                    let quiet = meta(mut v)
+                    let plain = muted(mut v)
+                    v.text("name", m.name, title)
+                    if !m.about.is_empty() { para(mut v, "about", short_label(m.about, 240), plain) }
+                    v.text("runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}", quiet)
+                }
+                button(mut v, "edit", "", "Edit", .Secondary, .EditMember(m.name.clone()))
+                button(mut v, "drop", "", "Remove", .Quiet, .DropMember(m.name.clone()))
+            }
+        }
+    }
+}
+
+/// The team as a row of choices, for places without room for a list.
+fn team_pills(s: State, mut v: ui.View<Msg>) {
+    let at = 0u64
+    while at < s.team.len() {
+        v.row("team$at", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            for n in at..s.team.len() { if n < at + 5 { pill(mut v, short_label(s.team[n].name, 16), s.role == s.team[n].name, .Role(s.team[n].name.clone())) } }
+        }
+        at += 5
+    }
+}
+
+test "a member brings its CLI, model and role, and a backup takes over at a limit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex", "Claude"]
+        assert save_projects("/pool/worker-mac", std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let m = Member { name: "Reviewer", about: "Check it.", agent: "Claude", model: "opus", backup: "Codex" }
+        assert save_member(mut db, [], m)?.is_empty()
+        for bad in ["", "codex", "two words"] { assert !save_member(mut db, [], Member { name: bad.clone() })?.is_empty() }
+        assert !save_member(mut db, [], Member { name: "X", agent: "Codex", backup: "Codex" })?.is_empty()
+        // Another spelling changes the same member.
+        m.name = "reviewer"
+        assert save_member(mut db, load_team(mut db)?, m)?.is_empty() && load_team(mut db)?.len() == 1
+        let team = load_team(mut db)?
+        let r = cast(team, "REVIEWER", "") ?? { assert false; return }
+        assert r.role == "Reviewer" && r.agent == "Claude" && r.model == "opus" && cast(team, "Bob", "").is_none()
+        assert (cast(team, "codex", "gpt-6") ?? r).role.is_empty()
+        // A lead can name the member, and only a known one.
+        let a = read_plan("x\n```json\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```", team)
+        assert a.problem.is_empty() && plan_question(a.plan, Run { task: 0, agent: "Codex", status: "", node: "mac" }, team).contains("1. Check (Reviewer (Claude), opus)")
+        let task = add_task(mut db, 1, "Check export", TASK, [])?
+        r.node = "mac"
+        r.prompt = "Check export"
+        r.tree = "*"
+        let _ = enqueue(mut db, task, r)?
+        let s = State { projects: [], home: "/board" }
+        hub_step(mut db, mut s)?
+        let .Some(first) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert first.agent == 1 && first.model == "opus" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export"
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Failed (exit 1)", output: "Limit", session: "c-1", limit: true, wait: 600 }))
+        hub_step(mut db, mut s)?
+        hub_step(mut db, mut s)?
+        // The backup starts at once, in a session of its own.
+        let .Some(second) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export")
+    }
+}

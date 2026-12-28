@@ -82,7 +82,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
         let steps: Vec<Step> = [Step { title: "Add the endpoint", goal: "Stream the audit log as CSV from /audit/export." }
             Step { title: "Test the endpoint", goal: "Cover an empty log and a value with a comma.", agent: "Codex", after: [1] }]
-        g.live[2].question = plan_question(Plan { tasks: steps }, Run { task: 0, agent: "Claude", status: "", node: "Local" })
+        g.live[2].question = plan_question(Plan { tasks: steps }, Run { task: 0, agent: "Claude", status: "", node: "Local" }, [])
         on(mut g, .Task(4), mut cmds)
         shot(g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
@@ -104,6 +104,17 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 5)
         shot(g, dir, "routines", 1240.0, 760.0)
         shot(g, dir, "routines-small", 860.0, 560.0)
+        navigate(mut g, 6)
+        shot(g, dir, "team-empty", 1240.0, 760.0)
+        g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }
+            Member { name: "Reviewer", about: "You check work that is finished. Report what you find, most serious first, and change nothing.", agent: "Claude", model: "opus#high" }]
+        shot(g, dir, "team", 1240.0, 760.0)
+        shot(g, dir, "team-small", 860.0, 560.0)
+        navigate(mut g, 1)
+        on(mut g, .Role("Reviewer"), mut cmds)
+        shot(g, dir, "team-chat", 860.0, 560.0)
+        on(mut g, .Task(1), mut cmds)
+        shot(g, dir, "team-task", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
         shot(s, dir, "new", 1240.0, 760.0)
         on(mut s, .AddFolder, mut cmds)

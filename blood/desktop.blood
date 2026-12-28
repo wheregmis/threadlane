@@ -22,7 +22,7 @@ fn start(mut db: bsqlite.Database, mut s: State, node: str) needs { std.sys.Fs }
     // A lead reads the checkout and never edits it.
     let tree = if s.projects[i].leads.contains(k) { "" } else { "*" }
     if !model_ready(mut s) { return }
-    let run = Run { task: k, agent: AGENTS[s.agent], model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree }
+    let run = Run { task: k, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: node.clone(), prompt: s.projects[i].tasks[k].clone(), tree }
     let _ = queue(mut db, mut s, i, k, run)?
 }
 
@@ -35,7 +35,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         s.notice = "Enter a follow-up before resuming."
         return
     }
-    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
+    let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
     if queue(mut db, mut s, i, r.task, run)? { s.follow = "" }
 }
 
@@ -57,14 +57,14 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
         return
     }
     if !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.agent], model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone() }
+    let run = Run { task: 0, agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), status: "Queued", node: s.nodes[s.target].clone(), prompt: text.clone() }
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node != run.node || r.agent != run.agent || !p.turns.contains(r.task) { continue }
+        if r.node != run.node || r.agent != run.agent || r.role != run.role || !p.turns.contains(r.task) { continue }
         if r.live {
-            s.notice = "Wait for ${r.agent} to answer first."
+            s.notice = "Wait for ${chosen(s)} to answer first."
             return
         }
         if r.session.is_empty() { continue }
@@ -120,9 +120,21 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .ModelMenu => s.catalog = stored_models(s.home)
         .AddRoutine => {
             if !model_ready(mut s) { return }
-            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], model: picked(s), node: s.nodes[s.target].clone() }, s.routine_text)?
+            s.notice = add_routine(mut db, Routine { project: s.projects[i].id, rule: s.routine_when.clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: s.nodes[s.target].clone() }, s.routine_text)?
             if s.notice.is_empty() { s.routine_text = "" }
         }
+        .AddMember => {
+            let m = s.member.clone()
+            m.agent = AGENTS[s.agent].clone()
+            m.model = picked(s)
+            s.notice = save_member(mut db, s.team, m)?
+            if s.notice.is_empty() { s.member = Member {} }
+        }
+        .DropMember(name) => {
+            let _ = drop_member(mut db, name)?
+            if s.role == name { s.role = "" }
+        }
+        .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.agent] })? } }
         .Wake(id) => { if find_routine(s, id) is .Some(r) { s.notice = if wake(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => drop_routine(mut db, id)?
@@ -155,7 +167,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 navigate(mut s, 2)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .ModelText(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .RoutineWhen(_) | .ModelText(_) | .MemberName(_) | .MemberAbout(_) | .Scan => {
             let _ = sync(mut db, mut s)?
             return
         }

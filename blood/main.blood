@@ -1,6 +1,6 @@
 namespace threadlane
 
-const PAGES: [str; 6] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines"]
+const PAGES: [str; 7] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines", "Team"]
 const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
 
 pub fn main() -> u8 {
@@ -27,7 +27,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         let edge = v.style(ui.Style { bg: .Some(rgb(LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         // Boards use the whole width. Pages that are read keep one line length.
-        let reading = s.adding || s.creating || s.page == 0 || s.page == 4
+        let reading = s.adding || s.creating || s.page == 0 || s.page == 4 || s.page == 6
         v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 16.0, max_w: if reading { 836.0 } else { 0.0 }, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 20.0 } }) { mut v =>
                 header(s, mut v)
@@ -38,6 +38,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 else if s.page == 1 { transcript(s, mut v) }
                 else if s.page == 3 { history(s.projects[s.project], mut v) }
                 else if s.page == 4 { machines(s, mut v) }
+                else if s.page == 6 { team_page(s, mut v) }
                 else if s.page == 5 { routines(s, mut v) }
                 else if s.task is .Some(k) { task_page(s, k, mut v) }
                 else { board(s, mut v) }
@@ -60,6 +61,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         }
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
         nav(mut v, "Inbox", "tray", "Inbox", waiting, false, s.page == 0 && !s.adding && !s.creating, .Go(0))
+        nav(mut v, "Team", "person.2", "Team", 0, false, s.page == 6 && !s.adding && !s.creating, .Go(6))
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -75,7 +77,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                     if job.project != i { continue }
                     if job.request.is_empty() { running = true } else { count += 1 }
                 }
-                let here = s.project == i && (s.creating || (s.page != 0 && s.page != 4 && !s.adding))
+                let here = s.project == i && (s.creating || (s.page != 0 && s.page != 4 && s.page != 6 && !s.adding))
                 nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
             }
         }
@@ -101,10 +103,11 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 fn header(s: State, mut v: ui.View<Msg>) {
     let title = face(mut v, 22.0, ui.FACE_BOLD, INK)
     let quiet = muted(mut v)
-    if s.adding || s.creating || s.page == 0 || s.page == 4 {
+    if s.adding || s.creating || s.page == 0 || s.page == 4 || s.page == 6 {
         let (name, detail) = if s.adding { ("Open a project", "Add a folder on this computer to the sidebar.") }
             else if s.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
             else if s.page == 0 { ("Inbox", "Agents wait here until you answer.") }
+            else if s.page == 6 { ("Team", "Agents with a role, for every project.") }
             else { ("Machines", "The selected machine runs the next task.") }
         v.row("header", ui.Box { align: .Center }) { mut v =>
             v.col("words", ui.Box { gap: 4.0 }) { mut v =>

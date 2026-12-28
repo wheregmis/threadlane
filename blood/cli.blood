@@ -18,12 +18,16 @@ const HELP: str = "Threadlane
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
   threadlane routine run | pause | resume | remove R-1
+  threadlane team                            List agents with a role
+  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT]
+                                             Add one, or change it. The backup takes over at a usage limit
+  threadlane team remove NAME
   threadlane models AGENT                    List the models an agent offers on this computer
   threadlane machines [forget NAME]          List machines, or remove one
   threadlane status                          Show the hub and everything in progress
   threadlane hub start | stop                Control the background hub. Running agents continue
 
-AGENT is codex, claude, opencode or antigravity.
+AGENT is codex, claude, opencode, antigravity or, except in team and models, a name from your team.
 run, goal, routine and reply take --model NAME or NAME#EFFORT, such as --model gpt-6#high.
 "
 
@@ -64,6 +68,19 @@ fn flag(mut args: Vec<str>, name: str) -> str {
     move found
 }
 
+const WHO: str = "Choose codex, claude, opencode, antigravity or a name from: threadlane team"
+
+/// A CLI's name as the app writes it. Another word stays as it is, and is refused later.
+fn full_name(name: str) -> str { if agent_index(name) < AGENTS.len() { AGENTS[agent_index(name)].clone() } else { name.clone() } }
+
+/// Pick who runs the next command.
+fn appoint(mut s: State, name: str, model: str) -> bool {
+    if cast(s.team, name, "").is_none() { return false }
+    pick_agent(mut s, name)
+    if s.role.is_empty() || !model.is_empty() { s.picks[s.agent] = model.clone() }
+    true
+}
+
 fn last_run(p: Project, k: u64) -> Option<u64> {
     for n in 0..p.runs.len() { if p.runs[p.runs.len() - 1 - n].task == k { return .Some(p.runs.len() - 1 - n) } }
     .None
@@ -74,7 +91,7 @@ fn describe(p: Project, k: u64) -> str {
     let detail = ""
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
-        detail = if r.node.is_empty() { "  ${r.agent}" } else { "  ${r.agent} on ${r.node}" }
+        detail = if r.node.is_empty() { "  ${run_name(r)}" } else { "  ${run_name(r)} on ${r.node}" }
         if !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
     } else {
         let names = unmet(p, k)
@@ -84,7 +101,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "routine", "routines", "models", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "routine", "routines", "team", "models", "machines", "status", "hub"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -113,8 +130,9 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let verb = args[0].clone()
     let node = if verb == "run" || verb == "goal" || verb == "routine" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
-    let model = if verb == "run" || verb == "goal" || verb == "routine" || verb == "reply" { flag(mut args, "--model") } else { "" }
+    let model = if verb == "run" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }
+    let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
     let n = args.len()
     let usage = "Run threadlane help to see how to use $verb."
     if verb == "hub" {
@@ -141,8 +159,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     }
     if verb == "add" || verb == "goal" {
         if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
-        s.agent = if verb == "goal" { agent_index(args[2]) } else { 0 }
-        if s.agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
+        if verb == "goal" && !appoint(mut s, args[2], model) { return problem(WHO) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if !enter(mut s, cwd) {
             add_project(mut db, cwd)?
@@ -162,7 +179,6 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if verb == "add" { return 0u8 }
         let _ = sync(mut db, mut s)?
         s.task = spot(s.projects[i], id)
-        s.picks[s.agent] = model.clone()
         start(mut db, mut s, if node.is_empty() { "Local" } else { node.clone() })?
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued. Approve the lead, then its plan: threadlane inbox")
@@ -185,15 +201,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             return 0u8
         }
         if n != 4 { return problem(usage) }
-        let agent = agent_index(args[2])
-        if agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
+        if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         if !enter(mut s, cwd) {
             add_project(mut db, cwd)?
             let _ = sync(mut db, mut s)?
             if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
         }
-        let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[agent], model: model.clone(), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+        let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
         if !wrong.is_empty() { return problem(wrong) }
         let _ = sync(mut db, mut s)?
         let r = s.routines[s.routines.len() - 1]
@@ -213,6 +228,24 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             }
         }
         if count == 0 { say("No routines for $cwd.") }
+        return 0u8
+    }
+    if verb == "team" {
+        if n == 1 {
+            for m in s.team { say("${m.name}  ${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup}" }}  ${headline(m.about, 100)}") }
+            if s.team.is_empty() { say("No team yet.") }
+            return 0u8
+        }
+        if n == 3 && args[1] == "remove" {
+            let .Some(m) = find_member(s.team, args[2]) else { return problem("There is no ${args[2]} in your team.") }
+            let _ = drop_member(mut db, m.name)?
+            say("Removed ${m.name}.")
+            return 0u8
+        }
+        if n != 5 || args[1] != "add" { return problem(usage) }
+        let wrong = save_member(mut db, s.team, Member { name: args[2].clone(), agent: full_name(args[3]), about: args[4].clone(), model: model.clone(), backup: full_name(backup) })?
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Saved ${args[2]}.")
         return 0u8
     }
     if verb == "models" {
@@ -278,7 +311,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         say(p.tasks[k])
         for r in p.runs {
             if r.task != k { continue }
-            say("\n${if r.publish { "Draft pull request" } else { agent_words(r.agent, r.model) }}  ${r.status}  ${r.node}")
+            say("\n${if r.publish { "Draft pull request" } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k] { say("> ${r.prompt}") }
             if !r.question.is_empty() { say(r.question) }
             if !r.output.is_empty() { say(r.output) }
@@ -288,11 +321,8 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         return 0u8
     }
     if verb == "run" {
-        let agent = agent_index(args[2])
-        if agent >= AGENTS.len() { return problem("Choose codex, claude, opencode or antigravity.") }
+        if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        s.agent = agent
-        s.picks[agent] = model.clone()
         start(mut db, mut s, node)?
     } else {
         let .Some(j) = last else { return problem("T-${p.ids[k]} has no runs yet.") }

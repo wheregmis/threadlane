@@ -29,6 +29,8 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     // Set after a failure that passes: when to start again, and how often that happened.
     due: u64 = 0
     tries: u64 = 0
+    // The team member it runs as, or empty for a plain CLI.
+    @std.Json(omit_empty) role: str = ""
 }
 
 struct Live {
@@ -210,8 +212,11 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if !p.leads.contains(r.task) || !r.session.is_empty() { r.prompt.clone() } else {
                 let installed: Vec<str> = []
                 for a in 0..AGENTS.len() { if offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
+                for m in s.team { if installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
                 lead_prompt(r.prompt, installed, r.agent, board_lines(p, r.task), routine_note(s, p, r.task))
             }
+            if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
+            prompt = "${briefing(s.team, r)}$prompt"
             let ticket = Ticket { review: true, bases, agent: agent_index(r.agent), prompt, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, model: r.model.clone() }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { "Cannot start a worker in ${p.directory}." }
@@ -253,8 +258,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     let raw = std.sys.Fs.read_text("$dir/result") ?? ""
     if !raw.is_empty() {
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
-        if postpone(mut db, r, dir, lead, reply)? { return }
-        if lead { settle_lead(mut db, r, dir, move reply)? } else { settle(mut db, r, dir, reply)? }
+        if postpone(mut db, s, r, dir, reply)? { return }
+        if lead { settle_lead(mut db, s.team, r, dir, move reply)? } else { settle(mut db, r, dir, reply)? }
         return
     }
     if gone {

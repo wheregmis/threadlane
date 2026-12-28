@@ -10,6 +10,8 @@ const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug
 const LIMIT_WAIT: u64 = 1800
 const LIMIT_TRIES: u64 = 48
 const GLITCH_TRIES: u64 = 3
+// For another CLI, or a session that was lost, in a worktree that may already have edits.
+const TAKE_OVER: str = "An earlier attempt at this stopped partway. Check this folder for its unfinished edits first, and build on them.\n\n"
 const CONTINUE: str = "Your last turn was cut off by an error outside your control. Check what is already done, then continue this work:\n\n"
 
 /// Decide from a CLI's own error whether the run can go on later, and in how many seconds.
@@ -103,13 +105,22 @@ fn until_clock(text: str) -> u64 needs { std.sys.Clock } fails { std.sys.IoError
 }
 
 /// Keep a run that can go on later. The person approved it already, so it starts again without a question.
-fn postpone(mut db: bsqlite.Database, r: Run, dir: str, lead: bool, reply: Reply) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn postpone(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if reply.wait == 0 || r.stop || r.publish || r.tries >= (if reply.limit { LIMIT_TRIES } else { GLITCH_TRIES }) { return false }
+    let next = if reply.limit { stand_in(s, r) } else { "" }
+    if !next.is_empty() {
+        let kept = run_sql(mut db, "UPDATE runs SET status = 'Queued', waiting = ?, agent = ?, model = '', tries = tries + 1, approved = 1, output = ?, job = '', request = '', question = '', rev = $RUN_REV WHERE id = ? AND live = 1 AND stop = 0",
+            [txt("${r.agent} reached its usage limit. $next takes over."), txt(next), txt(reply.output), num(r.id)])? == 1
+        if kept { discard(dir) }
+        return kept
+    }
     let wait = reply.wait
     if !reply.limit { for _ in 0..r.tries { wait *= 4 } }
     let due = unix_now() + wait.to_i64()
     let waiting = if reply.limit { "${r.agent} reached its usage limit. Continues ${day_label(due)}." } else { "${r.agent} had a temporary problem. Tries again ${day_label(due)}." }
     // A lead starts over, because its instructions may not have reached the session.
+    let lead = false
+    for p in s.projects { if p.leads.contains(r.task) { for x in p.runs { if x.id == r.id { lead = true } } } }
     let session = if lead || reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let kept = run_sql(mut db, "UPDATE runs SET status = 'Queued', waiting = ?, due = ?, tries = tries + 1, approved = 1, session = ?, output = ?, node = ?, job = '', request = '', question = '', rev = $RUN_REV WHERE id = ? AND live = 1 AND stop = 0",
         [txt(waiting), num(due.to_u64()), txt(session), txt(reply.output), txt(r.node), num(r.id)])? == 1
