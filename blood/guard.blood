@@ -102,7 +102,8 @@ priv fn agent_env(agent: u64, port: u64, cache: str) -> Vec<str> needs { std.sys
     for c in CACHES { args.push("${c.0}=$cache/${c.1}") }
     // The person's own file can hold a token, so it is closed.
     args.push("npm_config_userconfig=$cache/npmrc")
-    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other") }
+    // Without the second one Claude Code offers other tools than TodoWrite for its checklist, which send only parts of it.
+    if agent == CLAUDE { args.push("XDG_CACHE_HOME=$cache/other"); args.push("CLAUDE_CODE_ENABLE_TASKS=0") }
     move args
 }
 

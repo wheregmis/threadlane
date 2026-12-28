@@ -198,7 +198,7 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
     provide { ui.WindowHost } {
         let many: Vec<Model> = []
         for n in 0..30u64 { many.push(Model { id: "model-$n", efforts: ["low", "high"] }) }
-        let s = State { view: View { page: .Team }, catalog: [move many] }
+        let s = State { view: View { page: .Team, member_open: true }, catalog: [move many] }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)

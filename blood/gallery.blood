@@ -15,11 +15,11 @@ priv fn sample() -> State {
     ]
     p.runs = [
         Run { at: 1000000 - 7500, task: 4, agent: "OpenCode", node: "build-1", status: "Failed (exit 1)", prompt: "Upgrade the date picker", output: "npm error ERESOLVE could not resolve" }
-        Run { at: 1000000 - 300, task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
+        Run { at: 1000000 - 300, task: 0, agent: "Claude", node: "Local", status: DONE, session: "s1", todo: [Todo { text: "Read the audit log page and its query", state: 2 }, Todo { text: "Add the export button", state: 2 }, Todo { text: "Add the /audit/export endpoint", state: 2 }, Todo { text: "Check that commas and quotes are escaped", state: 2 }, Todo { text: "Write a test for an empty log" }], tree: "T-1-x", prompt: "Add a CSV export to the audit log page"
             output: "Added the export button and the `/audit/export` endpoint.\n\nThe endpoint streams rows, so a large log does not load into memory. I added tests for an empty log and for a value that contains a comma."
             changes: " src/audit/export.ts | 14 ++++++++++++++\n 1 file changed, 12 insertions(+), 2 deletions(-)\ndiff --git a/src/audit/export.ts b/src/audit/export.ts\n@@ -1,4 +1,8 @@\n import { rows } from './rows'\n-export function dump() {\n+export async function* dump() {\n+  yield header.join(',')\n+  for await (const row of rows()) yield csv(row)\n }" }
         Run { at: 1000000 - 95000, task: 6, agent: "Codex", node: "Local", status: DONE, prompt: "Explain how the job queue retries", output: "Each job gets three attempts. The wait doubles after every failure, from 10 seconds up to 5 minutes. After the third failure the job moves to the dead letter table, where the nightly report picks it up." }
-        Run { since: 1000000 - 260, task: 2, agent: "Codex", node: "build-1", status: RUNNING, prompt: p.tasks[2].text.clone() }
+        Run { since: 1000000 - 260, task: 2, agent: "Codex", node: "build-1", status: RUNNING, todo: [Todo { text: "Find where the session cookie is read", state: 2 }, Todo { text: "Move the clock in the test to a Monday", state: 1 }, Todo { text: "Run the login tests ten times" }], prompt: p.tasks[2].text.clone() }
         Run { since: 1000000 - 4000, task: 3, agent: "Claude", node: "Local", status: WAITING, prompt: "Review the auth middleware" }
         Run { task: 1, agent: "Codex", status: QUEUED, waiting: "Waits for T-3", prompt: "Write tests for the export endpoint" }
     ]
@@ -129,6 +129,11 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
                 s.projects[0].runs[j].stop = false
             }
             break
+        }
+        s.choices = [Decided { task: 1, when: "Mon Dec 28, 09:12", words: "Answered \"CSV\": Which format should the export use?" }]
+        for size in ["", "-small"] {
+            on(mut s, .Task(0), mut cmds)
+            shot(mut s, dir, "summary$size", if size == "-small" { 860.0 } else { 1240.0 }, if size == "-small" { 560.0 } else { 760.0 })
         }
         on(mut s, .Task(0), mut cmds)
         s.free = 6100000

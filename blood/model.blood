@@ -68,6 +68,8 @@ namespace threadlane
     adding: bool = false
     notice: str = ""
     save_error: bool = false
+    // The form on the Team page.
+    member_open: bool = false
     page: Page = .Tasks
     // How the Tasks page shows them: as a board, a list or a graph.
     layout: u64 = 0
@@ -153,6 +155,8 @@ struct State {
     // The places of the open project and task, and of the machine for the next run.
     project: u64 = 0
     task: Option<u64> = .None
+    // What the person decided for the open task, newest first.
+    choices: Vec<Decided> = []
     target: u64 = 0
     workspace: str = "."
     desktop: bool = false
@@ -346,6 +350,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.view.notice = ""
                 s.view.member = m.clone()
             } else { s.view.member = Member {} }
+            // Without a name it opens an empty form, or closes the one that is open.
+            s.view.member_open = !name.is_empty() || !s.view.member_open
         }
         .Palette => {
             let again = s.view.menu.kind == PALETTE

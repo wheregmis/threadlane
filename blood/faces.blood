@@ -1,0 +1,37 @@
+namespace threadlane
+
+// A face is put together from these by its name, so one name has the same face everywhere and nothing is stored.
+// The strokes are those of symbols.blood. Heads and tops have the face's colour, everything else is cut into it.
+const SKINS: [u32; 8] = [0xf2917f, 0xe3b873, 0xa9c773, 0x67c2ab, 0x79b4ea, 0xa996ee, 0xe594c4, 0xb9b4a6]
+const TOPS: [str; 6] = [
+    "f 2.2 7 2.4 1 7 3.6|f 13.8 7 13.6 1 9 3.6"
+    "l 8 3 8 1.6|d 8 1.4 1.2"
+    "l 8 3 5.6 0.9|l 8 3 8 0.6|l 8 3 10.4 0.9"
+    "d 4 3.2 2.1|d 12 3.2 2.1"
+    "f 3.6 4.6 5 0.8 11 0.8 12.4 4.6"
+    "d 8 2 1.9"
+]
+const EYES: [str; 5] = ["e 5.6 8.3 1.05|e 10.4 8.3 1.05", "k 5.6 7.4 5.6 9.2|k 10.4 7.4 10.4 9.2", "k 4.5 8.8 5.6 7.6 6.7 8.8|k 9.3 8.8 10.4 7.6 11.5 8.8", "c 5.4 8.3 1.6 0 360|c 10.6 8.3 1.6 0 360|k 7 8.3 9 8.3", "k 4.6 8.3 6.7 8.3|e 10.4 8.3 1.05"]
+const MOUTHS: [str; 4] = ["c 8 10.6 2 25 155", "k 6.6 12 9.4 12", "e 8 12 1.1", "k 6.4 11.6 8 12.6 9.6 11.6"]
+
+priv fn looks(name: str) -> (str, u32) {
+    let n = std.hash.wyhash(std.bytes.of_str(name.trim().lower()).view_of(), 2791)
+    ("d 8 9 6.6|${TOPS[n % 6]}|${EYES[n / 6 % 5]}|${MOUTHS[n / 30 % 4]}", SKINS[n / 120 % 8])
+}
+
+/// The picture of an agent or a team member.
+fn portrait(mut v: ui.View<Msg>, key: str, name: str, side: f32) {
+    let (steps, skin) = looks(name)
+    draw_steps(mut v, key, steps, side, ui.Color.from_rgb(skin, 1.0), ui.Color.from_rgb(0x1b1b20, 1.0))
+}
+
+/// Whose picture a run has.
+fn whose(r: Run) -> str { if r.role.is_empty() { r.agent.clone() } else { r.role.clone() } }
+
+test "a face belongs to a name, and the ones that come with Threadlane differ" {
+    assert looks("Reviewer") == looks(" reviewer ")
+    let seen: Vec<str> = []
+    for a in AGENTS { let (steps, skin) = looks(a); seen.push("$steps $skin") }
+    for m in STARTERS { let (steps, skin) = looks(m.0); seen.push("$steps $skin") }
+    for i in 0..seen.len() { for j in 0..i { assert seen[i] != seen[j] } }
+}

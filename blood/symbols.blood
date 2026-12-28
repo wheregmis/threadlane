@@ -64,9 +64,9 @@ fn drawing(symbol: str) -> str {
 priv fn at(n: Vec<f32>, i: u64) -> ui.canvas.Pt { ui.canvas.Pt { x: n[i], y: n[i + 1] } }
 
 /// A symbol drawn in a square of `side` points.
-fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32) {
-    let steps = drawing(symbol)
-    let (ink, gap) = (rgb(v, color), rgb(v, BG))
+fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32) { draw_steps(mut v, key, drawing(symbol), side, rgb(v, color), rgb(v, BG)) }
+
+fn draw_steps(mut v: ui.View<Msg>, key: str, steps: str, side: f32, ink: ui.Color, gap: ui.Color) {
     v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
         let k = side / 16.0
         let width = std.f32.max(1.1, side * 0.085)
@@ -74,11 +74,11 @@ fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32
             let words = step.split(" ")
             let n: Vec<f32> = []
             for i in 1..words.len() { n.push((std.num.parse_f64(words[i]) ?? 0.0).to_f32() * k) }
-            let st = ui.canvas.StrokeStyle { width, ink: if words[0] == "k" { gap } else { ink } }
+            let st = ui.canvas.StrokeStyle { width, ink: if words[0] == "k" || words[0] == "c" || words[0] == "e" { gap } else { ink } }
             match words[0] {
                 "o" => c.arc(at(n, 0), n[2], 0.0, 6.2832, st)
-                "d" => c.arc(at(n, 0), n[2] / 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: n[2], ..st })
-                "a" => c.arc(at(n, 0), n[2], n[3] / k * 0.0174533, n[4] / k * 0.0174533, st)
+                "d" | "e" => c.arc(at(n, 0), n[2] / 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: n[2], ..st })
+                "a" | "c" => c.arc(at(n, 0), n[2], n[3] / k * 0.0174533, n[4] / k * 0.0174533, st)
                 "f" => { for i in 1..n.len() / 2 - 1 { c.tri_solid(at(n, 0), at(n, i * 2), at(n, i * 2 + 2), ink, 0u32) } }
                 _ => { for i in 0..n.len() / 2 - 1 { c.line(at(n, i * 2), at(n, i * 2 + 2), st) } }
             }

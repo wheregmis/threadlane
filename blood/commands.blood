@@ -5,7 +5,7 @@ namespace threadlane
 priv fn no_folder(cwd: str) -> u8 needs { std.sys.Stdio } { problem("$cwd is not a Threadlane folder yet. Add a task first.") }
 
 /// Select this folder's project, and make one if there is none.
-priv fn enter_or_add(mut db: bsqlite.Database, mut s: State, cwd: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn enter_or_add(mut db: bsqlite.Database, mut s: State, cwd: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if enter(mut s, cwd) { return true }
     add_project(mut db, cwd)?
     let _ = sync(mut db, mut s)?
@@ -55,7 +55,7 @@ priv fn update_command(mut s: State, move args: Vec<str>) -> u8
 }
 
 priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args: Vec<str>, cwd: str) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let node = if verb == "goal" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
     let model = if verb == "goal" { flag(mut args, "--model") } else { "" }
@@ -329,7 +329,7 @@ priv fn skills_command(mut db: bsqlite.Database, mut s: State, move args: Vec<st
 }
 
 priv fn approvals_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("approvals")
     if n > 3 { return problem(usage) }

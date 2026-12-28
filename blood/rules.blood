@@ -113,8 +113,9 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
 
 const DECISIONS_SHOWN: u64 = 40
 
-fn decisions(mut db: bsqlite.Database, project: u64) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project)])?
+/// The newest decisions of a project. For one task, only what the person said, without the yes that each start needs.
+fn decisions(mut db: bsqlite.Database, project: u64, task: u64 = 0) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? AND (? = 0 OR t.id = ?) AND (? = 0 OR (d.auto = 0 AND NOT (d.answer = 'allow' AND (d.question LIKE 'Start % on % in %?%' OR d.question LIKE 'Resume session %') AND d.question NOT LIKE 'Start these %' AND d.question NOT LIKE 'Start this task %'))) ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project), num(task), num(task), num(task)])?
     let found: Vec<Decided> = []
     for i in 0..rows.len() {
         let at = num_at(rows, i, 1)
@@ -140,14 +141,11 @@ fn decided_words(question: str, said: str, auto: bool) -> str {
 fn approvals_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     v.scroll("approvals", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-        for m in 0..MODES.len() {
+        section(mut v, "modes", "When agents ask", 0) { mut v => for m in 0..MODES.len() {
             let on = p.mode == m
-            let st = ui.Style {
-                bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(rgb(v, if on { MUTED } else { LINE }))
-                radius: 10.0, pad: ui.Insets.all(14.0)
-            }
+            let st = ui.Style { bg: .Some(if on { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(10.0, 10.0) }
             press(mut v, "mode$m", MODE_NAMES[m], if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Mode(m)) { mut v =>
-                icon(mut v, "on", if on { "checkmark.circle.fill" } else { "circle" }, 15.0, if on { GREEN } else { FAINT })
+                icon(mut v, "on", if on { "largecircle.fill.circle" } else { "circle" }, 14.0, if on { BLOOD } else { FAINT })
                 v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     let title = strong(mut v)
                     let quiet = muted(mut v)
@@ -155,18 +153,14 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                     para(mut v, "about", MODE_WORDS[m], quiet)
                 }
             }
-        }
+        } }
         let quiet = muted(mut v)
         para(mut v, "always", "A lead's plan, any change on GitHub and an agent's question always wait for you. An agent with a role can be told on the Team page to ask more than this, never less.", quiet)
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
-        let title = strong(mut v)
-        v.text("rules", "Always allowed here", title)
-        let any = false
-        for r in s.rules {
+        let any = s.rules.any(|r| r.project == p.id)
+        section(mut v, "rules", "Always allowed here", 0) { mut v => for r in s.rules {
             if r.project != p.id { continue }
-            any = true
-            let card = framed(mut v, 12.0)
-            v.row("rule${r.id}", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
+            v.row("rule${r.id}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 4.0, top: 3.0, bottom: 3.0 } }) { mut v =>
                 v.col("words", ui.Box { w: .Fill }) { mut v =>
                     let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
                     para(mut v, "text", rule_label(r.text), mono)
@@ -174,7 +168,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                 button(mut v, "forget", "", "Remove", .Quiet, .Forget(r.id))
             }
         }
-        if !any { para(mut v, "none", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) }
+        if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) } } }
         v.spacer("space2", .Fixed(1.0), .Fixed(8.0))
         let title2 = strong(mut v)
         v.text("who", "Who works here", title2)
@@ -186,18 +180,16 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         }
         if !s.view.decided.is_empty() {
             v.spacer("space3", .Fixed(1.0), .Fixed(8.0))
-            let title = strong(mut v)
-            v.text("history", "Decisions", title)
-            for n in 0..s.view.decided.len() {
+            section(mut v, "history", "Decisions", 0) { mut v => for n in 0..s.view.decided.len() {
                 let d = s.view.decided[n]
-                v.row("decided$n", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(4.0, 5.0) }) { mut v =>
+                v.row("decided$n", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
                     let quiet = muted(mut v)
                     let ink = body(mut v)
                     v.text_box("when", d.when, .Fixed(130.0), .Hug, quiet)
                     v.text_box("task", "T-${d.task}", .Fixed(44.0), .Hug, quiet)
                     para(mut v, "words", d.words, ink)
                 }
-            }
+            } }
         }
     }
 }

@@ -129,7 +129,7 @@ fn quotes(s: State) -> str {
     if out.is_empty() { "" } else { "$out\n" }
 }
 
-priv fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
+fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
     let plus = face(mut v, 12.0, ui.FACE_MEDIUM, GREEN)
     let minus = face(mut v, 12.0, ui.FACE_MEDIUM, RED)
     if added > 0 || removed == 0 { v.text("added", "+$added", plus) }

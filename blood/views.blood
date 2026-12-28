@@ -222,7 +222,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     let lead = p.tasks[k].kind == GOAL
     let task = p.tasks[k].text
     let reviewing = s.view.review.open && s.view.review.run < p.runs.len() && p.runs[s.view.review.run].task == k && !p.runs[s.view.review.run].changes.is_empty()
-    v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 16.0 } else { 24.0 } }) { mut v =>
+    v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 10.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                 if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(.Tasks)) }
@@ -266,6 +266,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
                 for at in 0..s.live.len() { if s.live[at].project == s.project && !s.live[at].request.is_empty() && p.runs[s.live[at].index].task == k { request_card(s, at, 0, mut v) } }
+                summary(s, k, mut v)
                 if k < p.tasks.len() { for x in pulls_of(s, p.tasks[k].id) { pull_card(s, x, "", mut v) } }
                 let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
                 if s.view.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
@@ -286,7 +287,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
         // Reading changes takes the room of the choices for the next run.
         if reviewing { return }
         let side = framed(mut v, 14.0)
-        v.col("options", ui.Box { w: .Fixed(if narrow(mut v) { 200.0 } else { 236.0 }), h: .Fill, gap: 16.0, style: side }) { mut v =>
+        v.col("options", ui.Box { w: .Fixed(if narrow(mut v) { 206.0 } else { 236.0 }), h: .Fill, gap: 16.0, style: side }) { mut v =>
             // The choices scroll, so the button below them is always in reach.
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
                 pickers(s, mut v)
@@ -333,7 +334,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
     let card = framed(mut v, 14.0)
     v.col("run$j", ui.Box { gap: 10.0, style: card }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            icon(mut v, "icon", if run.publish { "arrow.triangle.pull" } else { "sparkle" }, 13.0, MUTED)
+            if run.publish { icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED) } else { portrait(mut v, "face", whose(run), 22.0) }
             let name = strong(mut v)
             let quiet = meta(mut v)
             v.text("agent", if run.publish { publish_name(run) } else { run_name(run) }, name)
@@ -413,7 +414,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 waiting_pictures(s, text_room(mut v, 780.0, 20.0), mut v)
                 talk(s, mut v, "chat-entry", CHAT_BOX, "Message ${chosen(s)} about this project…", p.draft, .Submit) { move value => .Edit(move value) }
                 v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                    for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.role.is_empty() && s.view.agent == i, .Agent(i)) }
+                    for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.role.is_empty() && s.view.agent == i, .Agent(i), AGENTS[i]) }
                 }
                 team_pills(s, mut v)
                 v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -437,7 +438,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                         sent_pictures(mut v, r.names)
                         unread_strip(s, r, i, mut v)
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                            icon(mut v, "icon", "sparkle", 13.0, MUTED)
+                            if r.publish { icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED) } else { portrait(mut v, "face", whose(r), 26.0) }
                             let name = strong(mut v)
                             let quiet = meta(mut v)
                             v.text("agent", if r.publish { publish_name(r) } else { run_name(r) }, name)
@@ -459,11 +460,13 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg) {
+/// `who` adds the face of that agent.
+fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg, who: str = "") {
     let st = ui.Style {
         bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0)
     }
-    press(mut v, label, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center }, st, move msg) { mut v =>
+    press(mut v, label, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }, st, move msg) { mut v =>
+        if !who.is_empty() { portrait(mut v, "face", who, 18.0) }
         let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
         v.text("label", label, ink)
     }
@@ -647,7 +650,7 @@ fn routines(s: State, mut v: ui.View<Msg>) {
             let hint = meta(mut v)
             para(mut v, "hint", "Or mon,thu 08:00, monthly 1 09:00, every 2h. A time zone can follow, such as Europe/Berlin.", hint)
         }
-        v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v => for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.role.is_empty() && s.view.agent == i, .Agent(i)) } }
+        v.row("providers", ui.Box { gap: 2.0, align: .Center }) { mut v => for i in 0..AGENTS.len() { pill(mut v, AGENTS[i], s.view.role.is_empty() && s.view.agent == i, .Agent(i), AGENTS[i]) } }
         team_pills(s, mut v)
         v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             model_menu(s, mut v)
@@ -667,10 +670,11 @@ fn routines(s: State, mut v: ui.View<Msg>) {
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             let editing = s.view.routine_edit == r.id
-            let card = v.style(ui.Style { bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(rgb(v, if editing { MUTED } else { LINE })), radius: 10.0, pad: ui.Insets.all(12.0) })
+            let card = v.style(ui.Style { bg: .Some(rgb(v, CARD)), border_w: 1.0, border: .Some(if editing { wash(v, CARD, BLOOD, 0.6) } else { rgb(v, LINE) }), radius: 10.0, pad: ui.Insets.all(12.0) })
             let small = narrow(mut v)
             v.col("routine${r.id}", ui.Box { gap: 10.0, style: card }) { mut v =>
                 v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    portrait(mut v, "face", if r.role.is_empty() { r.agent } else { r.role }, 28.0)
                     v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                         let name = strong(mut v)
                         let quiet = muted(mut v)
@@ -680,7 +684,7 @@ fn routines(s: State, mut v: ui.View<Msg>) {
                         para(mut v, "when", "${r.rule} · ${if r.paused { "Paused" } else { "Next ${r.next}" }} · $where", quiet)
                         if !r.idle.is_empty() { para(mut v, "idle", "Nothing new ${r.idle}, not run", quiet) }
                     }
-                    chip(mut v, "state", state(p, k))
+                    if last_run(p, k) is .Some(_) { chip(mut v, "state", state(p, k)) }
                     if !small { routine_buttons(r, k, editing, mut v) }
                 }
                 if small { routine_buttons(r, k, editing, mut v) }
@@ -690,11 +694,11 @@ fn routines(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn routine_buttons(r: Routine, k: u64, editing: bool, mut v: ui.View<Msg>) {
-    v.row("buttons", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+    v.row("buttons", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
         button(mut v, "open", "", "Open", .Secondary, .Task(k))
         button(mut v, "wake", "", "Run now", .Secondary, .Wake(r.id))
-        if editing { button(mut v, "edit", "", "Stop editing", .Secondary, .EditRoutine(0)) } else { button(mut v, "edit", "", "Edit", .Secondary, .EditRoutine(r.id)) }
-        button(mut v, "pause", "", if r.paused { "Resume" } else { "Pause" }, .Secondary, .Pause(r.id))
+        if editing { button(mut v, "edit", "", "Stop editing", .Quiet, .EditRoutine(0)) } else { button(mut v, "edit", "", "Edit", .Quiet, .EditRoutine(r.id)) }
+        button(mut v, "pause", "", if r.paused { "Resume" } else { "Pause" }, .Quiet, .Pause(r.id))
         button(mut v, "drop", "", "Remove", .Quiet, .Drop(r.id))
     }
 }
@@ -709,22 +713,12 @@ fn upgrade_words(s: State) -> str {
 fn machines(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-        let box = framed(mut v, 14.0)
-        v.row("copies", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
-            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                let title = strong(mut v)
-                let quiet = muted(mut v)
-                v.text("name", "Tasks' copies of projects", title)
-                para(mut v, "about", "${copies_words(s.view.copies)}${if s.free > 0 { " This computer has ${size_words(s.free)} free." } else { "" }}", quiet)
-            }
-            if s.view.copies.checked && s.view.copies.count > 0 { button(mut v, "sweep", "", "Remove unused", .Secondary, .Sweep) }
-        }
         for i in 0..s.nodes.len() {
             let name = s.nodes[i]
             let picked = s.target == i
             let status = if i < s.machines.len() { s.machines[i].clone() } else { "Checking…" }
             let st = ui.Style {
-                bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(rgb(v, if picked { MUTED } else { LINE }))
+                bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(if picked { wash(v, CARD, BLOOD, 0.6) } else { rgb(v, LINE) })
                 radius: 10.0, pad: ui.Insets.all(14.0)
             }
             press(mut v, "node$i", "$name, $status", if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Target(i)) { mut v =>
@@ -739,12 +733,22 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                 if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }
                 if is_paused(s, name) { chip(mut v, "paused", "Paused") }
                 if busy(s, name) { chip(mut v, "state", RUNNING) }
-                if picked { icon(mut v, "on", "checkmark.circle.fill", 15.0, GREEN) }
+                icon(mut v, "on", if picked { "largecircle.fill.circle" } else { "circle" }, 14.0, if picked { BLOOD } else { FAINT })
             }
             if picked {
                 let box = framed(mut v, 14.0)
                 v.col("options$i", ui.Box { style: box, gap: 10.0 }) { mut v => machine_options(s, name, mut v) }
             }
+        }
+        let box = framed(mut v, 14.0)
+        v.row("copies", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title = strong(mut v)
+                let quiet = muted(mut v)
+                v.text("name", "Tasks' copies of projects", title)
+                para(mut v, "about", "${copies_words(s.view.copies)}${if s.free > 0 { " This computer has ${size_words(s.free)} free." } else { "" }}", quiet)
+            }
+            if s.view.copies.checked && s.view.copies.count > 0 { button(mut v, "sweep", "", "Remove unused", .Secondary, .Sweep) }
         }
     }
 }

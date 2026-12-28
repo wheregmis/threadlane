@@ -36,12 +36,12 @@ fn note(line: str, agent: u64, mut trail: Vec<str>) {
             // The whole message takes the place of what was written of it.
             if value(part, "type") == "text" && !trail.is_empty() && trail[trail.len() - 1].starts_with(DRAFT) { let _ = trail.pop() ?? "" }
             if value(part, "type") == "text" { add(mut trail, value(part, "text")) }
-            if value(part, "type") == "tool_use" { step(mut trail, "${value(part, "name")} ${target(part, "input")}") }
+            if value(part, "type") == "tool_use" && value(part, "name") != "TodoWrite" { step(mut trail, "${value(part, "name")} ${target(part, "input")}") }
         }
     } else if agent == OPENCODE {
         let part = row.field("part") ?? return
         if kind == "text" { add(mut trail, value(part, "text")) }
-        if kind == "tool_use" {
+        if kind == "tool_use" && value(part, "tool") != "todowrite" {
             let state = part.field("state") ?? return
             step(mut trail, "${value(part, "tool")} ${target(state, "input")}")
         }
@@ -85,13 +85,14 @@ fn target(call: std.json.Cursor, key: str) -> str {
     ""
 }
 
-/// Move the complete lines of `out` to `kept`, and add them to the trail. The pieces of a message that Claude also sends whole are not kept.
-fn follow(mut out: std.bytes.Bytes, mut kept: std.bytes.Bytes, agent: u64, mut trail: Vec<str>) {
+/// Move the complete lines of `out` to `kept`, and add them to the trail and the checklist. The pieces of a message that Claude also sends whole are not kept.
+fn follow(mut out: std.bytes.Bytes, mut kept: std.bytes.Bytes, agent: u64, mut trail: Vec<str>, mut todo: Vec<Todo>) {
     let at = 0u64
     for n in 0..out.len() {
         if out.byte(n) != 10 { continue }
         let line = std.bytes.to_str(out.view_of()[at..n]) ?? ""
         note(line, agent, mut trail)
+        read_todo(line, agent, mut todo)
         if agent != CLAUDE || !line.starts_with("{\"type\":\"stream_event\"") { kept.push_bytes(out.view_of()[at..n + 1]) }
         at = n + 1
     }
@@ -133,7 +134,8 @@ test "each agent's stream becomes messages and steps" {
         let out = std.bytes.Bytes.from_vec(std.bytes.of_str(lines[a]))
         let kept = std.bytes.Bytes.new()
         let size = out.len()
-        follow(mut out, mut kept, a, mut trail)
+        let todo: Vec<Todo> = []
+        follow(mut out, mut kept, a, mut trail, mut todo)
         assert trail_text(trail) == "Looking.\n› ${steps[a]}"
         assert (a == 0) == !out.is_empty() && kept.len() + out.len() == size && trail.len() == 2
     }
@@ -146,13 +148,14 @@ test "a message that Claude is writing grows, and the whole one takes its place"
     let pieces: Vec<str> = []
     for t in ["One ", "two", "Next"] { pieces.push("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$t\"}}}\n") }
     let trail: Vec<str> = []
+    let todo: Vec<Todo> = []
     let kept = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.from_vec(std.bytes.of_str("${pieces[0]}${pieces[1]}"))
-    follow(mut out, mut kept, 1, mut trail)
+    follow(mut out, mut kept, 1, mut trail, mut todo)
     assert trail_text(trail) == "One two" && kept.is_empty() && out.is_empty()
     let whole = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"One two three\"}]}}\n"
     out.push_str("$whole${pieces[2]}")
-    follow(mut out, mut kept, 1, mut trail)
+    follow(mut out, mut kept, 1, mut trail, mut todo)
     assert trail_text(trail) == "One two three\nNext" && kept.len() == whole.len()
     // A run that is stopped keeps what was written until then.
     keep_draft(mut kept, trail)
