@@ -4,7 +4,8 @@ namespace threadlane
 // Threadlane, copies what changes into a database of this space, and passes on what the person does. That is then done
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
-const FAR_VERSION: u64 = 1
+// Raise this whenever a build before would read a call, a click or a view differently.
+const FAR_VERSION: u64 = 2
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -521,5 +522,35 @@ test "a linked space has the other computer's board, and a click is done there" 
         assert too_old("5-1", 16000000000) && !too_old("5-1", 14000000000) && !too_old("", 16000000000)
         assert lone_folder("/there") == "/code" && lone_folder("/none").is_empty()
         assert far_trouble(Far { host: "mac" }, 255).contains("SSH")
+    }
+}
+
+/// A type as it is written, without its comments.
+priv fn shape_of(source: str, name: str) -> str {
+    let out = ""
+    let inside = false
+    for line in std.text.lines(source) {
+        if line.contains("struct $name {") || line.contains("enum $name {") { inside = true }
+        if !inside { continue }
+        if !line.trim().starts_with("//") { out = "$out${line.trim()}\n" }
+        if line.ends_with("}") && (line == "}" || line.starts_with("@derive")) { break }
+    }
+    move out
+}
+
+test "a change to what linked computers exchange comes with a new version" {
+    provide { std.sys.Host } {
+        let all = ""
+        for (file, names) in [("far", "Mark Table Call Parcel Wish"), ("model", "Msg State"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("settings", "Settings"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("options", "Choose"), ("projects", "Found")
+            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("updates", "Upgrade"), ("tasks", "Copies"), ("rules", "Decided")] {
+            let source = std.sys.Fs.read_text("$file.blood")?
+            for name in names.split(" ") {
+                let shape = shape_of(source, name)
+                assert !shape.is_empty()
+                all = "$all$shape"
+            }
+        }
+        // If this fails, raise FAR_VERSION, then write the new version and number here.
+        assert "$FAR_VERSION ${hash_of(all)}" == "2 18412962522072289319"
     }
 }
