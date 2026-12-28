@@ -1,0 +1,274 @@
+namespace threadlane
+
+// Values of tasks.gone. A deleted task keeps its number, so nothing that points at it moves.
+const ARCHIVED: u64 = 1
+const DELETED: u64 = 2
+// Below the first, new runs wait. Below the second, the window warns.
+const DISK_STOP: u64 = 2000000
+const DISK_WARN: u64 = 10000000
+
+fn away(p: Project, k: u64) -> u64 { if k < p.gone.len() { p.gone[k] } else { 0 } }
+
+/// The branch or commit a task starts from. Empty means the checkout's current commit.
+fn base_of(p: Project, k: u64) -> str { if k < p.bases.len() && !p.bases[k].is_empty() { p.bases[k].clone() } else { p.base.clone() } }
+
+fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if text.trim().is_empty() { return "A task needs a description." }
+    // The check and the change are one statement, because the hub can start the task meanwhile.
+    if run_sql(mut db, "UPDATE tasks SET title = ?, rev = $TASK_REV WHERE id = ? AND gone = 0 AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [txt(text.trim()), num(p.ids[k])])? == 1 { "" }
+    else { "Stop ${tag(p, k)} before you change it." }
+}
+
+/// Give a run that no machine has started to another agent. The person's rules decide again whether it asks.
+fn assign(mut db: bsqlite.Database, team: Vec<Member>, p: Project, run: Run, to: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let node = if to.node.is_empty() { run.node.clone() } else { to.node.clone() }
+    run_sql(mut db, "UPDATE runs SET agent = ?, role = ?, model = ?, node = ?, approved = ?, waiting = '', due = 0, tries = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = '' AND session = '' AND publish = 0 AND plan = ''",
+        [txt(to.agent), txt(to.role), txt(to.model), txt(node), num(if run.approved && mode_for(team, Project { mode: 1 }, to.role) > 0 || mode_for(team, p, to.role) > 0 { 1 } else { 0 }), num(run.id)])? == 1
+}
+
+/// Whether a run can still go to another agent.
+fn unstarted(r: Run) -> bool { r.live && r.job.is_empty() && r.session.is_empty() && !r.publish && r.plan.is_empty() }
+
+/// Archive, restore or delete a task. Returns why it cannot, or empty.
+fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = s.projects[i]
+    let id = p.ids[k]
+    if gone == DELETED && away(p, k) != ARCHIVED { return "Archive ${tag(p, k)} first." }
+    for r in s.routines { if gone > 0 && r.task == id { return "${tag(p, k)} belongs to a routine. Remove the routine first." } }
+    let released: Vec<(u64, Vec<u64>)> = []
+    if gone == DELETED || (gone == ARCHIVED && !finished(p, k)) {
+        // Nothing should wait for work that will not come.
+        for other in 0..p.after.len() {
+            if !p.after[other].contains(id) { continue }
+            let left: Vec<u64> = []
+            for x in p.after[other] { if x != id { left.push(x) } }
+            released.push((p.ids[other], left))
+        }
+    }
+    let done = db.transaction_immediate { mut tx =>
+        if run_sql(mut tx, "UPDATE tasks SET gone = ?, rev = $TASK_REV WHERE id = ? AND NOT EXISTS(SELECT 1 FROM runs WHERE task = tasks.id AND live = 1)", [num(gone), num(id)])? == 0 { return false }
+        for (other, left) in released { set_after(mut tx, other, left)? }
+        if gone > 0 { let _ = run_sql(mut tx, "UPDATE pulls SET news = '[]' WHERE task = ?", [num(id)])? }
+        if gone == DELETED {
+            let _ = run_sql(mut tx, "UPDATE tasks SET title = '' WHERE id = ?", [num(id)])?
+            let _ = run_sql(mut tx, "DELETE FROM decisions WHERE run IN (SELECT id FROM runs WHERE task = ?)", [num(id)])?
+            let _ = run_sql(mut tx, "DELETE FROM pulls WHERE task = ?", [num(id)])?
+            let _ = run_sql(mut tx, "UPDATE runs SET prompt = '', output = '', changes = '', session = '', plan = '', rev = $RUN_REV WHERE task = ?", [num(id)])?
+        }
+        true
+    }?
+    if done { "" } else { "Stop ${tag(p, k)} first." }
+}
+
+/// A project's default starting point, or `current` for the checkout's commit.
+fn set_base(mut db: bsqlite.Database, project: u64, base: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = if base.trim() == "current" { "" } else { base.trim() }
+    if !name.is_empty() && !valid_ref(name) { return "$name is not a branch name." }
+    let _ = run_sql(mut db, "UPDATE projects SET base = ? WHERE id = ?", [txt(name), num(project)])?
+    ""
+}
+
+/// Agents' copies of projects on this computer, as the last look left them.
+@derive(Copy, std.Json) struct Copies { count: u64 = 0, kb: u64 = 0, removed: u64 = 0, kept: u64 = 0, checked: bool = false }
+
+priv fn free_kb(path: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/df", "-Pk", path.clone()])
+    cmd.stdout = .Capture
+    let r = execute(cmd)
+    if r.status == "Done" { df_free(r.output) } else { 0 }
+}
+
+/// The free space in the last line of `df -Pk`. The columns are counted from the end, because a name can hold spaces.
+priv fn df_free(text: str) -> u64 {
+    let words: Vec<str> = []
+    let line = ""
+    for next in std.text.lines(text.trim()) { line = next.clone() }
+    for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    for n in 1..words.len() { if words[n].ends_with("%") { return std.json.decode<u64>(words[n - 1]) ?? 0 } }
+    0
+}
+
+/// Note the free space for the window and for this hub's next runs.
+fn watch_disk(mut s: State) needs { std.sys.Process, std.sys.Fs } {
+    s.free = free_kb(s.home)
+    let _ = save_projects("${s.home}/disk", "${s.free}")
+}
+
+fn stored_disk(home: str) -> u64 needs { std.sys.Fs } { std.json.decode<u64>(std.sys.Fs.read_text("$home/disk") ?? "0") ?? 0 }
+fn stored_copies(home: str) -> Copies needs { std.sys.Fs } { std.json.decode<Copies>(std.sys.Fs.read_text("$home/copies.json") ?? "{}") ?? Copies {} }
+
+fn size_words(kb: u64) -> str { if kb >= 1000000 { "${kb / 1000000}.${kb / 100000 % 10} GB" } else { "${kb / 1000} MB" } }
+
+fn copies_words(c: Copies) -> str {
+    let done = if c.removed > 0 { "Removed ${c.removed}. " } else { "" }
+    if !c.checked { return "Looking…" }
+    if c.count == 0 { return "${done}No task has a copy of its project here." }
+    "$done${c.count} ${if c.count == 1 { "copy" } else { "copies" }}, ${size_words(c.kb)}.${if c.kept > 0 { " ${c.kept} could not be removed, because they are in use or have changes that are not committed." } else { "" }}"
+}
+
+/// Look at the copies, and remove those of archived tasks (`archived`) or of every task that is not running (`idle`).
+/// The branch stays, so a later run makes the copy again. Only files that Git ignores are lost.
+fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let s = State { projects: [], home: home.clone() }
+    let _ = sync(mut db, mut s)?
+    let c = Copies { checked: true }
+    let left: Vec<str> = []
+    for i in 0..s.projects.len() {
+        for k in 0..s.projects[i].tasks.len() {
+            let tree = task_tree(s.projects[i], k, "Local")
+            if tree.is_empty() || !valid_label(tree) { continue }
+            let path = tree_path(user, tree)
+            if !(std.sys.Fs.exists("$path/.git") ?? false) { continue }
+            if mode == "idle" || (mode == "archived" && away(s.projects[i], k) > 0) {
+                // It may have started since the last look.
+                let _ = sync(mut db, mut s)?
+                let busy = last_run(s.projects[i], k) is .Some(j) && s.projects[i].runs[j].live
+                // Without --force, Git refuses a copy with changes that are not committed.
+                if !busy && git(s.projects[i].directory, ["worktree", "remove", "--", path.clone()]).status == "Done" { c.removed += 1; continue }
+                c.kept += 1
+            }
+            left.push(move path)
+        }
+    }
+    c.count = left.len()
+    if !left.is_empty() {
+        let cmd = std.sys.argv_command(["/usr/bin/du", "-sk", "--"])
+        for path in left { std.sys.arg(mut cmd, path) }
+        cmd.stdout = .Capture
+        for line in std.text.lines(execute(cmd).output) { c.kb += std.json.decode<u64>(line[0..line.find("\t") ?? 0].trim()) ?? 0 }
+    }
+    let _ = save_projects("$home/copies.json", std.json.encode(c))
+    c
+}
+
+fn sweep_now(mode: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = base_dir()
+    let user = std.os.env("HOME") ?? return 2u8
+    if home.is_empty() { return 2u8 }
+    let lock = std.sys.Fs.lock_path_within("$home/copies.lock", std.time.seconds(60)) ?? return 2u8
+    defer lock.release()
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let _ = sweep(mut db, home, user, mode) ?? return 2u8
+    0u8
+}
+
+/// Look or clean up in a process of its own, because a large copy takes a while.
+fn sweep_later(mode: str) needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return
+    let _ = detached(std.sys.argv_command([exe.clone(), "--copies", mode.clone()]))
+}
+
+/// What can be done with the open task itself, at the end of its top line.
+fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
+    if running { return }
+    push(mut v)
+    if away(s.projects[s.project], k) > 0 {
+        button(mut v, "restore", "", "Restore", .Secondary, .PutAway(k, 0))
+        button(mut v, "delete", "", "Delete", .Quiet, .PutAway(k, DELETED))
+    } else if s.rewrite.is_empty() {
+        button(mut v, "edit", "pencil", "Edit", .Quiet, .Rewrite)
+        button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(k, ARCHIVED))
+    }
+}
+
+/// Give a run that has not started to the agent picked beside it.
+fn give_button(s: State, j: u64, mut v: ui.View<Msg>) {
+    let r = s.projects[s.project].runs[j]
+    if unstarted(r) && (r.agent != AGENTS[s.agent] || r.role != s.role) { button_sized(mut v, "assign", "", "Give to ${chosen(s)}", .Secondary, .Fill, .Assign(j)) }
+}
+
+/// The task's text, one field for each line.
+fn task_editor(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 10.0)
+    v.col("rewrite", ui.Box { style: box, gap: 2.0 }) { mut v =>
+        for n in 0..s.rewrite.len() {
+            entry(mut v, "line$n", if n == 0 { "What should the agent do?" } else { "Details" }, s.rewrite[n]) { move text => .RewriteLine(n, move text) }
+            v.on_key(.Enter, ui.Mods {}, .SaveTask)
+        }
+        rule(mut v, "rule")
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            button(mut v, "more", "plus", "Add a line", .Quiet, .RewriteLine(s.rewrite.len(), ""))
+            push(mut v)
+            button(mut v, "cancel", "", "Cancel", .Secondary, .Rewrite)
+            button(mut v, "save", "checkmark", "Save", .Primary, .SaveTask)
+        }
+    }
+}
+
+test "a task can be changed, given away, archived and deleted, but not while it runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let first = add_task(mut db, 1, "Add export", TASK, [])?
+        let second = add_task(mut db, 1, "Test it", TASK, [first])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert edit_task(mut db, s.projects[0], 0, "Add CSV export")?.is_empty() && !edit_task(mut db, s.projects[0], 0, " ")?.is_empty()
+        assert set_base(mut db, 1, "origin/main")?.is_empty() && !set_base(mut db, 1, "--upload-pack=x")?.is_empty()
+        let id = enqueue(mut db, first, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "*", approved: true })?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks[0] == "Add CSV export" && base_of(s.projects[0], 0) == "origin/main"
+        assert !edit_task(mut db, s.projects[0], 0, "x")?.is_empty() && !put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
+        // A run that the person approved stays approved, unless its new agent always asks.
+        let team: Vec<Member> = [Member { name: "Careful", mode: 0 }]
+        for (role, want) in [("", true), ("Careful", false)] {
+            assert unstarted(s.projects[0].runs[0]) && assign(mut db, team, s.projects[0], s.projects[0].runs[0], Run { task: 0, agent: "Claude", status: "", role: role.clone(), model: "opus" })?
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[0]
+            assert r.agent == "Claude" && r.role == role && r.model == "opus" && r.node == "Local" && r.approved == want
+        }
+        assert cancel(mut db, id)?
+        let _ = sync(mut db, mut s)?
+        assert !put_away(mut db, s, 0, 0, DELETED)?.is_empty() && put_away(mut db, s, 0, 0, ARCHIVED)?.is_empty()
+        let _ = sync(mut db, mut s)?
+        // The second task no longer waits for work that will not come.
+        assert away(s.projects[0], 0) == ARCHIVED && s.projects[0].after[1].is_empty() && put_away(mut db, s, 0, 0, DELETED)?.is_empty()
+        let b = State { projects: [] }
+        let _ = sync(mut db, mut b)?
+        assert away(b.projects[0], 0) == DELETED && b.projects[0].tasks[0].is_empty() && b.projects[0].runs[0].prompt.is_empty() && b.projects[0].ids[1] == second
+    }
+}
+
+test "free space is read from the end of the line" {
+    assert df_free("Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto home 971350180 1000 4155212 95% /System/Volumes/My Data\n") == 4155212
+    assert size_words(4155212) == "4.1 GB" && size_words(4155) == "4 MB"
+}
+
+test "a task starts from the chosen branch, and its removed copy comes back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-base-")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        for args in [["init", "--quiet", "--initial-branch=main"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "start"].to_vec(), ["checkout", "--quiet", "-b", "side"].to_vec(), ["commit", "--quiet", "--allow-empty", "-m", "side"].to_vec()] { assert git(repo, args).status == "Done" }
+        let main = git(repo, ["rev-parse", "main"]).output
+        let made = prepare(home, repo, "a", [], "main")
+        assert made.status == "Done" && git(made.output, ["rev-parse", "HEAD"]).output == main
+        assert save_projects("${made.output}/new", "x\n")
+        let r = Reply { status: "Done", output: "" }
+        checkpoint(mut r, repo, made.output, "a")
+        assert r.changes.contains("+x")
+        let wrong = prepare(home, repo, "b", [], "nope")
+        assert wrong.status == "Workspace failed" && wrong.output.contains("nope")
+        std.sys.Fs.make_dir_all("$home/board")?
+        let db = open_store("$home/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, repo)?
+        let task = add_task(mut db, 1, "a", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "a" })?
+        // It stays while the task is in progress, and while it has changes that are not committed.
+        let c = sweep(mut db, "$home/board", home, "idle")?
+        assert c.count == 1 && c.kept == 1
+        assert cancel(mut db, id)? && save_projects("${made.output}/more", "y\n")
+        assert sweep(mut db, "$home/board", home, "idle")?.kept == 1 && sweep(mut db, "$home/board", home, "archived")?.kept == 0
+        std.sys.Fs.remove("${made.output}/more")?
+        let gone = sweep(mut db, "$home/board", home, "idle")?
+        assert gone.removed == 1 && gone.count == 0 && !std.sys.Fs.exists(made.output)?
+        let back = prepare(home, repo, "a", [], "main")
+        assert back.status == "Done" && std.sys.Fs.exists("${back.output}/new")?
+    }
+}

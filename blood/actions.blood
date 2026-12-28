@@ -46,7 +46,7 @@ fn deeds_problem(deeds: Vec<Deed>) -> str {
 }
 
 /// A branch, tag or commit that is safe in an address and as an argument.
-priv fn valid_ref(name: str) -> bool {
+fn valid_ref(name: str) -> bool {
     if name.is_empty() || name.len() > 200 || name.starts_with("-") || name.starts_with("/") || name.contains("..") { return false }
     for c in name.chars() {
         if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/') { return false }

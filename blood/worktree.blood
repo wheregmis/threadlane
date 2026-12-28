@@ -27,20 +27,28 @@ fn branch(tree: str) -> str { "threadlane-blood/$tree" }
 fn tree_path(home: str, tree: str) -> str { "$home/.threadlane-worktrees/$tree" }
 
 /// Check out the task's own branch, reusing it on later runs. The output is the worktree root.
-fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>) -> Reply needs { std.sys.Process, std.sys.Fs } {
+fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply needs { std.sys.Process, std.sys.Fs } {
     let path = tree_path(home, tree)
     if std.sys.Fs.exists("$path/.git") ?? false { return Reply { status: "Done", output: move path } }
     std.sys.Fs.make_dir_all("$home/.threadlane-worktrees") ?? return Reply { status: "Workspace failed", output: "Cannot create $home/.threadlane-worktrees." }
     let name = branch(tree)
     let known = git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"])
     let _ = git(cwd, ["worktree", "prune"])
+    if known.status != "Done" && base.starts_with("origin/") {
+        // Offline, the last known state of the branch is still a good start.
+        let _ = git(cwd, ["fetch", "--quiet", "origin", "+refs/heads/${base[7..base.len()]}:refs/remotes/$base"])
+    }
+    let start = if base.is_empty() { "HEAD" } else { base.clone() }
+    if known.status != "Done" && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != "Done" {
+        return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
+    }
     let made = if known.status == "Done" { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
-        else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), "HEAD"]) }
+        else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), start.clone()]) }
     if made.status != "Done" { return Reply { status: "Workspace failed", output: made.output.clone() } }
-    if known.status == "Done" || bases.is_empty() { return Reply { status: "Done", output: move path } }
+    if known.status == "Done" || (bases.is_empty() && base.is_empty()) { return Reply { status: "Done", output: move path } }
     // Start from the work of the tasks this one waited for.
-    for base in bases {
-        let from = branch(base)
+    for other in bases {
+        let from = branch(other)
         if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/$from"]).status != "Done" { continue }
         if git(path, ["merge", "--quiet", "--no-edit", "--no-verify", from.clone()]).status == "Done" { continue }
         let _ = git(cwd, ["worktree", "remove", "--force", "--", path.clone()])
@@ -90,7 +98,9 @@ fn publish(home: str, t: Ticket, title: str, text: str) -> Reply needs { std.sys
     if pushed.status != "Done" { return Reply { status: "Publish failed", output: pushed.output.clone() } }
     let known = gh(path, ["pr", "view", name.clone(), "--json", "url", "--jq", ".url"])
     if known.status == "Done" { return move known }
-    let made = gh(path, ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(title), "--body", text.clone()])
+    let args: Vec<str> = ["pr", "create", "--draft", "--head", name.clone(), "--title", subject(title), "--body", text.clone()]
+    if !t.base.is_empty() { args.push("--base"); args.push(if t.base.starts_with("origin/") { t.base[7..t.base.len()].clone() } else { t.base.clone() }) }
+    let made = gh(path, args)
     if made.status != "Done" { made.status = "Publish failed" }
     move made
 }
@@ -142,19 +152,19 @@ test "a task starts from the changes it waits for and reports a conflict" {
             assert git(repo, args).status == "Done"
         }
         for (tree, file) in [("a", "same"), ("b", "other"), ("c", "same")] {
-            let made = prepare(home, repo, tree, [])
+            let made = prepare(home, repo, tree, [], "")
             assert made.status == "Done" && save_projects("${made.output}/$file", "$tree\n")
             let r = Reply { status: "Done", output: "" }
             checkpoint(mut r, repo, made.output, tree)
             assert r.changes.contains("+$tree")
         }
-        let both = prepare(home, repo, "d", ["a", "b"])
+        let both = prepare(home, repo, "d", ["a", "b"], "")
         assert both.status == "Done" && std.sys.Fs.exists("${both.output}/same")? && std.sys.Fs.exists("${both.output}/other")?
         assert save_projects("${both.output}/mine", "d\n")
         let r = Reply { status: "Done", output: "" }
         checkpoint(mut r, repo, both.output, "d")
         assert r.changes.contains("mine") && !r.changes.contains("other")
-        assert prepare(home, repo, "e", ["a", "c"]).status == "Workspace failed"
+        assert prepare(home, repo, "e", ["a", "c"], "").status == "Workspace failed"
         assert !std.sys.Fs.exists(tree_path(home, "e"))? && git(repo, ["rev-parse", "--verify", "--quiet", branch("e")]).status != "Done"
     }
 }

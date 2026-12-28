@@ -17,7 +17,7 @@ priv fn acts(s: State) -> Vec<Act> {
     if s.task is .Some(k) && k < s.projects[i].tasks.len() && s.page == 2 && !s.creating && !s.adding {
         let last = last_run(s.projects[i], k)
         if active(s, k) { if last is .Some(j) { all.push(Act { symbol: "stop.fill", label: "Stop this task", detail: tag(s.projects[i], k), msg: .Stop(j) }) } }
-        else { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
+        else if away(s.projects[i], k) == 0 { all.push(Act { symbol: "play.fill", label: "Run this task", detail: tag(s.projects[i], k), msg: .Run }) }
         if last is .Some(j) && !s.projects[i].runs[j].changes.is_empty() { all.push(Act { symbol: "doc.text", label: "Review changes", detail: tag(s.projects[i], k), msg: .Review(j, 0) }) }
     }
     if !s.creating { all.push(Act { symbol: "plus", label: "New task", detail: here.clone(), keys: "⌘N", msg: .NewTask }) }
@@ -34,6 +34,7 @@ priv fn acts(s: State) -> Vec<Act> {
         let p = s.projects[n]
         for m in 0..p.tasks.len() {
             let k = p.tasks.len() - 1 - m
+            if away(p, k) > 0 { continue }
             all.push(Act { symbol: "checklist", label: headline(p.tasks[k], 90), detail: "${project_name(p)} · ${tag(p, k)} · ${state(p, k)}", msg: .Open(n, k) })
         }
     }
@@ -64,7 +65,7 @@ fn shortcuts(s: State, mut v: ui.View<Msg>) {
     if s.review.open { v.key(.Escape, ui.Mods {}, .CloseReview) }
     else if s.creating || s.adding { v.key(.Escape, ui.Mods {}, .Go(s.page)) }
     // Leaving a task drops the reply being written, so Escape does not do that.
-    else if s.page == 2 && s.task.is_some() && s.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(2)) }
+    else if s.page == 2 && s.task.is_some() && s.rewrite.is_empty() && s.follow.trim().is_empty() { v.key(.Escape, ui.Mods {}, .Go(2)) }
 }
 
 fn palette(s: State, mut v: ui.View<Msg>) {

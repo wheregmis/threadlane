@@ -66,11 +66,12 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
         s.rules = move found
         changed = true
     }
-    let modes = db.query("SELECT id, mode FROM projects")?
+    let modes = db.query("SELECT id, mode, base FROM projects")?
     for i in 0..modes.len() {
         for p in mut s.projects {
-            if p.id != num_at(modes, i, 0) || p.mode == num_at(modes, i, 1) { continue }
+            if p.id != num_at(modes, i, 0) || (p.mode == num_at(modes, i, 1) && p.base == text_at(modes, i, 2)) { continue }
             p.mode = num_at(modes, i, 1)
+            p.base = text_at(modes, i, 2)
             changed = true
         }
     }

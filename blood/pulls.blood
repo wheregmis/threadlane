@@ -144,7 +144,7 @@ fn poll_pulls() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Pr
 
 priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     find_pulls(mut db)?
-    let rows = db.query("SELECT task, url FROM pulls WHERE state NOT IN ('MERGED', 'CLOSED') ORDER BY task")?
+    let rows = db.query("SELECT task, url FROM pulls WHERE state NOT IN ('MERGED', 'CLOSED') AND task NOT IN (SELECT id FROM tasks WHERE gone > 0) ORDER BY task")?
     for i in 0..rows.len() {
         let url = text_at(rows, i, 1)
         let seen = gh(home, ["pr", "view", url.clone(), "--json", "state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup,reviews,comments"])
@@ -165,7 +165,7 @@ priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, s
 fn has_pulls(s: State) -> bool {
     for p in s.projects {
         for r in p.runs {
-            if !r.publish || r.live || opened_pull(r.output).is_empty() { continue }
+            if !r.publish || r.live || away(p, r.task) > 0 || opened_pull(r.output).is_empty() { continue }
             let known = pull_of(s, p.ids[r.task])
             if known is .Some(x) && (x.state == "MERGED" || x.state == "CLOSED") { continue }
             return true

@@ -115,7 +115,7 @@ fn badge(mut v: ui.View<Msg>, count: u64) {
 /// The symbol and colour of a run status. Unknown statuses are failures the hub described in words.
 fn tone(status: str) -> (str, u32) {
     match status {
-        "Not started" => ("circle.dashed", MUTED)
+        "Not started" | "Archived" => ("circle.dashed", MUTED)
         "Queued" => ("clock", MUTED)
         "Running" | "Approved" | "Declining" => ("play.fill", BLUE)
         "Waiting on you" => ("hand.raised.fill", AMBER)
