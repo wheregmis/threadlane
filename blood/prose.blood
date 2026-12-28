@@ -223,7 +223,9 @@ priv fn wrap(line: Vec<Piece>, width: f32, measure: |Piece| -> f32) -> Vec<Vec<P
         for w in 0..words.len() {
             // A space or a line end closes the group that came before it.
             if (w > 0 || end || line[i].text == "\n") && !group.is_empty() {
-                let space = if gap && used > 0.0 { measure(Piece { text: " ", code: false }) } else { 0.0 }
+                // Inside code, the space is as wide as its letters.
+                let inside = used > 0.0 && group[0].code && rows[rows.len() - 1][rows[rows.len() - 1].len() - 1].code
+                let space = if gap && used > 0.0 { measure(Piece { text: " ", code: inside }) } else { 0.0 }
                 if used > 0.0 && used + space + size > width { rows.push([]); used = 0.0; space = 0.0 }
                 for k in 0..group.len() {
                     let r = rows.len() - 1
@@ -320,6 +322,12 @@ priv fn table(mut v: ui.View<Msg>, rows: Vec<Vec<Vec<Piece>>>, width: f32) {
 }
 
 priv fn ten(p: Piece) -> f32 { p.text.len().to_f32() * 10.0 }
+/// As in the real fonts, a space is narrow in text and as wide as any letter in code.
+priv fn like_fonts(p: Piece) -> f32 {
+    let w = 0.0f32
+    for i in 0..p.text.len() { w += if p.code || p.text.byte(i) != 32 { 7.0 } else { 3.0 } }
+    w
+}
 priv fn plain(s: str) -> Piece { Piece { text: s.clone() } }
 priv fn bold(s: str) -> Piece { Piece { text: s.clone(), bold: true } }
 
@@ -343,4 +351,16 @@ test "Markdown becomes styled pieces, and a link says where it goes" {
     assert got.any(|p| p.text == "b" && p.bold) && got.any(|p| p.text == "i" && p.italic) && got.any(|p| p.text == "c" && p.code)
     assert got.any(|p| p.text == "docs" && p.link == "https://a.dev/x") && got.any(|p| p.text == " (a.dev)")
     assert !got.any(|p| p.text.contains("f") && !p.link.is_empty())
+}
+
+test "a line with code in it never gets more words than it has room for" {
+    let said = "T-3 fixed `add(a, b)` to return the sum and added a regression test for `add(5, 2) == 7`. The test failed before the fix and passed afterward with `python3 -B -m unittest -v`."
+    let .Words { line, level: _ } = parse(said)[0].body else { assert false; return }
+    for width in 200..1000u64 {
+        for row in wrap(line, width.to_f32(), like_fonts) {
+            let used = 0.0f32
+            for p in row { used += like_fonts(p) }
+            assert used <= width.to_f32()
+        }
+    }
 }
