@@ -107,10 +107,7 @@ fn serve(node: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.
     let pool = std.os.env("THREADLANE_POOL") ?? return 2u8
     let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
     if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }
-    let installed: Vec<str> = []
-    for i in 0..AGENTS.len() {
-        if std.sys.which(BINS[i], .AllowScripts) is .Some(_) { installed.push(AGENTS[i].clone()) }
-    }
+    let installed = installed_agents()
     let stamp = "$pool/worker-$node"
     let last = 0i64
     loop {
@@ -144,12 +141,16 @@ fn valid_label(name: str) -> bool {
     true
 }
 
-fn available(pool: str, node: str, agent: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
     let path = "$pool/worker-$node"
-    let meta = std.sys.Fs.stat(path) ?? return false
-    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return false }
-    let raw = std.sys.Fs.read_text(path) ?? return false
-    let installed = std.json.decode<Vec<str>>(raw) ?? return false
+    let meta = std.sys.Fs.stat(path) ?? return .None
+    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    .Some(std.json.decode<Vec<str>>(raw) ?? return .None)
+}
+
+fn available(pool: str, node: str, agent: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(installed) = roster(pool, node) else { return false }
     installed.contains(AGENTS[agent])
 }
 

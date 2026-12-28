@@ -1,9 +1,7 @@
 namespace threadlane
 
-const PROJECTS: [str; 3] = ["web", "api", "infra"]
-const PAGES: [str; 9] = ["Inbox", "Chat", "Tasks", "Usage", "Team", "Routines", "Machines", "Memory", "Settings"]
+const PAGES: [str; 5] = ["Inbox", "Chat", "Tasks", "Run history", "Machines"]
 const LANES: [str; 4] = ["Queued", "Running", "Waiting on you", "Done"]
-const WORK: [str; 3] = ["Audit log export", "Export endpoint", "Stage migration"]
 
 fn panel(mut v: ui.View<Msg>, color: ui.Color, pad: f32) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(color), radius: 8.0, pad: ui.Insets.all(pad) })
@@ -12,58 +10,13 @@ fn panel(mut v: ui.View<Msg>, color: ui.Color, pad: f32) -> ui.StyleId {
 fn action(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg) {
     let t = ui.Theme.dark()
     let st = v.style(ui.Style {
-        bg: .Some(if active { t.border } else { t.bg })
-        hover_bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(8.0)
+        bg: .Some(if active { ui.Color.from_rgb(0x304664, 1.0) } else { ui.Color.from_rgb(0x1b1c20, 1.0) })
+        hover_bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0)
     })
-    v.row(label, ui.Box { style: st }) { mut v =>
+    v.row(label, ui.Box { w: .Hug, style: st }) { mut v =>
         v.text("label", label, ui.StyleId.none())
     }
     v.on_click(move msg)
-}
-
-fn board(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let lane = panel(mut v, t.surface, 10.0)
-    let card = panel(mut v, t.border, 12.0)
-    let p = s.projects[s.project]
-    let titles = ["T-0416   Tests for the export", "T-0415   ${WORK[s.project]}", "T-0409   Fix flaky login test"]
-    let columns = [0u64, 1, 3, 0]
-    v.row("modes", ui.Box {}) { mut v =>
-        action(mut v, if s.list { "▥  Board" } else { "☷  List" }, false, .List)
-    }
-    v.row("lanes", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-        for i in 0..4u64 {
-            if !s.list || i == 0 {
-                v.col(LANES[i], ui.Box { w: .Fill, h: .Fill, style: lane, gap: 10.0 }) { mut v =>
-                    if !s.list { v.text("status", LANES[i], ui.StyleId.none()) }
-                    {
-                        for k in 0..p.tasks.len() {
-                            let status = latest(p, k)
-                            let col = match status { "Running" => 1u64, "Waiting on you" => 2, "Done" => 3, _ => 0 }
-                            if !s.list && col != i { continue }
-                            v.col("new$k", ui.Box { style: card, gap: 6.0 }) { mut v =>
-                                v.text("name", p.tasks[k], ui.StyleId.none())
-                                v.text("state", status, muted)
-                            }
-                            v.on_click(.Task(k))
-                        }
-                    }
-                    for j in 0..3u64 {
-                        if s.list || columns[j] == i {
-                            v.col("task$j", ui.Box { style: card, gap: 7.0 }) { mut v =>
-                                v.text("title", titles[j], ui.StyleId.none())
-                                if s.list { v.text("lane", LANES[columns[j]], muted) }
-                                v.text("agent", if j == 1 { "Backend Developer · 0:04" } else { "Engineer · 09:46" }, muted)
-                                if j == 1 { v.text("progress", "Latest: running cargo test", muted) }
-                            }
-                            v.on_click(.Detail(titles[j].clone()))
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 pub fn main() -> u8 {
@@ -71,6 +24,10 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--threadlane-worker" { return work(args[1], "Local", ".") }
         if args.len() == 2 && args[0] == "--claude-hook" { return claude_hook(args[1]) }
+        if args.len() == 2 && args[0] == "--connect" { return connect(args[1], 0) }
+        if args.len() == 3 && args[0] == "--ssh-link" { return connect(args[1], std.json.decode<u64>(args[2]) ?? return 2u8) }
+        if args.len() == 2 && args[0] == "--relay-stdio" { return relay_stdio(args[1]) }
+        if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if !args.is_empty() && args[0] == "--run-task" { return run_local(args) }
         let home = std.os.env("HOME") ?? return 2u8
@@ -79,15 +36,19 @@ pub fn main() -> u8 {
         if std.sys.Fs.exists(path) ?? return 2u8 {
             let raw = std.sys.Fs.read_text(path) ?? return 2u8
             s.projects = std.json.decode<Vec<Project>>(raw) ?? return 2u8
-            if s.projects.len() != PROJECTS.len() { return 2u8 }
+            if s.projects.is_empty() { return 2u8 }
         }
-        s.workspace = std.os.env("THREADLANE_WORKSPACE") ?? "."
+        let cwd = std.path.resolve(".") ?? (std.os.env("PWD") ?? ".")
+        let root = std.os.env("THREADLANE_WORKSPACE") ?? cwd.clone()
+        load_workspace(mut s, if root.starts_with("/") { root.clone() } else { std.path.join(cwd, root) })
         restore_jobs(mut s)
+        attach_links(mut s, home)
         ui.app.run("Threadlane", 1240.0, 760.0, move s, draw) { mut state, move msg, mut cmds =>
             if state.reconnect {
                 state.reconnect = false
                 if !(msg is .Tick) { cmds.after(std.time.millis(1), .Tick) }
             }
+            if msg is .Scan { state.scanning = false }
             let save = match msg {
                 .Auto => {
                     state.notice = "No idle machine has this agent available."
@@ -95,7 +56,7 @@ pub fn main() -> u8 {
                         if busy(state, state.nodes[i]) { continue }
                         let ready = if i == 0 {
                             std.sys.which(BINS[state.agent], .AllowScripts) is .Some(_)
-                        } else { available(state.pool, state.nodes[i], state.agent) }
+                        } else { available(route(state, state.nodes[i]), state.nodes[i], state.agent) }
                         if ready {
                             state.target = i
                             state.notice = ""
@@ -120,10 +81,19 @@ pub fn main() -> u8 {
                 .Tick => {
                     poll(mut state, mut cmds)
                 }
-                .Submit | .Decide(_) => true
+                .OpenFolder => open_folder(mut state)
+                .Submit => {
+                    if !state.creating && state.page == 1 { send_chat(mut state, mut cmds) }
+                    true
+                }
                 _ => false
             }
             on(mut state, move msg, mut cmds)
+            if state.page == 4 && !state.scanning {
+                update_machines(mut state)
+                state.scanning = true
+                cmds.after(std.time.seconds(2), .Scan)
+            }
             if save {
                 let data = std.json.encode(state.projects)
                 state.save_error = !save_projects(path, data)
@@ -141,60 +111,71 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let root = panel(mut v, t.bg, 0.0)
     let p = s.projects[s.project]
     v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.col("sidebar", ui.Box { w: .Fixed(192.0), h: .Fill, gap: 5.0, style: card }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(212.0), h: .Fill, gap: 6.0, style: card }) { mut v =>
+            v.spacer("traffic", .Fixed(1.0), .Fixed(12.0))
             v.text("brand", "◩   Threadlane", heading)
-            v.text("space", "●   Work", muted)
-            for i in 0..3u64 {
-                action(mut v, PAGES[i], s.page == i, .Go(i))
+            v.spacer("space", .Fixed(1.0), .Fixed(14.0))
+            for i in [2u64, 1, 0, 3] {
+                if i == 0 {
+                    let pending_count = 0u64
+                    for job in s.live { if !job.request.is_empty() { pending_count += 1 } }
+                    let label = if pending_count == 0 { "Inbox" } else { "Inbox    $pending_count" }
+                    action(mut v, label, s.page == i, .Go(i))
+                } else { action(mut v, PAGES[i], s.page == i, .Go(i)) }
             }
-            v.text("projects", "Projects", muted)
-            for i in 0..3u64 {
-                action(mut v, "□   ${PROJECTS[i]}", s.project == i, .Pick(i))
+            v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
+            v.text("folders", "Projects", muted)
+            v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                for i in 0..s.projects.len() {
+                    v.col("project$i", ui.Box {}) { mut v =>
+                        let name = short_label(project_name(s.projects[i]), 19)
+                        action(mut v, "□   $name", s.project == i, .Pick(i))
+                    }
+                }
             }
-            v.text("manage", "Manage", muted)
-            for i in 3..6u64 {
-                action(mut v, PAGES[i], s.page == i, .Go(i))
-            }
-            v.spacer("tail", .Fixed(1.0), .Fill)
-            action(mut v, "Machines  ·  ${s.nodes.len()}", s.page == 6, .Go(6))
+            action(mut v, "+  Open folder…", s.adding, .AddFolder)
+            v.spacer("split", .Fixed(1.0), .Fixed(8.0))
+            action(mut v, "Machines  ·  ${s.nodes.len()}", s.page == 4, .Go(4))
         }
-        v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(20.0) }) { mut v =>
-            v.row("header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text("name", PROJECTS[s.project], heading)
-                v.spacer("gap", .Fill, .Fixed(1.0))
-                action(mut v, "Space chat", false, .Go(1))
-                action(mut v, "+  New task…", true, .NewTask)
+        v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("name", if s.adding { "Open a project" } else { PAGES[s.page] }, heading)
+                if s.page != 0 && s.page != 4 && !s.adding {
+                    v.text("context", " /   ${short_label(project_name(p), 32)}", muted)
+                }
+                v.spacer("right", .Fill, .Fixed(1.0))
+                if s.creating || s.adding { action(mut v, "Cancel", false, .Go(s.page)) }
+                else { action(mut v, "+  New task", true, .NewTask) }
             }
             if s.save_error { v.text("error", "Could not save changes to disk.", heading) }
             for job in s.live {
-                if !job.request.is_empty() {
+                if !job.request.is_empty() && s.page != 0 {
                     action(mut v, "Approval needed  →  Inbox", true, .Go(0))
                     break
                 }
             }
             if s.reconnect { action(mut v, "Refresh restored jobs", true, .Refresh) }
-            v.text("scope", "Local tasks    ·    One agent per machine    ·    Sample cards are read-only", muted)
-            v.row("tabs", ui.Box { gap: 6.0 }) { mut v =>
-                for i in [1u64, 2, 4, 5, 7, 8] {
-                    action(mut v, PAGES[i], s.page == i, .Go(i))
+            if s.adding {
+                v.text("hint", "Local checkout directory", muted)
+                v.row("path", ui.Box { style: card, gap: 10.0, align: .Center }) { mut v =>
+                    v.field("folder", "/absolute/path/to/repository", s.folder, ui.FieldSpec { w: .Fill }) { move text => .Folder(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .OpenFolder)
+                    action(mut v, "Open folder", true, .OpenFolder)
                 }
-            }
-            if s.creating || s.page == 1 {
-                if !s.creating {
-                    v.spacer("above", .Fixed(1.0), .Fill)
-                    v.text("request", "Add an audit log export to the admin page, CSV and JSON, with tests.", ui.StyleId.none())
-                    v.text("lead", "Lead    ·    09:42", muted)
-                    v.text("reply", "I planned two tasks. T-0415 adds the export. T-0416 writes the tests once it lands.", ui.StyleId.none())
-                    action(mut v, "T-0415   View board", false, .Go(2))
-                    for k in 0..p.messages.len() { v.text("sent$k", p.messages[k], heading) }
-                }
-                v.row("composer", ui.Box { style: card, align: .Center }) { mut v =>
-                    let prompt = if s.creating { "Task title" } else { "Tell your team what you need…" }
-                    v.field("draft", prompt, if s.creating { p.task_draft } else { p.draft }, ui.FieldSpec { w: .Fill }) { move value => .Edit(move value) }
+                if !s.notice.is_empty() { v.text("problem", s.notice, muted) }
+            } else if s.creating || s.page == 1 {
+                if !s.creating { transcript(s, mut v) }
+                else { v.text("path", "New task   ·   ${s.workspace}", muted) }
+                if !s.notice.is_empty() { v.text("problem", s.notice, muted) }
+                v.row("composer", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
+                    let placeholder = if s.creating { "What should the agent do?" } else { "Message ${AGENTS[s.agent]}…" }
+                    v.field(if s.creating { "task-entry" } else { "chat-entry" }, placeholder, if s.creating { p.task_draft } else { p.draft }, ui.FieldSpec { w: .Fill }) { move value => .Edit(move value) }
+                    v.on_key(.Enter, ui.Mods {}, .Submit)
                     action(mut v, if s.creating { "Create" } else { "Send" }, true, .Submit)
                 }
             } else if !s.selected.is_empty() && s.page == 2 {
-                v.text("task", s.selected, heading)
+                let chunks = output_lines(short_label(s.selected, 240))
+                for j in 0..chunks.len() { v.text("task$j", chunks[j], heading) }
                 action(mut v, "← Back to tasks", true, .Go(2))
                 if s.task is .Some(k) {
                     v.text("policy", "Approve in Inbox before launch. OpenCode and Antigravity may edit this workspace.", muted)
@@ -222,7 +203,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                 v.col("run$j", ui.Box { gap: 6.0, style: card }) { mut v =>
                                     v.text("status", "${run.agent}   ·   ${run.status}", heading)
                                     v.text("where", run.node, muted)
-                                    if !run.prompt.is_empty() { v.text("prompt", run.prompt, muted) }
+                                    if !run.prompt.is_empty() { v.text("prompt", short_label(run.prompt, 90), muted) }
                                     if !run.session.is_empty() {
                                         if s.nodes.contains(run.node) && !busy(s, run.node) {
                                             action(mut v, "Resume session", false, .Resume(j))
@@ -240,7 +221,6 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             } else if s.page == 2 {
                 board(s, mut v)
             } else if s.page == 0 {
-                v.text("inbox", "Inbox", heading)
                 v.scroll("requests", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                     let count = 0u64
                     for job in s.live {
@@ -250,7 +230,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         let j = job.index
                         let run = s.projects[i].runs[j]
                         v.col("request$i-$j", ui.Box { style: card, gap: 8.0 }) { mut v =>
-                            v.text("source", "${PROJECTS[i]}   ·   ${run.agent} on ${run.node}   ·   Task ${run.task + 1}", heading)
+                            v.text("source", "${project_name(s.projects[i])}   ·   ${run.agent} on ${run.node}   ·   Task ${run.task + 1}", heading)
                             let lines = output_lines(job.question)
                             for n in 0..lines.len() { v.text("part$n", lines[n], ui.StyleId.none()) }
                             v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
@@ -261,56 +241,29 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                     if count == 0 { v.text("none", "No pending approvals", muted) }
                 }
-            } else if s.page == 6 {
-                v.text("machines", "Machines", heading)
-                v.text("hint", "Select a worker for the next task. Resumed sessions stay on the original worker.", muted)
+            } else if s.page == 4 {
+                v.text("hint", "Select the machine to use for the next task.", muted)
                 for i in 0..s.nodes.len() {
                     let name = s.nodes[i]
-                    let label = if busy(s, name) { "$name   ·   Busy" } else { "$name   ·   Select for next task" }
+                    let transport = if s.ssh.contains(name) { "SSH  ·  $name" } else { name.clone() }
+                    let status = if i < s.machines.len() { s.machines[i].clone() } else { "Checking…" }
+                    let label = if busy(s, name) { "$transport   ·   Busy   ·   $status" } else { "$transport   ·   $status" }
                     action(mut v, label, s.target == i, .Target(i))
                 }
             } else {
-                let rows = match s.page {
-                    3 => ["Codex     38% used", "Claude     12% used"]
-                    4 => ["Lead     ·     Assisted", "Engineer     ·     Codex"]
-                    5 => ["Review open pull requests     ·     Daily", "Dreaming     ·     Nightly"]
-                    7 => ["Instructions     ·     12 notes", "Task progress     ·     48 files"]
-                    _ => ["Ceiling     ·     Autonomous", "Lead mode     ·     Assisted"]
-                }
-                v.text("section", PAGES[s.page], heading)
-                for i in 0..2u64 {
-                    v.row("item$i", ui.Box { style: card }) { mut v => v.text("value", rows[i], ui.StyleId.none()) }
-                }
+                history(p, mut v)
             }
         }
     }
-}
-
-test "project drafts, new tasks and approvals are local" {
-    let s = State {}
-    let cmds = ui.Cmds.new<Msg>()
-    on(mut s, .Go(1), mut cmds)
-    on(mut s, .Edit("Keep draft"), mut cmds)
-    on(mut s, .NewTask, mut cmds)
-    on(mut s, .Edit("Write tests"), mut cmds)
-    on(mut s, .Submit, mut cmds)
-    assert s.page == 2
-    assert s.projects[0].tasks[0] == "Write tests"
-    assert s.projects[0].draft == "Keep draft"
-    on(mut s, .Go(0), mut cmds)
-    on(mut s, .Decide(true), mut cmds)
-    on(mut s, .Pick(1), mut cmds)
-    assert s.projects[1].decision.is_empty()
-    assert s.projects[1].tasks.is_empty()
-    assert s.projects[0].decision == "Approved by you"
 }
 
 test "render and navigate the desktop shell" {
     let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
     let sh = ui.Window.headless(.Dark)
     let s = State {}
-    for i in 0..9u64 {
+    for i in 0..PAGES.len() {
         navigate(mut s, i)
+        w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert w.control(ui.key("window").child("sidebar").child("Tasks")).is_some()
     }
@@ -337,10 +290,12 @@ test "agent detail offers Run and keeps results tied to the original project" {
     let cmds = ui.Cmds.new<Msg>()
     s.projects[0].tasks.push("Check tests")
     on(mut s, .Task(0), mut cmds)
+    w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.control(ui.key("window").child("project").child("agents").child("Run task")).is_some()
     s.projects[0].runs.push(Run { task: 0, status: "Running", agent: "Codex" })
     s.live.push(Live { project: 0, index: 0, dir: "unused" })
+    s.projects.push(Project {})
     on(mut s, .Pick(1), mut cmds)
     assert s.task.is_none()
     assert s.live[0].project == 0
@@ -351,10 +306,12 @@ test "Inbox renders a live permission request from a different project" {
     let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
     let sh = ui.Window.headless(.Dark)
     let s = State {}
+    s.projects.push(Project {})
     s.projects[1].tasks.push("Review")
     s.projects[1].runs.push(Run { task: 0, status: "Waiting on you", agent: "Claude", node: "mac" })
     s.live.push(Live { project: 1, index: 0, dir: "/tmp/test", request: "/tmp/test/.ask-1", question: "Read notes?" })
     navigate(mut s, 0)
+    w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let buttons = ui.key("window").child("project").child("requests").child("request1-0").child("answer")
     assert w.control(buttons.child("Approve once")).is_some()

@@ -38,14 +38,15 @@ fn submit_run(mut s: State, mut cmds: ui.Cmds<Msg>, session: str) needs { std.sy
     let idx = s.projects[i].runs.len()
     let prompt = if session.is_empty() { s.projects[i].tasks[k].clone() } else { s.follow.trim() }
     if prompt.is_empty() { return }
-    if s.target != 0 && !available(s.pool, node, s.agent) {
+    let pool = route(s, node)
+    if s.target != 0 && !available(pool, node, s.agent) {
         s.notice = "$node is offline or does not advertise ${AGENTS[s.agent]}."
         return
     }
     let ticket = Ticket { review: s.desktop, agent: s.agent, prompt: prompt.clone(), session: session.clone(), node: node.clone() }
     s.projects[i].runs.push(Run { task: k, agent: AGENTS[s.agent], status: "Dispatch failed", node: node.clone(), session: session.clone(), prompt: prompt.clone() })
     if s.target != 0 {
-        let dir = std.test.TempDir.new_in(s.pool, "job-") ?? return
+        let dir = std.test.TempDir.new_in(pool, "job-") ?? return
         if !save_projects("${dir.path()}/ticket", std.json.encode(ticket)) {
             dir.close_quiet()
             return
@@ -301,7 +302,7 @@ fn cleanup(mut s: State) needs { std.sys.Fs } {
 
 test "worker approval is bound to one question and results route after navigation" {
     provide { std.sys.MemFs } {
-        let s = State {}
+        let s = State { projects: [Project {}, Project {}, Project {}] }
         let cmds = ui.Cmds.new<Msg>()
         let dir = "/pool/.job-test"
         let q = "$dir/.ask-1"
@@ -338,7 +339,7 @@ test "a legacy run can still be opened without a worker or session" {
 
 test "desktop restart recovers an outstanding approval without reissuing its prompt" {
     provide { std.sys.MemFs } {
-        let s = State {}
+        let s = State { projects: [Project {}, Project {}, Project {}] }
         let path = "/pool/.job-restart"
         std.sys.Fs.make_dir_all("$path/.ask-new") ?? { assert false; return }
         let t = Ticket { agent: 0, node: "build", prompt: "review", session: "a-1", review: true }
@@ -356,5 +357,70 @@ test "desktop restart recovers an outstanding approval without reissuing its pro
         assert busy(restored, "build")
         assert !busy(restored, "Local")
         assert restored.projects[2].runs[0].session == "a-1"
+    }
+}
+
+fn send_chat(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let i = s.project
+    let text = s.projects[i].draft.trim()
+    if text.is_empty() {
+        s.notice = "Enter a message."
+        return
+    }
+    let prior = s.projects[i].runs.len()
+    let k = s.projects[i].tasks.len()
+    let session = ""
+    // Keep a conversation on the same project, machine and provider.
+    for n in 0..prior {
+        let r = s.projects[i].runs[prior - 1 - n]
+        if r.node == s.nodes[s.target] && r.agent == AGENTS[s.agent] && s.projects[i].turns.contains(r.task) && !r.session.is_empty() {
+            k = r.task
+            session = r.session.clone()
+            break
+        }
+    }
+    let fresh = k == s.projects[i].tasks.len()
+    if fresh { s.projects[i].tasks.push(text.clone()) }
+    s.task = .Some(k)
+    s.follow = text.clone()
+    submit_run(mut s, mut cmds, session)
+    s.task = .None
+    s.follow = ""
+    if prior == s.projects[i].runs.len() {
+        if fresh { let _ = s.projects[i].tasks.pop() ?? "" }
+        return
+    }
+    if fresh { s.projects[i].turns.push(k) }
+    if !s.projects[i].runs[prior].job.is_empty() { s.projects[i].draft = "" }
+    else { s.notice = s.projects[i].runs[prior].status.clone() }
+}
+
+test "Chat dispatches reviewed turns and resumes only the matching project session" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        let s = State { desktop: true, pool: "/pool", nodes: ["Local", "runner"], target: 1 }
+        let cmds = ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all("/pool") ?? { assert false; return }
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects("/pool/worker-runner", std.json.encode(agents))
+        navigate(mut s, 1)
+        s.projects[0].draft = "Explain this checkout"
+        send_chat(mut s, mut cmds)
+        assert s.live.len() == 1 && s.projects[0].draft.is_empty()
+        let dir = s.live[0].dir.clone()
+        let .Some(t) = read_ticket(dir) else { assert false; return }
+        assert t.review && t.prompt == "Explain this checkout" && t.session.is_empty()
+        s.projects[0].draft = "Follow up"
+        send_chat(mut s, mut cmds)
+        assert s.projects[0].draft == "Follow up"
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 1
+        let answer = Reply { status: "Done", session: "chat-id", output: "This is a desktop app." }
+        assert save_projects("$dir/result", std.json.encode(answer))
+        assert poll(mut s, mut cmds)
+        send_chat(mut s, mut cmds)
+        let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert next.prompt == "Follow up" && next.session == "chat-id" && next.review
+        assert s.projects[0].turns.len() == 1 && s.projects[0].runs.len() == 2
+        let restored = std.json.decode<Vec<Project>>(std.json.encode(s.projects)) ?? []
+        assert restored[0].turns[0] == 0 && restored[0].runs[0].output == "This is a desktop app."
     }
 }

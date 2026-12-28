@@ -1,16 +1,22 @@
 namespace threadlane
 
-enum Msg { Auto, Target(u64), Resume(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, Decide(bool), List, Detail(str) }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
     messages: Vec<str> = []
     tasks: Vec<str> = []
     @std.Json(omit_empty) runs: Vec<Run> = []
-    decision: str = ""
+    // Keep older saved boards readable without inferring a checkout from a demo label.
+    @std.Json(omit_empty) decision: str = ""
+    @std.Json(omit_empty) directory: str = ""
+    @std.Json(omit_empty) title: str = ""
+    @std.Json(omit_empty) turns: Vec<u64> = []
 }
 struct State {
-    projects: Vec<Project> = [Project {}, Project {}, Project {}]
+    projects: Vec<Project> = [Project {}]
+    folder: str = ""
+    adding: bool = false
     notice: str = ""
     save_error: bool = false
     project: u64 = 0
@@ -21,6 +27,10 @@ struct State {
     reconnect: bool = false
     desktop: bool = false
     pool: str = ""
+    links: str = ""
+    machines: Vec<str> = []
+    scanning: bool = false
+    ssh: Vec<str> = []
     nodes: Vec<str> = ["Local"]
     target: u64 = 0
     follow: str = ""
@@ -33,6 +43,7 @@ struct State {
 
 fn navigate(mut s: State, page: u64) {
     s.page = page
+    s.adding = false
     s.creating = false
     s.selected = ""
     s.task = .None
@@ -45,20 +56,33 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Refresh => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Refresh => {}
         .Agent(a) => s.agent = a
         .Task(k) => {
+            if k >= s.projects[i].tasks.len() { return }
+            navigate(mut s, 2)
             s.task = .Some(k)
             s.selected = s.projects[i].tasks[k].clone()
         }
         .Go(page) => navigate(mut s, page)
         .Pick(index) => {
             s.project = index
+            s.target = 0
+            s.workspace = s.projects[index].directory.clone()
             navigate(mut s, 2)
         }
         .List => s.list = !s.list
-        .Detail(name) => s.selected = move name
+        .AddFolder => {
+            navigate(mut s, 2)
+            s.adding = true
+        }
+        .Folder(path) => {
+            s.notice = ""
+            s.folder = move path
+        }
+        .OpenFolder => {}
         .NewTask => {
+            s.adding = false
             s.selected = ""
             s.task = .None
             s.notice = ""
@@ -66,35 +90,34 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.creating = !s.creating
         }
         .Edit(value) => {
+            s.notice = ""
             if s.creating { s.projects[i].task_draft = move value }
             else { s.projects[i].draft = move value }
         }
         .Submit => {
-            let value = if s.creating { s.projects[i].task_draft.trim() } else { s.projects[i].draft.trim() }
-            if !value.is_empty() {
-                if s.creating {
-                    s.projects[i].tasks.push(move value)
-                    s.projects[i].task_draft = ""
-                    navigate(mut s, 2)
-                } else {
-                    s.projects[i].messages.push(move value)
-                    s.projects[i].draft = ""
+            if s.creating {
+                let value = s.projects[i].task_draft.trim()
+                if value.is_empty() {
+                    s.notice = "Enter a task description."
+                    return
                 }
+                s.projects[i].tasks.push(move value)
+                s.projects[i].task_draft = ""
+                navigate(mut s, 2)
             }
         }
-        .Decide(ok) => s.projects[i].decision = if ok { "Approved by you" } else { "Declined by you" }
     }
 }
 
 
 test "saved work restores across projects" {
-    let s = State {}
+    let s = State { projects: [Project {}, Project {}, Project {}] }
     s.projects[0].tasks.push("Review export")
     s.projects[1].messages.push("Ready")
     s.projects[2].decision = "Declined by you"
     let data = std.json.encode(s.projects)
     let restored = std.json.decode<Vec<Project>>(data) ?? []
-    assert restored.len() == PROJECTS.len()
+    assert restored.len() == 3
     assert restored[0].tasks[0] == "Review export"
     assert restored[1].messages[0] == "Ready"
     assert restored[2].decision == "Declined by you"
@@ -103,4 +126,83 @@ test "saved work restores across projects" {
 fn save_projects(path: str, data: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.write_atomic(path, std.bytes.of_str(data).view_of()) ?? return false
     true
+}
+
+fn project_name(p: Project) -> str {
+    if !p.title.is_empty() { return p.title.clone() }
+    std.path.file_name(p.directory) ?? p.directory.clone()
+}
+
+fn select_folder(mut s: State, path: str) {
+    for i in 0..s.projects.len() {
+        if s.projects[i].directory == path && s.projects[i].title.is_empty() {
+            s.project = i
+            s.workspace = path.clone()
+            return
+        }
+    }
+    s.project = s.projects.len()
+    s.projects.push(Project { directory: path.clone() })
+    s.workspace = path.clone()
+}
+
+fn load_workspace(mut s: State, root: str) {
+    let path = std.path.normalize(root)
+    // Original snapshots had three fixed slots with no checkout information.
+    let legacy = ["web", "api", "infra"]
+    while s.projects.len() > 1 {
+        let p = s.projects[s.projects.len() - 1]
+        if !p.directory.is_empty() || !p.tasks.is_empty() || !p.runs.is_empty() || !p.messages.is_empty() ||
+            !p.draft.is_empty() || !p.task_draft.is_empty() || !p.decision.is_empty() { break }
+        let _ = s.projects.pop() ?? break
+    }
+    for i in 0..s.projects.len() {
+        if !s.projects[i].directory.is_empty() { continue }
+        s.projects[i].directory = path.clone()
+        if i > 0 {
+            let label = if i < legacy.len() { legacy[i].clone() } else { "Project ${i + 1}" }
+            s.projects[i].title = "$label (saved)"
+        }
+    }
+    select_folder(mut s, path)
+}
+
+fn open_folder(mut s: State) -> bool needs { std.sys.Fs } {
+    let path = std.path.normalize(s.folder.trim())
+    if !path.starts_with("/") {
+        s.notice = "Enter an absolute path to a local folder."
+        return false
+    }
+    let meta = std.sys.Fs.stat(path) ?? {
+        s.notice = "Cannot access $path."
+        return false
+    }
+    if meta.kind != .Dir {
+        s.notice = "Choose a directory."
+        return false
+    }
+    select_folder(mut s, path)
+    s.target = 0
+    s.folder = ""
+    navigate(mut s, 2)
+    true
+}
+
+test "opening folders isolates tasks and reuses the same checkout" {
+    provide { std.sys.MemFs } {
+        let s = State {}
+        std.sys.Fs.make_dir_all("/code/next") ?? { assert false; return }
+        load_workspace(mut s, "/code")
+        assert s.projects.len() == 1
+        s.projects[0].tasks.push("First task")
+        s.folder = "/code/missing"
+        assert !open_folder(mut s)
+        s.folder = "/code/next"
+        assert open_folder(mut s)
+        assert s.workspace == "/code/next" && s.projects[1].tasks.is_empty()
+        s.folder = "/code/"
+        assert open_folder(mut s)
+        assert s.projects.len() == 2 && s.projects[0].tasks[0] == "First task"
+        assert s.project == 0
+    }
 }

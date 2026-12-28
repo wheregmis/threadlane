@@ -15,7 +15,20 @@ Sign in to the agent CLI on each machine where it will run. The Blood app
 uses the CLI's PATH and credentials on that machine. From the repository
 root, `make run` targets the checkout. Override it with
 `THREADLANE_WORKSPACE=/absolute/path/to/repo make run`. Launching the binary
-directly uses its working directory by default.
+directly uses its working directory by default. This setting applies to Local. Each SSH worker has its own workspace.
+
+The **Tasks** board opens with your own saved cards or an empty checkout.
+**Open folder…** adds an existing local directory by absolute path. Switching
+folders changes the local working directory and isolates tasks, drafts and
+history. On startup, the launch directory selects the active project. Existing
+boards from the three-slot preview retain their saved content.
+
+**Chat** sends the prompt to the selected CLI, subject to Inbox approval.
+The first message creates a task. Follow-ups use the last native session for
+that provider and machine in this project when available. Use the task card
+to start a fresh run or resume a specific turn. Older local messages stay
+visible and are never sent automatically. **Run history** opens the original
+task for each run.
 
 1. Choose **New task**, enter a prompt, select **Create** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
@@ -36,7 +49,105 @@ OpenCode and Antigravity use their own permission settings and can edit files.
 After launch these three CLIs handle their own tool permissions. A CLI requiring
 a terminal can fail in this noninteractive worker.
 
-## Run on other machines
+## Run over SSH
+
+The desktop runs one OpenSSH connection per alias. Blood transports prompts,
+approval questions, decisions, results and session IDs over that channel.
+Each side keeps its own private files. The checkout, agent credentials and
+native sessions stay on the worker. Prepare the checkout at the revision
+you want before dispatching. The desktop does not copy uncommitted files.
+
+### On the worker
+
+Build the same Blood revision for the worker's OS and architecture with
+`make build`. Install it under the account that will run the agent. From
+the repository root, run
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 blood/threadlane "$HOME/.local/bin/threadlane"
+```
+
+Create `~/.threadlane-worker.json` on the worker with its alias and absolute
+checkout path. For example
+
+```json
+{"node":"build-1","workspace":"/Users/runner/src/my-app"}
+```
+
+Choose an alias that starts with a letter or digit and uses letters, digits,
+hyphens and underscores. Reserve `Local` for the desktop. Use one alias per
+worker account and workspace. Install and sign in to the desired CLI under
+that account. Its executable must be on the noninteractive SSH PATH.
+For CLIs installed through npm, include both the CLI and Node.js on that
+PATH. The SSH login starts the worker automatically. No separate daemon or mount
+is required.
+
+### On the desktop
+
+Add an alias to `~/.ssh/config`, for example
+
+```sshconfig
+Host build-1
+    HostName builder.example.com
+    User runner
+    IdentityFile ~/.ssh/threadlane_builder
+    IdentitiesOnly yes
+```
+
+Use an existing SSH key authorized for the worker and verify the server's
+host key against its known fingerprint. The link uses `/usr/bin/ssh` with
+batch mode, strict host verification and agent forwarding disabled.
+Use `ProxyJump` in this host entry if the worker is behind a bastion.
+For a dedicated worker key, the worker's authorized_keys entry can start
+with `restrict,command="/Users/runner/.local/bin/threadlane --relay-stdio build-1"`
+before the public key. The worker accepts reviewed tasks for its configured
+name and uses its configured checkout. The login shell must keep stdout
+clear for the protocol.
+
+Before restricting a key to the relay command, confirm that the machine
+can run the desired CLI through a noninteractive login. For example, with
+Codex installed via npm, run `ssh -T build-1 'command -v node && codex --version'`.
+The Machines page detects CLI executables. A missing interpreter or expired
+login will show up when the task starts.
+
+From the desktop repository root
+
+```sh
+THREADLANE_SSH=build-1 make run
+```
+
+Open **Machines** to see the SSH worker's advertised agents. Choose it,
+open a task, select the agent, and click **Run task**. Review the destination
+and prompt in **Inbox**. A resumed session returns to the same SSH alias.
+Use `THREADLANE_SSH=build-1,build-2` to connect more machines. Keep labels
+unique across transports. An SSH alias takes precedence over a mounted worker
+with the same name.
+
+For connection diagnostics, close the desktop and run
+`./blood/threadlane --connect build-1` in a terminal. This runs the link in
+the foreground and shows SSH errors. Use an absolute `THREADLANE_SSH_CONFIG`
+to select a separate SSH config. By default, each end uses its own home
+directory. `THREADLANE_RELAY_HOME` selects a different absolute base on that
+end for the worker config and relay data.
+
+### Disconnects and data
+
+The app checks advertised agents every five seconds. A link reconnects after
+a dropped SSH connection. A detached task continues on the worker. The worker
+keeps its ticket and claim under `~/.threadlane-jobs` and returns the same
+pending question or final result when the desktop reconnects. The desktop
+uses `~/.threadlane-links/<alias>` and acknowledges the result after the
+local write succeeds. Keep both directories private and outside the agent
+checkout. A lost acknowledgement can leave a completed job on the worker.
+Do not clear a claim to retry a running job. If a claimed process dies, check
+the checkout before starting another run.
+
+This version uses a Blood JSON protocol over SSH with a 1 MiB frame limit.
+It connects Blood peers. Rust iroh clients and pairing codes use a different
+protocol.
+
+## Optional shared-directory workers
 
 Build the native app on each machine with `make build`. Mount the same private
 directory on the desktop and the workers. Use a filesystem with atomic directory
@@ -73,7 +184,7 @@ A queued task stays with its target when a worker goes offline. A crashed
 worker's claimed job is never automatically replayed.
 
 Each worker uses its own checkout. File changes stay on that machine.
-This transport requires a shared filesystem and does not use Rust's network relay.
+For workers without a shared filesystem, use the SSH setup above.
 
 ## Terminal runs
 
@@ -93,7 +204,7 @@ Use one desktop window per snapshot. Threadlane saves project data, prompts,
 sessions and output in plain text in `~/.threadlane-blood.json`. An unreadable
 or invalid snapshot stops startup with exit code 2. The process timeout is
 ten minutes and capture is limited to 64 KiB. Closing the window leaves
-workers running. Reopen it with the same shared mount and click the reconnect
+workers running. Reopen it with the same SSH aliases or shared mount and click the reconnect
 button or navigate to Inbox to refresh saved jobs. Recovery requires their
 job directories to still exist. Results are cleaned up after saving.
 

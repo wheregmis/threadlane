@@ -8,7 +8,7 @@
 
 Run `make run` with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) installed. Use `make test` for the Blood tests and `make build` for the native binary. See [the Blood app](blood/README.md) for setup and local data.
 
-The Blood desktop runs local and shared-directory workers, resumes native agent sessions and routes approvals to the Inbox. See [worker setup and permission coverage](blood/README.md). The release instructions and network relay below describe the Rust version during migration.
+The Blood desktop dispatches tasks over SSH, resumes native agent sessions and routes approvals to the Inbox. [Set up a remote machine without a shared folder](blood/README.md#run-over-ssh). See [worker setup and permission coverage](blood/README.md). The release instructions and network relay below describe the Rust version during migration.
 
 
 <p align="center">
