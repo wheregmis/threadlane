@@ -384,6 +384,7 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
 
 /// One pass: hand over answers, collect results, then fill free slots in the order runs were added.
 fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    tell_time(mut db)
     let _ = sync(mut db, mut s)?
     deliver(mut db, s)?
     for job in s.live.clone() {

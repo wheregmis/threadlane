@@ -118,6 +118,7 @@ namespace threadlane
     use_from: i64 = 0
     use_now: i64 = 0
     limits: Vec<Limits> = []
+    figures: Vec<Figure> = []
     quiet_text: str = ""
     // Whether the window is light now, which follows the system when the person chose that.
     light: bool = false

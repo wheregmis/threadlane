@@ -71,7 +71,7 @@ fn set_base(mut db: bsqlite.Database, project: u64, base: str) -> str needs { st
 /// Agents' copies of projects on this computer, as the last look left them.
 @derive(Copy, std.Json) struct Copies { count: u64 = 0, kb: u64 = 0, removed: u64 = 0, kept: u64 = 0, checked: bool = false }
 
-priv fn free_kb(path: str) -> u64 needs { std.sys.Process } {
+fn free_kb(path: str) -> u64 needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["/bin/df", "-Pk", path.clone()])
     cmd.stdout = .Capture
     let r = execute(cmd)

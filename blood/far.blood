@@ -69,7 +69,7 @@ priv fn news_for(mut db: bsqlite.Database, home: str, c: Call) -> Parcel needs {
         let tables = tx.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         for i in 0..tables.len() {
             let name = text_at(tables, i, 0)
-            if name == "runs" || name == "tasks" { continue }
+            if one_of(["runs", "tasks", "steps"], name) { continue }
             let sheet = read_sheet(mut tx, name, "ORDER BY rowid", [])?
             sheet.hash = hash_of(std.json.encode(sheet.rows))
             if !c.marks.any(|m| m.name == name && m.hash == sheet.hash) { part.sheets.push(move sheet) }
@@ -121,6 +121,8 @@ priv fn take_part(mut db: bsqlite.Database, home: str, mut c: Call, p: Parcel) n
                 let _ = run_sql(mut tx, put, values)?
             }
         }
+        // The copy notes its own changes, at the wrong times. The figures come from the other computer.
+        let _ = tx.exec("DELETE FROM steps")?
     }?
     for sheet in p.sheets { if sheet.name != "runs" && sheet.name != "tasks" { keep_mark(mut c, sheet) } }
     for file in p.files {
@@ -370,7 +372,7 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 /// What only this window can do, or only shows something that is here already.
 priv fn stays_with_window(msg: Msg) -> bool {
     match msg {
-        .Tick | .AskSpace(_) | .Edit(_) | .Follow(_) | .Look(_) | .Period(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
+        .Tick | .AskSpace(_) | .Edit(_) | .Follow(_) | .Look(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
         .Go(page) => page != 4 && page != SETTINGS && page != USAGE
         _ => false
     }
@@ -378,7 +380,7 @@ priv fn stays_with_window(msg: Msg) -> bool {
 
 priv fn shared_wish(msg: Msg) -> bool {
     match msg {
-        .Run | .Auto | .Resume(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Forget(_) | .Always(_, _, _) | .Reply(_, _, _) | .Submit | .OpenFolder => true
+        .Run | .Auto | .Resume(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Period(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Forget(_) | .Always(_, _, _) | .Reply(_, _, _) | .Submit | .OpenFolder => true
         _ => false
     }
 }

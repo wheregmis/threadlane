@@ -115,6 +115,7 @@ fn own_process(verb: str, arg: str) -> bool needs { std.sys.Process } {
 
 /// Apply the messages that change shared work. Everything else only moves around the window.
 fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    tell_time(mut db)
     let i = s.project
     match msg {
         .Run => start(mut db, mut s, s.nodes[s.target].clone())?
@@ -143,6 +144,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if page == 7 { s.decided = decisions(mut db, s.projects[i].id)? }
             if page == USAGE {
                 show_usage(mut s)
+                s.figures = figures(mut db, s, s.use_from, s.use_now)?
                 let _ = own_process("--limits", "")
             }
             if page == SETTINGS {
@@ -158,7 +160,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
-        .Period(n) => { s.period = n; show_usage(mut s) }
+        .Period(n) => { s.period = n; show_usage(mut s); s.figures = figures(mut db, s, s.use_from, s.use_now)? }
         .Option(name, value) => set_option(mut db, name, value)?
         .UpdateMachine(node) => { if own_process("--update-machine", node) { s.notice = "" } }
         .UpdateCli(a) => {

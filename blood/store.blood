@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 18
+const SCHEMA_VERSION: u64 = 19
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -49,6 +49,10 @@ const SCHEMA_17: [str; 7] = ["ALTER TABLE runs ADD COLUMN tidied INTEGER NOT NUL
 const SCHEMA_18: [str; 5] = ["ALTER TABLE projects ADD COLUMN others TEXT NOT NULL DEFAULT '[]'"
     "CREATE TABLE task_pulls(task INTEGER NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL DEFAULT '', words TEXT NOT NULL DEFAULT '', news TEXT NOT NULL DEFAULT '[]', seen TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(task, url))"
     "INSERT INTO task_pulls SELECT task, url, state, words, news, seen FROM pulls", "DROP TABLE pulls", "ALTER TABLE task_pulls RENAME TO pulls"]
+// When each run changed its status. The database keeps it itself, so that no writer can forget to.
+const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INTEGER NOT NULL, at INTEGER NOT NULL, what TEXT NOT NULL, live INTEGER NOT NULL)", "CREATE INDEX steps_run ON steps(run)"
+    "CREATE TRIGGER run_added AFTER INSERT ON runs WHEN NEW.live = 1 BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"
+    "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
 const RUN_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM runs)"
 const TASK_REV: str = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM tasks)"
 
@@ -102,6 +106,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         if found < 16 { for sql in SCHEMA_16 { let _ = tx.exec(sql)? } }
         if found < 17 { for sql in SCHEMA_17 { let _ = tx.exec(sql)? } }
         if found < 18 { for sql in SCHEMA_18 { let _ = tx.exec(sql)? } }
+        if found < 19 { for sql in SCHEMA_19 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -120,10 +125,14 @@ fn open_store(home: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock }
             std.sys.Clock.sleep(std.time.millis(50))
             continue
         } }
+        tell_time(mut db)
         return move db
     }
     fail bsqlite.Error.Busy
 }
+
+/// The database has no clock of its own, and goes by what it was told last.
+fn tell_time(mut db: bsqlite.Database) needs { std.sys.Clock } { db.set_clock_wall_ns(std.sys.Clock.wall().ns) }
 
 fn connect_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw_trusted(path)?

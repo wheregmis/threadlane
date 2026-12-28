@@ -268,6 +268,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
         spent.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
         navigate(mut spent, USAGE)
+        spent.figures = [Figure { name: "Runs that ended", value: "42: 36 done, 4 failed, 2 stopped or declined" }, Figure { name: "An agent worked for", value: "6 min, at most 1 h 12 min" }, Figure { name: "Your answer took", value: "3 min, at most 9 h 20 min" }]
         shot(mut spent, dir, "usage", 1240.0, 760.0)
         shot(mut spent, dir, "usage-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
