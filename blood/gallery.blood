@@ -106,6 +106,17 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             on(mut s, .Task(k), mut cmds)
             shot(mut s, dir, "task-$k", 1240.0, 760.0)
         }
+        for k in 0..s.projects[0].tasks.len() {
+            if !active(s, k) { continue }
+            on(mut s, .Task(k), mut cmds)
+            shot(mut s, dir, "running-small", 860.0, 560.0)
+            if last_run(s.projects[0], k) is .Some(j) {
+                s.projects[0].runs[j].stop = true
+                shot(mut s, dir, "stopping-small", 860.0, 560.0)
+                s.projects[0].runs[j].stop = false
+            }
+            break
+        }
         on(mut s, .Task(0), mut cmds)
         s.free = 6100000
         s.projects[0].tasks[0] = "Export the audit log\nStream it, and escape quotes."
@@ -218,6 +229,9 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.routine_edit = 1
         g.routine_text = "Summarize what changed yesterday"
         shot(mut g, dir, "routines-small", 860.0, 560.0)
+        g.routine_when = "monthly 1 09:00 America/Los_Angeles"
+        shot(mut g, dir, "routines-edit", 1240.0, 760.0)
+        g.routine_when = "weekdays 09:00"
         g.routine_edit = 0
         g.routine_text = ""
         let spent = g.clone()
