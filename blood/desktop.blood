@@ -397,7 +397,7 @@ fn open_board(cwd: str, mut s: State) -> bsqlite.Database needs { std.sys.Fs, st
 fn fill(mut db: bsqlite.Database, mut s: State, cwd: str) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     // A separate database location is a separate board, so it never takes in this account's old one.
     if (std.os.env("THREADLANE_BLOOD_HOME") ?? "").is_empty() { import_board(mut db, "${s.home}.json", cwd)? }
-    register_machines(mut db)?
+    if !(std.sys.Fs.exists("${s.home}/far") ?? false) { register_machines(mut db)? }
     let _ = sync(mut db, mut s)?
 }
 
@@ -495,6 +495,12 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     let other = open_board("", mut next) catch { e => { enter_space(root, s.space); fail e } }
     let first = ""
     for p in next.projects { if p.gone_as == 0 && !p.directory.is_empty() { first = p.directory.clone() } }
+    if first.is_empty() && far_of(next.home) is .Some(f) {
+        bsqlite.Database.close(move other)
+        enter_space(root, s.space)
+        s.notice = "The board on ${f.host} has no project yet. Add one there first."
+        return
+    }
     if first.is_empty() {
         first = pick_folder()
         if !first.is_empty() { add_project(mut other, first) ?? { first = "" }; let _ = sync(mut other, mut next) ?? false }
@@ -514,6 +520,7 @@ priv fn open_space(mut db: bsqlite.Database, mut s: State, name: str) needs { Se
     let _ = keep_settings(mut next, if known { Settings { look: s.settings.look, ..stored_settings(next.home) } } else { s.settings })
     apply_look(mut next)
     let _ = ensure_hub(next.home)
+    start_mirrors(root)
     // What the earlier one waits for is told apart from here on.
     bsqlite.Database.close(std.mem.replace(mut db, move other))
     s = move next
@@ -529,6 +536,13 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         return 2u8
     } }
     defer bsqlite.Database.close(move db)
+    let far = far_of(s.home)
+    if far is .Some(f) {
+        // Its folders are on the other computer.
+        cwd = ""
+        for p in s.projects { if p.gone_as == 0 && !p.directory.is_empty() { cwd = p.directory.clone() } }
+        if cwd.is_empty() { return problem("The board on ${f.host} has no project yet. Add one there first.") }
+    }
     // The Finder and install.sh's Linux launcher start the app in the root folder, which is nobody's project.
     if cwd == "/" {
         adopt_path()
@@ -541,7 +555,7 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         }
     }
     try {
-        add_project(mut db, cwd)?
+        if far is .None { add_project(mut db, cwd)? }
         let _ = sync(mut db, mut s)?
     } catch { e => {
         std.sys.Stdio.eprintln("Cannot open $cwd: ${bsqlite.error_text(e)}")
@@ -555,9 +569,11 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     apply_look(mut s)
     let ticks = 0u64
     let _ = ensure_hub(s.home)
+    start_mirrors(root_dir())
+    let trouble = ""
     // Each CLI takes seconds to list its models, so another process asks them.
     let exe = std.sys.Process.self_path() ?? return 2u8
-    let _ = detached(std.sys.argv_command([exe.clone(), "--models"]))
+    if far is .None { let _ = detached(std.sys.argv_command([exe.clone(), "--models"])) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.font(FACE_ITALIC, ITALIC)
@@ -576,8 +592,9 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 else if !(url.starts_with("https://") || url.starts_with("http://")) || !detached(std.sys.argv_command(["xdg-open", url.clone()])) { state.notice = "Could not open $url." }
             }
             // Linking a folder starts with choosing it, which only this window can show.
-            let wish = if msg is .LinkFolder(_) { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
-            act(mut db, mut state, wish) catch { e => {
+            let away = far_of(state.home)
+            let wish = if msg is .LinkFolder(_) && away is .None { Msg.LinkFolder(pick_folder()) } else { msg.clone() }
+            try { if away is .Some(f) { act_far(mut db, mut state, f, wish)? } else { act(mut db, mut state, wish)? } } catch { e => {
                 state.save_error = true
                 state.notice = bsqlite.error_text(e)
             } }
@@ -623,6 +640,12 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.page == USAGE && ticks % 4 == 0 { show_usage(mut state) }
+            if msg is .Tick && ticks % 20 == 2 { start_mirrors(root_dir()) }
+            if msg is .Tick && ticks % 4 == 0 && away is .Some(_) {
+                let now = std.sys.Fs.read_text("${state.home}/trouble") ?? ""
+                if !now.is_empty() { state.notice = now.clone() } else if !trouble.is_empty() && state.notice == trouble { state.notice = "" }
+                trouble = move now
+            }
             if msg is .Tick && ticks % 6 == 1 {
                 let was = has_space(state)
                 state.spaces = list_spaces(root_dir())
@@ -639,7 +662,12 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             on(mut state, move msg, mut cmds)
             if state.offer.busy { state.offer = stored_offer(state.home) }
             if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
-                if state.page == 4 { update_machines(mut state) }
+                if state.page == 4 {
+                    if away is .Some(_) {
+                        let told = std.json.decode<Vec<Vec<str>>>(std.sys.Fs.read_text("${state.home}/machines.json") ?? "") ?? []
+                        if told.len() == 2 { state.machines = told[0].clone(); state.updates = told[1].clone() }
+                    } else { update_machines(mut state) }
+                }
                 state.copies = stored_copies(state.home)
                 if state.page == SETTINGS { show_clis(mut state) }
                 if state.upgrading {

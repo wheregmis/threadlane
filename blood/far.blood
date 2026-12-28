@@ -1,0 +1,459 @@
+namespace threadlane
+
+// The board of another computer, shown here like a space. A process here keeps an SSH connection to that computer's
+// Threadlane, copies what changes into a database of this space, and passes on what the person does. That is then done
+// over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
+
+const FAR_VERSION: u64 = 1
+// A whole board comes in parts of about this size.
+const PART_LIMIT: u64 = 4000000
+const PART_MOST: u64 = 67108864
+const FAR_WAIT: u64 = 15
+
+/// Where a linked space really is: a host from the person's SSH settings and the space there.
+@derive(std.Json) struct Far { host: str, space: str = MAIN }
+
+@derive(std.Json) struct Mark { name: str, hash: str = "" }
+@derive(std.Json) struct Table { name: str, hash: str, cols: Vec<str>, rows: Vec<Vec<str>> }
+/// What this computer has already, and something to do.
+@derive(std.Json) struct Call { version: u64 = FAR_VERSION, schema: u64 = SCHEMA_VERSION, marks: Vec<Mark> = [], task: u64 = 0, run: u64 = 0, wish: str = "" }
+@derive(std.Json) struct Parcel { version: u64 = FAR_VERSION, schema: u64 = SCHEMA_VERSION, sheets: Vec<Table> = [], files: Vec<Table> = [], more: bool = false, done: str = "" }
+
+/// A click, with what was on screen when it happened.
+@derive(std.Json) struct Wish { msg: Msg, view: State, seen: Vec<Vec<u64>> = [], draft: str = "", task_draft: str = "", text: str = "" }
+
+// What the window reads next to the database, apart from its own settings.
+const FAR_FILES: [str; 11] = ["waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
+
+fn far_of(home: str) -> Option<Far> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$home/far") ?? return .None
+    let f = std.json.decode<Far>(raw) ?? return .None
+    .Some(move f)
+}
+
+priv fn hash_of(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
+
+priv fn cell_text(rows: bsqlite.RowSet, i: u64, c: u64) -> str {
+    let .Some(v) = rows.cell(i, c) else { return "" }
+    if v.as_str() is .Some(text) { return text.clone() }
+    "${v.as_i64() ?? 0}"
+}
+
+/// The columns of a table, each with whether it holds a number.
+priv fn columns(mut db: bsqlite.Database, table: str) -> Vec<(str, bool)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info($table)")?
+    let out: Vec<(str, bool)> = []
+    for i in 0..rows.len() { out.push((text_at(rows, i, 1), text_at(rows, i, 2) == "INTEGER")) }
+    move out
+}
+
+priv fn read_sheet(mut db: bsqlite.Database, table: str, rest: str, params: Vec<bsqlite.OwnedVal>) -> Table needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cols: Vec<str> = []
+    for c in columns(mut db, table)? { cols.push(c.0.clone()) }
+    let found = read_sql(mut db, "SELECT ${std.text.join(cols, ", ")} FROM $table $rest", params)?
+    let rows: Vec<Vec<str>> = []
+    for i in 0..found.len() {
+        let row: Vec<str> = []
+        for c in 0..cols.len() { row.push(cell_text(found, i, c)) }
+        rows.push(move row)
+    }
+    Table { name: table.clone(), hash: "", cols, rows }
+}
+
+/// What the other computer does not have yet.
+priv fn news_for(mut db: bsqlite.Database, home: str, c: Call) -> Parcel needs { std.sys.Fs } fails { bsqlite.Error } {
+    let part = Parcel {}
+    let size = 0u64
+    // One moment of the board, so a run never comes before its task.
+    db.transaction { mut tx =>
+        let tables = tx.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        for i in 0..tables.len() {
+            let name = text_at(tables, i, 0)
+            if name == "runs" || name == "tasks" { continue }
+            let sheet = read_sheet(mut tx, name, "ORDER BY rowid", [])?
+            sheet.hash = hash_of(std.json.encode(sheet.rows))
+            if !c.marks.any(|m| m.name == name && m.hash == sheet.hash) { part.sheets.push(move sheet) }
+        }
+        for (name, since) in [("tasks", c.task), ("runs", c.run)] {
+            let ids = read_sql(mut tx, "SELECT rev, COUNT(*) FROM $name WHERE rev > ? GROUP BY rev ORDER BY rev", [num(since)])?
+            for i in 0..ids.len() {
+                // The rest comes with the next call, which starts after the last whole change.
+                if size > PART_LIMIT { part.more = true; break }
+                let sheet = read_sheet(mut tx, name, "WHERE rev = ? ORDER BY id", [num(num_at(ids, i, 0))])?
+                for row in sheet.rows { for x in row { size += x.len() } }
+                part.sheets.push(move sheet)
+            }
+            if part.more { break }
+        }
+    }?
+    for name in FAR_FILES {
+        let text = std.sys.Fs.read_text("$home/$name") ?? continue
+        let hash = hash_of(text)
+        if !c.marks.any(|m| m.name == name && m.hash == hash) { part.files.push(Table { name: name.clone(), hash, cols: [], rows: [[text]] }) }
+    }
+    move part
+}
+
+/// Take in what the other computer sent.
+priv fn take_part(mut db: bsqlite.Database, home: str, mut c: Call, p: Parcel) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        for sheet in p.sheets {
+            // Only tables that are here too, with these columns.
+            let known = columns(mut tx, if valid_label(sheet.name) { sheet.name.clone() } else { "none" })?
+            let number: Vec<bool> = []
+            let marks: Vec<str> = []
+            for name in sheet.cols {
+                let at = false
+                let found = false
+                for k in known { if k.0 == name { at = k.1; found = true } }
+                if !found { fail bsqlite.Error.Corrupt }
+                number.push(at)
+                marks.push("?")
+            }
+            if known.is_empty() { fail bsqlite.Error.Corrupt }
+            let whole = sheet.name != "runs" && sheet.name != "tasks"
+            if whole { let _ = tx.exec("DELETE FROM ${sheet.name}")? }
+            let put = "INSERT OR REPLACE INTO ${sheet.name}(${std.text.join(sheet.cols, ", ")}) VALUES(${std.text.join(marks, ", ")})"
+            for row in sheet.rows {
+                if row.len() != sheet.cols.len() { fail bsqlite.Error.Corrupt }
+                let values: Vec<bsqlite.OwnedVal> = []
+                for n in 0..row.len() { values.push(if number[n] { bsqlite.OwnedVal.Int(std.json.decode<i64>(row[n]) ?? 0) } else { txt(row[n]) }) }
+                let _ = run_sql(mut tx, put, values)?
+            }
+        }
+    }?
+    for sheet in p.sheets { if sheet.name != "runs" && sheet.name != "tasks" { keep_mark(mut c, sheet) } }
+    for file in p.files {
+        if !listed(FAR_FILES, file.name) || file.rows.len() != 1 || file.rows[0].len() != 1 { continue }
+        if save_projects("$home/${file.name}", file.rows[0][0]) { keep_mark(mut c, file) }
+    }
+    c.task = newest(mut db, "tasks")?
+    c.run = newest(mut db, "runs")?
+}
+
+priv fn newest(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } { num_at(db.query("SELECT COALESCE(MAX(rev), 0) FROM $table")?, 0, 0) }
+
+priv fn keep_mark(mut c: Call, s: Table) {
+    for m in mut c.marks { if m.name == s.name { m.hash = s.hash.clone(); return } }
+    c.marks.push(Mark { name: s.name.clone(), hash: s.hash.clone() })
+}
+
+/// The numbers of every project, its tasks and its runs, in the order in which the window counts them.
+priv fn order_of(s: State) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for p in s.projects {
+        let row: Vec<u64> = [p.id]
+        for id in p.ids { row.push(id) }
+        out.push(move row)
+        let runs: Vec<u64> = []
+        for r in p.runs { runs.push(r.id) }
+        out.push(move runs)
+    }
+    move out
+}
+
+/// Whether what was on screen has the same places here. This computer may know more, but never less or in another order.
+priv fn same_order(seen: Vec<Vec<u64>>, here: Vec<Vec<u64>>) -> bool {
+    if seen.len() > here.len() { return false }
+    for i in 0..seen.len() {
+        if seen[i].len() > here[i].len() { return false }
+        for n in 0..seen[i].len() { if seen[i][n] != here[i][n] { return false } }
+    }
+    true
+}
+
+/// The view without the board, which both sides have.
+priv fn view_only(s: State) -> State {
+    State { projects: [], live: [], routines: [], pulls: [], team: [], rules: [], notes: [], skills: [], spaces: [], catalog: [], setups: [], clis: [], told: [], held: [], watched: [], ..s.clone() }
+}
+
+/// The view of one side on the board of the other. Settings, notifications and the space belong to the window.
+priv fn put_view(mut s: State, view: State) {
+    let own = s.clone()
+    s = State {
+        projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
+        catalog: own.catalog, setups: own.setups, clis: own.clis, told: own.told, held: own.held, watched: own.watched, badge: own.badge, gathered: own.gathered, options: own.options
+        home: own.home, links: own.links, pool: own.pool, nodes: own.nodes, ssh: own.ssh, machines: own.machines, updates: own.updates, space: own.space, settings: own.settings, light: own.light, desktop: own.desktop
+        seen_project: own.seen_project, seen_task: own.seen_task, seen_run: own.seen_run, free: own.free, upgrade: own.upgrade, upgrading: own.upgrading, workspace: own.workspace
+        ..view.clone()
+    }
+    if s.project >= s.projects.len() { s.project = 0 }
+    if s.target >= s.nodes.len() { s.target = 0 }
+    if s.task is .Some(k) && (s.projects.is_empty() || k >= s.projects[s.project].tasks.len()) { s.task = .None }
+}
+
+/// Do here what was asked for on another computer. Returns the view as it is afterwards.
+priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let w = std.json.decode<Wish>(raw) ?? return ""
+    let _ = sync(mut db, mut s)?
+    put_view(mut s, w.view)
+    if !same_order(w.seen, order_of(s)) || s.projects.is_empty() { s.notice = "The board has just changed. Look again before you repeat this."; return std.json.encode(Wish { msg: .Tick, view: view_only(s) }) }
+    s.projects[s.project].draft = w.draft.clone()
+    s.projects[s.project].task_draft = w.task_draft.clone()
+    s.catalog = stored_models(s.home)
+    if w.msg is .SaveDraft {
+        s.sheet.path = "${s.home}/drafts/far-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
+        let _ = save_projects(s.sheet.path, w.text)
+    }
+    act(mut db, mut s, w.msg) catch { e => { s.save_error = true; s.notice = bsqlite.error_text(e) } }
+    let _ = ensure_hub(s.home)
+    let p = s.projects[s.project].clone()
+    std.json.encode(Wish { msg: .Tick, view: view_only(s), draft: p.draft, task_draft: p.task_draft })
+}
+
+/// The other end: answers calls about one space until the connection closes.
+fn serve_board(name: str) -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    // An agent could otherwise answer its own questions here.
+    if from_agent() { return 2u8 }
+    let root = root_dir()
+    let space = find_space(root, name) ?? return 6u8
+    if far_of(space_home(root, space)) is .Some(_) { return 6u8 }
+    if space != MAIN || base_dir() != root { enter_space(root, space) }
+    adopt_path()
+    adopt_setups(false)
+    if !(std.sys.Fs.exists("${base_dir()}/models.json") ?? true) { let _ = own_process("--models", "") }
+    let s = State { projects: [], space: space.clone() }
+    let db = open_board("", mut s) catch { e => { std.sys.Stdio.eprintln(bsqlite.error_text(e)); return 7u8 } }
+    defer bsqlite.Database.close(move db)
+    let last = ""
+    loop {
+        let .Some(line) = read_frame() else { return 0u8 }
+        let c = std.json.decode<Call>(line) ?? return 2u8
+        if c.version != FAR_VERSION || c.schema != SCHEMA_VERSION { return 8u8 }
+        let done = if c.wish.is_empty() { "" } else { do_wish(mut db, mut s, c.wish) ?? return 7u8 }
+        let _ = sync(mut db, mut s) ?? return 7u8
+        update_machines(mut s)
+        let both: Vec<Vec<str>> = [s.machines.clone(), s.updates.clone()]
+        let machines = std.json.encode(both)
+        if machines != last && save_projects("${s.home}/machines.json", machines) { last = move machines }
+        let part = news_for(mut db, s.home, c) ?? return 7u8
+        part.done = move done
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("${std.json.encode(part)}\n").view_of()) ?? return 0u8
+    }
+}
+
+priv fn read_frame() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Stdio.read_in(mut buf) ?? return .None) == 0 || buf.len() > PART_MOST { return .None }
+        if buf.byte(buf.len() - 1) == 10 { break }
+    }
+    let text = buf.to_str() ?? return .None
+    .Some(text.clone())
+}
+
+/// One call and its answer, or nothing when the connection is gone.
+priv fn call(mut child: std.sys.IoChild, c: Call) -> Option<Parcel> needs { std.sys.Clock } {
+    child.write_all(std.bytes.of_str("${std.json.encode(c)}\n").view_of()) ?? return .None
+    let until = std.sys.Clock.now() + 60000000000
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        if (child.read_stdout_within(mut buf, until - now) ?? return .None) == 0 || buf.len() > PART_MOST { return .None }
+        if buf.byte(buf.len() - 1) == 10 { break }
+    }
+    let p = std.json.decode<Parcel>(buf.to_str() ?? return .None) ?? return .None
+    if p.version != FAR_VERSION || p.schema != SCHEMA_VERSION { return .None }
+    .Some(move p)
+}
+
+/// Why a connection ended, in words.
+fn far_trouble(f: Far, code: i64) -> str {
+    match code {
+        6 => "${f.host} has no space ${f.space} of its own."
+        7 => "Threadlane on ${f.host} cannot open its database."
+        2 | 8 => "Threadlane on ${f.host} is another version. Update both to the same one."
+        127 => "Threadlane is not installed on ${f.host} as ~/$WORKER_PROGRAM."
+        255 => "Cannot reach ${f.host} with SSH."
+        _ => "The connection to ${f.host} ended."
+    }
+}
+
+priv fn open_far(f: Far, args: Vec<str>, quiet: bool) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let safe: Vec<str> = []
+    // SSH hands these to a shell there as one line.
+    for a in args { safe.push(quoted(a)) }
+    let config = std.os.env("THREADLANE_SSH_CONFIG") ?? ""
+    std.sys.spawn_io(ssh_command(f.host, if config.starts_with("/") { config } else { "" }, safe), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: if quiet { .Null } else { .Inherit }, own_group: true, reset_sigpipe: true })?
+}
+
+/// Keep the copy of a linked space up to date while the window `owner` is open. With `once`, read it once.
+fn mirror(name: str, owner: u64, once: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = space_home(root_dir(), name)
+    let f = far_of(home) ?? return "$name is not linked to another computer."
+    let lock = std.sys.Fs.try_lock_path("$home/mirror.lock") ?? return "Cannot write to $home."
+    let .Some(guard) = move lock else { return "" }
+    defer guard.release()
+    let db = open_store(home) catch { e => return "Cannot open the copy: ${bsqlite.error_text(e)}" }
+    defer bsqlite.Database.close(move db)
+    let calls = "$home/calls"
+    std.sys.Fs.make_dir_all(calls) ?? return "Cannot write to $home."
+    // A process before this one has read a part already.
+    let c = Call { task: newest(mut db, "tasks") ?? 0, run: newest(mut db, "runs") ?? 0 }
+    while once || (alive(owner) && (std.sys.Fs.exists("$home/far") ?? false)) {
+        let child = open_far(f, ["--board", f.space.clone()], true) ?? return "Cannot start SSH."
+        let ok = true
+        let why = ""
+        while ok && (once || (alive(owner) && (std.sys.Fs.exists("$home/far") ?? false))) {
+            // Taken away before it is sent, so nothing is done twice.
+            let id = ""
+            for e in std.sys.Fs.list(calls) ?? [] { if id.is_empty() && e.name.ends_with(".json") { id = e.name[0..e.name.len() - 5].clone() } }
+            c.wish = if id.is_empty() { "" } else { std.sys.Fs.read_text("$calls/$id.json") ?? "" }
+            if !id.is_empty() { std.sys.Fs.remove("$calls/$id.json") ?? { c.wish = "" } }
+            let got = call(mut child, c)
+            c.wish = ""
+            let .Some(p) = got else { ok = false; continue }
+            take_part(mut db, home, mut c, p) catch { e => { why = "Cannot keep the copy of ${f.host}'s board: ${bsqlite.error_text(e)}"; ok = false; continue } }
+            if (std.sys.Fs.read_text("$home/trouble") ?? "") != "" { std.sys.Fs.remove("$home/trouble") ?? {} }
+            // The window goes on once everything it may now point at is here.
+            if !p.done.is_empty() && !id.is_empty() { let _ = save_projects("$calls/$id.done", p.done) }
+            if p.more { continue }
+            if once { child.abort(); return "" }
+            for _ in 0..14u64 {
+                let waits = false
+                for e in std.sys.Fs.list(calls) ?? [] { if e.name.ends_with(".json") { waits = true } }
+                if waits { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+        if why.is_empty() { why = far_trouble(f, match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => n.to_i64(), _ => 0 }) }
+        child.abort()
+        if once { return move why }
+        if alive(owner) && (std.sys.Fs.exists("$home/far") ?? false) { let _ = save_projects("$home/trouble", why) }
+        std.sys.Clock.sleep(std.time.seconds(3))
+    }
+    ""
+}
+
+/// Keep a process for each linked space while this window is open.
+fn start_mirrors(root: str) needs { std.sys.Fs, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return
+    for name in space_names(root) {
+        let home = space_home(root, name)
+        if far_of(home) is .None { continue }
+        let free = std.sys.Fs.try_lock_path("$home/mirror.lock") ?? continue
+        let .Some(guard) = move free else { continue }
+        guard.release()
+        let _ = detached(std.sys.argv_command(["/usr/bin/env", "THREADLANE_SPACES=$root", exe.clone(), "--mirror", name.clone(), "${std.sys.Process.pid()}"]))
+    }
+}
+
+/// Link a space to a board on another computer, and read it for the first time. Returns what is wrong, or empty.
+fn link_space(root: str, name: str, f: Far) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !ssh_label(f.host) { return "Use a host name from your SSH settings, in ~/.ssh/config." }
+    let wrong = new_space(root, name)
+    if !wrong.is_empty() { return move wrong }
+    let home = space_home(root, name)
+    wrong = if save_projects("$home/far", std.json.encode(f)) { mirror(name, 0, true) } else { "Cannot write to $home." }
+    if !wrong.is_empty() { std.sys.Fs.remove_tree(home) ?? {} }
+    move wrong
+}
+
+/// Run a command on the computer that has the board.
+fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if from_agent() { return problem("An agent cannot use Threadlane's commands.") }
+    let all: Vec<str> = ["-s", f.space.clone()]
+    if !folder.is_empty() { all.push("-C"); all.push(folder.clone()) }
+    for a in args { all.push(quoted(a)) }
+    let config = std.os.env("THREADLANE_SSH_CONFIG") ?? ""
+    let cmd = ssh_command(f.host, if config.starts_with("/") { config } else { "" }, all)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let done = std.sys.run_bytes(cmd, CAPTURE) ?? return problem("Cannot start SSH.")
+    let code = match done.status { .Code { code: n } => n.to_i64(), _ => 1 }
+    if code == 127 || code == 255 { return problem(far_trouble(f, code)) }
+    code.to_u8()
+}
+
+/// What only this window can do, or only shows something that is here already.
+priv fn stays_with_window(msg: Msg) -> bool {
+    match msg {
+        .Tick | .Edit(_) | .Follow(_) | .Look(_) | .Period(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
+        .Go(page) => page != 4 && page != SETTINGS && page != USAGE
+        _ => false
+    }
+}
+
+priv fn shared_wish(msg: Msg) -> bool {
+    match msg {
+        .Run | .Auto | .Resume(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _, _) | .Refuse(_, _, _) | .Save(_, _) | .Never(_, _) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Forget(_) | .Always(_, _, _) | .Reply(_, _, _) | .Submit | .OpenFolder => true
+        _ => false
+    }
+}
+
+/// What act() does, on the computer that has the board.
+fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if msg is .LinkFolder(_) { s.notice = "Do that on ${f.host}, or with: threadlane -s ${s.space} -C FOLDER project with OTHER-FOLDER"; return }
+    if msg is .SignIn(_) { s.notice = "Sign in on ${f.host}, because its browser opens."; return }
+    if stays_with_window(msg) || !shared_wish(msg) { act(mut db, mut s, msg)?; return }
+    start_mirrors(root_dir())
+    let trouble = std.sys.Fs.read_text("${s.home}/trouble") ?? ""
+    if !trouble.is_empty() { s.notice = "$trouble Nothing was done."; return }
+    let _ = sync(mut db, mut s)?
+    let p = s.projects[s.project].clone()
+    let sheet = s.sheet.path.clone()
+    let w = Wish { msg: msg.clone(), view: view_only(s), seen: order_of(s), draft: p.draft, task_draft: p.task_draft, text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
+    let id = "${s.home}/calls/${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
+    if !save_projects("$id.json", std.json.encode(w)) { s.notice = "Cannot write to ${s.home}."; return }
+    // shortcut: the window waits for the answer, let it go on if slow connections make that a nuisance.
+    let until = std.sys.Clock.now() + FAR_WAIT * 1000000000
+    while std.sys.Clock.now() < until {
+        if std.sys.Fs.exists("$id.done") ?? false {
+            let back = std.json.decode<Wish>(std.sys.Fs.read_text("$id.done") ?? "") ?? { s.notice = "${f.host} gave no usable answer."; return }
+            std.sys.Fs.remove("$id.done") ?? {}
+            let _ = sync(mut db, mut s)?
+            put_view(mut s, back.view)
+            if !back.view.notice.starts_with("The board has just changed.") {
+                s.projects[s.project].draft = back.draft.clone()
+                s.projects[s.project].task_draft = back.task_draft.clone()
+            }
+            if msg is .SaveDraft { if s.notice.is_empty() { std.sys.Fs.remove(sheet) ?? {} } else { s.sheet.path = move sheet } }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    let unsent = std.sys.Fs.exists("$id.json") ?? false
+    if unsent { std.sys.Fs.remove("$id.json") ?? { unsent = false } }
+    s.notice = if unsent { "${f.host} did not answer. Nothing was done." } else { "${f.host} did not answer in time. Look whether it was done before you try again." }
+}
+
+test "a linked space has the other computer's board, and a click is done there" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        for dir in ["/there", "/here"] { std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io }
+        let there = open_store("/there")?
+        defer bsqlite.Database.close(move there)
+        let here = open_store("/here")?
+        defer bsqlite.Database.close(move here)
+        add_project(mut there, "/code")?
+        let one = add_task(mut there, 1, "Fix \"export\"\nnow", TASK, [])?
+        let _ = run_sql(mut there, "INSERT INTO rules(project, text) VALUES(1, 'x')", [])?
+        assert save_projects("/there/waiting", "3") && save_projects("/there/settings.json", "secret")
+        let c = Call {}
+        take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
+        let s = State { projects: [], home: "/here", page: 9 }
+        let _ = sync(mut here, mut s)?
+        assert s.projects[0].tasks == ["Fix \"export\"\nnow"] && c.task > 0 && (std.sys.Fs.read_text("/here/waiting") ?? "") == "3" && !(std.sys.Fs.exists("/here/settings.json") ?? true)
+        // Nothing is sent twice.
+        let again = news_for(mut there, "/there", c)?
+        assert again.sheets.is_empty() && again.files.is_empty()
+        // The click is done there, and comes back with the view.
+        let far = State { projects: [], home: "/there" }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .NewTask, mut cmds)
+        let w = Wish { msg: .Submit, view: view_only(s), seen: order_of(s), task_draft: "Second" }
+        let back = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt
+        assert back.view.notice.is_empty() && back.task_draft.is_empty() && !back.view.creating
+        let _ = run_sql(mut there, "DELETE FROM rules", [])?
+        take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
+        let _ = sync(mut here, mut s)?
+        put_view(mut s, back.view)
+        assert s.projects[0].tasks.len() == 2 && s.projects[0].tasks[1] == "Second" && s.home == "/here" && num_at(here.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        // A click on a board that is not the same does nothing.
+        w.seen[0][1] = one + 7
+        let odd = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt
+        assert odd.view.notice.contains("just changed") && num_at(there.query("SELECT COUNT(*) FROM tasks")?, 0, 0) == 2
+        assert far_trouble(Far { host: "mac" }, 255).contains("SSH")
+    }
+}

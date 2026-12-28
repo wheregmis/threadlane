@@ -67,7 +67,7 @@ fn tidy(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs, std.sys.C
 }
 
 /// Something said in a task, a message or a result.
-struct Found { project: u64, task: u64, line: str }
+@derive(std.Json) struct Found { project: u64, task: u64, line: str }
 
 const FOUND_MOST: u64 = 40
 

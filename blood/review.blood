@@ -1,7 +1,7 @@
 namespace threadlane
 
 /// The changes of one run, opened for reading. `marked` holds the rows quoted in the next reply.
-struct Review { open: bool = false, run: u64 = 0, file: u64 = 0, marked: Vec<u64> = [], anchor: u64 = 0 }
+@derive(std.Json) struct Review { open: bool = false, run: u64 = 0, file: u64 = 0, marked: Vec<u64> = [], anchor: u64 = 0 }
 
 @derive(Copy, Eq) enum Side { Same, Added, Removed, Hunk, Note }
 /// One line of a diff. `no` is its line number in the new file, or in the old one when it was removed.

@@ -45,6 +45,7 @@ const HELP: str = "Threadlane
   threadlane space new NAME                  Make a space
   threadlane space export NAME FILE          Write a space to a file, for another computer
   threadlane space import FILE [NAME]        Add a space that you exported yourself
+  threadlane space link NAME HOST [SPACE]    Show the board of another computer here. HOST is from your SSH settings
   threadlane space delete NAME --forever     Delete a space
   threadlane -s NAME [COMMAND]               Work in this space. Otherwise the folder decides, or the space shown last
   threadlane skills                          List your skills and who has them

@@ -87,7 +87,7 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
 }
 
 /// One answered question, in words.
-struct Decided { task: u64, when: str, words: str }
+@derive(std.Json) struct Decided { task: u64, when: str, words: str }
 
 const DECISIONS_SHOWN: u64 = 40
 

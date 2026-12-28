@@ -1,7 +1,7 @@
 namespace threadlane
 
 /// The word after an "@" that is being typed: in which box, where it starts and ends, and the highlighted row.
-struct Mention { box: u8 = 0, start: u64 = 0, end: u64 = 0, word: str = "", at: u64 = 0 }
+@derive(std.Json) struct Mention { box: u8 = 0, start: u64 = 0, end: u64 = 0, word: str = "", at: u64 = 0 }
 
 const CHAT_BOX: u8 = 1
 const TASK_BOX: u8 = 2
@@ -84,8 +84,8 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
             v.on_key(.Up, ui.Mods {}, .MentionStep(-1))
             v.on_key(.Escape, ui.Mods {}, .MentionShut)
             let at = if s.mention.at < rows.len() { s.mention.at } else { 0 }
-            v.on_key(.Enter, ui.Mods {}, .MentionPick(rows[at].value.clone(), field))
-            v.on_key(.Tab, ui.Mods {}, .MentionPick(rows[at].value.clone(), field))
+            v.on_key(.Enter, ui.Mods {}, .MentionPick(rows[at].value.clone(), field.bits))
+            v.on_key(.Tab, ui.Mods {}, .MentionPick(rows[at].value.clone(), field.bits))
         }
         v.on_key(.Enter, ui.Mods {}, move enter)
         if rows.is_empty() { return }
@@ -98,7 +98,7 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
                 for n in 0..rows.len() {
                     let lit = n == s.mention.at || (n == 0 && s.mention.at >= rows.len())
                     let look = ui.Style { bg: .Some(if lit { rgb(v, EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, EDGE)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
-                    press(mut v, "row$n", "${rows[n].label}, ${rows[n].detail}", if lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 9.0 }, look, .MentionPick(rows[n].value.clone(), field)) { mut v =>
+                    press(mut v, "row$n", "${rows[n].label}, ${rows[n].detail}", if lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 9.0 }, look, .MentionPick(rows[n].value.clone(), field.bits)) { mut v =>
                         icon(mut v, "icon", if rows[n].value.starts_with("@") { "sparkle" } else { "checklist" }, 11.0, MUTED)
                         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
                         let quiet = meta(mut v)

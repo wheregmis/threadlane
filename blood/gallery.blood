@@ -244,12 +244,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.catalog = [[Model { id: "gpt-6.3-astra", efforts: ["low", "medium", "high"] }, Model { id: "gpt-6-luna", efforts: ["low"] }]]
         on(mut g, .Task(2), mut cmds)
         g.projects[0].runs[3].output = "I'll run the login tests first.\n› npm test -- login\nTwo of them fail, so I'm reading the redirect.\n› cat src/login.ts"
-        on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
+        on(mut g, .Menu(MODEL, 0), mut cmds)
         shot(mut g, dir, "models", 1240.0, 760.0)
         shot(mut g, dir, "models-small", 860.0, 560.0)
         on(mut g, .MenuPick("gpt-6.3-astra"), mut cmds)
         navigate(mut g, 1)
-        on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
+        on(mut g, .Menu(MODEL, 0), mut cmds)
         shot(mut g, dir, "models-chat", 860.0, 560.0)
         g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
         g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false, idle: "Sun Dec 27, 09:00" }
@@ -331,11 +331,11 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "team-edit", 1240.0, 760.0)
         shot(mut g, dir, "team-edit-small", 860.0, 560.0)
         for n in 0..12u64 { g.catalog[0].push(Model { id: "gpt-5.$n", efforts: ["low"] }) }
-        on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
+        on(mut g, .Menu(MODEL, 0), mut cmds)
         shot(mut g, dir, "team-model", 1240.0, 760.0)
         shot(mut g, dir, "team-model-small", 860.0, 560.0)
         on(mut g, .MenuPick("gpt-6.3-astra"), mut cmds)
-        on(mut g, .Menu(EFFORT, ui.NO_KEY), mut cmds)
+        on(mut g, .Menu(EFFORT, 0), mut cmds)
         shot(mut g, dir, "team-effort", 1240.0, 760.0)
         on(mut g, .MenuShut, mut cmds)
         navigate(mut g, 1)

@@ -38,7 +38,7 @@ const AGENTS: [str; 4] = ["Codex", "Claude", "OpenCode", "Antigravity"]
     at: u64 = 0
 }
 
-struct Live {
+@derive(std.Json) struct Live {
     project: u64
     index: u64
     dir: str
@@ -502,7 +502,7 @@ fn stop_hub(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
 }
 
 fn ensure_hub(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if hub_running(home) { return true }
+    if hub_running(home) || (std.sys.Fs.exists("$home/far") ?? false) { return true }
     let exe = std.sys.Process.self_path() ?? return false
     let cmd = std.sys.argv_command([exe.clone(), "--hub"])
     std.sys.in_dir(mut cmd, home)

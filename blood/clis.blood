@@ -33,7 +33,8 @@ fn stored_setups(home: str) -> Vec<Setup> needs { std.sys.Fs } {
 /// read them again and would otherwise inherit an old one.
 fn adopt_setups(folders: bool) needs { std.sys.Fs, std.sys.Env, Setenv } {
     let home = base_dir()
-    if home.is_empty() { return }
+    // In a linked space these are the other computer's.
+    if home.is_empty() || far_of(home) is .Some(_) { return }
     let all = stored_setups(home)
     for a in 0..AGENTS.len() {
         let path = std.os.env("PATH") ?? ""
