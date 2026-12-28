@@ -314,9 +314,9 @@ fn space_card(s: State, mut v: ui.View<Msg>) {
             if x.name == s.linking { continue }
             rule(mut v, "rule-${x.name}")
             let far = !x.host.is_empty()
-            if s.space_sure == x.name {
+            if s.view.space_sure == x.name {
                 v.row("sure", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.space_loss.is_empty() { "" } else { " You lose ${s.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
+                    v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.view.space_loss.is_empty() { "" } else { " You lose ${s.view.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
                     // Not where Delete was, so that a double click deletes nothing.
                     button(mut v, "drop", "", if far { "Remove link" } else { "Delete for good" }, .Secondary, .DropSpace(x.name.clone()))
                     button(mut v, "keep", "", if far { "Keep link" } else { "Keep space" }, .Quiet, .AskSpace(""))

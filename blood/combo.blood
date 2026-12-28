@@ -23,52 +23,52 @@ fn room(rows: u64, high: f32) -> f32 {
 
 /// What the open dropdown offers, as the value each row picks.
 fn offered(s: State) -> Vec<str> {
-    if s.menu.kind == EFFORT {
+    if s.view.menu.kind == EFFORT {
         let rows: Vec<str> = [""]
         for e in efforts_of(s, base_model(picked(s))) { rows.push(e.clone()) }
         return move rows
     }
-    let text = s.menu.text.trim().lower()
+    let text = s.view.menu.text.trim().lower()
     let rows: Vec<str> = []
     if "default model".contains(text) { rows.push("") }
     let exact = text.is_empty()
-    if s.agent < s.catalog.len() {
-        for m in s.catalog[s.agent] {
+    if s.view.agent < s.catalog.len() {
+        for m in s.catalog[s.view.agent] {
             if m.id.lower() == text { exact = true }
             if m.id.lower().contains(text) { rows.push(m.id.clone()) }
         }
     }
     // A model the CLI did not list can still be typed in full.
-    if !exact && valid_model(s.menu.text.trim()) { rows.push(s.menu.text.trim()) }
+    if !exact && valid_model(s.view.menu.text.trim()) { rows.push(s.view.menu.text.trim()) }
     move rows
 }
 
 fn open_menu(mut s: State, kind: u8, from: u64, mut cmds: ui.Cmds<Msg>) {
-    let again = s.menu.kind == kind
+    let again = s.view.menu.kind == kind
     shut_menu(mut s, mut cmds)
     if again { return }
-    s.menu = Menu { kind, from }
+    s.view.menu = Menu { kind, from }
     let now = if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) }
     let rows = offered(s)
-    for n in 0..rows.len() { if rows[n] == now { s.menu.at = n } }
+    for n in 0..rows.len() { if rows[n] == now { s.view.menu.at = n } }
     // Open with the current choice in view.
-    s.menu.top = s.menu.at.to_f32() * ROW - 2.0 * ROW
+    s.view.menu.top = s.view.menu.at.to_f32() * ROW - 2.0 * ROW
     cmds.focus(ui.Id { bits: from }.child("list").child("find").child("search"))
 }
 
 fn shut_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.menu.kind != 0 && s.menu.kind != PALETTE { cmds.focus(ui.Id { bits: s.menu.from }.child("open").child("action")) }
-    s.menu = Menu {}
+    if s.view.menu.kind != 0 && s.view.menu.kind != PALETTE { cmds.focus(ui.Id { bits: s.view.menu.from }.child("open").child("action")) }
+    s.view.menu = Menu {}
 }
 
 fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
     let now = picked(s)
-    s.notice = ""
-    if s.menu.kind == EFFORT { s.picks[s.agent] = with_effort(base_model(now), value) }
+    s.view.notice = ""
+    if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
     else {
         // The effort stays if the new model has it.
         let kept = effort_of(now)
-        s.picks[s.agent] = with_effort(base_model(value), if value.contains("#") { effort_of(value) } else if efforts_of(s, value).contains(kept) { kept } else { "" })
+        s.view.picks[s.view.agent] = with_effort(base_model(value), if value.contains("#") { effort_of(value) } else if efforts_of(s, value).contains(kept) { kept } else { "" })
     }
     shut_menu(mut s, mut cmds)
 }
@@ -77,17 +77,17 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
 fn step_menu(mut s: State, by: i64, high: f32) {
     let count = menu_rows(s)
     if count == 0 { return }
-    let next = s.menu.at.to_i64() + by
-    s.menu.at = if next < 0 { count - 1 } else if next.to_u64() >= count { 0 } else { next.to_u64() }
+    let next = s.view.menu.at.to_i64() + by
+    s.view.menu.at = if next < 0 { count - 1 } else if next.to_u64() >= count { 0 } else { next.to_u64() }
     let seen = room(count, high)
-    let y = s.menu.at.to_f32() * ROW
-    if y < s.menu.top { s.menu.top = y }
-    if y + ROW > s.menu.top + seen { s.menu.top = y + ROW - seen }
+    let y = s.view.menu.at.to_f32() * ROW
+    if y < s.view.menu.top { s.view.menu.top = y }
+    if y + ROW > s.view.menu.top + seen { s.view.menu.top = y + ROW - seen }
 }
 
 fn scrolled(s: State, rows: u64, high: f32) -> f32 {
     let most = rows.to_f32() * ROW - room(rows, high)
-    if s.menu.top < 0.0 { 0.0 } else if s.menu.top > most { most } else { s.menu.top }
+    if s.view.menu.top < 0.0 { 0.0 } else if s.view.menu.top > most { most } else { s.view.menu.top }
 }
 
 priv fn row_label(kind: u8, value: str) -> str {
@@ -97,7 +97,7 @@ priv fn row_label(kind: u8, value: str) -> str {
 
 /// A button that shows the current choice and opens a list over the page, below itself or above.
 priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide: bool) {
-    let open = s.menu.kind == kind
+    let open = s.view.menu.kind == kind
     let now = if kind == EFFORT { effort_of(picked(s)) } else { base_model(picked(s)) }
     let high = v.height()
     v.stack(key, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0) }) { mut v =>
@@ -109,7 +109,7 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
         press(mut v, "open", "${if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from.bits)) { mut v =>
             icon(mut v, "icon", if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED)
             let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if now.is_empty() { MUTED } else { INK })
-            let usual = if kind == MODEL && picked(s).is_empty() { option_of(s, "model:${AGENTS[s.agent]}") } else { "" }
+            let usual = if kind == MODEL && picked(s).is_empty() { option_of(s, "model:${AGENTS[s.view.agent]}") } else { "" }
             v.text("label", short_label(if kind == EFFORT && !now.is_empty() { "$now effort" } else if !usual.is_empty() { "Default, $usual" } else { row_label(kind, now) }, 26), ink)
             if wide { push(mut v) }
             icon(mut v, "arrow", "chevron.up.chevron.down", 9.0, FAINT)
@@ -119,7 +119,7 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
 }
 
 priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool, high: f32) {
-    let kind = s.menu.kind
+    let kind = s.view.menu.kind
     let rows = offered(s)
     let seen = room(rows.len(), high)
     let top = scrolled(s, rows.len(), high)
@@ -131,12 +131,12 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
     // This box takes no room of its own, so the list hangs out of it over the page.
     v.col("list", ui.Box { w: if wide { .Fill } else { .Fixed(0.0) }, h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 36.0 } } }) { mut v =>
         v.col("find", ui.Box { w: if wide { .Fill } else { .Fixed(280.0) }, h: .Fixed(tall), style: st }) { mut v =>
-            entry(mut v, "search", if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.menu.text) { move text => .MenuText(move text) }
+            entry(mut v, "search", if kind == EFFORT { "Effort" } else { "Search or type a model" }, s.view.menu.text) { move text => .MenuText(move text) }
             v.on_key(.Down, ui.Mods {}, .MenuStep(1, high))
             v.on_key(.Up, ui.Mods {}, .MenuStep(-1, high))
             v.on_key(.Escape, ui.Mods {}, .MenuShut)
             v.on_key(.Tab, ui.Mods {}, .MenuShut)
-            if s.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, .MenuPick(rows[s.menu.at].clone())) }
+            if s.view.menu.at < rows.len() { v.on_key(.Enter, ui.Mods {}, .MenuPick(rows[s.view.menu.at].clone())) }
             rule(mut v, "rule")
             v.spacer("gap", .Fixed(1.0), .Fixed(5.0))
             if rows.is_empty() {
@@ -148,7 +148,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
             let last = first + (seen / ROW).to_u64() + 2
             let end = if last > rows.len() { rows.len() } else { last }
             v.list("rows", ui.Box { h: .Fixed(seen) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: rows.len() }) { mut v =>
-                for n in first..end { menu_row(mut v, "row$n", row_label(kind, rows[n]), rows[n] == now, n == s.menu.at, .MenuPick(rows[n].clone())) }
+                for n in first..end { menu_row(mut v, "row$n", row_label(kind, rows[n]), rows[n] == now, n == s.view.menu.at, .MenuPick(rows[n].clone())) }
             }
             v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.MenuScroll(top + if precise { dy } else { dy * ROW })), _ => .Pass } }
         }
@@ -184,7 +184,7 @@ fn model_menu(s: State, mut v: ui.View<Msg>, tall: bool = false) {
 
 /// While a list is open, a click anywhere else only closes it.
 fn menu_shade(s: State, mut v: ui.View<Msg>) {
-    if s.menu.kind == 0 || s.menu.kind == PALETTE { return }
+    if s.view.menu.kind == 0 || s.view.menu.kind == PALETTE { return }
     let (w, h) = (v.width(), v.height())
     let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
     v.stack("shade", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
@@ -198,22 +198,22 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
     provide { ui.WindowHost } {
         let many: Vec<Model> = []
         for n in 0..30u64 { many.push(Model { id: "model-$n", efforts: ["low", "high"] }) }
-        let s = State { page: .Team, catalog: [move many] }
+        let s = State { view: View { page: .Team }, catalog: [move many] }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
         let from = ui.key("window").child("middle").child("project").child("composer").child("model").child("name")
         press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
-        assert s.menu.kind == MODEL && s.menu.from == from.bits
+        assert s.view.menu.kind == MODEL && s.view.menu.from == from.bits
         // The search field has the keyboard, so typing and arrows need no click.
         for _ in 0..12u64 { press_on(mut s, mut scene, mut sh, .Key { key: .Down }) }
-        assert s.menu.at == 12 && s.menu.top > 0.0
-        let low = s.menu.top
+        assert s.view.menu.at == 12 && s.view.menu.top > 0.0
+        let low = s.view.menu.top
         press_on(mut s, mut scene, mut sh, .Wheel { x: 500.0, y: 400.0, dy: 60.0, precise: true })
-        assert s.menu.top == low + 60.0
+        assert s.view.menu.top == low + 60.0
         press_on(mut s, mut scene, mut sh, .Commit { text: "model-7" })
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
-        assert picked(s) == "model-7" && s.menu.kind == 0
+        assert picked(s) == "model-7" && s.view.menu.kind == 0
         press_on(mut s, mut scene, mut sh, .Activate { id: ui.key("window").child("middle").child("project").child("composer").child("model").child("effort").child("open").child("action") })
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
@@ -221,20 +221,20 @@ test "the dropdown is worked from the keyboard, scrolls to its highlight and clo
         assert picked(s) == "model-7#high"
         for out in [true, false] {
             press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
-            assert s.menu.kind == MODEL
+            assert s.view.menu.kind == MODEL
             if out {
                 // Over "New task" or the sidebar, a click only closes the list.
                 press_on(mut s, mut scene, mut sh, .Down { x: 110.0, y: 96.0 })
                 press_on(mut s, mut scene, mut sh, .Up { x: 110.0, y: 96.0 })
             } else { press_on(mut s, mut scene, mut sh, .Key { key: .Escape }) }
-            assert s.menu.kind == 0 && s.page == .Team
+            assert s.view.menu.kind == 0 && s.view.page == .Team
         }
         press_on(mut s, mut scene, mut sh, .Activate { id: from.child("open").child("action") })
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .Tick, mut cmds)
-        assert s.menu.kind == MODEL
+        assert s.view.menu.kind == MODEL
         on(mut s, .Agent(1), mut cmds)
-        assert s.menu.kind == 0
+        assert s.view.menu.kind == 0
     }
 }
 
@@ -251,17 +251,17 @@ priv fn press_on(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, ev: 
 
 test "keys open the palette, run its rows and answer only the question on screen" {
     provide { ui.WindowHost } {
-        let s = State { page: .Tasks }
+        let s = State { view: View { page: .Tasks } }
         s.projects = [Project { id: 1, directory: "/code/web", tasks: [Task { id: 1, text: "Fix export" }] }, Project { id: 2, directory: "/code/api", tasks: [Task { id: 2, text: "Add login" }, Task { id: 3, text: "Add logout" }] }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
         press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 107 }, mods: CMD })
-        assert s.menu.kind == PALETTE
+        assert s.view.menu.kind == PALETTE
         press_on(mut s, mut scene, mut sh, .Commit { text: "api logo" })
         assert menu_rows(s) == 1
         press_on(mut s, mut scene, mut sh, .Key { key: .Enter })
-        assert s.menu.kind == 0 && s.project == 1 && s.task == .Some(1) && s.selected == "Add logout"
+        assert s.view.menu.kind == 0 && s.project == 1 && s.task == .Some(1) && s.view.selected == "Add logout"
         press_on(mut s, mut scene, mut sh, .Key { key: .Escape })
         assert s.task is .None
         // A picked mention leaves the caret behind it, so typing goes on.
@@ -275,30 +275,30 @@ test "keys open the palette, run its rows and answer only the question on screen
         // A new task can be typed right after its shortcut.
         press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 110 }, mods: CMD })
         press_on(mut s, mut scene, mut sh, .Commit { text: "Ship it" })
-        assert s.creating && s.projects[1].task_draft == "Ship it"
+        assert s.view.creating && s.projects[1].task_draft == "Ship it"
 
         s.projects[0].runs = [Run { id: 7, task: 0, agent: "Claude", status: "Waiting on you" }, Run { id: 8, task: 0, agent: "Codex", status: "Waiting on you" }]
         s.live = [Live { project: 0, index: 0, dir: "", request: "a", question: "Start Claude?" }, Live { project: 0, index: 1, dir: "", request: "b", question: "Start Codex?" }]
         press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 50 }, mods: CMD })
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .Tick, mut cmds)
-        assert s.ask == "7-a" && !s.ask_ready
+        assert s.view.ask == "7-a" && !s.view.ask_ready
         on(mut s, .Tick, mut cmds)
-        assert s.ask_ready
+        assert s.view.ask_ready
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
-        assert s.ask == "8-b"
+        assert s.view.ask == "8-b"
         // Its answer arrived from elsewhere. The other question opens, and a key pressed now does nothing.
         s.live[1].request = ""
         on(mut s, .Tick, mut cmds)
-        assert s.ask == "7-a" && !s.ask_ready
+        assert s.view.ask == "7-a" && !s.view.ask_ready
         on(mut s, .Tick, mut cmds)
-        assert s.ask_ready
+        assert s.view.ask_ready
     }
 }
 
 test "every card of the graph can be clicked" {
     provide { ui.WindowHost } {
-        let s = State { page: .Tasks, layout: 2 }
+        let s = State { view: View { page: .Tasks, layout: 2 } }
         s.projects[0] = Project { directory: "/code/web", tasks: [Task { id: 1, text: "a" }, Task { id: 2, text: "b", after: [1] }, Task { id: 3, text: "c", after: [1] }] }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
@@ -342,7 +342,7 @@ priv fn row_called(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, la
 
 test "one click quotes one changed line and Shift extends it" {
     provide { ui.WindowHost } {
-        let s = State { page: .Tasks, task: .Some(0) }
+        let s = State { view: View { page: .Tasks }, task: .Some(0) }
         s.projects[0] = Project { directory: "/code/web", tasks: [Task { id: 1, text: "a" }] }
         s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", session: "s", changes: "diff --git a/x b/x\n@@ -1,1 +1,3 @@\n a\n+b\n+c" }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
@@ -354,19 +354,19 @@ test "one click quotes one changed line and Shift extends it" {
         let first = row_called(mut s, mut scene, mut sh, "Line: a")
         press_on(mut s, mut scene, mut sh, .Down { x: first.x + 200.0, y: first.y + first.h / 2.0 })
         press_on(mut s, mut scene, mut sh, .Up { x: first.x + 200.0, y: first.y + first.h / 2.0 })
-        assert s.review.marked.len() == 1
+        assert s.view.review.marked.len() == 1
         on(mut s, .Mark(3, true), mut cmds)
-        assert s.review.marked.len() == 3
+        assert s.view.review.marked.len() == 3
         // VoiceOver activates the row itself, and gets the same as a click.
         let last = row_called(mut s, mut scene, mut sh, "Added: c")
         press_on(mut s, mut scene, mut sh, .Activate { id: ui.Id { bits: last.id } })
-        assert s.review.marked == [1, 2]
+        assert s.view.review.marked == [1, 2]
     }
 }
 
 test "pressing a link in an agent's text asks for that page" {
     provide { ui.WindowHost } {
-        let s = State { page: .Tasks, task: .Some(0) }
+        let s = State { view: View { page: .Tasks }, task: .Some(0) }
         s.projects[0] = Project { directory: "/code/web", tasks: [Task { id: 1, text: "a" }] }
         s.projects[0].runs = [Run { task: 0, agent: "Claude", status: "Done", output: "See [the docs](https://blood-lang.org)." }]
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)

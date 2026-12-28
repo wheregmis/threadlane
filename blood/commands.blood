@@ -66,7 +66,7 @@ priv fn add_command(mut db: bsqlite.Database, mut s: State, verb: str, move args
     let usage = usage_of(verb)
     if n != (if verb == "goal" { 3 } else { 2 }) || args[1].trim().is_empty() || args[1].starts_with("--") { return problem(usage) }
     if verb == "goal" && !appoint(mut s, args[2], model) { return problem(WHO) }
-    if verb == "goal" && !model_ready(mut s) { return problem(s.notice) }
+    if verb == "goal" && !model_ready(mut s) { return problem(s.view.notice) }
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     // An archived project comes back when it gets new work.
     if enter(mut s, cwd) && s.projects[s.project].gone_as > 0 { add_project(mut db, s.projects[s.project].directory)? }
@@ -107,7 +107,7 @@ priv fn follow_command(mut db: bsqlite.Database, mut s: State, verb: str, move a
     }
     if verb == "review" {
         let id = review_pull(mut db, mut s, i, args[1], if n == 3 { args[2].clone() } else { "" })?
-        if id == 0 { return problem(s.notice) }
+        if id == 0 { return problem(s.view.notice) }
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued as T-$id.")
         return 0u8
@@ -164,10 +164,10 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     }
     if n != 4 { return problem(usage) }
     if !appoint(mut s, args[2], model) { return problem(WHO) }
-    if !model_ready(mut s) { return problem(s.notice) }
+    if !model_ready(mut s) { return problem(s.view.notice) }
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
-    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.agent], role: s.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
     if !wrong.is_empty() { return problem(wrong) }
     let _ = sync(mut db, mut s)?
     let r = s.routines[s.routines.len() - 1]
@@ -445,7 +445,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     // The window's unsent message stays as it is.
     s.projects[i].draft = args[1].clone()
     send_chat(mut db, mut s)?
-    if !s.notice.is_empty() { return problem(s.notice) }
+    if !s.view.notice.is_empty() { return problem(s.view.notice) }
     let _ = sync(mut db, mut s)?
     for job in s.live { if job.project == i && s.projects[i].tasks[s.projects[i].runs[job.index].task].kind == CHAT { say(tag(s.projects[i], s.projects[i].runs[job.index].task)) } }
     if ensure_hub(s.home) { 0u8 } else { problem("Queued, but the hub could not start.") }
@@ -747,10 +747,10 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if away(p, k) > 0 { return problem("T-${p.tasks[k].id} is not on the board. Bring it back with: threadlane restore T-${p.tasks[k].id}") }
     if verb == "assign" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
-        if !model_ready(mut s) { return problem(s.notice) }
+        if !model_ready(mut s) { return problem(s.view.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         let .Some(j) = last else { return problem("T-${p.tasks[k].id} has no run to give away. Start it with: threadlane run T-${p.tasks[k].id} ${args[2]}") }
-        if !assign(mut db, s.team, p, p.runs[j], Run { task: k, agent: AGENTS[s.agent], status: "", node: node.clone(), role: s.role.clone(), model: picked(s) })? { return problem("T-${p.tasks[k].id} has already started. Stop it, then run it with another agent.") }
+        if !assign(mut db, s.team, p, p.runs[j], Run { task: k, agent: AGENTS[s.view.agent], status: "", node: node.clone(), role: s.view.role.clone(), model: picked(s) })? { return problem("T-${p.tasks[k].id} has already started. Stop it, then run it with another agent.") }
         let _ = ensure_hub(s.home)
         say("Done.")
         return 0u8
@@ -759,13 +759,13 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     let role = if last_work(p, k) is .Some(j) { p.runs[j].role.clone() } else { "" }
     if verb == "review" {
         let id = review_task(mut db, mut s, at.project, k, if n == 3 { args[2].clone() } else { "" })?
-        if id == 0 { return problem(s.notice) }
+        if id == 0 { return problem(s.view.notice) }
         if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
         say("Queued as T-$id.")
         return 0u8
     }
     if verb == "fix" && reviewed(p, k) is .Some(_) {
-        if !send_review(mut db, mut s, at.project, k)? { return problem(s.notice) }
+        if !send_review(mut db, mut s, at.project, k)? { return problem(s.view.notice) }
     } else if verb == "fix" || verb == "dismiss" {
         let open = pulls_of(s, p.tasks[k].id)
         if open.is_empty() { return problem("T-${p.tasks[k].id} has no pull request.") }
@@ -778,9 +778,9 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         fix_pull(mut db, mut s, p.tasks[k].id)?
     } else if verb == "run" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
-        if !model_ready(mut s) { return problem(s.notice) }
+        if !model_ready(mut s) { return problem(s.view.notice) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
-        role = s.role.clone()
+        role = s.view.role.clone()
         start(mut db, mut s, node)?
     } else {
         let .Some(j) = last else { return problem("T-${p.tasks[k].id} has no runs yet.") }
@@ -832,20 +832,20 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         }
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
-            s.follow = args[2].clone()
+            s.view.follow = args[2].clone()
             role = p.runs[x].role.clone()
             let wrong = model_problem(agent_index(p.runs[x].agent), model)
             if !wrong.is_empty() { return problem(wrong) }
             if !model.is_empty() { s.projects[at.project].runs[x].model = model.clone() }
             let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
             resume_run(mut db, mut s, x)?
-            if asked && s.follow.is_empty() {
+            if asked && s.view.follow.is_empty() {
                 say("Answered. T-${p.tasks[k].id} continues.")
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
         } else { publish_run(mut db, mut s, x)? }
     }
-    if !s.notice.is_empty() { return problem(s.notice) }
+    if !s.view.notice.is_empty() { return problem(s.view.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
     say(if mode_for(s.team, p, role) > 0 && verb != "publish" { "Queued." } else { "Queued. Nothing starts until you approve it: threadlane inbox" })
     0u8

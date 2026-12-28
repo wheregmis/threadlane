@@ -2,7 +2,7 @@ namespace threadlane
 
 /// What needs the person, what is running and what ended lately, in every project.
 fn home_page(s: State, mut v: ui.View<Msg>) {
-    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     let done = ended(s, 12)
     if s.live.is_empty() && waiting(s) == 0 && done.is_empty() {
         nothing(mut v, "house", "Nothing has run yet", "Create a task in a project and run it. Its progress and result show up here.") { mut v =>

@@ -187,7 +187,7 @@ fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
         let later = away(s.projects[s.project], k) == LATER
         button(mut v, "restore", "", if later { "Move to tasks" } else { "Restore" }, .Secondary, .PutAway(id, 0))
         if later { button(mut v, "archive", "archivebox", "Archive", .Quiet, .PutAway(id, ARCHIVED)) } else { button(mut v, "delete", "", "Delete", .Quiet, .PutAway(id, DELETED)) }
-    } else if s.rewrite.is_empty() {
+    } else if s.view.rewrite.is_empty() {
         review_buttons(s, k, mut v)
         button(mut v, "edit", if small { "" } else { "pencil" }, "Edit", .Quiet, .Rewrite)
         if last_run(s.projects[s.project], k).is_none() { button(mut v, "later", "", "Later", .Quiet, .PutAway(id, LATER)) }
@@ -198,20 +198,20 @@ fn task_tools(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
 /// Give a run that has not started to the agent picked beside it.
 fn give_button(s: State, j: u64, mut v: ui.View<Msg>) {
     let r = s.projects[s.project].runs[j]
-    if unstarted(r) && (r.agent != AGENTS[s.agent] || r.role != s.role) { button_sized(mut v, "assign", "", "Give to ${chosen(s)}", .Secondary, .Fill, .Assign(r.id)) }
+    if unstarted(r) && (r.agent != AGENTS[s.view.agent] || r.role != s.view.role) { button_sized(mut v, "assign", "", "Give to ${chosen(s)}", .Secondary, .Fill, .Assign(r.id)) }
 }
 
 /// The task's text, one field for each line.
 fn task_editor(s: State, mut v: ui.View<Msg>) {
     let box = framed(mut v, 10.0)
     v.col("rewrite", ui.Box { style: box, gap: 2.0 }) { mut v =>
-        for n in 0..s.rewrite.len() {
-            entry(mut v, "line$n", if n == 0 { "What should the agent do?" } else { "Details" }, s.rewrite[n]) { move text => .RewriteLine(n, move text) }
+        for n in 0..s.view.rewrite.len() {
+            entry(mut v, "line$n", if n == 0 { "What should the agent do?" } else { "Details" }, s.view.rewrite[n]) { move text => .RewriteLine(n, move text) }
             v.on_key(.Enter, ui.Mods {}, .SaveTask)
         }
         rule(mut v, "rule")
         v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            button(mut v, "more", "plus", "Add a line", .Quiet, .RewriteLine(s.rewrite.len(), ""))
+            button(mut v, "more", "plus", "Add a line", .Quiet, .RewriteLine(s.view.rewrite.len(), ""))
             push(mut v)
             button(mut v, "cancel", "", "Cancel", .Secondary, .Rewrite)
             button(mut v, "save", "checkmark", "Save", .Primary, .SaveTask)

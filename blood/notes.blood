@@ -203,28 +203,28 @@ fn note_source(n: Note) -> str { if n.task == 0 { "You" } else { "From T-${n.tas
 fn start_draft(mut s: State, move d: Draft, text: str) needs { std.sys.Fs, std.sys.Process } {
     d.path = "${s.home}/drafts/${page_file(d.name, d.project)}"
     std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
-    if !save_projects(d.path, text) { s.notice = "Cannot write ${d.path}."; return }
-    if !detached(if std.os.macos() { std.sys.argv_command(["/usr/bin/open", "-t", d.path.clone()]) } else { std.sys.argv_command(["xdg-open", d.path.clone()]) }) { s.notice = "Edit ${d.path} in a text editor, then save it here." }
-    s.sheet = move d
+    if !save_projects(d.path, text) { s.view.notice = "Cannot write ${d.path}."; return }
+    if !detached(if std.os.macos() { std.sys.argv_command(["/usr/bin/open", "-t", d.path.clone()]) } else { std.sys.argv_command(["xdg-open", d.path.clone()]) }) { s.view.notice = "Edit ${d.path} in a text editor, then save it here." }
+    s.view.sheet = move d
 }
 
 fn save_draft(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let text = std.sys.Fs.read_text(s.sheet.path) ?? { s.notice = "Cannot read ${s.sheet.path}."; return }
-    s.notice = if s.sheet.skill { save_skill(mut db, s.sheet.name, s.sheet.about, text)? } else { save_page(mut db, s.sheet.project, 0, NotePage { name: s.sheet.name.clone(), text })? }
-    if s.notice.is_empty() { drop_draft(mut s) }
+    let text = std.sys.Fs.read_text(s.view.sheet.path) ?? { s.view.notice = "Cannot read ${s.view.sheet.path}."; return }
+    s.view.notice = if s.view.sheet.skill { save_skill(mut db, s.view.sheet.name, s.view.sheet.about, text)? } else { save_page(mut db, s.view.sheet.project, 0, NotePage { name: s.view.sheet.name.clone(), text })? }
+    if s.view.notice.is_empty() { drop_draft(mut s) }
 }
 
 fn drop_draft(mut s: State) needs { std.sys.Fs } {
-    std.sys.Fs.remove(s.sheet.path) ?? {}
-    s.sheet = Draft {}
+    std.sys.Fs.remove(s.view.sheet.path) ?? {}
+    s.view.sheet = Draft {}
 }
 
 fn draft_bar(s: State, mut v: ui.View<Msg>) {
-    if s.sheet.path.is_empty() { return }
+    if s.view.sheet.path.is_empty() { return }
     let box = framed(mut v, 12.0)
     v.row("draft", ui.Box { style: box, align: .Center, gap: 8.0 }) { mut v =>
         let quiet = muted(mut v)
-        v.text_box("about", "“${s.sheet.name}” is open in your text editor. Save it there first, then here.", .Fill, .Hug, quiet)
+        v.text_box("about", "“${s.view.sheet.name}” is open in your text editor. Save it there first, then here.", .Fill, .Hug, quiet)
         button(mut v, "drop", "", "Discard", .Quiet, .DropDraft)
         button(mut v, "save", "", "Save changes", .Primary, .SaveDraft)
     }
@@ -234,17 +234,17 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
-        entry(mut v, "note", if s.note_all { "Tell every agent something for all your projects…" } else { "Tell every agent something about this project…" }, s.note) { move text => .NoteText(move text) }
+        entry(mut v, "note", if s.view.note_all { "Tell every agent something for all your projects…" } else { "Tell every agent something about this project…" }, s.view.note) { move text => .NoteText(move text) }
         v.on_key(.Enter, ui.Mods {}, .AddNote)
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            pill(mut v, "This project", !s.note_all, .NoteAll(false))
-            pill(mut v, "Every project", s.note_all, .NoteAll(true))
+            pill(mut v, "This project", !s.view.note_all, .NoteAll(false))
+            pill(mut v, "Every project", s.view.note_all, .NoteAll(true))
             let field = inset(mut v)
             v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
-                entry(mut v, "name", "Name, only for a page or a link", s.note_name) { move text => .NoteName(move text) }
+                entry(mut v, "name", "Name, only for a page or a link", s.view.note_name) { move text => .NoteName(move text) }
                 v.on_key(.Enter, ui.Mods {}, .AddNote)
             }
-            if !s.note_name.trim().is_empty() && s.note.trim().is_empty() { button(mut v, "write", "", "Write in your editor", .Secondary, .WritePage) }
+            if !s.view.note_name.trim().is_empty() && s.view.note.trim().is_empty() { button(mut v, "write", "", "Write in your editor", .Secondary, .WritePage) }
             button(mut v, "Add note", "plus", "Add", .Primary, .AddNote)
         }
     }
@@ -255,7 +255,7 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
         button(mut v, "tidy", "", if night is .Some(_) { "Stop tidying" } else { "Tidy every night" }, .Secondary, .Dream(night is .None))
     }
     draft_bar(s, mut v)
-    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     let live: Vec<Note> = []
     let offered: Vec<Note> = []
     let gone: Vec<Note> = []
@@ -287,7 +287,7 @@ fn notes_page(s: State, mut v: ui.View<Msg>) {
 priv fn note_card(s: State, n: Note, mut v: ui.View<Msg>) {
     let card = framed(mut v, 12.0)
     let link = is_link(n.text)
-    let open = s.note_open == n.id && !n.name.is_empty()
+    let open = s.view.note_open == n.id && !n.name.is_empty()
     v.col("note${n.id}", ui.Box { style: card, gap: 10.0 }) { mut v =>
         v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
@@ -305,10 +305,10 @@ priv fn note_card(s: State, n: Note, mut v: ui.View<Msg>) {
         }
         if open {
             rule(mut v, "rule")
-            prose(mut v, "all", s.note_full, text_room(mut v, 780.0, 30.0))
+            prose(mut v, "all", s.view.note_full, text_room(mut v, 780.0, 30.0))
             if !link && !n.removed { v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v => button(mut v, "edit", "", "Edit in your editor", .Secondary, .EditPage(n.id)) } }
-            for i in 0..s.note_past.len() {
-                let old = s.note_past[i]
+            for i in 0..s.view.note_past.len() {
+                let old = s.view.note_past[i]
                 v.row("old$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     let quiet = meta(mut v)
                     v.text_box("when", "Until ${old.when}, from ${if old.task == 0 { "you" } else { "T-${old.task}" }}: ${plain_line(old.text)}", .Fill, .Hug, quiet)

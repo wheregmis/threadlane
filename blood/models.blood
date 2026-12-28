@@ -133,7 +133,7 @@ fn stored_models(home: str) -> Vec<Vec<Model>> needs { std.sys.Fs } {
 }
 
 /// The model picked for the chosen agent, or empty for the CLI's own default.
-fn picked(s: State) -> str { s.picks[s.agent].trim() }
+fn picked(s: State) -> str { s.view.picks[s.view.agent].trim() }
 
 fn base_model(name: str) -> str { name.split("#")[0].clone() }
 
@@ -146,10 +146,10 @@ fn with_effort(base: str, effort: str) -> str { if effort.is_empty() { base.clon
 
 /// The efforts a model takes. The CLI's own default could be any of its models, so it gets those they all share.
 fn efforts_of(s: State, base: str) -> Vec<str> {
-    if s.agent >= s.catalog.len() { return [] }
+    if s.view.agent >= s.catalog.len() { return [] }
     let shared: Vec<str> = []
     let any = false
-    for m in s.catalog[s.agent] {
+    for m in s.catalog[s.view.agent] {
         if m.id == base { return m.efforts.clone() }
         if m.efforts.is_empty() { continue }
         if !any { shared = m.efforts.clone() }
@@ -183,23 +183,23 @@ test "model lists are read and narrowed while typing" {
     let claude = read_models(1, "{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[{\"value\":\"default\"},{\"value\":\"opus\",\"supportedEffortLevels\":[\"low\"]}]}}}")
     assert codex.len() == 2 && codex[0].efforts.len() == 2 && claude.len() == 1 && claude[0].efforts == ["low"]
     assert read_models(2, "Loading\nopencode/big\n").len() == 1 && read_models(3, "Fetching...\ngemini-4\tGemini 4\n")[0].id == "gemini-4"
-    let s = State { catalog: [move codex, move claude], menu: Menu { kind: MODEL } }
+    let s = State { view: View { menu: Menu { kind: MODEL } }, catalog: [move codex, move claude] }
     assert offered(s) == ["", "gpt-6", "gpt-5"]
-    s.menu.text = "GPT-5"
+    s.view.menu.text = "GPT-5"
     assert offered(s) == ["gpt-5"]
-    s.menu.text = "gpt-7"
+    s.view.menu.text = "gpt-7"
     assert offered(s) == ["gpt-7"]
     // An effort stays with a new model only if that model has it.
     let cmds = ui.Cmds.new<Msg>()
-    s.menu = Menu { kind: EFFORT }
-    s.picks[0] = "gpt-6"
+    s.view.menu = Menu { kind: EFFORT }
+    s.view.picks[0] = "gpt-6"
     assert offered(s) == ["", "low", "high"]
     pick_row(mut s, "high", mut cmds)
-    assert picked(s) == "gpt-6#high" && s.menu.kind == 0 && model_words(picked(s)) == "gpt-6, high effort"
-    s.menu.kind = MODEL
+    assert picked(s) == "gpt-6#high" && s.view.menu.kind == 0 && model_words(picked(s)) == "gpt-6, high effort"
+    s.view.menu.kind = MODEL
     pick_row(mut s, "", mut cmds)
     assert picked(s) == "#high"
-    s.menu.kind = MODEL
+    s.view.menu.kind = MODEL
     pick_row(mut s, "gpt-5", mut cmds)
     assert picked(s) == "gpt-5"
 }

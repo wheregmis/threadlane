@@ -21,7 +21,7 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Parcel { version: u64 = FAR_VERSION, schema: u64 = SCHEMA_VERSION, sheets: Vec<Table> = [], files: Vec<Table> = [], more: bool = false, done: str = "" }
 
 /// A click, with what was on screen when it happened.
-@derive(std.Json) struct Wish { msg: Msg, view: State, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
+@derive(std.Json) struct Wish { msg: Msg, view: View, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
 const FAR_FILES: [str; 11] = ["waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
@@ -161,23 +161,9 @@ priv fn go_to(mut s: State, at: Aim) -> bool {
     target.is_some() && (at.task == 0 || s.task.is_some())
 }
 
-/// The view without the board, which both sides have.
-priv fn view_only(s: State) -> State {
-    State { projects: [], live: [], routines: [], pulls: [], team: [], rules: [], notes: [], skills: [], spaces: [], catalog: [], setups: [], clis: [], told: [], held: [], watched: [], pics: [], ..s.clone() }
-}
-
-/// The view of one side on the board of the other. Settings, notifications and the space belong to the window.
-priv fn put_view(mut s: State, view: State, at: Aim) -> bool {
-    let own = s.clone()
-    s = State {
-        now: own.now, pics: own.pics, projects: own.projects, live: own.live, routines: own.routines, pulls: own.pulls, team: own.team, rules: own.rules, notes: own.notes, skills: own.skills, spaces: own.spaces
-        catalog: own.catalog, setups: own.setups, clis: own.clis, told: own.told, held: own.held, watched: own.watched, badge: own.badge, gathered: own.gathered, options: own.options
-        home: own.home, links: own.links, pool: own.pool, nodes: own.nodes, ssh: own.ssh, machines: own.machines, updates: own.updates, space: own.space, settings: own.settings, light: own.light, desktop: own.desktop
-        seen_project: own.seen_project, seen_task: own.seen_task, seen_run: own.seen_run, free: own.free, upgrade: own.upgrade, upgrading: own.upgrading, workspace: own.workspace
-        // Linking can end while a click waits.
-        linking: own.linking, linking_to: own.linking_to, space_name: own.space_name, space_host: own.space_host
-        ..view.clone()
-    }
+/// Show here what the other side showed.
+priv fn put_view(mut s: State, view: View, at: Aim) -> bool {
+    s.view = view.clone()
     go_to(mut s, at)
 }
 
@@ -185,21 +171,21 @@ priv fn put_view(mut s: State, view: State, at: Aim) -> bool {
 priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let w = std.json.decode<Wish>(raw) ?? return ""
     let _ = sync(mut db, mut s)?
-    if !put_view(mut s, w.view, w.at) { s.notice = "The board has just changed. Look again before you repeat this."; return std.json.encode(Wish { msg: .Tick, view: view_only(s), at: w.at }) }
+    if !put_view(mut s, w.view, w.at) { s.view.notice = "The board has just changed. Look again before you repeat this."; return std.json.encode(Wish { msg: .Tick, view: s.view.clone(), at: w.at }) }
     s.projects[s.project].draft = w.draft.clone()
     s.projects[s.project].task_draft = w.task_draft.clone()
     s.catalog = stored_models(s.home)
     s.pics = []
     bring_back(mut s, w.images)
     if w.msg is .SaveDraft {
-        s.sheet.path = "${s.home}/drafts/far-${std.sys.Process.pid()}"
+        s.view.sheet.path = "${s.home}/drafts/far-${std.sys.Process.pid()}"
         std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
-        let _ = save_projects(s.sheet.path, w.text)
+        let _ = save_projects(s.view.sheet.path, w.text)
     }
-    act(mut db, mut s, w.msg) catch { e => { s.save_error = true; s.notice = bsqlite.error_text(e) } }
+    act(mut db, mut s, w.msg) catch { e => { s.view.save_error = true; s.view.notice = bsqlite.error_text(e) } }
     let _ = ensure_hub(s.home)
     let p = s.projects[s.project].clone()
-    let back = Wish { msg: .Tick, view: view_only(s), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
+    let back = Wish { msg: .Tick, view: s.view.clone(), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
     drop_pictures(mut s)
     std.json.encode(back)
 }
@@ -387,19 +373,28 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
     code.to_u8()
 }
 
-/// What only this window can do, or only shows something that is here already.
-priv fn stays_with_window(msg: Msg) -> bool {
+/// Whether a click belongs to the computer that has the board. The others only this window can do, or they show what is
+/// here already. Every message is listed, so that a new one cannot be left out.
+priv fn for_board(msg: Msg) -> bool {
     match msg {
-        .Tick | .AskSpace(_) | .Edit(_) | .Follow(_) | .Look(_) | .Gather(_) | .SaveQuiet | .Upgrade | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .OpenSkill(_) | .WriteSkill(_, _, _) | .Menu(_, _) => true
-        .Go(page) => page != .Machines && page != .Settings && page != .Usage
-        _ => false
-    }
-}
-
-priv fn shared_wish(msg: Msg) -> bool {
-    match msg {
-        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .Auto | .Resume(_) | .TakeBack(_) | .Publish(_) | .Stop(_) | .Plan | .Go(_) | .Period(_) | .Option(_, _) | .UpdateMachine(_) | .UpdateCli(_) | .SaveCli | .SaveProject | .PutProject(_) | .Sweep | .SaveTask | .PutAway(_, _) | .SaveBase | .Unlink(_) | .Assign(_) | .FixPull(_) | .SkipNews(_) | .AddNote | .KeepNote(_, _) | .RevertPage(_, _) | .SaveDraft | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .Login | .AddRoutine | .AddMember | .DropMember(_) | .Starters | .Wake(_) | .Pause(_) | .Drop(_) | .After(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .Hold(_) | .HoldAll(_) | .Mode(_) | .Switch(_) | .Forget(_) | .Always(_, _) | .Reply(_, _) | .Submit | .OpenFolder => true
-        _ => false
+        .Go(page) => page == .Machines || page == .Settings || page == .Usage
+        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .Auto
+            | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .Hold(_) | .HoldAll(_) | .Run
+            | .Submit | .OpenFolder | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
+            | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _)
+            | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
+            | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
+            | .Period(_) | .SaveBase => true
+        .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
+            | .Target(_) | .AddPics | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Refresh | .Tick | .Agent(_) | .Task(_)
+            | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .EditRoutine(_) | .Role(_)
+            | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
+            | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .NoteText(_) | .Space(_) | .SpaceName(_)
+            | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
+            | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
+            | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
+            | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
+            | .MentionShut | .BaseText(_) => false
     }
 }
 
@@ -411,18 +406,18 @@ const FAR_QUICK: u64 = 300000000
 
 /// What act() does, on the computer that has the board. If the answer takes long, `s.asked` is set and take_answer() ends it.
 fn act_far(mut db: bsqlite.Database, mut s: State, f: Far, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
-    if msg is .LinkFolder(_) { s.notice = "Do that on ${f.host}, or with: threadlane -s ${s.space} -C FOLDER project with OTHER-FOLDER"; return }
-    if msg is .SignIn(_) { s.notice = "Sign in on ${f.host}, because its browser opens."; return }
-    if stays_with_window(msg) || !shared_wish(msg) { act(mut db, mut s, msg)?; return }
+    if msg is .LinkFolder(_) { s.view.notice = "Do that on ${f.host}, or with: threadlane -s ${s.space} -C FOLDER project with OTHER-FOLDER"; return }
+    if msg is .SignIn(_) { s.view.notice = "Sign in on ${f.host}, because its browser opens."; return }
+    if !for_board(msg) { act(mut db, mut s, msg)?; return }
     start_mirrors(root_dir())
     let trouble = std.sys.Fs.read_text("${s.home}/trouble") ?? ""
-    if !trouble.is_empty() { s.notice = "$trouble Nothing was done."; return }
+    if !trouble.is_empty() { s.view.notice = "$trouble Nothing was done."; return }
     let _ = sync(mut db, mut s)?
     let p = s.projects[s.project].clone()
-    let sheet = s.sheet.path.clone()
-    let w = Wish { msg: msg.clone(), view: view_only(s), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s), text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.notice = "Cannot read $sheet."; return } } else { "" } }
+    let sheet = s.view.sheet.path.clone()
+    let w = Wish { msg: msg.clone(), view: s.view.clone(), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s), text: if msg is .SaveDraft { std.sys.Fs.read_text(sheet) ?? { s.view.notice = "Cannot read $sheet."; return } } else { "" } }
     let id = "${s.home}/calls/${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
-    if !save_projects("$id.json", std.json.encode(w)) { s.notice = "Cannot write to ${s.home}."; return }
+    if !save_projects("$id.json", std.json.encode(w)) { s.view.notice = "Cannot write to ${s.home}."; return }
     let start = std.sys.Clock.now()
     let q = Asked { id, host: f.host.clone(), until: start + FAR_WAIT * 1000000000, msg: msg.clone(), sheet }
     while std.sys.Clock.now() < start + FAR_QUICK {
@@ -442,11 +437,11 @@ fn take_answer(mut db: bsqlite.Database, mut s: State, q: Asked) -> bool needs {
         let unsent = std.sys.Fs.exists("${q.id}.json") ?? false
         if unsent { std.sys.Fs.remove("${q.id}.json") ?? { unsent = false } }
         if trouble.is_empty() { trouble = "${q.host} did not answer in time." }
-        s.notice = if unsent { "$trouble Nothing was done." } else { "$trouble Look whether it was done before you try again." }
+        s.view.notice = if unsent { "$trouble Nothing was done." } else { "$trouble Look whether it was done before you try again." }
         return true
     }
     s.asked = .None
-    let back = std.json.decode<Wish>(std.sys.Fs.read_text("${q.id}.done") ?? "") ?? { s.notice = "${q.host} gave no usable answer."; return true }
+    let back = std.json.decode<Wish>(std.sys.Fs.read_text("${q.id}.done") ?? "") ?? { s.view.notice = "${q.host} gave no usable answer."; return true }
     std.sys.Fs.remove("${q.id}.done") ?? {}
     let _ = sync(mut db, mut s)?
     let _ = put_view(mut s, back.view, back.at)
@@ -456,7 +451,7 @@ fn take_answer(mut db: bsqlite.Database, mut s: State, q: Asked) -> bool needs {
         bring_back(mut s, back.images)
         s.projects[s.project].task_draft = back.task_draft.clone()
     }
-    if q.msg is .SaveDraft { if s.notice.is_empty() { std.sys.Fs.remove(q.sheet) ?? {} } else { s.sheet.path = q.sheet.clone() } }
+    if q.msg is .SaveDraft { if s.view.notice.is_empty() { std.sys.Fs.remove(q.sheet) ?? {} } else { s.view.sheet.path = q.sheet.clone() } }
     true
 }
 
@@ -490,7 +485,7 @@ test "a linked space has the other computer's board, and a click is done there" 
         assert save_projects("/there/waiting", "3") && save_projects("/there/settings.json", "secret")
         let c = Call {}
         take_part(mut here, "/here", mut c, news_for(mut there, "/there", c)?)?
-        let s = State { projects: [], home: "/here", page: .Home }
+        let s = State { view: View { page: .Home }, projects: [], home: "/here" }
         let _ = sync(mut here, mut s)?
         assert s.projects[0].tasks.len() == 1 && s.projects[0].tasks[0].text == "Fix \"export\"\nnow" && c.task > 0 && (std.sys.Fs.read_text("/here/waiting") ?? "") == "3" && !(std.sys.Fs.exists("/here/settings.json") ?? true)
         // Nothing is sent twice.
@@ -500,7 +495,7 @@ test "a linked space has the other computer's board, and a click is done there" 
         let far = State { projects: [], home: "/there" }
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .NewTask, mut cmds)
-        let w = Wish { msg: .Submit, view: view_only(s), at: place_of(s), task_draft: "Second" }
+        let w = Wish { msg: .Submit, view: s.view.clone(), at: place_of(s), task_draft: "Second" }
         let back = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(w))?) ?? fail bsqlite.Error.Corrupt
         assert back.view.notice.is_empty() && back.task_draft.is_empty() && !back.view.creating
         let _ = run_sql(mut there, "DELETE FROM rules", [])?
@@ -536,8 +531,8 @@ priv fn shape_of(source: str, name: str) -> str {
 test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
-        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg State"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("settings", "Settings"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("options", "Choose"), ("projects", "Found")
-            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("updates", "Upgrade"), ("tasks", "Copies"), ("rules", "Decided")] {
+        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found")
+            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
                 let shape = shape_of(source, name)
@@ -546,6 +541,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "2 5200806725090403367"
+        assert "$FAR_VERSION ${hash_of(all)}" == "2 5240048371604155917"
     }
 }

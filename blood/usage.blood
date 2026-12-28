@@ -149,9 +149,9 @@ fn use_since(period: u64) -> i64 needs { std.sys.Clock } {
 }
 
 fn show_usage(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
-    s.use_now = unix_now()
-    s.use_from = use_since(s.period)
-    s.limits = stored_limits(s.home)
+    s.view.use_now = unix_now()
+    s.view.use_from = use_since(s.view.period)
+    s.view.limits = stored_limits(s.home)
 }
 
 fn group_line(g: Group) -> str {
@@ -212,37 +212,37 @@ fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } 
 }
 
 fn usage_page(s: State, mut v: ui.View<Msg>) {
-    let agents = group_use(s, 0, s.use_from)
+    let agents = group_use(s, 0, s.view.use_from)
     v.row("period", ui.Box { align: .Center }) { mut v =>
         let title = strong(mut v)
         v.text("total", if agents.is_empty() { "No usage recorded" } else { use_words(total_use(agents)) }, title)
         push(mut v)
-        ui.kit.segments(mut v, "periods", PERIODS, s.period, 270.0, theme(v)) { n => .Period(n) }
+        ui.kit.segments(mut v, "periods", PERIODS, s.view.period, 270.0, theme(v)) { n => .Period(n) }
     }
     v.scroll("usage", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
         let any = false
-        for l in s.limits { if !l.windows.is_empty() { any = true } }
+        for l in s.view.limits { if !l.windows.is_empty() { any = true } }
         if any {
             section(mut v, "limits", "Plan limits", 0) { mut v =>
-                for a in 0..s.limits.len() {
-                    for w in s.limits[a].windows { limit_row(mut v, "limit$a-${w.name}", AGENTS[a], w, s.use_now) }
+                for a in 0..s.view.limits.len() {
+                    for w in s.view.limits[a].windows { limit_row(mut v, "limit$a-${w.name}", AGENTS[a], w, s.view.use_now) }
                 }
             }
         }
-        if !s.figures.is_empty() {
+        if !s.view.figures.is_empty() {
             section(mut v, "figures", "How runs went", 0) { mut v =>
-                for n in 0..s.figures.len() {
+                for n in 0..s.view.figures.len() {
                     v.row("figure$n", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
                         let ink = body(mut v)
                         let small = meta(mut v)
-                        v.text_box("name", s.figures[n].name, .Fill, .Hug, ink)
-                        v.text("value", s.figures[n].value, small)
+                        v.text_box("name", s.view.figures[n].name, .Fill, .Hug, ink)
+                        v.text("value", s.view.figures[n].value, small)
                     }
                 }
             }
         }
         for by in 0..3u64 {
-            let groups = group_use(s, by, s.use_from)
+            let groups = group_use(s, by, s.view.use_from)
             if groups.is_empty() { continue }
             section(mut v, "group$by", ["Agents", "Projects", "Tasks that used the most"][by], 0) { mut v =>
                 for n in 0..groups.len() {

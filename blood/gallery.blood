@@ -145,10 +145,10 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "later-task", 860.0, 560.0)
         s.projects[0].paused = true
         navigate(mut s, .Tasks)
-        s.layout = 0
+        s.view.layout = 0
         shot(mut s, dir, "paused", 860.0, 560.0)
         navigate(mut s, .Machines)
-        s.copies = Copies { count: 7, kb: 5200000, checked: true }
+        s.view.copies = Copies { count: 7, kb: 5200000, checked: true }
         shot(mut s, dir, "copies", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
         shot(mut s, dir, "new-task", 860.0, 560.0)
@@ -156,7 +156,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut s, dir, "new-link", 860.0, 560.0)
         s.projects[s.project].task_draft = ""
         let far = sample()
-        far.page = .Machines
+        far.view.page = .Machines
         far.target = 1
         far.updates = ["", "build-1 now has Threadlane 0.2.0. This computer has 0.1.0, and both need the same one."]
         shot(mut far, dir, "machine", 1240.0, 760.0)
@@ -186,13 +186,13 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let own = sample()
         own.projects[2].gone_as = ARCHIVED
         navigate(mut own, .Tasks)
-        own.managing = true
-        own.old_shown = true
+        own.view.managing = true
+        own.view.old_shown = true
         shot(mut own, dir, "project", 1240.0, 760.0)
         shot(mut own, dir, "project-small", 860.0, 560.0)
         own.projects[own.project].gone_as = ARCHIVED
         shot(mut own, dir, "project-archived", 860.0, 560.0)
-        own.sure = true
+        own.view.sure = true
         shot(mut own, dir, "project-delete", 860.0, 560.0)
         on(mut own, .Palette, mut cmds)
         on(mut own, .MenuText("test"), mut cmds)
@@ -279,19 +279,19 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]
         navigate(mut g, .Routines)
         shot(mut g, dir, "routines", 1240.0, 760.0)
-        g.routine_edit = 1
-        g.routine_text = "Summarize what changed yesterday"
+        g.view.routine_edit = 1
+        g.view.routine_text = "Summarize what changed yesterday"
         shot(mut g, dir, "routines-small", 860.0, 560.0)
-        g.routine_when = "monthly 1 09:00 America/Los_Angeles"
+        g.view.routine_when = "monthly 1 09:00 America/Los_Angeles"
         shot(mut g, dir, "routines-edit", 1240.0, 760.0)
-        g.routine_when = "weekdays 09:00"
-        g.routine_edit = 0
-        g.routine_text = ""
+        g.view.routine_when = "weekdays 09:00"
+        g.view.routine_edit = 0
+        g.view.routine_text = ""
         let spent = g.clone()
         for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
-        spent.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
+        spent.view.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
         navigate(mut spent, .Usage)
-        spent.figures = [Figure { name: "Runs that ended", value: "42: 36 done, 4 failed, 2 stopped or declined" }, Figure { name: "An agent worked for", value: "6 min, at most 1 h 12 min" }, Figure { name: "Your answer took", value: "3 min, at most 9 h 20 min" }]
+        spent.view.figures = [Figure { name: "Runs that ended", value: "42: 36 done, 4 failed, 2 stopped or declined" }, Figure { name: "An agent worked for", value: "6 min, at most 1 h 12 min" }, Figure { name: "Your answer took", value: "3 min, at most 9 h 20 min" }]
         shot(mut spent, dir, "usage", 1240.0, 760.0)
         shot(mut spent, dir, "usage-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
@@ -304,7 +304,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[0].mode = 1
         g.projects[0].off = ["Antigravity"]
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
-        g.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined, \"Leave the title alone\": Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed by your settings: Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }]
+        g.view.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined, \"Leave the title alone\": Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed by your settings: Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }]
         shot(mut g, dir, "approvals", 1240.0, 760.0)
         shot(mut g, dir, "approvals-small", 860.0, 560.0)
         navigate(mut g, .Notes)
@@ -315,24 +315,24 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.notes.push(Note { id: 4, project: 1, name: "Release steps", text: "# Release\n\n1. Run the tests.\n2. Tag the commit.", task: 1 })
         g.notes.push(Note { id: 5, project: 0, text: "Answer in short sentences." })
         g.notes.push(Note { id: 6, project: 1, text: "Name the file first, then a colon (T-2, T-3)", task: 7, offered: true })
-        g.note_open = 4
-        g.note_full = g.notes[3].text.clone()
-        g.note_past = [Version { id: 1, text: "# Release\n\nAsk Kim.", task: 2, when: "Dec 20, 14:02" }]
-        g.sheet = Draft { name: "Deploy", path: "/tmp/deploy.md", project: 1 }
+        g.view.note_open = 4
+        g.view.note_full = g.notes[3].text.clone()
+        g.view.note_past = [Version { id: 1, text: "# Release\n\nAsk Kim.", task: 2, when: "Dec 20, 14:02" }]
+        g.view.sheet = Draft { name: "Deploy", path: "/tmp/deploy.md", project: 1 }
         shot(mut g, dir, "notes-pages", 1240.0, 760.0)
         shot(mut g, dir, "notes-pages-small", 860.0, 560.0)
         navigate(mut g, .Home)
-        g.notice = "The space Copy was deleted."
+        g.view.notice = "The space Copy was deleted."
         shot(mut g, dir, "home-spaces-small", 860.0, 560.0)
         navigate(mut g, .Settings)
-        g.notice = ""
+        g.view.notice = ""
         shot(mut g, dir, "spaces", 1240.0, 760.0)
-        g.space_sure = "Acme"
-        g.space_loss = "2 projects, 14 tasks with their results, 3 notes"
+        g.view.space_sure = "Acme"
+        g.view.space_loss = "2 projects, 14 tasks with their results, 3 notes"
         shot(mut g, dir, "spaces-delete-small", 860.0, 560.0)
         // A board on another computer: linking it, waiting for a click and without a connection.
         let near = g.spaces.clone()
-        g.space_sure = ""
+        g.view.space_sure = ""
         g.spaces.push(Space { name: "Desk", host: "my-mac" })
         g.linking = "Studio"
         g.linking_to = "studio.local"
@@ -345,13 +345,13 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.asked = .None
         g.spaces[3].trouble = "Cannot reach my-mac with SSH."
         shot(mut g, dir, "far-lost", 1240.0, 760.0)
-        g.space_sure = "Desk"
-        g.page = .Settings
+        g.view.space_sure = "Desk"
+        g.view.page = .Settings
         shot(mut g, dir, "spaces-unlink-small", 860.0, 560.0)
-        g.space_sure = ""
+        g.view.space_sure = ""
         g.space = MAIN
         g.spaces = move near
-        g.sheet = Draft {}
+        g.view.sheet = Draft {}
         navigate(mut g, .Machines)
         shot(mut g, dir, "nodes", 860.0, 560.0)
         navigate(mut g, .Team)
@@ -363,15 +363,15 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.skills = [Skill { name: "lint", about: "Use when code changed, before you say that you are done.", source: "https://github.com/owner/tools/tree/main/skills", rev: "719bc4d770751e89b8937629f83a2f87bcdef070" }, Skill { name: "my-release", about: "For a release", everyone: true }]
         g.team[1].skills = ["lint"]
         on(mut g, .Skills(true), mut cmds)
-        g.skill_open = "my-release"
-        g.skill_text = "Tag the commit, then write the notes."
+        g.view.skill_open = "my-release"
+        g.view.skill_text = "Tag the commit, then write the notes."
         shot(mut g, dir, "skills", 1240.0, 760.0)
         shot(mut g, dir, "skills-small", 860.0, 560.0)
-        g.offer = Offer { source: "https://github.com/owner/tools/tree/main/skills", rev: "0fc31a7770751e89b8937629f83a2f87bcdef070", license: "MIT", left: ["logo.png: it is not text"], skills: [Skill { name: "lint", about: "Use when code changed.", source: "https://github.com/owner/tools/tree/main/skills", rev: "0fc31a7770751e89b8937629f83a2f87bcdef070", files: [Paper { path: "SKILL.md", text: "---\nname: lint\n---\nRun scripts/go.sh and fix what it says." }, Paper { path: "scripts/go.sh", text: "npm run lint" }] }] }
-        g.skill_open = "new lint"
+        g.view.offer = Offer { source: "https://github.com/owner/tools/tree/main/skills", rev: "0fc31a7770751e89b8937629f83a2f87bcdef070", license: "MIT", left: ["logo.png: it is not text"], skills: [Skill { name: "lint", about: "Use when code changed.", source: "https://github.com/owner/tools/tree/main/skills", rev: "0fc31a7770751e89b8937629f83a2f87bcdef070", files: [Paper { path: "SKILL.md", text: "---\nname: lint\n---\nRun scripts/go.sh and fix what it says." }, Paper { path: "scripts/go.sh", text: "npm run lint" }] }] }
+        g.view.skill_open = "new lint"
         shot(mut g, dir, "skills-offer", 1240.0, 760.0)
         shot(mut g, dir, "skills-offer-small", 860.0, 560.0)
-        g.offer = Offer {}
+        g.view.offer = Offer {}
         on(mut g, .Skills(false), mut cmds)
         on(mut g, .EditMember("Reviewer"), mut cmds)
         shot(mut g, dir, "team-edit", 1240.0, 760.0)
@@ -392,7 +392,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut s, .NewTask, mut cmds)
         shot(mut s, dir, "new", 1240.0, 760.0)
         on(mut s, .AddFolder, mut cmds)
-        s.notice = "Cannot access /Users/you/code/missing."
+        s.view.notice = "Cannot access /Users/you/code/missing."
         shot(mut s, dir, "folder", 1240.0, 760.0)
     }
 }

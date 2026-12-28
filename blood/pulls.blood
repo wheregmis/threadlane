@@ -260,7 +260,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
         let last: Option<Run> = .None
         for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
         let mine = pulls_of(s, task).any(|x| !x.follow)
-        if last is .None && mine { s.notice = "T-$task has no session to continue."; return }
+        if last is .None && mine { s.view.notice = "T-$task has no session to continue."; return }
         if !mine && !model_ready(mut s) { return }
         let name = able(s, s.projects[i])
         let fresh = cast(s.team, name, if name == chosen(s) { picked(s) } else { "" }) ?? return

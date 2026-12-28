@@ -45,7 +45,7 @@ fn stored_settings(home: str) -> Settings needs { std.sys.Fs } {
 }
 
 fn keep_settings(mut s: State, next: Settings) -> bool needs { std.sys.Fs } {
-    if !save_projects("${s.home}/settings.json", std.json.encode(next)) { s.notice = "Could not save this setting."; return false }
+    if !save_projects("${s.home}/settings.json", std.json.encode(next)) { s.view.notice = "Could not save this setting."; return false }
     s.settings = next
     true
 }
@@ -65,14 +65,14 @@ fn apply_look(mut s: State) needs { std.sys.Process } {
 }
 
 fn settings_page(s: State, mut v: ui.View<Msg>) {
-    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         option(mut v, "look", "Appearance", "System follows the light and dark mode of this computer.") { mut v =>
             ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
         }
         space_card(s, mut v)
-        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
-            button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+        option(mut v, "login", "Start at login", if s.view.login { "Routines and queued tasks continue after you restart this computer." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+            button(mut v, "toggle", "", if s.view.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
         }
         if std.os.macos() {
             option(mut v, "awake", "Keep this Mac awake", if stays_awake(s) { "While agents work, it does not go to sleep by itself. Closing the lid still puts it to sleep." } else { "Off. Agents stop while this Mac sleeps." }) { mut v =>
@@ -83,7 +83,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
         option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
             let field = inset(mut v)
             v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
-                entry(mut v, "hours", "22:00-07:00", s.quiet_text) { move text => .QuietText(move text) }
+                entry(mut v, "hours", "22:00-07:00", s.view.quiet_text) { move text => .QuietText(move text) }
                 v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
             }
             button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet)

@@ -304,7 +304,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fai
     if std.json.encode(team) != std.json.encode(s.team) {
         s.team = move team
         // Another process may have removed the one picked here.
-        if find_member(s.team, s.role) is .None { s.role = "" }
+        if find_member(s.team, s.view.role) is .None { s.view.role = "" }
         changed = true
     }
     // One read transaction, so a run never arrives before its task.

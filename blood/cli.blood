@@ -146,7 +146,7 @@ fn full_name(name: str) -> str { if agent_index(name) < AGENTS.len() { AGENTS[ag
 fn appoint(mut s: State, name: str, model: str) -> bool {
     if cast(s.team, name, "").is_none() { return false }
     pick_agent(mut s, name)
-    if s.role.is_empty() || !model.is_empty() { s.picks[s.agent] = model.clone() }
+    if s.view.role.is_empty() || !model.is_empty() { s.view.picks[s.view.agent] = model.clone() }
     true
 }
 

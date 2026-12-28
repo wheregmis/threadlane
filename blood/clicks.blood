@@ -61,7 +61,7 @@ priv fn tap(mut h: Hand, mut db: bsqlite.Database, mut scene: ui.Scene<Msg>, mut
 priv fn handle(mut h: Hand, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let sent = std.mem.take(mut h.sent)
     for msg in sent {
-        act(mut db, mut h.s, msg) catch { e => h.s.notice = bsqlite.error_text(e) }
+        act(mut db, mut h.s, msg) catch { e => h.s.view.notice = bsqlite.error_text(e) }
         let cmds = ui.Cmds.new<Msg>()
         on(mut h.s, msg.clone(), mut cmds)
     }
@@ -134,7 +134,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     run_sql(mut db, "UPDATE runs SET request = '/ask2', question = 'Start it?' WHERE id = 2", [])?
     let _ = sync(mut db, mut h.s)?
     assert tap(mut h, mut db, mut scene, mut sh, "Say why") && write(mut h, mut db, mut scene, mut sh, "Tell the agent what to do instead…", "Use CSV") && tap(mut h, mut db, mut scene, mut sh, "Decline with this note")
-    assert text_at(db.query("SELECT answer FROM decisions ORDER BY id DESC")?, 0, 0) == "deny\nUse CSV" && h.s.why_for.is_empty() && decisions(mut db, 1)?.len() == 2
+    assert text_at(db.query("SELECT answer FROM decisions ORDER BY id DESC")?, 0, 0) == "deny\nUse CSV" && h.s.view.why_for.is_empty() && decisions(mut db, 1)?.len() == 2
     // An agent's question takes a choice, or typed words.
     for (n, words) in [(2u64, false), (3, true)] {
         run_sql(mut db, "UPDATE runs SET status = '$WAITING', job = '', session = 's-1', request = 'ask', question = 'Which format?', plan = ? WHERE id = ?", [txt(std.json.encode(Plan { ask: "Which format?", options: ["CSV", "JSON"] })), num(n)])?
@@ -173,8 +173,8 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // A routine: add, run, pause, resume, remove.
     assert tap(mut h, mut db, mut scene, mut sh, "Routines")
     assert write(mut h, mut db, mut scene, mut sh, "What should Codex check or prepare each time?", "List failing tests") && tap(mut h, mut db, mut scene, mut sh, "Add")
-    assert h.s.routines.len() == 1 && h.s.notice.is_empty()
-    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && h.s.routine_text == "List failing tests" && tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.routines.len() == 1 && h.s.routine_edit == 0
+    assert h.s.routines.len() == 1 && h.s.view.notice.is_empty()
+    assert tap(mut h, mut db, mut scene, mut sh, "Edit") && h.s.view.routine_text == "List failing tests" && tap(mut h, mut db, mut scene, mut sh, "Save") && h.s.routines.len() == 1 && h.s.view.routine_edit == 0
     assert tap(mut h, mut db, mut scene, mut sh, "Pause") && h.s.routines[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Resume") && !h.s.routines[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.routines[0].now
@@ -182,7 +182,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // The team: fill it, change a member, give it a task, then remove it.
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Add starter agents") && h.s.team.len() == STARTERS.len()
     assert tap(mut h, mut db, mut scene, mut sh, "Edit")
-    let name = h.s.member.name.clone()
+    let name = h.s.view.member.name.clone()
     assert tap(mut h, mut db, mut scene, mut sh, "Claude") && tap(mut h, mut db, mut scene, mut sh, "Effort") && tap(mut h, mut db, mut scene, mut sh, "low")
     assert tap(mut h, mut db, mut scene, mut sh, "Use Codex") && tap(mut h, mut db, mut scene, mut sh, "Save")
     let m = find_member(h.s.team, name) ?? Member {}
@@ -191,18 +191,18 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert write(mut h, mut db, mut scene, mut sh, "Message $name about this project…", "Any bugs?") && tap(mut h, mut db, mut scene, mut sh, "Send")
     let asked = h.s.projects[0].runs[h.s.projects[0].runs.len() - 1]
     assert asked.role == name && asked.agent == "Claude" && asked.model == "opus#low"
-    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && h.s.role.is_empty() && picked(h.s).is_empty()
+    assert tap(mut h, mut db, mut scene, mut sh, "Claude") && h.s.view.role.is_empty() && picked(h.s).is_empty()
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.team.len() == STARTERS.len() - 1
     // Choose where tasks start, then change a task, archive it, bring it back and delete it.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
     assert write(mut h, mut db, mut scene, mut sh, "The folder's current commit, or a branch such as origin/main", "origin/main") && tap(mut h, mut db, mut scene, mut sh, "Set branch")
-    assert h.s.projects[0].base == "origin/main" && h.s.base_text.is_empty()
+    assert h.s.projects[0].base == "origin/main" && h.s.view.base_text.is_empty()
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy up") && tap(mut h, mut db, mut scene, mut sh, "Create task")
     let k = h.s.projects[0].tasks.len() - 1
     let row = "T-${h.s.projects[0].tasks[k].id}, Tidy up"
     assert tap(mut h, mut db, mut scene, mut sh, row) && tap(mut h, mut db, mut scene, mut sh, "Edit")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy the README") && tap(mut h, mut db, mut scene, mut sh, "Save")
-    assert h.s.projects[0].tasks[k].text.contains("Tidy the README") && h.s.rewrite.is_empty()
+    assert h.s.projects[0].tasks[k].text.contains("Tidy the README") && h.s.view.rewrite.is_empty()
     // A task can wait for later, and a project can pause.
     assert tap(mut h, mut db, mut scene, mut sh, "Later") && away(h.s.projects[0], k) == LATER && tap(mut h, mut db, mut scene, mut sh, "Pause project") && h.s.projects[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Resume project") && !h.s.projects[0].paused
@@ -215,8 +215,8 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     on(mut h.s, .Task(k), mut ui.Cmds.new<Msg>())
     assert tap(mut h, mut db, mut scene, mut sh, "Delete") && away(h.s.projects[0], k) == DELETED
     // The remaining pages and a second folder.
-    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.page == .History
-    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Turn on")
+    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Turn on")
     assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other")
     assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && h.s.projects.len() == 2 && h.s.workspace == "/other"
 }
@@ -254,21 +254,21 @@ test "deleting a space first says what will be lost" {
         let other = open_store("$root/spaces/Acme")?
         defer bsqlite.Database.close(move other)
         add_project(mut other, "/client")?
-        let h = Hand { s: State { projects: [Project { directory: "/code" }], home: "/board", page: .Settings, spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 760.0 }
+        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 760.0 }
         let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
-        assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.space_sure == "Acme" && h.s.space_loss == "1 project"
-        assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
+        assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.view.space_sure == "Acme" && h.s.view.space_loss == "1 project"
+        assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.view.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         // A board on another computer is only unlinked, and nothing can be pressed while a click waits for it.
         h.s.spaces.push(Space { name: "Desk", host: "my-mac" })
-        h.s.space_sure = "Desk"
+        h.s.view.space_sure = "Desk"
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete for good") && !tap(mut h, mut db, mut scene, mut sh, "Export Desk")
         h.s.asked = .Some(Asked { id: "", host: "my-mac", until: 0, msg: .Tick })
         let _ = tap(mut h, mut db, mut scene, mut sh, "Keep link")
-        assert h.s.space_sure == "Desk"
+        assert h.s.view.space_sure == "Desk"
         h.s.asked = .None
-        assert tap(mut h, mut db, mut scene, mut sh, "Keep link") && h.s.space_sure.is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Keep link") && h.s.view.space_sure.is_empty()
     }
 }
