@@ -181,6 +181,11 @@ priv fn routine_saved_model(s: State, who: Run) -> str {
 
 /// Add or change the routine in the dialog, which closes when that worked.
 fn save_routine(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    // An edit must never turn into a new routine if another window removed it.
+    if s.view.routine_edit > 0 {
+        let .Some(old) = find_routine(s, s.view.routine_edit) else { s.view.notice = "This routine is gone. Cancel and create a new one if needed."; return }
+        if old.project != s.projects[s.project].id || spot(s.projects[s.project], old.task).is_none() { s.view.notice = "This routine is no longer in this project."; return }
+    }
     let made = rule_of(s.view.routine_time)
     let .Ok(rule) = made else { if made is .Err(wrong) { s.view.notice = wrong.clone() }; return }
     let .Some(who) = cast(s.team, s.view.routine_who, "") else { s.view.notice = "Choose who does it."; return }
@@ -273,6 +278,13 @@ priv fn routine_card(s: State, r: Routine, mut v: ui.View<Msg>) {
     }
 }
 
+// Show the actual persisted provider and resolved model, not just a stale role name.
+priv fn routine_runner_words(s: State, r: Routine) -> str {
+    let (agent, model) = runs_on(s, r)
+    let runner = agent_words(agent, model)
+    if r.role.is_empty() { runner } else { "${r.role} · $runner" }
+}
+
 priv fn routine_about(s: State, r: Routine, k: u64, who: str, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let small = narrow(mut v)
@@ -283,7 +295,7 @@ priv fn routine_about(s: State, r: Routine, k: u64, who: str, mut v: ui.View<Msg
             v.text("title", fitted(mut v, headline(p.tasks[k].text, 120), ui.Font.sized(13.0, ui.FACE_SEMIBOLD), v.width() - if small { 440.0 } else { 760.0 }), strong(mut v))
             let place = if r.node == "Local" { "" } else { " on ${r.node}" }
             let next = if small && !r.paused { " · next ${until_due(s.now, r.due)}" } else { "" }
-            para(mut v, "when", "${rule_words(r.rule)}$next · ${agent_words(who, r.model)}$place", muted(mut v))
+            para(mut v, "when", "${rule_words(r.rule)}$next · ${routine_runner_words(s, r)}$place", muted(mut v))
             routine_news(s, p, k, r, mut v)
         }
         if r.paused { chip(mut v, "paused", "Paused") }
@@ -495,4 +507,37 @@ test "explicit routine edit resets a pin only when its provider changes" {
     let s = State { view: View { routine_edit: 1, routine_model: "opus" }, routines: [Routine { id: 1, project: 1, rule: "every 1h", agent: "Claude", node: "Local", model: "opus" }] }
     assert routine_saved_model(s, Run { task: 0, status: "", agent: "Claude" }) == "opus"
     assert routine_saved_model(s, Run { task: 0, status: "", agent: "Codex" }).is_empty()
+}
+
+test "routine cards show the actual provider and inherited or pinned model" {
+    let s = State { team: [Member { name: "Reviewer", agent: "Claude", model: "sonnet" }] }
+    let r = Routine { id: 1, project: 1, rule: "daily 09:00", agent: "Claude", role: "Reviewer", node: "Local" }
+    assert routine_runner_words(s, r) == "Reviewer · Claude (sonnet)"
+    r.model = "opus"
+    assert routine_runner_words(s, r) == "Reviewer · Claude (opus)"
+    s.team[0].agent = "Codex"
+    s.team[0].model = "gpt-6"
+    r.model = ""
+    assert routine_runner_words(s, r) == "Reviewer · Claude"
+    r.role = ""
+    assert routine_runner_words(s, r) == "Claude"
+}
+
+test "saving an externally removed routine cannot recreate it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        new_routine(mut s, 1)
+        s.view.routine_edit = 42
+        s.view.routine_who = "Codex"
+        s.view.routine_node = "Local"
+        save_routine(mut db, mut s)?
+        assert s.view.routine_open && s.view.notice.starts_with("This routine is gone")
+        let _ = sync(mut db, mut s)?
+        assert s.routines.is_empty() && s.projects[0].tasks.is_empty()
+    }
 }
