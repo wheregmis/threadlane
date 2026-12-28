@@ -130,6 +130,26 @@ lead's plan use the lead's model when they use the same agent. The list comes fr
 the CLIs on this computer. For another machine you can type any name. The window
 forgets your pick when it closes.
 
+## Tidy up projects and tasks
+
+The gear beside **New task** renames a project or archives it. An archived project
+leaves the sidebar, its routines pause, and nothing runs there until you restore it from
+**Archived** or open its folder again. Only an archived project can be deleted.
+Deleting removes its tasks, results, notes and rules from Threadlane. Your folder and
+its branches stay.
+
+**Archive finished tasks** in Settings takes tasks off the board 1, 7 or 30 days after
+they are done. A task with an open pull request, or one that other open work needs, stays.
+
+⌘K also searches what you asked and what agents answered, in every project.
+
+```sh
+threadlane search "csv export"
+threadlane project name "Web shop"
+threadlane project archive
+threadlane tidy 7
+```
+
 ## Set up the agent CLIs
 
 **Settings** lists the agent CLIs on this computer with their version, whether you are

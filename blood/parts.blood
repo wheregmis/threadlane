@@ -193,6 +193,11 @@ priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: b
     }
 }
 
+/// The outline of a short field that stands beside other things.
+fn inset(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 7.0 })
+}
+
 fn entry(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) {
     // The field draws its hint in the text colour, so an empty field uses the quiet one.
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(rgb(v, if value.is_empty() { FAINT } else { INK })) })

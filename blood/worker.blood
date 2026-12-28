@@ -79,6 +79,20 @@ fn value(row: std.json.Cursor, key: str) -> str {
     field.as_str() ?? ""
 }
 
+/// What an agent said and did before it ended without an answer, and what the CLI printed as plain text.
+priv fn story(raw: str, a: u64) -> str {
+    let trail: Vec<str> = []
+    let plain: Vec<str> = []
+    let any = false
+    for line in std.text.lines(raw) {
+        if line.starts_with("{\"") { any = true; note(line, a, mut trail) } else if !line.trim().is_empty() { plain.push(line.clone()) }
+    }
+    if !any { return raw.clone() }
+    let told = trail_text(trail)
+    if !told.is_empty() { plain.insert(0, told) ?? {} }
+    if plain.is_empty() { "It ended before it said anything." } else { std.text.join(plain, "\n") }
+}
+
 fn unpack(mut reply: Reply, a: u64) {
     let body = ""
     for line in reply.output.lines() {
@@ -135,7 +149,7 @@ fn unpack(mut reply: Reply, a: u64) {
         if !body.is_empty() { body.push("\n\n") }
         body.push(reply.error)
     }
-    if !body.is_empty() { reply.output = move body }
+    if !body.is_empty() { reply.output = move body } else { reply.output = story(reply.output, a) }
     reply.output = short_label(reply.output, 65536)
 }
 
@@ -456,4 +470,13 @@ test "a failed agent shows its own message" {
     let r = Reply { status: "Failed (exit 1)", output: "{\"sessionID\":\"x\",\"type\":\"error\",\"error\":{\"message\":\"No credit\"}}" }
     unpack(mut r, 2)
     assert r.output == "No credit" && r.session == "x"
+}
+
+test "a run that was stopped shows what the agent did, not its raw stream" {
+    let r = Reply { status: "Stopped", output: "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Looking.\"}]}}\n\nnetwork is slow" }
+    unpack(mut r, 1)
+    assert r.output == "Looking.\nnetwork is slow" && r.session == "s-1"
+    let quiet = Reply { status: "Stopped", output: "{\"type\":\"system\"}\n" }
+    unpack(mut quiet, 1)
+    assert quiet.output == "It ended before it said anything."
 }

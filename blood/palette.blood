@@ -27,12 +27,13 @@ priv fn acts(s: State) -> Vec<Act> {
         all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: if page == 0 && waiting(s) > 0 { "${waiting(s)} waiting" } else { "" }, keys: if page == SETTINGS { "⌘," } else { "⌘${n + 1}" }, msg: .Go(page) })
     }
     for page in [2u64, 1, 5, 8, 3, 7] { all.push(Act { symbol: PAGE_ICONS[page], label: PAGES[page], detail: here.clone(), msg: .Go(page) }) }
-    for n in 0..s.projects.len() { if n != i { all.push(Act { symbol: "folder", label: project_name(s.projects[n]), detail: "Project", msg: .Pick(n) }) } }
+    for n in 0..s.projects.len() { if n != i && s.projects[n].gone_as != DELETED { all.push(Act { symbol: "folder", label: project_name(s.projects[n]), detail: if s.projects[n].gone_as > 0 { "Archived project" } else { "Project" }, msg: .Pick(n) }) } }
     all.push(Act { symbol: "folder.badge.plus", label: "Open a project folder", keys: "⌘O", msg: .AddFolder })
     // The newest tasks come first, this project's before the others'.
     for turn in 0..s.projects.len() {
         let n = if turn == 0 { i } else if turn <= i { turn - 1 } else { turn }
         let p = s.projects[n]
+        if p.gone_as > 0 { continue }
         for m in 0..p.tasks.len() {
             let k = p.tasks.len() - 1 - m
             if away(p, k) > 0 { continue }
@@ -46,6 +47,11 @@ priv fn acts(s: State) -> Vec<Act> {
         if words.all(|w| row.contains(w)) { out.push(a.clone()) }
         // shortcut: 200 rows, type more to narrow a longer list.
         if out.len() == 200 { break }
+    }
+    for f in s.found {
+        // The state can have changed since the search. A task already in the list by its name is not repeated.
+        if f.project >= s.projects.len() || f.task >= s.projects[f.project].tasks.len() || out.any(|a| a.msg is .Open(n, k) && n == f.project && k == f.task) { continue }
+        out.push(Act { symbol: "text.magnifyingglass", label: f.line.clone(), detail: "${project_name(s.projects[f.project])} · ${tag(s.projects[f.project], f.task)}", msg: .Open(f.project, f.task) })
     }
     move out
 }
@@ -81,7 +87,7 @@ fn palette(s: State, mut v: ui.View<Msg>) {
         v.col("back", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, pad: ui.Insets { top: h * 0.14 }, style: back }) { mut v =>
             let st = v.style(ui.Style { bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 12.0, pad: ui.Insets.all(6.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
             v.col("find", ui.Box { w: .Fixed(600.0), style: st }) { mut v =>
-                entry(mut v, "search", "Search tasks, projects and commands", s.menu.text) { move text => .MenuText(move text) }
+                entry(mut v, "search", "Search tasks, results, projects and commands", s.menu.text) { move text => .MenuText(move text) }
                 v.on_key(.Down, ui.Mods {}, .MenuStep(1, h))
                 v.on_key(.Up, ui.Mods {}, .MenuStep(-1, h))
                 v.on_key(.Escape, ui.Mods {}, .MenuShut)

@@ -171,6 +171,19 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.setups = stored_setups(s.home)
             if s.notice.is_empty() { let _ = own_process("--clis", "") }
         }
+        .SaveProject => {
+            s.notice = rename_project(mut db, s.projects[i].id, s.project_text)?
+            if s.notice.is_empty() { s.managing = false }
+        }
+        .PutProject(gone) => {
+            let wrong = put_project(mut db, s.projects[i], gone)?
+            if wrong.is_empty() {
+                let _ = sync(mut db, mut s)?
+                next_project(mut s)
+                if gone > 0 { sweep_later("archived") }
+            }
+            s.notice = move wrong
+        }
         .Gather(n) => { let _ = keep_settings(mut s, Settings { gather: n, ..s.settings }) }
         .SaveQuiet => {
             let .Some(hours) = read_hours(s.quiet_text) else { s.notice = "Write quiet hours such as 22:00-07:00."; return }
@@ -396,8 +409,9 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     if cwd == "/" {
         adopt_path()
         adopt_setups(false)
-        if !s.projects.is_empty() { cwd = s.projects[s.projects.len() - 1].directory.clone() }
-        else {
+        // The project added last.
+        for p in s.projects { if p.gone_as == 0 && !p.directory.is_empty() { cwd = p.directory.clone() } }
+        if cwd == "/" {
             let picked = if std.os.macos() { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a project folder"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }) ?? .None } else { linux_folder() }
             let .Some(paths) = picked else { return 0u8 }
             if paths.is_empty() { return 0u8 }

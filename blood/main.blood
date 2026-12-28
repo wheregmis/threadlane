@@ -56,6 +56,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 16.0, max_w: if reading { 836.0 } else { 0.0 }, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 20.0 } }) { mut v =>
                 header(s, mut v)
                 banners(s, mut v)
+                if !s.adding && !s.creating && !shared_page(s.page) { project_card(s, mut v) }
                 if s.adding { folder_form(s, mut v) }
                 else if s.creating { task_form(s, mut v) }
                 else if s.page == 0 { inbox(s, mut v) }
@@ -100,7 +101,9 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             ui.kit.icon_button(mut v, "add", "Open folder", "plus", .Sm, .Ghost, theme(v), .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
+            let old: Vec<u64> = []
             for i in 0..s.projects.len() {
+                if s.projects[i].gone_as > 0 { if s.projects[i].gone_as == ARCHIVED { old.push(i) }; continue }
                 let count = 0u64
                 let running = false
                 for job in s.live {
@@ -109,6 +112,10 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                 }
                 let here = s.project == i && (s.creating || (!shared_page(s.page) && !s.adding))
                 nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
+            }
+            if !old.is_empty() {
+                nav(mut v, "archived", "archivebox", "Archived (${old.len()})", 0, false, false, .OldProjects)
+                if s.old_shown { for i in old { nav(mut v, "project$i", "folder", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.page) && !s.adding, .Pick(i)) } }
             }
         }
         let busy_nodes = 0u64
@@ -158,6 +165,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             v.describe_heading()
             v.text("path", short_label(s.workspace, 80), quiet)
         }
+        ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>

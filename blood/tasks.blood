@@ -119,7 +119,7 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
             if tree.is_empty() || !valid_label(tree) { continue }
             let path = tree_path(user, tree)
             if !(std.sys.Fs.exists("$path/.git") ?? false) { continue }
-            if mode == "idle" || (mode == "archived" && away(s.projects[i], k) > 0) {
+            if mode == "idle" || (mode == "archived" && (away(s.projects[i], k) > 0 || s.projects[i].gone_as > 0)) {
                 // It may have started since the last look.
                 let _ = sync(mut db, mut s)?
                 let busy = last_run(s.projects[i], k) is .Some(j) && s.projects[i].runs[j].live
