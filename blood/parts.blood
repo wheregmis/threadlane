@@ -229,6 +229,47 @@ priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: b
     }
 }
 
+/// Settings that belong together, with a line about all of them.
+fn group(mut v: ui.View<Msg>, key: str, title: str, about: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        v.col("title", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("name", title, face(mut v, 14.0, ui.FACE_SEMIBOLD, INK))
+            v.describe_heading()
+            if !about.is_empty() { para(mut v, "about", about, muted(mut v)) }
+        }
+        let box = framed(mut v, 4.0)
+        v.col("rows", ui.Box { style: box }, body)
+    }
+}
+
+/// One thing that is on or off. The whole row is the switch, and `who` puts a face before its name.
+fn switch_row(mut v: ui.View<Msg>, key: str, name: str, about: str, on: bool, move msg: Msg, who: str = "") {
+    let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.all(10.0) }
+    press(mut v, key, name, if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 12.0 }, st, move msg) { mut v =>
+        if !who.is_empty() { portrait(mut v, "face", who, 24.0) }
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("name", name, strong(mut v))
+            if !about.is_empty() { para(mut v, "about", about, muted(mut v)) }
+        }
+        let track = v.style(ui.Style { bg: .Some(rgb(v, if on { BLOOD } else { DIM })), radius: 10.0, pad: ui.Insets.all(2.0) })
+        let thumb = v.style(ui.Style { bg: .Some(rgb(v, WHITE)), radius: 8.0 })
+        v.row("track", ui.Box { w: .Fixed(34.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+            v.rect("thumb", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: thumb })
+        }
+    }
+}
+
+/// One of the pages under a title.
+fn tab(mut v: ui.View<Msg>, name: str, here: bool, move msg: Msg) {
+    press(mut v, name, name, if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style { bg: .Some(ui.Color.clear()) }, move msg) { mut v =>
+        v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            v.text("label", name, face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED }))
+            let line = v.style(ui.Style { bg: .Some(if here { rgb(v, BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
+            v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
+        }
+    }
+}
+
 /// The outline of a short field that stands beside other things.
 fn inset(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 7.0 })

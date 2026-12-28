@@ -11,6 +11,17 @@ fn approval_setting(setting: str) -> u64 {
 const AUTO_FEATURES: [str; 4] = ["plans", "reviews", "workers", "news"]
 const AUTO_LABELS: [str; 4] = ["Start goal plans", "Review completed changes", "Other agents and pinned SSH workers", "Review GitHub updates"]
 
+/// What a feature does when it is on, and what happens instead.
+fn auto_words(feature: str) -> str {
+    match feature {
+        "plans" => "A new goal starts the tasks it planned, up to 12. Off sends the plan to Inbox."
+        "reviews" => "A finished task that changed files gets a separate, read-only review."
+        "workers" => "Claude, OpenCode, Antigravity and an SSH machine pinned to this project may work alone too. Off leaves only Codex on this computer."
+        "news" => "Comments and failed checks go to an agent as a read-only task. Off keeps them in Inbox."
+        _ => ""
+    }
+}
+
 fn auto_enabled(s: State, id: u64, feature: str) -> bool {
     let value = option_of(s, "auto-$feature:$id")
     if value.is_empty() { return feature == "plans" || feature == "reviews" }
@@ -99,6 +110,11 @@ fn review_changes(mut db: bsqlite.Database, s: State, r: Run, reply: Reply) -> b
         let _ = enqueue(mut tx, id, by)?
         true
     }?
+}
+
+test "every automatic feature says what it does" {
+    assert AUTO_FEATURES.len() == AUTO_LABELS.len()
+    for f in AUTO_FEATURES { assert !auto_words(f).is_empty() }
 }
 
 test "legacy projects without a worker setting remain local Codex only" {

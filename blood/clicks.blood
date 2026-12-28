@@ -155,12 +155,12 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let _ = sync(mut db, mut h.s)?
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Always allow this command here")
     assert h.s.rules.len() == 1 && h.s.live[0].request.is_empty() && granted(h.s, h.s.projects[0], "", "Claude wants to run a command\nnpm test")
-    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start what I ask for")
-    // Wider letters, as on Linux, push the list under the edge of the smallest window.
+    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Approvals") && tap(mut h, mut db, mut scene, mut sh, "Start")
+    // The list is below the edge of the smallest window.
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
-    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 150.0 })
-    assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.rules.is_empty()
+    send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 250.0 })
+    assert h.s.projects[0].mode == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove npm test") && h.s.rules.is_empty()
     // Notes: write one, remove it, bring it back.
     assert tap(mut h, mut db, mut scene, mut sh, "Notes") && write(mut h, mut db, mut scene, mut sh, "Tell every agent something about this project…", "Use tabs") && tap(mut h, mut db, mut scene, mut sh, "Add")
     assert h.s.notes.len() == 1 && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.notes[0].removed && tap(mut h, mut db, mut scene, mut sh, "Restore") && !h.s.notes[0].removed
@@ -248,7 +248,8 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Delete") && away(h.s.projects[0], k) == DELETED
     // The remaining pages and a second folder.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
-    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Turn on")
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
+    for name in SETTINGS_TABS { assert tap(mut h, mut db, mut scene, mut sh, name) }
     // The dialog leaves the page behind it as it is.
     assert tap(mut h, mut db, mut scene, mut sh, "New project") && h.s.view.page == .Settings && write(mut h, mut db, mut scene, mut sh, "Project name", "Shop")
     assert write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other") && tap(mut h, mut db, mut scene, mut sh, "Add") && h.s.view.folders == ["/other"]
@@ -390,22 +391,20 @@ test "deleting a space first says what will be lost" {
         let other = open_store("$root/spaces/Acme")?
         defer bsqlite.Database.close(move other)
         add_project(mut other, "/client")?
-        let h = Hand { s: State { view: View { page: .Settings }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 1500.0 }
+        let h = Hand { s: State { view: View { page: .Settings, settings_tab: 4 }, projects: [Project { directory: "/code" }], home: "/board", spaces: [Space { name: MAIN }, Space { name: "Acme" }] }, high: 1500.0 }
         let sh = ui.Window.open(1240.0, 1500.0, "Threadlane", .Dark, .Headless)
         defer sh.close()
         let scene = ui.Scene.open<Msg>(4096, 1240.0, 1500.0)
-        // Scroll past the space-wide autonomy controls to the space list.
-        look(h, mut scene, mut sh)
-        send(mut h, mut scene, .Move { x: 600.0, y: 300.0 })
-        send(mut h, mut scene, .Wheel { x: 600.0, y: 300.0, dy: 280.0 })
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete Main") && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
         assert tap(mut h, mut db, mut scene, mut sh, "Delete Acme") && h.s.view.space_sure == "Acme" && h.s.view.space_loss == "1 project"
         assert tap(mut h, mut db, mut scene, mut sh, "Keep space") && h.s.view.space_sure.is_empty() && !tap(mut h, mut db, mut scene, mut sh, "Delete for good")
+        assert tap(mut h, mut db, mut scene, mut sh, "Saved messages") && h.s.view.settings_tab == 3
         // A message that is used often is saved by typing it with its name.
         assert write(mut h, mut db, mut scene, mut sh, "/ship Run all tests, then open a draft pull request", "/ship Run all tests") && tap(mut h, mut db, mut scene, mut sh, "Save /ship")
         assert h.s.view.saved_text.is_empty() && num_at(db.query("SELECT COUNT(*) FROM options WHERE name = 'saved:ship' AND value = 'Run all tests'")?, 0, 0) == 1
         // A board on another computer is only unlinked, and nothing can be pressed while a click waits for it.
         h.s.spaces.push(Space { name: "Desk", host: "my-mac" })
+        assert tap(mut h, mut db, mut scene, mut sh, "Spaces")
         h.s.view.space_sure = "Desk"
         assert !tap(mut h, mut db, mut scene, mut sh, "Delete for good") && !tap(mut h, mut db, mut scene, mut sh, "Export Desk")
         h.s.asked = .Some(Asked { id: "", host: "my-mac", until: 0, msg: .Tick })
@@ -507,8 +506,12 @@ test "project approval switches persist independently and the space maximum limi
             assert !auto_enabled(h.s, 1, AUTO_FEATURES[i])
         }
         h.s.view.page = .Settings
-        assert tap(mut h, mut db, mut scene, mut sh, "start")
+        assert tap(mut h, mut db, mut scene, mut sh, "Agents") && tap(mut h, mut db, mut scene, mut sh, "Start")
         let _ = sync(mut db, mut h.s)?
         assert h.s.projects[0].mode == 3 && h.s.projects[0].ceiling == 1
+        // The project says what limits it, and leads to where that is set.
+        h.s.view.page = .Approvals
+        h.s.view.settings_tab = 0
+        assert tap(mut h, mut db, mut scene, mut sh, "Change maximum") && h.s.view.page == .Settings && h.s.view.settings_tab == 1
     }
 }

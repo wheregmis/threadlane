@@ -139,6 +139,17 @@ fn own_process(verb: str, arg: str) -> bool needs { std.sys.Process } {
     detached(cmd)
 }
 
+/// What the Settings page shows that is not on the board.
+priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.view.login = at_login()
+    s.view.quiet_text = hours_text(s.settings)
+    s.setups = stored_setups(s.home)
+    show_setup(mut s)
+    show_clis(mut s)
+    s.catalog = stored_models(s.home)
+    let _ = own_process("--clis", "")
+}
+
 /// Apply the messages that change shared work. Everything else only moves around the window.
 fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     tell_time(mut db)
@@ -184,16 +195,9 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
                 s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?
                 let _ = own_process("--limits", "")
             }
-            if page == .Settings {
-                s.view.login = at_login()
-                s.view.quiet_text = hours_text(s.settings)
-                s.setups = stored_setups(s.home)
-                show_setup(mut s)
-                show_clis(mut s)
-                s.catalog = stored_models(s.home)
-                let _ = own_process("--clis", "")
-            }
+            if page == .Settings { load_settings(mut s) }
         }
+        .SettingsTab(_, fresh) => { if fresh { load_settings(mut s) } }
         .ReadAll => read_all(mut s)
         .Merge => start_merge(mut db, mut s)?
         .CloseFlag(id, noise) => { let _ = close_flag(mut db, id, noise)? }

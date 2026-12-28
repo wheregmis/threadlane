@@ -163,41 +163,51 @@ fn show_setup(mut s: State) {
 
 /// The card on the Settings page.
 fn cli_card(s: State, mut v: ui.View<Msg>) {
-    if s.clis.len() < AGENTS.len() { return }
-    let box = framed(mut v, 14.0)
-    v.col("clis", ui.Box { style: box, gap: 10.0 }) { mut v =>
-        let title = strong(mut v)
-        let quiet = muted(mut v)
-        v.text("name", "Agent CLIs on this computer", title)
+    if s.clis.len() < AGENTS.len() { para(mut v, "wait", "Looking for the agent CLIs on this computer…", muted(mut v)); return }
+    group(mut v, "clis", "Agent CLIs on this computer", "The programs that do the work. Each uses your own account.") { mut v =>
         for a in 0..AGENTS.len() {
-            v.row("cli$a", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
-                let ink = body(mut v)
-                v.text_box("name", AGENTS[a], .Fixed(90.0), .Hug, ink)
-                v.text_box("version", if s.view.renewal.agent == AGENTS[a] { "Updating…" } else { cli_words(s.clis[a]) }, .Fill, .Hug, quiet)
-                if s.clis[a].signed == "no" { button(mut v, "sign", "", "Sign in to ${AGENTS[a]}", .Secondary, .SignIn(a)) }
-                if s.view.renewal.agent.is_empty() && !s.clis[a].version.is_empty() && (s.clis[a].latest.is_empty() || newer(s.clis[a].latest, s.clis[a].version)) { button(mut v, "update", "", "Update ${AGENTS[a]}", .Secondary, .UpdateCli(a)) }
+            if a > 0 { rule(mut v, "line$a") }
+            let open = s.view.agent == a
+            v.row("cli$a", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                portrait(mut v, "face", AGENTS[a], 26.0)
+                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("name", AGENTS[a], strong(mut v))
+                    para(mut v, "version", if s.view.renewal.agent == AGENTS[a] { "Updating…" } else { cli_words(s.clis[a]) }, muted(mut v))
+                }
+                if s.clis[a].signed == "no" { button(mut v, "sign", "", "Sign in", .Secondary, .SignIn(a)) }
+                if s.view.renewal.agent.is_empty() && !s.clis[a].version.is_empty() && (s.clis[a].latest.is_empty() || newer(s.clis[a].latest, s.clis[a].version)) { button(mut v, "update", "", "Update", .Secondary, .UpdateCli(a)) }
+                if !open { row_button(mut v, "open", "Set up", "Set up ${AGENTS[a]}", .Agent(a)) }
             }
+            if open { cli_setup(s, mut v) }
         }
-        if !s.view.renewal.words.is_empty() { para(mut v, "went", s.view.renewal.words, quiet) }
-        rule(mut v, "rule")
-        v.row("agents", ui.Box { gap: 2.0, align: .Center }) { mut v => for a in 0..AGENTS.len() { pill(mut v, AGENTS[a], s.view.agent == a, .Agent(a)) } }
-        let usual = option_of(s, "model:${AGENTS[s.view.agent]}")
+    }
+    if !s.view.renewal.words.is_empty() { para(mut v, "went", s.view.renewal.words, muted(mut v)) }
+}
+
+/// The model and folders of the chosen CLI, under its name.
+priv fn cli_setup(s: State, mut v: ui.View<Msg>) {
+    let a = s.view.agent
+    let well = v.style(ui.Style { bg: .Some(rgb(v, RAISED)), radius: 8.0, pad: ui.Insets.all(12.0) })
+    v.col("setup", ui.Box { pad: ui.Insets { left: 6.0, right: 6.0, bottom: 8.0 } }) { mut v => v.col("well", ui.Box { style: well, gap: 10.0 }) { mut v =>
+        let quiet = muted(mut v)
+        let usual = option_of(s, "model:${AGENTS[a]}")
         v.row("model", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("about", if usual.is_empty() { "New runs use the model from ${AGENTS[s.view.agent]}'s own settings." } else { "New runs use $usual unless you pick another model." }, .Fill, .Hug, quiet)
+            v.text_box("about", "Model", .Fixed(150.0), .Hug, quiet)
             v.row("menus", ui.Box { w: .Hug }) { mut v => model_menu(s, mut v) }
-            if picked(s) != usual { button(mut v, "usual", "", "Use by default", .Secondary, .Option("model:${AGENTS[s.view.agent]}", picked(s))) }
+            push(mut v)
+            if picked(s) != usual { button(mut v, "usual", "", "Use by default", .Secondary, .Option("model:${AGENTS[a]}", picked(s))) }
         }
         v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("about", "Folder with ${BINS[s.view.agent]}", .Fixed(180.0), .Hug, quiet)
+            v.text_box("about", "Folder with ${BINS[a]}", .Fixed(150.0), .Hug, quiet)
             let field = inset(mut v)
             v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
                 entry(mut v, "path", "Found by itself", s.view.cli_path) { move text => .CliPath(move text) }
                 v.on_key(.Enter, ui.Mods {}, .SaveCli)
             }
         }
-        if !FOLDER_VARS[s.view.agent].is_empty() {
+        if !FOLDER_VARS[a].is_empty() {
             v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text_box("about", "Own settings and sign-in in", .Fixed(180.0), .Hug, quiet)
+                v.text_box("about", "Settings and sign-in", .Fixed(150.0), .Hug, quiet)
                 let field = inset(mut v)
                 v.row("field", ui.Box { w: .Fill, style: field }) { mut v =>
                     entry(mut v, "folder", "The same as in your terminal", s.view.cli_folder) { move text => .CliFolder(move text) }
@@ -205,11 +215,11 @@ fn cli_card(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.row("foot", ui.Box { align: .Center }) { mut v =>
-            v.text_box("about", "Changes count from the next run. A follow-up needs the sign-in folder its session began in.", .Fill, .Hug, quiet)
-            button(mut v, "save", "", "Save folders", .Secondary, .SaveCli)
+        v.row("foot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("about", "${if usual.is_empty() { "Without a default, runs use the model from ${AGENTS[a]}'s own settings." } else { "Runs use $usual unless you pick another model." }} Changes count from the next run. A follow-up needs the sign-in folder its session began in.", .Fill, .Hug, meta(mut v))
+            if a < s.setups.len() && (s.view.cli_path != s.setups[a].path || s.view.cli_folder != s.setups[a].folder) { button(mut v, "save", "", "Save folders", .Secondary, .SaveCli) }
         }
-    }
+    } }
 }
 
 test "versions are read, and a CLI updates only when something newer came" {

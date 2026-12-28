@@ -242,7 +242,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
         let (name, detail) = if s.view.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
             else if s.view.page == .Inbox { ("Inbox", "Agents wait here until you answer.") }
             else if s.view.page == .Home { ("Home", if linked(s) is .Some(x) { "What needs you, runs and finished on ${x.host}." } else { "What needs you, what is running and what finished, in every project." }) }
-            else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "How Threadlane looks and starts on this computer." }) }
+            else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "This computer, your agents and your spaces." }) }
             else if s.view.page == .Pulls { ("Pull requests", "The open ones of every project on GitHub.") }
             else if s.view.page == .Usage { ("Usage", "What agents used, in every project.") }
             else if s.view.page == .Team { ("Team", "Agents with a role, for every project.") }
@@ -256,6 +256,10 @@ fn header(s: State, mut v: ui.View<Msg>) {
             if s.view.page == .Pulls && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
             if s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
         }
+        if s.view.page == .Settings && !s.view.creating { v.col("tabs", ui.Box {}) { mut v =>
+            v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v => for n in 0..SETTINGS_TABS.len() { tab(mut v, SETTINGS_TABS[n], s.view.settings_tab == n, .SettingsTab(n, false)) } }
+            rule(mut v, "rule")
+        } }
         return
     }
     v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
@@ -270,18 +274,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
     }
     v.col("tabs", ui.Box {}) { mut v =>
         v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
-            for page in PROJECT_PAGES {
-                let here = s.view.page == page
-                let name = page_words(page).0
-                press(mut v, name, name, if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style { bg: .Some(ui.Color.clear()) }, .Go(page)) { mut v =>
-                    v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-                        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED })
-                        v.text("label", name, ink)
-                        let line = v.style(ui.Style { bg: .Some(if here { rgb(v, BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
-                        v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
-                    }
-                }
-            }
+            for page in PROJECT_PAGES { tab(mut v, page_words(page).0, s.view.page == page, .Go(page)) }
         }
         rule(mut v, "rule")
     }

@@ -191,7 +191,10 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         at.options.push(Choose { name: JUDGE, value: "Claude" })
         at.guesses = [Guess { run: 9, choice: "CSV", own: "JSON", why: "You picked plain files before", question: "Which format?", answer: "CSV", options: ["CSV", "JSON"] }, Guess { run: 8, choice: "Now", own: "Later", question: "Drop the old column now or later?", answer: "Later", options: ["Now", "Later"] }]
         at.view.saved_text = "/tidy Remove code that nothing uses"
-        shot(mut at, dir, "saved", 1240.0, 1100.0)
+        at.view.settings_tab = 3
+        shot(mut at, dir, "saved", 1240.0, 760.0)
+        at.view.settings_tab = 1
+        shot(mut at, dir, "judge", 1240.0, 760.0)
         let plan = sample()
         for (k, after) in [(1u64, [1u64, 3].to_vec()), (3, [1u64].to_vec()), (4, [2u64, 4].to_vec()), (5, [2u64].to_vec())] { plan.projects[0].tasks[k].after = after.clone() }
         navigate(mut plan, .Tasks)
@@ -203,7 +206,6 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut keys, .Settings)
         shot(mut keys, dir, "settings", 1240.0, 760.0)
         shot(mut keys, dir, "settings-small", 860.0, 560.0)
-        shot(mut keys, dir, "settings-tall", 1240.0, 1300.0)
         let own = sample()
         own.projects[2].gone_as = ARCHIVED
         navigate(mut own, .Tasks)
@@ -356,7 +358,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.projects[0].mode = 1
         g.projects[0].off = ["Antigravity"]
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
-        g.view.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined, \"Leave the title alone\": Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed by your settings: Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }]
+        g.view.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined", verdict: "Declined, \"Leave the title alone\"", asked: "Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed", verdict: "Allowed by your settings", asked: "Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }, Decided { task: 1, when: "Mon Dec 28, 08:40", words: "Answered", verdict: "Answered \"CSV\"", asked: "Which format should the export use?" }, Decided { task: 1, when: "Sun Dec 27, 17:20", words: "Approved", verdict: "Approved", asked: "Claude wants to run a command npm test -- export" }]
         shot(mut g, dir, "approvals", 1240.0, 760.0)
         shot(mut g, dir, "approvals-small", 860.0, 560.0)
         navigate(mut g, .Notes)
@@ -378,6 +380,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "home-spaces-small", 860.0, 560.0)
         navigate(mut g, .Settings)
         g.view.notice = ""
+        g.view.settings_tab = 4
         shot(mut g, dir, "spaces", 1240.0, 760.0)
         g.view.space_sure = "Acme"
         g.view.space_loss = "2 projects, 14 tasks with their results, 3 notes"
@@ -531,5 +534,35 @@ test "gallery renders Chat to THREADLANE_GALLERY" {
         s.view.back = false
         shot(mut s, dir, "chat-empty", 1240.0, 760.0)
         shot(mut s, dir, "chat-empty-small", 860.0, 560.0)
+    }
+}
+
+test "gallery renders Settings and Approvals to THREADLANE_GALLERY" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = sample()
+        s.spaces = [Space { name: MAIN }, Space { name: "Acme", waiting: 2 }, Space { name: "Desk", host: "my-mac", trouble: "Cannot reach my-mac with SSH." }]
+        s.space = MAIN
+        s.setups = [Setup {}, Setup {}, Setup {}, Setup {}]
+        s.clis = [Cli { version: "0.167.0", latest: "0.180.0", signed: "yes" }, Cli { version: "2.1.358", latest: "2.1.358", signed: "no" }, Cli { version: "2.4.1", latest: "2.6.7" }, Cli {}]
+        s.options = [Choose { name: "saved:ship", value: "Run all tests, then open a draft pull request" }, Choose { name: "saved:standup", value: "What changed since yesterday?" }]
+        navigate(mut s, .Settings)
+        for n in 0..SETTINGS_TABS.len() {
+            s.view.settings_tab = n
+            shot(mut s, dir, "set-$n", 1240.0, 760.0)
+            shot(mut s, dir, "set-$n-small", 860.0, 560.0)
+        }
+        s.team = [Member { name: "Engineer", agent: "Codex" }, Member { name: "Reviewer", agent: "Antigravity" }]
+        s.projects[0].off = ["Antigravity"]
+        s.rules = [Grant { id: 1, project: s.projects[0].id, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: s.projects[0].id, text: "${TOOL_ASK}use Read" }]
+        s.view.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined", verdict: "Declined, \"Leave the title alone\"", asked: "Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed", verdict: "Allowed by your settings", asked: "Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }, Decided { task: 1, when: "Mon Dec 28, 08:40", words: "Answered", verdict: "Answered \"CSV\"", asked: "Which format should the export use?" }, Decided { task: 1, when: "Sun Dec 27, 17:20", words: "Approved", verdict: "Approved", asked: "Claude wants to run a command npm test -- export" }]
+        navigate(mut s, .Approvals)
+        for m in 0..MODES.len() {
+            s.projects[0].mode = m
+            shot(mut s, dir, "ok-$m", 1240.0, if m == 1 { 1900.0 } else { 760.0 })
+        }
+        shot(mut s, dir, "ok-small", 860.0, 560.0)
+        s.projects[0].ceiling = 1
+        shot(mut s, dir, "ok-limited", 860.0, 560.0)
     }
 }
