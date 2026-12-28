@@ -433,7 +433,7 @@ fn open_board(cwd: str, mut s: State) -> bsqlite.Database needs { std.sys.Fs, st
     move db
 }
 
-fn fill(mut db: bsqlite.Database, mut s: State, cwd: str) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+fn fill(mut db: bsqlite.Database, mut s: State, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     // A separate database location is a separate board, so it never takes in this account's old one.
     if (std.os.env("THREADLANE_BLOOD_HOME") ?? "").is_empty() { import_board(mut db, "${s.home}.json", cwd)? }
     if !(std.sys.Fs.exists("${s.home}/far") ?? false) { register_machines(mut db)? }

@@ -113,8 +113,9 @@ fn load_rules(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
 
 const DECISIONS_SHOWN: u64 = 40
 
-fn decisions(mut db: bsqlite.Database, project: u64) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project)])?
+/// The newest decisions of a project. For one task, only what the person said, without the yes that each start needs.
+fn decisions(mut db: bsqlite.Database, project: u64, task: u64 = 0) -> Vec<Decided> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = read_sql(mut db, "SELECT r.task, d.at, d.auto, d.question, d.answer FROM decisions d JOIN runs r ON r.id = d.run JOIN tasks t ON t.id = r.task WHERE t.project = ? AND (? = 0 OR t.id = ?) AND (? = 0 OR (d.auto = 0 AND NOT (d.answer = 'allow' AND (d.question LIKE 'Start % on % in %?%' OR d.question LIKE 'Resume session %') AND d.question NOT LIKE 'Start these %' AND d.question NOT LIKE 'Start this task %'))) ORDER BY d.id DESC LIMIT $DECISIONS_SHOWN", [num(project), num(task), num(task), num(task)])?
     let found: Vec<Decided> = []
     for i in 0..rows.len() {
         let at = num_at(rows, i, 1)

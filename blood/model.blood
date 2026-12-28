@@ -149,6 +149,8 @@ struct State {
     // The places of the open project and task, and of the machine for the next run.
     project: u64 = 0
     task: Option<u64> = .None
+    // What the person decided for the open task, newest first.
+    choices: Vec<Decided> = []
     target: u64 = 0
     workspace: str = "."
     desktop: bool = false

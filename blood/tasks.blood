@@ -121,7 +121,7 @@ fn copies_words(c: Copies) -> str {
 
 /// Look at the copies, and remove those of archived tasks (`archived`) or of every task that is not running (`idle`).
 /// The branch stays, so a later run makes the copy again. Only files that Git ignores are lost.
-fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let s = State { projects: [], home: home.clone() }
     let _ = sync(mut db, mut s)?
     let c = Copies { checked: true }

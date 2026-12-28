@@ -58,6 +58,8 @@ const TIMED_OUT: str = "Timed out"
     at: u64 = 0
     // While it is live, when it came into the state it is in.
     since: u64 = 0
+    // The checklist its agent keeps.
+    @std.Json(omit_empty) todo: Vec<Todo> = []
     // The names of the images that came with the prompt, and on a run that is being added what is in them.
     @std.Json(omit_empty) names: Vec<str> = []
     @std.Json(omit_empty) images: Vec<Paper> = []
@@ -83,6 +85,7 @@ const TIMED_OUT: str = "Timed out"
     // What the turn used, and how full the plan's limits are.
     used: Used = Used {}
     @std.Json(omit_empty) windows: Vec<Window> = []
+    @std.Json(omit_empty) todo: Vec<Todo> = []
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -354,6 +357,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
+        save_todo(mut db, r, reply.todo)?
         if postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
@@ -390,6 +394,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         }?
         return
     }
+    save_todo(mut db, r, todo_of(std.sys.Fs.read_text("$dir/todo") ?? ""))?
     let shown = std.sys.Fs.read_text("$dir/progress") ?? ""
     if !shown.is_empty() && shown != r.output {
         let _ = run_sql(mut db, "UPDATE runs SET output = ? WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
@@ -577,7 +582,7 @@ fn discard(dir: str) needs { std.sys.Fs } {
     if !name.starts_with(".job-") { return }
     let entries = std.sys.Fs.list(dir) ?? return
     for entry in entries {
-        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "shelf" { return }
+        if entry.name != "ticket" && entry.name != "result" && entry.name != "claimed" && entry.name != LOCK_FILE && entry.name != "holding" && entry.name != "stop" && entry.name != "progress" && entry.name != "todo" && entry.name != "shelf" { return }
     }
     std.sys.Fs.remove_tree(dir) ?? {}
 }
