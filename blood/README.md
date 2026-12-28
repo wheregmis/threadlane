@@ -546,7 +546,8 @@ but not shown.
 
 **Let Claude review it** on a finished task starts a second agent on a copy of the work. The
 team member named Reviewer does it, if you have one. When the review is done, **Send to T-1**
-hands it to the agent who did the work. For a pull request in the project's own repository,
+hands it to the agent who did the work. An agent that is off in this
+project is not asked. For a pull request in the project's own repository,
 paste its link as a new task and choose the same button. The agent gets the code, and asks
 you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 `threadlane review LINK`, and `threadlane fix T-2` to send the review back.

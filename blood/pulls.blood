@@ -262,7 +262,10 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
         let mine = pulls_of(s, task).any(|x| !x.follow)
         if last is .None && mine { s.notice = "T-$task has no session to continue."; return }
         if !mine && !model_ready(mut s) { return }
-        let r = last ?? Run { task: k, agent: AGENTS[s.agent].clone(), role: s.role.clone(), model: picked(s), status: "", tree: "*" }
+        let name = able(s, s.projects[i])
+        let fresh = cast(s.team, name, if name == chosen(s) { picked(s) } else { "" }) ?? return
+        fresh.tree = "*"
+        let r = last ?? fresh
         let prompt = "${if mine { "Fix what is below" } else { "Do what is below, if it needs anything" }} in this folder${if told.len() > 1 { " and the other repositories" } else { "" }}. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${std.text.join(told, "\n\n")}"
         let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
         if queue(mut db, mut s, i, k, run)? { for x in pulls_of(s, task) { settle_news(mut db, x)? } }
@@ -293,7 +296,8 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             }
         }
         let link = meta(mut v)
-        v.text("url", p.url, link)
+        // The task has the link in its own text.
+        if !p.follow || !title.is_empty() { v.text("url", p.url, link) }
         if p.news.is_empty() { return }
         let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
         v.col("news", ui.Box { gap: 4.0, style: well }) { mut v =>

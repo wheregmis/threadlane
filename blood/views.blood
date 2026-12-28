@@ -251,7 +251,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             if reviewing { review_pane(s, mut v); return }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
                 if k < p.ids.len() { for x in pulls_of(s, p.ids[k]) { pull_card(s, x, "", mut v) } }
-                if s.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", task, text_room(mut v, 0.0, 260.0)) }
+                let more = if task.trim().starts_with("$name\n") { task.trim()[name.len()..task.trim().len()].trim().clone() } else { task.clone() }
+                if s.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", more, text_room(mut v, 0.0, 260.0)) }
                 if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) == 0 { task_row(p, c, mut v) } } }
                 let any = false
                 for n in 0..p.runs.len() {
@@ -262,7 +263,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
                 if !any {
                     let quiet = muted(mut v)
-                    para(mut v, "none", "This task has not run yet. Choose an agent and a machine, then run it.", quiet)
+                    para(mut v, "none", if k < p.ids.len() && pulls_of(s, p.ids[k]).any(|x| x.follow) { "What is new on GitHub appears here and in Inbox. Run this task only if an agent should work on it." } else { "This task has not run yet. Choose an agent and a machine, then run it." }, quiet)
                 }
             }
         }
@@ -274,7 +275,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             v.scroll("choices", ui.Box { h: .Fill, w: .Fill, gap: 16.0 }) { mut v =>
                 pickers(s, mut v)
                 if !p.turns.contains(k) && !lead { order(s, k, mut v) }
-                if narrow(mut v) { run_policy(lead, mut v) }
+                if narrow(mut v) { run_policy(s, lead, mut v) }
             }
             model_menu(s, mut v, true)
             if running {
@@ -296,14 +297,17 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
             }
             // In the small window it scrolls, so the choices keep their room.
-            if !narrow(mut v) { run_policy(lead, mut v) }
+            if !narrow(mut v) { run_policy(s, lead, mut v) }
         }
     }
 }
 
-priv fn run_policy(lead: bool, mut v: ui.View<Msg>) {
+/// Whether whoever is chosen waits for a yes before the next run.
+priv fn asks_first(s: State) -> bool { mode_for(s.team, s.projects[s.project], s.role) == 0 }
+
+priv fn run_policy(s: State, lead: bool, mut v: ui.View<Msg>) {
     let quiet = meta(mut v)
-    para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "You approve the launch in Inbox. The agent works on its own branch, in a separate copy of the project." }, quiet)
+    para(mut v, "policy", if lead { "The lead reads the project and proposes tasks. You approve the plan once in Inbox, and it reports back when they end." } else { "${if asks_first(s) { "You approve the launch in Inbox." } else { "It starts at once." }} The agent works on its own branch, in a separate copy of the project." }, quiet)
 }
 
 priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<Msg>) {
@@ -323,6 +327,11 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
         }
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
         else if run.auto { by_itself(mut v, run.prompt) }
+        else if run.prompt.ends_with(REVIEW_FORM) { by_itself(mut v, "Asked to check the work and to change nothing.") }
+        else if run.prompt.starts_with(REVIEW_BACK) { 
+            let well = v.style(ui.Style { bg: .Some(rgb(v, PICKED)), radius: 11.0, pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("asked", ui.Box { style: well }) { mut v => prose(mut v, "text", run.prompt, text_room(mut v, 0.0, 314.0)) }
+        }
         else if !run.prompt.is_empty() && run.prompt != s.projects[s.project].tasks[run.task] { said(mut v, run.prompt) }
         sent_pictures(mut v, run.names)
         if !run.waiting.is_empty() && run.waiting != SOON {
@@ -394,7 +403,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
             }
             if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
             if p.turns.is_empty() && p.messages.is_empty() {
-                nothing(mut v, "bubble.left.and.bubble.right", "Ask about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here. You approve each message in Inbox.") { mut _v => }
+                nothing(mut v, "bubble.left.and.bubble.right", "Ask about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here.${if asks_first(s) { " You approve each message in Inbox." } else { "" }}") { mut _v => }
                 return
             }
             v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
@@ -672,7 +681,7 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             let quiet = meta(mut v)
             let link = !thread_url(s.projects[s.project].task_draft).is_empty()
-            if link { push(mut v) } else { para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet) }
+            if !link { para(mut v, "hint", "A task goes to one agent when you run it. A lead splits a goal into tasks and asks you to approve them.", quiet) }
             link_buttons(s, mut v)
             if !link { button(mut v, "Plan", "", "Plan with ${agent_words(chosen(s), picked(s))}", .Secondary, .Plan) }
             button(mut v, "Create", "", "Create task", .Accent, .Submit)

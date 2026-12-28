@@ -174,16 +174,10 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         let title2 = strong(mut v)
         v.text("who", "Who works here", title2)
         para(mut v, "whom", "An agent that is off gets no new work in this project. Its tasks wait until you switch it on or choose another one.", quiet)
-        let all: Vec<str> = []
-        for a in AGENTS { all.push(a.clone()) }
-        for m in s.team { all.push(m.name.clone()) }
-        for first in 0..all.len() {
-            if first % 4 != 0 { continue }
-            v.row("who$first", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                for n in first..first + 4 {
-                    if n < all.len() { pill(mut v, "${short_label(all[n], 20)}${if p.off.contains(all[n]) { ": off" } else { "" }}", !p.off.contains(all[n]), .Switch(all[n].clone())) }
-                }
-            }
+        let who = framed(mut v, 6.0)
+        v.col("workers", ui.Box { style: who, gap: 2.0 }) { mut v =>
+            for a in AGENTS { choice(mut v, a, a, if p.off.contains(a) { "Off" } else { "" }, !p.off.contains(a), .Switch(a.clone()), true) }
+            for m in s.team { choice(mut v, "team-${m.name}", m.name, if p.off.contains(m.name) { "Off" } else if p.off.contains(m.agent) { "Waits, ${m.agent} is off" } else { m.agent.clone() }, !p.off.contains(m.name), .Switch(m.name.clone()), true) }
         }
         if !s.decided.is_empty() {
             v.spacer("space3", .Fixed(1.0), .Fixed(8.0))

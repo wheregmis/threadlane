@@ -76,13 +76,24 @@ fn follows(s: State) -> bool {
     false
 }
 
-/// Who reviews: the team's Reviewer if there is one, or whoever is chosen for the next run.
+/// Whoever is chosen for the next run, or the first agent that is on when that one is off in this project and would never start.
+fn able(s: State, p: Project) -> str {
+    if switched_off(p, AGENTS[s.agent], s.role).is_empty() { return chosen(s) }
+    for a in AGENTS { if !p.off.contains(a) { return a.clone() } }
+    chosen(s)
+}
+
+/// Who reviews: the team's Reviewer if there is one, or whoever is able.
 fn reviewer(s: State) -> str {
-    if find_member(s.team, "Reviewer") is .Some(m) && switched_off(s.projects[s.project], m.agent, m.name).is_empty() { m.name.clone() } else { chosen(s) }
+    let p = s.projects[s.project]
+    if find_member(s.team, "Reviewer") is .Some(m) && switched_off(p, m.agent, m.name).is_empty() { return m.name.clone() }
+    able(s, p)
 }
 
 const REVIEW_DIFF: str = "git diff $$(git config branch.$$(git branch --show-current).$REVIEW_BASE)...HEAD"
 const REVIEW_FORM: str = "Read the code around the changes too, and run the tests if there are any. Change nothing. Say first whether it is ready. Then list what has to change, the most serious first, each with its file and line and with what goes wrong. Leave out matters of taste, and say what you could not check."
+
+const REVIEW_BACK: str = "This is a review of your work"
 
 /// Queue a review of a finished task. The reviewer gets a copy that has the work.
 fn review_task(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, name: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -128,15 +139,17 @@ fn reviewed(p: Project, k: u64) -> Option<u64> {
     if k >= p.after.len() || p.after[k].len() != 1 || !p.tasks[k].starts_with("Review T-") || !finished(p, k) { return .None }
     let other = spot(p, p.after[k][0]) ?? return .None
     let j = last_work(p, other) ?? return .None
-    if away(p, other) > 0 || p.runs[j].live || p.runs[j].session.is_empty() { .None } else { .Some(j) }
+    let from = last_work(p, k) ?? return .None
+    // Once is enough. Its agent has it when its last prompt holds the review.
+    if away(p, other) > 0 || p.runs[j].live || p.runs[j].session.is_empty() || p.runs[j].prompt.contains(p.runs[from].output.trim()) { .None } else { .Some(j) }
 }
 
 /// Hand a review to the agent whose work it is about.
 fn send_review(mut db: bsqlite.Database, mut s: State, i: u64, k: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = s.projects[i]
-    let (.Some(j), .Some(from)) = (reviewed(p, k), last_work(p, k)) else { s.notice = "There is no review here to send, or its task is busy."; return false }
+    let (.Some(j), .Some(from)) = (reviewed(p, k), last_work(p, k)) else { s.notice = "There is no review here to send, or its agent has it or is busy."; return false }
     let r = p.runs[j]
-    let prompt = "This is a review of your work, by ${run_name(p.runs[from])}:\n\n${p.runs[from].output.trim()}\n\nFix what it is right about. Where it is wrong, change nothing and say why."
+    let prompt = "$REVIEW_BACK, by ${run_name(p.runs[from])}:\n\n${p.runs[from].output.trim()}\n\nFix what it is right about. Where it is wrong, change nothing and say why."
     queue(mut db, mut s, i, r.task, Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, p, r.role) > 0 })?
 }
 
@@ -144,6 +157,8 @@ fn send_review(mut db: bsqlite.Database, mut s: State, i: u64, k: u64) -> bool n
 fn link_buttons(s: State, mut v: ui.View<Msg>) {
     let url = thread_url(s.projects[s.project].task_draft)
     if url.is_empty() { return }
+    let quiet = meta(mut v)
+    para(mut v, "hint", "Follow it to hear what is new. No agent starts until you ask.", quiet)
     button(mut v, "follow", "", "Follow it", .Secondary, .FollowLink)
     if is_pull(url) { button(mut v, "review", "", "Let ${reviewer(s)} review it", .Secondary, .ReviewLink(url)) }
 }
@@ -151,7 +166,7 @@ fn link_buttons(s: State, mut v: ui.View<Msg>) {
 fn review_buttons(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if reviewed(p, k) is .Some(j) { button(mut v, "sendback", "", "Send to ${tag(p, p.runs[j].task)}", .Secondary, .SendReview(k)) }
-    else if last_work(p, k) is .Some(j) && p.runs[j].status == "Done" && !p.runs[j].changes.is_empty() { button(mut v, "check", "", if narrow(mut v) { "Review" } else { "Let ${reviewer(s)} review it" }, .Quiet, .ReviewWork(k)) }
+    else if last_work(p, k) is .Some(j) && p.runs[j].status == "Done" && !p.runs[j].changes.is_empty() { button(mut v, "check", if narrow(mut v) { "" } else { "text.magnifyingglass" }, if narrow(mut v) { "Get review" } else { "Let ${reviewer(s)} review it" }, .Quiet, .ReviewWork(k)) }
 }
 
 test "a followed thread tells only what is new, and a review goes back to its author" {
@@ -203,5 +218,14 @@ test "a followed thread tells only what is new, and a review goes back to its au
         let _ = sync(mut db, mut s)?
         let back = s.projects[0].runs[2]
         assert back.task == 0 && back.session == "s-1" && back.prompt.contains("Line 3 is wrong") && reviewed(s.projects[0], 1) is .None
+        // It goes there once, also after the agent has ended.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', session = 's-1', rev = $RUN_REV WHERE id = 3", [])?
+        let _ = sync(mut db, mut s)?
+        assert !s.projects[0].runs[2].live && reviewed(s.projects[0], 1) is .None
+        // Someone who is switched off here is not asked.
+        s.agent = 0
+        assert reviewer(s) == "Codex"
+        s.projects[0].off = ["Codex"]
+        assert reviewer(s) == "Claude"
     }
 }
