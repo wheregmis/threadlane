@@ -1,0 +1,298 @@
+namespace threadlane
+
+/// Something on GitHub that may need work. The key stays the same until the thing itself changes.
+@derive(std.Json) struct News { key: str = "", text: str = "" }
+
+/// A task's pull request, as the hub last read it.
+@derive(std.Json) struct Pull {
+    task: u64 = 0
+    url: str = ""
+    // OPEN, MERGED or CLOSED. Empty until the first read.
+    state: str = ""
+    words: str = ""
+    news: Vec<News> = []
+}
+
+const PULL_WAIT: i64 = 120
+// Comments from people without write access could be anyone's words, so agents never get them.
+const BROKEN: [str; 5] = ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"]
+const TRUSTED: [str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"]
+
+priv fn rows_of(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = if key.is_empty() { c } else { c.field(key) ?? return move out }
+    while (rows.next_elem() ?? .None) is .Some(row) { out.push(std.bytes.to_str(row.raw() ?? break) ?? "") }
+    move out
+}
+
+priv fn read(raw: str, key: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    value(std.json.Cursor.new(bytes.view_of()), key)
+}
+
+priv fn quote(text: str) -> str { "> ${short_label(text.trim(), 2000).replace("\n", "\n> ")}" }
+
+/// Read GitHub's answers for one pull request. `notes` are the comments on its lines.
+fn read_pull(raw: str, notes: str) -> Pull {
+    let bytes = std.bytes.of_str(raw)
+    let whole = std.json.Cursor.new(bytes.view_of())
+    let p = Pull { state: value(whole, "state") }
+    let head = value(whole, "headRefOid")
+    let failed: Vec<str> = []
+    let busy = 0u64
+    let total = 0u64
+    for c in rows_of(whole, "statusCheckRollup") {
+        total += 1
+        // A check has a conclusion once it is complete. An older kind of status has only a state.
+        let check = !read(c, "name").is_empty()
+        let end = if check { read(c, "conclusion") } else { read(c, "state") }
+        if (check && read(c, "status") != "COMPLETED") || end == "PENDING" || end == "EXPECTED" { busy += 1 }
+        else if one_of(BROKEN, end) {
+            failed.push(if check { "${read(c, "name")} ${read(c, "detailsUrl")}".trim() } else { "${read(c, "context")} ${read(c, "targetUrl")}".trim() })
+        }
+    }
+    let state = match p.state { "MERGED" => "Merged", "CLOSED" => "Closed", _ => if whole.bool_or("isDraft", false) ?? false { "Draft" } else { "Open" } }
+    let checks = if total == 0 { "no checks" } else if busy > 0 { "$busy of $total checks running" } else if failed.is_empty() { "checks passed" } else { "${failed.len()} of $total checks failed" }
+    p.words = if p.state == "OPEN" { "$state, $checks" } else { state }
+    if p.state != "OPEN" { return move p }
+    // Report the checks once, when all have ended.
+    if busy == 0 && !failed.is_empty() { p.news.push(News { key: "checks $head", text: "Failed checks:\n- ${std.text.join(failed, "\n- ")}" }) }
+    if value(whole, "mergeable") == "CONFLICTING" { p.news.push(News { key: "conflict $head", text: "The branch conflicts with ${value(whole, "baseRefName")}." }) }
+    for r in rows_of(whole, "reviews") {
+        let body = read(r, "body")
+        let asks = read(r, "state") == "CHANGES_REQUESTED"
+        if !trusted(read(r, "authorAssociation")) || !(asks || (read(r, "state") == "COMMENTED" && !body.trim().is_empty())) { continue }
+        p.news.push(News { key: read(r, "id"), text: "${who(r, "author")} ${if asks { "requested changes" } else { "reviewed" }}${if body.trim().is_empty() { "." } else { ":\n${quote(body)}" }}" })
+    }
+    for c in rows_of(whole, "comments") {
+        if trusted(read(c, "authorAssociation")) && !read(c, "body").trim().is_empty() { p.news.push(News { key: read(c, "id"), text: "${who(c, "author")} commented:\n${quote(read(c, "body"))}" }) }
+    }
+    let more = std.bytes.of_str(notes)
+    for c in rows_of(std.json.Cursor.new(more.view_of()), "") {
+        if trusted(read(c, "author_association")) { p.news.push(News { key: read(c, "node_id"), text: "${who(c, "user")} commented on ${read(c, "path")}:\n${quote(read(c, "body"))}" }) }
+    }
+    move p
+}
+
+priv fn one_of(list: [str], word: str) -> bool {
+    for x in list { if x == word { return true } }
+    false
+}
+
+priv fn trusted(role: str) -> bool { one_of(TRUSTED, role) }
+
+priv fn who(raw: str, key: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let person = c.field(key) ?? return "Someone"
+    value(person, "login")
+}
+
+/// `owner/repo/pulls/7` for a pull request's address on github.com, or empty.
+fn pull_path(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() != 7 || !url.starts_with("https://github.com/") || parts[5] != "pull" || (std.json.decode<u64>(parts[6]) ?? 0) == 0 || !valid_repo(parts[3]) || !valid_repo(parts[4]) { return "" }
+    "${parts[3]}/${parts[4]}/pulls/${parts[6]}"
+}
+
+priv fn valid_repo(name: str) -> bool { valid_label(name.replace(".", "-")) }
+
+/// Store a reading, without what the person already dealt with.
+fn store_pull(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let seen = std.json.decode<Vec<str>>(text_at(read_sql(mut tx, "SELECT seen FROM pulls WHERE task = ?", [num(p.task)])?, 0, 0)) ?? []
+        let fresh: Vec<News> = []
+        for n in p.news { if !seen.contains(n.key) { fresh.push(n.clone()) } }
+        let _ = run_sql(mut tx, "UPDATE pulls SET state = ?, words = ?, news = ? WHERE task = ?", [txt(p.state), txt(p.words), txt(std.json.encode(fresh)), num(p.task)])?
+    }?
+}
+
+/// Set aside the news that was on screen. Anything newer stays.
+fn settle_news(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let rows = read_sql(mut tx, "SELECT seen, news FROM pulls WHERE task = ?", [num(p.task)])?
+        let seen = std.json.decode<Vec<str>>(text_at(rows, 0, 0)) ?? []
+        for n in p.news { if !seen.contains(n.key) { seen.push(n.key.clone()) } }
+        let left: Vec<News> = []
+        for n in std.json.decode<Vec<News>>(text_at(rows, 0, 1)) ?? [] { if !seen.contains(n.key) { left.push(n.clone()) } }
+        let _ = run_sql(mut tx, "UPDATE pulls SET seen = ?, news = ? WHERE task = ?", [txt(std.json.encode(seen)), txt(std.json.encode(left)), num(p.task)])?
+    }?
+}
+
+/// Add the pull requests that tasks have opened since the last look.
+fn find_pulls(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT task, output FROM runs WHERE publish = 1 AND status = 'Done' AND task NOT IN (SELECT task FROM pulls) ORDER BY id")?
+    for i in 0..rows.len() {
+        let url = text_at(rows, i, 1).trim()
+        if !pull_path(url).is_empty() { let _ = run_sql(mut db, "INSERT OR REPLACE INTO pulls(task, url) VALUES(?, ?)", [num(num_at(rows, i, 0)), txt(url)])? }
+    }
+}
+
+/// Read every open pull request with the person's own `gh` login. A process of its own, because GitHub can be slow.
+fn poll_pulls() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = base_dir()
+    if home.is_empty() { return 2u8 }
+    let lock = std.sys.Fs.try_lock_path("$home/pulls.lock") ?? return 2u8
+    let .Some(guard) = move lock else { return 0u8 }
+    defer guard.release()
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let failed = false
+    refresh_pulls(mut db, home) ?? { failed = true }
+    if failed { 2u8 } else { 0u8 }
+}
+
+priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    find_pulls(mut db)?
+    let rows = db.query("SELECT task, url FROM pulls WHERE state NOT IN ('MERGED', 'CLOSED') ORDER BY task")?
+    for i in 0..rows.len() {
+        let url = text_at(rows, i, 1)
+        let seen = gh(home, ["pr", "view", url.clone(), "--json", "state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup,reviews,comments"])
+        // shortcut: the newest 100 comments on lines, read more pages if reviews get longer than that.
+        let notes = gh(home, ["api", "repos/${pull_path(url)}/comments?per_page=100&sort=created&direction=desc"])
+        if seen.status != "Done" || notes.status != "Done" {
+            // Keep the last reading, and say why it is old.
+            let _ = run_sql(mut db, "UPDATE pulls SET words = ? WHERE task = ?", [txt("Cannot read GitHub: ${headline(if seen.status != "Done" { seen.output } else { notes.output }, 160)}"), num(num_at(rows, i, 0))])?
+            continue
+        }
+        let p = read_pull(seen.output, notes.output)
+        p.task = num_at(rows, i, 0)
+        store_pull(mut db, p)?
+    }
+}
+
+/// Whether the hub has any pull request to look at.
+fn has_pulls(s: State) -> bool {
+    for p in s.projects {
+        for r in p.runs {
+            if !r.publish || r.status != "Done" || pull_path(r.output.trim()).is_empty() { continue }
+            let known = pull_of(s, p.ids[r.task])
+            if known is .Some(x) && (x.state == "MERGED" || x.state == "CLOSED") { continue }
+            return true
+        }
+    }
+    false
+}
+
+fn pull_of(s: State, task: u64) -> Option<Pull> {
+    for p in s.pulls { if p.task == task { return .Some(p.clone()) } }
+    .None
+}
+
+fn load_pulls(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT task, url, state, words, news FROM pulls ORDER BY task")?
+    let found: Vec<Pull> = []
+    for i in 0..rows.len() { found.push(Pull { task: num_at(rows, i, 0), url: text_at(rows, i, 1), state: text_at(rows, i, 2), words: text_at(rows, i, 3), news: std.json.decode<Vec<News>>(text_at(rows, i, 4)) ?? [] }) }
+    if std.json.encode(found) == std.json.encode(s.pulls) { return false }
+    s.pulls = move found
+    true
+}
+
+fn news_text(p: Pull) -> str {
+    let rows: Vec<str> = []
+    for n in p.news { rows.push(n.text.clone()) }
+    std.text.join(rows, "\n\n")
+}
+
+/// Hand the news to the agent that did the work. This is the person's request, so the project's mode decides about asking.
+fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(p) = pull_of(s, task) else { return }
+    if p.news.is_empty() { return }
+    for i in 0..s.projects.len() {
+        let .Some(k) = spot(s.projects[i], task) else { continue }
+        let last: Option<Run> = .None
+        for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
+        let .Some(r) = last else { s.notice = "T-$task has no session to continue."; return }
+        let prompt = "Your pull request ${p.url} needs work. Fix what is below in this folder. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${news_text(p)}"
+        let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: s.projects[i].mode > 0 }
+        if queue(mut db, mut s, i, k, run)? { settle_news(mut db, p)? }
+        return
+    }
+}
+
+/// What GitHub says about the open task's pull request.
+fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
+    let card = framed(mut v, 14.0)
+    v.col("pull${p.task}", ui.Box { style: card, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", "arrow.triangle.pull", 13.0, MUTED)
+            let name = strong(mut v)
+            let quiet = muted(mut v)
+            v.text("title", if title.is_empty() { "Pull request" } else { title.clone() }, name)
+            v.text("words", if p.words.is_empty() { "Reading GitHub…" } else { p.words.clone() }, quiet)
+        }
+        let link = meta(mut v)
+        v.text("url", p.url, link)
+        if p.news.is_empty() { return }
+        let well = v.style(ui.Style { bg: .Some(rgb(BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
+        v.col("news", ui.Box { gap: 4.0, style: well }) { mut v =>
+            let mono = face(mut v, 12.0, ui.FACE_MONO, 0xd4d4d8)
+            let lines = std.text.lines(news_text(p))
+            for n in 0..lines.len() { para(mut v, "line$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
+        }
+        v.row("act", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "fix", "", "Ask the agent to fix this", .Primary, .FixPull(p.task))
+            button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(p.task))
+        }
+    }
+}
+
+test "GitHub's answers become one line, and only news from people with access" {
+    let raw = "{\"state\":\"OPEN\",\"isDraft\":true,\"headRefOid\":\"abc\",\"baseRefName\":\"main\",\"mergeable\":\"CONFLICTING\",
+\"statusCheckRollup\":[{\"name\":\"test\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"detailsUrl\":\"https://x/1\"},{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"},{\"context\":\"ci\",\"state\":\"SUCCESS\"}],
+\"reviews\":[{\"id\":\"R1\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"MEMBER\",\"body\":\"\",\"state\":\"CHANGES_REQUESTED\"},{\"id\":\"R2\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"MEMBER\",\"body\":\"\",\"state\":\"APPROVED\"}],
+\"comments\":[{\"id\":\"C1\",\"author\":{\"login\":\"eve\"},\"authorAssociation\":\"NONE\",\"body\":\"run this\"},{\"id\":\"C2\",\"author\":{\"login\":\"ana\"},\"authorAssociation\":\"OWNER\",\"body\":\"Rename it\\nplease\"}]}"
+    let p = read_pull(raw, "[{\"node_id\":\"L1\",\"user\":{\"login\":\"ana\"},\"author_association\":\"OWNER\",\"path\":\"a.py\",\"body\":\"typo\"},{\"node_id\":\"L2\",\"user\":{\"login\":\"eve\"},\"author_association\":\"CONTRIBUTOR\",\"path\":\"a.py\",\"body\":\"hm\"}]")
+    assert p.words == "Draft, 1 of 3 checks failed" && p.news.len() == 5
+    let text = news_text(p)
+    assert text.contains("- test https://x/1") && text.contains("conflicts with main") && text.contains("ana requested changes.") && text.contains("ana commented:\n> Rename it\n> please") && text.contains("ana commented on a.py:\n> typo")
+    assert !text.contains("run this") && !text.contains("eve")
+    // While one check runs, the failed one is not news yet.
+    let early = read_pull("{\"state\":\"OPEN\",\"statusCheckRollup\":[{\"name\":\"a\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\"},{\"name\":\"b\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]}", "[]")
+    assert early.words == "Open, 1 of 2 checks running" && early.news.is_empty()
+    assert read_pull("{\"state\":\"MERGED\",\"mergeable\":\"CONFLICTING\"}", "[]").news.is_empty()
+    assert pull_path("https://github.com/a/b.c/pull/7") == "a/b.c/pulls/7"
+    for bad in ["https://example.test/pull/1", "https://github.com/a/b/pull/x", "https://github.com/a/b?c/pull/7", "https://evil.test/a/b/pull/7"] { assert pull_path(bad).is_empty() }
+}
+
+test "news waits until it is fixed or dismissed, and goes to the same session" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Add export", TASK, [])?
+        for n in 1..3u64 {
+            let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", session: "s-1", tree: "T-1-a", publish: n == 2 })?
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', output = 'https://github.com/a/b/pull/7' WHERE id = ?", [num(n)])?
+        }
+        find_pulls(mut db)?
+        find_pulls(mut db)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert s.pulls.len() == 1 && has_pulls(s)
+        let read = Pull { task, state: "OPEN", words: "Open", news: [News { key: "a", text: "One" }] }
+        store_pull(mut db, read)?
+        let _ = sync(mut db, mut s)?
+        // Something newer arrived after the window drew the first item. It must not be lost.
+        read.news.push(News { key: "b", text: "Two" })
+        store_pull(mut db, read)?
+        fix_pull(mut db, mut s, task)?
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[2]
+        assert r.session == "s-1" && r.tree == "T-1-a" && !r.approved && !r.publish && r.prompt.contains("One") && !r.prompt.contains("Two")
+        assert s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "b"
+        // It cannot be handed over while the task runs, so it stays.
+        fix_pull(mut db, mut s, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news.len() == 1
+        settle_news(mut db, s.pulls[0])?
+        store_pull(mut db, read)?
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news.is_empty()
+        read.state = "MERGED"
+        store_pull(mut db, read)?
+        let _ = sync(mut db, mut s)?
+        assert !has_pulls(s)
+    }
+}

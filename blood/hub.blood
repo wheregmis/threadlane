@@ -374,6 +374,7 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
     let built = stamp(exe)
     let linked: Vec<str> = []
     let first = true
+    let polled = 0i64
     loop {
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         if first {
@@ -385,6 +386,10 @@ fn hub() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, 
                     let _ = launch(r.job, s.projects[job.project].directory)
                 }
             }
+        }
+        if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
+            polled = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
         }
         for node in s.ssh {
             if linked.contains(node) { continue }

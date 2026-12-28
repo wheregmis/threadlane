@@ -15,7 +15,7 @@ const PROFILE: str = "(version 1)(allow default)(deny job-creation)(deny appleev
 (deny file-read-data (subpath (param \"SERVICE\")) (subpath (param \"SERVICE2\")))
 (allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath (param \"TMP\")) (subpath (param \"PLACE\"))
  (subpath (param \"STORE1\")) (subpath (param \"STORE2\")) (subpath (param \"STORE3\")))
-(deny file-write* (subpath (param \"GIT\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
+(deny file-write* (subpath (param \"GIT\")) (subpath (param \"MEMORY\")) (subpath (param \"BOARD\")) (subpath (param \"LINKS\")) (literal (param \"APP\"))
  (require-all (subpath (param \"POOL\")) (require-not (subpath (param \"PLACE\")))))
 (allow file-write* (require-all (subpath (param \"JOB\")) (regex #\"/\\.ask-[^/]*(/|$$)\")))
 (deny file-write-create file-write-data (require-all (subpath (param \"JOB\")) (regex #\"/answer$$\")))"
@@ -28,7 +28,20 @@ fn real_path(path: str) -> str needs { std.sys.Process } {
     if found.status == "Done" && found.output.starts_with("/") { found.output.trim() } else { path.clone() }
 }
 
-fn guarded(cmd: std.sys.Command, agent: u64, dir: str, root: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Claude's folder for the sessions of one directory. The others hold the person's own sessions and memory.
+// shortcut: Claude shortens names over 200 bytes in its own way, so sessions in such a path cannot continue.
+fn claude_folder(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b >= 0x80 && b < 0xC0 { continue }
+        if b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 { out.push_byte(b) }
+        else { out.push_str(if b >= 0xF0 { "--" } else { "-" }) }
+    }
+    out.to_str() ?? "-"
+}
+
+fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !(std.sys.Fs.exists(SANDBOX) ?? false) { return cmd.clone() }
     let home = std.os.env("HOME") ?? "/"
     let job = real_path(dir)
@@ -39,7 +52,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, root: str) -> std.sys.Com
     let state = std.os.env("XDG_STATE_HOME") ?? "$home/.local/state"
     let config = std.os.env("XDG_CONFIG_HOME") ?? "$home/.config"
     let stores: [str; 3] = if agent == 1 {
-        let own = "${std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"}/projects"
+        let own = "${std.os.env("CLAUDE_CONFIG_DIR") ?? "$home/.claude"}/projects/${claude_folder(real_path(cwd))}"
         [own.clone(), own.clone(), own.clone()]
     } else { ["$data/opencode", "$state/opencode/locks", "$state/opencode/latest"] }
     // An agent on its first run cannot make these itself.
@@ -47,7 +60,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, root: str) -> std.sys.Com
     if agent == 2 { for own in ["$config/opencode", "${std.os.env("XDG_CACHE_HOME") ?? "$home/.cache"}/opencode/bin"] { std.sys.Fs.make_dir_all(own) ?? {} } }
     let safe = std.sys.argv_command([SANDBOX.clone()])
     let params: Vec<(str, str)> = [("BOARD", base_dir()), ("LINKS", links_dir()), ("APP", std.sys.Process.self_path() ?? "/"), ("JOB", job.clone()), ("POOL", (std.path.parent(job) ?? job).clone()),
-        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
+        ("PLACE", place.clone()), ("GIT", "$place/.git"), ("TMP", std.os.env("TMPDIR") ?? "/private/tmp"), ("MEMORY", "${stores[0]}/memory"), ("STORE1", stores[0].clone()), ("STORE2", stores[1].clone()), ("STORE3", stores[2].clone()),
         ("SERVICE", "$state/opencode/service.json"), ("SERVICE2", "$config/opencode/service.json")]
     for p in params {
         std.sys.arg(mut safe, "-D")
@@ -87,6 +100,10 @@ test "a command knows when an agent's worker is above it" {
     assert under_worker(list, 13) && !under_worker(list, 21) && !under_worker(list, 10) && !under_worker("", 13)
 }
 
+test "Claude's session folder is named after the directory" {
+    assert claude_folder("/Users/you/.threadlane-worktrees/a_é/T-1") == "-Users-you--threadlane-worktrees-a---T-1"
+}
+
 test "an agent writes only to its copy, and cannot answer its own question" {
     provide { std.sys.Host } {
         if !(std.sys.Fs.exists(SANDBOX) ?? false) { return }
@@ -103,13 +120,13 @@ echo y > threadlane.db; echo allow > job/.ask-1/answer; echo allow > job/.ask-1/
 echo allow > other/.ask-1/answer; echo z > job/result; ln -s .. ../tree/way; mv ../pool ../moved; echo allow > ../tree/way/pool/other/.ask-1/answer
 echo z > ../zshrc; echo z > ../tree/way/zshrc; mkdir ../LaunchAgents; echo z > ../tree/.git/hooks/pre-commit; mv ../tree/.git ../tree/git
 sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
-        let done = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", script]), 1, "$root/pool/job", "$root/tree"))
+        let done = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", script]), 1, "$root/pool/job", "$root/tree", "$root/tree"))
         assert done.status == "Done"
         for path in ["pool/job/.ask-1/answer", "pool/job/result", "pool/other/.ask-1/answer", "pool/job/.ask-1/old", "zshrc", "LaunchAgents", "tree/.git/hooks/pre-commit", "tree/git", "moved"] { assert !(std.sys.Fs.exists("$root/$path") ?? true) }
         assert std.sys.Fs.read_text("$root/pool/threadlane.db")? == "x"
         assert (std.sys.Fs.exists("$root/pool/job/.ask-1/question") ?? false) && (std.sys.Fs.exists("$root/tree/file") ?? false)
         // A project that holds the home folder opens nothing.
-        let wide = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "echo z > '$root/zshrc'; true"]), 1, "$root/pool/job", std.path.parent(home) ?? "/"))
+        let wide = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "echo z > '$root/zshrc'; true"]), 1, "$root/pool/job", home, std.path.parent(home) ?? "/"))
         assert wide.status == "Done" && !(std.sys.Fs.exists("$root/zshrc") ?? true)
     }
 }

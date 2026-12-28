@@ -115,6 +115,12 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 5)
         shot(g, dir, "routines", 1240.0, 760.0)
         shot(g, dir, "routines-small", 860.0, 560.0)
+        let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
+        g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }]
+        navigate(mut g, 0)
+        shot(g, dir, "pull-inbox", 1240.0, 760.0)
+        on(mut g, .Task(0), mut cmds)
+        shot(g, dir, "pull-task", 860.0, 560.0)
         navigate(mut g, 7)
         g.projects[0].mode = 1
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]

@@ -243,6 +243,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 }
             }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+                if k < p.ids.len() && pull_of(s, p.ids[k]) is .Some(x) { pull_card(s, x, "", mut v) }
                 if name != task.trim() { prose(mut v, "brief", task) }
                 if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { task_row(p, c, mut v) } } }
                 let any = false
@@ -413,6 +414,7 @@ fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg) {
 fn inbox(s: State, mut v: ui.View<Msg>) {
     let waiting = false
     for job in s.live { if !job.request.is_empty() { waiting = true } }
+    for p in s.pulls { if !p.news.is_empty() { waiting = true } }
     if !waiting {
         nothing(mut v, "tray", "Nothing needs you", "Agents ask here before they start, run a command or open a pull request, and when they need a decision.") { mut _v => }
         return
@@ -460,6 +462,10 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
                     }
                 }
             }
+        }
+        for x in s.pulls {
+            if x.news.is_empty() { continue }
+            for p in s.projects { if spot(p, x.task) is .Some(k) { pull_card(s, x, "${project_name(p)} · ${tag(p, k)} · ${headline(p.tasks[k], 50)}", mut v) } }
         }
     }
 }

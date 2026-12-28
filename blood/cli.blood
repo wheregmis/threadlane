@@ -10,6 +10,7 @@ const HELP: str = "Threadlane
   threadlane show T-1                        Show a task's runs, results and changes
   threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
+  threadlane fix T-1 | dismiss T-1           Send GitHub's news about its pull request to its agent, or set it aside
   threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
   threadlane inbox                           List questions that wait for you
@@ -107,7 +108,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "machines", "status", "hub"]
+    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "machines", "status", "hub"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -333,6 +334,11 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             say(describe(p, r.task))
             if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
         }
+        for x in s.pulls {
+            if x.news.is_empty() { continue }
+            count += 1
+            say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
+        }
         if count == 0 { say(if verb == "inbox" { "No questions." } else { "Nothing in progress." }) }
         return 0u8
     }
@@ -362,6 +368,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     if verb == "show" {
         say(describe(p, k))
         say(p.tasks[k])
+        if pull_of(s, p.ids[k]) is .Some(x) { say("${x.url}  ${x.words}") }
         for r in p.runs {
             if r.task != k { continue }
             say("\n${if r.publish { "Draft pull request" } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}")
@@ -373,7 +380,16 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { say(describe(p, c)) } } }
         return 0u8
     }
-    if verb == "run" {
+    if verb == "fix" || verb == "dismiss" {
+        let .Some(x) = pull_of(s, p.ids[k]) else { return problem("T-${p.ids[k]} has no pull request.") }
+        if x.news.is_empty() { return problem("GitHub has no news for T-${p.ids[k]}.") }
+        if verb == "dismiss" {
+            settle_news(mut db, x)?
+            say("Dismissed.")
+            return 0u8
+        }
+        fix_pull(mut db, mut s, p.ids[k])?
+    } else if verb == "run" {
         if !appoint(mut s, args[2], model) { return problem(WHO) }
         if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
         start(mut db, mut s, node)?

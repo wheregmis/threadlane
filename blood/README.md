@@ -211,6 +211,22 @@ only. Antigravity has no read-only switch there and follows its own settings.
 Claude's tool calls in Chat each wait in the Inbox. Worktrees are not removed
 for you. Use `git worktree remove` in the checkout.
 
+### News from GitHub
+
+While its pull request is open, the hub reads it with your `gh` login every two minutes.
+The task shows whether it is a draft and how its checks stand. These things also appear in
+the Inbox, once each:
+
+- checks that failed, after all of them have ended
+- a conflict with the base branch
+- reviews and comments from people with write access to the repository. Others, and most
+  bots, are left out, because their words would reach your agent.
+
+**Ask the agent to fix this** continues the agent's session with the news. Look at the
+result, then choose **Open draft pull request** again to push it. **Dismiss** sets the news
+aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`. Only pull requests
+that Threadlane opened on github.com are read.
+
 ## Run over SSH
 
 The desktop runs one OpenSSH connection per alias. Blood transports prompts,

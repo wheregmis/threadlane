@@ -14,6 +14,7 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--models" { return save_models() }
         if !args.is_empty() { return command(args) }
         desktop()
@@ -53,6 +54,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(rgb(SIDE)), pad: ui.Insets.all(10.0) })
     let waiting = 0u64
     for job in s.live { if !job.request.is_empty() { waiting += 1 } }
+    for p in s.pulls { if !p.news.is_empty() { waiting += 1 } }
     v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
         // The window buttons sit over this corner.
         v.spacer("traffic", .Fixed(1.0), .Fixed(24.0))

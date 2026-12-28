@@ -181,7 +181,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
         hook_settings(exe, dir, if root.is_empty() { ".*" } else { "Bash" })
     } else { "" }
     let cmd = turn(t, settings, place)
-    if t.agent == 1 || t.agent == 2 { cmd = guarded(cmd, t.agent, dir, if root.is_empty() { place } else { root }) }
+    if t.agent == 1 || t.agent == 2 { cmd = guarded(cmd, t.agent, dir, place, if root.is_empty() { place } else { root }) }
     std.sys.in_dir(mut cmd, place)
     let reply = supervise(cmd, dir, t.agent, 7200000000000)
     unpack(mut reply, t.agent)
