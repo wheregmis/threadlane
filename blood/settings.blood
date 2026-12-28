@@ -72,7 +72,8 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
         }
         let hours = hours_text(s.settings)
         option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end. Work goes on." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
-            v.row("hours", ui.Box { w: .Fixed(120.0) }) { mut v =>
+            let field = inset(mut v)
+            v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
                 entry(mut v, "hours", "22:00-07:00", s.quiet_text) { move text => .QuietText(move text) }
                 v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
             }
