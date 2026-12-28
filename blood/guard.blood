@@ -161,7 +161,7 @@ fn cache_for(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
     "$base/threadlane-blood/${std.hash.wyhash(std.bytes.of_str(key).view_of(), 0)}"
 }
 
-/// `also` has copies of other repositories, or their folders if the run may only read (`edit` is false).
+/// `also` has copies of other repositories. If the run may only read (`edit` is false), `root` and `also` are the person's own folders.
 fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port: u64 = 0, door: str = "", also: Vec<str> = [], edit: bool = true) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mac = std.sys.Fs.exists(SANDBOX) ?? false
     let home = std.os.env("HOME") ?? "/"
@@ -204,7 +204,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         let hooks = if shared.status == "Done" { shared.output.trim() } else { "$spot/.git" }
         let read: Vec<str> = [whole, hooks.clone(), memory_dir(), own_path()]
         let write: Vec<str> = [cache.clone()]
-        if !wide { write.push(spot.clone()) }
+        if !wide { if edit { write.push(spot.clone()) } else { read.push(spot.clone()) } }
         for store in stores { write.push(store.clone()) }
         for path in also { if edit { write.push(path.clone()) } else { read.push(path.clone()) } }
         for path in hooked { read.push(path.clone()) }
@@ -237,7 +237,8 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
         std.sys.arg(mut safe, "-D")
         std.sys.arg(mut safe, "${p.0}=${real_path(p.1)}")
     }
-    let more = ["", "", ""]
+    // A run that only reads has the project's own folder as its place.
+    let more = ["", "", if edit { "" } else { " (subpath (param \"PLACE\"))" }]
     for (n, paths) in [(0u64, also.clone()), (1u64, hooked)] {
         for i in 0..paths.len() {
             std.sys.arg(mut safe, "-D")
@@ -245,7 +246,7 @@ fn guarded(cmd: std.sys.Command, agent: u64, dir: str, cwd: str, root: str, port
             let rule = " (subpath (param \"M$n-$i\"))"
             more[0] = "${more[0]}$rule"
             if n == 0 && edit { more[1] = "${more[1]}$rule" }
-            if n == 1 { more[2] = "${more[2]}$rule" }
+            if n == 1 || !edit { more[2] = "${more[2]}$rule" }
         }
     }
     for a in ["-p", PROFILE.replace("ALSO1", more[0]).replace("ALSO2", more[1]).replace("ALSO3", more[2]).replace("OPEN)", "${lists[0]})").replace("SHUT)", "${lists[1]})").replace("SERVICES)", "$services)").replace("PORTS\n", "${port_rules(port)}\n")] { std.sys.arg(mut safe, a) }
@@ -295,7 +296,7 @@ priv fn confined(cmd: std.sys.Command, job: str, env: Vec<str>, paths: [Vec<str>
     for path in empty { for a in ["--tmpfs", path.clone()] { args.push(a.clone()) } }
     for (n, how) in [(0u64, "--ro-bind"), (1u64, "hide"), (2u64, "--ro-bind"), (3u64, "--bind"), (4u64, "--ro-bind")] {
         // The project may hold Threadlane's own folders.
-        if n == 4 { for path in empty { for w in paths[3] { if path.starts_with("${real_path(w)}/") { for a in ["--tmpfs", path.clone()] { args.push(a.clone()) } } } } }
+        if n == 4 { for path in empty { if paths[2].any(|w| path.starts_with("${real_path(w)}/")) || paths[3].any(|w| path.starts_with("${real_path(w)}/")) { for a in ["--tmpfs", path.clone()] { args.push(a.clone()) } } } }
         for path in paths[n] { show(mut args, how, path, home) }
     }
     show(mut args, "--ro-bind", job, home)
@@ -392,12 +393,12 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         assert save_projects("$root/look/a", "seen")
         let both = "cat '$root/look/a'; echo ok > '$root/more/file'; echo z > '$root/more/.git/hook'; true"
         for (path, edit) in [("$root/more", true), ("$root/look", false)] {
-            let look = guarded(std.sys.argv_command(["/bin/sh", "-c", if edit { both.clone() } else { "$both; echo z > '$root/look/a'; true" }]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [path.clone()], edit)
+            let look = guarded(std.sys.argv_command(["/bin/sh", "-c", if edit { both.clone() } else { "$both; echo z > '$root/look/a'; echo z > '$root/tree/read'; true" }]), 1, "$root/pool/job", "$root/tree", "$root/tree", 0, "", [path.clone()], edit)
             look.stdout = .Capture
             let r = execute(look)
             assert r.output.contains("seen") == !edit && (std.sys.Fs.exists("$root/more/file") ?? false) && !(std.sys.Fs.exists("$root/more/.git/hook") ?? true)
         }
-        assert (std.sys.Fs.read_text("$root/look/a") ?? "") == "seen"
+        assert (std.sys.Fs.read_text("$root/look/a") ?? "") == "seen" && !(std.sys.Fs.exists("$root/tree/read") ?? true)
         for path in ["pool/job/.ask-1/answer", "pool/job/result", "pool/other/.ask-1/answer", "pool/$desk/old", "zshrc", "LaunchAgents", "tree/.git/hooks/pre-commit", "tree/git", "moved"] { assert !(std.sys.Fs.exists("$root/$path") ?? true) }
         assert std.sys.Fs.read_text("$root/pool/threadlane.db")? == "x"
         assert (std.sys.Fs.exists("$root/pool/$desk/question") ?? false) && (std.sys.Fs.exists("$root/tree/file") ?? false)
