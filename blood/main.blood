@@ -201,6 +201,12 @@ fn lasted(now: i64, since: u64) -> str {
     if gone < 60 { "now" } else if gone < 3600 { "${gone / 60}m" } else if gone < 86400 { "${gone / 3600}h" } else { "${gone / 86400}d" }
 }
 
+/// A question should open that exact Inbox request, not merely its task or chat.
+priv fn going_action(s: State, n: u64) -> Msg {
+    let job = s.live[n]
+    if !job.request.is_empty() { .AskOpen(ask_id(s, job)) } else { .Open(job.project, s.projects[job.project].runs[job.index].task) }
+}
+
 /// Work that needs the person or runs, one click away from every page.
 priv fn going_list(s: State, mut v: ui.View<Msg>) {
     let all = going(s)
@@ -217,11 +223,11 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         let job = s.live[all[at]]
         let p = s.projects[job.project]
         let r = p.runs[job.index]
-        let here = s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) })
+        let here = if !job.request.is_empty() { s.view.page == .Inbox && s.view.ask == ask_id(s, job) } else { s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) }) }
         let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
         let when = lasted(s.now, r.since)
         let name = headline(topic(p, r.task), 80)
-        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, .Open(job.project, r.task)) { mut v =>
+        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)
                 if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
@@ -364,4 +370,14 @@ test "Inbox renders a live permission request from a different project" {
     let buttons = ui.key("window").child("middle").child("project").child("requests").child("request1-0").child("answer")
     assert w.control(buttons.child("Approve once").child("action")).is_some()
     assert w.control(buttons.child("Decline").child("action")).is_some()
+}
+
+test "sidebar waiting rows open the exact question, even from another project" {
+    let s = State { projects: [Project {}, Project { tasks: [Task { text: "Review" }], runs: [Run { id: 12, agent: "Claude", task: 0, status: WAITING }, Run { id: 13, agent: "Codex", task: 0, status: RUNNING }] }] }
+    s.live = [Live { project: 1, index: 0, dir: "", request: "ask-1" }, Live { project: 1, index: 1, dir: "" }]
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, going_action(s, 0), mut cmds)
+    assert s.view.page == .Inbox && s.view.ask == "12-ask-1" && !s.view.ask_ready
+    on(mut s, going_action(s, 1), mut cmds)
+    assert s.project == 1 && s.view.page == .Tasks && s.task == .Some(0)
 }
