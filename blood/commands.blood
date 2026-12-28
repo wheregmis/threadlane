@@ -167,7 +167,7 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !model_ready(mut s) { return problem(s.view.notice) }
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
-    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
     if !wrong.is_empty() { return problem(wrong) }
     let _ = sync(mut db, mut s)?
     let r = s.routines[s.routines.len() - 1]

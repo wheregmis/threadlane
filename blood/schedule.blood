@@ -178,7 +178,8 @@ fn save_routine(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.
     let made = rule_of(s.view.routine_time)
     let .Ok(rule) = made else { if made is .Err(wrong) { s.view.notice = wrong.clone() }; return }
     let .Some(who) = cast(s.team, s.view.routine_who, "") else { s.view.notice = "Choose who does it."; return }
-    s.view.notice = model_problem(agent_index(who.agent), s.view.routine_model)
+    if !s.nodes.contains(s.view.routine_node) { s.view.notice = "Choose an available machine."; return }
+    s.view.notice = model_problem(agent_index(who.agent), if s.view.routine_model.is_empty() { who.model.clone() } else { s.view.routine_model.clone() })
     if !s.view.notice.is_empty() { return }
     let r = Routine { id: s.view.routine_edit, project: s.projects[s.project].id, rule: rule.clone(), agent: who.agent.clone(), role: who.role.clone(), model: s.view.routine_model.clone(), node: s.view.routine_node.clone() }
     s.view.notice = if find_routine(s, r.id) is .Some(old) {
@@ -382,7 +383,7 @@ fn routine_dialog(s: State, mut v: ui.View<Msg>) {
             } }
             rule(mut v, "rule")
             setting(mut v, "who", "Who does it", who_words(s)) { mut v => runner_menu(s, mut v) }
-            if s.nodes.len() > 1 { setting(mut v, "where", "Runs on", "") { mut v => place_menu(s, mut v) } }
+            if s.nodes.len() > 1 || !s.nodes.contains(s.view.routine_node) { setting(mut v, "where", "Runs on", "") { mut v => place_menu(s, mut v) } }
             if !s.view.notice.is_empty() { para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER)) }
             v.row("actions", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
                 if old { button(mut v, "drop", "", "Remove routine", .Quiet, .Drop(s.view.routine_edit)) }
@@ -459,17 +460,22 @@ test "a routine follows its member's model, unless it has its own" {
         add_project(mut db, "/code")?
         let m = Member { name: "Reviewer", agent: "Claude", model: "opus" }
         assert save_member(mut db, [], m)?.is_empty()
-        for model in ["opus", "haiku"] { assert add_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Claude", role: "Reviewer", model: model.clone(), node: "Local" }, "Look $model")?.is_empty() }
-        m.agent = "Codex"
-        m.model = "gpt-6"
+        for model in ["", "opus", "haiku"] { assert add_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Claude", role: "Reviewer", model: model.clone(), node: "Local" }, "Look $model")?.is_empty() }
+        m.model = "sonnet"
         assert save_member(mut db, load_team(mut db)?, m)?.is_empty()
         let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        assert s.routines[0].model.is_empty() && s.routines[1].model == "opus"
+        assert runs_on(s, s.routines[0]) == ("Claude", "sonnet") && runs_on(s, s.routines[1]) == ("Claude", "opus")
+        m.agent = "Antigravity"
+        m.model = "gemini"
+        assert save_member(mut db, load_team(mut db)?, m)?.is_empty()
         let _ = sync(mut db, mut s)?
         for r in s.routines { assert run_routine(mut db, s, r)? }
         let _ = sync(mut db, mut s)?
         fire_routines(mut db, s)?
         let _ = sync(mut db, mut s)?
         let runs = s.projects[0].runs.clone()
-        assert runs.len() == 2 && runs[0].agent == "Codex" && runs[0].model == "gpt-6" && runs[1].agent == "Claude" && runs[1].model == "haiku" && runs[0].role == "Reviewer"
+        assert runs.len() == 3 && runs[0].agent == "Claude" && runs[0].model.is_empty() && runs[1].agent == "Claude" && runs[1].model == "opus" && runs[2].agent == "Claude" && runs[2].model == "haiku" && runs[0].role == "Reviewer"
     }
 }
