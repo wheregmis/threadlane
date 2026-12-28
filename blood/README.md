@@ -9,6 +9,13 @@ blood pkg fetch
 blood run
 ```
 
+On Linux, `make build` needs clang 18 or later and the development packages for
+Wayland, xkbcommon, xcb, HarfBuzz, FontConfig and FreeType. On Ubuntu 24.04:
+`clang pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
+libharfbuzz-dev libfontconfig-dev libfreetype-dev`. This gives you the worker, the hub
+and the terminal commands. The window does not open there yet, because its renderer
+on Linux is a separate library, wgpu-native, that this build does not include.
+
 ## Run and resume a task
 
 Sign in to the agent CLI on each machine where it will run. The Blood app
@@ -51,17 +58,21 @@ version 2, installed as `opencode2`.
 While an agent works, its task shows its latest messages and steps. The final
 answer replaces them. `threadlane show T-1` prints the same.
 
-## The Mac app and notifications
+## Install, update and notifications
 
 `scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
 Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
 to the Rust app, and links the terminal command as `threadlane-blood` in
 `~/.local/bin`. **Machines** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's signature. `install.sh` only
-compares the download with the checksum in the same GitHub release, because a
-Mac has no built-in tool for this kind of signature, so use the app or
-`threadlane update` once it is installed. The hub
+compares the download with the checksum in the same GitHub release, because
+systems have no built-in tool for this kind of signature, so use the app or
+`threadlane-blood update` once it is installed. The hub
 restarts with it, and running agents continue.
+
+On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
+`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the worker, the hub and
+the terminal commands, without the window. Update it with `threadlane-blood update`.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
 it, and run the **Blood** workflow on `main`.
@@ -140,13 +151,19 @@ Commands you always allow in a project stay allowed.
 
 A lead's plan, any change on GitHub and an agent's question wait for you in every mode.
 
-Agents cannot approve or start work in your name. On macOS the system lets Claude and
+Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary
 files and their own session store. Your settings, login items, Git hooks and Threadlane's
 board stay closed, whatever command they use. A tool that keeps a cache in your home folder
 may need to be told to use a folder in the project. Codex and Antigravity use their own
-sandbox. On Linux, Claude and OpenCode have none here, and Threadlane only refuses its own
-commands when an agent runs them.
+sandbox.
+
+macOS has what this needs. On Linux, install the package `bubblewrap`. Without it, or if the
+system does not let it start, Claude and OpenCode do not run and the task says why. Ubuntu
+24.04 blocks it until an administrator allows user namespaces for `/usr/bin/bwrap`, with an
+AppArmor profile. On Linux these agents also get a temporary folder of their own, which is
+gone when they end, and cannot open Unix sockets. A test that needs one, or a tool such as
+Docker, does not work inside a run there.
 
 When Claude asks to run a command, **Always allow this command here** also answers later
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
@@ -284,14 +301,18 @@ you want before dispatching. The desktop does not copy uncommitted files.
 
 ### On the worker
 
-Build the same Blood revision for the worker's OS and architecture with
+Once a release exists, `blood/install.sh` installs the worker. Use the same version on both
+ends. Otherwise build the same Blood revision for the worker's OS and architecture with
 `make build`. Install it under the account that will run the agent. From
 the repository root, run
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-install -m 755 blood/threadlane "$HOME/.local/bin/threadlane"
+install -m 755 blood/threadlane "$HOME/.local/bin/threadlane-blood"
 ```
+
+The name matters: the desktop starts exactly this file. `~/.local/bin/threadlane` is the
+Rust app's command.
 
 Create `~/.threadlane-worker.json` on the worker with its alias and absolute
 checkout path. For example
@@ -303,9 +324,8 @@ checkout path. For example
 Choose an alias that starts with a letter or digit and uses letters, digits,
 hyphens and underscores. Reserve `Local` for the desktop. Use one alias per
 worker account and workspace. Install and sign in to the desired CLI under
-that account. Its executable must be on the noninteractive SSH PATH.
-For CLIs installed through npm, include both the CLI and Node.js on that
-PATH. The SSH login starts the worker automatically. No separate daemon or mount
+that account. The worker takes the PATH of your login shell, so a CLI that
+works in a terminal there is found. The SSH login starts the worker automatically. No separate daemon or mount
 is required.
 
 ### On the desktop
@@ -325,14 +345,13 @@ host key against its known fingerprint. The link uses `/usr/bin/ssh` with
 batch mode, strict host verification and agent forwarding disabled.
 Use `ProxyJump` in this host entry if the worker is behind a bastion.
 For a dedicated worker key, the worker's authorized_keys entry can start
-with `restrict,command="/Users/runner/.local/bin/threadlane --relay-stdio build-1"`
+with `restrict,command="/Users/runner/.local/bin/threadlane-blood --relay-stdio build-1"`
 before the public key. The worker accepts reviewed tasks for its configured
 name and uses its configured checkout. The login shell must keep stdout
 clear for the protocol.
 
 Before restricting a key to the relay command, confirm that the machine
-can run the desired CLI through a noninteractive login. For example, with
-Codex installed via npm, run `ssh -T build-1 'command -v node && codex --version'`.
+can run the desired CLI. For example, run `ssh -T build-1 'bash -lic "codex --version"'`.
 The Machines page detects CLI executables. A missing interpreter or expired
 login will show up when the task starts.
 
@@ -422,7 +441,9 @@ keeps going when the window closes, and there is one per account.
 - After a restart, the hub starts when you open Threadlane. To start it at login,
   so routines continue, turn on **Start at login** on the Machines page, or run
   `threadlane hub login on`. It remembers the program's location and your current
-  PATH, so turn it off and on again after you move either. This works on macOS only.
+  PATH, so turn it off and on again after you move either. This works on macOS and on
+  Linux with systemd. There, `loginctl enable-linger` makes it start with the computer,
+  before you log in. A machine that is only a worker over SSH needs no hub.
 - Runs queue instead of being refused. This machine runs two agents at a time.
   Every question shows in the Inbox at once, and approved runs take turns.
 - A task added with `--after` starts when the tasks it names are done, and its
