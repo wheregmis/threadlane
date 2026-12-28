@@ -66,7 +66,7 @@ fn read_diff(text: str) -> Diff {
         else if line.starts_with("deleted file") { d.rows.push(Row { side: .Note, text: "Deleted file" }) }
         else if line.starts_with("rename from ") { d.rows.push(Row { side: .Note, text: "Renamed from ${line[12..line.len()]}" }) }
         else if line.starts_with("Binary files") { d.rows.push(Row { side: .Note, text: "Binary file, not shown" }) }
-        else if line.starts_with("\\") { d.rows.push(Row { side: .Note, text: "No newline at the end of the file" }) }
+        else if line.starts_with("\\") { d.rows.push(Row { side: .Note, text: line[1..line.len()].trim() }) }
         d.files[f].end = d.rows.len()
     }
     move d
@@ -155,6 +155,7 @@ fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
                 if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
                 if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else { "Open draft pull request" }, .Secondary, .Publish(j)) }
             }
+            missing(run, mut v)
             for n in 0..d.files.len() {
                 rule(mut v, "rule$n")
                 if n == 8 {
@@ -166,6 +167,12 @@ fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+/// Says that the diff is not the whole change, so that nobody approves what they did not see.
+priv fn missing(run: Run, mut v: ui.View<Msg>) {
+    let why = left_out(run.changes)
+    if !why.is_empty() { v.col("missing", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => banner(mut v, "cut", "exclamationmark.triangle.fill", AMBER, why, "", .Refresh) } }
 }
 
 priv fn file_row(mut v: ui.View<Msg>, key: str, f: Changed, here: bool, move msg: Msg) {
@@ -219,6 +226,7 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
                 button(mut v, "close", "", "Close", .Quiet, .CloseReview)
             }
             rule(mut v, "rule")
+            missing(run, mut v)
             // A new key for each file starts it at the top.
             v.scroll("rows$at", ui.Box { h: .Fill, w: .Fill }) { mut v => file_rows(s, d, f, mut v) }
         }
@@ -231,6 +239,10 @@ priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
     let rev = std.hash.wyhash(std.bytes.of_str(seen).view_of(), std.hash.wyhash(std.bytes.of_str(s.projects[s.project].runs[s.review.run].changes).view_of(), f.first * 65536 + v.width().to_u64()))
     v.col_rev("all", themed(v, rev), ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
         let end = if f.end - f.first > FILE_ROWS { f.first + FILE_ROWS } else { f.end }
+        if end < f.end {
+            let note = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, AMBER)), pad: ui.Insets.xy(14.0, 8.0) })
+            para(mut v, "long", "Only the first $FILE_ROWS of ${f.end - f.first} lines are shown.", note)
+        }
         for n in f.first..end { diff_row(mut v, n, d.rows[n], s.review.marked.contains(n)) }
         if end < f.end {
             let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(14.0, 8.0) })

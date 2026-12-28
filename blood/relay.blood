@@ -3,8 +3,9 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 9
-const FRAME_LIMIT: u64 = 1048576
+const RELAY_VERSION: u64 = 10
+// Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
+const FRAME_LIMIT: u64 = 16777216
 
 @derive(std.Json) struct Exchange {
     version: u64 = RELAY_VERSION
@@ -164,7 +165,8 @@ fn rpc(mut child: std.sys.IoChild, msg: Exchange) -> Option<Update> needs { std.
     let frame = std.bytes.of_str("${std.json.encode(msg)}\n")
     if frame.len() > FRAME_LIMIT { return .None }
     child.write_all(frame.view_of()) ?? return .None
-    let until = std.sys.Clock.now() + 15000000000
+    // A large change can take a while on a slow line. SSH itself notices a dead one sooner.
+    let until = std.sys.Clock.now() + 60000000000
     let buf = std.bytes.Bytes.new()
     loop {
         let now = std.sys.Clock.now()
@@ -404,6 +406,6 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "9\nTicket node agent prompt session title asked review tree publish deeds model bases base titles\nDeed act number title text method labels remove tag at base people comments args\nReply status output session changes error limit wait\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
+        assert std.text.join(rows, "\n") == "10\nTicket node agent prompt session title asked review tree publish deeds model bases base titles\nDeed act number title text method labels remove tag at base people comments args\nReply status output session changes error limit wait\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
     }
 }

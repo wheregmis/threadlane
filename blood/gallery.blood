@@ -87,6 +87,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut rich, .Review(1, 1), mut cmds)
         on(mut rich, .Unmark, mut cmds)
         shot(mut rich, dir, "review-long", 1240.0, 760.0)
+        rich.projects[0].runs[1].changes = "${rich.projects[0].runs[1].changes}\n${LEFT_OUT}42 files changed, 31840 insertions(+), 902 deletions(-)"
+        shot(mut rich, dir, "review-cut", 860.0, 560.0)
         navigate(mut rich, 1)
         shot(mut rich, dir, "rich-chat", 1240.0, 760.0)
         for i in 0..PAGES.len() {
