@@ -9,12 +9,13 @@ const TODO_MOST: u64 = 40
 
 /// Take over the checklist in one event of an agent's stream. Each one holds the whole list.
 fn read_todo(line: str, agent: u64, mut list: Vec<Todo>) {
-    if !line.contains("todo") { return }
+    if !line.contains("todo") && !(agent == CODEX && line.contains("- [")) { return }
     let bytes = std.bytes.of_str(line)
     let row = std.json.Cursor.new(bytes.view_of())
     if agent == CODEX {
         let item = row.field("item") ?? return
         if value(item, "type") == "todo_list" { take_todo(item.field("items") ?? return, "text", mut list) }
+        if value(item, "type") == "agent_message" { written_todo(value(item, "text"), mut list) }
     } else if agent == CLAUDE && value(row, "type") == "assistant" {
         let message = row.field("message") ?? return
         let parts = message.field("content") ?? return
@@ -40,6 +41,18 @@ priv fn take_todo(move rows: std.json.Cursor, key: str, mut list: Vec<Todo>) {
         if text.is_empty() || how == "cancelled" || list.len() == TODO_MOST { continue }
         list.push(Todo { text, state: if how == "completed" || (x.bool_or("completed", false) ?? false) { TODO_DONE } else if how == "in_progress" { TODO_UNDERWAY } else { 0 } })
     }
+}
+
+/// Take over a checklist that an agent wrote in a message. Newer Codex models have no tool for one.
+/// shortcut: one with fewer lines than before is taken for a part of it, so steps that the agent drops stay.
+priv fn written_todo(text: str, mut list: Vec<Todo>) {
+    let found: Vec<Todo> = []
+    for line in std.text.lines(text) {
+        let row = line.trim()
+        let done = row.starts_with("- [x] ") || row.starts_with("- [X] ")
+        if (done || row.starts_with("- [ ] ")) && found.len() < TODO_MOST { found.push(Todo { text: headline(row[6..row.len()], 160), state: if done { TODO_DONE } else { 0 } }) }
+    }
+    if found.len() > 1 && found.len() >= list.len() { list = move found }
 }
 
 /// A checklist that a worker wrote.
@@ -152,4 +165,11 @@ test "each agent's checklist is read, and the newest one counts" {
         assert trail.is_empty() && todo_of(std.json.encode(list)).len() == 2
     }
     assert todo_of("nonsense").is_empty()
+    let list: Vec<Todo> = []
+    read_todo("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Next:\\n- [x] Read\\n- [ ] Write\"}}", CODEX, mut list)
+    assert list.len() == 2 && list[0].text == "Read" && list[0].state == TODO_DONE && list[1].state == 0
+    // One line of it is not the whole list, and other lists are not checklists.
+    written_todo("- [x] Write", mut list)
+    written_todo("- Read\n- Write\n- Test", mut list)
+    assert list.len() == 2 && list[1].state == 0
 }
