@@ -1,10 +1,10 @@
 namespace threadlane
 
 /// One system notification. Its identifier says what a click opens.
-struct Alert { id: str, title: str, body: str }
+@derive(std.Json) struct Alert { id: str, title: str, body: str }
 
 /// A question or news that was already announced, and when.
-struct Told { id: str, at: i64, again: bool = false }
+@derive(std.Json) struct Told { id: str, at: i64, again: bool = false }
 
 // How long a question waits before its one reminder.
 const REMIND: i64 = 600

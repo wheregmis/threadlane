@@ -187,6 +187,24 @@ looked at last. An export holds your prompts, results and rules, so keep it priv
 import only a file that you exported yourself. Routines in it start paused, machines are
 linked anew, and each project's folder has to be at the same place as before.
 
+## Open the board of another computer
+
+If you can sign in to your other computer with SSH, its board can show up here as a space:
+
+```sh
+threadlane space link desk my-mac         # my-mac is a host in ~/.ssh/config
+threadlane -s desk tasks                  # runs over there
+threadlane space delete desk              # removes only the link
+```
+
+Nothing has to be paired, and nothing new listens on the network. Tasks, agents and your
+answers stay on the other computer: a click here is done there. It needs the same version
+of Threadlane in `~/.local/bin/threadlane-blood`, and SSH has to know its host key and work
+without asking for a password. Without a connection you can still read the last copy, which
+is kept on this computer. Folders and files that you name are those of the other computer.
+Linking a second repository and signing in to a CLI open a dialog or a browser, so do those
+over there.
+
 ## Set up the agent CLIs
 
 **Settings** lists the agent CLIs on this computer with their version, whether you are

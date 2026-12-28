@@ -37,11 +37,23 @@ pub fn main() -> u8 {
         }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
         if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
-        let asked = flag(mut args, "-s")
+        if args.len() == 2 && args[0] == "--board" { return serve_board(args[1]) }
+        if args.len() == 3 && args[0] == "--mirror" { let _ = mirror(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, false); return 0u8 }
+        // Before a command only, because text after it is the person's own.
+        let asked = ""
+        let folder = ""
+        let at = 0u64
+        while at + 1 < args.len() && (args[at] == "-s" || args[at] == "-C") {
+            if args[at] == "-s" { asked = args[at + 1].clone() } else { folder = args[at + 1].clone() }
+            at += 2
+        }
+        args = args[at..args.len()].to_vec()
         let root = root_dir()
         if root.is_empty() { return 2u8 }
         let name = pick_space(root, asked, workspace()) ?? return problem("There is no space $asked. Make it with threadlane space new $asked.")
         // Without other spaces nothing changes, also not that the first start takes in an earlier board.
+        if !args.is_empty() && args[0] != "space" && far_of(space_home(root, name)) is .Some(f) { return far_command(f, args, folder) }
+        if !folder.is_empty() { set_env("THREADLANE_WORKSPACE", folder) }
         if name != MAIN || base_dir() != root { enter_space(root, name) }
         if !args.is_empty() { return command(args) }
         desktop()

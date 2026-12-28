@@ -7,7 +7,7 @@ namespace threadlane
 const MAIN: str = "Main"
 
 /// Another board on this computer, and how many things wait for the person there.
-struct Space { name: str, waiting: u64 = 0 }
+@derive(std.Json) struct Space { name: str, waiting: u64 = 0 }
 
 /// The folder that holds every space.
 fn root_dir() -> str needs { std.sys.Env } {
@@ -93,7 +93,8 @@ fn new_space(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
 /// Start the hub of a space that is not this process's own.
 fn start_hub(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let home = space_home(root, name)
-    if hub_running(home) { return true }
+    // The hub of a linked space is on the other computer.
+    if hub_running(home) || far_of(home) is .Some(_) { return true }
     let exe = std.sys.Process.self_path() ?? return false
     let cmd = std.sys.argv_command(["/usr/bin/env", "THREADLANE_SPACES=$root", "THREADLANE_BLOOD_HOME=$home", exe.clone(), "--hub"])
     std.sys.in_dir(mut cmd, home)
@@ -121,6 +122,7 @@ priv fn tar(args: Vec<str>) -> Reply needs { std.sys.Process } {
 /// Write a space to one file, for another computer. Returns what is wrong, or empty.
 fn export_space(root: str, name: str, file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let home = space_home(root, name)
+    if far_of(home) is .Some(f) { return "$name is on ${f.host}. Export it there." }
     if std.sys.Fs.exists(file) ?? true { return "$file is already there." }
     let ran = hub_running(home)
     if !stop_hub(home) { return "The hub of $name did not stop." }
@@ -180,14 +182,14 @@ fn delete_space(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, 
     if name == MAIN { return "The first space cannot be deleted. Delete its projects instead." }
     let home = space_home(root, name)
     if !stop_hub(home) { return "The hub of $name did not stop." }
-    if !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
+    if far_of(home) is .None && !(at_ease(home) ?? return "Cannot read the space $name.") { let _ = start_hub(root, name); return BUSY_SPACE }
     if (std.sys.Fs.read_text("$root/space") ?? "") == name { let _ = save_projects("$root/space", MAIN) }
     std.sys.Fs.remove_tree(home) ?? return "Cannot delete $home."
     ""
 }
 
 /// `threadlane space …`, which works on every space and so opens none.
-fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let n = args.len()
     let usage = "Run threadlane help to see how to use space."
     if n == 1 {
@@ -200,6 +202,10 @@ fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, 
     if args[1] == "new" && n == 3 {
         wrong = new_space(root, args[2])
         done = "Made ${args[2]}. Use threadlane -s ${args[2]} in a folder to work there."
+    } else if args[1] == "link" && (n == 4 || n == 5) {
+        let f = Far { host: args[3].clone(), space: if n == 5 { args[4].clone() } else { MAIN } }
+        wrong = link_space(root, args[2], f)
+        done = "Linked ${args[2]} to ${f.host}. Its board opens in the window, and threadlane -s ${args[2]} runs commands there."
     } else if args[1] == "import" && n < 5 {
         let file = if args[2].starts_with("/") { args[2].clone() } else { std.path.join(cwd, args[2]) }
         let name = if n == 4 { args[3].clone() } else { std.text.split(std.path.file_name(file) ?? "", ".")[0].clone() }
@@ -212,9 +218,10 @@ fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, 
             let file = if args[3].starts_with("/") { args[3].clone() } else { std.path.join(cwd, args[3]) }
             wrong = export_space(root, name, file)
             done = "Wrote $file. It holds what you asked, what agents answered and your rules, so keep it private. The space is still here too."
-        } else if args[1] == "delete" && n == 4 && args[3] == "--forever" {
+        } else if args[1] == "delete" && (n == 4 && args[3] == "--forever" || n == 3 && far_of(space_home(root, name)) is .Some(_)) {
+            let f = far_of(space_home(root, name))
             wrong = delete_space(root, name)
-            done = "Deleted $name. Your folders and their branches are untouched."
+            done = if f is .Some(x) { "Removed the link. The board stays on ${x.host}." } else { "Deleted $name. Your folders and their branches are untouched." }
         } else if args[1] == "delete" && n == 3 { return problem("This deletes the tasks, results and notes of $name, and cannot be undone. Add --forever to do it.") }
         else { return problem(usage) }
     }
