@@ -1,0 +1,105 @@
+namespace threadlane
+
+// The question of a run whose agent stopped to ask the person. Every other question is a plan or a folder.
+const ASK_REQUEST: str = "ask"
+
+const ASK_FORM: str = "If you cannot go on without a decision from the person, stop there and end your reply with one block in exactly this form. Their answer continues this session:
+```threadlane
+{\"ask\":\"One short question\",\"options\":[\"First choice\",\"Second choice\"]}
+```"
+
+const SUGGEST_FORM: str = "If you find separate work that is worth doing, do not start it. Suggest it by ending your reply with one block in exactly this form:
+```threadlane
+{\"tasks\":[{\"title\":\"Short imperative title\",\"goal\":\"What to do, where, and what done looks like\"}]}
+```
+Most replies need no block."
+
+/// What an agent is told after its first message, so it can ask or suggest. A chat needs no form to ask.
+fn manners(chat: bool) -> str { if chat { "\n\n---\n$SUGGEST_FORM" } else { "\n\n---\n$ASK_FORM\n\n$SUGGEST_FORM" } }
+
+fn ask_text(plan: Plan) -> str {
+    let rows: Vec<str> = [plan.ask.trim()]
+    for o in plan.options { rows.push("- $o") }
+    std.text.join(rows, "\n")
+}
+
+/// Store what a task's or a chat's agent answered. A question holds the task. Suggested tasks do not.
+fn settle_turn(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if reply.status == "Done" && !r.publish {
+        let a = read_plan(reply.output, team)
+        if !a.problem.is_empty() { reply.output = "${reply.output}\n\nThe agent suggested tasks, but they could not be used. ${a.problem}" }
+        else if hold(mut db, team, r, dir, reply, a, "Done")? { return }
+    }
+    settle(mut db, r, dir, reply)?
+}
+
+/// Keep a run open for the person when its answer has a question or tasks.
+fn hold(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, reply: Reply, a: Answer, status: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
+    let asks = !a.plan.ask.trim().is_empty()
+    // Without a session there is nothing an answer could continue.
+    if (asks && session.is_empty()) || (!asks && a.plan.tasks.is_empty()) { return false }
+    let question = if asks { ask_text(a.plan) } else { plan_question(a.plan, r, team) }
+    let text = if asks { "${a.message}\n\n$question".trim() } else { a.message.clone() }
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, plan = ?, request = ?, question = ?, job = '', rev = $RUN_REV WHERE id = ? AND live = 1",
+        [txt(if asks { "Waiting on you" } else { status.clone() }), txt(text), txt(session), txt(reply.changes), txt(std.json.encode(a.plan)), txt(if asks { ASK_REQUEST } else { PLAN_REQUEST }), txt(question), num(r.id)])?
+    discard(dir)
+    true
+}
+
+/// Send the person's answer to the agent that asked. It continues without another approval, in the same session and worktree.
+fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if text.trim().is_empty() { return false }
+    db.transaction_immediate { mut tx =>
+        let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered) SELECT id, request, question, ?, 1 FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(text.trim()), num(r.id)])?
+        if run_sql(mut tx, "UPDATE runs SET status = 'Done', plan = '', request = '', question = '', live = 0, rev = $RUN_REV WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(r.id)])? == 0 { return false }
+        let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), prompt: text.trim(), tree: r.tree.clone(), approved: true }
+        enqueue(mut tx, task, next)? != 0
+    }?
+}
+
+/// The choices an open question offers.
+fn choices(r: Run) -> Vec<str> {
+    if r.request != ASK_REQUEST { return [] }
+    let plan = std.json.decode<Plan>(r.plan) ?? return []
+    plan.options.clone()
+}
+
+test "an agent's question waits for words, and its suggestions build on its work" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects("/pool/worker-mac", std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Add export", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "Add export", tree: "*" })?
+        let s = State { projects: [], home: "/board" }
+        hub_step(mut db, mut s)?
+        let .Some(t) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert t.title == "Add export" && t.prompt.starts_with("Add export\n") && t.prompt.contains("\"ask\"")
+        let asked = Reply { status: "Done", output: "Half done.\n```threadlane\n{\"ask\":\"Which format?\",\"options\":[\"CSV\",\"JSON\"]}\n```", session: "s-1", changes: "a.txt" }
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(asked))
+        hub_step(mut db, mut s)?
+        let r = s.projects[0].runs[0].clone()
+        assert r.status == "Waiting on you" && r.changes == "a.txt" && choices(r).len() == 2 && s.live[0].question.starts_with("Which format?")
+        // Yes and no do not answer it. Words do, once.
+        assert !answer(mut db, r.id, ASK_REQUEST, true)?
+        assert reply_to(mut db, task, r, "CSV")? && !reply_to(mut db, task, r, "JSON")?
+        hub_step(mut db, mut s)?
+        let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
+        assert next.prompt == "CSV" && next.session == "s-1" && next.tree == t.tree && s.projects[0].runs[0].status == "Done"
+        // Suggested tasks leave this one done, and start from its changes if approved.
+        let more = Reply { status: "Done", output: "Done.\n```threadlane\n{\"tasks\":[{\"title\":\"Document export\"}]}\n```", session: "s-1", changes: "a.txt" }
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(more))
+        hub_step(mut db, mut s)?
+        assert state(s.projects[0], 0) == "Done" && finished(s.projects[0], 0) && s.live[0].request == PLAN_REQUEST
+        assert answer(mut db, s.projects[0].runs[1].id, PLAN_REQUEST, true)?
+        hub_step(mut db, mut s)?
+        let p = s.projects[0].clone()
+        assert p.tasks[1] == "Document export" && p.after[1] == [task] && p.goals[1] == 0 && p.runs[1].status == "Done" && p.runs[1].changes == "a.txt"
+    }
+}

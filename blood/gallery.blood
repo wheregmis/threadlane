@@ -87,6 +87,17 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
         shot(g, dir, "plan", 1240.0, 760.0)
+        let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"] }
+        let at = g.live[2].index
+        let kept = (g.live[2].clone(), g.projects[g.live[2].project].runs[at].clone())
+        let (was, before) = kept
+        g.live[2].request = ASK_REQUEST
+        g.live[2].question = ask_text(asked)
+        g.projects[was.project].runs[at].request = ASK_REQUEST
+        g.projects[was.project].runs[at].plan = std.json.encode(asked)
+        shot(g, dir, "ask", 860.0, 560.0)
+        g.projects[was.project].runs[at] = before.clone()
+        g.live[2] = was.clone()
         g.projects[0].id = 1
         g.catalog = [[Model { id: "gpt-6.3-astra", efforts: ["low", "medium", "high"] }, Model { id: "gpt-6-luna", efforts: ["low"] }]]
         on(mut g, .Task(2), mut cmds)

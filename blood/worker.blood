@@ -5,6 +5,8 @@ namespace threadlane
     agent: u64
     prompt: str
     session: str = ""
+    // The task in one line, for its commits. A prompt can be only an answer, such as "CSV".
+    @std.Json(omit_empty) title: str = ""
     review: bool = false
     @std.Json(omit_empty) tree: str = ""
     publish: bool = false
@@ -187,7 +189,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
         reply.status = "Session changed"
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
-    if !root.is_empty() { checkpoint(mut reply, cwd, root, t.prompt) }
+    if !root.is_empty() { checkpoint(mut reply, cwd, root, if t.title.is_empty() { t.prompt } else { t.title }) }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }

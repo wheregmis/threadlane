@@ -162,7 +162,7 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         assert r.role == "Reviewer" && r.agent == "Claude" && r.model == "opus" && cast(team, "Bob", "").is_none()
         assert (cast(team, "codex", "gpt-6") ?? r).role.is_empty()
         // A lead can name the member, and only a known one.
-        let a = read_plan("x\n```json\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```", team)
+        let a = read_plan("x\n```threadlane\n{\"tasks\":[{\"title\":\"Check\",\"agent\":\"Reviewer\"}]}\n```", team)
         assert a.problem.is_empty() && plan_question(a.plan, Run { task: 0, agent: "Codex", status: "", node: "mac" }, team).contains("1. Check (Reviewer (Claude), opus)")
         let task = add_task(mut db, 1, "Check export", TASK, [])?
         r.node = "mac"
@@ -172,12 +172,12 @@ test "a member brings its CLI, model and role, and a backup takes over at a limi
         let s = State { projects: [], home: "/board" }
         hub_step(mut db, mut s)?
         let .Some(first) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert first.agent == 1 && first.model == "opus" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export"
+        assert first.agent == 1 && first.model == "opus" && first.prompt == "Your role is Reviewer. Check it.\n\n---\n\nCheck export${manners(false)}"
         assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: "Failed (exit 1)", output: "Limit", session: "c-1", limit: true, wait: 600 }))
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?
         // The backup starts at once, in a session of its own.
         let .Some(second) = read_ticket(s.live[0].dir) else { assert false; return }
-        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export")
+        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty() && second.prompt.starts_with("Your role is Reviewer. Check it.\n\n---\n\n$TAKE_OVER") == !second.tree.is_empty() && second.prompt.ends_with("Check export${manners(false)}")
     }
 }

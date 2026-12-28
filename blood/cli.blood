@@ -8,7 +8,7 @@ const HELP: str = "Threadlane
   threadlane tasks                           List this folder's tasks
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
   threadlane show T-1                        Show a task's runs, results and changes
-  threadlane reply T-1 MESSAGE               Send a follow-up to the task's last session
+  threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
   threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
@@ -344,13 +344,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
                 }
                 if !now.request.is_empty() && now.request != asked {
                     asked = now.request.clone()
-                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane approve T-${p.ids[k]}")
+                    std.sys.Stdio.eprintln("${now.question}\nAnswer with: threadlane ${if now.request == ASK_REQUEST { "reply T-${p.ids[k]} TEXT" } else { "approve T-${p.ids[k]}" }}")
                 }
                 std.sys.Clock.sleep(std.time.millis(500))
                 let _ = sync(mut db, mut s)?
             }
         }
         if verb == "approve" || verb == "decline" {
+            if r.request == ASK_REQUEST { return problem("T-${p.ids[k]} asks for an answer in words: threadlane reply T-${p.ids[k]} TEXT") }
             if !answer(mut db, r.id, r.request, verb == "approve")? { return problem("T-${p.ids[k]} has no open question.") }
             let _ = ensure_hub(s.home)
             say(if verb == "approve" { "Approved." } else { "Declined." })
@@ -366,7 +367,12 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if verb == "reply" {
             s.follow = args[2].clone()
             if !model.is_empty() { s.projects[at.project].runs[x].model = model.clone() }
+            let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
             resume_run(mut db, mut s, x)?
+            if asked && s.follow.is_empty() {
+                say("Answered. T-${p.ids[k]} continues.")
+                return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
+            }
         } else { publish_run(mut db, mut s, x)? }
     }
     if !s.notice.is_empty() { return problem(s.notice) }

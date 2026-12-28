@@ -129,7 +129,8 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run) -> u64 needs { std.sys.F
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
 fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if request.is_empty() { return false }
+    // An agent's question needs words, see reply_to.
+    if request.is_empty() || request == ASK_REQUEST { return false }
     db.transaction_immediate { mut tx =>
         let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer) SELECT id, request, question, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
             [txt(if ok { "allow" } else { "deny" }), num(run), txt(request)])?
@@ -148,7 +149,7 @@ fn stop_run(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fai
 }
 
 fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "UPDATE runs SET status = 'Cancelled', waiting = '', request = '', question = '', plan = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
+    run_sql(mut db, "UPDATE runs SET status = CASE status WHEN 'Done' THEN 'Done' ELSE 'Cancelled' END, waiting = '', request = '', question = '', plan = '', live = 0, rev = $RUN_REV WHERE id = ? AND live = 1 AND job = ''", [num(run)])? == 1
 }
 
 /// Register the machines named by the environment, so a hub that is already running learns of them.

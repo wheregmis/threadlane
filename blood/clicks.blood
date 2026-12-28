@@ -119,26 +119,38 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost
     assert write(mut h, mut db, mut scene, mut sh, "Ask Claude for a change…", "Also test it") && tap(mut h, mut db, mut scene, mut sh, "Resume")
     assert h.s.projects[0].runs[1].session == "s-1" && h.s.projects[0].runs[1].model == "opus#max"
     // The Inbox shows what the hub asked. Both answers reach the run.
-    run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', request = 'ask', question = 'Start Claude?\nAlso test it', rev = $RUN_REV WHERE id = ?", [num(2)])?
+    run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', request = '/ask', question = 'Start Claude?\nAlso test it', rev = $RUN_REV WHERE id = ?", [num(2)])?
     let _ = sync(mut db, mut h.s)?
     assert tap(mut h, mut db, mut scene, mut sh, "Inbox") && tap(mut h, mut db, mut scene, mut sh, "Approve once")
     assert num_at(db.query("SELECT count(*) FROM decisions")?, 0, 0) == 1
+    // An agent's question takes a choice, or typed words.
+    for (n, words) in [(2u64, false), (3, true)] {
+        run_sql(mut db, "UPDATE runs SET status = 'Waiting on you', job = '', session = 's-1', request = 'ask', question = 'Which format?', plan = ?, rev = $RUN_REV WHERE id = ?", [txt(std.json.encode(Plan { ask: "Which format?", options: ["CSV", "JSON"] })), num(n)])?
+        let _ = sync(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Inbox")
+        if words {
+            assert tap(mut h, mut db, mut scene, mut sh, "Write an answer") && h.s.task == .Some(0)
+            assert write(mut h, mut db, mut scene, mut sh, "Answer Claude…", "Both") && tap(mut h, mut db, mut scene, mut sh, "Answer")
+        } else { assert tap(mut h, mut db, mut scene, mut sh, "JSON") }
+        let now = h.s.projects[0].runs[n]
+        assert now.prompt == (if words { "Both" } else { "JSON" }) && now.approved && !h.s.projects[0].runs[n - 1].live
+    }
     // A goal goes to a lead.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Ship export") && tap(mut h, mut db, mut scene, mut sh, "Plan with Claude (opus#max)")
-    assert h.s.projects[0].leads.len() == 1 && h.s.projects[0].runs[2].model == "opus#max"
+    assert h.s.projects[0].leads.len() == 1 && h.s.projects[0].runs[4].model == "opus#max"
     assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && h.s.task is .None
     // Chat.
     assert tap(mut h, mut db, mut scene, mut sh, "Chat") && tap(mut h, mut db, mut scene, mut sh, "Codex")
     assert write(mut h, mut db, mut scene, mut sh, "Message Codex about this project…", "Explain this") && tap(mut h, mut db, mut scene, mut sh, "Send")
-    assert h.s.projects[0].runs[3].agent == "Codex" && h.s.projects[0].draft.is_empty()
+    assert h.s.projects[0].runs[5].agent == "Codex" && h.s.projects[0].draft.is_empty()
     // A routine: add, run, pause, resume, remove.
     assert tap(mut h, mut db, mut scene, mut sh, "Routines")
     assert write(mut h, mut db, mut scene, mut sh, "What should Codex check or prepare each time?", "List failing tests") && tap(mut h, mut db, mut scene, mut sh, "Add")
     assert h.s.routines.len() == 1 && h.s.notice.is_empty()
     assert tap(mut h, mut db, mut scene, mut sh, "Pause") && h.s.routines[0].paused
     assert tap(mut h, mut db, mut scene, mut sh, "Resume") && !h.s.routines[0].paused
-    assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.projects[0].runs.len() == 5
+    assert tap(mut h, mut db, mut scene, mut sh, "Run now") && h.s.projects[0].runs.len() == 7
     assert tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.routines.is_empty()
     // The team: fill it, change a member, give it a task, then remove it.
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Add Engineer, Reviewer and Architect") && h.s.team.len() == 3

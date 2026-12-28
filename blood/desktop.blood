@@ -35,6 +35,10 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
         s.notice = "Enter a follow-up before resuming."
         return
     }
+    if r.request == ASK_REQUEST {
+        if reply_to(mut db, s.projects[i].ids[r.task], r, s.follow)? { s.follow = "" }
+        return
+    }
     let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "Queued", node: r.node.clone(), session: r.session.clone(), prompt: s.follow.trim(), tree: r.tree.clone() }
     if queue(mut db, mut s, i, r.task, run)? { s.follow = "" }
 }
@@ -64,7 +68,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
         let r = p.runs[p.runs.len() - 1 - n]
         if r.node != run.node || r.agent != run.agent || r.role != run.role || !p.turns.contains(r.task) { continue }
         if r.live {
-            s.notice = "Wait for ${chosen(s)} to answer first."
+            s.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
             return
         }
         if r.session.is_empty() { continue }
@@ -142,6 +146,12 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
         .Answer(p, j, path, ok) => {
             if p < s.projects.len() && j < s.projects[p].runs.len() {
                 let _ = answer(mut db, s.projects[p].runs[j].id, path, ok)?
+            }
+        }
+        .Reply(p, j, text) => {
+            if p < s.projects.len() && j < s.projects[p].runs.len() {
+                let r = s.projects[p].runs[j]
+                let _ = reply_to(mut db, s.projects[p].ids[r.task], r, text)?
             }
         }
         .Submit => {

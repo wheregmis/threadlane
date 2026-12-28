@@ -96,6 +96,17 @@ threadlane team add Reviewer claude "Look for bugs. Change nothing." --model opu
 threadlane run T-1 reviewer
 ```
 
+## Questions and suggestions from agents
+
+An agent that needs a decision stops and asks. Inbox shows its question with the
+choices it offers, or choose **Write an answer** to use your own words. In the terminal,
+use `threadlane reply T-1 "CSV"`. The agent continues in the same session and worktree,
+without another approval. While it waits, it does not hold a machine.
+
+An agent can also suggest separate tasks at the end of a run or a chat. Its own task
+is done, and Inbox asks once whether to start the suggestions. Tasks suggested by a
+task start from its changes.
+
 ## Give a goal to a lead
 
 In **New task**, describe what you want and choose **Plan with** your agent, or

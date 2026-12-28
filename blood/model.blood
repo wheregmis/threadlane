@@ -1,6 +1,6 @@
 namespace threadlane
 
-enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters }
+enum Msg { Scan, Auto, Target(u64), Resume(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Refresh, Run, Tick, Agent(u64), Task(u64), Go(u64), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), OpenFolder, List, After(u64), Plan, Stop(u64), RoutineText(str), RoutineWhen(str), AddRoutine, Wake(u64), Pause(u64), Drop(u64), ModelMenu, ModelText(str), ModelPick(str), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64) }
 @derive(std.Json) struct Project {
     draft: str = ""
     task_draft: str = ""
@@ -73,12 +73,25 @@ fn navigate(mut s: State, page: u64) {
     s.choosing = false
 }
 
+fn select_project(mut s: State, index: u64) {
+    s.project = index
+    s.target = 0
+    s.workspace = s.projects[index].directory.clone()
+    navigate(mut s, 2)
+}
+
 fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     let i = s.project
     match move msg {
         .Target(n) => s.target = n
         .Follow(value) => s.follow = move value
-        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters => {}
+        .Scan | .Auto | .Run | .Tick | .Answer(_, _, _, _) | .Resume(_) | .Publish(_) | .Refresh | .Submit | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _, _) => {}
+        .Open(at, k) => {
+            if at >= s.projects.len() || k >= s.projects[at].tasks.len() { return }
+            select_project(mut s, at)
+            s.task = .Some(k)
+            s.selected = s.projects[i].tasks[k].clone()
+        }
         .RoutineText(value) => { s.notice = ""; s.routine_text = move value }
         .RoutineWhen(value) => { s.notice = ""; s.routine_when = move value }
         .Agent(a) => {
@@ -112,12 +125,7 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.selected = s.projects[i].tasks[k].clone()
         }
         .Go(page) => navigate(mut s, page)
-        .Pick(index) => {
-            s.project = index
-            s.target = 0
-            s.workspace = s.projects[index].directory.clone()
-            navigate(mut s, 2)
-        }
+        .Pick(index) => select_project(mut s, index)
         .List => s.list = !s.list
         .AddFolder => {
             navigate(mut s, 2)
