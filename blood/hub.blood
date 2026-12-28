@@ -49,6 +49,8 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) delegated: str = ""
     // The project's lead has heard of its question or its end.
     told: bool = false
+    // It has heard that the run does not get on, and not yet how it ended.
+    slow: bool = false
     // Empty for the CLI's own default.
     @std.Json(omit_empty) model: str = ""
     // Set after a failure that passes: when to start again, and how often that happened.
@@ -362,6 +364,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
+        note_limit(mut db, r, reply)?
         if r.delegated.is_empty() && postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
@@ -451,6 +454,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
         if r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
+        if seat(mut db, s, job.project, job.index)? { let _ = sync(mut db, mut s)? }
         dispatch(mut db, s, job.project, job.index)?
         let _ = sync(mut db, mut s)?
     }

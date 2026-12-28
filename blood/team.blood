@@ -243,7 +243,7 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
     setting(mut v, "limit", "Approval", MEMBER_LIMIT_WORDS[m.mode]) { mut v => tray(mut v) { mut v =>
         for n in 0..MODES.len() { pill(mut v, MEMBER_LIMITS[n], m.mode == n, .MemberMode(n)) }
     } }
-    setting(mut v, "backup", "At a usage limit", if m.backup.is_empty() { "New runs wait until the limit resets." } else { "${m.backup} takes over new runs, with its own default model." }) { mut v => tray(mut v) { mut v =>
+    setting(mut v, "backup", "At a usage limit", if m.backup.is_empty() { "New runs and Chat wait until the limit resets." } else { "${m.backup} takes over new runs and Chat, with its own default model." }) { mut v => tray(mut v) { mut v =>
         pill(mut v, "Wait", m.backup.is_empty(), .MemberBackup(""))
         for i in 0..AGENTS.len() { if i != s.view.agent { pill(mut v, "Use ${AGENTS[i]}", m.backup == AGENTS[i], .MemberBackup(AGENTS[i])) } }
     } }

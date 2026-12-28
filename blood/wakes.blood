@@ -10,6 +10,8 @@ const NEWS: str = "News from your tasks: "
 const FIX_LIMIT: u64 = 2
 // The value of tasks.reported after Stop all. The lead does not start such a task again by itself.
 const STAYS_STOPPED: u64 = 2
+// How long a task may wait to start, or run without a sign of life, before the lead looks into it.
+const STUCK: u64 = 2700
 const ASKS: str = "Its agent stopped to ask:"
 const LEAD_SAYS: str = "The project's lead writes: "
 
@@ -79,8 +81,23 @@ fn mark_told(mut db: bsqlite.Database, runs: Vec<u64>) needs { std.sys.Fs } fail
     for id in runs { let _ = run_sql(mut db, "UPDATE runs SET told = 1 WHERE id = ?", [num(id)])? }
 }
 
+/// Why a task of the lead does not get on, or empty. No model looks at this. What waits in a queue, for another task or
+/// for the person is not stuck.
+fn stuck_words(p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now().to_u64()
+    if r.stop || r.since == 0 || r.since + STUCK > now || !r.request.is_empty() || r.due > now { return "" }
+    if r.job.is_empty() {
+        if r.waiting.is_empty() || !unmet(p, r.task).is_empty() || r.waiting.ends_with(" is busy") || r.waiting.contains(" already has ") { return "" }
+        return "It has not started for ${time_words((now - r.since).to_i64())}: ${r.waiting} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
+    }
+    let sign = (stamp("${r.job}/progress") / 1000000000).to_u64()
+    let quiet = now - if sign > r.since && sign <= now { sign } else { r.since }
+    if quiet < STUCK { return "" }
+    "Its agent, ${run_name(r)}, has shown nothing new for ${time_words(quiet.to_i64())}. You cannot write to it while it runs. Tell the person, and say whether you would wait or stop it. The last it showed:\n${short_label(r.output, 1500)}"
+}
+
 /// Wake a lead for what cannot wait until all its tasks have ended. What came while it was busy goes in together.
-fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     for p in s.projects {
         for g in 0..p.tasks.len() {
             if p.tasks[g].kind != CHAT || p.runs.any(|r| r.task == g && r.live && !waits_only(r)) { continue }
@@ -89,6 +106,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bs
             if !may_follow(s, p, lead) { continue }
             let (heads, parts, told): (Vec<str>, Vec<str>, Vec<u64>) = ([], [], [])
             let left = FIX_LIMIT
+            let slow: Vec<u64> = []
             for k in 0..p.tasks.len() {
                 if p.tasks[k].goal != p.tasks[g].id || away(p, k) > 0 || !followed(p, k) { continue }
                 let .Some(n) = last_work(p, k) else { continue }
@@ -98,6 +116,13 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bs
                 let before = told.len()
                 if r.live {
                     if r.request == ASK_REQUEST && !r.told { heads.push("$name asks something"); parts.push("$title\n$ASKS\n${short_label(r.output, 4000)}"); told.push(r.id) }
+                    let words = if r.told || r.slow { "" } else { stuck_words(p, r) }
+                    if !words.is_empty() {
+                        heads.push("$name does not get on")
+                        parts.push("$title\n$words")
+                        slow.push(r.id)
+                        if fixes_left(p, k) < left { left = fixes_left(p, k) }
+                    }
                     continue
                 }
                 if !r.told && column(r.status) == 2 && !one_of([CANCELLED, STOPPED, DECLINED], r.status) {
@@ -112,14 +137,18 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails { bs
                 }
                 if told.len() > before && fixes_left(p, k) < left { left = fixes_left(p, k) }
             }
-            if told.is_empty() || !may_go_on(mut db, p.tasks[g].id)? { continue }
+            if (told.is_empty() && slow.is_empty()) || !may_go_on(mut db, p.tasks[g].id)? { continue }
             // A timer of its own gives way, and the lead can set it again.
             let timer = ""
             for r in p.runs { if r.task == g && waits_only(r) { timer = "\n\nYou were waiting to go on later. That wait is over now, so ask for it again if you still need it. You wanted to: ${short_label(r.prompt, 1000)}" } }
             let prompt = "$NEWS${std.text.join(heads, ", ")}.\n\n${std.text.join(parts, "\n\n")}$timer\n\n${leeway(left)}"
             db.transaction_immediate { mut tx =>
                 if !timer.is_empty() { clear_wait(mut tx, p.tasks[g].id, "Not needed. Its tasks had news first.")? }
-                if enqueue(mut tx, p.tasks[g].id, Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), role: lead.role.clone(), status: "", node: lead.node.clone(), session: lead.session.clone(), prompt, approved: true, auto: true })? != 0 { mark_told(mut tx, told)? }
+                if enqueue(mut tx, p.tasks[g].id, Run { task: 0, agent: lead.agent.clone(), model: lead.model.clone(), role: lead.role.clone(), status: "", node: lead.node.clone(), session: lead.session.clone(), prompt, approved: true, auto: true })? != 0 {
+                    mark_told(mut tx, told)?
+                    // How it ends is still news.
+                    for id in slow { let _ = run_sql(mut tx, "UPDATE runs SET told = 2 WHERE id = ?", [num(id)])? }
+                }
             }?
         }
     }
@@ -198,6 +227,8 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
                 let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto) SELECT id, request, question, ?, 1, ?, 1 FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
                 asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
             }
+            // One that cannot start gives way to one that can.
+            if last_work(p, next[n].task) is .Some(j) && p.runs[j].slow { let _ = run_sql(mut tx, "UPDATE runs SET status = '$CANCELLED', output = 'It could not start, so the lead tried another way.', waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(p.runs[j].id)])? }
             if enqueue(mut tx, c.task, next[n])? == 0 { said.push("$name is busy, so nothing was sent to it."); continue }
             let _ = run_sql(mut tx, "UPDATE tasks SET reported = 0 WHERE id = ? AND goal = ?", [num(c.task), num(goal)])?
             if !asked { fixed.push(c.task) }
@@ -380,5 +411,50 @@ test "news ends a timer, a waiting message does not lift the limits, and stopped
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs.len() == count
         assert says_ready("**Ready**\nFine") && says_ready("Ready.") && !says_ready("Ready: no") && !says_ready("Not ready")
+    }
+}
+
+test "a task that cannot start or shows nothing wakes the lead once, and can go to someone else" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Codex", mode: 3 })?.is_empty()
+        let talk = add_task(mut db, 1, "Add export", CHAT, [])?
+        let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", prompt: "Add export" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        settle_turn(mut db, s, s.projects[0].runs[0].clone(), "/none", Reply { status: DONE, output: "```threadlane\n{\"tasks\":[{\"title\":\"Build\"},{\"title\":\"Test\",\"after\":[1]}]}\n```", session: "s" })?
+        let build = 0u64
+        let _ = sync(mut db, mut s)?
+        build = s.projects[0].tasks[1].id
+        let _ = run_sql(mut db, "UPDATE runs SET waiting = 'Codex is not available on Local' WHERE task = ?", [num(build)])?
+        let _ = sync(mut db, mut s)?
+        // A short wait is normal, and so is waiting for another task.
+        std.sys.Clock.sleep(std.time.seconds(100))
+        for n in 1..3u64 { s.projects[0].runs[n].since = unix_now().to_u64() }
+        assert stuck_words(s.projects[0], s.projects[0].runs[1]).is_empty()
+        let r = s.projects[0].runs[1].clone()
+        r.since = 1
+        std.sys.Clock.sleep(std.time.seconds(STUCK.to_i64() + 1))
+        assert stuck_words(s.projects[0], s.projects[0].runs[1]).contains("not available on Local") && stuck_words(s.projects[0], s.projects[0].runs[2]).is_empty()
+        for why in ["mac is busy", "Engineer already has 1 run"] { r.waiting = why.clone(); assert stuck_words(s.projects[0], r).is_empty() }
+        // One that runs counts from the last thing it showed.
+        r.job = "/none"
+        assert stuck_words(s.projects[0], r).contains("has shown nothing new")
+        follow_up(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let turn = lead_turn(s)
+        assert turn.live && turn.prompt.contains("T-$build does not get on") && s.projects[0].runs[1].slow && !s.projects[0].runs[1].told
+        settle_turn(mut db, s, turn, "/none", Reply { status: DONE, output: "```threadlane\n{\"board\":[{\"act\":\"run\",\"task\":$build,\"agent\":\"Codex\"}]}\n```", session: "s" })?
+        let _ = sync(mut db, mut s)?
+        assert lead_turn(s).output.contains("Started T-$build again") && s.projects[0].runs[1].status == CANCELLED
+        let count = s.projects[0].runs.len()
+        assert s.projects[0].runs[count - 1].live && s.projects[0].runs[count - 1].delegated == "work"
+        s.projects[0].runs[count - 1].since = unix_now().to_u64()
+        follow_up(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == count
     }
 }

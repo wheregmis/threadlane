@@ -62,6 +62,10 @@ fn make_lead(mut db: bsqlite.Database, s: State, installed: Vec<str>, clis: Vec<
         let m = new_member()
         m.name = LEAD
         m.about = LEAD_ABOUT
+        // Another CLI that works keeps the conversation going at a usage limit.
+        let rest: Vec<str> = []
+        for a in 0..AGENTS.len() { if a != ANTIGRAVITY && AGENTS[a] != agent && installed.contains(AGENTS[a]) && !(a < clis.len() && clis[a].signed == "no") { rest.push(AGENTS[a].clone()) } }
+        m.backup = lead_cli(rest, clis)
         m.agent = move agent
         let _ = save_member(mut db, s.team, m)?
     }
@@ -202,11 +206,20 @@ test "a space gets one lead on a CLI that works, and never again" {
         make_lead(mut db, s, ["Claude"], [])?
         s.team = load_team(mut db)?
         assert s.team.len() == 1 && s.team[0].name == LEAD && s.team[0].agent == "Claude" && s.team[0].mode == 3 && load_options(mut db, mut s)?
+        assert s.team[0].backup.is_empty()
         // Removed for good.
         assert drop_member(mut db, LEAD)?
         s.team = []
         make_lead(mut db, s, ["Claude"], [])?
         assert load_team(mut db)?.is_empty()
+        set_option(mut db, LEAD_MADE, "")?
+        let _ = load_options(mut db, mut s)?
+        make_lead(mut db, s, ["Codex", "Claude", "Antigravity"], [Cli { signed: "no" }, Cli { signed: "yes" }])?
+        assert load_team(mut db)?[0].backup.is_empty() && drop_member(mut db, LEAD)?
+        set_option(mut db, LEAD_MADE, "")?
+        let _ = load_options(mut db, mut s)?
+        make_lead(mut db, s, ["Codex", "Claude"], [])?
+        assert load_team(mut db)?[0].agent == "Codex" && load_team(mut db)?[0].backup == "Claude"
     }
 }
 

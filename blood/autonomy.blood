@@ -28,7 +28,8 @@ fn can_delegate(s: State, p: Project, r: Run) -> bool {
     if r.delegated == "review" && !auto_enabled(s, p.id, "reviews") { return false }
     if r.delegated == "news" && !auto_enabled(s, p.id, "news") { return false }
     if advisory(r.delegated) && r.agent == "Antigravity" { return false }
-    if find_member(s.team, r.role) is .Some(m) && m.agent != r.agent { return false }
+    // In Chat the backup may have the conversation for now.
+    if find_member(s.team, r.role) is .Some(m) && m.agent != r.agent && (m.backup != r.agent || p.tasks[r.task].kind != CHAT) { return false }
     mode_for(s.team, p, r.role) == 3 && switched_off(p, r.agent, r.role).is_empty()
 }
 
