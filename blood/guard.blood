@@ -230,7 +230,7 @@ sh -c 'nohup sh -c \"echo y > threadlane.db; echo z > ../zshrc\" &'; true"
         // Agents may write to temporary folders, but not to the Git folder of a checkout that is in one.
         let repo = "${if mac { "/private/tmp" } else { "/tmp" }}/threadlane-guard-test-${std.sys.Process.pid()}"
         defer { let _ = execute(std.sys.argv_command(["/bin/rm", "-r", repo.clone()])) }
-        let made = execute(std.sys.argv_command(["/bin/sh", "-c", "git init -q '$repo' && cd '$repo' && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t && git worktree add -q '$root/copy'"]))
+        let made = execute(std.sys.argv_command(["/bin/sh", "-c", "git init -q '$repo' && cd '$repo' && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t && git -c core.hooksPath=/dev/null worktree add -q '$root/copy'"]))
         assert made.status == "Done"
         let hook = execute(guarded(std.sys.argv_command(["/bin/sh", "-c", "mkdir -p '$repo/.git/hooks'; echo z > '$repo/.git/hooks/pre-commit'; echo z > '$repo/file'; true"]), 1, "$root/pool/job", "$root/copy", "$root/copy"))
         // On Linux the agent has its own temporary folder, so nothing it writes there is left.

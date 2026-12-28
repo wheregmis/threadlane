@@ -216,6 +216,34 @@ priv fn digest(p: Project, id: u64) -> str {
     std.text.join(rows, "\n")
 }
 
+/// The tasks that a message names, such as `T-7`, for the agent that gets the message.
+fn mentioned(p: Project, own: u64, text: str) -> str {
+    let ids: Vec<u64> = []
+    for n in 0..text.len() {
+        if text.byte(n) != 84 || n + 2 >= text.len() || text.byte(n + 1) != 45 { continue }
+        if n > 0 && (word_byte(text.byte(n - 1)) || text.byte(n - 1) == 45) { continue }
+        let end = n + 2
+        while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+        if end < text.len() && word_byte(text.byte(end)) { continue }
+        let id = std.json.decode<u64>(text[n + 2..end]) ?? continue
+        // shortcut: only the first five, so that a long list of tasks does not fill the message.
+        if id != own && !ids.contains(id) && ids.len() < 5 && spot(p, id) is .Some(k) && away(p, k) != DELETED { ids.push(id) }
+    }
+    if ids.is_empty() { return "" }
+    let rows: Vec<str> = ["The message above names these tasks. This is how they stand now, for information only:"]
+    for id in ids { rows.push(digest(p, id)) }
+    "\n\n---\n${std.text.join(rows, "\n\n")}"
+}
+
+priv fn word_byte(b: u8) -> bool { b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b >= 128 }
+
+test "a task named in a message brings its text and result" {
+    let p = Project { directory: "/code", tasks: ["Add export", "Test it", "Old"], ids: [7, 8, 9], after: [[], [], []], gone: [0, 0, DELETED], runs: [Run { task: 0, agent: "Codex", status: "Done", output: "Wrote export.csv" }] }
+    let said = mentioned(p, 8, "Do it like T-7, T-7 and T-8, not T-9 or T-70")
+    assert said.contains("## T-7") && said.contains("Wrote export.csv") && !said.contains("## T-8") && !said.contains("T-9") && !said.contains("T-70")
+    for none in ["", "T-", "T-8", "ST-7", "T-7a", "threadlane-blood/T-7x"] { assert mentioned(p, 8, none).is_empty() }
+}
+
 fn named_project(s: State, name: str) -> Option<u64> {
     for i in 0..s.projects.len() { if project_name(s.projects[i]).lower() == name.trim().lower() { return .Some(i) } }
     .None

@@ -42,6 +42,15 @@ fn drawing(symbol: str) -> str {
         "archivebox" => "l 1.8 3 14.2 3 14.2 6 1.8 6 1.8 3|l 3 6 3 13.3 13 13.3 13 6|l 6.3 8.7 9.7 8.7"
         "sparkle" => "f 8 1.5 9.6 6.4 8 8 6.4 6.4|f 14.5 8 9.6 9.6 8 8 9.6 6.4|f 8 14.5 6.4 9.6 8 8 9.6 9.6|f 1.5 8 6.4 6.4 8 8 6.4 9.6"
         "bubble.left.and.bubble.right" => "l 1.5 2.5 10 2.5 10 8.5 5 8.5 3 10.5 3 8.5 1.5 8.5 1.5 2.5|l 12 5.5 14.5 5.5 14.5 11.5 13 11.5 13 13.5 11 11.5 7 11.5 7 10.5"
+        "house" => "l 2 8 8 2.5 14 8|l 3.8 7 3.8 13.5 12.2 13.5 12.2 7|l 6.8 13.5 6.8 9.8 9.2 9.8 9.2 13.5"
+        "gearshape" => "o 8 8 4.4|o 8 8 1.7|l 8 3.6 8 1.6|l 8 12.4 8 14.4|l 3.6 8 1.6 8|l 12.4 8 14.4 8|l 4.9 4.9 3.5 3.5|l 11.1 4.9 12.5 3.5|l 4.9 11.1 3.5 12.5|l 11.1 11.1 12.5 12.5"
+        "text.quote" => "l 2 3 2 13|l 5 4 14 4|l 5 8 14 8|l 5 12 11 12"
+        "bubble.left" => "l 2 3 14 3 14 11 7 11 4 13.8 4 11 2 11 2 3"
+        "checkmark.shield" => "l 8 1.8 13.5 3.8 13.5 8 11.5 11.8 8 14.2 4.5 11.8 2.5 8 2.5 3.8 8 1.8|l 5.3 8 7.3 10 10.8 5.8"
+        "chevron.down" => "l 3 5.5 8 10.5 13 5.5"
+        "chevron.up" => "l 3 10.5 8 5.5 13 10.5"
+        "doc.text" => "l 3 1.8 9.5 1.8 13 5.3 13 14.2 3 14.2 3 1.8|l 5.5 7.5 10.5 7.5|l 5.5 10.5 10.5 10.5"
+        "folder.badge.plus" => "l 8 13 2 13 2 3.5 6 3.5 7.5 5.2 14 5.2 14 8|l 12 9.5 12 14.5|l 9.5 12 14.5 12"
         _ => ""
     }
 }
@@ -51,6 +60,7 @@ priv fn at(n: Vec<f32>, i: u64) -> ui.canvas.Pt { ui.canvas.Pt { x: n[i], y: n[i
 /// A symbol drawn in a square of `side` points.
 fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32) {
     let steps = drawing(symbol)
+    let (ink, gap) = (rgb(v, color), rgb(v, BG))
     v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
         let k = side / 16.0
         let width = std.f32.max(1.1, side * 0.085)
@@ -58,12 +68,12 @@ fn draw_symbol(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: u32
             let words = step.split(" ")
             let n: Vec<f32> = []
             for i in 1..words.len() { n.push((std.num.parse_f64(words[i]) ?? 0.0).to_f32() * k) }
-            let st = ui.canvas.StrokeStyle { width, ink: rgb(if words[0] == "k" { BG } else { color }) }
+            let st = ui.canvas.StrokeStyle { width, ink: if words[0] == "k" { gap } else { ink } }
             match words[0] {
                 "o" => c.arc(at(n, 0), n[2], 0.0, 6.2832, st)
                 "d" => c.arc(at(n, 0), n[2] / 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: n[2], ..st })
                 "a" => c.arc(at(n, 0), n[2], n[3] / k * 0.0174533, n[4] / k * 0.0174533, st)
-                "f" => { for i in 1..n.len() / 2 - 1 { c.tri_solid(at(n, 0), at(n, i * 2), at(n, i * 2 + 2), rgb(color), 0u32) } }
+                "f" => { for i in 1..n.len() / 2 - 1 { c.tri_solid(at(n, 0), at(n, i * 2), at(n, i * 2 + 2), ink, 0u32) } }
                 _ => { for i in 0..n.len() / 2 - 1 { c.line(at(n, i * 2), at(n, i * 2 + 2), st) } }
             }
         }

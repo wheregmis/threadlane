@@ -1,6 +1,6 @@
 namespace threadlane
 
-const PAGES: [str; 9] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines", "Team", "Approvals", "Notes"]
+const PAGES: [str; 11] = ["Inbox", "Chat", "Tasks", "Run history", "Machines", "Routines", "Team", "Approvals", "Notes", "Home", "Settings"]
 const LANES: [str; 4] = ["To do", "Running", "Needs you", "Done"]
 
 pub fn main() -> u8 {
@@ -25,14 +25,16 @@ pub fn main() -> u8 {
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(rgb(BG)) })
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if s.light { PAPER } else { BG }, 1.0)) })
     v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
+        shortcuts(s, mut v)
         menu_shade(s, mut v)
+        palette(s, mut v)
         sidebar(s, mut v)
-        let edge = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+        let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         // Boards use the whole width. Pages that are read keep one line length.
-        let reading = s.adding || s.creating || s.page == 0 || s.page == 4 || s.page == 6
+        let reading = s.adding || s.creating || shared_page(s.page)
         v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 16.0, max_w: if reading { 836.0 } else { 0.0 }, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 20.0 } }) { mut v =>
                 header(s, mut v)
@@ -40,6 +42,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 if s.adding { folder_form(s, mut v) }
                 else if s.creating { task_form(s, mut v) }
                 else if s.page == 0 { inbox(s, mut v) }
+                else if s.page == SETTINGS { settings_page(s, mut v) }
+                else if s.page == 9 { home_page(s, mut v) }
                 else if s.page == 1 { transcript(s, mut v) }
                 else if s.page == 3 { history(s.projects[s.project], mut v) }
                 else if s.page == 4 { machines(s, mut v) }
@@ -55,7 +59,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 fn sidebar(s: State, mut v: ui.View<Msg>) {
-    let side = v.style(ui.Style { bg: .Some(rgb(SIDE)), pad: ui.Insets.all(10.0) })
+    let side = v.style(ui.Style { bg: .Some(rgb(v, SIDE)), pad: ui.Insets.all(10.0) })
     v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
         // The window buttons sit over this corner on a Mac.
         v.spacer("traffic", .Fixed(1.0), .Fixed(if std.os.macos() { 24.0 } else { 2.0 }))
@@ -65,14 +69,16 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.text("name", "Threadlane", name)
         }
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
+        nav(mut v, "Home", "house", "Home", 0, false, s.page == 9 && !s.adding && !s.creating, .Go(9))
         nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.page == 0 && !s.adding && !s.creating, .Go(0))
         nav(mut v, "Team", "person.2", "Team", 0, false, s.page == 6 && !s.adding && !s.creating, .Go(6))
+        nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.page == SETTINGS && !s.adding && !s.creating, .Go(SETTINGS))
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
         v.row("folders", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
             v.text("label", "Projects", quiet)
             push(mut v)
-            ui.kit.icon_button(mut v, "add", "Open folder", "plus", .Sm, .Ghost, .Dark, .AddFolder)
+            ui.kit.icon_button(mut v, "add", "Open folder", "plus", .Sm, .Ghost, theme(v), .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
             for i in 0..s.projects.len() {
@@ -82,7 +88,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                     if job.project != i { continue }
                     if job.request.is_empty() { running = true } else { count += 1 }
                 }
-                let here = s.project == i && (s.creating || (s.page != 0 && s.page != 4 && s.page != 6 && !s.adding))
+                let here = s.project == i && (s.creating || (!shared_page(s.page) && !s.adding))
                 nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
             }
         }
@@ -90,7 +96,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
         for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
         let here = s.page == 4 && !s.adding && !s.creating
         let foot = ui.Style {
-            bg: .Some(rgb(if here { PICKED } else { CARD })), hover_bg: .Some(rgb(HOVER)), border_w: 1.0, border: .Some(rgb(LINE))
+            bg: .Some(rgb(v, if here { PICKED } else { CARD })), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE))
             radius: 9.0, pad: ui.Insets.xy(10.0, 8.0)
         }
         press(mut v, "Machines", "Machines", 0u8, ui.Box { align: .Center, gap: 10.0 }, foot, .Go(4)) { mut v =>
@@ -108,10 +114,12 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 fn header(s: State, mut v: ui.View<Msg>) {
     let title = face(mut v, 22.0, ui.FACE_BOLD, INK)
     let quiet = muted(mut v)
-    if s.adding || s.creating || s.page == 0 || s.page == 4 || s.page == 6 {
+    if s.adding || s.creating || shared_page(s.page) {
         let (name, detail) = if s.adding { ("Open a project", "Add a folder on this computer to the sidebar.") }
             else if s.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
             else if s.page == 0 { ("Inbox", "Agents wait here until you answer.") }
+            else if s.page == 9 { ("Home", "What needs you, what is running and what finished, in every project.") }
+            else if s.page == SETTINGS { ("Settings", "How Threadlane looks and starts on this computer.") }
             else if s.page == 6 { ("Team", "Agents with a role, for every project.") }
             else { ("Machines", "The selected machine runs the next task.") }
         v.row("header", ui.Box { align: .Center }) { mut v =>
@@ -140,7 +148,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
                     v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED })
                         v.text("label", PAGES[i], ink)
-                        let line = v.style(ui.Style { bg: .Some(if here { rgb(BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
+                        let line = v.style(ui.Style { bg: .Some(if here { rgb(v, BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
                         v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
                     }
                 }
@@ -152,7 +160,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
 
 fn banner(mut v: ui.View<Msg>, key: str, symbol: str, color: u32, text: str, label: str, move msg: Msg) {
     let st = v.style(ui.Style {
-        bg: .Some(wash(BG, color, 0.10)), border_w: 1.0, border: .Some(wash(BG, color, 0.35))
+        bg: .Some(wash(v, BG, color, 0.10)), border_w: 1.0, border: .Some(wash(v, BG, color, 0.35))
         radius: 9.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 }
     })
     v.row(key, ui.Box { align: .Center, gap: 9.0, style: st }) { mut v =>
@@ -166,7 +174,7 @@ fn banner(mut v: ui.View<Msg>, key: str, symbol: str, color: u32, text: str, lab
 fn banners(s: State, mut v: ui.View<Msg>) {
     if s.save_error { banner(mut v, "error", "exclamationmark.triangle.fill", RED, "Could not save changes to disk.", "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.page == 4 { "" } else { "See copies" }, .Go(4)) }
-    if s.page == 0 || s.adding || s.creating { return }
+    if s.page == 0 || s.page == 9 || s.page == SETTINGS || s.adding || s.creating { return }
     for job in s.live {
         if job.request.is_empty() { continue }
         let run = s.projects[job.project].runs[job.index]

@@ -1,0 +1,126 @@
+namespace threadlane
+
+/// What needs the person, what is running and what ended lately, in every project.
+fn home_page(s: State, mut v: ui.View<Msg>) {
+    let done = ended(s, 12)
+    if s.live.is_empty() && waiting(s) == 0 && done.is_empty() {
+        nothing(mut v, "house", "Nothing has run yet", "Create a task in a project and run it. Its progress and result show up here.") { mut v =>
+            button(mut v, "create", "plus", "New task", .Accent, .NewTask)
+        }
+        return
+    }
+    v.scroll("home", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
+        if waiting(s) > 0 {
+            section(mut v, "needs", "Needs you", waiting(s)) { mut v =>
+                for job in s.live {
+                    if job.request.is_empty() { continue }
+                    let p = s.projects[job.project]
+                    let r = p.runs[job.index]
+                    let lines = std.text.lines(job.question)
+                    event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { lines[0].clone() }, "Waiting on you", .AskOpen(ask_id(s, job)))
+                }
+                for x in s.pulls {
+                    if x.news.is_empty() { continue }
+                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.task}", s.projects[n], k, "News from GitHub", "Waiting on you", .Open(n, k)) } }
+                }
+            }
+        }
+        let busy = 0u64
+        for job in s.live { if job.request.is_empty() { busy += 1 } }
+        if busy > 0 {
+            section(mut v, "running", "Running", busy) { mut v =>
+                for job in s.live {
+                    if !job.request.is_empty() { continue }
+                    let p = s.projects[job.project]
+                    let r = p.runs[job.index]
+                    // The last thing the agent said is the most telling line.
+                    let said = last_line(r.output)
+                    event(mut v, "run-${r.id}-${job.index}", p, r.task, if !r.waiting.is_empty() { r.waiting.clone() } else if said.is_empty() { worker(r) } else { "${worker(r)}: $said" }, r.status, .Open(job.project, r.task))
+                }
+            }
+        }
+        if !done.is_empty() {
+            section(mut v, "ended", "Finished", 0) { mut v =>
+                for (n, j) in done {
+                    let r = s.projects[n].runs[j]
+                    let said = plain_line(r.output)
+                    event(mut v, "end-$n-$j", s.projects[n], r.task, if said.is_empty() { worker(r) } else { "${worker(r)}: $said" }, r.status, .Open(n, r.task))
+                }
+            }
+        }
+    }
+}
+
+/// The last run of each task that is not in progress, newest first, as project and run.
+fn ended(s: State, limit: u64) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64, u64)> = []
+    for n in 0..s.projects.len() {
+        let p = s.projects[n]
+        for k in 0..p.tasks.len() {
+            if away(p, k) > 0 { continue }
+            let .Some(j) = last_run(p, k) else { continue }
+            let going = p.runs[j].live
+            for job in s.live { if job.project == n && p.runs[job.index].task == k { going = true } }
+            if !going { all.push((p.runs[j].id, n, j)) }
+        }
+    }
+    all.sort_by(|a, b| b.0.cmp(a.0))
+    let out: Vec<(u64, u64)> = []
+    for (_, n, j) in all { if out.len() < limit { out.push((n, j)) } }
+    move out
+}
+
+priv fn last_line(text: str) -> str {
+    let out = ""
+    for line in std.text.lines(text) { if !line.trim().is_empty() { out = line.trim() } }
+    short_label(out, 120)
+}
+
+/// The first words of a Markdown text, as plain text.
+priv fn plain_line(text: str) -> str {
+    for leaf in parse(text) {
+        if leaf.body is .Words { line, level: _ } {
+            let out = ""
+            for piece in line { out.push(piece.text) }
+            if !out.trim().is_empty() { return headline(out, 140) }
+        }
+    }
+    ""
+}
+
+priv fn section(mut v: ui.View<Msg>, key: str, title: str, count: u64, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("title", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            let name = strong(mut v)
+            let quiet = meta(mut v)
+            v.text("name", title, name)
+            v.describe_heading()
+            if count > 0 { v.text("count", "$count", quiet) }
+        }
+        let box = framed(mut v, 4.0)
+        v.col("rows", ui.Box { style: box }, body)
+    }
+}
+
+priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, status: str, move msg: Msg) {
+    let st = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(v, HOVER)), radius: 7.0, pad: ui.Insets.xy(11.0, 8.0) }
+    let name = headline(p.tasks[k], 90)
+    press(mut v, key, "${project_name(p)}, $name, $status", 0u8, ui.Box { align: .Center, gap: 14.0 }, st, move msg) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
+            let quiet = meta(mut v)
+            para(mut v, "title", name, title)
+            para(mut v, "detail", short_label("${project_name(p)} · ${tag(p, k)} · $detail", 110), quiet)
+        }
+        chip(mut v, "state", status)
+    }
+}
+
+test "Home lists the latest end of each task, newest first, and leaves out what still runs" {
+    let s = State {}
+    s.projects = [Project { tasks: ["a", "b"], runs: [Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 5, task: 0, agent: "Codex", status: "Done" }, Run { id: 6, task: 1, agent: "Codex", status: "Running", live: true }] }
+        Project { tasks: ["c"], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
+    s.live = [Live { project: 0, index: 2, dir: "" }]
+    assert ended(s, 12) == [(1u64, 0u64), (0u64, 1u64)] && ended(s, 1).len() == 1
+    assert plain_line("\n## **Done** with `x`, see [this](https://a.b)") == "Done with x, see this (a.b)"
+}
