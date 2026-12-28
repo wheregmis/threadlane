@@ -167,7 +167,7 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !model_ready(mut s) { return problem(s.view.notice) }
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
-    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
+    let wrong = add_routine(mut db, Routine { project: s.projects[s.project].id, rule: args[1].clone(), agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: model.clone(), node: if node.is_empty() { "Local" } else { node.clone() } }, args[3])?
     if !wrong.is_empty() { return problem(wrong) }
     let _ = sync(mut db, mut s)?
     let r = s.routines[s.routines.len() - 1]
@@ -259,7 +259,7 @@ priv fn notes_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
         return 0u8
     } else if n == 3 && args[1] == "nightly" {
         let who = cast(s.team, args[2], model) ?? return problem("There is no agent ${args[2]}.")
-        let wrong = set_dream(mut db, s, Routine { project, rule: "", agent: who.agent.clone(), role: who.role.clone(), model: who.model.clone(), node: "Local" }, true)?
+        let wrong = set_dream(mut db, s, Routine { project, rule: "", agent: who.agent.clone(), role: who.role.clone(), model: model.clone(), node: "Local" }, true)?
         if !wrong.is_empty() { return problem(wrong) }
         say("${args[2]} tidies the notes, $DREAM_RULE. See threadlane routines to change the time.")
         return if ensure_hub(s.home) { 0u8 } else { problem("Saved, but the hub could not start.") }

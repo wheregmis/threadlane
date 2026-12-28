@@ -166,8 +166,14 @@ fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { s
     ""
 }
 
+/// Keep the approved provider. Only an unpinned model follows the member on that same provider.
+fn runs_on(s: State, r: Routine) -> (str, str) {
+    if r.model.is_empty() && !r.role.is_empty() && find_member(s.team, r.role) is .Some(m) && m.agent == r.agent { return (r.agent.clone(), m.model.clone()) }
+    (r.agent.clone(), r.model.clone())
+}
+
 /// When a new schedule runs first, or what is wrong with it.
-priv fn first_due(text: str) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn first_due(text: str) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(rule) = read_rule(text) else { return .Err(RULE_HELP) }
     if !known_zone(rule.zone) { return .Err("There is no time zone ${short_label(rule.zone, 60)}. Use a name such as Europe/Berlin.") }
     let now = unix_now()
@@ -211,7 +217,8 @@ fn run_routine(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { s
 priv fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
-            return enqueue(mut db, r.task, Run { task: 0, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true })? != 0
+            let (agent, model) = runs_on(s, r)
+            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true })? != 0
         }
     }
     false
@@ -274,7 +281,8 @@ priv fn survey(s: State, r: Routine) -> Look needs { std.sys.Process } {
             for run in p.runs { if run.task == own { look.calm = run.status == DONE } }
             return move look
         }
-        let parts: Vec<str> = [p.tasks[own].text.clone(), r.agent.clone(), r.role.clone(), r.model.clone()]
+        let (agent, model) = runs_on(s, r)
+        let parts: Vec<str> = [p.tasks[own].text.clone(), agent, r.role.clone(), model]
         for k in 0..p.tasks.len() { if k != own { parts.push("${p.tasks[k].id} ${away(p, k)} ${p.tasks[k].text}") } }
         for run in p.runs {
             if run.task == own { look.calm = run.status == DONE }

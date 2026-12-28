@@ -98,7 +98,7 @@ priv fn last_line(text: str) -> str {
 }
 
 /// The first words of a Markdown text, as plain text.
-priv fn plain_line(text: str) -> str {
+fn plain_line(text: str) -> str {
     for leaf in parse(text) {
         if leaf.body is .Words { line, level: _ } {
             let out = ""

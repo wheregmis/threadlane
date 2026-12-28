@@ -85,6 +85,46 @@ priv fn chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
     out.push_u32_be(std.hash.crc32_from(std.hash.crc32(std.bytes.of_str(kind).view_of()), data))
 }
 
+test "gallery renders Routines" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let cmds = ui.Cmds.new<Msg>()
+        let g = sample()
+        g.projects[0].id = 1
+        g.projects[0].tasks[4].text = "Summarize what changed yesterday and list failing tests"
+        g.team = [Member { name: LEAD, agent: "Claude", model: "opus#high" }, Member { name: "Reviewer", agent: "Codex" }, Member { name: "Reporter", agent: "Codex" }]
+        navigate(mut g, .Routines)
+        shot(mut g, dir, "routines-none", 1240.0, 760.0)
+        shot(mut g, dir, "routines-none-small", 860.0, 560.0)
+        g.projects[0].tasks[5].text = "Check the open pull requests for failing checks, conflicts and reviews without an answer, and propose a task for each"
+        g.projects[0].runs.push(Run { id: 91, at: g.now.to_u64(), task: 4, agent: "Codex", role: "Reporter", status: DONE, output: "**Two pull requests need you.** The export endpoint has a failing test, and the date picker has a conflict." })
+        g.now += 7200
+        let due = g.now.to_u64()
+        g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", role: "Reporter", node: "Local", due: due + 50000, next: "Tue Dec 29, 09:00", idle: "Mon Dec 28, 09:00" }
+            Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due, next: "", paused: true }
+            Routine { id: 3, project: 1, task: 6, rule: "mon,thu 14:00", agent: "Claude", role: LEAD, node: "Local", due: due + 260000, next: "Thu Dec 31, 14:00" }]
+        shot(mut g, dir, "routines", 1240.0, 760.0)
+        shot(mut g, dir, "routines-small", 860.0, 560.0)
+        g.view.routine_next = "Weekdays at 09:00. Next on Tue Dec 29, 09:00."
+        on(mut g, .NewRoutine(1), mut cmds)
+        shot(mut g, dir, "routines-new", 1240.0, 760.0)
+        shot(mut g, dir, "routines-new-small", 860.0, 560.0)
+        on(mut g, .Menu(RUNNER, 0), mut cmds)
+        shot(mut g, dir, "routines-who", 860.0, 560.0)
+        on(mut g, .EditRoutine(3), mut cmds)
+        g.view.routine_next = "Mon and Thu at 14:00. Next on Thu Dec 31, 14:00."
+        g.view.notice = "Describe what the routine should do."
+        shot(mut g, dir, "routines-edit", 860.0, 560.0)
+        g.view.notice = ""
+        g.view.routine_next = "Day 1 of each month at 09:00, America/Los_Angeles. Next on Fri Jan 01, 12:00."
+        on(mut g, .RoutineWhen(timing_of("monthly 1 09:00 America/Los_Angeles")), mut cmds)
+        shot(mut g, dir, "routines-month", 1240.0, 760.0)
+        g.view.routine_next = "Every 90 minutes. Next on Mon Dec 28, 17:20."
+        on(mut g, .RoutineWhen(timing_of("every 90m")), mut cmds)
+        shot(mut g, dir, "routines-hours", 1240.0, 760.0)
+    }
+}
+
 test "gallery renders every screen to THREADLANE_GALLERY" {
     provide { std.sys.Host, ui.WindowHost } {
         let dir = std.os.env("THREADLANE_GALLERY") ?? return
@@ -312,18 +352,6 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, .Chat)
         on(mut g, .Menu(MODEL, 0), mut cmds)
         g.projects[0].tasks[4].text = "Summarize what changed yesterday and list failing tests"
-        g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false, idle: "Sun Dec 27, 09:00" }
-            Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]
-        navigate(mut g, .Routines)
-        shot(mut g, dir, "routines", 1240.0, 760.0)
-        g.view.routine_edit = 1
-        g.view.routine_text = "Summarize what changed yesterday"
-        shot(mut g, dir, "routines-small", 860.0, 560.0)
-        g.view.routine_when = "monthly 1 09:00 America/Los_Angeles"
-        shot(mut g, dir, "routines-edit", 1240.0, 760.0)
-        g.view.routine_when = "weekdays 09:00"
-        g.view.routine_edit = 0
-        g.view.routine_text = ""
         let spent = g.clone()
         for n in 0..spent.projects[0].runs.len() { spent.projects[0].runs[n].used = Used { input: 900000 / (n + 1), output: 12000, cached: 400000 / (n + 1), cost: if spent.projects[0].runs[n].agent == "Claude" { 412000 } else { 0 } } }
         spent.view.limits = [Limits { at: 1, windows: [Window { name: "Week", percent: 12, resets: 400000 }] }, Limits { at: 1, windows: [Window { name: "5 hours", percent: 74, resets: 9000 }, Window { name: "Week", percent: 31, resets: 300000 }] }]
