@@ -443,9 +443,18 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
                 v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
                     button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(i, j, job.request.clone(), true))
                     button(mut v, "Decline", "", "Decline", .Secondary, .Answer(i, j, job.request.clone(), false))
+                    button(mut v, "why", "", if s.why_for == job.request { "Cancel" } else { "Say why" }, .Quiet, .Why(job.request.clone()))
                     if !rule_for(job.question).is_empty() {
                         push(mut v)
                         button(mut v, "always", "", if job.question.starts_with("${TOOL_ASK}run") { "Always allow this command here" } else { "Always allow ${rule_label(rule_for(job.question))}" }, .Quiet, .Always(i, j, job.request.clone()))
+                    }
+                }
+                if s.why_for == job.request {
+                    let box = framed(mut v, 8.0)
+                    v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
+                        entry(mut v, "text", "Tell the agent what to do instead…", s.why) { move text => .WhyText(move text) }
+                        v.on_key(.Enter, ui.Mods {}, .Refuse(i, j, job.request.clone()))
+                        button(mut v, "send", "", "Decline with this note", .Primary, .Refuse(i, j, job.request.clone()))
                     }
                 }
             }

@@ -24,6 +24,8 @@ const PLAN_LIMIT: u64 = 12
     @std.Json(omit_empty) remember: Vec<str> = []
     @std.Json(omit_empty) forget: Vec<u64> = []
     @std.Json(omit_empty) github: Vec<Deed> = []
+    // The agent has more to do once its GitHub requests are done.
+    resume: bool = false
 }
 
 /// A lead's answer: what it says to the person, and the plan it wants approved, if any.
@@ -134,10 +136,11 @@ fn settle_lead(mut db: bsqlite.Database, team: Vec<Member>, r: Run, dir: str, mo
 }
 
 /// Turn an approved plan into queued tasks. The answer, the tasks and their runs land together, so it happens once.
-fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, ok: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, said: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ok = said == "allow"
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
-        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
+        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
         if rows.is_empty() { return }
         if ok {
             let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? Plan {}
@@ -164,6 +167,11 @@ fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, ok: bool) need
             }
         }
         let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = '', live = 0, rev = $RUN_REV WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { "Done" } else { "Declined" }), num(run)])?
+        // The reason goes back to the same session, so the agent can propose something better.
+        if !refusal(said).is_empty() && !text_at(rows, 0, 8).is_empty() {
+            let _ = enqueue(mut tx, num_at(rows, 0, 1), Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), approved: true
+                prompt: "I declined the tasks you proposed. ${refusal(said)}" })?
+        }
     }?
 }
 

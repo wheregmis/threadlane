@@ -106,6 +106,8 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
         g.live[2].question = "Do this on GitHub in you/web from Local?\n${deeds_text(wanted.github, pinned)}"
         shot(g, dir, "github", 1240.0, 760.0)
+        on(mut g, .Why(g.live[2].request.clone()), mut cmds)
+        shot(g, dir, "decline", 860.0, 560.0)
         let done = Run { id: 90, task: 0, agent: "Codex", status: "Done", node: "Local", publish: true, plan: std.json.encode(wanted), prompt: deeds_text(wanted.github), output: "${PULL_LINE}https://github.com/you/web/pull/42\nCommented: https://github.com/you/web/issues/41#issuecomment-1\nMerged #40." }
         g.projects[0].runs.push(move done)
         on(mut g, .Task(0), mut cmds)
@@ -149,6 +151,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         navigate(mut g, 7)
         g.projects[0].mode = 1
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
+        g.decided = [Decided { task: 4, when: "Mon Dec 28, 09:12", words: "Declined, \"Leave the title alone\": Do this on GitHub in you/web from Local? 1. Change #41" }, Decided { task: 3, when: "Mon Dec 28, 08:55", words: "Allowed by your settings: Start Codex on Local in a worktree of /Users/you/code/web? Fix the flaky login test" }]
         shot(g, dir, "approvals", 1240.0, 760.0)
         shot(g, dir, "approvals-small", 860.0, 560.0)
         navigate(mut g, 8)

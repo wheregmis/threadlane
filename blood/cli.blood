@@ -21,9 +21,10 @@ const HELP: str = "Threadlane
   threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
   threadlane inbox                           List questions that wait for you
-  threadlane approve T-1 | decline T-1       Answer a task's question
+  threadlane approve T-1 | decline T-1 [NOTE] Answer a task's question. The note tells the agent why
   threadlane approve T-1 --always            Also allow this command or reading tool in this folder from now on
   threadlane approvals [ask | start | trust] Show or set what this folder's agents may do without asking
+  threadlane decisions                       List what was decided in this folder
   threadlane approvals remove N              Remove something that is always allowed
   threadlane routine WHEN AGENT TEXT [--on MACHINE]
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
@@ -118,7 +119,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["decisions", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -387,6 +388,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         say("Tasks in ${p.directory} start from ${if now.is_empty() { "the folder's current commit" } else { now }}.")
         return 0u8
     }
+    if verb == "decisions" {
+        if n != 1 { return problem(usage) }
+        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+        let rows = decisions(mut db, s.projects[s.project].id)?
+        for d in rows { say("${if d.when.is_empty() { "" } else { "${d.when}  " }}T-${d.task}  ${d.words}") }
+        if rows.is_empty() { say("Nothing has been decided here yet.") }
+        return 0u8
+    }
     if verb == "copies" {
         if n > 2 || (n == 2 && args[1] != "clean") { return problem(usage) }
         if sweep_now(if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
@@ -452,7 +461,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let last = last_run(p, k)
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || (verb == "decline" && n == 3) { 3 } else { 2 }) { return problem(usage) }
     if verb == "show" {
         say(describe(p, k))
         say(p.tasks[k])
@@ -533,7 +542,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if verb == "approve" || verb == "decline" {
             if r.request == ASK_REQUEST { return problem("T-${p.ids[k]} asks for an answer in words: threadlane reply T-${p.ids[k]} TEXT") }
             if always && rule_for(r.question).is_empty() { return problem("This question cannot be allowed for good. Use threadlane approve T-${p.ids[k]}.") }
-            if !answer(mut db, r.id, r.request, verb == "approve")? { return problem("T-${p.ids[k]} has no open question.") }
+            if !answer(mut db, r.id, r.request, verb == "approve", if n == 3 { args[2].clone() } else { "" })? { return problem("T-${p.ids[k]} has no open question.") }
             let _ = ensure_hub(s.home)
             if always { add_rule(mut db, p.id, r.question)? }
             say(if verb == "approve" { "Approved." } else { "Declined." })

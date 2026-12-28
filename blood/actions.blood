@@ -3,12 +3,14 @@ namespace threadlane
 // What an agent may ask for on GitHub. It never acts itself: the worker shows the exact text and does it after a yes.
 const DEED_LIMIT: u64 = 10
 const DEED_FAILED: str = "GitHub request failed"
+// How the result of a declined run begins when the person gave a reason.
+const REFUSED: str = "Declined: "
 const PULL_LINE: str = "Draft pull request: "
 const MERGES: [str; 3] = ["merge", "squash", "rebase"]
 
 /// One change on GitHub.
 @derive(std.Json) struct Deed {
-    // pull_request, comment, issue, ready, merge, close, label or tag.
+    // One of NUMBERED, or pull_request, issue, tag or gh.
     act: str = ""
     number: u64 = 0
     @std.Json(omit_empty) title: str = ""
@@ -19,30 +21,104 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     @std.Json(omit_empty) tag: str = ""
     // The branch or commit a tag goes on.
     @std.Json(omit_empty) at: str = ""
+    // The branch a pull request should merge into.
+    @std.Json(omit_empty) base: str = ""
+    // Who to assign or ask for a review, and review comments whose threads are settled.
+    @std.Json(omit_empty) people: Vec<str> = []
+    @std.Json(omit_empty) comments: Vec<u64> = []
+    // The words after `gh`.
+    @std.Json(omit_empty) args: Vec<str> = []
 }
+
+const NUMBERED: [str; 10] = ["comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
+const GH_WORDS: [str; 6] = ["issue", "pr", "label", "release", "run", "workflow"]
+// These have a request of their own, or touch files here.
+const GH_REFUSED: [str; 7] = ["pr merge", "pr create", "pr new", "pr checkout", "pr co", "run download", "release download"]
+// These read a file, open a browser or an editor, or name another repository.
+const GH_FLAGS: [str; 14] = ["--repo", "--hostname", "--web", "--editor", "--body-file", "--notes-file", "--template", "--field", "--checkout", "-R", "-w", "-e", "-F", "-T"]
 
 const DEED_FORM: str = "If the work needs a change on GitHub, do not make it yourself. Ask for it by ending your reply with one block in exactly this form. The person sees all of it and decides, and it is done in this order:
 ```threadlane
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
-The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7} and {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"}. A block holds a question, tasks or GitHub requests, never two of them."
+The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
 const PULL_FORM: str = " To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
 fn deeds_problem(deeds: Vec<Deed>) -> str {
     if deeds.len() > DEED_LIMIT { return "It asks for more than $DEED_LIMIT changes on GitHub." }
     for d in deeds {
-        let numbered = one_of(["comment", "ready", "merge", "close", "label"], d.act)
-        if !numbered && !one_of(["pull_request", "issue", "tag"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
+        let numbered = one_of(NUMBERED, d.act)
+        if !numbered && !one_of(["pull_request", "issue", "tag", "gh"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
         if numbered && d.number == 0 { return "A ${d.act} request has no number." }
         if (d.act == "pull_request" || d.act == "issue") && (d.title.trim().is_empty() || d.title.contains("\n")) { return "A ${d.act} request needs a title of one line." }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
         if d.act == "label" && d.labels.is_empty() && d.remove.is_empty() { return "A label request names no labels." }
         for names in [d.labels.clone(), d.remove.clone()] { for x in names { if x.trim().is_empty() || x.contains(",") || x.contains("\n") || x.contains("\"") { return "A label request has a name that cannot be used." } } }
+        if d.act == "edit" && (d.title.contains("\n") || (d.title.trim().is_empty() && d.text.trim().is_empty() && d.base.is_empty())) { return "An edit request needs a title of one line, a text or a base." }
+        if !d.base.is_empty() && !valid_ref(d.base) { return "A request names a base branch that cannot be used." }
+        if d.act == "review" && d.people.is_empty() || d.act == "assign" && d.people.is_empty() && d.remove.is_empty() { return "A ${d.act} request names no people." }
+        for x in d.people { if !valid_person(x) { return "A ${d.act} request has a name that cannot be used." } }
+        if d.act == "assign" { for x in d.remove { if !valid_person(x) { return "An assign request has a name that cannot be used." } } }
+        if d.act == "resolve" && (d.comments.is_empty() || d.comments.len() > 50) { return "A resolve request needs the numbers of 1 to 50 review comments." }
+        if d.act == "gh" && !gh_problem(d.args).is_empty() { return gh_problem(d.args) }
         if d.act == "tag" && (!valid_ref(d.tag) || (!d.at.is_empty() && !valid_ref(d.at))) { return "A tag request has a name that cannot be used." }
     }
     ""
+}
+
+/// A login, `@me`, or a team such as `org/team`.
+priv fn valid_person(name: str) -> bool {
+    let plain = if name == "@me" { "me" } else { name.replace("/", "-") }
+    !plain.starts_with("-") && valid_label(plain) && name.split("/").len() <= 2
+}
+
+/// Why `gh` may not run with these words, or empty. It must stay in this repository and away from files here.
+priv fn gh_problem(args: Vec<str>) -> str {
+    if args.len() < 2 || args.len() > 40 || !one_of(GH_WORDS, args[0]) || args[1].starts_with("-") { return "A gh request has to start with ${std.text.join(GH_WORDS.to_vec(), ", ")} and a command." }
+    if one_of(GH_REFUSED, "${args[0]} ${args[1]}") { return "gh ${args[0]} ${args[1]} is not allowed. Use the request made for it." }
+    for a in args[2..args.len()] {
+        let flag = a[0..a.find("=") ?? a.len()].clone()
+        // Short flags can be joined to each other or to a value, which would hide one.
+        if one_of(GH_FLAGS, flag) || (a.starts_with("-") && !a.starts_with("--") && a.len() > 2) { return "gh with $flag is not allowed." }
+        if args[0] == "release" && (a.starts_with("/") || a.starts_with("~") || a.contains("..")) { return "A release can only have files from the project." }
+    }
+    ""
+}
+
+/// The words a pull request's title has to start with, from a note such as `PR title prefixes: feat, fix`.
+fn title_prefixes(s: State, project: u64) -> Vec<str> {
+    for n in s.notes {
+        let head = "pr title prefixes:"
+        if n.project != project || n.removed || n.task != 0 || !n.text.lower().starts_with(head) { continue }
+        let found: Vec<str> = []
+        let rest = n.text[head.len()..n.text.len()].clone()
+        for word in rest.replace(",", " ").split(" ") {
+            let plain = word.replace("`", "")
+            if plain.is_empty() { continue }
+            // The list ends where a remark begins.
+            if !valid_label(plain) || plain != plain.lower() { break }
+            found.push(plain)
+        }
+        return move found
+    }
+    []
+}
+
+/// Whether a title is `prefix(scope)!: summary` with one of the prefixes. Without prefixes any title fits.
+fn title_fits(prefixes: Vec<str>, title: str) -> bool {
+    if prefixes.is_empty() { return true }
+    let colon = title.find(": ") ?? return false
+    if title[colon + 2..title.len()].trim().is_empty() { return false }
+    let head = title[0..colon].clone()
+    if head.ends_with("!") { head = head[0..head.len() - 1].clone() }
+    if head.ends_with(")") {
+        let open = head.find("(") ?? return false
+        if open + 2 >= head.len() || head[open + 1..head.len() - 1].contains(")") { return false }
+        head = head[0..open].clone()
+    }
+    prefixes.contains(head)
 }
 
 /// A branch, tag or commit that is safe in an address and as an argument.
@@ -66,6 +142,23 @@ fn deed_words(d: Deed, about: str = "") -> str {
         "ready" => "Mark $on ready for review"
         "merge" => "Merge $on (${merge_method(d)})"
         "close" => "Close $on"
+        "reopen" => "Reopen $on"
+        "edit" => {
+            let parts: Vec<str> = []
+            if !d.base.is_empty() { parts.push("merge into ${d.base}") }
+            if !d.title.trim().is_empty() { parts.push("new title: ${d.title.trim()}") }
+            if !d.text.trim().is_empty() { parts.push("new text:") }
+            "Change $on: ${std.text.join(parts, "; ")}"
+        }
+        "assign" => {
+            let parts: Vec<str> = []
+            if !d.people.is_empty() { parts.push("add ${std.text.join(d.people, ", ")}") }
+            if !d.remove.is_empty() { parts.push("remove ${std.text.join(d.remove, ", ")}") }
+            "People assigned to $on: ${std.text.join(parts, "; ")}"
+        }
+        "review" => "Ask ${std.text.join(d.people, ", ")} to review $on"
+        "resolve" => "Resolve review threads on $on${if d.text.trim().is_empty() { "" } else { ", each with this reply:" }}"
+        "gh" => "Run: gh ${shell_line(d.args)}"
         "label" => {
             let parts: Vec<str> = []
             if !d.labels.is_empty() { parts.push("add ${std.text.join(d.labels, ", ")}") }
@@ -74,7 +167,18 @@ fn deed_words(d: Deed, about: str = "") -> str {
         }
         _ => "Create the tag ${d.tag} at ${if about.is_empty() { if d.at.is_empty() { "the default branch" } else { d.at.clone() } } else { about.clone() }}"
     }
-    if one_of(["pull_request", "comment", "issue"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
+    if one_of(["pull_request", "comment", "issue", "edit", "resolve"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
+}
+
+/// A command as a person would type it.
+priv fn shell_line(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for a in args {
+        let plain = !a.is_empty()
+        for c in a.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/' || c == '=' || c == '@' || c == ':') { plain = false } }
+        parts.push(if plain { a.clone() } else { quoted(a) })
+    }
+    std.text.join(parts, " ")
 }
 
 fn deeds_text(deeds: Vec<Deed>, about: Vec<str> = []) -> str {
@@ -96,6 +200,48 @@ fn hand_over(mut db: bsqlite.Database, r: Run, dir: str, move reply: Reply, a: A
         }
     }?
     discard(dir)
+}
+
+/// End a GitHub run, and go back to the agent if it has a reason to continue.
+fn settle_publish(mut db: bsqlite.Database, s: State, r: Run, dir: str, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let why = if reply.output.starts_with(REFUSED) { reply.output[REFUSED.len()..reply.output.len()].clone() } else { "" }
+    let plan = std.json.decode<Plan>(r.plan) ?? Plan {}
+    let prompt = if !why.is_empty() { if plan.github.is_empty() { "I did not publish your work. $why" } else { "I declined your GitHub request. $why" } }
+        else if plan.github.is_empty() { "" }
+        else if reply.status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." }
+        else if reply.status == "Done" && plan.resume { "Your GitHub request is done. Continue." }
+        else { "" }
+    db.transaction_immediate { mut tx =>
+        finish(mut tx, r, reply)?
+        if prompt.is_empty() { return }
+        for p in s.projects {
+            if r.task >= p.ids.len() { continue }
+            let mine = false
+            for x in p.runs { if x.id == r.id { mine = true } }
+            if !mine { continue }
+            let .Some(j) = last_work(p, r.task) else { continue }
+            let last = p.runs[j]
+            if last.session.is_empty() { continue }
+            // One correction. An agent that fails twice in a row needs the person.
+            if reply.status == DEED_FAILED && last.prompt == prompt { continue }
+            let _ = enqueue(mut tx, p.ids[r.task], Run { task: 0, agent: last.agent.clone(), role: last.role.clone(), model: last.model.clone(), status: "", node: last.node.clone(), session: last.session.clone(), tree: last.tree.clone(), prompt: prompt.clone(), approved: !why.is_empty() || mode_for(s.team, p, last.role) > 0 })?
+        }
+    }?
+    discard(dir)
+}
+
+/// What became of the GitHub requests since the agent's last turn, for the start of this one.
+fn github_results(p: Project, j: u64) -> str {
+    let r = p.runs[j]
+    if r.session.is_empty() { return "" }
+    let rows: Vec<str> = []
+    for n in 0..j {
+        let x = p.runs[j - 1 - n]
+        if x.task != r.task { continue }
+        if !x.publish { break }
+        rows.push("${publish_name(x)}: ${x.status}\n${x.output}")
+    }
+    if rows.is_empty() { "" } else { "Since your last message, on GitHub:\n${std.text.join(rows, "\n\n")}\n\n---\n" }
 }
 
 /// What a queued GitHub run was asked to do. Empty for the button that opens a draft pull request.
@@ -131,8 +277,34 @@ priv fn has(row: std.json.Cursor, key: str) -> bool {
     true
 }
 
-priv fn see(dir: str, repo: str, d: Deed) -> Seen needs { std.sys.Process } {
-    if d.act == "issue" || d.act == "pull_request" { return Seen {} }
+const THREADS: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewThreads(last:100){nodes{id path comments(first:50){nodes{databaseId body author{login}}}}}}}}"
+const THREAD_ROWS: str = ".data.repository.pullRequest.reviewThreads.nodes[] | [.id, (.comments.nodes | map(.databaseId | tostring) | join(\",\")), .path + \" (\" + (.comments.nodes[0].author.login // \"someone\") + \": \" + (.comments.nodes[0].body | gsub(\"<[^>]*>\"; \"\") | gsub(\"[\\\\s]+\"; \" \") | .[0:120]) + \")\"] | @tsv"
+
+/// Find the review threads that hold these comments. Their ids go into `sha`.
+// shortcut: the newest 100 threads of a pull request, read more pages if reviews get longer than that.
+priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.Process } {
+    let gap = repo.find("/") ?? 0
+    let r = gh(dir, ["api", "graphql", "-f", "query=$THREADS", "-f", "owner=${repo[0..gap]}", "-f", "name=${repo[gap + 1..repo.len()]}", "-F", "number=${d.number}", "--jq", THREAD_ROWS.clone()])
+    if r.status != "Done" { s.problem = "Cannot read the reviews of #${d.number}: ${gh_reason(r.output)}"; return }
+    let ids: Vec<str> = []
+    let about: Vec<str> = []
+    for c in d.comments {
+        let found = false
+        for line in std.text.lines(r.output) {
+            let cells = line.split("\t")
+            if cells.len() != 3 || !cells[1].split(",").contains("$c") { continue }
+            found = true
+            if !ids.contains(cells[0]) { ids.push(cells[0].clone()); about.push(cells[2].clone()) }
+        }
+        if !found { s.problem = "#${d.number} has no review comment $c."; return }
+    }
+    s.sha = std.text.join(ids, " ")
+    s.about = "${s.about}, on ${std.text.join(about, "; ")}"
+}
+
+priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs { std.sys.Process } {
+    if d.act == "pull_request" { return Seen { problem: if title_fits(titles, d.title) { "" } else { wrong_title(d.title, titles) } } }
+    if d.act == "issue" || d.act == "gh" { return Seen {} }
     if d.act == "tag" {
         let at = if d.at.is_empty() { "HEAD" } else { d.at.clone() }
         let r = gh(dir, ["api", "repos/$repo/commits/$at", "--jq", ".sha"])
@@ -145,7 +317,14 @@ priv fn see(dir: str, repo: str, d: Deed) -> Seen needs { std.sys.Process } {
     let row = std.json.Cursor.new(bytes.view_of())
     let pull = has(row, "pull_request")
     let s = Seen { pull, about: "\"${headline(value(row, "title"), 200)}\"" }
-    if (d.act == "merge" || d.act == "ready") && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
+    if (one_of(["merge", "ready", "review", "resolve"], d.act) || !d.base.is_empty()) && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
+    if pull && !titles.is_empty() && (d.act == "ready" || (d.act == "edit" && !d.title.trim().is_empty())) {
+        // Only what tasks opened follows the rule. A release tool names its own pull requests.
+        let from = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"])
+        let title = if d.act == "edit" { d.title.trim() } else { value(row, "title") }
+        if from.output.starts_with(branch("")) && !title_fits(titles, title) { return Seen { problem: wrong_title(title, titles) } }
+    }
+    if d.act == "resolve" { see_threads(dir, repo, d, mut s) }
     if d.act == "merge" {
         let head = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.sha + \" \" + .base.ref"])
         let gap = if head.status == "Done" { head.output.find(" ") ?? 0 } else { 0 }
@@ -155,6 +334,8 @@ priv fn see(dir: str, repo: str, d: Deed) -> Seen needs { std.sys.Process } {
     }
     move s
 }
+
+priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\" does not fit this project. It has to look like \"${titles[0]}: summary\" or \"${titles[0]}(scope): summary\", and start with one of ${std.text.join(titles, ", ")}." }
 
 /// Everything a yes will do, read from GitHub just before asking.
 struct Request { repo: str = "", seen: Vec<Seen> = [], question: str = "", problem: str = "" }
@@ -168,7 +349,7 @@ fn prepare_deeds(dir: str, t: Ticket) -> Request needs { std.sys.Process } {
     let about: Vec<str> = []
     for d in t.deeds {
         if d.act == "pull_request" && t.tree.is_empty() { return Request { problem: "Only a task with its own branch can open a pull request." } }
-        let s = see(dir, q.repo, d)
+        let s = see(dir, q.repo, d, t.titles)
         if !s.problem.is_empty() { return Request { problem: s.problem.clone() } }
         about.push(s.about.clone())
         q.seen.push(move s)
@@ -195,6 +376,12 @@ fn perform(home: str, dir: str, t: Ticket, q: Request) -> Reply needs { std.sys.
             "ready" => "Marked #${d.number} ready for review."
             "merge" => "Merged #${d.number}."
             "close" => "Closed #${d.number}."
+            "reopen" => "Reopened #${d.number}."
+            "edit" => "Changed #${d.number}."
+            "assign" => "Changed who is assigned to #${d.number}."
+            "review" => "Asked ${std.text.join(d.people, ", ")} to review #${d.number}."
+            "resolve" => "Resolved the review threads on #${d.number}."
+            "gh" => "Ran gh ${shell_line(d.args)}${if r.output.is_empty() { "" } else { "\n${short_label(r.output, 2000)}" }}"
             "label" => "Changed the labels on #${d.number}."
             _ => "Created the tag ${d.tag}."
         })
@@ -216,6 +403,37 @@ priv fn do_deed(home: str, dir: str, t: Ticket, q: Request, i: u64) -> Reply nee
             gh(dir, ["api", "-X", "PUT", "$at/pulls/${d.number}/merge", "-f", "sha=${q.seen[i].sha}", "-f", "merge_method=${merge_method(d)}", "--jq", ".message"])
         }
         "close" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=closed", "--jq", ".state"])
+        "reopen" => gh(dir, ["api", "-X", "PATCH", "$at/issues/${d.number}", "-f", "state=open", "--jq", ".state"])
+        "edit" => {
+            let args: Vec<str> = ["api", "-X", "PATCH", "$at/${if q.seen[i].pull { "pulls" } else { "issues" }}/${d.number}", "--jq", ".html_url"]
+            if !d.title.trim().is_empty() { args.push("-f"); args.push("title=${d.title.trim()}") }
+            if !d.text.trim().is_empty() { args.push("-f"); args.push("body=${d.text}") }
+            if !d.base.is_empty() { args.push("-f"); args.push("base=${d.base}") }
+            gh(dir, args)
+        }
+        "assign" | "review" => {
+            let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.repo.clone()]
+            if !d.people.is_empty() { args.push(if d.act == "review" { "--add-reviewer" } else { "--add-assignee" }); args.push(std.text.join(d.people, ",")) }
+            if d.act == "assign" && !d.remove.is_empty() { args.push("--remove-assignee"); args.push(std.text.join(d.remove, ",")) }
+            gh(dir, args)
+        }
+        "resolve" => {
+            for id in q.seen[i].sha.split(" ") {
+                if !d.text.trim().is_empty() {
+                    let said = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}", "-f", "id=$id", "-f", "body=${d.text}"])
+                    if said.status != "Done" { return move said }
+                }
+                let done = gh(dir, ["api", "graphql", "-f", "query=mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}", "-f", "id=$id"])
+                if done.status != "Done" { return move done }
+            }
+            Reply { status: "Done", output: "" }
+        }
+        "gh" => {
+            let args = d.args.clone()
+            args.push("--repo")
+            args.push(q.repo.clone())
+            gh(dir, args)
+        }
         "label" => {
             // The API would create a label that does not exist. These commands refuse it.
             let args: Vec<str> = [if q.seen[i].pull { "pr" } else { "issue" }, "edit", "${d.number}", "--repo", q.repo.clone()]
@@ -238,6 +456,52 @@ test "GitHub requests are checked and shown in full" {
     assert !read_plan("x\n```threadlane\n{\"ask\":\"Which?\",\"github\":[{\"act\":\"close\",\"number\":7}]}\n```", []).problem.is_empty()
     assert opened_pull("Commented: https://github.com/a/b/pull/7\n${PULL_LINE}https://github.com/a/b/pull/8") == "https://github.com/a/b/pull/8"
     assert opened_pull("https://github.com/a/b/pull/7\n") == "https://github.com/a/b/pull/7" && opened_pull("Commented: https://github.com/a/b/pull/7").is_empty()
+}
+
+test "a title rule comes from the person's note, and gh stays in the project" {
+    let s = State { notes: [Note { project: 1, task: 3, text: "PR title prefixes: agent" }, Note { project: 1, text: "PR title prefixes: `feat`, fix (Release Please reads them)" }] }
+    let rule = title_prefixes(s, 1)
+    assert rule == ["feat", "fix"] && title_prefixes(s, 2).is_empty() && title_fits([], "Anything")
+    for good in ["feat: add export", "fix(hub)!: stop twice"] { assert title_fits(rule, good) }
+    for bad in ["Add export", "feat:add", "feat: ", "docs: x", "feat(): x", "feat(a: x"] { assert !title_fits(rule, bad) }
+    for ok in [["issue", "close", "5", "--reason", "not planned"].to_vec(), ["workflow", "run", "ci.yml", "-f", "level=high"].to_vec()] { assert gh_problem(ok).is_empty() }
+    for bad in [["api", "x"].to_vec(), ["issue"].to_vec(), ["pr", "merge", "7"].to_vec(), ["issue", "edit", "1", "--repo=a/b"].to_vec(), ["issue", "edit", "1", "-Ra/b"].to_vec(), ["pr", "edit", "1", "--body-file", "/etc/passwd"].to_vec(), ["release", "create", "v1", "../secret"].to_vec(), ["pr", "view", "1", "-wc"].to_vec()] { assert !gh_problem(bad).is_empty() }
+    assert deed_words(Deed { act: "gh", args: ["issue", "close", "5", "--reason", "not planned"] }) == "Run: gh issue close 5 --reason 'not planned'"
+    assert refusal("deny\nUse CSV") == "Use CSV" && refusal("deny").is_empty() && refusal("allow").is_empty() && valid_answer("deny\nx") && !valid_answer("denyx")
+}
+
+test "an agent hears how its GitHub request ended, and why it was declined" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Add export", TASK, [])?
+        let s = State { projects: [], home: "/board" }
+        let work = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "a", prompt: "go" }
+        let plan = std.json.encode(Plan { github: [Deed { act: "close", number: 7 }] })
+        let more = std.json.encode(Plan { github: [Deed { act: "close", number: 7 }], resume: true })
+        // What the request was, how it ended, and whether the agent continues.
+        for (asked, status, output, next) in [(plan.clone(), "Done", "Closed #7.", ""), (more, "Done", "Closed #7.", "Your GitHub request is done. Continue."), (plan.clone(), "Declined", "Denied or expired before launch.", "")
+            (plan.clone(), "Declined", "${REFUSED}Keep it open", "I declined your GitHub request. Keep it open"), ("", "Declined", "${REFUSED}Not yet", "I did not publish your work. Not yet"), (plan.clone(), DEED_FAILED.clone(), "No such number", "Your GitHub request did not go through. Correct it, or say what is in the way."), (plan.clone(), DEED_FAILED.clone(), "No such number", "")] {
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE live = 1", [])?
+            let before = if next.is_empty() && status == DEED_FAILED { "Your GitHub request did not go through. Correct it, or say what is in the way." } else { "go" }
+            work.prompt = before.clone()
+            let first = enqueue(mut db, task, work)?
+            let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done', rev = $RUN_REV WHERE id = ?", [num(first)])?
+            let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", tree: "a", publish: true })?
+            let _ = run_sql(mut db, "UPDATE runs SET plan = ?, rev = $RUN_REV WHERE id = ?", [txt(asked), num(id)])?
+            let _ = sync(mut db, mut s)?
+            settle_publish(mut db, s, s.projects[0].runs[s.projects[0].runs.len() - 1], "/gone", Reply { status: status.clone(), output: output.clone() })?
+            let _ = sync(mut db, mut s)?
+            let p = s.projects[0].clone()
+            let r = p.runs[p.runs.len() - 1]
+            if next.is_empty() { assert r.publish && !r.live; continue }
+            assert r.prompt == next && r.session == "s-1" && r.tree == "a" && r.approved == output.starts_with(REFUSED)
+            assert github_results(p, p.runs.len() - 1).contains("$status\n$output")
+        }
+        assert decided_words("Start?\nNow", "deny\nLater", false) == "Declined, \"Later\": Start? Now"
+    }
 }
 
 test "a GitHub request ends the agent's run and waits, in every mode" {

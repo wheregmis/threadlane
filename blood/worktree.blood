@@ -1,9 +1,10 @@
 namespace threadlane
 
 // Direct forms of shared effects. These go through the Inbox instead.
-const DENIED: [str; 26] = ["git push", "gh pr create", "gh pr merge", "gh pr close", "gh pr review", "gh pr edit",
+const DENIED: [str; 40] = ["git push", "gh pr create", "gh pr merge", "gh pr close", "gh pr review", "gh pr edit",
     "gh pr comment", "gh pr ready", "gh pr reopen", "gh issue create", "gh issue comment", "gh issue close", "gh issue reopen", "gh issue edit", "gh issue delete",
-    "gh label", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "pkill", "killall"]
+    "gh label", "gh repo", "gh release", "gh secret", "gh variable", "gh auth", "gh gist", "gh project", "gh api", "gh workflow run", "gh workflow enable", "gh workflow disable", "gh run rerun", "gh run cancel", "gh run delete", "gh pr lock", "gh pr unlock",
+    "gh pr update-branch", "gh pr revert", "gh issue lock", "gh issue pin", "gh issue transfer", "gh issue develop", "pkill", "killall"]
 
 fn denied(before: str, after: str) -> str {
     let rows: Vec<str> = []
