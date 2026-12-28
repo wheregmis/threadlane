@@ -158,23 +158,17 @@ fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { s
     if text.trim().is_empty() { return "Describe what the routine should do." }
     let first = first_due(r.rule)
     let .Ok(due) = first else { return problem_of(first) }
-    let model = own_model(load_team(mut db)?, r)
     db.transaction_immediate { mut tx =>
         let task = add_task(mut tx, r.project, text.trim(), GOAL, [])?
         let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next, model, role, dream) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [num(r.project), num(task), txt(tidy_rule(r.rule)), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(model), txt(r.role), num(if r.dream { 1 } else { 0 })])?
+            [num(r.project), num(task), txt(tidy_rule(r.rule)), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(r.model), txt(r.role), num(if r.dream { 1 } else { 0 })])?
     }?
     ""
 }
 
-/// The model a routine keeps for itself. The one that its team member has is left out, so that a change in Team counts here too.
-priv fn own_model(team: Vec<Member>, r: Routine) -> str {
-    if !r.role.is_empty() && find_member(team, r.role) is .Some(m) && m.agent == r.agent && m.model == r.model { "" } else { r.model.clone() }
-}
-
-/// The CLI and model that a routine runs on now.
+/// Keep the approved provider. Only an unpinned model follows the member on that same provider.
 fn runs_on(s: State, r: Routine) -> (str, str) {
-    if r.model.is_empty() && !r.role.is_empty() && find_member(s.team, r.role) is .Some(m) { return (m.agent.clone(), m.model.clone()) }
+    if r.model.is_empty() && !r.role.is_empty() && find_member(s.team, r.role) is .Some(m) && m.agent == r.agent { return (r.agent.clone(), m.model.clone()) }
     (r.agent.clone(), r.model.clone())
 }
 
@@ -206,7 +200,7 @@ fn change_routine(mut db: bsqlite.Database, s: State, r: Routine, text: str) -> 
             wrong = edit_task(mut tx, p, k, text)?
             if wrong.is_empty() {
                 let _ = run_sql(mut tx, "UPDATE routines SET rule = ?, agent = ?, role = ?, model = ?, node = ?, due = ?, next = ?, seen = '', idle = '' WHERE id = ?",
-                    [txt(tidy_rule(r.rule)), txt(r.agent), txt(r.role), txt(own_model(s.team, r)), txt(r.node), num(due.to_u64()), txt(day_label(due)), num(r.id)])?
+                    [txt(tidy_rule(r.rule)), txt(r.agent), txt(r.role), txt(r.model), txt(r.node), num(due.to_u64()), txt(day_label(due)), num(r.id)])?
             }
         }?
     }
