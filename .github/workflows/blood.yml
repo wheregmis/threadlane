@@ -1,0 +1,54 @@
+name: Blood
+
+# Drafts are checked too: this takes a few minutes, unlike the Rust checks in ci.yml.
+on:
+  pull_request:
+    paths: ["blood/**", ".github/workflows/blood.yml"]
+  push:
+    branches: [main]
+    paths: ["blood/**", ".github/workflows/blood.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in step with `toolchain` in blood/package.blood.
+  BLOOD_VERSION: 0.0.25
+  BLOOD_SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+  BLOOD_CC: /usr/bin/clang
+
+jobs:
+  check:
+    name: Build, test and lint
+    # macOS, because the test of what agents may write needs its sandbox.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+        working-directory: blood
+      - run: blood lint
+        working-directory: blood
+      - run: blood test
+        working-directory: blood
+      - run: blood build -o threadlane
+        working-directory: blood
+      - name: Use the built program
+        working-directory: blood
+        run: |
+          export THREADLANE_BLOOD_HOME="$RUNNER_TEMP/board"
+          mkdir "$THREADLANE_BLOOD_HOME"
+          ./threadlane add "Check the build"
+          ./threadlane tasks | grep "Check the build"
