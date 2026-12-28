@@ -606,7 +606,7 @@ priv fn clis_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
 }
 
 priv fn saved_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     if n == 4 && args[1] == "add" {
         let .Some(x) = read_saved("/${args[2]} ${args[3]}") else { return problem("A name has letters, digits, - or _, and the text is up to $SAVED_LIMIT bytes.") }
