@@ -265,6 +265,10 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut g, dir, "ask-words", 1240.0, 760.0)
         on(mut g, .Task(3), mut cmds)
         shot(mut g, dir, "ask-task", 1240.0, 760.0)
+        g.projects[0].tasks[3].kind = CHAT
+        navigate(mut g, .Chat)
+        shot(mut g, dir, "ask-chat", 1240.0, 760.0)
+        g.projects[0].tasks[3].kind = 0
         navigate(mut g, .Inbox)
         g.projects[was.project].runs[at] = before.clone()
         g.live[2] = was.clone()

@@ -451,6 +451,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                         }
                         if !r.waiting.is_empty() && r.waiting != SOON { let quiet = muted(mut v); para(mut v, "waiting", r.waiting, quiet) }
                         if !r.output.trim().is_empty() { prose(mut v, "output", r.output, text_room(mut v, 780.0, 0.0)) }
+                        for at in 0..s.live.len() { if s.live[at].project == s.project && s.live[at].index == i && !s.live[at].request.is_empty() { request_card(s, at, 0, mut v) } }
                     }
                 }
                 let quiet = muted(mut v)

@@ -138,8 +138,11 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     // An agent's question takes a choice, or typed words.
     for (n, words) in [(2u64, false), (3, true)] {
         run_sql(mut db, "UPDATE runs SET status = '$WAITING', job = '', session = 's-1', request = 'ask', question = 'Which format?', plan = ? WHERE id = ?", [txt(std.json.encode(Plan { ask: "Which format?", options: ["CSV", "JSON"] })), num(n)])?
+        // A question in a conversation is answered right there.
+        let kind = if words { 0 } else { CHAT }
+        run_sql(mut db, "UPDATE tasks SET chat = ? WHERE id = (SELECT task FROM runs WHERE id = ?)", [num(kind), num(n)])?
         let _ = sync(mut db, mut h.s)?
-        assert tap(mut h, mut db, mut scene, mut sh, "Inbox")
+        if words { assert tap(mut h, mut db, mut scene, mut sh, "Inbox") } else { assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Chat") }
         if words {
             assert tap(mut h, mut db, mut scene, mut sh, "Answer in your own words")
             assert write(mut h, mut db, mut scene, mut sh, "Answer Claude…", "Both") && tap(mut h, mut db, mut scene, mut sh, "Answer")
