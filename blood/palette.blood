@@ -1,9 +1,9 @@
 namespace threadlane
 
 const PALETTE: u8 = 3
-const PAGES: [Page; 12] = [.Inbox, .Chat, .Tasks, .History, .Machines, .Routines, .Team, .Approvals, .Notes, .Home, .Settings, .Usage]
+const PAGES: [Page; 13] = [.Inbox, .Chat, .Tasks, .History, .Machines, .Routines, .Team, .Approvals, .Notes, .Home, .Settings, .Usage, .Pulls]
 // The pages that belong to no project, in the order of their shortcuts. Then a project's, in the order of its tabs.
-const PLACES: [Page; 6] = [.Home, .Inbox, .Team, .Machines, .Usage, .Settings]
+const PLACES: [Page; 7] = [.Home, .Inbox, .Team, .Machines, .Usage, .Pulls, .Settings]
 const PROJECT_PAGES: [Page; 6] = [.Tasks, .Chat, .Routines, .Notes, .History, .Approvals]
 const CMD: ui.Mods = ui.Mods { cmd: true }
 
@@ -72,6 +72,7 @@ fn page_words(page: Page) -> (str, str) {
         .Home => ("Home", "house")
         .Settings => ("Settings", "gearshape")
         .Usage => ("Usage", "chart.bar")
+        .Pulls => ("Pull requests", "arrow.triangle.pull")
     }
 }
 

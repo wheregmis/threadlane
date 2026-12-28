@@ -30,6 +30,7 @@ fn drawing(symbol: str) -> str {
         "checkmark.circle.fill" => "d 8 8 6.8|k 4.8 8.3 7.1 10.6 11.3 5.6"
         "square" => "l 2.5 2.5 13.5 2.5 13.5 13.5 2.5 13.5 2.5 2.5"
         "checkmark.square.fill" => "f 2 2 14 2 14 14 2 14|k 4.8 8.3 7.1 10.6 11.3 5.4"
+        "arrow.clockwise" => "a 8 8 5.5 -30 280|l 13.6 2.2 13 5.4 9.8 5"
         "clock" => "o 8 8 6|l 8 4.5 8 8 10.5 9.5"
         "clock.arrow.circlepath" => "a 8 8 6 -150 130|l 2 2.5 2.7 5.2 5.4 4.6|l 8 4.8 8 8 10.3 9.4"
         "play.fill" => "f 4 2.5 13.5 8 4 13.5"
