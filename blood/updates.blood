@@ -5,7 +5,7 @@ namespace threadlane
 
 /// Must match package.blood, which scripts/bundle-blood.sh checks.
 const VERSION: str = "0.2.0"
-const RELEASES: str = "https://github.com/wheregmis/threadlane/releases/latest/download"
+const RELEASES: str = "https://github.com/wheregmis/threadlane/releases"
 const MANIFEST: str = "threadlane-blood-update.json"
 // The second line of the project's minisign public key.
 const UPDATE_KEY: str = "RWSDk5EwwaixrUQu9MK9dROF9fgaROspv2Fa6HGOtxM9iSYk4uAed7wM"
@@ -88,7 +88,7 @@ fn archive(m: Manifest, mac: bool, machine: str) -> (str, str) {
 /// Read the newest release's manifest into a private folder. Fails with words for the person.
 fn newest_release(dir: str) -> Result<Manifest, str> needs { std.sys.Fs, std.sys.Process } {
     let file = "$dir/$MANIFEST"
-    if !download("$RELEASES/$MANIFEST", file, 20) || !download("$RELEASES/$MANIFEST.sig", "$file.sig", 20) { return .Err("Cannot reach the Threadlane releases, or none is published yet.") }
+    if !download("$RELEASES/latest/download/$MANIFEST", file, 20) || !download("$RELEASES/latest/download/$MANIFEST.sig", "$file.sig", 20) { return .Err("Cannot reach the Threadlane releases, or none is published yet.") }
     let data = std.sys.Fs.read_regular_bounded(file, 65536) ?? return .Err("Cannot read the release.")
     let signature = std.sys.Fs.read_text("$file.sig") ?? return .Err("Cannot read the release's signature.")
     if !signed(data.view_of(), signature, UPDATE_KEY) { return .Err("The release's signature is wrong, so nothing was installed.") }
@@ -107,7 +107,8 @@ fn replace_app(app: str, dir: str) -> Result<str, str> needs { std.sys.Fs, std.s
     let (name, want) = archive(m, mac, execute(machine).output.trim())
     if want.is_empty() { return .Err("Version ${m.version} has no package for this machine.") }
     let zip = "$dir/package"
-    if !download("$RELEASES/$name", zip, 600) { return .Err("Cannot download version ${m.version}.") }
+    // By version, because another release can become the latest one meanwhile.
+    if !download("$RELEASES/download/v${m.version}/$name", zip, 600) { return .Err("Cannot download version ${m.version}.") }
     let bytes = std.sys.Fs.read(zip) ?? return .Err("Cannot read the download.")
     if std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != want { return .Err("The download does not match the signed release, so nothing was installed.") }
     if !mac {

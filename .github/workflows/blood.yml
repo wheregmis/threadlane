@@ -134,10 +134,12 @@ jobs:
           # already has, keeps it on v0.1.84 instead of showing an error.
           gh release download v0.1.84 --pattern 'threadlane-update.json*'
           version=$(jq -r .version threadlane-blood-update.json)
-          # It becomes public only once every file is there, and fails if this version is already published.
+          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published" >&2; exit 1; fi
+          # The beta, 0.1.0, looks for updates only here. The manifest goes last, so it always names a complete download.
+          # It comes before the stable release, so that this job can run again if either fails.
+          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz --clobber
+          gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber
+          # The stable release becomes public only once every file is there.
           gh release create "v$version" --latest --target "$GITHUB_SHA" --title "Threadlane $version" --generate-notes \
             --notes "For Macs with Apple silicon and for Linux. [How to install it](https://github.com/wheregmis/threadlane#install). The Rust app stays at v0.1.84 and does not update to this version." \
             Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz threadlane-blood-update.json* threadlane-update.json*
-          # The beta, 0.1.0, looks for updates only here. The manifest goes last, so it always names a complete download.
-          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz --clobber
-          gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber

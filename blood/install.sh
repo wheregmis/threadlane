@@ -4,7 +4,7 @@
 # Env: THREADLANE_BIN_DIR (default ~/.local/bin), THREADLANE_APP_DIR (default ~/Applications, macOS only).
 set -eu
 
-base="${THREADLANE_RELEASES:-https://github.com/wheregmis/threadlane/releases/latest/download}"
+releases=https://github.com/wheregmis/threadlane/releases
 apps="${THREADLANE_APP_DIR:-$HOME/Applications}"
 bin="${THREADLANE_BIN_DIR:-$HOME/.local/bin}"
 name="Threadlane Blood.app"
@@ -26,14 +26,14 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM
 
 field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$tmp/release"; }
-curl -fsSL -o "$tmp/release" "$base/threadlane-blood-update.json" || die "cannot find a release"
+curl -fsSL -o "$tmp/release" "${THREADLANE_RELEASES:-$releases/latest/download}/threadlane-blood-update.json" || die "cannot find a release"
 version=$(field version)
 want=$(field "$key")
 case "$version" in *[!0-9.]* | "") die "the release has no valid version" ;; esac
 [ -n "$want" ] || die "version $version has no package for this machine"
 
 echo "Downloading Threadlane $version..."
-curl -fSL --progress-bar -o "$tmp/package" "$base/Threadlane-Blood-$version-$file" || die "download failed"
+curl -fSL --progress-bar -o "$tmp/package" "${THREADLANE_RELEASES:-$releases/download/v$version}/Threadlane-Blood-$version-$file" || die "download failed"
 if [ "$key" = macos_arm64 ]; then got=$(shasum -a 256 "$tmp/package"); else got=$(sha256sum "$tmp/package"); fi
 [ "${got%% *}" = "$want" ] || die "the download does not match the release"
 
