@@ -422,6 +422,9 @@ It brings over:
 - Project and space instructions, as your notes. Notes that agents kept become
   files in `~/.threadlane-blood/memory`, which every agent on this computer may read.
 
+A team member you already have stays as it is. The import names the ones whose
+instructions differ in the Rust app.
+
 Monthly routines have no match here and are listed instead. Approval rules are
 left behind, so agents ask again. Running it again adds only what is missing.
 If you removed or changed an imported item, it comes back.

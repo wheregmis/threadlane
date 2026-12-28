@@ -344,7 +344,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
                 if !enter(mut s, cwd) { return problem("Cannot add $cwd.") }
             }
             let p = s.projects[s.project]
-            for line in bring(mut db, mut old, pick, p.id, memory_dir())? { say(line) }
+            for line in bring(mut db, mut old, pick, p.id, memory_dir(), std.path.file_name(from) ?? "space")? { say(line) }
             say("Imported into ${p.directory}. The Rust app's data was only read.")
         }
         if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }
