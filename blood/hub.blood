@@ -696,6 +696,7 @@ test "a message you sent counts as your own yes, and other starts by themselves 
         assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
         let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
         add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
         let s = State { projects: [], home: "/board" }
         for (n, kind, by_itself) in [(0u64, CHAT, false), (1, CHAT, true), (2, TASK, false)] {
             let task = add_task(mut db, 1, "Say hi $n", kind, [])?

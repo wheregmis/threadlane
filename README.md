@@ -9,7 +9,9 @@
   Run Codex, Claude Code, OpenCode and Antigravity as a team, on the Macs and Linux boxes you already own.
 </p>
 
-Threadlane is a desktop app and a terminal command, written in [Blood](https://github.com/anomalyco/blood). You talk to a project's agents in plain words. They propose tasks, and each task runs in its own Git worktree with the agent CLIs and logins you already have. Questions and approvals wait for you in the Inbox.
+Threadlane is a desktop app and a terminal command, written in [Blood](https://github.com/anomalyco/blood). You talk to a project's agents in plain words. They propose tasks, and each task runs in its own Git worktree with the agent CLIs and logins you already have. New projects start in **Auto**. Agents can start eligible goal plans and review changes and GitHub updates. GitHub writes still need your approval in Inbox.
+
+Set the default and maximum for your space under **Settings → Agent autonomy**. Open **Approvals** in a project to change its mode or turn individual features off. Auto uses your agent quota and can send project data to the configured providers.
 
 This version is a beta.
 

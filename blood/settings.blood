@@ -86,6 +86,15 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
                 if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
             }
         }
+        section(mut v, "autonomy", "Agent autonomy", 0) { mut v =>
+            option(mut v, "default", "New projects", "Auto can start tasks, run reviews and send GitHub updates to agents. Existing projects keep their settings.") { mut v =>
+                ui.kit.segments(mut v, "defaults", MODES, approval_setting(option_of(s, "default-mode")), 256.0, theme(v)) { n => .Option("default-mode", MODES[n]) }
+            }
+            rule(mut v, "line")
+            option(mut v, "maximum", "Maximum for this space", "Limits every project. Choose individual features in each project's Approvals tab.") { mut v =>
+                ui.kit.segments(mut v, "limits", MODES, approval_ceiling(s), 256.0, theme(v)) { n => .Option("ceiling", MODES[n]) }
+            }
+        }
         section(mut v, "work", "Work", 0) { mut v =>
             option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
                 v.row("hours", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v => for n in HOUR_CHOICES { pill(mut v, "$n h", hours_of(s) == n, .Option("hours", "$n")) } }

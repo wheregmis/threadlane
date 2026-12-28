@@ -415,7 +415,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             } else { cmds.focus(ui.key("window").child("member").child("back").child("panel").child("form").child("top").child("name").child("value").child("field").child("text")) }
             s.view.notice = ""
             s.view.member_open = !name.is_empty() || !s.view.member_open
-            s.view.member = Member {}
+            s.view.member = new_member()
             if find_member(s.team, name) is .Some(m) {
                 pick_agent(mut s, name)
                 s.view.member = m.clone()

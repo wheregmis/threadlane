@@ -340,7 +340,16 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let _ = drop_member(mut db, name)?
             if s.view.role == name { s.view.role = "" }
         }
-        .Starters => { for (name, about) in STARTERS { let _ = save_member(mut db, s.team, Member { name: name.clone(), about: about.clone(), agent: AGENTS[s.view.agent] })? } }
+        .Starters => {
+            for (name, about) in STARTERS {
+                if find_member(s.team, name).is_some() { continue }
+                let m = new_member()
+                m.name = name.clone()
+                m.about = about.clone()
+                m.agent = AGENTS[s.view.agent].clone()
+                let _ = save_member(mut db, s.team, m)?
+            }
+        }
         .Wake(id) => { if find_routine(s, id) is .Some(r) { s.view.notice = if run_routine(mut db, s, r)? { "" } else { "This routine is still running or waits for your answer." } } }
         .Pause(id) => { if find_routine(s, id) is .Some(r) { pause_routine(mut db, r, !r.paused)? } }
         .Drop(id) => drop_routine(mut db, id)?
@@ -887,6 +896,7 @@ test "the window queues work, keeps one chat session and orders tasks" {
         let s = State { projects: [], home: "/board" }
         std.sys.Fs.make_dir_all("/code/next") ?? fail bsqlite.Error.Io
         add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
         let _ = sync(mut db, mut s)?
         assert select_folder(mut s, "/code")
         for title in ["Fix export", "Test export"] {
