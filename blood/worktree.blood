@@ -65,7 +65,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
 /// Commit what the agent left on the task's branches and describe them against the checkouts.
 fn checkpoint(mut reply: Reply, parts: Vec<Part>, prompt: str) needs { std.sys.Process } {
     for p in parts {
-        let added = git(p.path, ["add", "-A"])
+        let added = git(p.path, ["add", "-A", "--", ".", ":(exclude,top)$IMAGES_DIR"])
         let saved = if git(p.path, ["diff", "--cached", "--quiet"]).status == "Done" { move added }
             else { git(p.path, ["commit", "--quiet", "--no-verify", "-m", subject(prompt)]) }
         if saved.status == "Done" { continue }

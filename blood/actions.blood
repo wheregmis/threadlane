@@ -10,7 +10,7 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
 
 /// One change on GitHub.
 @derive(std.Json) struct Deed {
-    // One of NUMBERED, or pull_request, issue, tag or gh.
+    // One of NUMBERED, or pull_request, issue, report, tag or gh.
     act: str = ""
     // One of the project's other repositories by its name. Empty is its own folder's.
     @std.Json(omit_empty) repo: str = ""
@@ -30,9 +30,14 @@ const MERGES: [str; 3] = ["merge", "squash", "rebase"]
     @std.Json(omit_empty) comments: Vec<u64> = []
     // The words after `gh`.
     @std.Json(omit_empty) args: Vec<str> = []
+    // An image to show, and the repository outside the project that a report goes to.
+    @std.Json(omit_empty) file: str = ""
+    @std.Json(omit_empty) to: str = ""
+    // The person wants the report to name this project.
+    keep: bool = false
 }
 
-const NUMBERED: [str; 10] = ["comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
+const NUMBERED: [str; 11] = ["image", "comment", "ready", "merge", "close", "reopen", "label", "edit", "assign", "review", "resolve"]
 // Every command `gh` may run here. Others work on another repository, change this computer, or have a request of their own.
 const GH_ALLOWED: [str; 6] = [
     "issue list view status create edit close reopen comment lock unlock pin unpin delete"
@@ -51,18 +56,22 @@ const DEED_FORM: str = "If the work needs a change on GitHub, do not make it you
 ```threadlane
 {\"github\":[{\"act\":\"comment\",\"number\":7,\"text\":\"Markdown\"}]}
 ```
-The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
-const PULL_FORM: str = " To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}."
+The other acts are {\"act\":\"issue\",\"title\":\"\",\"text\":\"\"}, {\"act\":\"label\",\"number\":7,\"labels\":[],\"remove\":[]}, {\"act\":\"ready\",\"number\":7}, {\"act\":\"merge\",\"number\":7,\"method\":\"squash\"}, {\"act\":\"close\",\"number\":7}, {\"act\":\"reopen\",\"number\":7}, {\"act\":\"edit\",\"number\":7,\"title\":\"\",\"text\":\"\",\"base\":\"\"} with only what changes, {\"act\":\"assign\",\"number\":7,\"people\":[],\"remove\":[]}, {\"act\":\"review\",\"number\":7,\"people\":[]}, {\"act\":\"resolve\",\"number\":7,\"comments\":[],\"text\":\"What you did\"} for review comments by number, {\"act\":\"tag\",\"tag\":\"v1.0\",\"at\":\"main\"} {\"act\":\"report\",\"to\":\"owner/name\",\"title\":\"\",\"text\":\"\"} for an issue in a repository that is not this project's, such as a dependency with a bug, written for people who know nothing of this project, and, for anything else, {\"act\":\"gh\",\"args\":[\"issue\",\"lock\",\"7\"]}. A block with only gh requests that read, such as [\"pr\",\"list\"], [\"pr\",\"checks\",\"7\"] or [\"issue\",\"view\",\"7\",\"--comments\"], is done at once and you can go on. Leave out --search, which asks the person first, and --jq, which is refused. You hear what happened at the start of your next message. Add \"resume\":true beside \"github\" only if you have more to do as soon as it is done. A block holds a question, tasks or GitHub requests, never two of them."
+const PULL_FORM: str = " Your changes are committed for you when you end your reply, so leave them uncommitted. To push your branch and open its draft pull request, or update the one it has, use {\"act\":\"pull_request\",\"title\":\"\",\"text\":\"\"}. To show an image such as a screenshot on a pull request, save it under $IMAGES_DIR/ in your folder, which is never committed, and use {\"act\":\"image\",\"number\":7,\"file\":\"$IMAGES_DIR/a.png\",\"text\":\"What it shows\"}. After a pull_request act in the same block, leave out the number to show it there."
 
 /// Why a request cannot be used, or empty. Workers check again, because a ticket is only a file.
 fn deeds_problem(deeds: Vec<Deed>) -> str {
     if deeds.len() > DEED_LIMIT { return "It asks for more than $DEED_LIMIT changes on GitHub." }
+    let opens = false
     for d in deeds {
         let numbered = one_of(NUMBERED, d.act)
-        if !numbered && !one_of(["pull_request", "issue", "tag", "gh"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
+        if !numbered && !one_of(["pull_request", "issue", "report", "tag", "gh"], d.act) { return "It asks for an unknown change on GitHub, ${short_label(d.act, 40)}." }
         if !d.repo.is_empty() && !valid_label(d.repo) { return "It names a repository that cannot be used." }
-        if numbered && d.number == 0 { return "A ${d.act} request has no number." }
-        if (d.act == "pull_request" || d.act == "issue") && (d.title.trim().is_empty() || d.title.contains("\n")) { return "A ${d.act} request needs a title of one line." }
+        if d.act == "pull_request" && d.repo.is_empty() { opens = true }
+        if d.act == "image" && (!safe_path(d.file) || !d.file.starts_with("$IMAGES_DIR/") || !d.repo.is_empty()) { return "An image request needs a file under $IMAGES_DIR/." }
+        if d.act == "report" && !outside_repo(d.to) { return "A report request needs the repository it goes to, as owner/name." }
+        if numbered && d.number == 0 && !(d.act == "image" && opens) { return "A ${d.act} request has no number." }
+        if (d.act == "pull_request" || d.act == "issue" || d.act == "report") && (d.title.trim().is_empty() || d.title.contains("\n")) { return "A ${d.act} request needs a title of one line." }
         if d.act == "comment" && d.text.trim().is_empty() { return "A comment request has no text." }
         if d.act == "merge" && !d.method.is_empty() && !one_of(MERGES, d.method) { return "A merge request has an unknown method." }
         if d.act == "label" && d.labels.is_empty() && d.remove.is_empty() { return "A label request names no labels." }
@@ -186,6 +195,8 @@ fn deed_words(d: Deed, about: str = "") -> str {
         "pull_request" => "Push the task's branch and open a draft pull request, or update the one it has: ${d.title}"
         "comment" => "Comment on $on:"
         "issue" => "Open an issue: ${d.title}"
+        "report" => "Open an issue in ${d.to}, ${if about.is_empty() { "outside this project" } else { about.clone() }}: ${d.title}"
+        "image" => "Show ${d.file} on ${if d.number == 0 { "that pull request${if about.is_empty() { "" } else { ", $about" }}" } else { on.clone() }}"
         "ready" => "Mark $on ready for review"
         "merge" => "Merge $on (${merge_method(d)})"
         "close" => "Close $on"
@@ -214,7 +225,7 @@ fn deed_words(d: Deed, about: str = "") -> str {
         }
         _ => "Create the tag ${d.tag} at ${if about.is_empty() { if d.at.is_empty() { "the default branch" } else { d.at.clone() } } else { about.clone() }}"
     }
-    if one_of(["pull_request", "comment", "issue", "edit", "resolve"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
+    if one_of(["pull_request", "comment", "issue", "report", "image", "edit", "resolve"], d.act) && !d.text.trim().is_empty() { "$line\n   ${d.text.trim().replace("\n", "\n   ")}" } else { line }
 }
 
 /// A command as a person would type it.
@@ -325,7 +336,7 @@ fn opened_pulls(output: str) -> Vec<str> {
 struct Seen { about: str = "", sha: str = "", pull: bool = false, problem: str = "", dir: str = "", repo: str = "" }
 
 /// `gh` prints GitHub's raw answer first and says what went wrong last.
-priv fn gh_reason(output: str) -> str {
+fn gh_reason(output: str) -> str {
     let last = ""
     for line in std.text.lines(output) { if !line.trim().is_empty() { last = short_label(line.trim(), 200) } }
     move last
@@ -363,7 +374,7 @@ priv fn see_threads(dir: str, repo: str, d: Deed, mut s: Seen) needs { std.sys.P
 
 priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs { std.sys.Process } {
     if d.act == "pull_request" { return Seen { problem: if title_fits(titles, d.title) { "" } else { wrong_title(d.title, titles) } } }
-    if d.act == "issue" || d.act == "gh" { return Seen {} }
+    if d.act == "issue" || d.act == "report" || d.act == "gh" || (d.act == "image" && d.number == 0) { return Seen {} }
     if d.act == "tag" {
         let at = if d.at.is_empty() { "HEAD" } else { d.at.clone() }
         let r = gh(dir, ["api", "repos/$repo/commits/$at", "--jq", ".sha"])
@@ -376,7 +387,7 @@ priv fn see(dir: str, repo: str, d: Deed, titles: Vec<str> = []) -> Seen needs {
     let row = std.json.Cursor.new(bytes.view_of())
     let pull = has(row, "pull_request")
     let s = Seen { pull, about: "\"${headline(value(row, "title"), 200)}\"" }
-    if (one_of(["merge", "ready", "review", "resolve"], d.act) || !d.base.is_empty()) && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
+    if (one_of(["merge", "ready", "review", "resolve", "image"], d.act) || !d.base.is_empty()) && !pull { return Seen { problem: "#${d.number} is not a pull request." } }
     if pull && !titles.is_empty() && (d.act == "ready" || (d.act == "edit" && !d.title.trim().is_empty())) {
         // Only what tasks opened follows the rule. A release tool names its own pull requests.
         let from = gh(dir, ["api", "repos/$repo/pulls/${d.number}", "--jq", ".head.ref"])
@@ -399,7 +410,7 @@ priv fn wrong_title(title: str, titles: Vec<str>) -> str { "The title \"$title\"
 /// Everything a yes will do, read from GitHub just before asking.
 struct Request { seen: Vec<Seen> = [], question: str = "", problem: str = "" }
 
-fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Process } {
+fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let bad = deeds_problem(t.deeds)
     if !bad.is_empty() { return Request { problem: move bad } }
     let q = Request {}
@@ -416,14 +427,28 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
         if named.status != "Done" { return Request { problem: "Cannot tell which GitHub repository ${if name.is_empty() { "this" } else { name.clone() }} is: ${gh_reason(named.output)}" } }
         known.push((name.clone(), dir, named.output.clone()))
     }
+    let own: Vec<str> = []
+    for k in known { own.push(k.2.clone()) }
+    let away = false
+    for d in t.deeds { if d.act == "report" { away = true } }
+    // A report must not name the project's other repositories either, also when no request is about them.
+    if away {
+        for b in t.also {
+            own.push(b.name.clone())
+            let named = gh(b.dir, ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+            if named.status == "Done" { own.push(named.output.clone()) }
+        }
+    }
     for d in t.deeds {
         if d.act == "pull_request" && t.tree.is_empty() { return Request { problem: "Only a task with its own branch can open a pull request." } }
         let at = 0u64
         for n in 0..known.len() { if d.act != "pull_request" && known[n].0 == d.repo { at = n } }
         let s = see(known[at].1, known[at].2, d, t.titles)
-        if !s.problem.is_empty() { return Request { problem: s.problem.clone() } }
         s.dir = known[at].1.clone()
         s.repo = known[at].2.clone()
+        if d.act == "image" && s.problem.is_empty() { if t.tree.is_empty() { s.problem = "Only a task with its own branch can show an image." } else { see_image(copies[0].path, d, mut s) } }
+        if d.act == "report" { see_report(s.dir.clone(), own, d, mut s) }
+        if !s.problem.is_empty() { return Request { problem: s.problem.clone() } }
         about.push(s.about.clone())
         q.seen.push(move s)
     }
@@ -436,9 +461,11 @@ fn prepare_deeds(t: Ticket, copies: Vec<Part>) -> Request needs { std.sys.Proces
 /// Do what was approved, in order, and stop at the first failure.
 fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rows: Vec<str> = []
+    let opened = 0u64
     for i in 0..t.deeds.len() {
         let d = t.deeds[i]
-        let r = do_deed(home, t, q, i, copies)
+        let r = do_deed(home, t, q, i, copies, opened)
+        if d.act == "pull_request" && r.status == "Done" { opened = pull_number(r.output.lines()[0]) }
         if r.status != "Done" {
             for url in opened_pulls(r.output) { rows.push("$PULL_LINE$url") }
             rows.push("Failed: ${deed_words(d).lines()[0]}\n${gh_reason(r.output)}")
@@ -448,7 +475,8 @@ fn perform(home: str, t: Ticket, q: Request, copies: Vec<Part>) -> Reply needs {
         rows.push(match d.act {
             "pull_request" => "$PULL_LINE${r.output.replace("\n", "\n$PULL_LINE")}"
             "comment" => "Commented: ${r.output}"
-            "issue" => "Opened an issue: ${r.output}"
+            "issue" | "report" => "Opened an issue: ${r.output}"
+            "image" => "Showed ${d.file}: ${r.output}"
             "ready" => "Marked #${d.number} ready for review."
             "merge" => "Merged #${d.number}."
             "close" => "Closed #${d.number}."
@@ -477,14 +505,15 @@ priv fn gh_env() -> Vec<str> needs { std.sys.Env } {
     move kept
 }
 
-priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn do_deed(home: str, t: Ticket, q: Request, i: u64, copies: Vec<Part>, opened: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let d = t.deeds[i]
     let dir = q.seen[i].dir.clone()
     let at = "repos/${q.seen[i].repo}"
     match d.act {
         "pull_request" => publish(home, t, d.title, d.text, copies)
         "comment" => gh(dir, ["api", "$at/issues/${d.number}/comments", "-f", "body=${d.text}", "--jq", ".html_url"])
-        "issue" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
+        "image" => post_image(copies[0].path, q.seen[i].repo, d, q.seen[i].sha, if d.number == 0 { opened } else { d.number })
+        "issue" | "report" => gh(dir, ["api", "$at/issues", "-f", "title=${d.title}", "-f", "body=${d.text}", "--jq", ".html_url"])
         "ready" => gh(dir, ["pr", "ready", "${d.number}", "--repo", q.seen[i].repo.clone()])
         "merge" => {
             // GitHub refuses another commit by itself, but not another base branch.
