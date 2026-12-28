@@ -313,13 +313,30 @@ threadlane run T-1 reviewer
 
 ## Decide what needs your approval
 
-Each project has an **Approvals** tab with three modes:
+Each project has an **Approvals** tab with four modes:
 
 - **Ask before every start** is the default. Everything waits in Inbox.
 - **Start what I ask for** starts your tasks, follow-ups and messages at once. Claude
   still asks before it uses a tool.
 - **Also let Claude use its tools** stops those questions too. Claude
   still asks before it connects to a new site. Use it only for projects you trust.
+
+- **Delegate local Codex work** includes the previous permissions. In a trusted
+  project, use `threadlane approvals auto` to let a new local Codex goal start
+  its first plan of up to 12 tasks. Mixed plans, other machines, other agents,
+  cross-project steps and subsequent plans still need approval. Each eligible
+  local Codex task that finishes with changes gets a read-only review in a
+  separate copy. Findings stay on the board. Sending them back is manual.
+  These runs use your quota and depend on Codex sandboxing. Use a CLI with
+  `--ignore-user-config` and `--ignore-rules` support. Delegated runs have no
+  automatic retry or backup CLI. This does not isolate private files from reads.
+
+Set a maximum in Approvals or with `threadlane approvals ceiling start` for
+every project in this space. Choose `ask`, `start`, `trust` or `auto`. The default
+ceiling is `auto`, while each project still defaults to `ask`. Lowering the ceiling
+does not interrupt running agents. Team members default to `trust` and must
+opt in with `--mode auto` to participate. If a Reviewer profile exists, automatic
+reviews require that profile to use local Codex and allow Auto.
 
 An agent with a role can be stricter than the project, never looser. In **Team**, choose
 what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
@@ -329,7 +346,9 @@ To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-A lead's plan, any change on GitHub and an agent's question wait for you in every mode.
+GitHub changes and questions from agents always wait for you. The automatic
+review on GitHub requests is a rules-based warning about the proposed actions.
+It cannot approve them.
 
 Agents cannot approve or start work in your name. The system lets Claude and
 OpenCode, and everything they start, write only to their copy of the project, temporary

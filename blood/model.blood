@@ -21,6 +21,7 @@ namespace threadlane
     @std.Json(omit_empty) goals: Vec<u64> = []
     // Index in MODES.
     mode: u64 = 0
+    ceiling: u64 = 3
     // For each task, whether it is archived or deleted, and its own starting branch. Then the project's.
     @std.Json(omit_empty) gone: Vec<u64> = []
     @std.Json(omit_empty) bases: Vec<str> = []

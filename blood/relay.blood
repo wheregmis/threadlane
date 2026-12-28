@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 15
+const RELAY_VERSION: u64 = 16
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -477,6 +477,6 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "15\nTicket node agent prompt session title asked review tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
+        assert std.text.join(rows, "\n") == "16\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress"
     }
 }

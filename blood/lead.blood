@@ -145,6 +145,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].ids.len() && is_dream(s, s.projects[i].ids[r.task]) { only_notes(mut a) }
+            if delegate_goal(mut db, s, r, reply, a)? { discard(dir); return }
             note_down(mut db, s, r, mut reply, mut a)?
             if !a.plan.github.is_empty() { hand_over(mut db, s, r, dir, move reply, a)?; return }
             if go_on(mut db, s, r, dir, mut reply, mut a)? { return }

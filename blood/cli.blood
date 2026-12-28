@@ -31,7 +31,8 @@ const HELP: str = "Threadlane
   threadlane inbox                           List questions that wait for you
   threadlane approve T-1 | decline T-1 [NOTE] Answer a task's question. The note tells the agent why
   threadlane approve T-1 --always            Also allow this command or reading tool in this folder from now on
-  threadlane approvals [ask | start | trust] Show or set what this folder's agents may do without asking
+  threadlane approvals ceiling MODE          Limit all projects in this space
+  threadlane approvals [ask | start | trust | auto] Show or set what this folder's agents may do without asking
   threadlane approve T-1 --later             Keep the tasks it suggests for later instead of starting them
   threadlane decisions                       List what was decided in this folder
   threadlane approvals remove N              Remove something that is always allowed
@@ -60,7 +61,7 @@ const HELP: str = "Threadlane
   threadlane skills write NAME WHEN FILE     Keep your own, and say when to use it
   threadlane skills everyone | chosen | remove NAME   Give it to every agent or only chosen ones, or remove it
   threadlane team                            List agents with a role
-  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust] [--at-once N] [--skills A,B]
+  threadlane team add NAME AGENT INSTRUCTIONS [--model NAME] [--backup AGENT] [--mode ask | start | trust | auto] [--at-once N] [--skills A,B]
                                              Add one, or change it. The backup takes over at a usage limit.
                                              The mode can only ask more than the project's approvals do
   threadlane team remove NAME
@@ -496,6 +497,14 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     }
     if verb == "approvals" {
         if n > 3 { return problem(usage) }
+        if n == 3 && args[1] == "ceiling" {
+            let valid = false
+            for name in MODES { if name == args[2] { valid = true } }
+            if !valid { return problem(usage) }
+            set_option(mut db, "ceiling", args[2])?
+            say("Space approval ceiling set to ${args[2]}.")
+            return 0u8
+        }
         if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
         let id = s.projects[s.project].id
         if n == 3 {
@@ -508,7 +517,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         }
         let _ = sync(mut db, mut s)?
         let mode = s.projects[s.project].mode
-        say("${MODE_NAMES[mode]}. ${MODE_WORDS[mode]}")
+        say("${MODE_NAMES[mode]}. Space ceiling: ${MODES[approval_ceiling(s)]}. ${MODE_WORDS[mode]}")
         for r in s.rules { if r.project == id { say("${r.id}  ${rule_label(r.text)}") } }
         return 0u8
     }
