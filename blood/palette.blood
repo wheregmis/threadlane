@@ -52,9 +52,11 @@ priv fn acts(s: State) -> Vec<Act> {
             if out.len() == 200 { break }
         }
     }
+    // The palette may have been reopened with an empty query after a previous search.
+    if s.view.menu.text.trim().len() < 3 { return move out }
     for f in s.view.found {
         // The state can have changed since the search. A task already in the list by its name is not repeated.
-        if f.project >= s.projects.len() || f.task >= s.projects[f.project].tasks.len() || out.any(|a| a.msg is .Open(n, k) && n == f.project && k == f.task) { continue }
+        if f.project >= s.projects.len() || f.task >= s.projects[f.project].tasks.len() || s.projects[f.project].gone_as == DELETED || away(s.projects[f.project], f.task) == DELETED || out.any(|a| a.msg is .Open(n, k) && n == f.project && k == f.task) { continue }
         out.push(Act { symbol: "text.magnifyingglass", label: f.line.clone(), detail: "${project_name(s.projects[f.project])} · ${called(s.projects[f.project], f.task)}", msg: .Open(f.project, f.task) })
     }
     move out
@@ -247,4 +249,15 @@ test "Palette caps task rows but finds older matching tasks when filtered" {
     assert rows.len() == 1 && rows[0].msg is .Open(0, 0)
     s.view.menu.text = "not started"
     assert acts(s).len() == 200
+}
+
+test "reopening the palette hides stale result hits and deleted work stays hidden" {
+    let s = State {}
+    s.projects = [Project { tasks: [Task { text: "Something else" }, Task { text: "Gone task", gone: DELETED }, Task { text: "Archived task", gone: ARCHIVED }] }, Project { gone_as: DELETED, tasks: [Task { text: "Gone project" }] }]
+    s.view.found = [Found { project: 0, task: 0, line: "needle" }, Found { project: 0, task: 1, line: "needle deleted" }, Found { project: 0, task: 2, line: "needle archive" }, Found { project: 1, task: 0, line: "needle project" }]
+    s.view.menu.text = "needle"
+    let hits = acts(s)
+    assert hits.len() == 2 && hits[0].label == "needle" && hits[1].label == "needle archive"
+    s.view.menu = Menu { kind: PALETTE }
+    assert !acts(s).any(|a| a.symbol == "text.magnifyingglass")
 }
