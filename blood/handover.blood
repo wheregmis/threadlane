@@ -1,0 +1,211 @@
+namespace threadlane
+
+// A conversation in Chat belongs to the team member, not to one CLI or one session of it. When the CLI reaches its usage
+// limit or the session gets very long, another session goes on and is told what was said. The person sees one chat.
+
+// A session of this many turns, or with this much text in them, ends. The next turn starts a new one.
+const SESSION_TURNS: u64 = 40
+const SESSION_TEXT: u64 = 200000
+// How much of a conversation a new session gets: the last turns, and before them what the person wrote.
+const HANDED_TURNS: u64 = 12
+const HANDED_TEXT: u64 = 40000
+const HANDED_ASKS: u64 = 30
+
+/// Remember until when a CLI has no quota left on a machine, so that nobody runs into the same limit again.
+fn note_limit(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if reply.limit && reply.wait > 0 { set_option(mut db, "limit:${r.agent}@${r.node}", "${unix_now().to_u64() + reply.wait}")? }
+}
+
+fn limited(s: State, agent: str, node: str) -> bool needs { std.sys.Clock } {
+    (std.json.decode<u64>(option_of(s, "limit:$agent@$node")) ?? 0) > unix_now().to_u64()
+}
+
+/// The other one of a member's two CLIs, if it can go on with a conversation now.
+priv fn other_seat(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let m = find_member(s.team, r.role) ?? return ""
+    let other = if r.agent == m.agent { m.backup.clone() } else { m.agent.clone() }
+    if other.is_empty() || p.off.contains(other) || !offers(s, r.node, agent_index(other)) || limited(s, other, r.node) { "" } else { other }
+}
+
+/// Which CLI takes over a turn in Chat that reached its limit, or empty when it has to wait.
+fn chat_stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let i = project_of(s, r.id) ?? return ""
+    if s.projects[i].tasks[r.task].kind == CHAT { other_seat(s, s.projects[i], r) } else { "" }
+}
+
+/// The places of a conversation's finished turns, in the order in which they were answered. A message that waited its
+/// turn is older than what the agent did before it, so the numbers of the runs do not tell.
+fn turns_of(p: Project, k: u64, but: u64) -> Vec<u64> {
+    let found: Vec<(u64, u64)> = []
+    let last = 0u64
+    for n in 0..p.runs.len() {
+        let r = p.runs[n]
+        if r.task != k || r.id == but || r.live || r.publish || taken_back(r) { continue }
+        // One that was stopped has no time of its own.
+        if r.at > 0 { last = r.at }
+        found.push((last, n))
+    }
+    found.sort_by_key(|x| x.0)
+    let out: Vec<u64> = []
+    for (_, n) in found { out.push(n) }
+    move out
+}
+
+/// Whether a session has gone on for so long that a new one does better.
+priv fn worn(p: Project, k: u64, session: str) -> bool {
+    let turns = 0u64
+    let size = 0u64
+    for r in p.runs { if r.task == k && !r.live && r.session == session { turns += 1; size += r.prompt.len() + r.output.len() } }
+    turns >= SESSION_TURNS || size >= SESSION_TEXT
+}
+
+/// Give a turn in Chat that is about to start its CLI and session. The member's own CLI has it, or the backup while that
+/// one has no quota. Only a turn with the same CLI as the last one can continue the session.
+fn seat(mut db: bsqlite.Database, s: State, i: u64, j: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let p = s.projects[i]
+    let r = p.runs[j]
+    if !r.live || !r.job.is_empty() || r.stop || r.publish || r.status == NEXT || !r.delegated.is_empty() || p.tasks[r.task].kind != CHAT { return false }
+    let m = find_member(s.team, r.role)
+    let spent = limited(s, r.agent, r.node)
+    let next = r.clone()
+    if r.tries > 0 {
+        // It waits for the end of its limit. A backup that was chosen since, or whose own limit ended first, need not.
+        let other = if spent && r.due > unix_now().to_u64() { other_seat(s, p, r) } else { "" }
+        if other.is_empty() { return false }
+        next.agent = move other
+        next.session = ""
+    } else {
+        // What the agent asked to read, or has to correct, belongs to the session it is in.
+        if r.due > unix_now().to_u64() || r.prompt.starts_with(READ_BACK) || r.prompt.starts_with(SENT_BACK) { return false }
+        if m is .Some(who) {
+            next.agent = who.agent.clone()
+            if limited(s, who.agent, r.node) { let other = other_seat(s, p, next); if !other.is_empty() { next.agent = move other } }
+        }
+        next.session = ""
+        let all = turns_of(p, r.task, r.id)
+        for n in 0..all.len() {
+            let old = p.runs[all[all.len() - 1 - n]]
+            if old.session.is_empty() { continue }
+            if old.agent == next.agent && old.node == r.node && !worn(p, r.task, old.session) { next.session = old.session.clone() }
+            break
+        }
+    }
+    if next.agent != r.agent { next.model = if m is .Some(who) && who.agent == next.agent { who.model.clone() } else { "" } }
+    if next.agent == r.agent && next.session == r.session { return false }
+    // Antigravity has no mode that only reads, so it asks here.
+    if next.agent != r.agent { next.approved = (r.approved || r.tries > 0) && next.agent != AGENTS[ANTIGRAVITY] }
+    run_sql(mut db, "UPDATE runs SET agent = ?, model = ?, session = ?, approved = ?, due = 0, waiting = '' WHERE id = ? AND live = 1 AND job = '' AND stop = 0",
+        [txt(next.agent), txt(next.model), txt(next.session), num(if next.approved { 1 } else { 0 }), num(r.id)])? == 1
+}
+
+/// What a new session is told of the conversation that it goes on with.
+fn handover(s: State, p: Project, j: u64) -> str {
+    let r = p.runs[j]
+    let all = turns_of(p, r.task, r.id)
+    let rows: Vec<str> = []
+    let size = 0u64
+    let from = all.len()
+    while from > 0 && rows.len() < HANDED_TURNS {
+        let old = p.runs[all[from - 1]]
+        let said = if old.output.trim().is_empty() { "(No answer. ${old.status}.)" } else { short_label(old.output, 6000) }
+        let row = "### ${if old.auto { "Threadlane told you" } else { "The person wrote" }}\n${short_label(old.prompt, 3000)}\n### ${run_name(old)} answered\n${if guest_of(s, old.node) > 0 { GUEST_NOTE } else { "" }}$said"
+        if !rows.is_empty() && size + row.len() > HANDED_TEXT { break }
+        size += row.len()
+        rows.push(move row)
+        from -= 1
+    }
+    if rows.is_empty() { return "" }
+    let asks: Vec<str> = []
+    while from > 0 && asks.len() < HANDED_ASKS {
+        from -= 1
+        let old = p.runs[all[from]]
+        if !old.auto { asks.push("- ${headline(old.prompt, 200)}") }
+    }
+    rows.reverse()
+    asks.reverse()
+    "\n\n---\nYou are in the middle of a conversation with the person. Another session of yours had it until now, so this is all you know of it. Go on as if it had been you, and do not mention the change. Look at the files, the notes and the board where you need more.${if asks.is_empty() { "" } else { "\n\nEarlier, the person wrote:\n${std.text.join(asks, "\n")}" }}\n\nThe last messages, oldest first:\n\n${std.text.join(rows, "\n\n")}\n\nEnd of the last messages. What you have to answer now is at the top."
+}
+
+test "at a usage limit the backup goes on with the conversation, and the lead's own CLI returns later" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let agents: Vec<str> = ["Codex", "Claude"]
+        assert save_projects(stamp_path("/pool", "mac"), std.json.encode(agents))
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '/pool')", [])?
+        add_project(mut db, "/code")?
+        assert save_member(mut db, [], Member { name: LEAD, agent: "Claude", model: "opus", mode: 3 })?.is_empty()
+        let talk = add_task(mut db, 1, "Add export", CHAT, [])?
+        let ask = Run { task: 0, agent: "Claude", model: "opus", role: LEAD, status: "", node: "mac", prompt: "Add export as CSV", approved: true }
+        let _ = enqueue(mut db, talk, ask)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        finish(mut db, s.projects[0].runs[0], Reply { status: DONE, output: "With a header row?", session: "c-1" })?
+        // The limit comes in the second turn. Without a backup it waits.
+        ask.prompt = "Yes"
+        ask.session = "c-1"
+        let _ = enqueue(mut db, talk, ask)?
+        hub_step(mut db, mut s)?
+        hub_step(mut db, mut s)?
+        assert (read_ticket(s.live[0].dir) ?? Ticket { agent: 9, prompt: "", node: "" }).session == "c-1"
+        let limit = Reply { status: "Failed (exit 1)", output: "Limit", session: "c-1", limit: true, wait: 600 }
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(limit))
+        hub_step(mut db, mut s)?
+        hub_step(mut db, mut s)?
+        assert s.projects[0].runs[1].job.is_empty() && s.projects[0].runs[1].waiting.contains("Team") && limited(s, "Claude", "mac")
+        // One that the person chooses now goes on at once, and knows what was said.
+        assert save_member(mut db, s.team, Member { name: LEAD, agent: "Claude", model: "opus", backup: "Codex", mode: 3 })?.is_empty()
+        for _ in 0..3 { hub_step(mut db, mut s)? }
+        let second = read_ticket(s.live[0].dir) ?? Ticket { agent: 9, prompt: "", node: "" }
+        assert second.agent == 0 && second.model.is_empty() && second.session.is_empty()
+        assert second.prompt.contains("Yes") && second.prompt.contains("Add export as CSV") && second.prompt.contains("With a header row?") && second.prompt.contains("in the middle of a conversation")
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: DONE, output: "Then with a header.", session: "x-1" }))
+        hub_step(mut db, mut s)?
+        // While the limit lasts, the next message goes to the backup at once, in the backup's session.
+        s.view.role = LEAD
+        s.view.agent = 1
+        s.target = 1
+        s.projects[0].draft = "And as JSON"
+        send_chat(mut db, mut s, true)?
+        let _ = run_sql(mut db, "UPDATE runs SET due = 0 WHERE live = 1", [])?
+        for _ in 0..3 { hub_step(mut db, mut s)? }
+        let third = read_ticket(s.live[0].dir) ?? Ticket { agent: 9, prompt: "", node: "" }
+        assert s.projects[0].tasks.len() == 1 && third.agent == 0 && third.session == "x-1" && !third.prompt.contains("in the middle of a conversation")
+        assert save_projects("${s.live[0].dir}/result", std.json.encode(Reply { status: DONE, output: "JSON too.", session: "x-1" }))
+        hub_step(mut db, mut s)?
+        // The limit is over.
+        set_option(mut db, "limit:Claude@mac", "")?
+        ask.prompt = "Thanks"
+        let _ = enqueue(mut db, talk, ask)?
+        for _ in 0..3 { hub_step(mut db, mut s)? }
+        let last = read_ticket(s.live[0].dir) ?? Ticket { agent: 9, prompt: "", node: "" }
+        assert last.agent == 1 && last.model == "opus" && last.session.is_empty() && last.prompt.contains("JSON too.")
+    }
+}
+
+test "a very long conversation goes on in a new session that knows the latest of it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let talk = add_task(mut db, 1, "Hi", CHAT, [])?
+        let s = State { projects: [], home: "/board" }
+        for n in 0..SESSION_TURNS + 1 {
+            let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", status: "", node: "Local", session: if n == 0 { "" } else { "s-1" }, prompt: "Question $n." })?
+            let _ = sync(mut db, mut s)?
+            assert seat(mut db, s, 0, n)? == (n == SESSION_TURNS)
+            let _ = sync(mut db, mut s)?
+            assert s.projects[0].runs[n].session.is_empty() == (n == 0 || n == SESSION_TURNS)
+            if n < SESSION_TURNS { finish(mut db, s.projects[0].runs[n], Reply { status: DONE, output: "Answer $n.", session: "s-1" })? }
+        }
+        let told = handover(s, s.projects[0], SESSION_TURNS)
+        assert told.contains("- Question 10.") && told.contains("Answer 39.") && !told.contains("Answer 10.") && !told.contains("Question 40.")
+        assert (told.find("Answer 38.") ?? 0) < (told.find("Answer 39.") ?? 0)
+        // A message that waited its turn was answered after the news that came in between.
+        let p = Project { tasks: [Task { id: 1, text: "Hi", kind: CHAT }], runs: [Run { id: 1, task: 0, agent: "", status: DONE, at: 30 }, Run { id: 2, task: 0, agent: "", status: DONE, at: 20 }] }
+        assert turns_of(p, 0, 0) == [1u64, 0]
+    }
+}
