@@ -259,7 +259,12 @@ time, by agent, by project and for the ten tasks that used the most. Run history
   numbers are as old as the last run.
 - Runs from before this existed are not counted.
 
+**How runs went** counts the runs that ended in that time, and shows how long agents
+worked, how long runs waited to start and how long your answers took. Each is the middle
+value, with the longest beside it. Times are kept from this version on.
+
 In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage all`.
+`threadlane history T-1` lists when each run of one task waited, asked, worked and ended.
 
 ## Give agents a role
 
@@ -745,6 +750,9 @@ always do. Running it again adds only what is missing.
 If you removed or changed an imported item, it comes back.
 
 ## Data and recovery
+
+`threadlane check` reads through the whole database and looks at the hub, the disk and your
+machines. It says what is wrong, and ends with an error if anything is.
 
 Projects, tasks, runs, answers and machines are in a SQLite database,
 `~/.threadlane-blood/threadlane.db`, in plain text and in a folder only your
