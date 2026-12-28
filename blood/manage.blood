@@ -22,6 +22,9 @@ const BOARD_FORM: str = "To change tasks that are already on the board, end your
 The other acts are \"run\" to start a task or try it again, with an \"agent\" if it should be another one, \"message\" with a \"text\" for the task's agent, \"edit\" with the task's whole new \"text\", \"stop\", \"restore\", \"later\" to set a task aside, and \"pause\" or \"resume\" without a task for the whole project. Use {\"act\":\"read\",\"task\":5} alone or with other reads to see what a task's agent did. You get it at once and can go on."
 const WAKE_FORM: str = "If you have to look again later, for example when checks have finished, end your reply with a block such as `{\"wake\":\"30m\",\"text\":\"What to do then\"}`. The time is in m, h or d, from 5m to 30d. You then continue in this session. To go on as soon as something on this repository's GitHub page is done, add what you wait for, such as `{\"until\":\"checks 7\",\"wake\":\"6h\",\"text\":\"What to do then\"}`. It can be the checks of a pull request, `merged 7`, a workflow run such as `run 123`, or `release v1.0`. Threadlane looks every minute and tells you how it ended, or that the time passed. Prefer this to looking again yourself."
 
+// How the turn begins in which an agent gets the tasks it asked to read.
+const READ_BACK: str = "Here is what you asked to read."
+
 /// The seconds in a wait such as 30m, 6h or 2d, or 0.
 fn wait_seconds(text: str) -> u64 {
     let lean = text.trim().lower()
@@ -161,7 +164,7 @@ fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply,
         reply.output = a.message.clone()
         if session.is_empty() { return false }
         let due = if look { 0u64 } else { unix_now().to_u64() + wait_seconds(wake_of(a.plan)) }
-        let parts: Vec<str> = ["Here is what you asked to read."]
+        let parts: Vec<str> = [READ_BACK.clone()]
         if look { for c in a.plan.board { parts.push(digest(p, c.task, guests(s))) } }
         let prompt = if look { std.text.join(parts, "\n\n") } else { until_text(a.plan) }
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), prompt, changes: reply.changes.clone(), due

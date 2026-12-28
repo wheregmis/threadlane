@@ -353,13 +353,16 @@ shows what agents then do without asking. If the space's maximum is lower, it sa
 - **Delegate work automatically** (Auto) includes Trust. In a trusted project,
   `threadlane approvals auto` lets a new goal start its first plan of up to
   12 tasks. The plan must stay on the same worker and in this project.
-  Mixed plans and later proposals still go to Inbox. Eligible tasks that
+  In Chat, the project's lead likewise starts up to 12 tasks when it answers
+  a message you wrote, and reports once when they have ended. **Stop all** below its
+  answer stops them and their reviews without a report. Mixed plans and later
+  proposals still go to Inbox. Eligible tasks that
   finish with changes get a separate read-only review. Sending findings
   back is manual. Delegated runs use quota and have no automatic retry
   or backup CLI.
 
 In **Approvals → Automatic work**, each feature can be
-turned off independently. New projects start with all four enabled. These
+turned off independently. New projects start with all five enabled. These
 choices apply only in Auto. Existing projects keep their worker and news
 preferences. New team members follow the project's mode unless you choose
 a stricter limit. A configured Reviewer must allow Auto and support read-only
@@ -368,6 +371,9 @@ runs.
 Run `threadlane approvals` to see the current settings. Use `on` or `off`
 to change one of them.
 
+- `threadlane approvals lead off` makes tasks from Chat wait for your approval.
+  They also wait when you talk to a member who is not the project's lead, or when
+  an agent the lead chose may not work alone here. Chat then says why.
 - `threadlane approvals plans off` sends goal plans to Inbox for approval.
 - `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and

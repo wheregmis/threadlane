@@ -9,7 +9,7 @@ const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
     "Claude also reads files and runs commands without asking. Claude and OpenCode use the worker’s file and network limits. New sites may need your approval. Use this only for projects you trust.",
-    "Includes Trust. Automatic work uses quota and can start up to 12 tasks per goal. GitHub writes still ask.",
+    "Includes Trust. Automatic work uses quota and can start up to 12 tasks for each goal or message to the lead. GitHub writes still ask.",
 ]
 // What every question about one of Claude's tools starts with. No launch or push question does.
 const TOOL_ASK: str = "Claude wants to "
@@ -168,12 +168,12 @@ priv fn verdict_mark(words: str) -> (str, u32) {
         else if words.starts_with("Declined") { ("xmark.circle.fill", MUTED) } else if words.starts_with("Saved") { ("clock", MUTED) } else { ("bubble.left", MUTED) }
 }
 
-/// What agents do in a mode: each thing, a note on it, and whether they do it without asking. `plans` is the switch for them.
+/// What agents do in a mode: each thing, a note on it, and whether they do it without asking. `plans` says whether any plan may start.
 priv fn mode_effects(m: u64, plans: bool) -> Vec<(str, str, bool)> {
     [
         ("Start the tasks you ask for", if m == 0 { "Each one waits in Inbox. Chat starts at once, except with Antigravity." } else { "Follow-ups and messages too." }, m > 0)
         ("Claude reads files and runs commands", if m < 2 { "It asks each time, except for what you always allow below." } else { "Within the machine's file and network limits. A new site may still ask. Use this only for projects you trust." }, m >= 2)
-        ("Start more work from a plan", if m < 3 { "Plans wait in Inbox." } else if !plans { "Plans wait in Inbox, because you switched this off below." } else { "Up to 12 tasks per goal. This uses your quota." }, m == 3 && plans)
+        ("Start more work from a plan", if m < 3 { "Plans wait in Inbox." } else if !plans { "Plans wait in Inbox, because you switched this off below." } else { "Up to 12 tasks at a time, from Chat or a goal. This uses your quota." }, m == 3 && plans)
         ("Change anything on GitHub", "This asks in every mode.", false)
     ].to_vec()
 }
@@ -211,7 +211,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
             let box = framed(mut v, 4.0)
             v.col("effects", ui.Box { style: box }) { mut v =>
-                let all = mode_effects(now, auto_enabled(s, p.id, "plans"))
+                let all = mode_effects(now, auto_enabled(s, p.id, "lead") || auto_enabled(s, p.id, "plans"))
                 for n in 0..all.len() {
                     let (name, note, free) = all[n]
                     if n > 0 { rule(mut v, "line$n") }
