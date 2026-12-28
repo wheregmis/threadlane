@@ -404,6 +404,7 @@ test "only the chosen tasks of a plan start, and the lead hears which were not w
         report_goals(mut db, s)?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs[3].prompt.contains("do not propose them again: Document")
+        assert decided_words("Which?\n- CSV\n- JSON", "CSV", false) == "Answered \"CSV\": Which?"
         assert decided_words("Start?", "${ONLY}[1,3]", false) == "Approved only 1 and 3: Start?"
     }
 }
