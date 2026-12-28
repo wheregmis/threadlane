@@ -34,15 +34,20 @@ folders changes the local working directory and isolates tasks, drafts and
 history. On startup, the launch directory selects the active project. Existing
 boards from the three-slot preview retain their saved content.
 
-**Chat** is a conversation with a project. Pick who you
-talk to in the message box: a member of your team, who answers with the model and effort
-set in **Team**. Without a team, pick a CLI, which uses its default model. A message is not a task
+**Chat** is a conversation with a project's lead, who answers your questions and
+proposes tasks for the rest of the team. Your team gets a member called **Lead** by
+itself, on an agent CLI that is installed. Change it in **Team**, or choose
+another member or nobody under **Project settings → Project lead**, or with
+`threadlane project lead NAME`. You can also pick another member in the message box.
+Everyone answers with the model and effort set in **Team**. Without a team, pick a CLI, which uses its default model. A message is not a task
 and stays off the board. When there is work to do, the agent proposes tasks. Once
 you approve them, they show up below its answer with their state, and open from there.
 Each agent keeps its own conversation per machine, and does not see what another one
 said. The **+** in the message box archives the conversation with the chosen agent and
 starts a new one. The page follows new messages until you scroll up. Older local
 messages stay visible and are never sent automatically.
+You can send more while an answer is being written. Those messages wait, go in
+together after it, and can be taken back until then.
 
 1. Choose **New task**, enter a prompt, select **Create task** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
@@ -372,12 +377,12 @@ to change one of them.
   data, and these settings do not guarantee isolation from all private files.
 - `threadlane approvals news on` sends each batch of GitHub news to a new
   read-only task for the original agent. An unassigned follow or an agent
-  without a read-only mode uses the Lead profile or Codex. The update is
+  without a read-only mode uses the project's lead or Codex. The update is
   marked seen when queued. The reply cannot trigger actions.
 
 **Run with whole team** or `threadlane run T-1 --team [--on MACHINE]` gives
 the original task to the first enabled member and an independent copy to
-each other enabled member. Copies keep the starting branch, dependencies
+each other enabled member, except the lead. Copies keep the starting branch, dependencies
 and goal. Each member keeps its own model and approval limit. This explicit
 assignment works in all modes. The results are separate branches.
 

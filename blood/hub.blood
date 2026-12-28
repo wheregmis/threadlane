@@ -10,6 +10,8 @@ const ANTIGRAVITY: u64 = 3
 // a failure in words, such as "Failed (exit 1)".
 const DONE: str = "Done"
 const QUEUED: str = "Queued"
+// A message in Chat that was sent while an answer was still coming. It starts after that.
+const NEXT: str = "Next"
 const RUNNING: str = "Running"
 const WAITING: str = "Waiting on you"
 const APPROVED: str = "Approved"
@@ -119,7 +121,7 @@ fn execute(cmd: std.sys.Command) -> Reply needs { std.sys.Process } {
 fn latest(p: Project, k: u64) -> str {
     for n in 0..p.runs.len() {
         let run = p.runs[p.runs.len() - 1 - n]
-        if run.task == k && !taken_back(run) { return run.status.clone() }
+        if run.task == k && run.status != NEXT && !taken_back(run) { return run.status.clone() }
     }
     QUEUED
 }
@@ -263,10 +265,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 return
             }
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
-                let installed: Vec<str> = []
-                for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { installed.push(AGENTS[a].clone()) } }
-                for m in s.team { if !p.off.contains(m.name) && installed.contains(m.agent) { installed.push("${m.name} (${headline(m.about, 200)})") } }
-                lead_prompt(r.prompt, installed, r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
+                lead_prompt(r.prompt, crew(s, p, r), r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
             }
             let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
@@ -283,14 +282,14 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
             prompt = "$prompt${hang(pictures_of(mut db, r.id)?, mut shelf)}"
             if r.delegated.is_empty() && r.session.is_empty() && !r.publish && p.tasks[r.task].kind != GOAL {
                 let chat = p.tasks[r.task].kind == CHAT
-                let board = if guest { "" } else if chat { lead_context(s, i, r.task) } else { board_lines(p, r.task, false) }
+                let board = if guest { "" } else if chat { chat_context(s, i, r) } else { board_lines(p, r.task, false) }
                 if !chat && !board.is_empty() { board = "Other open tasks in this project, for context only:\n$board" }
                 prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${if guest { manners(chat).replace("\n\n$NOTE_FORM", "") } else { manners(chat) }}"
             }
             if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work." }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
-                let board = lead_context(s, i, r.task)
+                let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { lead_context(s, i, r.task) }
                 if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
             }
             // What Threadlane wrote itself says already how the tasks stand.
@@ -441,12 +440,13 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     report_goals(mut db, s)?
     forward_news(mut db, s)?
     let _ = sync(mut db, mut s)?
+    if take_turns(mut db, s)? { let _ = sync(mut db, mut s)? }
     let queue = s.live.clone()
     queue.sort_by_key(|job| s.projects[job.project].runs[job.index].id)
     for job in queue {
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
-        if !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
+        if r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
         dispatch(mut db, s, job.project, job.index)?
         let _ = sync(mut db, mut s)?
     }
@@ -497,6 +497,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let tidied = 0i64
     let asked = 0i64
     let guessed = 0i64
+    let led = 0i64
     let told = ""
     let looked = 0i64
     let mine = false
@@ -547,6 +548,10 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if option_of(s, LEAD_MADE).is_empty() && unix_now() - led >= 5 {
+            led = unix_now()
+            make_lead(mut db, s, installed_agents(), stored_clis(home)) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         }
         if unix_now() - guessed >= 5 && !to_guess(s).is_empty() {
             guessed = unix_now()

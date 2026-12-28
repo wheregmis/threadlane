@@ -13,7 +13,7 @@ fn topic(p: Project, k: u64) -> str {
     if p.tasks[k].kind == CHAT {
         for n in 0..p.runs.len() {
             let r = p.runs[p.runs.len() - 1 - n]
-            if r.task == k && !r.auto && !r.publish && !taken_back(r) { return r.prompt.clone() }
+            if r.task == k && !r.auto && !r.publish && r.status != NEXT && !taken_back(r) { return r.prompt.clone() }
         }
     }
     p.tasks[k].text.clone()
@@ -35,18 +35,23 @@ fn talkers(s: State) -> Vec<str> {
     move names
 }
 
-/// Choose who the conversation goes on with: whoever it was with last, or the first who can be talked to.
+/// Choose who the conversation goes on with: the project's lead, unless another member still has an answer to give there.
+/// Without a lead it is whoever it was with last, or the first who can be talked to.
 /// `keep` leaves the choice alone if that one can still be talked to.
 fn meet(mut s: State, keep: bool) {
     let names = talkers(s)
     if names.is_empty() { return }
     let who = chosen(s)
-    if !names.contains(who) { who = names[0].clone() } else if keep { pick_agent(mut s, who); return }
+    if keep && names.contains(who) { pick_agent(mut s, who); return }
     let p = s.projects[s.project].clone()
+    let led = false
+    if lead_of(s, p) is .Some(m) { who = m.name.clone(); led = true } else if !names.contains(who) { who = names[0].clone() }
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
         let name = if r.role.is_empty() { r.agent.clone() } else { r.role.clone() }
-        if in_talk(p, r) && !r.publish && names.contains(name) { who = move name; break }
+        if !in_talk(p, r) || r.publish || !names.contains(name) { continue }
+        if !led || (r.live && !waits_only(r)) { who = move name }
+        break
     }
     // Also when the choice stays, because the Team page may have changed the member's CLI or model.
     pick_agent(mut s, who)
@@ -132,7 +137,7 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if p.gone_as > 0 { return }
     let k = talk_with(s)
-    let asked = k is .Some(at) && last_run(p, at) is .Some(j) && p.runs[j].request == ASK_REQUEST
+    let asked = k is .Some(at) && p.runs.any(|r| r.task == at && r.live && r.request == ASK_REQUEST)
     let small = narrow(mut v)
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>

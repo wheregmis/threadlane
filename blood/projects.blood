@@ -194,12 +194,30 @@ fn project_card(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// Whether the window is too low for the explanations in the settings, which would leave the repositories no room.
+priv fn low(mut v: ui.View<Msg>) -> bool { v.height() < 700.0 }
+
 /// The settings of the open project, over its page.
 fn project_dialog(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if !s.view.managing || p.gone_as > 0 || s.view.creating || shared_page(s.view.page) { return }
     sheet(mut v, "settings", 520.0, 20.0, .Manage) { mut v =>
         project_fields(s, mut v, "Project settings", plain_name(p), .SaveProject)
+        if !s.team.is_empty() {
+            if low(mut v) {
+                v.row("lead-row", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    v.text("leads", "Project lead", muted(mut v))
+                    v.col("lead-pick", ui.Box { w: .Fill }) { mut v => lead_menu(s, mut v) }
+                }
+            } else {
+                v.text("leads", "Project lead", muted(mut v))
+                v.spacer("lead-gap", .Fixed(1.0), .Fixed(6.0))
+                lead_menu(s, mut v)
+                v.spacer("lead-under", .Fixed(1.0), .Fixed(6.0))
+                para(mut v, "lead-about", if s.view.project_lead == NO_LEAD { "Chat opens on whoever you talked to last." } else { "Answers you in Chat and gives work to the others." }, meta(mut v))
+            }
+            v.spacer("lead-below", .Fixed(1.0), .Fixed(20.0))
+        }
         v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             button(mut v, "archive", "archivebox", "Archive project", .Quiet, .PutProject(ARCHIVED))
             push(mut v)
@@ -240,7 +258,7 @@ priv fn project_fields(s: State, mut v: ui.View<Msg>, title: str, usual: str, do
     v.spacer("under", .Fixed(1.0), .Fixed(6.0))
     if !all.is_empty() {
         // What the rest of the dialog leaves in a low window, also with a message of three lines.
-        let room = v.height() * 0.86 - 366.0
+        let room = v.height() * 0.86 - 366.0 - if !s.view.managing || s.team.is_empty() { 0.0 } else if low(mut v) { 12.0 } else { 96.0 }
         let tall = all.len().to_f32() * 44.0
         v.scroll("list", ui.Box { w: .Fill, h: .Fixed(if tall > room { room } else { tall }) }) { mut v =>
             for n in 0..all.len() { repo_row(s, mut v, n) }
@@ -256,8 +274,10 @@ priv fn project_fields(s: State, mut v: ui.View<Msg>, title: str, usual: str, do
         // Only the computer that has the board can show its folders.
         else if linked(s) is .None { button(mut v, "choose", "folder", "Choose folders", .Secondary, .AddRepos([])) }
     }
-    v.spacer("beneath", .Fixed(1.0), .Fixed(8.0))
-    para(mut v, "about", if all.len() > 1 { "Every task gets a copy of each. Chat runs in the main one, and other machines have only that one." } else { "One is enough. With more, every task can change all of them." }, meta(mut v))
+    if !(s.view.managing && !s.team.is_empty() && low(mut v)) {
+        v.spacer("beneath", .Fixed(1.0), .Fixed(8.0))
+        para(mut v, "about", if all.len() > 1 { "Every task gets a copy of each. Chat runs in the main one, and other machines have only that one." } else { "One is enough. With more, every task can change all of them." }, meta(mut v))
+    }
     if !s.view.notice.is_empty() {
         v.spacer("over", .Fixed(1.0), .Fixed(10.0))
         para(mut v, "wrong", s.view.notice, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))

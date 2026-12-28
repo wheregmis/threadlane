@@ -497,6 +497,22 @@ test "gallery renders Chat to THREADLANE_GALLERY" {
         shot(mut own, dir, "chat-team", 1240.0, 760.0)
         on(mut own, .Menu(TALK_TO, 0), mut cmds)
         shot(mut own, dir, "chat-team-to", 1240.0, 760.0)
+        // The lead of a team, with a message that waits for its answer, and the setting for it.
+        own.view.menu = Menu {}
+        own.team.push(Member { name: LEAD, agent: "Claude", model: "opus#high", about: LEAD_ABOUT })
+        for n in 0..3u64 { own.projects[0].runs[n].agent = "Claude"; own.projects[0].runs[n].role = LEAD }
+        own.projects[0].runs.push(Run { id: 45, task: 6, agent: "Claude", role: LEAD, node: "Local", status: RUNNING, live: true, session: "c", job: "j", since: 1000000 - 12, prompt: "And who hears about a job that failed for good?", output: "Nobody does today. I am checking whether the mailer can be reused." })
+        own.projects[0].runs.push(Run { id: 46, task: 6, agent: "Claude", role: LEAD, node: "Local", status: NEXT, live: true, waiting: LINED_UP, prompt: "If it can, send the owner one mail a day at most." })
+        own.live.push(Live { project: 0, index: 5, dir: "unused" })
+        own.live.push(Live { project: 0, index: 6, dir: "" })
+        on(mut own, .Go(.Chat), mut cmds)
+        shot(mut own, dir, "chat-lead", 1240.0, 760.0)
+        on(mut own, .Manage, mut cmds)
+        shot(mut own, dir, "lead-setting", 1240.0, 760.0)
+        shot(mut own, dir, "lead-setting-small", 860.0, 560.0)
+        on(mut own, .Menu(LEADER, 0), mut cmds)
+        shot(mut own, dir, "lead-setting-open", 1240.0, 760.0)
+        shot(mut own, dir, "lead-setting-open-small", 860.0, 560.0)
         // A message that waits for a yes, then the answer being written.
         s.projects[0].runs.push(Run { id: 45, task: 6, agent: "Codex", node: "Local", status: WAITING, live: true, session: "c", prompt: "And who hears about a job that failed for good?" })
         s.live.push(Live { project: 0, index: 5, dir: "unused", request: "/x", question: "Start Codex on Local in /Users/you/code/web?\nAnd who hears about a job that failed for good?" })
