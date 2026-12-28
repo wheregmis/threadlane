@@ -179,7 +179,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         }
         if !any { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => para(mut v, "words", "Nothing yet. Choose Always allow on a question in Inbox to add a command or a reading tool.", quiet) } } }
         v.spacer("space2", .Fixed(1.0), .Fixed(8.0))
-        para(mut v, "always", "GitHub changes and agent questions always wait for you. Space and team limits can restrict this mode.", quiet)
+        para(mut v, "always", "GitHub changes always wait for you. So do agent questions, except those the lead can answer in Auto. Space and team limits can restrict this mode.", quiet)
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
         let label = strong(mut v)
         v.text("cap", "Maximum for every project in this space", label)

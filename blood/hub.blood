@@ -47,6 +47,8 @@ const TIMED_OUT: str = "Timed out"
     // The approved plan covers this run's launch question.
     approved: bool = false
     @std.Json(omit_empty) delegated: str = ""
+    // The project's lead has heard of its question or its end.
+    told: bool = false
     // Empty for the CLI's own default.
     @std.Json(omit_empty) model: str = ""
     // Set after a failure that passes: when to start again, and how often that happened.
@@ -438,6 +440,8 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     }
     let _ = sync(mut db, mut s)?
     report_goals(mut db, s)?
+    let _ = sync(mut db, mut s)?
+    follow_up(mut db, s)?
     forward_news(mut db, s)?
     let _ = sync(mut db, mut s)?
     if take_turns(mut db, s)? { let _ = sync(mut db, mut s)? }
