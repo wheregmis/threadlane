@@ -19,9 +19,9 @@ namespace threadlane
 /// A press on a notification: of which space, on what, and which button. Empty means the notification itself.
 struct Press { space: str = "", id: str = "", act: str = "", text: str = "" }
 
-/// See notify.m.
+/// See notify.m and notify_linux.c.
 extern service NoticeSys {
-    fn start() = "threadlane_notices_start"
+    fn start(dir: [u8], space: [u8]) = "threadlane_notices_start"
     fn next(mut out: [u8]) -> u64 = "threadlane_notices_next"
     fn remove(id: [u8]) = "threadlane_notices_remove"
     fn show(id: [u8], title: [u8], line: [u8], body: [u8], acts: [u8], reply: u32, view: u32, may_ask: u32) = "threadlane_notices_show"
@@ -203,7 +203,7 @@ fn next_press() -> Option<Press> needs { NoticeSys } {
     read_press(std.bytes.to_str(room.view_of()[0..size]) ?? "")
 }
 
-priv fn read_press(row: str) -> Option<Press> {
+fn read_press(row: str) -> Option<Press> {
     let slash = row.find("/") ?? return .None
     let rest = row[slash + 1..row.len()].clone()
     let end = rest.find("\n") ?? return .None
@@ -223,10 +223,25 @@ fn take_notices(mut s: State) needs { std.sys.Fs } {
 
 priv fn notices_of(s: State) -> str { std.json.encode(Notices { told: s.told.clone(), held: s.held.clone(), gathered: s.gathered, watched: s.watched.clone() }) }
 
-/// The UI library has no notifications on Linux, so the desktop's own service shows them there. Pressing one does nothing.
-priv fn notify_linux(a: Alert) needs { std.sys.Process } {
-    let body = "${if a.line.is_empty() { "" } else { "${a.line}\n" }}${a.body}".replace("&", "&amp;").replace("<", "&lt;")
-    let _ = detached(std.sys.argv_command(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "--", "Threadlane", "0", "threadlane-blood", std.json.encode(a.title), std.json.encode(body), "[]", "{}", "-1"]))
+/// Take up presses: of one space, or of all without a name. macOS ignores both, because it hands them only to the app.
+fn hear_presses(space: str) needs { NoticeSys, std.sys.Env } { NoticeSys.start(std.bytes.of_str("${root_dir()}/shown").view_of(), std.bytes.of_str(space).view_of()) }
+
+/// Leave them to another process.
+fn ignore_presses() needs { NoticeSys } { NoticeSys.start(std.bytes.of_str("").view_of(), std.bytes.of_str("").view_of()) }
+
+/// Open a window for a press, as macOS does by itself. The window answers it.
+fn open_for(x: Press) needs { std.sys.Env, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return
+    let root = root_dir()
+    // The root folder is nobody's project, so the window picks one, as from the application menu.
+    let line: Vec<str> = ["/usr/bin/env", "-C", "/", "-u", "THREADLANE_WORKSPACE", "THREADLANE_SPACES=$root", "THREADLANE_BLOOD_HOME=$root", exe, "--pressed", "${x.space}/${x.id}\n${x.act}\n${x.text}"]
+    // A hub that started at login does not know the screen. systemd does, once the desktop has started.
+    if (std.os.env("WAYLAND_DISPLAY") ?? "").is_empty() && (std.os.env("DISPLAY") ?? "").is_empty() {
+        let first: Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--"]
+        for word in line { first.push(word.clone()) }
+        line = move first
+    }
+    let _ = detached(std.sys.argv_command(line))
 }
 
 fn show_badge(mut s: State) needs { ui.desktop.Host } {
@@ -238,7 +253,7 @@ fn show_badge(mut s: State) needs { ui.desktop.Host } {
 
 /// Show what is new. The hub does this while no window is open, and does not ask for permission.
 /// Outside an app bundle, macOS shows no notifications.
-fn alert(mut s: State, space: str, now: i64, window: bool) needs { std.sys.Fs, std.sys.Clock, NoticeSys, std.sys.Process } {
+fn alert(mut s: State, space: str, now: i64, window: bool) needs { std.sys.Fs, std.sys.Clock, NoticeSys } {
     let was = notices_of(s)
     let (post, gone) = announce(mut s, now)
     let clock = std.time.local(std.time.Timestamp { ns: now * 1000000000 }) ?? std.time.at_offset(std.time.Timestamp { ns: now * 1000000000 }, 0)
@@ -248,7 +263,6 @@ fn alert(mut s: State, space: str, now: i64, window: bool) needs { std.sys.Fs, s
     if next != was { let _ = save_projects("${s.home}/notices.json", next) }
     for id in gone { NoticeSys.remove(std.bytes.of_str("$space/$id").view_of()) }
     for a in show {
-        if !std.os.macos() { notify_linux(a); continue }
         NoticeSys.show(std.bytes.of_str("$space/${a.id}").view_of(), std.bytes.of_str(a.title).view_of(), std.bytes.of_str(a.line).view_of(), std.bytes.of_str(a.body).view_of(),
             std.bytes.of_str(std.text.join(a.acts, "\n")).view_of(), if a.reply { 1u32 } else { 0u32 }, if a.view { 1u32 } else { 0u32 }, if window { 1u32 } else { 0u32 })
     }

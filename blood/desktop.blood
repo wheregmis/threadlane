@@ -619,9 +619,10 @@ priv fn hold_front() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env,
     .Some(std.sys.Fs.lock_path_within("${root_dir()}/window.lock", std.time.seconds(1)) ?? return .None)
 }
 
-fn desktop() -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+/// `pressed` is the press on a notification that opened this window, or empty.
+fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
     // First, because macOS hands over a press on a notification as soon as the app runs.
-    NoticeSys.start()
+    hear_presses("")
     // While this is held, the hubs leave notifications to this window.
     let front = hold_front()
     defer { if move front is .Some(held) { held.release() } }
@@ -676,7 +677,7 @@ fn desktop() -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.sys.Env, std.sys.C
     defer r.close()
     r.font(FACE_ITALIC, ITALIC)
     // A press on a notification, and whether the window already went to its space for it.
-    let press: Option<Press> = .None
+    let press = read_press(pressed)
     let went = false
     while r.next(mut s,
         |state, mut sh| {
