@@ -90,6 +90,8 @@ fn stuck_words(p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Clock } {
         if r.waiting.is_empty() || !unmet(p, r.task).is_empty() || r.waiting.ends_with(" is busy") || r.waiting.contains(" already has ") { return "" }
         return "It has not started for ${time_words((now - r.since).to_i64())}: ${r.waiting} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
     }
+    // It may start, and its worker waits for a free place on this computer.
+    if r.status == APPROVED { return "" }
     let sign = (stamp("${r.job}/progress") / 1000000000).to_u64()
     let quiet = now - if sign > r.since && sign <= now { sign } else { r.since }
     if quiet < STUCK { return "" }
@@ -228,7 +230,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
                 asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
             }
             // One that cannot start gives way to one that can.
-            if last_work(p, next[n].task) is .Some(j) && p.runs[j].slow { let _ = run_sql(mut tx, "UPDATE runs SET status = '$CANCELLED', output = 'It could not start, so the lead tried another way.', waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = ''", [num(p.runs[j].id)])? }
+            if last_work(p, next[n].task) is .Some(j) && p.runs[j].slow { let _ = run_sql(mut tx, "UPDATE runs SET status = '$CANCELLED', output = 'It could not start, so the lead tried another way.', waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = '' AND request = ''", [num(p.runs[j].id)])? }
             if enqueue(mut tx, c.task, next[n])? == 0 { said.push("$name is busy, so nothing was sent to it."); continue }
             let _ = run_sql(mut tx, "UPDATE tasks SET reported = 0 WHERE id = ? AND goal = ?", [num(c.task), num(goal)])?
             if !asked { fixed.push(c.task) }
@@ -443,6 +445,8 @@ test "a task that cannot start or shows nothing wakes the lead once, and can go 
         // One that runs counts from the last thing it showed.
         r.job = "/none"
         assert stuck_words(s.projects[0], r).contains("has shown nothing new")
+        r.status = APPROVED
+        assert stuck_words(s.projects[0], r).is_empty()
         follow_up(mut db, s)?
         let _ = sync(mut db, mut s)?
         let turn = lead_turn(s)
@@ -456,5 +460,14 @@ test "a task that cannot start or shows nothing wakes the lead once, and can go 
         follow_up(mut db, s)?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs.len() == count
+        // One that has ended since and waits for a yes keeps its answer.
+        let own = s.projects[0].runs[count - 1].id
+        let _ = run_sql(mut db, "UPDATE runs SET told = 2, request = '$PLAN_REQUEST', output = 'Built.' WHERE id = ?", [num(own)])?
+        let _ = enqueue(mut db, talk, Run { task: 0, agent: "Codex", role: LEAD, status: "", node: "Local", session: "s", prompt: "${NEWS}T-$build failed.", auto: true })?
+        let _ = sync(mut db, mut s)?
+        settle_turn(mut db, s, lead_turn(s), "/none", Reply { status: DONE, output: "```threadlane\n{\"board\":[{\"act\":\"run\",\"task\":$build}]}\n```", session: "s" })?
+        let _ = sync(mut db, mut s)?
+        let kept = s.projects[0].runs[count - 1]
+        assert lead_turn(s).output.contains("T-$build is busy") && kept.live && kept.output == "Built."
     }
 }
