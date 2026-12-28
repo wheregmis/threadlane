@@ -704,8 +704,8 @@ It brings over:
 
 - The team, with each agent's instructions, model and first other CLI as backup.
   Spaces in names become `-`.
-- Tasks that are not archived or cancelled. Finished ones keep their result, and
-  the others wait until you run them. A session or worktree does not come along.
+- Tasks. Finished ones keep their result, and the others wait until you run them.
+  Archived and cancelled ones go into the archive. A session or worktree does not come along.
 - Repeating routines, paused, because the Rust app may still run them. Read each
   one before `threadlane routine resume R-1`: its text can name tools that only
   the Rust app has. Each keeps its time zone.
@@ -715,8 +715,8 @@ It brings over:
 A team member you already have stays as it is. The import names the ones whose
 instructions differ in the Rust app.
 
-Approval rules are
-left behind, so agents ask again. Running it again adds only what is missing.
+Permissions are not copied, so agents ask again. The import names what some could
+always do. Running it again adds only what is missing.
 If you removed or changed an imported item, it comes back.
 
 ## Data and recovery
