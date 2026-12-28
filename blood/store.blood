@@ -336,6 +336,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
         s.team = move team
         // Another process may have removed the one picked here.
         if find_member(s.team, s.view.role) is .None { s.view.role = "" }
+        if s.view.page == .Chat { meet(mut s, true) }
         changed = true
     }
     // One read transaction, so a run never arrives before its task.

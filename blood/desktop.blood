@@ -81,8 +81,8 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         s.view.notice = "Enter a message."
         return
     }
-    if !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: picked(s), status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    if !pressed && !model_ready(mut s) { return }
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
     // Keep a conversation on the same project, machine and provider.
     let known: Option<u64> = .None

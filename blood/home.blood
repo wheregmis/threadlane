@@ -149,6 +149,30 @@ test "Chat opens with whoever the conversation was with" {
     assert chosen(s) == "Codex"
 }
 
+test "Chat is with the team, on the model each member has" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    s.projects = [Project { tasks: [Task { text: "a", kind: CHAT }], runs: [Run { task: 0, agent: "Claude", role: "Reviewer", status: DONE }, Run { task: 0, agent: "Codex", status: DONE }] }]
+    s.team = [Member { name: "Engineer", agent: "Codex", model: "gpt-6#high" }, Member { name: "Reviewer", agent: "Claude", model: "opus#low" }]
+    // The last message was to a plain CLI, so it goes on with the member before that.
+    on(mut s, .Go(.Chat), mut cmds)
+    assert talkers(s) == ["Engineer", "Reviewer"] && chosen(s) == "Reviewer" && s.view.agent == CLAUDE && talk_model(s) == "opus#low"
+    // A model picked for a task does not follow into Chat, and a change on the Team page does.
+    s.view.picks[CLAUDE] = "haiku"
+    assert talk_model(s) == "opus#low"
+    s.team[1].agent = "Codex"
+    s.team[1].model = ""
+    s.projects[0].draft = "Hi"
+    on(mut s, .Go(.Chat), mut cmds)
+    assert chosen(s) == "Reviewer" && s.view.agent == CODEX && talk_model(s).is_empty()
+    // Who is switched off here is not offered. The CLIs are, when nobody of the team is left.
+    s.projects[0].off = ["Reviewer"]
+    on(mut s, .Go(.Chat), mut cmds)
+    assert chosen(s) == "Engineer" && talk_model(s) == "gpt-6#high"
+    s.projects[0].off = ["Reviewer", "Engineer"]
+    assert talkers(s).len() == AGENTS.len()
+}
+
 test "Home lists the latest end of each task, newest first, and leaves out what still runs" {
     let s = State {}
     s.projects = [Project { tasks: [Task { text: "a" }, Task { text: "b" }], runs: [Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 5, task: 0, agent: "Codex", status: "Done" }, Run { id: 6, task: 1, agent: "Codex", status: "Running", live: true }] }
