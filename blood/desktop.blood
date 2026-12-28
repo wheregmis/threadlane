@@ -125,7 +125,15 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.selected = s.projects[i].tasks[k].clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
-        .Go(page) => { if page == 4 { s.login = at_login(); sweep_later("look") } }
+        .Go(page) => {
+            if page == 4 { sweep_later("look") }
+            if page == SETTINGS { s.login = at_login() }
+        }
+        .Look(n) => {
+            if !save_projects("${s.home}/settings.json", std.json.encode(Settings { look: n })) { s.notice = "Could not save this setting."; return }
+            s.settings.look = n
+            apply_look(mut s)
+        }
         .Sweep => { s.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
         .SaveTask => {
             let .Some(k) = s.task else { return }
@@ -326,6 +334,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         return 2u8
     } }
     if !select_folder(mut s, cwd) { return 2u8 }
+    s.settings = stored_settings(s.home)
+    apply_look(mut s)
     let ticks = 0u64
     let _ = ensure_hub(s.home)
     // Each CLI takes seconds to list its models, so another process asks them.
@@ -335,8 +345,8 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     defer r.close()
     r.font(FACE_ITALIC, ITALIC)
     while r.next(mut s,
-        |_state, mut sh| {
-            sh.window(ui.app.MAIN, "Threadlane", 1240.0, 760.0)
+        |state, mut sh| {
+            sh.window_with(ui.app.MAIN, "Threadlane", ui.app.WindowSpec { theme: if state.light { .Light } else { .Dark }, ..ui.app.WindowSpec.standard(1240.0, 760.0) })
             sh.every("sync", std.time.millis(500), .Tick)
         },
         |_id, state, mut v| draw(state, mut v),
@@ -351,12 +361,13 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
             ticks += 1
+            if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             on(mut state, move msg, mut cmds)
-            if state.page == 4 && !state.scanning {
-                update_machines(mut state)
+            if (state.page == 4 || state.page == SETTINGS) && !state.scanning {
+                if state.page == 4 { update_machines(mut state) }
                 state.copies = stored_copies(state.home)
                 if state.upgrading {
                     let found = stored_update(state.home)

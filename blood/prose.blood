@@ -3,8 +3,8 @@ namespace threadlane
 const FACE_ITALIC: u8 = ui.FACE_USER
 // The system font's own italic file opens at its thinnest weight.
 const ITALIC: str = "HelveticaNeue-Italic"
-const LINK: u32 = 0x7cb7ff
-const CODE_INK: u32 = 0xd4d4d8
+const LINK: u32 = LINKED
+const CODE_INK: u32 = SOFT
 
 /// A stretch of text with one look. `link` is a web address, and only set when it is safe to open.
 @derive(Eq) priv struct Piece { text: str, bold: bool = false, italic: bool = false, code: bool = false, gone: bool = false, link: str = "" }
@@ -17,7 +17,7 @@ priv struct Leaf { left: f32, quotes: u64, mark: str, body: Body }
 fn prose(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
     // Parsing and measuring happen only when the text or the room changes.
     let rev = std.hash.wyhash(std.bytes.of_str(text).view_of(), width.to_u64())
-    v.col_rev(key, rev, ui.Box { gap: 7.0 }) { mut v =>
+    v.col_rev(key, themed(v, rev), ui.Box { gap: 7.0 }) { mut v =>
         let leaves = parse(text)
         for n in 0..leaves.len() {
             let l = leaves[n]
@@ -87,7 +87,7 @@ priv fn leaf(mut v: ui.View<Msg>, n: u64, l: Leaf, room: f32) {
     let (left, quotes, mark) = (l.left, l.quotes, l.mark.clone())
     v.row("block$n", ui.Box {}) { mut v =>
         if quotes > 0 {
-            let bar = v.style(ui.Style { bg: .Some(rgb(PICKED)), radius: 1.0 })
+            let bar = v.style(ui.Style { bg: .Some(rgb(v, PICKED)), radius: 1.0 })
             v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: bar })
         }
         let used = if quotes > 0 { 2.0f32 } else { 0.0 }
@@ -109,7 +109,7 @@ priv fn leaf(mut v: ui.View<Msg>, n: u64, l: Leaf, room: f32) {
 }
 
 priv fn code_block(mut v: ui.View<Msg>, text: str) {
-    let well = v.style(ui.Style { bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 7.0, pad: ui.Insets.xy(11.0, 8.0) })
+    let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 7.0, pad: ui.Insets.xy(11.0, 8.0) })
     v.col("code", ui.Box { style: well }) { mut v =>
         let mono = face(mut v, 12.0, ui.FACE_MONO, CODE_INK)
         para(mut v, "text", text, mono)
@@ -189,7 +189,7 @@ priv fn font_of(p: Piece, size: f32) -> ui.Font {
 /// Text in several looks, wrapped here because one text node has one look.
 priv fn runs(mut v: ui.View<Msg>, key: str, line: Vec<Piece>, size: f32, color: u32, width: f32) {
     if line.len() == 1 && !line[0].code && line[0].link.is_empty() && !line[0].gone {
-        let st = v.style(ui.Style { font: font_of(line[0], size), color: .Some(rgb(color)) })
+        let st = v.style(ui.Style { font: font_of(line[0], size), color: .Some(rgb(v, color)) })
         para(mut v, key, line[0].text, st)
         return
     }
@@ -201,7 +201,7 @@ priv fn runs(mut v: ui.View<Msg>, key: str, line: Vec<Piece>, size: f32, color: 
                     let p = rows[i][j]
                     let ink = if !p.link.is_empty() { LINK } else if p.gone { FAINT } else if p.code { CODE_INK } else { color }
                     let st = v.style(ui.Style {
-                        font: font_of(p, size), color: .Some(rgb(ink)), pad: ui.Insets.zero()
+                        font: font_of(p, size), color: .Some(rgb(v, ink)), pad: ui.Insets.zero()
                     })
                     if p.link.is_empty() { v.text("run$j", p.text, st) } else { v.button_styled("run$j", p.text, st, .Link(p.link.clone())) }
                 }
@@ -303,11 +303,11 @@ priv fn table(mut v: ui.View<Msg>, rows: Vec<Vec<Vec<Piece>>>, width: f32) {
             break
         }
     }
-    let well = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(LINE)), radius: 7.0, clip_children: true })
+    let well = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 7.0, clip_children: true })
     v.col("table", ui.Box { w: .Hug, style: well }) { mut v =>
         for r in 0..rows.len() {
             if r > 0 { rule(mut v, "rule$r") }
-            let st = v.style(ui.Style { bg: .Some(if r == 0 { rgb(RAISED) } else { ui.Color.clear() }) })
+            let st = v.style(ui.Style { bg: .Some(if r == 0 { rgb(v, RAISED) } else { ui.Color.clear() }) })
             v.row("row$r", ui.Box { w: .Hug, style: st }) { mut v =>
                 for c in 0..count {
                     let cell = rows[r][c].clone()

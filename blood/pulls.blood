@@ -224,9 +224,9 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
         let link = meta(mut v)
         v.text("url", p.url, link)
         if p.news.is_empty() { return }
-        let well = v.style(ui.Style { bg: .Some(rgb(BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
+        let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
         v.col("news", ui.Box { gap: 4.0, style: well }) { mut v =>
-            let mono = face(mut v, 12.0, ui.FACE_MONO, 0xd4d4d8)
+            let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
             let lines = std.text.lines(news_text(p))
             for n in 0..lines.len() { para(mut v, "line$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
         }

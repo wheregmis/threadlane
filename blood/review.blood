@@ -139,12 +139,12 @@ priv fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
 /// A run's changed files, each one a way into the review.
 fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
     let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), j * 2 + if idle { 1 } else { 0 })
-    v.col_rev("changes", rev, ui.Box {}) { mut v =>
+    v.col_rev("changes", themed(v, rev), ui.Box {}) { mut v =>
         let d = read_diff(run.changes)
         let added = 0u64
         let removed = 0u64
         for f in d.files { added += f.added; removed += f.removed }
-        let well = v.style(ui.Style { bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 8.0, clip_children: true })
+        let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 8.0, clip_children: true })
         v.col("well", ui.Box { style: well }) { mut v =>
             v.row("head", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
                 icon(mut v, "icon", "arrow.triangle.branch", 12.0, MUTED)
@@ -158,7 +158,7 @@ fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
             for n in 0..d.files.len() {
                 rule(mut v, "rule$n")
                 if n == 8 {
-                    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(MUTED)), pad: ui.Insets.xy(12.0, 7.0) })
+                    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(12.0, 7.0) })
                     v.text("more", "${d.files.len() - 8} more in the review", quiet)
                     break
                 }
@@ -169,7 +169,7 @@ fn changes(run: Run, j: u64, idle: bool, mut v: ui.View<Msg>) {
 }
 
 priv fn file_row(mut v: ui.View<Msg>, key: str, f: Changed, here: bool, move msg: Msg) {
-    let st = ui.Style { bg: .Some(if here { rgb(PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(HOVER)), pad: ui.Insets.xy(12.0, 0.0) }
+    let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), pad: ui.Insets.xy(12.0, 0.0) }
     press(mut v, key, "${f.path}, ${f.added} added, ${f.removed} removed", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let ink = face(mut v, 12.0, ui.FACE_MONO, if here { INK } else { CODE_INK })
         v.text("path", tail_label(f.path, if here || key.starts_with("pick") { 22 } else { 58 }), ink)
@@ -191,9 +191,9 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
     if d.files.is_empty() { return }
     let at = if s.review.file < d.files.len() { s.review.file } else { 0 }
     let f = d.files[at]
-    let well = v.style(ui.Style { bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 10.0, clip_children: true })
+    let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, clip_children: true })
     v.row("review", ui.Box { h: .Fill, style: well }) { mut v =>
-        let side = v.style(ui.Style { bg: .Some(rgb(CARD)) })
+        let side = v.style(ui.Style { bg: .Some(rgb(v, CARD)) })
         v.col("files", ui.Box { w: .Fixed(250.0), h: .Fill, style: side }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
                 let name = strong(mut v)
@@ -204,7 +204,7 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
                 for n in 0..d.files.len() { file_row(mut v, "pick$n", d.files[n], n == at, .Review(s.review.run, n)) }
             }
         }
-        let edge = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+        let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         v.col("file", ui.Box { h: .Fill }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 14.0, right: 6.0 } }) { mut v =>
@@ -213,8 +213,8 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
                 counts(mut v, f.added, f.removed)
                 push(mut v)
                 if d.files.len() > 1 {
-                    ui.kit.icon_button(mut v, "prev", "Previous file", "chevron.up", .Sm, .Ghost, .Dark, .Review(s.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
-                    ui.kit.icon_button(mut v, "next", "Next file", "chevron.down", .Sm, .Ghost, .Dark, .Review(s.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
+                    ui.kit.icon_button(mut v, "prev", "Previous file", "chevron.up", .Sm, .Ghost, theme(v), .Review(s.review.run, if at == 0 { d.files.len() - 1 } else { at - 1 }))
+                    ui.kit.icon_button(mut v, "next", "Next file", "chevron.down", .Sm, .Ghost, theme(v), .Review(s.review.run, if at + 1 == d.files.len() { 0 } else { at + 1 }))
                 }
                 button(mut v, "close", "", "Close", .Quiet, .CloseReview)
             }
@@ -229,11 +229,11 @@ priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
     // The rows are many and rarely change, so they are built again only when one is marked.
     let seen = std.json.encode(s.review.marked)
     let rev = std.hash.wyhash(std.bytes.of_str(seen).view_of(), std.hash.wyhash(std.bytes.of_str(s.projects[s.project].runs[s.review.run].changes).view_of(), f.first * 65536 + v.width().to_u64()))
-    v.col_rev("all", rev, ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+    v.col_rev("all", themed(v, rev), ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
         let end = if f.end - f.first > FILE_ROWS { f.first + FILE_ROWS } else { f.end }
         for n in f.first..end { diff_row(mut v, n, d.rows[n], s.review.marked.contains(n)) }
         if end < f.end {
-            let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(MUTED)), pad: ui.Insets.xy(14.0, 8.0) })
+            let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, MUTED)), pad: ui.Insets.xy(14.0, 8.0) })
             para(mut v, "more", "${f.end - end} more lines. Open the file in the task's copy to read them.", quiet)
         }
     }
@@ -241,18 +241,18 @@ priv fn file_rows(s: State, d: Diff, f: Changed, mut v: ui.View<Msg>) {
 
 priv fn diff_row(mut v: ui.View<Msg>, n: u64, r: Row, marked: bool) {
     let (ink, fill) = match r.side {
-        .Added => (0xbbf7d0u32, wash(BG, GREEN, 0.12))
-        .Removed => (0xfecacau32, wash(BG, RED, 0.12))
-        .Hunk => (FAINT, rgb(CARD))
+        .Added => (ADDED, wash(v, BG, GREEN, 0.12))
+        .Removed => (GONE, wash(v, BG, RED, 0.12))
+        .Hunk => (FAINT, rgb(v, CARD))
         .Note => (MUTED, ui.Color.clear())
         .Same => (MUTED, ui.Color.clear())
     }
-    let st = v.style(ui.Style { bg: .Some(if marked { wash(BG, BLUE, 0.30) } else { fill }), hover_bg: .Some(if marked { wash(BG, BLUE, 0.36) } else { wash(BG, BLUE, 0.16) }), pad: ui.Insets.xy(0.0, 1.0) })
+    let st = v.style(ui.Style { bg: .Some(if marked { wash(v, BG, BLUE, 0.30) } else { fill }), hover_bg: .Some(if marked { wash(v, BG, BLUE, 0.36) } else { wash(v, BG, BLUE, 0.16) }), pad: ui.Insets.xy(0.0, 1.0) })
     v.row("row$n", ui.Box { style: st }) { mut v =>
-        let quiet = v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, align: .Right }, color: .Some(rgb(if marked { INK } else { 0x5c5c66 })) })
+        let quiet = v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, align: .Right }, color: .Some(rgb(v, if marked { INK } else { DIM })) })
         v.text_box("no", if r.no == 0 { " " } else { "${r.no}" }, .Fixed(44.0), .Hug, quiet)
         let mono = face(mut v, 12.0, ui.FACE_MONO, ink)
-        v.text_box("sign", match r.side { .Added => "+", .Removed => "−", _ => " " }, .Fixed(22.0), .Hug, v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, align: .Center }, color: .Some(rgb(ink)) }))
+        v.text_box("sign", match r.side { .Added => "+", .Removed => "−", _ => " " }, .Fixed(22.0), .Hug, v.style(ui.Style { font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, align: .Center }, color: .Some(rgb(v, ink)) }))
         para(mut v, "text", if r.text.is_empty() { " " } else { r.text.replace("\t", "    ") }, mono)
     }
     if r.side == .Note { return }

@@ -58,7 +58,7 @@ fn worker_line(p: Project, k: u64) -> str {
 
 fn task_card(p: Project, k: u64, mut v: ui.View<Msg>) {
     let card = ui.Style {
-        bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(HOVER)), border_w: 1.0, border: .Some(rgb(0x2e2e35))
+        bg: .Some(rgb(v, SHEET)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, EDGE))
         radius: 9.0, pad: ui.Insets.all(12.0)
     }
     let status = state(p, k)
@@ -77,7 +77,7 @@ fn task_card(p: Project, k: u64, mut v: ui.View<Msg>) {
 }
 
 fn task_row(p: Project, k: u64, mut v: ui.View<Msg>) {
-    let st = ui.Style { hover_bg: .Some(rgb(CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
     let status = state(p, k)
     let name = headline(p.tasks[k], 90)
     press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
@@ -107,7 +107,7 @@ fn board(s: State, mut v: ui.View<Msg>) {
         let quiet = muted(mut v)
         v.text("total", if open.len() == 1 { "1 task" } else { "${open.len()} tasks" }, quiet)
         push(mut v)
-        ui.kit.segments(mut v, "mode", ["Board", "List"], if s.list { 1u64 } else { 0u64 }, 130.0, .Dark) { i =>
+        ui.kit.segments(mut v, "mode", ["Board", "List"], if s.list { 1u64 } else { 0u64 }, 130.0, theme(v)) { i =>
             // Choosing the view already shown changes nothing.
             if (i == 1) == s.list { .Go(2) } else { .List }
         }
@@ -123,12 +123,12 @@ fn board(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
-    let lane = v.style(ui.Style { bg: .Some(rgb(0x121215)), radius: 11.0, pad: ui.Insets.all(8.0) })
+    let lane = v.style(ui.Style { bg: .Some(rgb(v, LANE)), radius: 11.0, pad: ui.Insets.all(8.0) })
     v.row("lanes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for i in 0..4u64 {
             v.col(LANES[i], ui.Box { w: .Fill, h: .Fill, style: lane, gap: 8.0 }) { mut v =>
                 v.row("title", ui.Box { align: .Center, gap: 7.0, h: .Fixed(28.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    let dot = v.style(ui.Style { bg: .Some(rgb([MUTED, BLUE, AMBER, GREEN][i])), radius: 4.0 })
+                    let dot = v.style(ui.Style { bg: .Some(rgb(v, [MUTED, BLUE, AMBER, GREEN][i])), radius: 4.0 })
                     v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
                     let name = strong(mut v)
                     let quiet = meta(mut v)
@@ -255,7 +255,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             model_menu(s, mut v, true)
             if running {
                 v.row("busy", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
-                    ui.kit.spinner(mut v, "spin", 12.0, rgb(BLUE))
+                    ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE))
                     let quiet = muted(mut v)
                     v.text("label", "In progress", quiet)
                     push(mut v)
@@ -303,7 +303,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
 
 /// What the person wrote, set apart from the agent's words.
 fn said(mut v: ui.View<Msg>, text: str) {
-    let bubble = v.style(ui.Style { bg: .Some(rgb(PICKED)), radius: 11.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let bubble = v.style(ui.Style { bg: .Some(rgb(v, PICKED)), radius: 11.0, pad: ui.Insets.xy(12.0, 8.0) })
     v.row("said", ui.Box { justify: .End }) { mut v =>
         v.col("bubble", ui.Box { w: .Hug, max_w: 520.0, style: bubble }) { mut v =>
             let ink = body(mut v)
@@ -369,7 +369,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
 
 fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg) {
     let st = ui.Style {
-        bg: .Some(if selected { rgb(PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0)
+        bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0)
     }
     press(mut v, label, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center }, st, move msg) { mut v =>
         let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
@@ -413,9 +413,9 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
                 for o in offered { if o.len() > 90 { shown = false } }
                 if lines.len() > 1 && !shown {
                     // Approving runs exactly this text, so show all of it unformatted.
-                    let well = v.style(ui.Style { bg: .Some(rgb(BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
+                    let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
                     v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
-                        let mono = face(mut v, 12.0, ui.FACE_MONO, 0xd4d4d8)
+                        let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
                         for n in 1..lines.len() { para(mut v, "part$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
                     }
                 }
@@ -457,7 +457,7 @@ priv fn hint(mut v: ui.View<Msg>, words: str) {
 priv fn ask_line(s: State, job: Live, mut v: ui.View<Msg>) {
     let p = s.projects[job.project]
     let run = p.runs[job.index]
-    let st = ui.Style { bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(HOVER)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0) }
+    let st = ui.Style { bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, HOVER)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0) }
     let lines = std.text.lines(job.question)
     let title = if lines.is_empty() { "" } else { lines[0].clone() }
     press(mut v, "line${job.project}-${job.index}", title, 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }, st, .AskOpen(ask_id(s, job))) { mut v =>
@@ -532,26 +532,6 @@ fn machines(s: State, mut v: ui.View<Msg>) {
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         let box = framed(mut v, 14.0)
-        v.row("login", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
-            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                let title = strong(mut v)
-                let quiet = muted(mut v)
-                v.text("name", "Start at login", title)
-                para(mut v, "about", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }, quiet)
-            }
-            button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
-        }
-        let box = framed(mut v, 14.0)
-        v.row("update", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
-            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                let title = strong(mut v)
-                let quiet = muted(mut v)
-                v.text("name", "Threadlane $VERSION", title)
-                para(mut v, "about", upgrade_words(s), quiet)
-            }
-            if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
-        }
-        let box = framed(mut v, 14.0)
         v.row("copies", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
             v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                 let title = strong(mut v)
@@ -566,7 +546,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
             let picked = s.target == i
             let status = if i < s.machines.len() { s.machines[i].clone() } else { "Checking…" }
             let st = ui.Style {
-                bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(if picked { MUTED } else { LINE }))
+                bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(rgb(v, if picked { MUTED } else { LINE }))
                 radius: 10.0, pad: ui.Insets.all(14.0)
             }
             press(mut v, "node$i", "$name, $status", if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Target(i)) { mut v =>
@@ -635,7 +615,7 @@ fn history(p: Project, mut v: ui.View<Msg>) {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
             if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
-            let st = ui.Style { hover_bg: .Some(rgb(CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+            let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task], 70)}" } else { headline(p.tasks[run.task], 90) }
             press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
                 let ink = body(mut v)

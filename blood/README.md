@@ -56,7 +56,7 @@ answer replaces them. `threadlane show T-1` prints the same.
 `scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
 Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
 to the Rust app, and links the terminal command as `threadlane-blood` in
-`~/.local/bin`. **Machines** in the app, or `threadlane update`, looks for a new
+`~/.local/bin`. **Settings** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's signature. `install.sh` only
 compares the download with the checksum in the same GitHub release, because a
 Mac has no built-in tool for this kind of signature, so use the app or
@@ -420,7 +420,7 @@ on your answers. The desktop and the terminal commands start it when needed. It
 keeps going when the window closes, and there is one per account.
 
 - After a restart, the hub starts when you open Threadlane. To start it at login,
-  so routines continue, turn on **Start at login** on the Machines page, or run
+  so routines continue, turn on **Start at login** in Settings, or run
   `threadlane hub login on`. It remembers the program's location and your current
   PATH, so turn it off and on again after you move either. This works on macOS only.
 - Runs queue instead of being refused. This machine runs two agents at a time.

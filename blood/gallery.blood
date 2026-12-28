@@ -27,8 +27,16 @@ priv fn sample() -> State {
     move s
 }
 
-priv fn shot(s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.Fs, ui.WindowHost } {
-    let sh = ui.Window.open(w, h, "Threadlane", .Dark, .Headless)
+/// Every screen is drawn in both themes, the light one with "-light" after its name.
+priv fn shot(mut s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.Fs, ui.WindowHost } {
+    shot_as(s, dir, name, w, h)
+    s.light = true
+    shot_as(s, dir, "$name-light", w, h)
+    s.light = false
+}
+
+priv fn shot_as(s: State, dir: str, name: str, w: f32, h: f32) needs { std.sys.Fs, ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "Threadlane", if s.light { .Light } else { .Dark }, .Headless)
     defer sh.close()
     let _ = sh.font(FACE_ITALIC, ITALIC, 0u8)
     let scene = ui.Scene.open<Msg>(4096, w, h)
@@ -67,64 +75,67 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         rich.projects[0].runs[1].output = "## What changed\n\nThe export now **streams**, so a large log *never* loads into memory. See [the guide](https://blood-lang.org/docs), `src/audit/export.ts` and https://github.com/you/web/pull/42.\n\n1. Added the button\n2. Added the endpoint, with **one important limit**: it stops at ten million rows, and tells the person who asked how to narrow the dates\n   - Tested empty logs\n   - [x] Tested commas\n\n| File | Change | Tests |\n|---|---|---|\n| `src/audit/export.ts` | Streams rows instead of **building one string** in memory, then closes the file | 4 |\n| `button.tsx` | New | 1 |\n\n> Reviewers asked for ~~JSON~~ CSV first.\n\n```ts\nfor await (const row of rows()) yield csv(row)\n```\n### Next\nNothing."
         rich.projects[0].runs[2].output = rich.projects[0].runs[1].output.clone()
         on(mut rich, .Task(0), mut cmds)
-        shot(rich, dir, "rich", 1240.0, 760.0)
-        shot(rich, dir, "rich-small", 860.0, 560.0)
+        shot(mut rich, dir, "rich", 1240.0, 760.0)
+        shot(mut rich, dir, "rich-small", 860.0, 560.0)
         rich.projects[0].runs[1].changes = "${rich.projects[0].runs[1].changes}\ndiff --git a/src/audit/export.test.ts b/src/audit/export.test.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/audit/export.test.ts\n@@ -0,0 +1,2 @@\n+test('an empty log has only the header', async () => {})\n+\ndiff --git a/src/components/audit/ExportButtonWithALongName.tsx b/src/components/audit/ExportButtonWithALongName.tsx\n--- a/x\n+++ b/x\n@@ -3 +3 @@\n-old\n+new"
-        shot(rich, dir, "files", 1240.0, 760.0)
+        shot(mut rich, dir, "files", 1240.0, 760.0)
         on(mut rich, .Review(1, 0), mut cmds)
         on(mut rich, .Mark(3, false), mut cmds)
         on(mut rich, .Mark(5, true), mut cmds)
-        shot(rich, dir, "review", 1240.0, 760.0)
-        shot(rich, dir, "review-small", 860.0, 560.0)
+        shot(mut rich, dir, "review", 1240.0, 760.0)
+        shot(mut rich, dir, "review-small", 860.0, 560.0)
         on(mut rich, .Review(1, 1), mut cmds)
         on(mut rich, .Unmark, mut cmds)
-        shot(rich, dir, "review-long", 1240.0, 760.0)
+        shot(mut rich, dir, "review-long", 1240.0, 760.0)
         navigate(mut rich, 1)
-        shot(rich, dir, "rich-chat", 1240.0, 760.0)
+        shot(mut rich, dir, "rich-chat", 1240.0, 760.0)
         for i in 0..PAGES.len() {
             let s = sample()
             navigate(mut s, i)
-            shot(s, dir, "page-$i", 1240.0, 760.0)
+            shot(mut s, dir, "page-$i", 1240.0, 760.0)
             navigate(mut empty, i)
-            shot(empty, dir, "empty-$i", 1240.0, 760.0)
+            shot(mut empty, dir, "empty-$i", 1240.0, 760.0)
         }
         let s = sample()
-        shot(s, dir, "small", 860.0, 560.0)
+        shot(mut s, dir, "small", 860.0, 560.0)
         on(mut s, .List, mut cmds)
-        shot(s, dir, "list", 1240.0, 760.0)
+        shot(mut s, dir, "list", 1240.0, 760.0)
         for k in [0u64, 1, 2, 3] {
             on(mut s, .Task(k), mut cmds)
-            shot(s, dir, "task-$k", 1240.0, 760.0)
+            shot(mut s, dir, "task-$k", 1240.0, 760.0)
         }
         on(mut s, .Task(0), mut cmds)
         s.free = 6100000
         s.projects[0].tasks[0] = "Export the audit log\nStream it, and escape quotes."
         on(mut s, .Rewrite, mut cmds)
-        shot(s, dir, "edit", 1240.0, 760.0)
+        shot(mut s, dir, "edit", 1240.0, 760.0)
         s.projects[0].gone = [ARCHIVED, ARCHIVED, 0, 0, 0, 0, 0]
         on(mut s, .Task(0), mut cmds)
-        shot(s, dir, "archived-task", 860.0, 560.0)
+        shot(mut s, dir, "archived-task", 860.0, 560.0)
         navigate(mut s, 2)
-        shot(s, dir, "archived", 1240.0, 760.0)
+        shot(mut s, dir, "archived", 1240.0, 760.0)
         navigate(mut s, 4)
         s.copies = Copies { count: 7, kb: 5200000, checked: true }
-        shot(s, dir, "copies", 1240.0, 760.0)
+        shot(mut s, dir, "copies", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
-        shot(s, dir, "new-task", 860.0, 560.0)
+        shot(mut s, dir, "new-task", 860.0, 560.0)
         let keys = sample()
+        navigate(mut keys, SETTINGS)
+        shot(mut keys, dir, "settings", 1240.0, 760.0)
+        shot(mut keys, dir, "settings-small", 860.0, 560.0)
         keys.live.push(Live { project: 0, index: 1, dir: "", request: "p", question: "Open a draft pull request from threadlane-blood/T-1-x?" })
         navigate(mut keys, 0)
-        shot(keys, dir, "inbox-two", 1240.0, 760.0)
+        shot(mut keys, dir, "inbox-two", 1240.0, 760.0)
         keys.projects[1].tasks = ["Rotate the signing keys"]
         keys.projects[1].ids = [12]
         keys.projects[1].runs = [Run { id: 40, task: 0, agent: "OpenCode", node: "Local", status: "Done", output: "**Rotated** both keys. The old ones stop working on Friday." }]
         navigate(mut keys, 9)
-        shot(keys, dir, "home", 1240.0, 760.0)
-        shot(keys, dir, "home-small", 860.0, 560.0)
+        shot(mut keys, dir, "home", 1240.0, 760.0)
+        shot(mut keys, dir, "home-small", 860.0, 560.0)
         on(mut keys, .Palette, mut cmds)
-        shot(keys, dir, "palette", 1240.0, 760.0)
+        shot(mut keys, dir, "palette", 1240.0, 760.0)
         on(mut keys, .MenuText("export"), mut cmds)
-        shot(keys, dir, "palette-small", 860.0, 560.0)
+        shot(mut keys, dir, "palette-small", 860.0, 560.0)
         let g = sample()
         g.projects[0].leads = [4]
         g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
@@ -132,17 +143,17 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             Step { title: "Test the endpoint", goal: "Cover an empty log and a value with a comma.", agent: "Codex", after: [1] }]
         g.live[2].question = plan_question(Plan { tasks: steps }, Run { task: 0, agent: "Claude", status: "", node: "Local" }, [])
         on(mut g, .Task(4), mut cmds)
-        shot(g, dir, "goal", 1240.0, 760.0)
+        shot(mut g, dir, "goal", 1240.0, 760.0)
         navigate(mut g, 0)
-        shot(g, dir, "plan", 1240.0, 760.0)
+        shot(mut g, dir, "plan", 1240.0, 760.0)
         let wanted = Plan { github: [Deed { act: "pull_request", title: "Add a CSV export to the audit log", text: "Streams the log from /audit/export.\n\nTested with an empty log and with commas in values." }, Deed { act: "comment", number: 41, text: "The export is ready for a first look." }, Deed { act: "merge", number: 40, method: "squash" }] }
         let pinned: Vec<str> = ["", "\"Export the audit log\"", "\"Stream long answers\" into main, at commit 5b0c1f2"]
         g.live[2].question = "Do this on GitHub in you/web from Local?\n${deeds_text(wanted.github, pinned)}"
-        shot(g, dir, "github", 1240.0, 760.0)
+        shot(mut g, dir, "github", 1240.0, 760.0)
         let done = Run { id: 90, task: 0, agent: "Codex", status: "Done", node: "Local", publish: true, plan: std.json.encode(wanted), prompt: deeds_text(wanted.github), output: "${PULL_LINE}https://github.com/you/web/pull/42\nCommented: https://github.com/you/web/issues/41#issuecomment-1\nMerged #40." }
         g.projects[0].runs.push(move done)
         on(mut g, .Task(0), mut cmds)
-        shot(g, dir, "github-task", 1240.0, 760.0)
+        shot(mut g, dir, "github-task", 1240.0, 760.0)
         let _ = g.projects[0].runs.pop()?
         navigate(mut g, 0)
         let asked = Plan { ask: "Which columns should the CSV export have?", options: ["Only the ones in the table", "Every field, including internal IDs", "Let people choose before they export"] }
@@ -153,7 +164,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         g.live[2].question = ask_text(asked)
         g.projects[was.project].runs[at].request = ASK_REQUEST
         g.projects[was.project].runs[at].plan = std.json.encode(asked)
-        shot(g, dir, "ask", 860.0, 560.0)
+        shot(mut g, dir, "ask", 860.0, 560.0)
         g.projects[was.project].runs[at] = before.clone()
         g.live[2] = was.clone()
         g.projects[0].id = 1
@@ -161,57 +172,57 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         on(mut g, .Task(2), mut cmds)
         g.projects[0].runs[3].output = "I'll run the login tests first.\n› npm test -- login\nTwo of them fail, so I'm reading the redirect.\n› cat src/login.ts"
         on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
-        shot(g, dir, "models", 1240.0, 760.0)
-        shot(g, dir, "models-small", 860.0, 560.0)
+        shot(mut g, dir, "models", 1240.0, 760.0)
+        shot(mut g, dir, "models-small", 860.0, 560.0)
         on(mut g, .MenuPick("gpt-6.3-astra"), mut cmds)
         navigate(mut g, 1)
         on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
-        shot(g, dir, "models-chat", 860.0, 560.0)
+        shot(mut g, dir, "models-chat", 860.0, 560.0)
         g.projects[0].tasks[4] = "Summarize what changed yesterday and list failing tests"
         g.routines = [Routine { id: 1, project: 1, task: 5, rule: "weekdays 09:00", agent: "Codex", node: "Local", due: 0, next: "Mon Dec 28, 09:00", paused: false }
             Routine { id: 2, project: 1, task: 1, rule: "every 2h", agent: "Claude", node: "build-1", due: 0, next: "", paused: true }]
         navigate(mut g, 5)
-        shot(g, dir, "routines", 1240.0, 760.0)
-        shot(g, dir, "routines-small", 860.0, 560.0)
+        shot(mut g, dir, "routines", 1240.0, 760.0)
+        shot(mut g, dir, "routines-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
         g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }]
         navigate(mut g, 0)
-        shot(g, dir, "pull-inbox", 1240.0, 760.0)
+        shot(mut g, dir, "pull-inbox", 1240.0, 760.0)
         on(mut g, .Task(0), mut cmds)
-        shot(g, dir, "pull-task", 860.0, 560.0)
+        shot(mut g, dir, "pull-task", 860.0, 560.0)
         navigate(mut g, 7)
         g.projects[0].mode = 1
         g.rules = [Grant { id: 1, project: 1, text: "${TOOL_ASK}run a command\nnpm test -- login" }, Grant { id: 2, project: 1, text: "${TOOL_ASK}use Read" }]
-        shot(g, dir, "approvals", 1240.0, 760.0)
-        shot(g, dir, "approvals-small", 860.0, 560.0)
+        shot(mut g, dir, "approvals", 1240.0, 760.0)
+        shot(mut g, dir, "approvals-small", 860.0, 560.0)
         navigate(mut g, 8)
         g.notes = [Note { id: 1, project: 1, text: "Use pnpm, not npm." }, Note { id: 2, project: 1, text: "The login tests need Redis on port 6380, or they time out after a minute.", task: 3 }, Note { id: 3, project: 1, text: "Staging runs Node 18.", task: 2, removed: true }]
-        shot(g, dir, "notes", 860.0, 560.0)
+        shot(mut g, dir, "notes", 860.0, 560.0)
         navigate(mut g, 4)
-        shot(g, dir, "nodes", 860.0, 560.0)
+        shot(mut g, dir, "nodes", 860.0, 560.0)
         navigate(mut g, 6)
-        shot(g, dir, "team-empty", 1240.0, 760.0)
+        shot(mut g, dir, "team-empty", 1240.0, 760.0)
         g.team = [Member { name: "Engineer", about: "You build and fix things. Make the smallest change that fully does the task, follow the patterns already in the code, and run the tests you affect.", agent: "Codex", backup: "Claude" }
             Member { name: "Reviewer", about: "You check work that is finished. Report what you find, most serious first, and change nothing.", agent: "Claude", model: "opus#high", mode: 1 }]
-        shot(g, dir, "team", 1240.0, 760.0)
-        shot(g, dir, "team-small", 860.0, 560.0)
+        shot(mut g, dir, "team", 1240.0, 760.0)
+        shot(mut g, dir, "team-small", 860.0, 560.0)
         for n in 0..12u64 { g.catalog[0].push(Model { id: "gpt-5.$n", efforts: ["low"] }) }
         on(mut g, .Menu(MODEL, ui.NO_KEY), mut cmds)
-        shot(g, dir, "team-model", 1240.0, 760.0)
-        shot(g, dir, "team-model-small", 860.0, 560.0)
+        shot(mut g, dir, "team-model", 1240.0, 760.0)
+        shot(mut g, dir, "team-model-small", 860.0, 560.0)
         on(mut g, .MenuPick("gpt-6.3-astra"), mut cmds)
         on(mut g, .Menu(EFFORT, ui.NO_KEY), mut cmds)
-        shot(g, dir, "team-effort", 1240.0, 760.0)
+        shot(mut g, dir, "team-effort", 1240.0, 760.0)
         on(mut g, .MenuShut, mut cmds)
         navigate(mut g, 1)
         on(mut g, .Role("Reviewer"), mut cmds)
-        shot(g, dir, "team-chat", 860.0, 560.0)
+        shot(mut g, dir, "team-chat", 860.0, 560.0)
         on(mut g, .Task(1), mut cmds)
-        shot(g, dir, "team-task", 1240.0, 760.0)
+        shot(mut g, dir, "team-task", 1240.0, 760.0)
         on(mut s, .NewTask, mut cmds)
-        shot(s, dir, "new", 1240.0, 760.0)
+        shot(mut s, dir, "new", 1240.0, 760.0)
         on(mut s, .AddFolder, mut cmds)
         s.notice = "Cannot access /Users/you/code/missing."
-        shot(s, dir, "folder", 1240.0, 760.0)
+        shot(mut s, dir, "folder", 1240.0, 760.0)
     }
 }

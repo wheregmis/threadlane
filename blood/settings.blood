@@ -1,0 +1,73 @@
+namespace threadlane
+
+const LOOKS: [str; 3] = ["System", "Light", "Dark"]
+const DARK: u64 = 2
+
+/// What the person chose for this app, kept beside the database.
+@derive(std.Json, Copy) struct Settings { look: u64 = DARK }
+
+fn stored_settings(home: str) -> Settings needs { std.sys.Fs } {
+    std.json.decode<Settings>(std.sys.Fs.read_text("$home/settings.json") ?? "{}") ?? Settings {}
+}
+
+/// Whether macOS itself is light. The setting is missing while it is.
+priv fn light_system() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 2000000000)
+    !execute(cmd).output.contains("Dark")
+}
+
+/// Bring the window in line with the chosen appearance.
+fn apply_look(mut s: State) needs { std.sys.Process } {
+    s.light = if s.settings.look == 0 { light_system() } else { s.settings.look == 1 }
+}
+
+fn settings_page(s: State, mut v: ui.View<Msg>) {
+    if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
+    v.scroll("settings", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        option(mut v, "look", "Appearance", "System follows the light and dark mode of this Mac.") { mut v =>
+            ui.kit.segments(mut v, "looks", LOOKS, s.settings.look, 280.0, theme(v)) { n => .Look(n) }
+        }
+        option(mut v, "login", "Start at login", if s.login { "Routines and queued tasks continue after you restart this Mac." } else { "Off. After a restart, routines wait until you open Threadlane." }) { mut v =>
+            button(mut v, "toggle", "", if s.login { "Turn off" } else { "Turn on" }, .Secondary, .Login)
+        }
+        option(mut v, "update", "Threadlane $VERSION", upgrade_words(s)) { mut v =>
+            if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
+        }
+        let box = framed(mut v, 14.0)
+        v.col("keys", ui.Box { style: box, gap: 9.0 }) { mut v =>
+            let title = strong(mut v)
+            v.text("name", "Keyboard shortcuts", title)
+            for (what, keys) in KEYS {
+                v.row(what, ui.Box { align: .Center }) { mut v =>
+                    let quiet = muted(mut v)
+                    let ink = face(mut v, 12.0, ui.FACE_MONO, SOFT)
+                    v.text("what", what, quiet)
+                    push(mut v)
+                    v.text("keys", keys, ink)
+                }
+            }
+        }
+    }
+}
+
+priv const KEYS: [(str, str); 8] = [
+    ("Search tasks, projects and commands", "⌘K"), ("New task", "⌘N"), ("Open a project folder", "⌘O"), ("Home, Inbox, Team and Machines", "⌘1 to ⌘4")
+    ("Settings", "⌘,"), ("Approve or decline the open question in Inbox", "⌘↩ and ⌘⌫"), ("Pick an answer in Inbox", "1 to 9"), ("Leave a task or a review", "esc")
+]
+
+/// One setting: its name, what it does and its control.
+priv fn option(mut v: ui.View<Msg>, key: str, name: str, about: str, control: |mut ui.View<Msg>| -> ()) {
+    let box = framed(mut v, 14.0)
+    v.row(key, ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            let title = strong(mut v)
+            let quiet = muted(mut v)
+            v.text("name", name, title)
+            para(mut v, "about", about, quiet)
+        }
+        control(mut v)
+    }
+}

@@ -84,7 +84,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
         for m in 0..MODES.len() {
             let on = p.mode == m
             let st = ui.Style {
-                bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(if on { MUTED } else { LINE }))
+                bg: .Some(rgb(v, CARD)), hover_bg: .Some(rgb(v, RAISED)), border_w: 1.0, border: .Some(rgb(v, if on { MUTED } else { LINE }))
                 radius: 10.0, pad: ui.Insets.all(14.0)
             }
             press(mut v, "mode$m", MODE_NAMES[m], if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { align: .Center, gap: 14.0 }, st, .Mode(m)) { mut v =>
@@ -109,7 +109,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             let card = framed(mut v, 12.0)
             v.row("rule${r.id}", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
                 v.col("words", ui.Box { w: .Fill }) { mut v =>
-                    let mono = face(mut v, 12.0, ui.FACE_MONO, 0xd4d4d8)
+                    let mono = face(mut v, 12.0, ui.FACE_MONO, SOFT)
                     para(mut v, "text", rule_label(r.text), mono)
                 }
                 button(mut v, "forget", "", "Remove", .Quiet, .Forget(r.id))

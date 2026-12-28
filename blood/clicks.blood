@@ -193,7 +193,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Delete") && away(h.s.projects[0], k) == DELETED
     // The remaining pages and a second folder.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.page == 3
-    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.page == 4 && tap(mut h, mut db, mut scene, mut sh, "Turn on")
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.page == 4 && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Turn on")
     assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && write(mut h, mut db, mut scene, mut sh, "/absolute/path/to/repository", "/other")
     assert tap(mut h, mut db, mut scene, mut sh, "Open folder") && h.s.projects.len() == 2 && h.s.workspace == "/other"
 }

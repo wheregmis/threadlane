@@ -102,7 +102,7 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
     v.stack(key, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0) }) { mut v =>
         let from = v.scope_id()
         let st = ui.Style {
-            bg: .Some(rgb(if open { PICKED } else { RAISED })), hover_bg: .Some(rgb(PICKED)), border_w: 1.0, border: .Some(rgb(0x34343b))
+            bg: .Some(rgb(v, if open { PICKED } else { RAISED })), hover_bg: .Some(rgb(v, PICKED)), border_w: 1.0, border: .Some(rgb(v, EDGE))
             radius: 7.0, pad: ui.Insets.xy(9.0, 0.0)
         }
         press(mut v, "open", "${if kind == EFFORT { "Effort" } else { "Model" }}, ${row_label(kind, now)}", if open { ui.EXPANDED } else { 0u8 }, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(30.0), align: .Center, gap: 7.0 }, st, .Menu(kind, from)) { mut v =>
@@ -123,7 +123,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
     let top = scrolled(s, rows.len(), high)
     let tall = seen + 50.0 + if rows.is_empty() { ROW } else { 0.0 }
     let st = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(0x3a3a42)), radius: 10.0
+        overlay: true, blocks_input: true, bg: .Some(rgb(v, SHEET)), border_w: 1.0, border: .Some(rgb(v, EDGE)), radius: 10.0
         pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
     })
     // This box takes no room of its own, so the list hangs out of it over the page.
@@ -155,7 +155,7 @@ priv fn menu_list(s: State, mut v: ui.View<Msg>, now: str, up: bool, wide: bool,
 }
 
 priv fn menu_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, lit: bool, move msg: Msg) {
-    let st = ui.Style { bg: .Some(if lit { rgb(0x34343b) } else { ui.Color.clear() }), hover_bg: .Some(rgb(0x34343b)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
+    let st = ui.Style { bg: .Some(if lit { rgb(v, EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, EDGE)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
     press(mut v, key, label, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected || lit { INK } else { MUTED })
         v.text("label", short_label(label, 30), ink)
