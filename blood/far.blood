@@ -5,7 +5,7 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 5
+const FAR_VERSION: u64 = 6
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -393,7 +393,7 @@ priv fn for_board(msg: Msg) -> bool {
             | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
             | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
-            | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
+            | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SavedText(_) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
             | .MentionShut | .BaseText(_) => false
     }
 }
@@ -541,6 +541,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "5 16570818986381011913"
+        assert "$FAR_VERSION ${hash_of(all)}" == "6 4106751237271530362"
     }
 }

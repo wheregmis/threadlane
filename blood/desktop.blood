@@ -185,7 +185,10 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)? }
-        .Option(name, value) => set_option(mut db, name, value)?
+        .Option(name, value) => {
+            set_option(mut db, name, value)?
+            if name.starts_with(SAVED) { s.view.saved_text = "" }
+        }
         .UpdateMachine(node) => { if own_process("--update-machine", node) { s.view.notice = "" } }
         .UpdateCli(a) => {
             if in_use(s, a) { s.view.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }

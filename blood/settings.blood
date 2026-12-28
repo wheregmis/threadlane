@@ -112,6 +112,7 @@ fn settings_page(s: State, mut v: ui.View<Msg>) {
                 ui.kit.segments(mut v, "gathers", GATHER, s.settings.gather, 300.0, theme(v)) { n => .Gather(n) }
             }
         }
+        saved_card(s, mut v)
         cli_card(s, mut v)
         space_card(s, mut v)
         let box = framed(mut v, 14.0)

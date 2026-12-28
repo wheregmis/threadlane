@@ -20,7 +20,7 @@ const BOARD_FORM: str = "To change tasks that are already on the board, end your
 {\"board\":[{\"act\":\"archive\",\"task\":5}]}
 ```
 The other acts are \"run\" to start a task or try it again, with an \"agent\" if it should be another one, \"message\" with a \"text\" for the task's agent, \"edit\" with the task's whole new \"text\", \"stop\", \"restore\", \"later\" to set a task aside, and \"pause\" or \"resume\" without a task for the whole project. Use {\"act\":\"read\",\"task\":5} alone or with other reads to see what a task's agent did. You get it at once and can go on."
-const WAKE_FORM: str = "If you have to look again later, for example when checks have finished, end your reply with a block such as `{\"wake\":\"30m\",\"text\":\"What to do then\"}`. The time is in m, h or d, from 5m to 30d. You then continue in this session."
+const WAKE_FORM: str = "If you have to look again later, for example when checks have finished, end your reply with a block such as `{\"wake\":\"30m\",\"text\":\"What to do then\"}`. The time is in m, h or d, from 5m to 30d. You then continue in this session. To go on as soon as something on this repository's GitHub page is done, add what you wait for, such as `{\"until\":\"checks 7\",\"wake\":\"6h\",\"text\":\"What to do then\"}`. It can be the checks of a pull request, `merged 7`, a workflow run such as `run 123`, or `release v1.0`. Threadlane looks every minute and tells you how it ended, or that the time passed. Prefer this to looking again yourself."
 
 /// The seconds in a wait such as 30m, 6h or 2d, or 0.
 fn wait_seconds(text: str) -> u64 {
@@ -45,8 +45,9 @@ priv fn gentle(changes: Vec<Change>) -> bool {
 
 /// Why a block's changes or wait cannot be used, or empty.
 fn board_problem(plan: Plan, team: Vec<Member>) -> str {
-    if !plan.wake.is_empty() {
-        if wait_seconds(plan.wake) == 0 { return "It wants to wait ${short_label(plan.wake, 40)}. A wait is from 5m to 30d." }
+    if !wake_of(plan).is_empty() {
+        if !until_problem(plan).is_empty() { return until_problem(plan) }
+        if wait_seconds(wake_of(plan)) == 0 { return "It wants to wait ${short_label(plan.wake, 40)}. A wait is from 5m to 30d." }
         if !plan.tasks.is_empty() || !plan.ask.trim().is_empty() || !plan.github.is_empty() || !plan.board.is_empty() { return "It mixes a wait with other requests." }
     }
     if plan.board.is_empty() { return "" }
@@ -156,21 +157,22 @@ fn go_on(mut db: bsqlite.Database, s: State, r: Run, dir: str, mut reply: Reply,
     }
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let look = reads_only(a.plan.board)
-    if look || !a.plan.wake.is_empty() {
+    if look || !wake_of(a.plan).is_empty() {
         reply.output = a.message.clone()
         if session.is_empty() { return false }
-        let due = if look { 0u64 } else { unix_now().to_u64() + wait_seconds(a.plan.wake) }
+        let due = if look { 0u64 } else { unix_now().to_u64() + wait_seconds(wake_of(a.plan)) }
         let parts: Vec<str> = ["Here is what you asked to read."]
         if look { for c in a.plan.board { parts.push(digest(p, c.task, guests(s))) } }
-        let prompt = if look { std.text.join(parts, "\n\n") } else if a.plan.text.trim().is_empty() { "Go on." } else { a.plan.text.trim() }
+        let prompt = if look { std.text.join(parts, "\n\n") } else { until_text(a.plan) }
         let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session, tree: r.tree.clone(), prompt, changes: reply.changes.clone(), due
-            waiting: if look { "" } else { "Goes on by itself ${day_label(due.to_i64())}." }, approved: mode_for(s.team, p, r.role) > 0 }
+            waiting: if look { "" } else { wait_words(a.plan.until, due.to_i64()) }, approved: mode_for(s.team, p, r.role) > 0 }
         db.transaction_immediate { mut tx =>
             if !may_go_on(mut tx, p.tasks[r.task].id)? { reply.output = "${reply.output}\n\nIt went on by itself $AUTO_LIMIT times in a row, so it stops here. Send it a message to let it continue.".trim() }
             else {
                 finish(mut tx, r, reply)?
                 next.auto = true
-                let _ = enqueue(mut tx, p.tasks[r.task].id, next)?
+                let id = enqueue(mut tx, p.tasks[r.task].id, next)?
+                if !look && !a.plan.until.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(Plan { until: a.plan.until.clone(), text: a.plan.text.clone() })), num(id)])? }
                 look = true
             }
         }?

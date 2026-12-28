@@ -1,0 +1,73 @@
+namespace threadlane
+
+// Messages the person sends often. Typing "/" at the start of a message offers them, and nothing is sent by picking one.
+const SAVED: str = "saved:"
+const SAVED_LIMIT: u64 = 4000
+
+/// The names of the saved messages, without the "/".
+fn saved_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in s.options { if o.name.starts_with(SAVED) { out.push(o.name[SAVED.len()..].clone()) } }
+    move out
+}
+
+fn saved_text(s: State, name: str) -> str { option_of(s, "$SAVED$name") }
+
+/// Read "/name text", as the person types it to save a message.
+fn read_saved(line: str) -> Option<(str, str)> {
+    let whole = line.trim()
+    if !whole.starts_with("/") { return .None }
+    let gap = whole.find(" ") ?? return .None
+    let name = whole[1..gap].lower()
+    let text = whole[gap..].trim()
+    if !valid_label(name) || name.len() > 32 || text.is_empty() || text.len() > SAVED_LIMIT { return .None }
+    .Some((name, text))
+}
+
+/// The setting with a field for a new one, and each that there is.
+fn saved_card(s: State, mut v: ui.View<Msg>) {
+    let box = framed(mut v, 14.0)
+    v.col("saved", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        let title = strong(mut v)
+        let quiet = muted(mut v)
+        v.text("name", "Saved messages", title)
+        para(mut v, "about", "Type / at the start of a message or task to pick one. You can still change the text before you send it.", quiet)
+        for name in saved_names(s) {
+            v.row(name, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let ink = face(mut v, 12.0, ui.FACE_MONO, INK)
+                let soft = muted(mut v)
+                v.text_box("name", "/$name", .Fixed(130.0), .Hug, ink)
+                v.text_box("text", headline(saved_text(s, name), 90), .Fill, .Hug, soft)
+                ui.kit.icon_button(mut v, "edit", "Edit /$name", "pencil", .Sm, .Ghost, theme(v), .SavedText("/$name ${saved_text(s, name)}"))
+                ui.kit.icon_button(mut v, "remove", "Remove /$name", "xmark", .Sm, .Ghost, theme(v), .Option("$SAVED$name", ""))
+            }
+        }
+        v.row("new", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let field = inset(mut v)
+            v.row("field", ui.Box { style: field }) { mut v =>
+                entry(mut v, "text", "/ship Run all tests, then open a draft pull request", s.view.saved_text) { move text => .SavedText(move text) }
+                if read_saved(s.view.saved_text) is .Some(x) { v.on_key(.Enter, ui.Mods {}, .Option("$SAVED${x.0}", x.1.clone())) }
+            }
+            if read_saved(s.view.saved_text) is .Some(x) {
+                button(mut v, "save", "", if saved_text(s, x.0).is_empty() { "Save /${x.0}" } else { "Replace /${x.0}" }, .Secondary, .Option("$SAVED${x.0}", x.1.clone()))
+            }
+        }
+    }
+}
+
+test "a saved message is written as it is typed, and only at the start of a text" {
+    let .Some(x) = read_saved(" /Ship  Run all tests, then /publish ") else { assert false; return }
+    assert x.0 == "ship" && x.1 == "Run all tests, then /publish"
+    for bad in ["", "/", "/ship", "/ship ", "ship it", "/a/b c", "/ x"] { assert read_saved(bad).is_none() }
+    let s = State { view: View { page: .Chat }, options: [Choose { name: "saved:ship", value: "Run all tests" }, Choose { name: "saved:standup", value: "What changed?" }, Choose { name: "hours", value: "2" }] }
+    assert saved_names(s) == ["ship", "standup"]
+    // A path or a "/" further on is only text.
+    assert seek_mention(CHAT_BOX, "see ", "see /").box == 0
+    s.projects[0].draft = "/sh"
+    s.view.mention = seek_mention(CHAT_BOX, "/s", "/sh")
+    assert mention_values(s) == ["/ship"]
+    pick_mention(mut s, "/ship")
+    assert s.projects[0].draft == "Run all tests" && s.view.mention.box == 0
+    s.view.mention = seek_mention(CHAT_BOX, "/U", "/Us")
+    assert mention_values(s).is_empty()
+}
