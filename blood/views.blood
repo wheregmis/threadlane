@@ -92,17 +92,20 @@ fn task_row(p: Project, k: u64, mut v: ui.View<Msg>) {
 
 fn board(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
-    if p.tasks.is_empty() {
+    let open: Vec<u64> = []
+    let old: Vec<u64> = []
+    for k in 0..p.tasks.len() { if away(p, k) == 0 { open.push(k) } else if away(p, k) == ARCHIVED { old.push(k) } }
+    if open.is_empty() && old.is_empty() {
         nothing(mut v, "checklist", "No tasks yet", "Describe a piece of work. An agent does it on its own branch, and you review the result.") { mut v =>
             button(mut v, "create", "plus", "Create first task", .Accent, .NewTask)
         }
         return
     }
     let count = [0u64, 0, 0, 0]
-    for k in 0..p.tasks.len() { count[column(state(p, k))] += 1 }
+    for k in open { count[column(state(p, k))] += 1 }
     v.row("modes", ui.Box { align: .Center, h: .Fixed(30.0) }) { mut v =>
         let quiet = muted(mut v)
-        v.text("total", if p.tasks.len() == 1 { "1 task" } else { "${p.tasks.len()} tasks" }, quiet)
+        v.text("total", if open.len() == 1 { "1 task" } else { "${open.len()} tasks" }, quiet)
         push(mut v)
         ui.kit.segments(mut v, "mode", ["Board", "List"], if s.list { 1u64 } else { 0u64 }, 130.0, .Dark) { i =>
             // Choosing the view already shown changes nothing.
@@ -111,7 +114,12 @@ fn board(s: State, mut v: ui.View<Msg>) {
     }
     if s.list {
         v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-            for n in 0..p.tasks.len() { task_row(p, p.tasks.len() - 1 - n, mut v) }
+            for n in 0..open.len() { task_row(p, open[open.len() - 1 - n], mut v) }
+            if !old.is_empty() {
+                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+                v.row("archived", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Archived", quiet) }
+                for n in 0..old.len() { task_row(p, old[old.len() - 1 - n], mut v) }
+            }
         }
         return
     }
@@ -128,8 +136,8 @@ fn board(s: State, mut v: ui.View<Msg>) {
                     v.text("count", "${count[i]}", quiet)
                 }
                 v.scroll("cards", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
-                    for n in 0..p.tasks.len() {
-                        let k = p.tasks.len() - 1 - n
+                    for n in 0..open.len() {
+                        let k = open[open.len() - 1 - n]
                         if column(state(p, k)) == i { task_card(p, k, mut v) }
                     }
                 }
@@ -167,7 +175,7 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
     for n in 0..k {
         let other = k - 1 - n
         let picked = p.after[k].contains(p.ids[other])
-        if picked || (rows.len() < 6 && !p.turns.contains(other)) { rows.push(other) }
+        if picked || (rows.len() < 6 && away(p, other) == 0 && !p.turns.contains(other)) { rows.push(other) }
     }
     if rows.is_empty() { return }
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -192,18 +200,21 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                 button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(2))
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
-                chip(mut v, "state", state(p, k))
+                chip(mut v, "state", if away(p, k) > 0 { "Archived" } else { state(p, k) })
+                task_tools(s, k, running, mut v)
             }
             let title = face(mut v, 19.0, ui.FACE_SEMIBOLD, INK)
             let name = headline(task, 180)
-            para(mut v, "title", name, title)
-            v.describe_heading()
+            if s.rewrite.is_empty() {
+                para(mut v, "title", name, title)
+                v.describe_heading()
+            } else { task_editor(s, mut v) }
             if !s.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.notice, "", .Refresh) }
             // One reply box continues the newest session. Older ones resume from their own row.
             let last: Option<u64> = .None
             for j in 0..p.runs.len() { if p.runs[j].task == k && !p.runs[j].session.is_empty() { last = .Some(j) } }
             let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
-            if (!running || asked) && last is .Some(j) {
+            if away(p, k) == 0 && (!running || asked) && last is .Some(j) {
                 let box = framed(mut v, 8.0)
                 v.row("reply", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
                     let who = if p.runs[j].role.is_empty() { p.runs[j].agent.clone() } else { p.runs[j].role.clone() }
@@ -214,8 +225,8 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
                 if k < p.ids.len() && pull_of(s, p.ids[k]) is .Some(x) { pull_card(s, x, "", mut v) }
-                if name != task.trim() { prose(mut v, "brief", task) }
-                if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { task_row(p, c, mut v) } } }
+                if s.rewrite.is_empty() && name != task.trim() { prose(mut v, "brief", task) }
+                if lead { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) == 0 { task_row(p, c, mut v) } } }
                 let any = false
                 for n in 0..p.runs.len() {
                     let j = p.runs.len() - 1 - n
@@ -245,6 +256,10 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
                     push(mut v)
                     if last_run(p, k) is .Some(j) { button(mut v, "stop", "stop.fill", if p.runs[j].stop { "Stopping…" } else { "Stop" }, .Secondary, .Stop(j)) }
                 }
+                if last_run(p, k) is .Some(j) { give_button(s, j, mut v) }
+            } else if away(p, k) > 0 {
+                let quiet = muted(mut v)
+                para(mut v, "archived", "Archived. Restore this task to work on it again. Delete removes its text and results for good, and leaves its branch.", quiet)
             } else {
                 button_sized(mut v, "Run task", "play.fill", if lead { "Plan again" } else { "Run task" }, .Primary, .Fill, .Run)
                 if s.nodes.len() > 1 { button_sized(mut v, "auto", "", "Run on first free machine", .Secondary, .Fill, .Auto) }
@@ -350,7 +365,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 for n in 0..p.runs.len() {
                     let i = p.runs.len() - 1 - n
                     let r = p.runs[i]
-                    if !p.turns.contains(r.task) { continue }
+                    if !p.turns.contains(r.task) || away(p, r.task) > 0 { continue }
                     v.col("turn$i", ui.Box { gap: 10.0 }) { mut v =>
                         if r.publish { prose(mut v, "asked", r.prompt) } else { said(mut v, r.prompt) }
                         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -524,6 +539,16 @@ fn machines(s: State, mut v: ui.View<Msg>) {
             }
             if !s.upgrading { button(mut v, "update", "", if s.upgrade.version.is_empty() { "Check for updates" } else { "Update and restart" }, .Secondary, .Upgrade) }
         }
+        let box = framed(mut v, 14.0)
+        v.row("copies", ui.Box { style: box, align: .Center, gap: 14.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title = strong(mut v)
+                let quiet = muted(mut v)
+                v.text("name", "Tasks' copies of projects", title)
+                para(mut v, "about", "${copies_words(s.copies)}${if s.free > 0 { " This computer has ${size_words(s.free)} free." } else { "" }}", quiet)
+            }
+            if s.copies.checked && s.copies.count > 0 { button(mut v, "sweep", "", "Remove unused", .Secondary, .Sweep) }
+        }
         for i in 0..s.nodes.len() {
             let name = s.nodes[i]
             let picked = s.target == i
@@ -561,6 +586,15 @@ fn task_form(s: State, mut v: ui.View<Msg>) {
             button(mut v, "Create", "", "Create task", .Accent, .Submit)
         }
     }
+    let base = s.projects[s.project].base
+    let row = framed(mut v, 8.0)
+    v.row("base", ui.Box { style: row, gap: 10.0, align: .Center }) { mut v =>
+        let quiet = muted(mut v)
+        v.text("label", "Tasks here start from", quiet)
+        entry(mut v, "name", if base.is_empty() { "the folder's current commit, or a branch such as origin/main" } else { "$base, or type current for the folder's commit" }, s.base_text) { move text => .BaseText(move text) }
+        v.on_key(.Enter, ui.Mods {}, .SaveBase)
+        if !s.base_text.trim().is_empty() { button(mut v, "save", "", "Set branch", .Secondary, .SaveBase) }
+    }
     if !s.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.notice, "", .Refresh) }
 }
 
@@ -588,7 +622,7 @@ fn history(p: Project, mut v: ui.View<Msg>) {
         for n in 0..p.runs.len() {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
-            if run.task >= p.tasks.len() { continue }
+            if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
             let st = ui.Style { hover_bg: .Some(rgb(CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task], 70)}" } else { headline(p.tasks[run.task], 90) }
             press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>

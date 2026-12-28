@@ -154,6 +154,7 @@ fn accept_plan(mut db: bsqlite.Database, decision: u64, run: u64, ok: bool) need
                 let text = step_text(t)
                 let id = add_task(mut tx, num_at(rows, 0, 4), text, TASK, after, goal)?
                 ids.push(id)
+                let _ = run_sql(mut tx, "UPDATE tasks SET base = (SELECT base FROM tasks WHERE id = ?) WHERE id = ?", [num(num_at(rows, 0, 1)), num(id)])?
                 let r = step_run(t, own, team)
                 r.node = own.node.clone()
                 r.prompt = move text
@@ -232,7 +233,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
 fn board_lines(p: Project, skip: u64) -> str {
     let rows: Vec<str> = []
     for k in 0..p.tasks.len() {
-        if k == skip || p.turns.contains(k) || finished(p, k) || rows.len() == 30 { continue }
+        if k == skip || p.turns.contains(k) || away(p, k) > 0 || finished(p, k) || rows.len() == 30 { continue }
         rows.push("- ${headline(p.tasks[k], 100)} (${state(p, k)})")
     }
     std.text.join(rows, "\n")

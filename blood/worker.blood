@@ -17,6 +17,8 @@ namespace threadlane
     @std.Json(omit_empty) model: str = ""
     // Worktrees of the tasks this one builds on.
     @std.Json(omit_empty) bases: Vec<str> = []
+    // The branch or commit to start from. Empty means the checkout's own.
+    @std.Json(omit_empty) base: str = ""
 }
 
 /// A ticket with a worktree may edit it. Every other run only reads.
@@ -133,6 +135,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$dir/ticket") ?? return .None
     let t = std.json.decode<Ticket>(raw) ?? return .None
     if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
+    if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     .Some(move t)
 }
@@ -148,6 +151,8 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     if !claim(dir) { return 2u8 }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
+    // The copy of a finished task may have been cleaned up. Its branch has the work.
+    if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == "Done" { let _ = prepare(home, cwd, t.tree, [], "") }
     let kept = tree_path(home, t.tree)
     let at = if !t.tree.is_empty() && (std.sys.Fs.exists("$kept/.git") ?? false) { kept } else { cwd.clone() }
     let wanted = if t.deeds.is_empty() { Request {} } else { prepare_deeds(at, t) }
@@ -176,7 +181,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs
     if !t.tree.is_empty() {
         let prefix = git(cwd, ["rev-parse", "--show-prefix"])
         if prefix.status == "Done" {
-            let made = prepare(home, cwd, t.tree, t.bases)
+            let made = prepare(home, cwd, t.tree, t.bases, t.base)
             if made.status != "Done" {
                 return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
             }

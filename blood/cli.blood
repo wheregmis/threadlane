@@ -3,9 +3,16 @@ namespace threadlane
 const HELP: str = "Threadlane
 
   threadlane                                 Open the desktop app
-  threadlane add TITLE [--after T-1,T-2]     Add a task for this folder
+  threadlane add TITLE [--after T-1,T-2] [--base BRANCH]
+                                             Add a task for this folder
   threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead, which proposes tasks for one approval
-  threadlane tasks                           List this folder's tasks
+  threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
+  threadlane edit T-1 TEXT                   Change what a task asks for
+  threadlane assign T-1 AGENT [--on MACHINE] Give a run that has not started to another agent
+  threadlane archive T-1 | restore T-1       Take a finished or unwanted task off the board, or bring it back
+  threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
+  threadlane base [BRANCH | current]         Show or set what this folder's tasks start from, such as origin/main
+  threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
   threadlane show T-1                        Show a task's runs, results and changes
   threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
@@ -38,7 +45,7 @@ const HELP: str = "Threadlane
   threadlane update [check]                  Install the newest version of the Mac app, or only look for it
 
 AGENT is codex, claude, opencode, antigravity or, except in team and models, a name from your team.
-run, goal, routine and reply take --model NAME or NAME#EFFORT, such as --model gpt-6#high.
+run, assign, goal, routine and reply take --model NAME or NAME#EFFORT, such as --model gpt-6#high.
 "
 
 fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? {} }
@@ -55,7 +62,7 @@ fn locate(s: State, name: str) -> Option<Spot> {
     let digits = if name.starts_with("T-") || name.starts_with("t-") { name[2..name.len()].clone() } else { name.clone() }
     let id = std.json.decode<u64>(digits) ?? return .None
     for i in 0..s.projects.len() {
-        if spot(s.projects[i], id) is .Some(k) { return .Some(Spot { project: i, task: k }) }
+        if spot(s.projects[i], id) is .Some(k) && away(s.projects[i], k) != DELETED { return .Some(Spot { project: i, task: k }) }
     }
     .None
 }
@@ -97,7 +104,7 @@ fn last_run(p: Project, k: u64) -> Option<u64> {
 }
 
 fn describe(p: Project, k: u64) -> str {
-    let state = state(p, k)
+    let state = if away(p, k) == ARCHIVED { "Archived" } else { state(p, k) }
     let detail = ""
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
@@ -111,7 +118,7 @@ fn describe(p: Project, k: u64) -> str {
 }
 
 fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let known: Vec<str> = ["add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+    let known: Vec<str> = ["edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
     if !known.contains(args[0]) {
         let asked = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
         if asked { say(HELP) } else { std.sys.Stdio.eprintln("Unknown command ${args[0]}.\n\n$HELP") }
@@ -139,9 +146,11 @@ fn enter(mut s: State, cwd: str) -> bool {
 fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let verb = args[0].clone()
-    let node = if verb == "run" || verb == "goal" || verb == "routine" { flag(mut args, "--on") } else { "" }
+    let node = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" { flag(mut args, "--on") } else { "" }
     let after = if verb == "add" { flag(mut args, "--after") } else { "" }
-    let model = if verb == "run" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" { flag(mut args, "--model") } else { "" }
+    let model = if verb == "run" || verb == "assign" || verb == "goal" || verb == "routine" || verb == "reply" || verb == "team" { flag(mut args, "--model") } else { "" }
+    let base = if verb == "add" { flag(mut args, "--base") } else { "" }
+    if !base.is_empty() && !valid_ref(base) { return problem("$base is not a branch name.") }
     if !valid_model(model) { return problem("$model is not a model name.") }
     let backup = if verb == "team" { flag(mut args, "--backup") } else { "" }
     let limit = if verb == "team" { flag(mut args, "--mode") } else { "" }
@@ -199,6 +208,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             ids.push(s.projects[i].ids[at.task])
         }
         let id = add_task(mut db, s.projects[i].id, args[1].trim(), if verb == "goal" { GOAL } else { TASK }, ids)?
+        if !base.is_empty() { let _ = run_sql(mut db, "UPDATE tasks SET base = ?, rev = $TASK_REV WHERE id = ?", [txt(base), num(id)])? }
         say("T-$id")
         if verb == "add" { return 0u8 }
         let _ = sync(mut db, mut s)?
@@ -365,15 +375,39 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
         if n < 3 { say("\nIn the project's folder, run: threadlane import SPACE PROJECT") }
         return 0u8
     }
+    if verb == "base" {
+        if n > 2 { return problem(usage) }
+        if !enter(mut s, cwd) { return problem("$cwd is not a Threadlane folder yet. Add a task first.") }
+        let p = s.projects[s.project]
+        if n == 2 {
+            let wrong = set_base(mut db, p.id, args[1])?
+            if !wrong.is_empty() { return problem(wrong) }
+        }
+        let now = if n == 2 { if args[1] == "current" { "" } else { args[1].clone() } } else { p.base.clone() }
+        say("Tasks in ${p.directory} start from ${if now.is_empty() { "the folder's current commit" } else { now }}.")
+        return 0u8
+    }
+    if verb == "copies" {
+        if n > 2 || (n == 2 && args[1] != "clean") { return problem(usage) }
+        if sweep_now(if n == 2 { "idle" } else { "look" }) != 0u8 { return problem("Cannot look at the copies.") }
+        say(copies_words(stored_copies(s.home)))
+        return 0u8
+    }
     if verb == "tasks" {
-        if n != 1 { return problem(usage) }
+        let all = n == 2 && args[1] == "--all"
+        if n != 1 && !all { return problem(usage) }
         if !enter(mut s, cwd) {
             say("No tasks for $cwd.")
             return 0u8
         }
         let p = s.projects[s.project]
-        if p.tasks.len() == p.turns.len() { say("No tasks for ${p.directory}.") }
-        for k in 0..p.tasks.len() { if !p.turns.contains(k) { say(describe(p, k)) } }
+        let count = 0u64
+        for k in 0..p.tasks.len() {
+            if p.turns.contains(k) || away(p, k) == DELETED || (away(p, k) == ARCHIVED && !all) { continue }
+            count += 1
+            say(describe(p, k))
+        }
+        if count == 0 { say("No tasks for ${p.directory}.") }
         return 0u8
     }
     if verb == "status" || verb == "inbox" {
@@ -418,7 +452,7 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
     let last = last_run(p, k)
     s.project = at.project
     s.task = .Some(k)
-    if n != (if verb == "run" || verb == "reply" { 3 } else { 2 }) { return problem(usage) }
+    if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" { 3 } else { 2 }) { return problem(usage) }
     if verb == "show" {
         say(describe(p, k))
         say(p.tasks[k])
@@ -431,7 +465,26 @@ fn obey(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
         }
-        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] { say(describe(p, c)) } } }
+        if p.leads.contains(k) { for c in 0..p.goals.len() { if p.goals[c] == p.ids[k] && away(p, c) != DELETED { say(describe(p, c)) } } }
+        return 0u8
+    }
+    if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" {
+        let wrong = if verb == "edit" { edit_task(mut db, p, k, args[2])? }
+            else { put_away(mut db, s, at.project, k, if verb == "archive" { ARCHIVED } else if verb == "delete" { DELETED } else { 0 })? }
+        if !wrong.is_empty() { return problem(wrong) }
+        if verb == "archive" || verb == "delete" { sweep_later("archived") }
+        say("Done.")
+        return 0u8
+    }
+    if away(p, k) > 0 { return problem("T-${p.ids[k]} is archived. Bring it back with: threadlane restore T-${p.ids[k]}") }
+    if verb == "assign" {
+        if !appoint(mut s, args[2], model) { return problem(WHO) }
+        if !model_ready(mut s) { return problem(s.notice) }
+        if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
+        let .Some(j) = last else { return problem("T-${p.ids[k]} has no run to give away. Start it with: threadlane run T-${p.ids[k]} ${args[2]}") }
+        if !assign(mut db, s.team, p, p.runs[j], Run { task: k, agent: AGENTS[s.agent], status: "", node: node.clone(), role: s.role.clone(), model: picked(s) })? { return problem("T-${p.ids[k]} has already started. Stop it, then run it with another agent.") }
+        let _ = ensure_hub(s.home)
+        say("Done.")
         return 0u8
     }
     // Whose limit decides whether the new run starts at once.

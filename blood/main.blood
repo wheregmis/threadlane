@@ -14,6 +14,7 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--models" { return save_models() }
         if args.len() == 1 && (args[0] == "--check-update" || args[0] == "--install-update") { return if update(base_dir(), args[0] == "--install-update").problem.is_empty() { 0u8 } else { 1u8 } }
@@ -164,6 +165,7 @@ fn banner(mut v: ui.View<Msg>, key: str, symbol: str, color: u32, text: str, lab
 
 fn banners(s: State, mut v: ui.View<Msg>) {
     if s.save_error { banner(mut v, "error", "exclamationmark.triangle.fill", RED, "Could not save changes to disk.", "", .Refresh) }
+    if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.page == 4 { "" } else { "See copies" }, .Go(4)) }
     if s.page == 0 || s.adding || s.creating { return }
     for job in s.live {
         if job.request.is_empty() { continue }

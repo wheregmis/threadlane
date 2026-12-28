@@ -176,6 +176,21 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert asked.role == name && asked.agent == "Claude" && asked.model == "opus#low"
     assert tap(mut h, mut db, mut scene, mut sh, "Claude") && h.s.role.is_empty() && picked(h.s).is_empty()
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.team.len() == 2
+    // Choose where tasks start, then change a task, archive it, bring it back and delete it.
+    assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
+    assert write(mut h, mut db, mut scene, mut sh, "the folder's current commit, or a branch such as origin/main", "origin/main") && tap(mut h, mut db, mut scene, mut sh, "Set branch")
+    assert h.s.projects[0].base == "origin/main" && h.s.base_text.is_empty()
+    assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy up") && tap(mut h, mut db, mut scene, mut sh, "Create task")
+    let k = h.s.projects[0].tasks.len() - 1
+    let row = "T-${h.s.projects[0].ids[k]}, Tidy up"
+    assert tap(mut h, mut db, mut scene, mut sh, row) && tap(mut h, mut db, mut scene, mut sh, "Edit")
+    assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy the README") && tap(mut h, mut db, mut scene, mut sh, "Save")
+    assert h.s.projects[0].tasks[k].contains("Tidy the README") && h.s.rewrite.is_empty()
+    assert tap(mut h, mut db, mut scene, mut sh, "Archive") && h.s.task is .None && away(h.s.projects[0], k) == ARCHIVED
+    on(mut h.s, .Task(k), mut ui.Cmds.new<Msg>())
+    assert tap(mut h, mut db, mut scene, mut sh, "Restore") && away(h.s.projects[0], k) == 0 && tap(mut h, mut db, mut scene, mut sh, "Archive")
+    on(mut h.s, .Task(k), mut ui.Cmds.new<Msg>())
+    assert tap(mut h, mut db, mut scene, mut sh, "Delete") && away(h.s.projects[0], k) == DELETED
     // The remaining pages and a second folder.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.page == 3
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.page == 4 && tap(mut h, mut db, mut scene, mut sh, "Turn on")

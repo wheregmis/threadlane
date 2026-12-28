@@ -1,6 +1,10 @@
 namespace threadlane
 
 fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if away(s.projects[i], k) > 0 {
+        s.notice = "Restore ${tag(s.projects[i], k)} first. It is archived."
+        return false
+    }
     if enqueue(mut db, s.projects[i].ids[k], r)? == 0 {
         s.notice = "This task already has a run in progress."
         return false
@@ -65,7 +69,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs } fails 
     let known: Option<u64> = .None
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node != run.node || r.agent != run.agent || r.role != run.role || !p.turns.contains(r.task) { continue }
+        if r.node != run.node || r.agent != run.agent || r.role != run.role || away(p, r.task) > 0 || !p.turns.contains(r.task) { continue }
         if r.live {
             s.notice = if r.request.is_empty() { "Wait for ${chosen(s)} to answer first." } else { "Answer ${chosen(s)} in Inbox first." }
             return
@@ -120,7 +124,30 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             s.selected = s.projects[i].tasks[k].clone()
             start(mut db, mut s, s.nodes[s.target].clone())?
         }
-        .Go(page) => { if page == 4 { s.login = at_login() } }
+        .Go(page) => { if page == 4 { s.login = at_login(); sweep_later("look") } }
+        .Sweep => { s.copies = Copies {}; let _ = save_projects("${s.home}/copies.json", "{}"); sweep_later("idle") }
+        .SaveTask => {
+            let .Some(k) = s.task else { return }
+            if s.rewrite.is_empty() { return }
+            s.notice = edit_task(mut db, s.projects[i], k, std.text.join(s.rewrite, "\n"))?
+            if s.notice.is_empty() { s.rewrite = [] }
+        }
+        .PutAway(k, gone) => {
+            if k >= s.projects[i].tasks.len() { return }
+            let wrong = put_away(mut db, s, i, k, gone)?
+            // The task leaves the board, so its page would show nothing that can be done.
+            if wrong.is_empty() && gone > 0 { navigate(mut s, 2); sweep_later("archived") }
+            s.notice = move wrong
+        }
+        .SaveBase => {
+            s.notice = set_base(mut db, s.projects[i].id, s.base_text)?
+            if s.notice.is_empty() { s.base_text = "" }
+        }
+        .Assign(j) => {
+            if j >= s.projects[i].runs.len() || !model_ready(mut s) { return }
+            let to = Run { task: 0, agent: AGENTS[s.agent], status: "", role: s.role.clone(), model: picked(s) }
+            if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.notice = "It has already started. Stop it, then run it with another agent." }
+        }
         .FixPull(task) => fix_pull(mut db, mut s, task)?
         .SkipNews(task) => { if pull_of(s, task) is .Some(p) { settle_news(mut db, p)? } }
         .AddNote => { if add_note(mut db, s.projects[i].id, 0, s.note)? { s.note = "" } }
@@ -206,7 +233,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             let _ = sync(mut db, mut s)?
             return
         }
-        .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut => { return }
+        .BaseText(_) | .Rewrite | .RewriteLine(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut => { return }
         _ => {}
     }
     save_drafts(mut db, s.projects[i])?
@@ -321,11 +348,13 @@ fn desktop() -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             if msg is .Tick && alert(mut state, unix_now()) is .Some(next) { on(mut state, next, mut cmds) }
             let shared = match msg { .Run | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .Resume(_) | .Publish(_) | .Answer(_, _, _, _) | .Submit => true, _ => false }
             ticks += 1
+            if msg is .Tick && ticks % 10 == 1 { state.free = stored_disk(state.home) }
             // The hub normally outlives this window. Bring it back if it stopped with work or routines left.
             if shared || (msg is .Tick && !(state.live.is_empty() && state.routines.is_empty()) && ticks % 10 == 0) { let _ = ensure_hub(state.home) }
             on(mut state, move msg, mut cmds)
             if state.page == 4 && !state.scanning {
                 update_machines(mut state)
+                state.copies = stored_copies(state.home)
                 if state.upgrading {
                     let found = stored_update(state.home)
                     if found.checked { state.upgrade = move found; state.upgrading = false }

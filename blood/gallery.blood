@@ -77,6 +77,21 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
             on(mut s, .Task(k), mut cmds)
             shot(s, dir, "task-$k", 1240.0, 760.0)
         }
+        on(mut s, .Task(0), mut cmds)
+        s.free = 6100000
+        s.projects[0].tasks[0] = "Export the audit log\nStream it, and escape quotes."
+        on(mut s, .Rewrite, mut cmds)
+        shot(s, dir, "edit", 1240.0, 760.0)
+        s.projects[0].gone = [ARCHIVED, ARCHIVED, 0, 0, 0, 0, 0]
+        on(mut s, .Task(0), mut cmds)
+        shot(s, dir, "archived-task", 860.0, 560.0)
+        navigate(mut s, 2)
+        shot(s, dir, "archived", 1240.0, 760.0)
+        navigate(mut s, 4)
+        s.copies = Copies { count: 7, kb: 5200000, checked: true }
+        shot(s, dir, "copies", 1240.0, 760.0)
+        on(mut s, .NewTask, mut cmds)
+        shot(s, dir, "new-task", 860.0, 560.0)
         let g = sample()
         g.projects[0].leads = [4]
         g.projects[0].goals = [5, 5, 0, 5, 0, 0, 0]
