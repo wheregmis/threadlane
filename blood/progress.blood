@@ -2,6 +2,11 @@ namespace threadlane
 
 // Enough to see what an agent is doing. The full answer replaces it at the end.
 const TRAIL: u64 = 12
+// Marks a message that Claude is still writing. No message starts with this character.
+const DRAFT: str = "\u{1}"
+// How much is shown of the last entry, which may still be growing. It shows the end, and with the others it fits in PROGRESS_LIMIT.
+const NEWEST: u64 = 8000
+const PROGRESS_LIMIT: u64 = 32768
 
 /// Add one event of an agent's stream to its trail of messages and steps. A step starts with "› ".
 fn note(line: str, agent: u64, mut trail: Vec<str>) {
@@ -17,10 +22,18 @@ fn note(line: str, agent: u64, mut trail: Vec<str>) {
             let rows = item.field("changes") ?? return
             while (rows.next_elem() ?? .None) is .Some(change) { step(mut trail, "Edit ${value(change, "path")}") }
         }
+    } else if agent == 1 && kind == "stream_event" {
+        let event = row.field("event") ?? return
+        let delta = event.field("delta") ?? return
+        if value(delta, "type") != "text_delta" { return }
+        if trail.is_empty() || !trail[trail.len() - 1].starts_with(DRAFT) { trail.push(DRAFT.clone()) }
+        trail[trail.len() - 1].push(value(delta, "text"))
     } else if agent == 1 && kind == "assistant" {
         let message = row.field("message") ?? return
         let parts = message.field("content") ?? return
         while (parts.next_elem() ?? .None) is .Some(part) {
+            // The whole message takes the place of what was written of it.
+            if value(part, "type") == "text" && !trail.is_empty() && trail[trail.len() - 1].starts_with(DRAFT) { let _ = trail.pop() ?? "" }
             if value(part, "type") == "text" { add(mut trail, value(part, "text")) }
             if value(part, "type") == "tool_use" { step(mut trail, "${value(part, "name")} ${target(part, "input")}") }
         }
@@ -71,20 +84,31 @@ fn target(call: std.json.Cursor, key: str) -> str {
     ""
 }
 
-/// Read the complete lines that arrived since `from`, and return where the next one starts.
-fn follow(out: std.bytes.Bytes, from: u64, agent: u64, mut trail: Vec<str>) -> u64 {
-    let at = from
-    for n in from..out.len() {
+/// Move the complete lines of `out` to `kept`, and add them to the trail. The pieces of a message that Claude also sends whole are not kept.
+fn follow(mut out: std.bytes.Bytes, mut kept: std.bytes.Bytes, agent: u64, mut trail: Vec<str>) {
+    let at = 0u64
+    for n in 0..out.len() {
         if out.byte(n) != 10 { continue }
-        note(std.bytes.to_str(out.view_of()[at..n]) ?? "", agent, mut trail)
+        let line = std.bytes.to_str(out.view_of()[at..n]) ?? ""
+        note(line, agent, mut trail)
+        if agent != 1 || !line.starts_with("{\"type\":\"stream_event\"") { kept.push_bytes(out.view_of()[at..n + 1]) }
         at = n + 1
     }
-    at
+    out.consume(at)
+}
+
+/// Keep the start of a message whose rest will not come.
+fn keep_draft(mut kept: std.bytes.Bytes, trail: Vec<str>) {
+    if trail.is_empty() || !trail[trail.len() - 1].starts_with(DRAFT) { return }
+    kept.push_str("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(trail[trail.len() - 1].replace(DRAFT, ""))}}]}}\n")
 }
 
 fn trail_text(trail: Vec<str>) -> str {
     let rows: Vec<str> = []
-    for entry in trail { rows.push(short_label(entry, 1200)) }
+    for n in 0..trail.len() {
+        let entry = trail[n].replace(DRAFT, "")
+        rows.push(if n + 1 < trail.len() { short_label(entry, 1200) } else if entry.len() > NEWEST { "…${entry[entry.floor_char_boundary(entry.len() - NEWEST)..entry.len()]}" } else { entry })
+    }
     std.text.join(rows, "\n")
 }
 
@@ -99,11 +123,33 @@ test "each agent's stream becomes messages and steps" {
     for a in 0..4u64 {
         let trail: Vec<str> = []
         let out = std.bytes.Bytes.from_vec(std.bytes.of_str(lines[a]))
-        let at = follow(out, 0, a, mut trail)
+        let kept = std.bytes.Bytes.new()
+        let size = out.len()
+        follow(mut out, mut kept, a, mut trail)
         assert trail_text(trail) == "Looking.\n› ${steps[a]}"
-        assert (a == 0) == (at < out.len()) && follow(out, at, a, mut trail) == at && trail.len() == 2
+        assert (a == 0) == !out.is_empty() && kept.len() + out.len() == size && trail.len() == 2
     }
     let long: Vec<str> = []
     for n in 0..20u64 { step(mut long, "ls $n") }
     assert long.len() == TRAIL && long[TRAIL - 1] == "› ls 19"
+}
+
+test "a message that Claude is writing grows, and the whole one takes its place" {
+    let pieces: Vec<str> = []
+    for t in ["One ", "two", "Next"] { pieces.push("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$t\"}}}\n") }
+    let trail: Vec<str> = []
+    let kept = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.from_vec(std.bytes.of_str("${pieces[0]}${pieces[1]}"))
+    follow(mut out, mut kept, 1, mut trail)
+    assert trail_text(trail) == "One two" && kept.is_empty() && out.is_empty()
+    let whole = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"One two three\"}]}}\n"
+    out.push_str("$whole${pieces[2]}")
+    follow(mut out, mut kept, 1, mut trail)
+    assert trail_text(trail) == "One two three\nNext" && kept.len() == whole.len()
+    // A run that is stopped keeps what was written until then.
+    keep_draft(mut kept, trail)
+    let r = Reply { status: "Stopped", output: kept.to_str() ?? "" }
+    unpack(mut r, 1)
+    assert r.output == "One two three\nNext"
+    assert trail_text(["é".repeat(NEWEST)].to_vec()).len() < NEWEST + 8
 }

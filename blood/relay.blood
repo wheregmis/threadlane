@@ -224,7 +224,7 @@ fn receive_update(dir: str, u: Update) -> bool needs { std.sys.Fs } {
         }
     }
     if !u.result.is_empty() { return save_projects("$dir/result", u.result) }
-    if !u.progress.is_empty() && (std.sys.Fs.read_text("$dir/progress") ?? "") != u.progress && !save_projects("$dir/progress", short_label(u.progress, 16384)) { return false }
+    if !u.progress.is_empty() && (std.sys.Fs.read_text("$dir/progress") ?? "") != u.progress && !save_projects("$dir/progress", short_label(u.progress, PROGRESS_LIMIT)) { return false }
     if u.request.is_empty() { return true }
     if !safe_component(u.request, ".ask-") || u.question.is_empty() { return false }
     let path = "$dir/${u.request}"

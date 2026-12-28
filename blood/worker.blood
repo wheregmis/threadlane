@@ -39,7 +39,7 @@ fn turn(t: Ticket, settings: str, cwd: str, open: Vec<str> = [], also: Vec<str> 
     let cmd = match t.agent {
         0 => if resume { std.sys.argv_command(["codex", "exec", "resume", "--json", "-c", "sandbox_mode=\"$sandbox\""]) }
             else { std.sys.argv_command(["codex", "exec", "--json", "--sandbox", sandbox.clone()]) }
-        1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
+        1 => std.sys.argv_command(["claude", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--tools", if edit { "Read,Grep,Glob,Edit,Write,Bash" } else { "Read,Grep,Glob" }])
         // OpenCode takes its project folder from PWD, not the process working directory.
         2 => std.sys.argv_command(["/usr/bin/env", "PWD=$cwd", "OPENCODE_CONFIG_CONTENT=${opencode_config(edit, seen)}",
             "opencode2", "run", "--standalone", "--format", "json", "--auto", "--agent", "threadlane-runner"])
@@ -364,13 +364,13 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let ended = false
     let status = ""
     let trail: Vec<str> = []
-    let read = 0u64
+    let kept = std.bytes.Bytes.new()
     let shown = ""
     let last = 0u64
     while status.is_empty() {
         if std.sys.Fs.exists("$dir/stop") ?? false { status = "Stopped" }
         else if std.sys.Clock.now() > until { status = "Timed out" }
-        else if out.len() > CAPTURE { status = "Too much output" }
+        else if kept.len() + out.len() > CAPTURE { status = "Too much output" }
         else if open {
             // A timeout here only means the agent is quiet.
             let got = child.read_stdout_within(mut out, 500000000) ?? 1
@@ -387,7 +387,7 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
         collect_questions(dir)
         if std.sys.Clock.now() - last < 1000000000 { continue }
         last = std.sys.Clock.now()
-        read = follow(out, read, agent, mut trail)
+        follow(mut out, mut kept, agent, mut trail)
         let now = trail_text(trail)
         if now != shown && save_projects("$dir/progress", now) { shown = move now }
     }
@@ -400,7 +400,10 @@ fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply ne
     let left: Vec<u64> = if ended { [] } else { family(child.pid().to_u64()) }
     child.abort()
     for pid in left { std.sys.Process.kill(pid, 9) ?? {} }
-    let text = std.text.from_utf8_lossy(out.view_of())
+    follow(mut out, mut kept, agent, mut trail)
+    keep_draft(mut kept, trail)
+    kept.push_bytes(out.view_of())
+    let text = std.text.from_utf8_lossy(kept.view_of())
     if status == "Done" && !text.is_empty() { return Reply { status, output: text.clone() } }
     Reply { status, output: "$text\n${std.text.from_utf8_lossy(err.view_of())}" }
 }
