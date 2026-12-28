@@ -27,12 +27,12 @@ if [ -e "$bin/threadlane" ]; then case "$("$bin/threadlane" --version 2>/dev/nul
 if [ "$key" = macos_arm64 ]; then
   if [ "$(plutil -extract CFBundleIdentifier raw -o - "$apps/$name/Contents/Info.plist" 2>/dev/null)" = dev.threadlane.desktop ]; then rust "$apps/$name"; fi
   # The app moves to its new name, and what still runs from the old one would lose its program. Its hub is restarted below.
-  if [ -e "$apps/$was" ]; then
+  busy() {
     running=$(ps -axo command=)
-    if printf '%s\n' "$running" | grep -F -e "$apps/$was/Contents/MacOS/threadlane" -e "$bin/threadlane-blood" | grep -qv -e ' --hub' -e ' --ssh-link '; then
-      die "quit Threadlane and let its agents finish or stop them, then run this again"
-    fi
-  fi
+    printf '%s\n' "$running" | grep -F -e "$apps/$was/Contents/MacOS/threadlane" -e "$bin/threadlane-blood" | grep -qv -e ' --hub' -e ' --ssh-link '
+  }
+  quit="quit Threadlane and let its agents finish or stop them, then run this again"
+  if [ -e "$apps/$was" ] && busy; then die "$quit"; fi
 fi
 
 mkdir -p "$into" "$bin"
@@ -90,16 +90,26 @@ fi
 
 ditto -x -k "$tmp/package" "$tmp/new"
 codesign --verify --strict "$tmp/new/$packed" || die "the app is damaged"
+# In the space Main, because the one shown last can be on another computer.
+if [ -e "$apps/$was" ]; then
+  "$tmp/new/$packed/Contents/MacOS/threadlane" -s Main hub stop || die "Threadlane's hub does not stop. Run this again later"
+  # The hub can have started an agent during the download. Its short helpers end by themselves.
+  tries=0
+  while busy; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 10 ]; then "$apps/$was/Contents/MacOS/threadlane" -s Main hub start || true; die "$quit"; fi
+    sleep 1
+  done
+fi
 if [ -e "$apps/$name" ]; then mv "$apps/$name" "$tmp/old"; fi
 mv "$tmp/new/$packed" "$apps/$name" || { [ ! -e "$tmp/old" ] || mv "$tmp/old" "$apps/$name"; die "cannot install into $apps"; }
 ln -sfn "$apps/$name/Contents/MacOS/threadlane" "$bin/threadlane"
 # Other computers start it over SSH by this name.
 ln -sfn "$apps/$name/Contents/MacOS/threadlane" "$bin/threadlane-blood"
 if [ -e "$apps/$was" ]; then
-  # A hub, and the job that starts it at login, know the app by its path.
-  said=$("$bin/threadlane" hub stop) || die "Threadlane's hub does not stop. Run this again to finish"
-  case "$said" in *"is not running"*) ;; *) "$bin/threadlane" hub start ;; esac
-  if [ -e "$HOME/Library/LaunchAgents/dev.threadlane.blood.plist" ]; then "$bin/threadlane" hub login on; fi
+  # The job that starts the hub at login knows the app by its path. The old app goes last, so that a second try does all of this again.
+  if [ -e "$HOME/Library/LaunchAgents/dev.threadlane.blood.plist" ]; then "$bin/threadlane" -s Main hub login on; fi
+  "$bin/threadlane" -s Main hub start
   rm -rf "${apps:?}/$was"
 fi
 echo "Installed $apps/$name and $bin/threadlane"

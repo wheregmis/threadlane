@@ -54,7 +54,7 @@ if [ "$(uname -s)" = Darwin ]; then
   [ "$(plutil -extract CFBundleName raw -o - "$apps/Threadlane.app/Contents/Info.plist")" = Threadlane ] || fail "the app has another name"
   # shellcheck disable=SC2009
   ps -axo command= | grep -F "$apps/Threadlane.app/Contents/MacOS/threadlane --hub" | grep -qv grep || fail "the hub does not run from the new app"
-  grep -qF "Threadlane Blood" "$HOME/Library/LaunchAgents/dev.threadlane.blood.plist" && fail "the login job starts the old app"
+  grep -qF "$apps/Threadlane.app/Contents/MacOS/threadlane" "$HOME/Library/LaunchAgents/dev.threadlane.blood.plist" || fail "the login job does not start the new app"
 else
   grep -q '^Name=Threadlane$' "$XDG_DATA_HOME/applications/threadlane.desktop" || fail "the launcher has another name"
   [ ! -e "$XDG_DATA_HOME/applications/threadlane-blood.desktop" ] || fail "the old launcher is still there"
