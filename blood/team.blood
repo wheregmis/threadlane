@@ -128,6 +128,21 @@ fn stand_in(s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     move m.backup
 }
 
+priv fn machine_label(s: State, project: u64, pin: str, agent: str) -> str {
+    let node = if pin.is_empty() { home_of(s, project) } else { pin.clone() }
+    if node.is_empty() { return "Project default · Any eligible machine" }
+    let label = if pin.is_empty() { "Project default · ${worker_name(s, node)}" } else { worker_name(s, node) }
+    if !s.nodes.contains(node) { return "$label · Unavailable" }
+    if !pin.is_empty() && !role_eligible(s, node, project) { return "$label · Incompatible with project" }
+    if is_paused(s, node) { return "$label · Paused" }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i] == node && i < s.machines.len() && !s.machines[i].contains(agent) {
+            return "$label · $agent unavailable (${s.machines[i]})"
+        }
+    }
+    label
+}
+
 fn team_page(s: State, mut v: ui.View<Msg>) {
     v.row("part", ui.Box { gap: 2.0 }) { mut v =>
         pill(mut v, "Agents", !s.view.skills_shown, .Skills(false))
@@ -154,6 +169,10 @@ fn team_page(s: State, mut v: ui.View<Msg>) {
                     let quiet = meta(mut v)
                     let plain = muted(mut v)
                     v.text("name", m.name, title)
+                    if s.project < s.projects.len() {
+                        let p = s.projects[s.project]
+                        para(mut v, "machine", "Machine · ${project_name(p)} · ${machine_label(s, p.id, role_home_of(s, p.id, m.name), m.agent)}", plain)
+                    }
                     if !m.about.is_empty() { para(mut v, "about", short_label(m.about, 240), plain) }
                     para(mut v, "runs", "${agent_words(m.agent, m.model)}${if m.backup.is_empty() { "" } else { ", then ${m.backup} at a limit" }}${limit_words(m)}${if m.skills.is_empty() { "" } else { ", skills: ${std.text.join(m.skills, ", ")}" }}", quiet)
                 }
@@ -192,7 +211,7 @@ priv fn member_top(s: State, mut v: ui.View<Msg>) {
             v.col("words", ui.Box { gap: 2.0 }) { mut v =>
                 v.text("title", if known_member(s) { "Edit agent" } else { "Add agent" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
                 v.describe_heading()
-                v.text("detail", "It has the same role in every project.", muted(mut v))
+                v.text("detail", "Agent settings apply to all projects except Machine.", muted(mut v))
             }
         }
         setting(mut v, "name", "Name", "") { mut v =>
@@ -228,6 +247,23 @@ priv fn member_rest(s: State, mut v: ui.View<Msg>) {
 
 priv fn member_fields(s: State, mut v: ui.View<Msg>) {
     let m = s.view.member
+    if s.project < s.projects.len() && s.projects[s.project].id > 0 {
+        let p = s.projects[s.project]
+        let pin = s.view.member_machine
+        let agent = AGENTS[s.view.agent]
+        v.text("machine", "Machine · ${project_name(p)} only", strong(mut v))
+        para(mut v, "selected", machine_label(s, p.id, pin, agent), muted(mut v))
+        pill(mut v, "Project default", pin.is_empty(), .MemberMachine(""))
+        for node in s.nodes {
+            if role_eligible(s, node, p.id) {
+                v.row("choice-$node", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    pill(mut v, worker_name(s, node), pin == node, .MemberMachine(node.clone()))
+                    let status = machine_label(s, p.id, node, agent)
+                    if status != worker_name(s, node) { para(mut v, "status", status, muted(mut v)) }
+                }
+            }
+        }
+    }
     // The field has one line, so longer instructions are also shown in full.
     let long = v.measure_text(m.about, ui.Font.sized(14.0, ui.FACE_REGULAR)) > 420.0
     setting(mut v, "about", "Instructions", if long { m.about } else { "It reads this before each task." }) { mut v =>

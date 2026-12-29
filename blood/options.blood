@@ -214,17 +214,6 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             button(mut v, "home", "", if here { "Use any machine" } else { "Always run ${project_name(p)} here" }, .Secondary, .Option("machine:${p.id}", if here { "" } else { node.clone() }))
         }
     }
-    if p.id > 0 && role_eligible(s, node, p.id) && s.nodes.len() > 1 && !s.team.is_empty() {
-        rule(mut v, "roles-line")
-        v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
-        for m in s.team {
-            let pin = role_home_of(s, p.id, m.name)
-            v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { worker_name(s, pin) }}", .Fill, .Hug, muted(mut v))
-                button(mut v, "pin", "", if pin == node { "Use default" } else { "Run here" }, .Secondary, .Option(role_key(p.id, m.name), if pin == node { "" } else { node.clone() }))
-            }
-        }
-    }
 }
 
 test "choices decide where and how much runs" {

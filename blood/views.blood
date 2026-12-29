@@ -694,6 +694,12 @@ fn upgrade_words(s: State) -> str {
 }
 
 fn machines(s: State, mut v: ui.View<Msg>) {
+    if s.project < s.projects.len() {
+        let p = s.projects[s.project]
+        if p.id > 0 {
+            button(mut v, "team", "person.2", "Team · ${project_name(p)}", .Secondary, .Go(.Team))
+        }
+    }
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     v.scroll("nodes", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
         if linked(s) is .None {

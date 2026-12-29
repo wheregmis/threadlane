@@ -623,11 +623,30 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel")
         set_option(mut db, "place:OfficeLinux:1", "code-1")?
         let _ = load_options(mut db, mut h.s)?
-        assert tap(mut h, mut db, mut scene, mut sh, "Run here")
+        assert tap(mut h, mut db, mut scene, mut sh, "Team · code")
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
         let _ = load_options(mut db, mut h.s)?
         assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "Project default")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer").is_empty()
+        assert tap(mut h, mut db, mut scene, mut sh, "Edit")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Save")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        let restored = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restored)?
+        assert route_for(restored, 1, "Engineer") == "OfficeLinux"
+        assert role_home_of(restored, 2, "Engineer").is_empty()
         set_option(mut db, "ssh-endpoint:OfficeLinux", "me@10.0.0.7:2222")?
         let _ = load_options(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Machines")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
         on(mut h.s, .WorkerLabel("Office Linux renamed"), mut ui.Cmds.new<Msg>())
         assert tap(mut h, mut db, mut scene, mut sh, "Rename")
         let _ = load_options(mut db, mut h.s)?

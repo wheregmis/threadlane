@@ -410,7 +410,7 @@ fn for_board(msg: Msg) -> bool {
         .MachineHost(_) | .MachineName(_) | .WorkerLabel(_) | .WorkerArtifacts(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
             | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .NewRoutine(_) | .EditRoutine(_) | .Role(_)
-            | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
+            | .MemberMachine(_) | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
             | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .NoteText(_) | .Space(_) | .SpaceName(_)
             | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)

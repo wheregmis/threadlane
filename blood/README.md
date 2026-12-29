@@ -835,7 +835,7 @@ No project is copied merely by connecting a machine. Detach removes only the loc
 machines detach HOST`); it leaves the machine and remote files intact, and refuses while that project's runs are live.
 
 In Machines, select the project and a worker, then pin all work for the project there or choose any eligible machine.
-Under **Team placement** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
+In **Team → Edit → Machine** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval

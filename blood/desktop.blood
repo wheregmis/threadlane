@@ -379,7 +379,15 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             let m = s.view.member.clone()
             m.agent = AGENTS[s.view.agent].clone()
             m.model = picked(s)
+            let project = s.view.member_project
+            let node = s.view.member_machine
+            let changed = project > 0 && node != role_home_of(s, project, m.name.trim())
+            if changed && (s.project >= s.projects.len() || s.projects[s.project].id != project || !node.is_empty() && !role_eligible(s, node, project)) {
+                s.view.notice = "Project or machine unavailable. Reopen the agent to choose again."
+                return
+            }
             s.view.notice = save_member(mut db, s.team, m)?
+            if s.view.notice.is_empty() && changed { set_option(mut db, role_key(project, m.name.trim()), node)? }
             if s.view.notice.is_empty() { s.view.member = Member {}; s.view.member_open = false }
         }
         .DropMember(name) => {
@@ -485,7 +493,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
                 open_chat(mut s)
             }
         }
-        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
+        .Tick | .Edit(_) | .Follow(_) | .Folder(_) | .RoutineText(_) | .MemberMachine(_) | .MemberName(_) | .MemberAbout(_) | .NoteText(_) | .NoteName(_) | .Space(_) | .SpaceName(_) | .NewSpace | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .Scan => {
             // The effort choice needs the list before anything is opened.
             if s.catalog.is_empty() { s.catalog = stored_models(s.home) }
             let _ = sync(mut db, mut s)?
