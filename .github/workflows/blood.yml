@@ -9,41 +9,38 @@ on:
 
   # Started by hand on main, it also publishes the version in blood/package.blood.
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release after all platform checks pass
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: blood-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A validation-only dispatch must not replace a queued publishing dispatch.
+  group: blood-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.publish && github.ref == 'refs/heads/main' && 'publish' || 'validate') || 'check' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
   # Keep in step with `toolchain` in blood/package.blood.
   BLOOD_VERSION: 0.0.26
   BLOOD_CC: /usr/bin/clang
   WGPU_VERSION: 29.0.1.1
+  # Always execute tests, even if Blood has a cached successful verdict.
+  BLOOD_NO_VERDICT_CACHE: "1"
 
 jobs:
   check:
     name: Build, test and lint on ${{ matrix.platform }}
+    # Ubuntu x86_64 is the fast default; manual runs exercise both ARM hosts.
+    # Every publish remains gated on all three.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            platform: macos-arm64
-            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-          - runner: ubuntu-24.04
-            platform: linux-x86_64
-            wgpu: x86_64
-            wgpu_sha256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
-            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-          - runner: ubuntu-24.04-arm
-            platform: linux-arm64
-            wgpu: aarch64
-            wgpu_sha256: 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
-            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["linux-x86_64","linux-arm64","macos-arm64"]' || '["linux-x86_64"]') }}
+    runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
@@ -58,9 +55,14 @@ jobs:
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
           # The window's renderer. Blood reads headers only from system folders, and only the static library
           # goes there, so that it ends up inside the program.
+          case "${{ matrix.platform }}" in
+            linux-x86_64) wgpu=x86_64; wgpu_sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+            linux-arm64) wgpu=aarch64; wgpu_sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+            *) exit 1 ;;
+          esac
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
-            "https://github.com/gfx-rs/wgpu-native/releases/download/v$WGPU_VERSION/wgpu-linux-${{ matrix.wgpu }}-release.zip"
-          echo "${{ matrix.wgpu_sha256 }}  $RUNNER_TEMP/wgpu.zip" | shasum -a 256 -c
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v$WGPU_VERSION/wgpu-linux-$wgpu-release.zip"
+          echo "$wgpu_sha  $RUNNER_TEMP/wgpu.zip" | shasum -a 256 -c
           unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
           sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
           sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
@@ -68,11 +70,39 @@ jobs:
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
             "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.platform }}.tar.gz"
-          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
+          case "${{ matrix.platform }}" in
+            macos-arm64) blood_sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+            linux-x86_64) blood_sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+            linux-arm64) blood_sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+            *) exit 1 ;;
+          esac
+          echo "$blood_sha  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
-      - run: blood pkg fetch
+      - name: Identify reusable cache
+        id: cache-key
+        env:
+          LOCK_HASH: ${{ hashFiles('blood/package.lock') }}
+        run: |
+          # Include the actual runner image, native compiler, pinned Blood/WGPU and lock.
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          compiler_sha=$(shasum -a 256 "$RUNNER_TEMP/blood.tar.gz" | cut -d' ' -f1)
+          fingerprint=$(printf '%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$compiler_sha" "$BLOOD_VERSION" "$WGPU_VERSION" "$LOCK_HASH" "$($BLOOD_CC --version)" | shasum -a 256 | cut -d' ' -f1)
+          echo "prefix=blood-objects-v1-${{ matrix.platform }}-$fingerprint-" >> "$GITHUB_OUTPUT"
+      - name: Restore Blood dependencies and native objects
+        id: blood-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/blood-cache/v1/pkgs
+            ${{ runner.temp }}/blood-cache/objs
+            ${{ runner.temp }}/blood-cache/k2-std
+          key: ${{ steps.cache-key.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
+      # Fetch/verify dependencies and lint/test/build on both misses and hits.
+      # No workspace/store, cached test verdicts, executable packages, or signing material.
+      - run: blood pkg fetch && git diff --exit-code -- package.lock
         working-directory: blood
       - run: blood lint
         working-directory: blood
@@ -85,6 +115,7 @@ jobs:
         if: runner.os == 'Linux'
         run: make build && scripts/pack-blood.sh blood/threadlane package
       - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
         with:
           name: blood-${{ matrix.platform }}
           path: package
@@ -105,10 +136,26 @@ jobs:
       - name: Add a machine over SSH
         if: runner.os == 'Linux'
         run: bash scripts/join-blood.sh
+      - name: Bound reusable compiler cache
+        id: prune
+        if: success() && github.ref == 'refs/heads/main' && steps.blood-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        working-directory: blood
+        run: blood cache prune --max-gb 1
+      - name: Save reusable Blood cache from main
+        if: success() && github.ref == 'refs/heads/main' && steps.blood-cache.outputs.cache-hit != 'true' && steps.prune.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/blood-cache/v1/pkgs
+            ${{ runner.temp }}/blood-cache/objs
+            ${{ runner.temp }}/blood-cache/k2-std
+          key: ${{ steps.blood-cache.outputs.cache-primary-key }}
 
   release:
     name: Sign and publish
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 15
