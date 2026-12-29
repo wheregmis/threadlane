@@ -607,3 +607,26 @@ test "gallery renders Settings and Approvals to THREADLANE_GALLERY" {
         shot(mut s, dir, "ok-limited", 860.0, 560.0)
     }
 }
+
+test "gallery renders visual workflow editor and run timeline" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = sample()
+        s.projects[0].id = 1
+        navigate(mut s, .Workflows)
+        shot(mut s, dir, "workflows-empty", 1240.0, 760.0)
+        open_workflow_editor(mut s, 0)
+        edit_workflow_field(mut s, "goal", 0, "Add an audit log CSV export with tests.")
+        shot(mut s, dir, "workflows-editor", 1240.0, 760.0)
+        shot(mut s, dir, "workflows-editor-small", 860.0, 560.0)
+        let t = software_workflow()
+        s.view.workflow_draft = .None
+        s.projects[0].tasks.push(Task { id: 8, text: workflow_text(t, "Add an audit log CSV export with tests.", 0) })
+        s.projects[0].tasks.push(Task { id: 9, text: workflow_text(t, "Add an audit log CSV export with tests.", 1), after: [8] })
+        s.projects[0].runs.push(Run { id: 98, task: 7, agent: "Codex", node: "Local", tree: "build", status: DONE })
+        let w = WorkflowInstance { template: t, goal: "Add an audit log CSV export with tests.", project: 1, tasks: [8, 9] }
+        s.options.push(Choose { name: workflow_key(8), value: std.json.encode(w) })
+        shot(mut s, dir, "workflows-running", 1240.0, 760.0)
+        shot(mut s, dir, "workflows-running-small", 860.0, 560.0)
+    }
+}

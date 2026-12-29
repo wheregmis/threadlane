@@ -1,0 +1,324 @@
+namespace threadlane
+
+// The visual editor is window-local until Create. Existing instances pin the
+// template, so reuse copies it and never changes the original workflow.
+@derive(std.Json) struct WorkflowDraft {
+    project: u64
+    template: WorkflowTemplate
+    goal: str = ""
+}
+
+fn project_workflows(s: State, project: u64) -> Vec<WorkflowInstance> {
+    let rows: Vec<WorkflowInstance> = []
+    for o in s.options {
+        if !o.name.starts_with("workflow:") { continue }
+        let w = std.json.decode<WorkflowInstance>(o.value) ?? continue
+        if w.project != project || w.tasks.is_empty() || w.tasks.len() != w.template.stages.len() || o.name != workflow_key(w.tasks[0]) { continue }
+        rows.push(move w)
+    }
+    rows.sort_by(|a,b| b.tasks[0].cmp(a.tasks[0]))
+    move rows
+}
+
+fn open_workflow_editor(mut s: State, id: u64) {
+    if s.view.page != .Workflows || linked(s).is_some() || s.projects[s.project].gone_as > 0 { return }
+    let p = s.projects[s.project]
+    let t = software_workflow()
+    if id > 0 {
+        let found = for w in project_workflows(s, p.id) { if w.tasks[0] == id { t = w.template.clone(); break true } } else { false }
+        if !found { s.view.notice = "That workflow is no longer here."; return }
+    }
+    s.view.workflow_draft = .Some(WorkflowDraft { project: p.id, template: move t })
+    s.view.notice = ""
+}
+
+fn edit_workflow_field(mut s: State, field: str, i: u64, value: str) {
+    let d = s.view.workflow_draft.clone() ?? return
+    if s.view.page != .Workflows || d.project != s.projects[s.project].id || linked(s).is_some() { return }
+    match field {
+        "name" => d.template.name = value.clone()
+        "goal" => d.goal = value.clone()
+        "reviewer" => d.template.reviewer = value.clone()
+        _ => {
+            if i >= d.template.stages.len() { return }
+            match field {
+                "title" => d.template.stages[i].title = value.clone()
+                "instruction" => d.template.stages[i].instruction = value.clone()
+                "agent" => d.template.stages[i].agent = value.clone()
+                _ => return
+            }
+        }
+    }
+    s.view.workflow_draft = .Some(move d)
+    s.view.notice = ""
+}
+
+fn edit_workflow_step(mut s: State, action: str, i: u64) {
+    let d = s.view.workflow_draft.clone() ?? return
+    if s.view.page != .Workflows || d.project != s.projects[s.project].id || linked(s).is_some() { return }
+    let n = d.template.stages.len()
+    if action == "add" {
+        if n >= WORKFLOW_STAGES { return }
+        d.template.stages.push(WorkflowStage { title: "Stage ${n + 1}", agent: "Codex", instruction: "" })
+    } else {
+        if i >= n { return }
+        if action == "remove" {
+            if n <= 1 { return }
+            let kept: Vec<WorkflowStage> = []
+            for j in 0..n { if j != i { kept.push(d.template.stages[j].clone()) } }
+            d.template.stages = move kept
+        } else {
+            let other = if action == "up" && i > 0 { i - 1 } else if action == "down" && i + 1 < n { i + 1 } else { return }
+            let old = d.template.stages[i].clone()
+            d.template.stages[i] = d.template.stages[other].clone()
+            d.template.stages[other] = move old
+        }
+    }
+    s.view.workflow_draft = .Some(move d)
+    s.view.notice = ""
+}
+
+fn create_visual_workflow(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let d = s.view.workflow_draft.clone() ?? return
+    let _ = sync(mut db, mut s)?
+    let p = s.projects[s.project]
+    if s.view.page != .Workflows || linked(s).is_some() || d.project != p.id || p.gone_as > 0 { s.view.notice = "Open the active local project before creating a workflow."; return }
+    let wrong = workflow_problem(d.template, d.goal, s.team)
+    if !wrong.is_empty() { s.view.notice = move wrong; return }
+    let w = create_workflow(mut db, p.id, d.template, d.goal)?
+    let _ = sync(mut db, mut s)?
+    s.view.workflow_draft = .None
+    s.view.notice = "Created W-${w.tasks[0]}. No agents have started."
+}
+
+fn run_visual_workflow(mut db: bsqlite.Database, mut s: State, id: u64, review: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if s.view.page != .Workflows || linked(s).is_some() { s.view.notice = "Open the workflow's local board first."; return }
+    let (wrong, task) = launch_workflow(mut db, s, id, s.projects[s.project].id, review)?
+    if !wrong.is_empty() { s.view.notice = move wrong; return }
+    let _ = sync(mut db, mut s)?
+    s.view.notice = workflow_queued(task, review)
+}
+
+fn workflows_page(s: State, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    let local = linked(s).is_none()
+    if s.view.workflow_draft is .Some(d) && d.project == p.id && local && p.gone_as == 0 {
+        workflow_editor(s, d, mut v)
+        return
+    }
+    let rows = project_workflows(s, p.id)
+    if !s.view.notice.is_empty() { banner(mut v, "workflow-notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    v.row("workflow-heading", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("title", "Workflows", face(mut v, 18.0, ui.FACE_SEMIBOLD, INK))
+            v.describe_heading()
+            para(mut v, "about", if local { "Reusable stages, separate reviews, and your approval before shipping." } else { "Linked board · open on its own computer to create or run workflows." }, muted(mut v))
+        }
+        if local && p.gone_as == 0 { button(mut v, "new", "plus", "New workflow", .Accent, .WorkflowNew(0)) }
+    }
+    if rows.is_empty() {
+        v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, justify: .Center, align: .Center }) { mut v =>
+            icon(mut v, "icon", "checklist", 24.0, BLOOD)
+            v.text("title", "Run work in repeatable stages", strong(mut v))
+            para(mut v, "about", "Build → Verify → Review → Your decision. Start with the software template and choose your own agents.", muted(mut v))
+            if local && p.gone_as == 0 { button(mut v, "start", "plus", "Use software template", .Secondary, .WorkflowNew(0)) }
+        }
+        return
+    }
+    v.scroll("workflows-list", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        for w in rows { workflow_card(s, p, w, local, mut v) }
+    }
+}
+
+priv fn workflow_card(s: State, p: Project, w: WorkflowInstance, local: bool, mut v: ui.View<Msg>) {
+    let id = w.tasks[0]
+    let next = workflow_next(p, w)
+    let valid = workflow_matches(p, w)
+    v.col("workflow$id", ui.Box { w: .Fill, gap: 10.0, style: framed(mut v, 14.0) }) { mut v =>
+        v.row("heading", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                para(mut v, "title", w.template.name, strong(mut v))
+                para(mut v, "meta", "W-$id · Template v${w.template.version} · ${next}/${w.tasks.len()} stages ended", meta(mut v))
+            }
+            if local && p.gone_as == 0 { button(mut v, "copy", "", "Reuse template", .Quiet, .WorkflowNew(id)) }
+        }
+        para(mut v, "goal", short_label(w.goal, 180), body(mut v))
+        if local {
+            let review_next = next == w.tasks.len()
+            let wrong = workflow_launch_problem(s, p, w, review_next)
+            if wrong.is_empty() {
+                v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    para(mut v, "gate", if review_next { "Inspect check results before requesting review." } else { "Inspect the previous result before continuing." }, meta(mut v))
+                    button(mut v, "advance", "play.fill", if review_next { if w.review > 0 { "Review again" } else { "Request review" } } else { "Start next stage" }, .Secondary, if review_next { .WorkflowReview(id) } else { .WorkflowStart(id) })
+                }
+            } else { para(mut v, "reason", wrong, meta(mut v)) }
+        }
+        rule(mut v, "divider")
+        for i in 0..w.tasks.len() {
+            let k = spot(p, w.tasks[i])
+            let status = if k is .Some(at) { if away(p, at) > 0 { "Archived or removed" } else { state(p, at) } } else { "Missing" }
+            let stage = w.template.stages[i]
+            workflow_node(mut v, "stage$i", WorkflowNode { number: "${i + 1}", title: stage.title.clone(), detail: "${stage.agent} · T-${w.tasks[i]}", status, open: if k is .Some(at) { .Some(Msg.Open(s.project, at)) } else { .None } })
+            workflow_arrow(mut v, "next$i")
+        }
+        let review: Option<u64> = if w.review > 0 { spot(p, w.review) } else { .None }
+        let status = if review is .Some(k) { state(p, k) } else { "Not requested" }
+        workflow_node(mut v, "review", WorkflowNode { number: "R", title: "Independent review", detail: w.template.reviewer.clone(), status, open: if review is .Some(k) { .Some(Msg.Open(s.project, k)) } else { .None } })
+        workflow_arrow(mut v, "decision-arrow")
+        workflow_node(mut v, "approval", WorkflowNode { number: "✓", title: "Your decision", detail: "Inspect evidence, open PR, approve any merge", status: "Manual" })
+        if valid && review.is_some() {
+            let last = spot(p, w.tasks[w.tasks.len() - 1]) ?? 0
+            if last_work(p, last) is .Some(a) && last_work(p, review ?? 0) is .Some(b) && p.runs[a].id > p.runs[b].id { para(mut v, "stale-review", "Earlier review is stale. Request a fresh review.", face(mut v, 12.0, ui.FACE_REGULAR, AMBER)) }
+        }
+
+    }
+}
+
+priv struct WorkflowNode { number: str, title: str, detail: str, status: str, open: Option<Msg> = .None }
+
+priv fn workflow_node(mut v: ui.View<Msg>, key: str, n: WorkflowNode) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 10.0, style: framed(mut v, 8.0) }) { mut v =>
+        let (symbol, color) = if n.status == "Manual" { ("checkmark.shield", MUTED) } else if n.status == "Not requested" { ("circle.dashed", FAINT) } else { tone(n.status) }
+        let mark = v.style(ui.Style { bg: .Some(wash(v, BG, color, 0.12)), radius: 7.0 })
+        v.row("badge", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: mark }) { mut v =>
+            v.text("number", n.number, face(mut v, 13.0, ui.FACE_SEMIBOLD, INK))
+        }
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            para(mut v, "name", n.title, strong(mut v))
+            para(mut v, "detail", "${n.detail} · ${n.status}", meta(mut v))
+        }
+        icon(mut v, "status", symbol, 12.0, color)
+        if n.open is .Some(msg) { row_button(mut v, "open", "Open", "Open ${n.title}", msg.clone()) }
+    }
+}
+
+priv fn workflow_arrow(mut v: ui.View<Msg>, key: str) {
+    v.row(key, ui.Box { h: .Fixed(10.0), pad: ui.Insets { left: 18.0 }, align: .Center }) { mut v => icon(mut v, "arrow", "arrow.down", 10.0, MUTED) }
+}
+
+priv fn workflow_editor(s: State, d: WorkflowDraft, mut v: ui.View<Msg>) {
+    v.row("editor-heading", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("title", "New workflow", face(mut v, 18.0, ui.FACE_SEMIBOLD, INK))
+            v.describe_heading()
+            para(mut v, "about", "Choose the stages and agents. Creating a workflow does not run them.", muted(mut v))
+        }
+        button(mut v, "cancel", "", "Cancel", .Quiet, .WorkflowCancel)
+        button(mut v, "create", "", "Create workflow", .Accent, .WorkflowCreate)
+    }
+    if !s.view.notice.is_empty() { banner(mut v, "workflow-notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    v.scroll("workflow-editor", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        workflow_field(mut v, "name", WorkflowInput { hint: "Template name", value: d.template.name.clone(), field: "name", index: 0 })
+        workflow_field(mut v, "goal", WorkflowInput { hint: "Workflow goal", value: d.goal.clone(), field: "goal", index: 0 })
+        if v.measure_text(d.goal, ui.Font.sized(14.0, ui.FACE_REGULAR)) > v.width() - 300.0 { para(mut v, "goal-preview", short_label(d.goal, 400), meta(mut v)) }
+        let actors = AGENTS.to_vec()
+        for m in s.team { if !actors.contains(m.name) { actors.push(m.name.clone()) } }
+        para(mut v, "agents", "Available agents and roles: ${std.text.join(actors, ", ")}. Roles use their Team settings.", meta(mut v))
+        for i in 0..d.template.stages.len() {
+            let stage = d.template.stages[i]
+            v.col("edit-stage$i", ui.Box { w: .Fill, gap: 7.0, style: framed(mut v, 12.0) }) { mut v =>
+                v.row("heading", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("number", "Stage ${i + 1}", strong(mut v))
+                    push(mut v)
+                    if i > 0 { row_button(mut v, "up", "Up", "Move stage ${i + 1} up", .WorkflowStep("up", i)) }
+                    if i + 1 < d.template.stages.len() { row_button(mut v, "down", "Down", "Move stage ${i + 1} down", .WorkflowStep("down", i)) }
+                    if d.template.stages.len() > 1 { row_button(mut v, "remove", "Remove", "Remove stage ${i + 1}", .WorkflowStep("remove", i)) }
+                }
+                if narrow(mut v) {
+                    workflow_field(mut v, "stage-name", WorkflowInput { hint: "Stage title", value: stage.title.clone(), field: "title", index: i })
+                    workflow_field(mut v, "stage-agent", WorkflowInput { hint: "Agent or team role", value: stage.agent.clone(), field: "agent", index: i })
+                } else {
+                    v.row("stage-fields", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                        workflow_field(mut v, "stage-name", WorkflowInput { hint: "Stage title", value: stage.title.clone(), field: "title", index: i })
+                        workflow_field(mut v, "stage-agent", WorkflowInput { hint: "Agent or team role", value: stage.agent.clone(), field: "agent", index: i })
+                    }
+                }
+                workflow_agent_choices(mut v, stage.agent, "agent", i)
+                workflow_field(mut v, "stage-instruction", WorkflowInput { hint: "Stage instructions", value: stage.instruction.clone(), field: "instruction", index: i })
+                if !stage.instruction.is_empty() { para(mut v, "instruction-preview", short_label(stage.instruction, 800), meta(mut v)) }
+            }
+            workflow_arrow(mut v, "arrow$i")
+        }
+        if d.template.stages.len() < WORKFLOW_STAGES { button(mut v, "add", "plus", "Add stage", .Secondary, .WorkflowStep("add", 0)) }
+        v.col("review-box", ui.Box { w: .Fill, gap: 7.0, style: framed(mut v, 12.0) }) { mut v =>
+            v.text("heading", "Independent review", strong(mut v))
+            workflow_field(mut v, "reviewer", WorkflowInput { hint: "Reviewer agent or role", value: d.template.reviewer.clone(), field: "reviewer", index: 0 })
+            workflow_agent_choices(mut v, d.template.reviewer, "reviewer", 0)
+            para(mut v, "note", "Starts in a separate session after you inspect the preceding stage results.", meta(mut v))
+        }
+        workflow_arrow(mut v, "last-arrow")
+        workflow_node(mut v, "approval", WorkflowNode { number: "✓", title: "Your decision", detail: "No automatic publish or merge. GitHub changes still ask.", status: "Manual" })
+    }
+}
+
+priv struct WorkflowInput { hint: str, value: str, field: str, index: u64 }
+
+priv fn workflow_field(mut v: ui.View<Msg>, key: str, f: WorkflowInput) {
+    v.col(key, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.text("label", f.hint, meta(mut v))
+        v.row("box", ui.Box { w: .Fill, style: inset(mut v) }) { mut v =>
+            entry(mut v, "value", f.hint, f.value) { move text => .WorkflowField(f.field.clone(), f.index, move text) }
+        }
+    }
+}
+
+priv fn workflow_agent_choices(mut v: ui.View<Msg>, chosen: str, field: str, index: u64) {
+    v.row("agent-choices", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        for agent in AGENTS { pill(mut v, agent.clone(), chosen == agent, .WorkflowField(field.clone(), index, agent.clone())) }
+    }
+}
+
+test "workflow editor mutates an unsaved copy, creates once, and uses ordinary stage approval" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        add_project(mut db, "/other")?
+        set_mode(mut db, 1, 0)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert select_folder(mut s, "/code")
+        let cmds = ui.Cmds.new<Msg>()
+        window_input(mut db, mut s, .Go(.Workflows), mut cmds)
+        window_input(mut db, mut s, .WorkflowNew(0), mut cmds)
+        act(mut db, mut s, .WorkflowCreate)?
+        window_input(mut db, mut s, .WorkflowCreate, mut cmds)
+        assert !s.view.notice.is_empty() && s.projects[0].tasks.is_empty()
+        window_input(mut db, mut s, .WorkflowField("goal", 0, "Add export"), mut cmds)
+        window_input(mut db, mut s, .WorkflowStep("add", 0), mut cmds)
+        window_input(mut db, mut s, .WorkflowField("title", 2, "Security"), mut cmds)
+        window_input(mut db, mut s, .WorkflowField("instruction", 2, "Check permissions"), mut cmds)
+        window_input(mut db, mut s, .WorkflowStep("up", 2), mut cmds)
+        let d = s.view.workflow_draft.clone() ?? fail bsqlite.Error.Io
+        assert d.template.stages[1].title == "Security" && d.template.stages[2].title == "Verify"
+        window_input(mut db, mut s, .WorkflowStep("remove", 1), mut cmds)
+        act(mut db, mut s, .WorkflowCreate)?
+        window_input(mut db, mut s, .WorkflowCreate, mut cmds)
+        assert s.view.workflow_draft.is_none() && s.projects[0].tasks.len() == 2 && s.projects[0].runs.is_empty()
+        let rows = project_workflows(s, 1)
+        assert rows.len() == 1 && rows[0].goal == "Add export" && rows[0].template.stages.len() == 2
+        let id = rows[0].tasks[0]
+        act(mut db, mut s, .WorkflowCreate)?
+        window_input(mut db, mut s, .WorkflowCreate, mut cmds)
+        assert s.projects[0].tasks.len() == 2
+        act(mut db, mut s, .WorkflowReview(id))?
+        window_input(mut db, mut s, .WorkflowReview(id), mut cmds)
+        assert s.projects[0].runs.is_empty()
+        act(mut db, mut s, .WorkflowStart(id))?
+        window_input(mut db, mut s, .WorkflowStart(id), mut cmds)
+        assert s.projects[0].runs.len() == 1 && !s.projects[0].runs[0].approved && s.projects[0].runs[0].node == "Local"
+        act(mut db, mut s, .WorkflowStart(id))?
+        window_input(mut db, mut s, .WorkflowStart(id), mut cmds)
+        assert s.projects[0].runs.len() == 1
+        window_input(mut db, mut s, .WorkflowNew(id), mut cmds)
+        window_input(mut db, mut s, .WorkflowField("title", 0, "Different"), mut cmds)
+        assert project_workflows(s, 1)[0].template.stages[0].title == "Build"
+        window_input(mut db, mut s, .WorkflowCancel, mut cmds)
+        select_project(mut s, 1)
+        window_input(mut db, mut s, .Go(.Workflows), mut cmds)
+        act(mut db, mut s, .WorkflowStart(id))?
+        window_input(mut db, mut s, .WorkflowStart(id), mut cmds)
+        assert s.projects[1].runs.is_empty() && s.projects[0].runs.len() == 1
+    }
+}

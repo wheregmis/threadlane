@@ -37,6 +37,7 @@ fn software_workflow() -> WorkflowTemplate {
 }
 
 priv fn workflow_problem(t: WorkflowTemplate, goal: str, team: Vec<Member>) -> str {
+    if std.json.encode(t).len() > WORKFLOW_BYTES { return "The template is larger than $WORKFLOW_BYTES bytes." }
     if t.version != WORKFLOW_VERSION { return "Unsupported workflow version. Use version 1." }
     if t.name.trim().is_empty() || t.name.len() > 100 || t.name.contains("\n") || t.name.contains("\r") { return "Give the workflow a short, one-line name." }
     if goal.trim().is_empty() || goal.len() > 8000 { return "Give a nonempty workflow goal (up to 8000 bytes)." }
@@ -162,6 +163,66 @@ priv fn workflow_status(p: Project, w: WorkflowInstance) -> str {
     std.text.join(rows, "\n")
 }
 
+const WORKFLOW_CHANGED: str = "A workflow stage is missing, archived or changed. Inspect its ordinary tasks; this workflow no longer matches its saved template."
+
+fn workflow_queued(task: u64, review: bool) -> str {
+    if review { "Review queued as T-$task. Inspect findings and approve any GitHub changes separately." }
+    else { "Queued T-$task. Inspect its result before starting another stage. Normal project approvals apply." }
+}
+
+/// Shared preflight for both entry points. The view is not trusted to authorize a run.
+fn workflow_launch_problem(s: State, p: Project, w: WorkflowInstance, review: bool) -> str {
+    if !workflow_matches(p, w) { return WORKFLOW_CHANGED.clone() }
+    if p.gone_as > 0 || p.paused { return "Resume the workflow's project first." }
+    if !home_of(s, p.id).is_empty() && home_of(s, p.id) != "Local" { return "This workflow version uses Local only. It cannot start in a project pinned to another machine." }
+    let next = workflow_next(p, w)
+    let wrong = workflow_work_problem(p, w, next)
+    if !wrong.is_empty() { return wrong }
+    if !review {
+        if next == w.tasks.len() { return "All stage runs ended. Inspect their evidence and request the independent review." }
+        let k = spot(p, w.tasks[next]) ?? return "Stage missing."
+        if p.runs.any(|r| r.task == k && r.live) { return "This stage already has a run in progress." }
+        if cast(s.team, w.template.stages[next].agent, "").is_none() { return WHO.clone() }
+    } else {
+        if next < w.tasks.len() { return "Finish the stage runs and inspect their checks before requesting a review." }
+        if w.review > 0 && spot(p, w.review) is .Some(old) && p.runs.any(|r| r.task == old && r.live) { return "The earlier review is still in progress." }
+        if cast(s.team, w.template.reviewer, "").is_none() { return WHO.clone() }
+    }
+    ""
+}
+
+/// Re-read the record and board before queuing. A detached copy of the view
+/// selects the appropriate agent without changing the user's task/model picker.
+fn launch_workflow(mut db: bsqlite.Database, s: State, id: u64, project: u64, review: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let fresh = s.clone()
+    let _ = sync(mut db, mut fresh)?
+    let w = get_workflow(mut db, id)? ?? return ("There is no workflow W-$id.", 0)
+    if w.tasks.is_empty() || w.tasks[0] != id || (project > 0 && project != w.project) { return ("The workflow is no longer in this project.", 0) }
+    let found: Option<u64> = .None
+    for i in 0..fresh.projects.len() { if fresh.projects[i].id == w.project { found = .Some(i); break } }
+    let i = found ?? return ("The workflow's project is missing.", 0)
+    let p = fresh.projects[i].clone()
+    let wrong = workflow_launch_problem(fresh, p, w, review)
+    if !wrong.is_empty() { return (wrong, 0) }
+    fresh.project = i
+    if !review {
+        let next = workflow_next(p, w)
+        let k = spot(p, w.tasks[next]) ?? return ("Stage missing.", 0)
+        if !appoint(mut fresh, w.template.stages[next].agent, "") { return (WHO.clone(), 0) }
+        if !model_ready(mut fresh) { return (fresh.view.notice.clone(), 0) }
+        fresh.task = .Some(k)
+        start(mut db, mut fresh, "Local")?
+        if !fresh.view.notice.is_empty() { return (fresh.view.notice.clone(), 0) }
+        return ("", w.tasks[next])
+    }
+    let k = spot(p, w.tasks[w.tasks.len() - 1]) ?? return ("Stage missing.", 0)
+    let task = review_task(mut db, mut fresh, i, k, w.template.reviewer)?
+    if task == 0 { return (fresh.view.notice.clone(), 0) }
+    w.review = task
+    set_option(mut db, workflow_key(id), std.json.encode(w))?
+    ("", task)
+}
+
 fn workflow_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>, cwd: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let usage = "Use: threadlane workflow template | preview TEMPLATE GOAL | create TEMPLATE GOAL | status W-ID | start W-ID | review W-ID"
@@ -180,42 +241,21 @@ fn workflow_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>,
     }
     if args.len() != 3 || !(args[1] == "status" || args[1] == "start" || args[1] == "review") { return problem(usage) }
     let id = workflow_id(args[2])
-    let w = get_workflow(mut db, id)? ?? return problem("There is no workflow ${args[2]}.")
-    if w.tasks.is_empty() || w.tasks[0] != id { return problem("The workflow record is invalid.") }
-    let found: Option<u64> = .None
-    for i in 0..s.projects.len() { if s.projects[i].id == w.project { found = .Some(i); break } }
-    let i = found ?? return problem("The workflow's project is missing.")
-    let p = s.projects[i].clone()
-    if !workflow_matches(p, w) { return problem("A workflow stage is missing, archived or changed. Inspect its ordinary tasks; this workflow no longer matches its saved template.") }
-    if args[1] == "status" { say(workflow_status(p, w)); return 0u8 }
-    if p.gone_as > 0 || p.paused { return problem("Resume the workflow's project first.") }
-    if !home_of(s, p.id).is_empty() && home_of(s, p.id) != "Local" { return problem("This workflow version uses Local only. It cannot start in a project pinned to another machine.") }
-    let next = workflow_next(p, w)
-    let wrong = workflow_work_problem(p, w, next)
-    if !wrong.is_empty() { return problem(wrong) }
-    s.project = i
-    if args[1] == "start" {
-        if next == w.tasks.len() { return problem("All stage runs ended. Inspect their evidence and request the independent review.") }
-        let k = spot(p, w.tasks[next]) ?? return problem("Stage missing.")
-        if p.runs.any(|r| r.task == k && r.live) { return problem("This stage already has a run in progress.") }
-        if !appoint(mut s, w.template.stages[next].agent, "") { return problem(WHO) }
-        if !model_ready(mut s) { return problem(s.view.notice) }
-        s.task = .Some(k)
-        start(mut db, mut s, "Local")?
-        if !s.view.notice.is_empty() { return problem(s.view.notice) }
-        if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
-        say("Queued T-${w.tasks[next]}. Inspect its result before starting another stage. Normal project approvals apply.")
-        return 0u8
+    if args[1] == "status" {
+        let w = get_workflow(mut db, id)? ?? return problem("There is no workflow ${args[2]}.")
+        if w.tasks.is_empty() || w.tasks[0] != id { return problem("The workflow record is invalid.") }
+        for p in s.projects {
+            if p.id != w.project { continue }
+            if !workflow_matches(p, w) { return problem(WORKFLOW_CHANGED) }
+            say(workflow_status(p, w))
+            return 0u8
+        }
+        return problem("The workflow's project is missing.")
     }
-    if next < w.tasks.len() { return problem("Finish the stage runs and inspect their checks before requesting a review.") }
-    if w.review > 0 && spot(p, w.review) is .Some(old) && p.runs.any(|r| r.task == old && r.live) { return problem("The earlier review is still in progress.") }
-    let k = spot(p, w.tasks[w.tasks.len() - 1]) ?? return problem("Stage missing.")
-    let review = review_task(mut db, mut s, i, k, w.template.reviewer)?
-    if review == 0 { return problem(s.view.notice) }
-    w.review = review
-    set_option(mut db, workflow_key(id), std.json.encode(w))?
-    if !ensure_hub(s.home) { return problem("Review queued, but the hub could not start.") }
-    say("Review queued as T-$review. Inspect findings and approve any GitHub changes separately.")
+    let (wrong, task) = launch_workflow(mut db, s, id, 0, args[1] == "review")?
+    if !wrong.is_empty() { return problem(wrong) }
+    if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }
+    say(workflow_queued(task, args[1] == "review"))
     0u8
 }
 
