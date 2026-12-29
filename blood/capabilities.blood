@@ -2,7 +2,7 @@ namespace threadlane
 
 // v1 reports detected platform and tools. Owner tags have a separate namespace;
 // a tag can never impersonate a detected OS or a tool installed on a worker.
-@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0 }
+@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0, heads: Vec<str> = [] }
 const TOOL_CAPS: [str; 8] = ["git", "cargo", "make", "cmake", "go", "xcodebuild", "adb", "nvidia-smi"]
 fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let c = Capabilities { version: 1 }
@@ -87,7 +87,30 @@ fn worker_score(s: State, node: str, preferred: str, heavy: bool) -> u64 needs {
 }
 fn capability_words(s: State, node: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let c = capabilities_at(resource_pool(s, node), node)
-    blood_status(c)
+    if s.projects.is_empty() || s.project >= s.projects.len() { return blood_status(c) }
+    checkout_status(c, place_on(s, node, s.projects[s.project].id))
+}
+fn checkout_status(c: Capabilities, label: str) -> str {
+    if c.version == 1 && !label.is_empty() && c.heads.len() <= 32 {
+        for row in c.heads {
+            let prefix = "$label="
+            if row.starts_with(prefix) {
+                let oid = row[prefix.len()..]
+                if valid_merge_oid(oid) {
+                    return "${blood_status(c)}\nMapped HEAD: $oid"
+                }
+            }
+        }
+    }
+    "${blood_status(c)} · revision unchecked"
+}
+test "mapped HEAD belongs only to the sampled project" {
+    let oid = "352f81bd60370c4e6b0d236f3ea5b3516e898176"
+    let c = Capabilities { version: 1, heads: ["web=$oid", "api=bad"] }
+    assert checkout_status(c, "web").contains(oid)
+    assert checkout_status(c, "api").contains("unchecked")
+    assert checkout_status(c, "other").contains("unchecked")
+    assert !checkout_status(Capabilities { heads: ["web=$oid"] }, "web").contains(oid)
 }
 fn blood_status(c: Capabilities) -> str {
     if c.version == 0 { return "Capabilities unavailable or stale" }
@@ -95,7 +118,7 @@ fn blood_status(c: Capabilities) -> str {
         else if c.detected.contains("blood-missing") { "missing" }
         else if c.detected.contains("blood-unverified") { "incompatible or probe failed" }
         else { "unknown" }
-    "Blood: $status · recent sample · revision unchecked"
+    "Blood: $status · recent sample"
 }
 test "Blood compiler readiness is independent of agent availability" {
     assert blood_status(Capabilities {}).contains("stale")
