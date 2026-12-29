@@ -11,7 +11,8 @@ namespace threadlane
 // v25 adds the typed routine/workflow management proposal and its exact decision semantics.
 // v26 adds owner-only decisions and exact worktree handoff.
 // v27 adds the scoped pull request workspace and its exact revision work request.
-const FAR_VERSION: u64 = 27
+// v28 adds the durable owner-approved merge intent and cancellation.
+const FAR_VERSION: u64 = 28
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -403,7 +404,7 @@ fn for_board(msg: Msg) -> bool {
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
             | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
-            | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CloseFlag(_, _)
+            | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CancelMerge(_) | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
@@ -565,7 +566,7 @@ test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
-            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo")
+            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo Merging"), ("mergequeue", "MergeIntent")
             ("lead", "Plan"), ("management", "Management")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
@@ -576,6 +577,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "27 1761947150284762588"
+        assert "$FAR_VERSION ${hash_of(all)}" == "28 752110893119323920"
     }
 }

@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 32
+const SCHEMA_VERSION: u64 = 33
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -90,6 +90,7 @@ const SCHEMA_30: [str; 5] = [
 const SCHEMA_27: str = "CREATE TABLE guesses(run INTEGER PRIMARY KEY, choice TEXT NOT NULL, own TEXT NOT NULL, why TEXT NOT NULL, options TEXT NOT NULL)"
 const SCHEMA_26: str = "CREATE TABLE flags(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, task INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0)"
 // Each repository's open pull requests, as JSON, because they are only shown and always read again as a whole.
+const SCHEMA_33: str = "CREATE TABLE merge_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, data TEXT NOT NULL)"
 const SCHEMA_25: str = "CREATE TABLE open_pulls(project INTEGER NOT NULL, dir TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project, dir))"
 const SCHEMA_24: str = "ALTER TABLE runs ADD COLUMN todo TEXT NOT NULL DEFAULT ''"
 // Every added or changed task and run gets the next number, so that `sync` finds what is new. The database counts
@@ -173,6 +174,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         }
         if found < 29 { for sql in SCHEMA_29 { let _ = tx.exec(sql)? } }
         if found < 30 { for sql in SCHEMA_30 { let _ = tx.exec(sql)? } }
+        if found < 33 { let _ = tx.exec(SCHEMA_33)? }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -469,6 +471,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     if load_skills(mut db, mut s)? { changed = true }
     // The list of open pull requests says which projects are on GitHub.
     if load_opens(mut db, mut s)? { changed = true }
+    if load_merge_queue(mut db, mut s)? { changed = true }
     if load_pulls(mut db, mut s)? { changed = true }
     if load_flags(mut db, mut s)? { changed = true }
     if load_guesses(mut db, mut s)? { changed = true }

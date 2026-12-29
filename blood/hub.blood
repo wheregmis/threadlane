@@ -545,6 +545,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
+    let merging = 0i64
     let listed = 0i64
     let fired = 0i64
     let measured = 0i64
@@ -603,6 +604,10 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
         if has_pulls(s) && unix_now() - polled >= PULL_WAIT {
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
+        }
+        if merge_pending(s,unix_now()) && unix_now() - merging >= MERGE_QUEUE_WAIT {
+            merging = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--merge-queue"]))
         }
         // A pull request that an agent opened by itself is only in GitHub's list.
         if unix_now() - listed >= PULL_WAIT && (worked_since(s, listed) || !s.opens.is_empty()) {
