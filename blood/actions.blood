@@ -255,11 +255,16 @@ fn hand_over(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: R
     if look { a.plan.resume = true }
     let free = r.delegated.is_empty() && stays_here(a.plan.github) && project_of(s, r.id) is .Some(i) && mode_for(s.team, s.projects[i], r.role) > 0
     db.transaction_immediate { mut tx =>
-        let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1", [num(r.id)])?, 0, 0)
+        let task = num_at(read_sql(mut tx, "SELECT task FROM runs WHERE id = ? AND live = 1 AND stop = 0", [num(r.id)])?, 0, 0)
         if task != 0 {
             finish(mut tx, r, reply)?
             let id = enqueue(mut tx, task, Run { task: 0, agent: r.agent.clone(), status: "", node: r.node.clone(), prompt: words, tree: r.tree.clone(), publish: true, approved: free })?
             let _ = run_sql(mut tx, "UPDATE runs SET plan = ? WHERE id = ?", [txt(std.json.encode(a.plan)), num(id)])?
+            // The publication turn has no diff. Use the author while its
+            // completion and the publication are still in one transaction.
+            if reply.status == DONE {
+                record_change_review(mut tx, s, r, reply.changes)?
+            }
         }
     }?
     discard(dir)
@@ -674,7 +679,7 @@ test "a GitHub request ends the agent's run and waits, in every mode" {
             hub_step(mut db, mut s)?
             let runs = s.projects[0].runs.clone()
             let work = runs[runs.len() - 2].clone()
-            assert work.status == "Done" && work.output == "Done." && work.session == "s-1" && runs[runs.len() - 1].publish
+            assert work.status == "Done" && work.output == (if kind == TASK { "Done.\n\nAuto review: Skipped by author approval or worker restrictions." } else { "Done." }) && work.session == "s-1" && runs[runs.len() - 1].publish
             let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
             assert next.publish && next.deeds.len() == 1 && next.deeds[0].text == "Hi" && next.tree == t.tree
             // Its question waits, although this project approves everything else.
