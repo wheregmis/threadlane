@@ -4,15 +4,17 @@ namespace threadlane
 fn home_page(s: State, mut v: ui.View<Msg>) {
     if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     let done = ended(s, 12)
-    if s.live.is_empty() && waiting(s) == 0 && done.is_empty() && open_flags(s).is_empty() {
+    let needs = waiting(s)
+    let flags = open_flags(s).len()
+    if s.live.is_empty() && needs == 0 && done.is_empty() && flags == 0 {
         nothing(mut v, "house", "Nothing has run yet", "Create a task in a project and run it. Its progress and result show up here.") { mut v =>
             button(mut v, "create", "plus", "New task", .Accent, .NewTask)
         }
         return
     }
     v.scroll("home", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
-        if waiting(s) > 0 {
-            section(mut v, "needs", "Needs you", waiting(s)) { mut v =>
+        if needs > 0 {
+            section(mut v, "needs", "Needs you", needs) { mut v =>
                 for job in s.live {
                     if job.request.is_empty() { continue }
                     let p = s.projects[job.project]
@@ -21,19 +23,18 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     event(mut v, "ask-${r.id}", p, r.task, if lines.is_empty() { "" } else { ask_title(lines[0]) }, WAITING, "", .AskOpen(ask_id(s, job)))
                 }
                 for x in s.pulls {
-                    if x.news.is_empty() { continue }
-                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.url}", s.projects[n], k, "News from GitHub", WAITING, "", .Open(n, k)) } }
+                    if !needs_look(x) { continue }
+                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.url}", s.projects[n], k, if x.news.is_empty() { BEHIND } else { "News from GitHub" }, WAITING, "", .Open(n, k)) } }
                 }
             }
         }
-        let flags = open_flags(s).len()
         if flags > 0 { section(mut v, "flags", "Flagged by agents", flags) { mut v => flag_rows(s, mut v) } }
-        let busy = 0u64
-        for job in s.live { if job.request.is_empty() { busy += 1 } }
-        if busy > 0 {
-            section(mut v, "running", "Running", busy) { mut v =>
-                for job in s.live {
-                    if !job.request.is_empty() { continue }
+        for queued in [false, true] {
+            let rows = home_jobs(s, queued)
+            if rows.is_empty() { continue }
+            section(mut v, if queued { "queued" } else { "running" }, if queued { "Queued" } else { "Running" }, rows.len()) { mut v =>
+                for n in rows {
+                    let job = s.live[n]
                     let p = s.projects[job.project]
                     let r = p.runs[job.index]
                     // The last thing the agent said is the most telling line.
@@ -43,10 +44,21 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
             }
         }
         let (fresh, seen): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
-        for (n, j) in done { if is_new(s, s.projects[n], s.projects[n].runs[j].task) { fresh.push((n, j)) } else { seen.push((n, j)) } }
+        for (n, j, is_fresh) in done { if is_fresh { fresh.push((n, j)) } else { seen.push((n, j)) } }
         if !fresh.is_empty() { section(mut v, "fresh", "New results", fresh.len(), "Mark all as read", .ReadAll) { mut v => results(s, fresh, true, mut v) } }
         if !seen.is_empty() { section(mut v, "ended", "Finished", 0) { mut v => results(s, seen, false, mut v) } }
     }
+}
+
+/// Queued runs are waiting on a worker or a retry, not actively running. Questions stay in Needs you.
+priv fn home_jobs(s: State, queued: bool) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for n in 0..s.live.len() {
+        let job = s.live[n]
+        let status = s.projects[job.project].runs[job.index].status
+        if job.request.is_empty() && status != NEXT && (status == QUEUED) == queued { rows.push(n) }
+    }
+    move rows
 }
 
 priv fn results(s: State, rows: Vec<(u64, u64)>, fresh: bool, mut v: ui.View<Msg>) {
@@ -58,22 +70,30 @@ priv fn results(s: State, rows: Vec<(u64, u64)>, fresh: bool, mut v: ui.View<Msg
 }
 
 /// The last run of each task that is not in progress, newest first, as project and run. New results are never left out.
-fn ended(s: State, limit: u64) -> Vec<(u64, u64)> {
-    let all: Vec<(u64, u64, u64)> = []
+fn ended(s: State, limit: u64) -> Vec<(u64, u64, bool)> {
+    let all: Vec<(u64, u64, u64, bool)> = []
+    let seen = seen_ids(s.reads)
     for n in 0..s.projects.len() {
         let p = s.projects[n]
         if p.gone_as > 0 { continue }
+        // Reuse the last-run index for freshness too: don't rescan history for old unread results.
+        let index = result_index(p)
+        let busy: Vec<bool> = Vec.filled(p.tasks.len(), false)
+        for job in s.live {
+            if job.project == n && job.index < p.runs.len() && p.runs[job.index].task < p.tasks.len() { busy[p.runs[job.index].task] = true }
+        }
         for k in 0..p.tasks.len() {
-            if away(p, k) > 0 { continue }
-            let .Some(j) = last_run(p, k) else { continue }
-            let going = p.runs[j].live
-            for job in s.live { if job.project == n && p.runs[job.index].task == k { going = true } }
-            if !going { all.push((p.runs[j].id, n, j)) }
+            let j = index.last[k]
+            // A task with a non-taken-back run cannot be an unsaid chat.
+            if p.tasks[k].gone > 0 || j == p.runs.len() || busy[k] || p.runs[j].live { continue }
+            all.push((p.runs[j].id, n, j, indexed_new(s.reads, seen, p, k, j, index.prior[k])))
         }
     }
     all.sort_by(|a, b| b.0.cmp(a.0))
-    let out: Vec<(u64, u64)> = []
-    for (_, n, j) in all { if out.len() < limit || is_new(s, s.projects[n], s.projects[n].runs[j].task) { out.push((n, j)) } }
+    let out: Vec<(u64, u64, bool)> = []
+    for (_, n, j, fresh) in all {
+        if out.len() < limit || fresh { out.push((n, j, fresh)) }
+    }
     move out
 }
 
@@ -84,7 +104,7 @@ priv fn last_line(text: str) -> str {
 }
 
 /// The first words of a Markdown text, as plain text.
-priv fn plain_line(text: str) -> str {
+fn plain_line(text: str) -> str {
     for leaf in parse(text) {
         if leaf.body is .Words { line, level: _ } {
             let out = ""
@@ -149,12 +169,54 @@ test "Chat opens with whoever the conversation was with" {
     assert chosen(s) == "Codex"
 }
 
+test "Chat is with the team, on the model each member has" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    s.projects = [Project { tasks: [Task { text: "a", kind: CHAT }], runs: [Run { task: 0, agent: "Claude", role: "Reviewer", status: DONE }, Run { task: 0, agent: "Codex", status: DONE }] }]
+    s.team = [Member { name: "Engineer", agent: "Codex", model: "gpt-6#high" }, Member { name: "Reviewer", agent: "Claude", model: "opus#low" }]
+    // The last message was to a plain CLI, so it goes on with the member before that.
+    on(mut s, .Go(.Chat), mut cmds)
+    assert talkers(s) == ["Engineer", "Reviewer"] && chosen(s) == "Reviewer" && s.view.agent == CLAUDE && talk_model(s) == "opus#low"
+    // A model picked for a task does not follow into Chat, and a change on the Team page does.
+    s.view.picks[CLAUDE] = "haiku"
+    assert talk_model(s) == "opus#low"
+    s.team[1].agent = "Codex"
+    s.team[1].model = ""
+    s.projects[0].draft = "Hi"
+    on(mut s, .Go(.Chat), mut cmds)
+    assert chosen(s) == "Reviewer" && s.view.agent == CODEX && talk_model(s).is_empty()
+    // Who is switched off here is not offered. The CLIs are, when nobody of the team is left.
+    s.projects[0].off = ["Reviewer"]
+    on(mut s, .Go(.Chat), mut cmds)
+    assert chosen(s) == "Engineer" && talk_model(s) == "gpt-6#high"
+    s.projects[0].off = ["Reviewer", "Engineer"]
+    assert talkers(s).len() == AGENTS.len()
+}
+
 test "Home lists the latest end of each task, newest first, and leaves out what still runs" {
     let s = State {}
     s.projects = [Project { tasks: [Task { text: "a" }, Task { text: "b" }], runs: [Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)" }, Run { id: 5, task: 0, agent: "Codex", status: "Done" }, Run { id: 6, task: 1, agent: "Codex", status: "Running", live: true }] }
         Project { tasks: [Task { text: "c" }], runs: [Run { id: 9, task: 0, agent: "Claude", status: "Done" }] }]
     s.live = [Live { project: 0, index: 2, dir: "" }]
-    assert ended(s, 12) == [(1u64, 0u64), (0u64, 1u64)] && ended(s, 1).len() == 1
+    assert ended(s, 12) == [(1u64, 0u64, false), (0u64, 1u64, false)] && ended(s, 1).len() == 1
     assert ago(0, 5).is_empty() && ago(100, 0).is_empty() && ago(100, 160) == "just now" && ago(7300, 100) == "2 h ago" && ago(90000, 1) == "yesterday"
     assert plain_line("\n## **Done** with `x`, see [this](https://a.b)") == "Done with x, see this (a.b)"
+}
+
+test "Home indexes only visible runs, including unread older results" {
+    let s = State {}
+    s.reads = Reads { known: true, all: 5, runs: [10u64] }
+    s.projects = [Project { tasks: [Task {}, Task {}, Task { kind: CHAT }, Task { gone: ARCHIVED }, Task {}, Task {}],
+        runs: [Run { agent: "Codex", id: 1, task: 0, at: 7, status: DONE }, Run { agent: "Codex", id: 2, task: 0, status: CANCELLED, output: TAKEN },
+            Run { agent: "Codex", id: 3, task: 1, status: RUNNING }, Run { agent: "Codex", id: 4, task: 1, status: DONE },
+            Run { agent: "Codex", id: 5, task: 2, status: CANCELLED, output: TAKEN }, Run { agent: "Codex", id: 6, task: 3, status: DONE },
+            Run { agent: "Codex", id: 7, task: 4, status: RUNNING, live: true }, Run { agent: "Codex", id: 10, task: 5, at: 10, status: DONE }] }]
+    s.live = [Live { project: 0, index: 2, dir: "" }]
+    assert ended(s, 1) == [(0u64, 7u64, false), (0u64, 0u64, true)]
+}
+
+test "Home separates queued runs from running and approval requests" {
+    let s = State { projects: [Project { tasks: [Task {}], runs: [Run { id: 1, task: 0, agent: "Codex", status: RUNNING }, Run { id: 2, task: 0, agent: "Codex", status: QUEUED, waiting: "Machine busy" }, Run { id: 3, task: 0, agent: "Codex", status: WAITING }, Run { id: 4, task: 0, agent: "Codex", status: NEXT }, Run { id: 5, task: 0, agent: "Claude", status: APPROVED }] }] }
+    s.live = [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "" }, Live { project: 0, index: 2, dir: "", request: "ask" }, Live { project: 0, index: 3, dir: "" }, Live { project: 0, index: 4, dir: "" }]
+    assert home_jobs(s, false) == [0u64, 4u64] && home_jobs(s, true) == [1u64]
 }

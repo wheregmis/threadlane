@@ -26,23 +26,17 @@ fn read_saved(line: str) -> Option<(str, str)> {
 
 /// The setting with a field for a new one, and each that there is.
 fn saved_card(s: State, mut v: ui.View<Msg>) {
-    let box = framed(mut v, 14.0)
-    v.col("saved", ui.Box { style: box, gap: 10.0 }) { mut v =>
-        let title = strong(mut v)
-        let quiet = muted(mut v)
-        v.text("name", "Saved messages", title)
-        para(mut v, "about", "Type / at the start of a message or task to pick one. You can still change the text before you send it.", quiet)
+    group(mut v, "saved", "Saved messages", "Type / at the start of a message or task to pick one. You can still change the text before you send it.") { mut v =>
         for name in saved_names(s) {
-            v.row(name, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                let ink = face(mut v, 12.0, ui.FACE_MONO, INK)
-                let soft = muted(mut v)
-                v.text_box("name", "/$name", .Fixed(130.0), .Hug, ink)
-                v.text_box("text", headline(saved_text(s, name), 90), .Fill, .Hug, soft)
-                ui.kit.icon_button(mut v, "edit", "Edit /$name", "pencil", .Sm, .Ghost, theme(v), .SavedText("/$name ${saved_text(s, name)}"))
-                ui.kit.icon_button(mut v, "remove", "Remove /$name", "xmark", .Sm, .Ghost, theme(v), .Option("$SAVED$name", ""))
+            v.row(name, ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 4.0, top: 6.0, bottom: 6.0 } }) { mut v =>
+                v.text_box("name", "/$name", .Fixed(120.0), .Hug, face(mut v, 12.0, ui.FACE_MONO, INK))
+                v.text_box("text", headline(saved_text(s, name), 90), .Fill, .Hug, muted(mut v))
+                row_button(mut v, "edit", "Edit", "Edit /$name", .SavedText("/$name ${saved_text(s, name)}"))
+                row_button(mut v, "remove", "Remove", "Remove /$name", .Option("$SAVED$name", ""))
             }
+            rule(mut v, "line-$name")
         }
-        v.row("new", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.row("new", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
             let field = inset(mut v)
             v.row("field", ui.Box { style: field }) { mut v =>
                 entry(mut v, "text", "/ship Run all tests, then open a draft pull request", s.view.saved_text) { move text => .SavedText(move text) }

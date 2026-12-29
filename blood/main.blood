@@ -42,6 +42,8 @@ pub fn main() -> u8 {
             return if found.problem.is_empty() { 0u8 } else { 1u8 }
         }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
+        if args.len() == 2 && args[0] == "--add-machine" { return run_join(args[1]) }
+        if args.len() == 1 && args[0] == "--station" { say(station_card()); return 0u8 }
         if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
         if args.len() == 2 && args[0] == "--board" { return serve_board(args[1]) }
         if args.len() == 3 && args[0] == "--mirror" { let _ = mirror(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, false); return 0u8 }
@@ -78,20 +80,24 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
         shortcuts(s, mut v)
         menu_shade(s, mut v)
+        project_dialog(s, mut v)
+        member_dialog(s, mut v)
+        routine_dialog(s, mut v)
+        new_project(s, mut v)
+        join_dialog(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)
         let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
         v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         // Boards use the whole width. Pages that are read keep one line length.
-        let reading = s.view.adding || s.view.creating || shared_page(s.view.page)
+        let reading = s.view.creating || shared_page(s.view.page)
         v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
             v.col("project", ui.Box { w: .Fill, h: .Fill, gap: 16.0, max_w: if reading { 836.0 } else { 0.0 }, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 20.0 } }) { mut v =>
                 header(s, mut v)
                 banners(s, mut v)
-                if !s.view.adding && !s.view.creating && !shared_page(s.view.page) { project_card(s, mut v) }
-                if s.view.adding { folder_form(s, mut v) }
-                else if s.view.creating { task_form(s, mut v) }
+                if !s.view.creating && !shared_page(s.view.page) { project_card(s, mut v) }
+                if s.view.creating { task_form(s, mut v) }
                 else { match s.view.page {
                     .Inbox => inbox(s, mut v)
                     .Chat => transcript(s, mut v)
@@ -112,7 +118,27 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+// The sidebar is visible on every page. Build both project and machine badges in one live-job pass.
+priv struct SidebarLive { asks: Vec<u64>, running: Vec<bool>, busy_nodes: u64 }
+
+priv fn sidebar_live(s: State) -> SidebarLive {
+    let asks: Vec<u64> = Vec.filled(s.projects.len(), 0u64)
+    let running: Vec<bool> = Vec.filled(s.projects.len(), false)
+    let busy = Set.new<str>()
+    for job in s.live {
+        if job.project >= s.projects.len() { continue }
+        if job.request.is_empty() { running[job.project] = true } else { asks[job.project] += 1 }
+        if !job.dir.is_empty() && job.index < s.projects[job.project].runs.len() {
+            let _ = busy.insert(s.projects[job.project].runs[job.index].node.clone())
+        }
+    }
+    let busy_nodes = 0u64
+    for node in s.nodes { if busy.contains(node) { busy_nodes += 1 } }
+    SidebarLive { asks: move asks, running: move running, busy_nodes }
+}
+
 fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let live = sidebar_live(s)
     let side = v.style(ui.Style { bg: .Some(rgb(v, SIDE)), pad: ui.Insets.all(10.0) })
     v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
         // The window buttons sit over this corner on a Mac.
@@ -123,12 +149,12 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.text("name", "Threadlane", name)
         }
         v.spacer("space", .Fixed(1.0), .Fixed(8.0))
-        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.adding && !s.view.creating, .Go(.Home), "", false, s.fresh)
-        nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.adding && !s.view.creating, .Go(.Inbox))
-        nav(mut v, "Pulls", "arrow.triangle.pull", "Pull requests", 0, false, s.view.page == .Pulls && !s.view.adding && !s.view.creating, .Go(.Pulls))
-        nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.adding && !s.view.creating, .Go(.Team))
-        nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.adding && !s.view.creating, .Go(.Usage))
-        nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.adding && !s.view.creating, .Go(.Settings))
+        nav(mut v, "Home", "house", "Home", 0, false, s.view.page == .Home && !s.view.creating, .Go(.Home), "", false, s.fresh)
+        nav(mut v, "Inbox", "tray", "Inbox", waiting(s), false, s.view.page == .Inbox && !s.view.creating, .Go(.Inbox))
+        nav(mut v, "Pulls", "arrow.triangle.pull", "Pull requests", 0, false, s.view.page == .Pulls && !s.view.creating, .Go(.Pulls))
+        nav(mut v, "Team", "person.2", "Team", 0, false, s.view.page == .Team && !s.view.creating, .Go(.Team))
+        nav(mut v, "Usage", "chart.bar", "Usage", 0, false, s.view.page == .Usage && !s.view.creating, .Go(.Usage))
+        nav(mut v, "Settings", "gearshape", "Settings", 0, false, s.view.page == .Settings && !s.view.creating, .Go(.Settings))
         space_list(s, mut v)
         going_list(s, mut v)
         v.spacer("divide", .Fixed(1.0), .Fixed(12.0))
@@ -136,29 +162,22 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
             v.text("label", "Projects", quiet)
             push(mut v)
-            ui.kit.icon_button(mut v, "add", "Open folder", "plus", .Sm, .Ghost, theme(v), .AddFolder)
+            ui.kit.icon_button(mut v, "add", "New project", "plus", .Sm, .Ghost, theme(v), .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
             let old: Vec<u64> = []
             for i in 0..s.projects.len() {
                 if s.projects[i].gone_as > 0 { if s.projects[i].gone_as == ARCHIVED { old.push(i) }; continue }
-                let count = 0u64
-                let running = false
-                for job in s.live {
-                    if job.project != i { continue }
-                    if job.request.is_empty() { running = true } else { count += 1 }
-                }
-                let here = s.project == i && (s.view.creating || (!shared_page(s.view.page) && !s.view.adding))
-                nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
+                let here = s.project == i && (s.view.creating || !shared_page(s.view.page))
+                nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), live.asks[i], live.running[i], here, .Pick(i))
             }
             if !old.is_empty() {
                 nav(mut v, "archived", if s.view.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
-                if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page) && !s.view.adding, .Pick(i)) } }
+                if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page), .Pick(i)) } }
             }
         }
-        let busy_nodes = 0u64
-        for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
-        let here = s.view.page == .Machines && !s.view.adding && !s.view.creating
+        let busy_nodes = live.busy_nodes
+        let here = s.view.page == .Machines && !s.view.creating
         let foot = ui.Style {
             bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, CARD) }), hover_bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, HOVER) })
             border_w: 1.0, border: .Some(rgb(v, LINE))
@@ -177,11 +196,13 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 }
 
 /// The runs that wait for the person or are under way, in every project. Waiting ones come first and queued ones last.
+/// Chat messages that wait for an answer are not work of their own.
 fn going(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     for turn in 0..3u64 {
         for n in 0..s.live.len() {
             let r = s.projects[s.live[n].project].runs[s.live[n].index]
+            if r.status == NEXT { continue }
             let place = if !s.live[n].request.is_empty() { 0u64 } else if r.status == QUEUED { 2 } else { 1 }
             if place == turn { out.push(n) }
         }
@@ -194,6 +215,12 @@ fn lasted(now: i64, since: u64) -> str {
     if since == 0 || now == 0 { return "" }
     let gone = now - since.to_i64()
     if gone < 60 { "now" } else if gone < 3600 { "${gone / 60}m" } else if gone < 86400 { "${gone / 3600}h" } else { "${gone / 86400}d" }
+}
+
+/// A question should open that exact Inbox request, not merely its task or chat.
+priv fn going_action(s: State, n: u64) -> Msg {
+    let job = s.live[n]
+    if !job.request.is_empty() { .AskOpen(ask_id(s, job)) } else { .Open(job.project, s.projects[job.project].runs[job.index].task) }
 }
 
 /// Work that needs the person or runs, one click away from every page.
@@ -212,11 +239,11 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         let job = s.live[all[at]]
         let p = s.projects[job.project]
         let r = p.runs[job.index]
-        let here = s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) })
+        let here = if !job.request.is_empty() { s.view.page == .Inbox && s.view.ask == ask_id(s, job) } else { s.project == job.project && (if p.tasks[r.task].kind == CHAT { s.view.page == .Chat } else { s.view.page == .Tasks && s.task == .Some(r.task) }) }
         let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, RAISED)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }
         let when = lasted(s.now, r.since)
         let name = headline(topic(p, r.task), 80)
-        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, .Open(job.project, r.task)) { mut v =>
+        press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)
                 if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
@@ -234,12 +261,11 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
 fn header(s: State, mut v: ui.View<Msg>) {
     let title = face(mut v, 22.0, ui.FACE_BOLD, INK)
     let quiet = muted(mut v)
-    if s.view.adding || s.view.creating || shared_page(s.view.page) {
-        let (name, detail) = if s.view.adding { ("Open a project", "Add a folder on this computer to the sidebar.") }
-            else if s.view.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
+    if s.view.creating || shared_page(s.view.page) {
+        let (name, detail) = if s.view.creating { ("New task", "In ${project_name(s.projects[s.project])}") }
             else if s.view.page == .Inbox { ("Inbox", "Agents wait here until you answer.") }
             else if s.view.page == .Home { ("Home", if linked(s) is .Some(x) { "What needs you, runs and finished on ${x.host}." } else { "What needs you, what is running and what finished, in every project." }) }
-            else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "How Threadlane looks and starts on this computer." }) }
+            else if s.view.page == .Settings { ("Settings", if linked(s) is .Some(x) { "Appearance and quiet hours are for this window. The rest is set on ${x.host}." } else { "This computer, your agents and your spaces." }) }
             else if s.view.page == .Pulls { ("Pull requests", "The open ones of every project on GitHub.") }
             else if s.view.page == .Usage { ("Usage", "What agents used, in every project.") }
             else if s.view.page == .Team { ("Team", "Agents with a role, for every project.") }
@@ -250,9 +276,14 @@ fn header(s: State, mut v: ui.View<Msg>) {
                 v.describe_heading()
                 v.text("detail", detail, quiet)
             }
-            if s.view.page == .Pulls && !s.view.adding && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
-            if s.view.adding || s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
+            if s.view.page == .Pulls && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
+            if s.view.page == .Machines && !s.view.creating { button(mut v, "add", "plus", "Add machine", .Accent, .AddMachine("")) }
+            if s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
         }
+        if s.view.page == .Settings && !s.view.creating { v.col("tabs", ui.Box {}) { mut v =>
+            v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v => for n in 0..SETTINGS_TABS.len() { tab(mut v, SETTINGS_TABS[n], s.view.settings_tab == n, .SettingsTab(n, false)) } }
+            rule(mut v, "rule")
+        } }
         return
     }
     v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
@@ -267,18 +298,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
     }
     v.col("tabs", ui.Box {}) { mut v =>
         v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
-            for page in PROJECT_PAGES {
-                let here = s.view.page == page
-                let name = page_words(page).0
-                press(mut v, name, name, if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { w: .Hug }, ui.Style { bg: .Some(ui.Color.clear()) }, .Go(page)) { mut v =>
-                    v.col("words", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-                        let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if here { INK } else { MUTED })
-                        v.text("label", name, ink)
-                        let line = v.style(ui.Style { bg: .Some(if here { rgb(v, BLOOD) } else { ui.Color.clear() }), radius: 1.0 })
-                        v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
-                    }
-                }
-            }
+            for page in PROJECT_PAGES { tab(mut v, page_words(page).0, s.view.page == page, .Go(page)) }
         }
         rule(mut v, "rule")
     }
@@ -302,7 +322,7 @@ fn banners(s: State, mut v: ui.View<Msg>) {
     if linked(s) is .Some(x) && !x.trouble.is_empty() { banner(mut v, "lost", "exclamationmark.triangle.fill", AMBER, "${x.trouble} This is the last copy of its board. You can read it, and change it once the connection is back.", "", .Refresh) }
     // The other pages show it themselves, beside what it is about.
     let quiet = s.view.page == .Pulls || s.view.page == .Inbox || s.view.page == .History || s.view.page == .Approvals || s.view.page == .Usage || (s.view.page == .Tasks && s.task is .None)
-    if quiet && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
+    if quiet && !s.view.managing && !s.view.adding && !s.view.creating && !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
     if s.free > 0 && s.free < DISK_WARN { banner(mut v, "disk", "internaldrive", AMBER, "This computer has ${size_words(s.free)} free.${if s.free < DISK_STOP { " New runs wait until there is more." } else { "" }}", if s.view.page == .Machines { "" } else { "See copies" }, .Go(.Machines)) }
 }
 
@@ -367,4 +387,32 @@ test "Inbox renders a live permission request from a different project" {
     let buttons = ui.key("window").child("middle").child("project").child("requests").child("request1-0").child("answer")
     assert w.control(buttons.child("Approve once").child("action")).is_some()
     assert w.control(buttons.child("Decline").child("action")).is_some()
+}
+
+test "sidebar waiting rows open the exact question, even from another project" {
+    let s = State { projects: [Project {}, Project { tasks: [Task { text: "Review" }], runs: [Run { id: 12, agent: "Claude", task: 0, status: WAITING }, Run { id: 13, agent: "Codex", task: 0, status: RUNNING }] }] }
+    s.live = [Live { project: 1, index: 0, dir: "", request: "ask-1" }, Live { project: 1, index: 1, dir: "" }]
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, going_action(s, 0), mut cmds)
+    assert s.view.page == .Inbox && s.view.ask == "12-ask-1" && !s.view.ask_ready
+    on(mut s, going_action(s, 1), mut cmds)
+    assert s.project == 1 && s.view.page == .Tasks && s.task == .Some(0)
+}
+
+test "one sidebar job pass matches project badges and busy machine counts" {
+    let s = State { projects: [
+        Project { runs: [Run { task: 0, agent: "Codex", status: QUEUED, node: "Local" }, Run { task: 0, agent: "Codex", status: RUNNING, node: "Local" }] },
+        Project { runs: [Run { task: 0, agent: "Claude", status: WAITING, node: "mac" }, Run { task: 0, agent: "Claude", status: WAITING, node: "mac" }] },
+        Project { gone_as: ARCHIVED, runs: [Run { task: 0, agent: "Claude", status: RUNNING, node: "removed" }] },
+        Project {}
+    ], nodes: ["Local", "mac", "idle"],
+       live: [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "a" }, Live { project: 1, index: 0, dir: "b", request: "ask1" }, Live { project: 1, index: 1, dir: "c", request: "ask2" }, Live { project: 2, index: 0, dir: "d" }] }
+    let got = sidebar_live(s)
+    assert got.asks == [0u64, 2, 0, 0] && got.running == [true, false, true, false]
+    let count = 0u64
+    for node in s.nodes { if busy(s, node) { count += 1 } }
+    assert got.busy_nodes == count && count == 2
+    s.live = []
+    let empty = sidebar_live(s)
+    assert empty.asks == [0u64, 0, 0, 0] && empty.running == [false, false, false, false] && empty.busy_nodes == 0
 }

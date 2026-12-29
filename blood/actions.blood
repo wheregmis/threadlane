@@ -606,6 +606,7 @@ test "an agent hears how its GitHub request ended, and why it was declined" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
         let task = add_task(mut db, 1, "Add export", TASK, [])?
         let s = State { projects: [], home: "/board" }
         let work = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "a", prompt: "go" }

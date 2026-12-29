@@ -1,3 +1,6 @@
-/target
 .DS_Store
 /.threadlane-dev
+# Private files of the first Rust app that may still be in a checkout. This repository is public.
+threadlane-updater.key*
+theadline_private_key_password
+session.local.json

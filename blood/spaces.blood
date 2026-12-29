@@ -279,43 +279,13 @@ fn space_holds(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsq
 
 /// Making, moving and deleting spaces, in Settings.
 fn space_card(s: State, mut v: ui.View<Msg>) {
-    let box = framed(mut v, 14.0)
-    v.col("spaces", ui.Box { style: box, gap: 10.0 }) { mut v =>
-        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-            let title = strong(mut v)
-            let quiet = muted(mut v)
-            v.text("name", "Spaces", title)
-            para(mut v, "about", "A space keeps other work apart, such as a client's: its own projects, notes, team, machines and rules.", quiet)
-        }
-        v.row("new", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            let field = inset(mut v)
-            v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
-                entry(mut v, "name", "Name of a new space", s.space_name) { move text => .SpaceName(move text) }
-                v.on_key(.Enter, ui.Mods {}, .NewSpace)
-            }
-            button(mut v, "new", "", "New space", .Secondary, .NewSpace)
-            button(mut v, "import", "", "Import from file", .Quiet, .ImportSpace)
-        }
-        v.row("link", ui.Box { align: .Center, gap: 8.0, h: .Fixed(34.0) }) { mut v =>
-            if !s.linking.is_empty() {
-                ui.kit.spinner(mut v, "busy", 12.0, rgb(v, BLUE))
-                para(mut v, "words", "Reading the board on ${s.linking_to}…", muted(mut v))
-                v.describe_live_polite()
-                return
-            }
-            let field = inset(mut v)
-            v.row("host", ui.Box { w: .Fill, style: field }) { mut v =>
-                entry(mut v, "host", "Or another computer, by its SSH host name", s.space_host) { move text => .SpaceHost(move text) }
-                v.on_key(.Enter, ui.Mods {}, .LinkSpace)
-            }
-            button(mut v, "go", "", "Link its board", .Secondary, .LinkSpace)
-        }
+    group(mut v, "spaces", "Spaces", "A space keeps other work apart, such as a client's: its own projects, notes, team, machines and rules.") { mut v =>
         for x in s.spaces {
             if x.name == s.linking { continue }
-            rule(mut v, "rule-${x.name}")
+            if x.name != s.spaces[0].name { rule(mut v, "rule-${x.name}") }
             let far = !x.host.is_empty()
             if s.view.space_sure == x.name {
-                v.row("sure", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.row("sure", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 4.0, top: 6.0, bottom: 6.0 } }) { mut v =>
                     v.text_box("about", if far { "Remove ${x.name} from this window? Its board stays on ${x.host}." } else { "Delete ${x.name} for good?${if s.view.space_loss.is_empty() { "" } else { " You lose ${s.view.space_loss}." }} Your folders and their branches stay." }, .Fill, .Hug, body(mut v))
                     // Not where Delete was, so that a double click deletes nothing.
                     button(mut v, "drop", "", if far { "Remove link" } else { "Delete for good" }, .Secondary, .DropSpace(x.name.clone()))
@@ -323,8 +293,9 @@ fn space_card(s: State, mut v: ui.View<Msg>) {
                 }
                 continue
             }
-            v.row("space-${x.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                let name = body(mut v)
+            v.row("space-${x.name}", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 4.0, top: 6.0, bottom: 6.0 } }) { mut v =>
+                icon(mut v, "icon", if far { "desktopcomputer" } else { "square.grid.2x2" }, 13.0, MUTED)
+                let name = strong(mut v)
                 let quiet = meta(mut v)
                 v.text("name", short_label(x.name, 40), name)
                 let words: Vec<str> = []
@@ -337,6 +308,35 @@ fn space_card(s: State, mut v: ui.View<Msg>) {
                 if x.name != MAIN { row_button(mut v, "delete", "Delete", "Delete ${x.name}", .AskSpace(x.name.clone())) }
             }
         }
+    }
+    group(mut v, "add", "Add a space", "") { mut v =>
+        v.row("new", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            v.text_box("label", "New", .Fixed(110.0), .Hug, strong(mut v))
+            let field = inset(mut v)
+            v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "name", "Name of a new space", s.space_name) { move text => .SpaceName(move text) }
+                v.on_key(.Enter, ui.Mods {}, .NewSpace)
+            }
+            button(mut v, "new", "", "New space", .Secondary, .NewSpace)
+        }
+        rule(mut v, "line1")
+        v.row("link", ui.Box { align: .Center, gap: 8.0, h: .Fixed(54.0), pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            if !s.linking.is_empty() {
+                ui.kit.spinner(mut v, "busy", 12.0, rgb(v, BLUE))
+                para(mut v, "words", "Reading the board on ${s.linking_to}…", muted(mut v))
+                v.describe_live_polite()
+                return
+            }
+            v.text_box("label", "Other computer", .Fixed(110.0), .Hug, strong(mut v))
+            let field = inset(mut v)
+            v.row("host", ui.Box { w: .Fill, style: field }) { mut v =>
+                entry(mut v, "host", "Its SSH host name", s.space_host) { move text => .SpaceHost(move text) }
+                v.on_key(.Enter, ui.Mods {}, .LinkSpace)
+            }
+            button(mut v, "go", "", "Link its board", .Secondary, .LinkSpace)
+        }
+        rule(mut v, "line2")
+        option(mut v, "file", "From a file", "One that Export wrote, here or on another computer.") { mut v => button(mut v, "import", "", "Import from file", .Secondary, .ImportSpace) }
     }
 }
 

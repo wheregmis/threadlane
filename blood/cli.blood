@@ -8,7 +8,7 @@ const HELP: str = "Threadlane
   threadlane                                 Open the desktop app
   threadlane add TITLE [--after T-1,T-2] [--base BRANCH]
                                              Add a task for this folder
-  threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead, which proposes tasks for one approval
+  threadlane goal TEXT AGENT [--on MACHINE]  Give a goal to a lead. Auto can start an eligible plan
   threadlane chat TEXT AGENT [--on MACHINE]  Talk to the lead about this folder. It can also change and start tasks
   threadlane tasks [--all]                   List this folder's tasks, or also those in the archive
   threadlane edit T-1 TEXT                   Change what a task asks for
@@ -17,7 +17,8 @@ const HELP: str = "Threadlane
   threadlane later T-1                       Set a task aside for later. Bring it back with restore
   threadlane pause [all] | resume [all]      Start nothing new in this folder, or anywhere, until you resume
   threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
-  threadlane base [BRANCH | current]         Show or set what this folder's tasks start from, such as origin/main
+  threadlane base [BRANCH | latest | current]
+                                             Show or set what this folder's tasks start from: a branch, the latest main or this commit
   threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
@@ -35,7 +36,8 @@ const HELP: str = "Threadlane
   threadlane inbox                           List questions that wait for you
   threadlane approve T-1 | decline T-1 [NOTE] Answer a task's question. The note tells the agent why
   threadlane approve T-1 --always            Also allow this command or reading tool in this folder from now on
-  threadlane approvals workers|news on|off  Opt into additional workers or GitHub news for Auto
+  threadlane approvals lead|plans|reviews|workers|news on|off  Configure automatic work for this project
+  threadlane approvals default MODE          Set the mode for new projects in this space
   threadlane approvals ceiling MODE          Limit all projects in this space
   threadlane approvals [ask | start | trust | auto] Show or set what this folder's agents may do without asking
   threadlane approve T-1 --later             Keep the tasks it suggests for later instead of starting them
@@ -80,10 +82,12 @@ const HELP: str = "Threadlane
   threadlane search WORDS                    Find words in tasks, messages and results
   threadlane project [name NAME]             List the projects, or rename this one. NAME can be folder
   threadlane project with FOLDER | without NAME   Let its tasks also work in another repository, or stop that
+  threadlane project lead NAME               Choose the team member who leads this project. NAME can be none
   threadlane project off AGENT | on AGENT    Give a CLI or a team member no new work in this project, or work again
   threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
   threadlane tidy DAYS | never               Archive tasks this long after they are done
   threadlane machines [forget NAME]          List machines, or remove one
+  threadlane machines add HOST               Set up a computer over SSH for this project. HOST is from ~/.ssh/config, or you@address
   threadlane machines pause | resume NAME    Start nothing new on a machine, or go on. This computer is Local
   threadlane machines slots NAME N           Choose how many agents a machine runs at once
   threadlane machines home NAME | any        Run this project's work on one machine

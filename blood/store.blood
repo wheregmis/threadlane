@@ -2,7 +2,7 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 29
+const SCHEMA_VERSION: u64 = 30
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -56,10 +56,12 @@ const SCHEMA_19: [str; 4] = ["CREATE TABLE steps(id INTEGER PRIMARY KEY, run INT
     "CREATE TRIGGER run_changed AFTER UPDATE OF status, live ON runs WHEN NEW.status <> OLD.status OR NEW.live <> OLD.live BEGIN INSERT INTO steps(run, at, what, live) VALUES(NEW.id, strftime('%s', 'now'), NEW.status, NEW.live); END"]
 const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAULT '[]'"
 const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEFAULT 0"
-// The practice judge's guesses, one for each question an agent asked.
+// Whether a project's lead has heard of how a run went, see wakes.blood.
+// What ended before that is old news.
+const SCHEMA_29: [str; 2] = ["ALTER TABLE runs ADD COLUMN told INTEGER NOT NULL DEFAULT 0", "UPDATE runs SET told = 1 WHERE live = 0"]
 // A terminal transition and its Home flag commit together, including when two hubs
 // collect the same result. Only one live run is admitted per task.
-const SCHEMA_29: [str; 5] = [
+const SCHEMA_30: [str; 5] = [
     "ALTER TABLE tasks ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tasks ADD COLUMN failure_kind TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE tasks ADD COLUMN first_failure INTEGER NOT NULL DEFAULT 0",
@@ -83,7 +85,7 @@ const SCHEMA_29: [str; 5] = [
            strftime('%s','now')
          FROM tasks WHERE id = NEW.task AND failure_count = 3;
      END"]
-
+// The practice judge's guesses, one for each question an agent asked.
 const SCHEMA_27: str = "CREATE TABLE guesses(run INTEGER PRIMARY KEY, choice TEXT NOT NULL, own TEXT NOT NULL, why TEXT NOT NULL, options TEXT NOT NULL)"
 const SCHEMA_26: str = "CREATE TABLE flags(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, task INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0)"
 // Each repository's open pull requests, as JSON, because they are only shown and always read again as a whole.
@@ -169,6 +171,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             if !delegated { let _ = tx.exec("ALTER TABLE runs ADD COLUMN delegated TEXT NOT NULL DEFAULT ''")? }
         }
         if found < 29 { for sql in SCHEMA_29 { let _ = tx.exec(sql)? } }
+        if found < 30 { for sql in SCHEMA_30 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -216,7 +219,16 @@ fn base_dir() -> str needs { std.sys.Env } {
 fn add_project(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     // An archived one comes back. A deleted one does not, and starts anew.
     if run_sql(mut db, "UPDATE projects SET gone = 0 WHERE directory = ? AND title = '' AND gone = $ARCHIVED", [txt(path)])? > 0 { return }
-    let _ = run_sql(mut db, "INSERT INTO projects(directory) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM projects WHERE directory = ? AND title = '' AND gone = 0)", [txt(path), txt(path)])?
+    // Snapshot the space default once. An older project with no worker or news
+    // option had those permissions off, including when explicitly switched off.
+    db.transaction_immediate { mut tx =>
+        let rows = tx.query("SELECT value FROM options WHERE name = 'default-mode'")?
+        let mode = approval_setting(text_at(rows, 0, 0))
+        if run_sql(mut tx, "INSERT INTO projects(directory, mode) SELECT ?, ? WHERE NOT EXISTS(SELECT 1 FROM projects WHERE directory = ? AND title = '' AND gone = 0)", [txt(path), num(mode), txt(path)])? > 0 {
+            let id = tx.last_insert_rowid().to_u64()
+            for key in ["workers", "news"] { set_option(mut tx, "auto-$key:$id", "1")? }
+        }
+    }?
 }
 
 fn add_task(mut db: bsqlite.Database, project: u64, title: str, kind: u64, after: Vec<u64>, goal: u64 = 0) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -229,16 +241,50 @@ fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.s
     let _ = run_sql(mut db, "UPDATE tasks SET after = ? WHERE id = ?", [txt(std.json.encode(after)), num(task)])?
 }
 
-/// Add a run for the hub to start. Returns 0 when the task already has one in progress.
-fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, scheduled: bool = false) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+// How a run joins its task. Next starts after the one in progress, and a task has one such run at most. A routine's own
+// time is Scheduled: like an automatic run, it is not added while repeated failures pause its lead.
+@derive(Copy) enum Turn { Now, Next, Scheduled }
+
+/// Add a run for the hub to start. Returns 0 when the task already has one in progress, or when its lead is paused.
+fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next = turn is .Next
     // The person's own default. A session goes on with the model it has.
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
-    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, rev) SELECT ?, ?, '$QUEUED', ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
-        [num(task), txt(r.agent), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), txt(r.delegated), num(task), num(task), num(if scheduled || r.auto { 1 } else { 0 })])?
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
+        [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), txt(r.delegated), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
     store_pictures(mut db, id, r.images)?
     id
+}
+
+const LINED_UP: str = "Goes in after this answer."
+
+/// Keep a message in Chat until the answer that is being written is finished. More of them become one.
+fn line_up(mut db: bsqlite.Database, task: u64, r: Run) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next = r.clone()
+    next.due = 0
+    next.waiting = LINED_UP
+    db.transaction_immediate { mut tx =>
+        if enqueue(mut tx, task, next, .Next)? > 0 { return }
+        let id = num_at(read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?, 0, 0)
+        // Approved only if all of it is.
+        let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
+        store_pictures(mut tx, id, r.images)?
+    }?
+}
+
+/// Let messages that were lined up go in, once nothing else happens in their conversation. They continue its session.
+fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let any = false
+    for job in s.live {
+        let p = s.projects[job.project]
+        let r = p.runs[job.index]
+        if r.status != NEXT { continue }
+        clear_wait(mut db, p.tasks[r.task].id)?
+        if run_sql(mut db, "UPDATE runs SET status = '$QUEUED', waiting = '', session = COALESCE((SELECT o.session FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.session <> '' AND o.publish = 0 ORDER BY o.id DESC LIMIT 1), '') WHERE id = ? AND live = 1 AND status = '$NEXT' AND NOT EXISTS(SELECT 1 FROM runs o WHERE o.task = runs.task AND o.id <> runs.id AND o.live = 1)", [num(r.id)])? > 0 { any = true }
+    }
+    any
 }
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
@@ -355,6 +401,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
         s.team = move team
         // Another process may have removed the one picked here.
         if find_member(s.team, s.view.role) is .None { s.view.role = "" }
+        if s.view.page == .Chat { meet(mut s, true) }
         changed = true
     }
     // One read transaction, so a run never arrives before its task.
@@ -378,21 +425,34 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
                 break
             }
         }
-        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated, told FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        // A fresh board or a burst of changes can contain thousands of rows. Index the old state once
+        // for a batch instead of scanning every project, task, and run for every row. Small deltas
+        // keep the direct lookup so an idle/interactive sync does not rebuild the history index.
+        let batched = runs.len() >= 16
+        let tasks_at = Map.new<u64, (u64, u64)>()
+        let runs_at = Map.new<(u64, u64), u64>()
+        if batched {
+            for n in 0..s.projects.len() {
+                let p = s.projects[n]
+                for k in 0..p.tasks.len() { tasks_at.insert(p.tasks[k].id, (n, k)) }
+                for j in 0..p.runs.len() { runs_at.insert((n, p.runs[j].id), j) }
+            }
+        }
         for i in 0..runs.len() {
             changed = true
             if num_at(runs, i, 16) > s.seen_run { s.seen_run = num_at(runs, i, 16) }
-            for n in 0..s.projects.len() {
-                let .Some(k) = spot(s.projects[n], num_at(runs, i, 1)) else { continue }
-                let run = Run { id: num_at(runs, i, 0), task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
-                    session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
-                    publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
-                    waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
-                    delegated: text_at(runs, i, 30), stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
-                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)) }
-                place(mut s, n, move run)
-                break
-            }
+            let task_id = num_at(runs, i, 1)
+            let .Some((n, k)) = if batched { tasks_at.lookup(task_id) } else { task_spot(s, task_id) } else { continue }
+            let id = num_at(runs, i, 0)
+            let j = (if batched { runs_at.lookup((n, id)) } else { run_in(s.projects[n], id) }) ?? s.projects[n].runs.len()
+            let run = Run { id, task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
+                session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
+                publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
+                waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
+                delegated: text_at(runs, i, 30), told: num_at(runs, i, 31) == 1, slow: num_at(runs, i, 31) == 2, stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
+                used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)) }
+            place(mut s, n, j, move run)
         }
     }?
     if load_options(mut db, mut s)? { changed = true }
@@ -404,6 +464,8 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     if load_flags(mut db, mut s)? { changed = true }
     if load_guesses(mut db, mut s)? { changed = true }
     if load_choices(mut db, mut s)? { changed = true }
+    // Another window may have archived the project whose settings are open here.
+    if s.project < s.projects.len() && s.projects[s.project].gone_as > 0 { s.view.managing = false }
     changed
 }
 
@@ -412,9 +474,15 @@ fn spot(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
+priv fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
+    for n in 0..s.projects.len() { if spot(s.projects[n], id) is .Some(k) { return .Some((n, k)) } }
+    .None
+}
+
 /// Put a loaded run in its project and keep the list of runs in progress in step with it.
-fn place(mut s: State, n: u64, move run: Run) {
-    let j = run_in(s.projects[n], run.id) ?? s.projects[n].runs.len()
+fn place(mut s: State, n: u64, j: u64, move run: Run) {
+    // A newly discovered finished run cannot have an entry in the live list.
+    if !run.live && j == s.projects[n].runs.len() { s.projects[n].runs.push(move run); return }
     let live: Vec<Live> = []
     let known = false
     for job in s.live {
@@ -542,5 +610,39 @@ test "a task's page has its checklist and only what the person decided" {
         s.task = .Some(0)
         assert sync(mut db, mut s)? && s.choices.len() == 2 && s.choices[0].words.starts_with("Answered \"CSV\"")
         assert decisions(mut db, 1)?.len() == 4
+    }
+}
+
+
+test "batched run sync preserves indices, live order and late imported IDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/one")?
+        add_project(mut db, "/two")?
+        for n in 0..24u64 {
+            let task = add_task(mut db, n % 2 + 1, "Task $n", TASK, [])?
+            let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "Run $n" })?
+            let _ = run_sql(mut db, "UPDATE runs SET id = ?, live = ?, status = ? WHERE id = ?", [num(run * 2), num(if n % 3 == 1 { 1 } else { 0 }), txt(if n % 3 == 1 { QUEUED } else { DONE }), num(run)])?
+        }
+        let s = State { projects: [] }
+        assert sync(mut db, mut s)? && s.projects.len() == 2 && s.projects[0].runs.len() == 12 && s.projects[1].runs.len() == 12 && s.live.len() == 8
+        let first = s.projects[0].runs[0].id
+        let live_ids: Vec<u64> = []
+        for job in s.live { live_ids.push(s.projects[job.project].runs[job.index].id) }
+        let _ = db.exec("INSERT INTO runs(id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT 1, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, 0, 0 FROM runs WHERE id = 2")?
+        let _ = db.exec("UPDATE runs SET output = 'Updated'")?
+        assert sync(mut db, mut s)? && s.projects[0].runs[0].id == first && s.projects[0].runs[12].id == 1
+        for p in s.projects { for r in p.runs { assert r.output == "Updated" } }
+        assert s.live.len() == 8
+        for j in 0..s.live.len() {
+            let job = s.live[j]
+            assert s.projects[job.project].runs[job.index].live && s.projects[job.project].runs[job.index].id == live_ids[j]
+        }
+        let ended = live_ids[0]
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(ended)])?
+        assert sync(mut db, mut s)? && s.live.len() == 7 && s.projects[s.live[0].project].runs[s.live[0].index].id == live_ids[1]
+        assert !sync(mut db, mut s)?
     }
 }

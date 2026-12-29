@@ -5,7 +5,7 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 10
+const FAR_VERSION: u64 = 17
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -24,7 +24,7 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Wish { msg: Msg, view: View, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
-const FAR_FILES: [str; 11] = ["waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
+const FAR_FILES: [str; 12] = [JOIN_FILE, "waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
 
 fn far_of(home: str) -> Option<Far> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$home/far") ?? return .None
@@ -32,7 +32,7 @@ fn far_of(home: str) -> Option<Far> needs { std.sys.Fs } {
     .Some(move f)
 }
 
-priv fn hash_of(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
+fn hash_of(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
 
 priv fn cell_text(rows: bsqlite.RowSet, i: u64, c: u64) -> str {
     let .Some(v) = rows.cell(i, c) else { return "" }
@@ -253,7 +253,7 @@ fn far_trouble(f: Far, code: i64) -> str {
         6 => "${f.host} has no space ${f.space} of its own."
         7 => "Threadlane on ${f.host} cannot open its database."
         2 | 8 => "Threadlane on ${f.host} is another version. Update both to the same one."
-        127 => "Threadlane is not installed on ${f.host} as ~/$WORKER_PROGRAM."
+        127 => "Threadlane is not installed on ${f.host}. Run its install.sh there."
         255 => "Cannot reach ${f.host} with SSH."
         _ => "The connection to ${f.host} ended."
     }
@@ -377,17 +377,18 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 /// here already. Every message is listed, so that a new one cannot be left out.
 priv fn for_board(msg: Msg) -> bool {
     match msg {
+        .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
-        .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
+        .AddMachine(_) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
-            | .Submit | .OpenFolder | .After(_) | .Plan | .Stop(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
+            | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .Period(_) | .SaveBase => true
-        .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
-            | .Target(_) | .AddPics | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
-            | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .EditRoutine(_) | .Role(_)
+        .MachineHost(_) | .MachineName(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
+            | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
+            | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .NewRoutine(_) | .EditRoutine(_) | .Role(_)
             | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
             | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .NoteText(_) | .Space(_) | .SpaceName(_)
             | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
@@ -531,7 +532,7 @@ priv fn shape_of(source: str, name: str) -> str {
 test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
-        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found")
+        for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
@@ -541,6 +542,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "10 3266931349720422867"
+        assert "$FAR_VERSION ${hash_of(all)}" == "17 15100270168493013440"
     }
 }

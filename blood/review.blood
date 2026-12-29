@@ -111,22 +111,38 @@ fn mark_row(mut s: State, row: u64, extend: bool) {
 fn quotes(s: State) -> str {
     if s.view.review.marked.is_empty() || s.view.review.run >= s.projects[s.project].runs.len() { return "" }
     let d = read_diff(s.projects[s.project].runs[s.view.review.run].changes)
-    let out = ""
+    quote_rows(d, s.view.review.marked)
+}
+
+/// Walk the selected rows once, in diff order, and append each line without copying the text so far.
+priv fn quote_rows(d: Diff, marked: Vec<u64>) -> str {
+    let marks = marked.clone()
+    marks.sort()
+    let pick = 0u64
+    let out = std.bytes.Bytes.new()
     for f in d.files {
         let last: Option<u64> = .None
-        for n in f.first..f.end {
-            if !s.view.review.marked.contains(n) { continue }
+        while pick < marks.len() && marks[pick] < f.first { pick += 1 }
+        while pick < marks.len() && marks[pick] < f.end {
+            let n = marks[pick]
+            // A restored selection can be unordered or contain duplicates; the same row is still quoted only once.
+            while pick < marks.len() && marks[pick] == n { pick += 1 }
             let r = d.rows[n]
-            // Rows that touch make one quote.
-            if last != .Some(n - 1) || n == 0 {
+            if n == 0 || last != .Some(n - 1) {
                 let gone = if r.side == .Removed { " (removed)" } else { "" }
-                out = "$out${if out.is_empty() { "" } else { "\n" }}${f.path}, line ${r.no}$gone:\n"
+                if out.len() > 0 { out.push_byte(10u8) }
+                out.push_str("${f.path}, line ${r.no}$gone:\n")
             }
-            out = "$out> ${match r.side { .Added => "+", .Removed => "-", _ => " " }}${r.text}\n"
+            out.push_str("> ")
+            out.push_str(match r.side { .Added => "+", .Removed => "-", _ => " " })
+            out.push_str(r.text)
+            out.push_byte(10u8)
             last = .Some(n)
         }
+        if pick == marks.len() { break }
     }
-    if out.is_empty() { "" } else { "$out\n" }
+    if out.len() > 0 { out.push_byte(10u8) }
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
@@ -148,9 +164,9 @@ fn several(files: Vec<Changed>, also: Vec<Beside>) -> bool {
     false
 }
 
-/// A run's changed files, each one a way into the review.
-fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>) {
-    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), run.id * 4 + if idle { 2 } else { 0 } + if narrow(mut v) { 1 } else { 0 })
+/// A run's changed files, each one a way into the review. `push_as` is 1 to offer a pull request, 2 to update the open one, or 0.
+fn changes(run: Run, j: u64, push_as: u64, also: Vec<Beside>, mut v: ui.View<Msg>) {
+    let rev = std.hash.wyhash(std.bytes.of_str(run.changes).view_of(), run.id * 6 + push_as * 2 + if narrow(mut v) { 1 } else { 0 })
     v.col_rev("changes", themed(v, rev + also.len()), ui.Box {}) { mut v =>
         let d = read_diff(run.changes)
         let added = 0u64
@@ -165,7 +181,7 @@ fn changes(run: Run, j: u64, idle: bool, also: Vec<Beside>, mut v: ui.View<Msg>)
                 counts(mut v, added, removed)
                 push(mut v)
                 if !d.files.is_empty() { button(mut v, "review", "", "Review", .Quiet, .Review(j, 0)) }
-                if idle { button(mut v, "publish", "arrow.triangle.pull", if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(run.id)) }
+                if push_as > 0 { button(mut v, "publish", "arrow.triangle.pull", if push_as == 2 { if narrow(mut v) { "Update" } else { "Update pull request" } } else if narrow(mut v) { "Open draft" } else if several(d.files, also) { "Open draft pull requests" } else { "Open draft pull request" }, .Secondary, .Publish(run.id)) }
             }
             missing(run, mut v)
             for n in 0..d.files.len() {
@@ -191,9 +207,9 @@ priv fn file_row(mut v: ui.View<Msg>, key: str, f: Changed, here: bool, move msg
     let st = ui.Style { bg: .Some(if here { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER)), pad: ui.Insets.xy(12.0, 0.0) }
     press(mut v, key, "${f.path}, ${f.added} added, ${f.removed} removed", if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }, st, move msg) { mut v =>
         let ink = face(mut v, 12.0, ui.FACE_MONO, if here { INK } else { CODE_INK })
-        v.text("path", tail_label(f.path, if here || key.starts_with("pick") { 22 } else { 58 }), ink)
-        push(mut v)
-        counts(mut v, f.added, f.removed)
+        let compact = key.starts_with("pick") && narrow(mut v)
+        v.text("path", tail_label(f.path, if compact { 19 } else if here || key.starts_with("pick") { 22 } else { 58 }), ink)
+        if !compact { push(mut v); counts(mut v, f.added, f.removed) }
     }
 }
 
@@ -212,23 +228,28 @@ fn review_pane(s: State, mut v: ui.View<Msg>) {
     let f = d.files[at]
     let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), border_w: 1.0, border: .Some(rgb(v, LINE)), radius: 10.0, clip_children: true })
     v.row("review", ui.Box { h: .Fill, style: well }) { mut v =>
-        let side = v.style(ui.Style { bg: .Some(rgb(v, CARD)) })
-        v.col("files", ui.Box { w: .Fixed(250.0), h: .Fill, style: side }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
-                let name = strong(mut v)
-                v.text("count", if d.files.len() == 1 { "1 changed file" } else { "${d.files.len()} changed files" }, name)
+        // One file needs no picker; on a small window the picker gives the diff more room.
+        let small = narrow(mut v)
+        if d.files.len() > 1 {
+            let side = v.style(ui.Style { bg: .Some(rgb(v, CARD)) })
+            v.col("files", ui.Box { w: .Fixed(if small { 164.0 } else { 250.0 }), h: .Fill, style: side }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+                    let name = strong(mut v)
+                    v.text("count", if d.files.len() == 1 { "1 changed file" } else { "${d.files.len()} changed files" }, name)
+                }
+                rule(mut v, "rule")
+                v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    for n in 0..d.files.len() { file_row(mut v, "pick$n", d.files[n], n == at, .Review(s.view.review.run, n)) }
+                }
             }
-            rule(mut v, "rule")
-            v.scroll("list", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-                for n in 0..d.files.len() { file_row(mut v, "pick$n", d.files[n], n == at, .Review(s.view.review.run, n)) }
-            }
+            let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         }
-        let edge = v.style(ui.Style { bg: .Some(rgb(v, LINE)) })
-        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
         v.col("file", ui.Box { h: .Fill }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 14.0, right: 6.0 } }) { mut v =>
                 let name = face(mut v, 12.0, ui.FACE_MONO, INK)
-                v.text("path", tail_label(f.path, if v.width() > 810.0 { ((v.width() - 745.0) / 7.3).to_u64() } else { 9 }), name)
+                let room = if d.files.len() == 1 { if small { 42 } else { 80 } } else if v.width() > 810.0 { ((v.width() - if small { 659.0 } else { 745.0 }) / 7.3).to_u64() } else { 9 }
+                v.text("path", tail_label(f.path, room), name)
                 counts(mut v, f.added, f.removed)
                 push(mut v)
                 if d.files.len() > 1 {
@@ -331,4 +352,46 @@ test "a diff is read by file with line numbers, and marked lines are quoted with
     mark_row(mut s, 0, false)
     assert s.view.review.marked.is_empty()
     assert tail_label("src/audit/export.ts", 9) == "…export.ts"
+}
+
+test "review gives one file the whole pane and keeps narrow multi-file navigation" {
+    let s = State {}
+    s.projects[0].directory = "/dev/threadlane"
+    s.projects[0].tasks = [Task { id: 1, text: "Review the change" }]
+    let first = "diff --git a/src/some/long/path/first.txt b/src/some/long/path/first.txt\n@@ -1 +1 @@\n-old\n+new"
+    s.projects[0].runs = [Run { task: 0, agent: "Codex", status: DONE, changes: first.clone() }]
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Task(0), mut cmds)
+    on(mut s, .Review(0, 0), mut cmds)
+    let base = ui.key("window").child("middle").child("project").child("task").child("main").child("review")
+    for width in [860.0f32, 1240.0] {
+        let w = ui.Scene.open<Msg>(2048, width, 760.0)
+        let sh = ui.Window.headless(.Dark)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(base.child("files")).is_none()
+        let .Some(single) = w.rect_of(base.child("file")) else { assert false; return }
+        s.projects[0].runs[0].changes = "$first\ndiff --git a/second.txt b/second.txt\n@@ -1 +1 @@\n-old\n+new"
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let .Some(many) = w.rect_of(base.child("file")) else { assert false; return }
+        assert single.w > many.w + 150.0
+        assert w.control(base.child("files").child("list").child("pick1").child("action")).is_some()
+        on(mut s, .Review(0, 1), mut cmds)
+        assert s.view.review.file == 1
+        on(mut s, .Review(0, 0), mut cmds)
+        s.projects[0].runs[0].changes = first.clone()
+    }
+}
+
+test "large sparse review quotes keep file order, gaps, and unique rows" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("diff --git a/a.txt b/a.txt\n@@ -0,0 +1,5000 @@\n")
+    for n in 1..5001u64 { text.push_str("+row $n\n") }
+    text.push_str("diff --git a/b.txt b/b.txt\n@@ -1,2 +1 @@\n-old\n next\n")
+    let d = read_diff(text.to_str() ?? "")
+    assert d.rows.len() == 5004 && d.files.len() == 2
+    // Sparse, reversed and duplicated marks must have the same result as a scan of the full diff.
+    assert quote_rows(d, [5003, 1, 2500, 5000, 5002, 1, 99999, 2]) == "a.txt, line 1:\n> +row 1\n> +row 2\n\na.txt, line 2500:\n> +row 2500\n\na.txt, line 5000:\n> +row 5000\n\nb.txt, line 1 (removed):\n> -old\n>  next\n\n"
+    assert quote_rows(d, []) == "" && quote_rows(d, [99999]) == ""
 }

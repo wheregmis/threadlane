@@ -21,7 +21,7 @@ priv fn unsaid(p: Project, k: u64) -> bool {
     any
 }
 
-/// The branch or commit a task starts from. Empty means the checkout's current commit.
+/// The branch or commit a task starts from. Empty means the newest main branch on `origin`, and `current` the checkout's commit.
 fn base_of(p: Project, k: u64) -> str { if k < p.tasks.len() && !p.tasks[k].base.is_empty() { p.tasks[k].base.clone() } else { p.base.clone() } }
 
 fn edit_task(mut db: bsqlite.Database, p: Project, k: u64, text: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -76,9 +76,9 @@ fn put_away(mut db: bsqlite.Database, s: State, i: u64, k: u64, gone: u64) -> st
     if done { "" } else { "Stop ${tag(p, k)} first." }
 }
 
-/// A project's default starting point, or `current` for the checkout's commit.
+/// A project's default starting point. `latest` is the newest main branch, and `current` is the checkout's commit.
 fn set_base(mut db: bsqlite.Database, project: u64, base: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let name = if base.trim() == "current" { "" } else { base.trim() }
+    let name = if base.trim() == "latest" { "" } else { base.trim() }
     if !name.is_empty() && !valid_ref(name) { return "$name is not a branch name." }
     let _ = run_sql(mut db, "UPDATE projects SET base = ? WHERE id = ?", [txt(name), num(project)])?
     ""

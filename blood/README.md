@@ -34,19 +34,26 @@ folders changes the local working directory and isolates tasks, drafts and
 history. On startup, the launch directory selects the active project. Existing
 boards from the three-slot preview retain their saved content.
 
-**Chat** is a conversation with a project. Pick who you
-talk to in the message box: an agent or a member of your team. A message is not a task
+**Chat** is a conversation with a project's lead, who answers your questions and
+proposes tasks for the rest of the team. Your team gets a member called **Lead** by
+itself, on an agent CLI that is installed, with a second one as its backup if there is one. Change it in **Team**, or choose
+another member or nobody under **Project settings → Project lead**, or with
+`threadlane project lead NAME`. You can also pick another member in the message box.
+Everyone answers with the model and effort set in **Team**. Without a team, pick a CLI, which uses its default model. A message is not a task
 and stays off the board. When there is work to do, the agent proposes tasks. Once
 you approve them, they show up below its answer with their state, and open from there.
 Each agent keeps its own conversation per machine, and does not see what another one
-said. The **+** in the message box archives the conversation with the chosen agent and
+said. After 40 answers, or sooner when they are long, the agent goes on in a new session
+that gets the latest messages. The chat you see stays the same. The **+** in the message box archives the conversation with the chosen agent and
 starts a new one. The page follows new messages until you scroll up. Older local
 messages stay visible and are never sent automatically.
+You can send more while an answer is being written. Those messages wait, go in
+together after it, and can be taken back until then.
 
 1. Choose **New task**, enter a prompt, select **Create task** and open the card.
 2. Select Codex, Claude, OpenCode or Antigravity and a machine. Choose **Run task**.
-3. Open **Inbox**. Check the machine, workspace and prompt, then approve once
-   or decline. A run waits up to 24 hours for its first answer, and Claude's tool
+3. If approval is required, open **Inbox**. Check the machine, workspace and
+   prompt, then approve once or decline. A run waits up to 24 hours for its first answer, and Claude's tool
    calls wait up to one hour. A missing answer expires closed.
 4. Reopen the task for the result. Enter a follow-up and choose **Resume**
    on a specific run. Starting a new task run creates a fresh session.
@@ -56,8 +63,9 @@ the original CLI and machine. Keep the same login, checkout and worker name.
 The CLI must still retain that session. The worker flags a changed session ID
 in history. Older runs without a session ID can only start fresh.
 
-All desktop agents wait for launch approval, including resumed turns. Tasks of a
-plan you approved and routines you added start without asking again. A CLI
+New projects use Auto. To require launch approval, choose **Ask before every
+start** in **Approvals**. Tasks of a plan you approved and routines you added
+start without asking again. A CLI
 requiring a terminal can fail in this noninteractive worker. OpenCode needs
 version 2, installed as `opencode2`.
 
@@ -90,22 +98,26 @@ the light and dark theme, starting at login, updates and all shortcuts.
 
 ## Install, update and notifications
 
-`scripts/bundle-blood.sh` builds `blood/Threadlane Blood.app` for macOS 15 or later.
-Once a release exists, `blood/install.sh` installs it in `~/Applications`, next
-to the Rust app, and links the terminal command as `threadlane-blood` in
-`~/.local/bin`. **Settings** in the app, or `threadlane update`, looks for a new
+`scripts/bundle-blood.sh` builds `blood/Threadlane.app` for macOS 15 or later.
+`blood/install.sh` installs the latest release in `~/Applications` and links the
+terminal command as `threadlane` in `~/.local/bin`. The Rust app uses the same names, so
+the script stops and says what to remove if it finds that one. **Settings** in the app, or `threadlane update`, looks for a new
 version and installs it. Both check the project's signature. `install.sh` only
 compares the download with the checksum in the same GitHub release, because
 systems have no built-in tool for this kind of signature, so use the app or
-`threadlane-blood update` once it is installed. The hub
+`threadlane update` once it is installed. The hub
 restarts with it, and running agents continue.
 
 On Linux with glibc 2.38 or later, such as Ubuntu 24.04, on x86_64 or arm64, the same
-`install.sh` puts one program at `~/.local/bin/threadlane-blood`: the window, the worker,
-the hub and the terminal commands. It also adds **Threadlane Blood** to the application
+`install.sh` puts one program in `~/.local/bin`, with the command `threadlane`: the window, the worker,
+the hub and the terminal commands. It also adds **Threadlane** to the application
 menu. The window needs a Vulkan driver, such as Ubuntu's `mesa-vulkan-drivers`. Choosing
-the first folder from the menu needs `zenity`. GNOME on Wayland draws no title bar for it, so move the window with
-Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane-blood`.
+folders in a dialog needs `zenity`; you can also type their paths. GNOME on Wayland draws no title bar for it, so move the window with
+Super and drag, or start it with `env -u WAYLAND_DISPLAY threadlane`.
+
+Up to version 0.2.0 the app was called Threadlane Blood and its command `threadlane-blood`.
+An update from inside such a version keeps those two names. Run `install.sh` once to change them.
+Your board stays in `~/.threadlane-blood`, and `threadlane-blood` still works.
 
 To publish one, raise the version in `package.blood` and `updates.blood`, merge
 it, and run the **Blood** workflow on `main`.
@@ -140,7 +152,7 @@ folder or started with `make run`; the Dock count still works there.
 ## Choose a model
 
 Runs use the default model of the agent's CLI. To pick another, open **Default
-model** on the task page, in Chat, in Routines or in Team. Type to search, move with
+model** on the task page or in Team. Chat and routines use the model of the team member you pick. Type to search, move with
 the arrow keys and press Enter. A model with effort levels has a second list for them.
 In the terminal, add `--model` and put the effort after `#`. `#high` alone keeps the
 default model:
@@ -157,9 +169,11 @@ forgets your pick when it closes.
 
 ## Tidy up projects and tasks
 
-The gear beside **New task** renames a project or archives it. An archived project
+The **+** beside **Projects**, or ⌘O, makes a project: give it a name and add one or more
+repositories. Without a name it goes by the folder of its main repository. The gear beside
+**New task** changes the name and the other repositories, or archives the project. An archived project
 leaves the sidebar, its routines pause, and nothing runs there until you restore it from
-**Archived** or open its folder again. Only an archived project can be deleted.
+**Archived** or make a project with the same main repository. Only an archived project can be deleted.
 Deleting removes its tasks, results, notes and rules from Threadlane. Your folder and
 its branches stay.
 
@@ -177,8 +191,9 @@ threadlane tidy 7
 
 ## Several repositories in one task
 
-Link the other repositories that a project's work touches, with **Add repository** under
-the new task on the **Tasks** tab or in the terminal:
+Add every repository that a project's work touches when you make it. Later, use the project's
+settings, **Add repository** under the new task on the **Tasks** tab, or the terminal. The main
+one is where Chat runs. You choose it when you make the project, and it stays the same after that:
 
 ```sh
 threadlane project with ../api
@@ -195,7 +210,7 @@ computer only: on another machine a task has just the project's own repository.
 ## Keep work apart with spaces
 
 A space is a board of its own, for a client or for private work: its own projects, tasks,
-notes, team, machines, rules and CLI sign-in folders. Make one in **Settings**, and switch
+notes, team, machines, rules and CLI sign-in folders. Make one in **Settings → Spaces**, and switch
 in the sidebar, which also shows how many things wait in each. A notification tells you
 when another space needs you. All spaces share this computer's run slots, and an agent in
 one cannot read the board of another.
@@ -207,8 +222,8 @@ threadlane space export work work.tlspace
 threadlane space import work.tlspace          # on the other computer
 ```
 
-**Settings** has the same: **Export** and **Delete** beside each space, and **Import from
-file** beside **New space**. Deleting first shows what will be lost.
+**Settings → Spaces** has the same: **Export** and **Delete** beside each space, and **Import from
+file** under **Add a space**. Deleting first shows what will be lost.
 
 Without `-s`, a command works in the space that has this folder, or else in the one you
 looked at last. An export holds your prompts, results and rules, so keep it private, and
@@ -225,22 +240,22 @@ threadlane -s desk tasks                  # runs over there
 threadlane space delete desk              # removes only the link
 ```
 
-In the window, type the host under **Spaces** in Settings and press **Link its board**.
+In the window, type the host under **Settings → Spaces** and press **Link its board**.
 **Unlink** removes only the link. The sidebar names the computer beside the space and warns
 when it cannot be reached. If a click takes longer there, the window says that it waits.
 
 Nothing has to be paired, and nothing new listens on the network. Tasks, agents and your
 answers stay on the other computer: a click here is done there. It needs the same version
-of Threadlane in `~/.local/bin/threadlane-blood`, and SSH has to know its host key and work
+of Threadlane, installed with `install.sh`, and SSH has to know its host key and work
 without asking for a password. Without a connection you can still read the last copy, which
 is kept on this computer. Folders and files that you name are those of the other computer.
 With several projects there, say which one: `threadlane -s desk -C /home/me/app tasks`.
-Linking a second repository and signing in to a CLI open a dialog or a browser, so do those
-over there.
+To give a project a repository of that computer, type its path in the project's dialog.
+Signing in to a CLI opens a browser, so do that over there.
 
 ## Set up the agent CLIs
 
-**Settings** lists the agent CLIs on this computer with their version, whether you are
+**Settings → Agent CLIs** lists the agent CLIs on this computer with their version, whether you are
 signed in, and a newer version if npm's registry has one. **Update** runs the CLI's own
 update command, and waits until no run here uses it. **Sign in** starts the CLI's own
 sign-in in your browser. Threadlane never sees your password.
@@ -295,15 +310,22 @@ In the terminal: `threadlane usage`, `threadlane usage 30` or `threadlane usage 
 
 ## Give agents a role
 
-**Team** holds agents with a role: a name, instructions, a CLI, a model and an effort. Pick one
+**Team** holds agents with a role: a name, instructions, a CLI, a model and an effort.
+**Add agent** and **Edit** open the same dialog, which says what each choice means. Pick an agent
 wherever you pick a CLI: for a task, a goal, Chat or a routine. Threadlane puts the
 instructions before the first message of each session. A lead sees your team and
 can give each task to the member that fits. The plan you approve names them.
 
 A member can have a backup CLI. When a new run reaches a usage limit, the backup takes
 over at once in the same worktree, with the same instructions and its own default
-model. You approved the run already, so it does not ask again. A follow-up waits for the
-limit instead, because only its own CLI knows the conversation.
+model. You approved the run already, so it does not ask again. A follow-up on a task waits
+for the limit instead, because only its own CLI knows the conversation.
+
+Chat goes on with the backup too. It gets the latest messages, the project's notes and the
+board, and answers in the same chat until the limit resets. Then the member's own CLI has
+it again. If a member without a backup reaches a limit, choose one in **Team**, and the
+waiting message goes to it at once. Antigravity asks before it takes over a chat, because
+it has no read-only switch.
 
 A member can have a limit on how many runs it has at once. The next ones wait.
 
@@ -316,9 +338,17 @@ threadlane run T-1 reviewer
 
 ## Decide what needs your approval
 
-Each project has an **Approvals** tab with four modes:
+New projects start in **Auto**. Open **Settings → Agents** to choose
+the default for future projects and a maximum for the entire space. Existing
+projects and team members keep their saved limits. To start new projects in
+Ask mode, run `threadlane approvals default ask`. To restrict every project,
+run `threadlane approvals ceiling ask`. Lowering a limit leaves active runs
+alone and blocks new delegation beyond that limit.
 
-- **Ask before every start** is the default. Tasks and follow-ups wait in Inbox. A
+Each project's **Approvals** tab offers four modes, **Ask**, **Start**, **Trust** and **Auto**, and
+shows what agents then do without asking. If the space's maximum is lower, it says so.
+
+- **Ask before every start**. Tasks and follow-ups wait in Inbox. A
   message you send in Chat starts at once, because the agent only reads there.
   Antigravity still asks, because it has no read-only switch, and so does
   `threadlane chat` in the terminal.
@@ -327,26 +357,42 @@ Each project has an **Approvals** tab with four modes:
 - **Also let Claude use its tools** stops those questions too. Claude
   still asks before it connects to a new site. Use it only for projects you trust.
 
-- **Delegate work automatically** includes Trust. In a trusted project,
+- **Delegate work automatically** (Auto) includes Trust. In a trusted project,
   `threadlane approvals auto` lets a new goal start its first plan of up to
   12 tasks. The plan must stay on the same worker and in this project.
-  Mixed plans and later proposals still go to Inbox. Eligible tasks that
-  finish with changes get a separate read-only review. Sending findings
-  back is manual. Delegated runs use quota and have no automatic retry
+  In Chat, the project's lead likewise starts up to 12 tasks when it answers
+  a message you wrote, and reports once when they have ended. **Stop all** below its
+  answer stops them and their reviews without a report. Mixed plans and later
+  proposals still go to Inbox.
+  The lead also hears when one of these tasks fails, asks something or gets review
+  findings. It can answer an agent from your message, the notes or the code, and
+  send work back up to two times for each message of yours. What it says to them is in Chat.
+  It also hears once when a task has waited 45 minutes without being able to start, or its
+  agent has shown nothing new for that long. No model runs to find that out.
+  A question that it leaves alone waits in Inbox. Tasks you start yourself do not
+  wake it. Eligible tasks that
+  finish with changes get a separate read-only review. For goals and tasks of
+  your own, sending findings back is manual. Delegated runs use quota and have no automatic retry
   or backup CLI.
 
-Set a maximum in Approvals or with `threadlane approvals ceiling start` for
-every project in this space. Choose `ask`, `start`, `trust` or `auto`. The default
-ceiling is `auto`, while each project still defaults to `ask`. Lowering the ceiling
-does not interrupt running agents. Team members default to `trust` and must
-opt in with `--mode auto` to participate. A configured Reviewer must also
-allow Auto and support read-only runs.
+In **Approvals → Automatic work**, each feature can be
+turned off independently. New projects start with all five enabled. These
+choices apply only in Auto. Existing projects keep their worker and news
+preferences. New team members follow the project's mode unless you choose
+a stricter limit. A configured Reviewer must allow Auto and support read-only
+runs.
 
-Auto starts with local Codex only. Two additional switches in Approvals are
-off by default. Use the following commands in the project folder.
+Run `threadlane approvals` to see the current settings. Use `on` or `off`
+to change one of them.
 
+- `threadlane approvals lead off` makes tasks from Chat wait for your approval.
+  They also wait when you talk to a member who is not the project's lead, or when
+  an agent the lead chose may not work alone here. Chat then says why.
+- `threadlane approvals plans off` sends goal plans to Inbox for approval.
+- `threadlane approvals reviews off` stops automatic change reviews.
 - `threadlane approvals workers on` allows Claude, OpenCode, Antigravity and
-  an SSH worker pinned to this project in Machines. Guest machines and
+  an SSH worker pinned to this project in Machines. Turning this off limits
+  delegation to local Codex. Guest machines and
   shared-folder workers are excluded. Codex needs `--ignore-user-config` and
   `--ignore-rules`. Delegated Claude and OpenCode use the OS guard and a
   proxy limited to listed model endpoints over HTTPS. This can block package
@@ -356,26 +402,25 @@ off by default. Use the following commands in the project folder.
   data, and these settings do not guarantee isolation from all private files.
 - `threadlane approvals news on` sends each batch of GitHub news to a new
   read-only task for the original agent. An unassigned follow or an agent
-  without a read-only mode uses the Lead profile or Codex. The update is
-  marked seen when queued. The reply cannot trigger actions. Use `off` in
-  place of `on` to disable either switch.
+  without a read-only mode uses the project's lead or Codex. The update is
+  marked seen when queued. The reply cannot trigger actions.
 
 **Run with whole team** or `threadlane run T-1 --team [--on MACHINE]` gives
 the original task to the first enabled member and an independent copy to
-each other enabled member. Copies keep the starting branch, dependencies
+each other enabled member, except the lead. Copies keep the starting branch, dependencies
 and goal. Each member keeps its own model and approval limit. This explicit
 assignment works in all modes. The results are separate branches.
 
 An agent with a role can be stricter than the project, never looser. In **Team**, choose
-what it always asks before, or add `--mode ask` or `--mode start` to `threadlane team add`.
+its **Approval**, or add `--mode ask` or `--mode start` to `threadlane team add`.
 Commands you always allow in a project stay allowed.
 
 To keep an agent out of one project, switch it off under **Approvals**, or with
 `threadlane project off codex`. It gets no new work there, a lead does not plan with it,
 and it does not step in for another agent. What it is doing goes on.
 
-GitHub changes and questions from agents always wait for you. The automatic
-review on GitHub requests is a rules-based warning about the proposed actions.
+GitHub changes always wait for you. Agent questions also wait, except those the
+lead can answer in Auto. The automatic review on GitHub requests is a rules-based warning about the proposed actions.
 It cannot approve them.
 
 Agents cannot approve or start work in your name. The system lets Claude and
@@ -502,15 +547,16 @@ the goal again, message the lead or use **Run now** on its routine to resume.
 
 ## Routines
 
-A routine gives a lead the same goal on a schedule. Add one in the project's
-**Routines** tab, or in the terminal:
+A routine gives a lead the same goal on a schedule. In the project's **Routines** tab,
+start from an idea such as **Morning summary**, or choose **New routine**. The dialog asks what
+to do, which days and what time, and who does it, and shows when it runs next. Or use the terminal:
 
 ```sh
 ./blood/threadlane routine "weekdays 09:00" codex "List what changed since your last answer."
 ./blood/threadlane routines
 ```
 
-- Write when it runs as `daily 09:00`, `weekdays 17:30`, `weekends 10:00`,
+- In the terminal, write when it runs as `daily 09:00`, `weekdays 17:30`, `weekends 10:00`,
   `mon,thu 08:00`, `monthly 1 09:00`, `every 30m` or `every 2h`. The shortest interval is
   15 minutes. A month that is too short uses its last day. Times follow this computer's
   time zone, including summer time, or one you add, such as `daily 09:00 Europe/Berlin`.
@@ -519,7 +565,9 @@ A routine gives a lead the same goal on a schedule. Add one in the project's
 - When the project's files, Git history, tasks, pull requests and issues are the same as
   at its last run, the routine skips that time and says so. It runs anyway once 12 hours
   have passed, and always with **Run now**.
-- Change a routine with **Edit**, or with
+- A routine uses the model that its team member has in **Team**, also after you change it
+  there. In the terminal, `--model` gives a routine a model of its own.
+- Change or remove a routine with **Edit**, or change it with
   `threadlane routine edit R-1 "weekdays 10:00" "New text"`. Its history stays.
 - Adding a routine approves the launches of its lead, which only reads the
   project. Work it proposes, and Claude's tool calls, still ask in **Inbox**.
@@ -535,9 +583,13 @@ A routine gives a lead the same goal on a schedule. Add one in the project's
 
 A task run works in `~/.threadlane-worktrees/<task>` on its own branch,
 `threadlane-blood/<task>`, on the machine that runs it. The branch starts at the
-checkout's current commit, so uncommitted changes in the checkout are not
-included. Later runs and resumed sessions of the task reuse it. When the run
-ends, the worker commits what is left and the task shows the diff.
+newest main branch on `origin`, whatever the checkout has at that moment. If the checkout is on the
+main branch and has commits that are not pushed, or there is no `origin`, it starts at the checkout's current
+commit. Uncommitted changes are never included. To start somewhere else, set **Tasks start from** under
+the new task on the **Tasks** tab, or run `threadlane base develop`, `threadlane base current` for the checkout's
+commit, or `threadlane base latest` for the usual start. Later runs and resumed sessions of the task reuse it. When the run
+ends, the worker commits what is left and the task shows the diff. If an agent takes in a newer main branch,
+the diff still has only the task's own changes.
 
 **Open draft pull request** asks in the Inbox, then pushes the branch to `origin`
 and opens a draft with `gh`, or updates the pull request the branch already
@@ -591,8 +643,9 @@ the Inbox, once each:
   bots, are left out, because their words would reach your agent.
 
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
-result, then choose **Open draft pull request** again to push it. **Dismiss** sets the news
-aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
+result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
+the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.
+**Dismiss** sets the news aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
 
 To hear about any other pull request or issue on github.com, paste its link as a new task and
 choose **Follow it**, or run `threadlane follow LINK`. You get what is new after that, and
@@ -610,6 +663,26 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 `threadlane review LINK`, and `threadlane fix T-2` to send the review back.
 
 ## Run over SSH
+
+Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
+`you@192.168.1.50`, and choose the project. Threadlane then signs in there and
+
+1. shows the computer's key if SSH has not met it before, and asks whether to trust it,
+2. installs its own version there, with `install.sh`,
+3. gets the project into `~/threadlane` there. It clones it from its origin. If that computer may not read it, the
+   commits of your current branch are copied over SSH,
+4. writes the settings file and says what is left for you, such as signing in to Codex.
+
+In a terminal, in the project's folder: `threadlane machines add build-1`.
+
+It needs an SSH sign-in without a password, so run `ssh-copy-id build-1` once if you have none. The other computer is
+a Mac with Apple silicon or Linux, with Git and curl. An address goes into `~/.ssh/config` under the name you give it.
+
+A machine can have several projects, each in its own folder. Select the machine and choose **Set up … here** for the
+next one. Tasks of a project that was not set up there wait or run somewhere else. After `threadlane machines forget
+build-1`, the program and folders there stay until you delete them.
+
+The rest of this part is about how it works, and about setting up a worker by hand.
 
 The desktop runs one OpenSSH connection per alias. Blood transports prompts,
 approval questions, decisions, results and session IDs over that channel.
@@ -629,8 +702,8 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 blood/threadlane "$HOME/.local/bin/threadlane-blood"
 ```
 
-The name matters: the desktop starts exactly this file. `~/.local/bin/threadlane` is the
-Rust app's command.
+The name matters: the desktop starts exactly this file. `install.sh` makes it too, beside
+the `threadlane` command.
 
 Create `~/.threadlane-worker.json` on the worker with its alias and absolute
 checkout path. For example
@@ -638,6 +711,9 @@ checkout path. For example
 ```json
 {"node":"build-1","workspace":"/Users/runner/src/my-app"}
 ```
+
+That folder then gets the work of every project. A worker that **Add machine** set up also has a `projects` list with a
+folder for each.
 
 Choose an alias that starts with a letter or digit and uses letters, digits,
 hyphens and underscores. Reserve `Local` for the desktop. Use one alias per
@@ -872,9 +948,15 @@ Run `make test`, `make check` and `make build` from the repository root.
 ## Releases
 
 `gh workflow run blood.yml --ref main` tests `main` on every platform. If all of it passes, the
-workflow signs the builds and publishes them on the `blood` prerelease on GitHub, which the first run creates.
-It is a beta, so it never becomes the latest release. Release Please, `release.yml` and `v` tags
-belong to the Rust app.
+workflow signs the builds and publishes them as the latest release on GitHub, with a tag such as `v0.2.0`.
+Merging alone publishes nothing. The workflow also updates the `blood` prerelease, the only place where
+the beta, 0.1.0, looks for updates.
+
+Each archive is there twice. Version 0.2.0 and earlier look for files with `Threadlane-Blood` in their
+names, so the workflow also publishes those, with a manifest of their own.
+
+The Rust app looks at the latest release too. Each release therefore carries the signed update file of
+v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
-merge that first. The workflow never replaces an archive that is already published.
+merge that first. The workflow fails if that version is already published.
