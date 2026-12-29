@@ -739,6 +739,24 @@ has. `gh` must be signed in on the machine that ran the task.
 | OpenCode | Edits and runs commands. Paths outside the worktree are refused |
 | Antigravity | Edits and runs commands in its terminal sandbox |
 
+### Owner-approved merge queue
+
+From **Pull requests**, choose **Merge** and confirm the exact repository,
+head and base commits, branch, and merge method. The queue survives a hub
+restart and retries for up to six hours. It requires the approved checks to
+remain reported and pass, required reviews to be approved, all review threads
+resolved, and GitHub's merge state to be clean. Changed head or base commits,
+conflicts and changed stack targets need a new approval. No agent can create
+an intent by calling the queue poller; agent-requested GitHub changes still
+ask in the Inbox.
+
+Cancel an intent before its merge is sent. If a request was already sent,
+Threadlane checks GitHub to verify the actual merged state before declaring
+success. GitHub's merge API atomically protects the head SHA, but does not
+provide an expected-base-SHA parameter; Threadlane rechecks the exact base
+immediately before sending and never uses a branch-protection override.
+Imported spaces do not inherit queued merge approvals.
+
 ### Changes on GitHub that agents ask for
 
 An agent can ask to open its draft pull request, comment, open an issue, change labels,

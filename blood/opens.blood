@@ -20,6 +20,7 @@ namespace threadlane
     detailKnown: bool = false
     unresolved: u64 = 0
     mergeability: str = ""
+    checkKeys: Vec<str> = []
     checks: str = ""
     failed: u64 = 0
     busy: u64 = 0
@@ -34,7 +35,7 @@ namespace threadlane
 @derive(std.Json) struct OpenRepo { project: u64 = 0, dir: str = "", repo: str = "", ways: Vec<str> = [], rows: Vec<OpenPull> = [], problem: str = "", seenAt: i64 = 0, closedMore: bool = false }
 
 /// The merge that the person is asked about, as it was when they pressed the button.
-@derive(std.Json) struct Merging { url: str = "", head: str = "", base: str = "", way: str = "" }
+@derive(std.Json) struct Merging { url: str = "", head: str = "", base: str = "", way: str = "", baseOid: str = "", headBranch: str = "", headRepository: str = "", repo: str = "", project: u64 = 0, dir: str = "", checkKeys: Vec<str> = [], requiredReview: bool = false }
 
 const MERGING: str = "Merging…"
 const MERGED: str = "Merged"
@@ -48,7 +49,7 @@ priv fn read_opens(raw: str) -> Vec<OpenPull> {
         let whole = std.json.Cursor.new(bytes.view_of())
         let n = count_checks(whole)
         out.push(OpenPull { number: whole.u64_or("number", 0) ?? 0, title: headline(read(row, "title"), 200), url: read(row, "url"), author: who(row, "author"), draft: whole.bool_or("isDraft", false) ?? false
-            head: read(row, "headRefOid"), base: read(row, "baseRefName"), baseOid:read(row,"baseRefOid"),headBranch:read(row,"headRefName"),state:if read(row,"state").is_empty() { "OPEN" } else { read(row,"state") },updated:read(row,"updatedAt"),mergeability:read(row,"mergeable"), checks: check_words(n), failed: n.failed.len(), busy: n.busy, review: read(row, "reviewDecision"), conflict: read(row, "mergeable") == "CONFLICTING" })
+            head: read(row, "headRefOid"), base: read(row, "baseRefName"), baseOid:read(row,"baseRefOid"),headBranch:read(row,"headRefName"),headRepository:merge_head_repo(row),checkKeys:merge_check_keys(row),state:if read(row,"state").is_empty() { "OPEN" } else { read(row,"state") },updated:read(row,"updatedAt"),mergeability:read(row,"mergeable"), checks: check_words(n), failed: n.failed.len(), busy: n.busy, review: read(row, "reviewDecision"), conflict: read(row, "mergeable") == "CONFLICTING" })
     }
     move out
 }
@@ -248,7 +249,7 @@ fn workspace_work(mut db: bsqlite.Database,mut s: State,project: u64,url: str,he
 
 /// The place of an open pull request, as repository and row.
 priv fn find_open(s: State, url: str) -> Option<(u64, u64)> {
-    for n in 0..s.opens.len() { for m in 0..s.opens[n].rows.len() { if s.opens[n].rows[m].url == url { return .Some((n, m)) } } }
+    for n in 0..s.opens.len() { if s.view.pr_project>0 && s.opens[n].project!=s.view.pr_project { continue }; for m in 0..s.opens[n].rows.len() { if s.opens[n].rows[m].url == url { return .Some((n, m)) } } }
     .None
 }
 
@@ -257,7 +258,7 @@ fn ask_merge(mut s: State, url: str, way: str) {
     let (n, m) = find_open(s, url) ?? { s.view.merging = Merging {}; return }
     let x = s.opens[n]
     if x.ways.is_empty() || x.rows[m].state!="OPEN" || workspace_stale(s,x) { return }
-    if s.view.merging.url != url { s.view.merging = Merging { url: url.clone(), head: x.rows[m].head.clone(), base: x.rows[m].base.clone(), way: x.ways[0].clone() } }
+    if s.view.merging.url != url { s.view.merging = Merging { url: url.clone(), head: x.rows[m].head.clone(), base: x.rows[m].base.clone(), way: x.ways[0].clone(), baseOid:x.rows[m].baseOid.clone(), headBranch:x.rows[m].headBranch.clone(), headRepository:x.rows[m].headRepository.clone(),repo:x.repo.clone(),project:x.project,dir:x.dir.clone(),checkKeys:x.rows[m].checkKeys.clone(),requiredReview:merge_review_required(x.rows[m].review) } }
     if x.ways.contains(way) { s.view.merging.way = way.clone() }
 }
 
@@ -274,43 +275,21 @@ priv fn note_merge(mut db: bsqlite.Database, url: str, doing: str, trouble: str)
     }?
 }
 
-/// The person's yes. Another process does it, so that the window does not wait for GitHub.
-fn start_merge(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+/// The owner confirms the exact snapshot. A detached poller may retry only
+/// this persisted intent; callers cannot supply a new merge as an argument.
+fn start_merge(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let m = s.view.merging.clone()
     s.view.merging = Merging {}
-    let (n, k) = find_open(s, m.url) ?? { s.view.notice = "That pull request is no longer in the list."; return }
+    let (n,k) = find_open(s,m.url) ?? { s.view.notice = "That pull request is no longer in the list."; return }
     let o = s.opens[n].rows[k]
-    if o.doing == MERGING || o.doing == MERGED || o.state!="OPEN" || workspace_stale(s,s.opens[n]) { return }
-    if o.head != m.head || o.base != m.base { s.view.notice = "#${o.number} changed after you looked at it, so it was not merged."; return }
-    if !s.opens[n].ways.contains(m.way) { return }
-    note_merge(mut db, m.url, MERGING, "")?
-    if !own_process("--merge", std.json.encode(m)) { note_merge(mut db, m.url, "", "Could not start the merge.")? }
-}
-
-fn run_merge(raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    // An agent never merges by itself. It asks, and the person sees that question.
-    if from_agent() { return 2u8 }
-    let m = std.json.decode<Merging>(raw) ?? return 2u8
-    let home = base_dir()
-    if home.is_empty() { return 2u8 }
-    let wrong = merge_now(home, m)
-    let db = open_store(home) ?? return 2u8
-    defer bsqlite.Database.close(move db)
-    note_merge(mut db, m.url, if wrong.is_empty() { MERGED } else { "" }, wrong) ?? return 2u8
-    if wrong.is_empty() { 0u8 } else { 1u8 }
-}
-
-/// Merge exactly what the person saw. Returns what went wrong, or empty.
-priv fn merge_now(dir: str, m: Merging) -> str needs { std.sys.Process } {
-    let path = pull_path(m.url)
-    if path.is_empty() || !one_of(MERGES, m.way) || m.head.is_empty() { return "This pull request cannot be merged from here." }
-    // GitHub refuses another commit by itself, but not another base branch.
-    let now = gh(dir, ["pr", "view", m.url.clone(), "--json", "state,headRefOid,baseRefName"])
-    if now.status != DONE { return "Cannot read it: ${gh_reason(now.output)}" }
-    if read(now.output, "state") != "OPEN" { return "It is ${read(now.output, "state").lower()} already." }
-    if read(now.output, "headRefOid") != m.head || read(now.output, "baseRefName") != m.base { return "It changed after you looked at it, so it was not merged. Refresh the list first." }
-    let done = gh(dir, ["api", "-X", "PUT", "repos/$path/merge", "-f", "sha=${m.head}", "-f", "merge_method=${m.way}", "--jq", ".message"])
-    if done.status == DONE { "" } else { "GitHub did not merge it: ${gh_reason(done.output)}" }
+    if o.head != m.head || o.base != m.base || o.baseOid != m.baseOid { s.view.notice = "#${o.number} changed after you looked at it, so it was not merged."; return }
+    // A linked client's click is handled on a headless hub whose view clock
+    // may never have ticked. Use the authoritative hub time at approval.
+    s.now=unix_now()
+    if o.state!="OPEN" || workspace_stale(s,s.opens[n]) { s.view.notice="Refresh this pull request before approving its merge."; return }
+    let wrong = enqueue_merge(mut db,m,s.now.to_u64())?
+    s.view.notice = move wrong
+    if s.view.notice.is_empty() { let _ = own_process("--merge-queue","") }
 }
 
 fn opens_page(s: State, mut v: ui.View<Msg>) {
@@ -326,13 +305,14 @@ fn opens_page(s: State, mut v: ui.View<Msg>) {
     }
     let rows=workspace_rows(s)
     let bad=s.opens.any(|x| !x.problem.is_empty() && (s.view.pr_project==0 || x.project==s.view.pr_project))
-    if rows.is_empty() && !bad {
+    if rows.is_empty() && !bad && s.merges.is_empty() {
         nothing(mut v,"arrow.triangle.pull","No pull requests in this view","Choose a different project or status, or refresh GitHub.") { mut v =>
             button(mut v,"look","arrow.clockwise","Refresh",.Secondary,.Go(.Pulls))
         }
         return
     }
     v.scroll("opens",ui.Box {h:.Fill,w:.Fill,gap:18.0}) { mut v =>
+        merge_queue_panel(s,mut v)
         for x in s.opens {
             if s.view.pr_project>0 && s.view.pr_project!=x.project { continue }
             if workspace_stale(s,x) { banner(mut v,"bad${x.project}-${x.dir}","exclamationmark.triangle.fill",AMBER,"${x.repo}: ${if x.problem.is_empty() { "Cached reading is stale. Refresh before acting." } else { headline(x.problem,160) }}","",.Go(.Pulls)) }
@@ -355,6 +335,7 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
     let narrow=phone(mut v)
     let color = if o.doing == MERGED || (o.doing.is_empty() && stage(o) == 0) { GREEN } else if stage(o) == 1 { RED } else { MUTED }
     let asked = s.view.merging.url == o.url
+    let queued = if latest_merge(s,o.url) is .Some(q) { merge_active(q) || q.status==MERGED && q.approved.head==o.head } else { false }
     v.col("open-${o.url}", ui.Box { gap: 10.0, pad: ui.Insets.xy(11.0, 9.0) }) { mut v =>
         v.row("row", ui.Box { align: .Center, gap: 11.0 }) { mut v =>
             icon(mut v, "icon", "arrow.triangle.pull", 14.0, color)
@@ -372,9 +353,9 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
             let scoped=!workspace_stale(s,x)&&o.state=="OPEN"&&workspace_sha(o.head)&&workspace_sha(o.baseOid)&&s.projects.any(|p| p.id==x.project&&p.directory==x.dir)
             if scoped { button(mut v,"review","","Review",.Secondary,.PrWork(x.project,o.url.clone(),o.head.clone(),o.baseOid.clone(),false)) }
             if scoped && stage(o)==1 { button(mut v,"fix","","Fix in copy",.Secondary,.PrWork(x.project,o.url.clone(),o.head.clone(),o.baseOid.clone(),true)) }
-            if !narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&o.doing.is_empty()&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
+            if !narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
         }
-        if narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&o.doing.is_empty()&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge-narrow","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
+        if narrow && !workspace_stale(s,x)&&o.state=="OPEN"&&!queued&&!o.draft&&!o.conflict&&!x.ways.is_empty()&&!asked { button(mut v,"merge-narrow","","Merge",if stage(o)==0 { .Primary } else { .Secondary },.AskMerge(o.url.clone(),"")) }
         for n in 0..s.projects.len() { for t in s.pulls {
             if (s.view.pr_project==0 || s.view.pr_project==s.projects[n].id) && t.url==o.url && !t.follow && spot(s.projects[n],t.task) is .Some(k) && away(s.projects[n],k)==0 { row_button(mut v,"task$n-$k","Open ${tag(s.projects[n],k)} · ${project_name(s.projects[n])}","Open related task and its worktree",.Open(n,k)) }
         } }
@@ -383,12 +364,17 @@ priv fn open_row(s: State, x: OpenRepo, o: OpenPull, mut v: ui.View<Msg>) {
         let m = s.view.merging
         let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
         v.col("ask", ui.Box { gap: 10.0, style: well }) { mut v =>
-            para(mut v, "words", "Merge #${o.number} into ${m.base}, at commit ${m.head[0..if m.head.len() < 7 { m.head.len() } else { 7 }]}?${if stage(o) == 0 { "" } else { " It is not ready: ${open_words(o)}." }}", body(mut v))
-            v.row("act", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                if x.ways.len() > 1 { for way in x.ways { pill(mut v, match way { "merge" => "Merge commit", "squash" => "Squash", _ => "Rebase" }, m.way == way, .AskMerge(o.url.clone(), way.clone())) } }
+            para(mut v, "words", "Queue merge #${o.number} into ${m.base}, head ${short_label(m.head,12)}, base ${short_label(m.baseOid,12)}? Threadlane rechecks both commits before sending the approved head, after clean GitHub checks, required reviews and resolved threads. Approval expires after 6 hours; observed changes require fresh approval.${if stage(o) == 0 { "" } else { " It is not ready: ${open_words(o)}." }}", body(mut v))
+            if !m.checkKeys.is_empty() || m.requiredReview { para(mut v,"gates","Pinned: ${m.checkKeys.len()} existing check context(s)${if m.requiredReview {", approving review required"} else {""}}.",meta(mut v)) }
+            if x.ways.len()>1 {
+                v.row("ways",ui.Box {gap:6.0}) { mut v =>
+                    for way in x.ways { pill(mut v,match way { "merge"=>"Merge commit","squash"=>"Squash",_=>"Rebase" },m.way==way,.AskMerge(o.url.clone(),way.clone())) }
+                }
+            }
+            v.row("act",ui.Box {align:.Center,gap:8.0}) { mut v =>
                 push(mut v)
                 button(mut v, "no", "", "Cancel", .Quiet, .AskMerge("", ""))
-                button(mut v, "yes", "", "Merge now", .Primary, .Merge)
+                button(mut v, "yes", "", "Approve merge queue", .Primary, .Merge)
             }
         }
     }
