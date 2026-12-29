@@ -312,24 +312,51 @@ fn poll_pulls() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Pr
     if failed { 2u8 } else { 0u8 }
 }
 
-priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+priv fn pull_problem(mut db: bsqlite.Database,task: u64,url: str,problem: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _=run_sql(mut db,"UPDATE pulls SET words=? WHERE task=? AND url=?",[txt("Cannot read GitHub: ${headline(problem,160)} (last reading retained)"),num(task),txt(url)])?
+}
+
+priv fn refresh_pulls(mut db: bsqlite.Database, home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     find_pulls(mut db)?
-    let rows = db.query("SELECT task, url, state, follow FROM pulls WHERE state NOT IN ('MERGED', 'CLOSED') AND task NOT IN (SELECT id FROM tasks WHERE gone > 0 OR project IN (SELECT id FROM projects WHERE gone > 0)) ORDER BY task")?
+    let rows=db.query("SELECT task,url,state,follow FROM pulls WHERE state NOT IN ('MERGED','CLOSED') AND task NOT IN (SELECT id FROM tasks WHERE gone > 0 OR project IN (SELECT id FROM projects WHERE gone > 0)) ORDER BY task")?
+    let repos: Vec<str>=[]
     for i in 0..rows.len() {
-        let url = text_at(rows, i, 1)
-        let mine = num_at(rows, i, 3) == 0
-        let seen = if is_pull(url) { gh(home, ["pr", "view", url.clone(), "--json", "title,state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup,reviews,comments"]) } else { gh(home, ["issue", "view", url.clone(), "--json", "title,state,comments"]) }
-        // shortcut: the newest 100 comments on lines, read more pages if reviews get longer than that.
-        let notes = if is_pull(url) { gh(home, ["api", "repos/${pull_path(url)}/comments?per_page=100&sort=created&direction=desc"]) } else { Reply { status: DONE, output: "[]" } }
-        if seen.status != DONE || notes.status != DONE {
-            // Keep the last reading, and say why it is old.
-            let _ = run_sql(mut db, "UPDATE pulls SET words = ? WHERE task = ? AND url = ?", [txt("Cannot read GitHub: ${headline(if seen.status != DONE { seen.output } else { notes.output }, 160)}"), num(num_at(rows, i, 0)), txt(url)])?
-            continue
+        if github_url(text_at(rows,i,1)) is .Some((repo,n)) && !repos.contains(repo) { repos.push(repo.clone()) }
+    }
+    let cache: Vec<GithubCache>=[]
+    let now=unix_now()
+    for repo in repos {
+        let numbers: Vec<u64>=[]
+        for i in 0..rows.len() {
+            if github_url(text_at(rows,i,1)) is .Some((r,n)) && r==repo && !numbers.contains(n) { numbers.push(n) }
         }
-        let p = if mine { read_pull(seen.output, notes.output) } else { read_thread(seen.output, notes.output, url) }
-        p.task = num_at(rows, i, 0)
-        p.url = url.clone()
-        if mine { store_pull(mut db, p)? } else { store_thread(mut db, p, read(seen.output, "title"), text_at(rows, i, 2).is_empty())? }
+        cache.push(github_refresh(home,repo,numbers,true,now))
+    }
+    for i in 0..rows.len() {
+        let url=text_at(rows,i,1)
+        let task=num_at(rows,i,0)
+        let mine=num_at(rows,i,3)==0
+        let raw=""
+        let notes="[]"
+        if github_url(url) is .Some((repo,n)) {
+            let got: Option<GithubPull>=.None
+            for c in cache { if c.repo==repo { got=cached_pr(c,n); break } }
+            let .Some(p)=move got else { pull_problem(mut db,task,url,"No GitHub reading yet.")?; continue }
+            if !gh_fresh(p,now) || !github_detail_fresh(p) {
+                pull_problem(mut db,task,url,if !p.meta_problem.is_empty() { p.meta_problem } else if !p.detail_problem.is_empty() { p.detail_problem } else { "Waiting for a fresh complete reading." })?
+                continue
+            }
+            raw=std.json.encode(p)
+            notes=std.json.encode(p.inline)
+        } else {
+            let got=gh(home,["issue","view",url.clone(),"--json","title,state,comments"])
+            if got.status!=DONE { pull_problem(mut db,task,url,got.output)?; continue }
+            raw=got.output
+        }
+        let p=if mine { read_pull(raw,notes) } else { read_thread(raw,notes,url) }
+        p.task=task
+        p.url=url.clone()
+        if mine { store_pull(mut db,p)? } else { store_thread(mut db,p,read(raw,"title"),text_at(rows,i,2).is_empty())? }
     }
 }
 
