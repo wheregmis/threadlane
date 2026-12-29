@@ -4,9 +4,20 @@ Use a paired outbound WebSocket instead of an SSH connection between the hub and
 
 Install Node 20+ and this directory on both computers (`npm ci --omit=dev`), then set `THREADLANE_CLOUD_CLIENT` to the absolute path of `cli.mjs` for your hub (or install a local executable wrapper at `~/.local/bin/threadlane-relay` that runs this file using an absolute Node executable path, so the desktop app can find it without depending on your interactive shell PATH). Use the same current Threadlane build on both computers. The hub board upgrades to schema 31 and linked boards to protocol 23 so an old executable cannot mistake a relay machine for SSH; back up the board before downgrading. Worker ticket protocol remains 21. `THREADLANE_RELAY_HOME` and `THREADLANE_CLOUD_DIR` select disposable/local settings; keep them private. Currently one main local board per client configuration is supported, and the relay worker runs in the foreground (run under your own user service for continuous availability).
 
-## Pair and use
+## Pair by signing in
 
-1. Deploy the Worker in `../relay` to your own Cloudflare account. Set a random 32-byte hex bootstrap secret with Wrangler secrets. Use HTTPS for any non-loopback endpoint. Do not commit the secret. Until hosted signup/account provisioning is added, only a person with the deployment bootstrap secret can create spaces.
+This needs a relay with [sign-in set up](../relay/README.md#sign-in-by-email).
+
+1. On the hub, run `threadlane-relay login https://YOUR_RELAY`. It opens the relay's page, where you sign in and press Approve.
+2. On the worker, run `threadlane-relay join https://YOUR_RELAY OfficeLinux` and approve it the same way. The page can be open on any computer.
+3. On the hub, run `threadlane-relay devices`. Type the code that it shows into the worker. Go on only if the worker says that the codes match.
+4. On the hub, run `threadlane-relay accept OfficeLinux`, then `threadlane machines relay OfficeLinux`. On the worker, run `threadlane-relay worker OfficeLinux`. Attach projects as in step 4 below.
+
+Each device makes its own token and key pair. The relay passes on the public keys, and the code shows that it did not change them, so it still cannot read anything. `threadlane-relay revoke OfficeLinux` also removes a device that was not accepted yet. A sign-in in the browser ends by itself, and paired devices stay connected until you revoke them.
+
+## Pair by invitation
+
+1. Deploy the Worker in `../relay` to your own Cloudflare account. Set a random 32-byte hex bootstrap secret with Wrangler secrets. Use HTTPS for any non-loopback endpoint. Do not commit the secret. Without sign-in, only a person with the deployment bootstrap secret can create spaces.
 2. On the hub, run `threadlane-relay init https://YOUR_RELAY`, supplying the bootstrap secret via standard input (not argv). Then `threadlane-relay invite OfficeLinux`. Transfer the resulting `tl1.…` invitation privately to the worker. It is a **one-time, ten-minute secret**, including the endpoint encryption key: do not paste into public chat, issues, logs or shell history.
 3. On the worker, run `threadlane-relay claim` and provide the invitation via standard input. Then `threadlane-relay worker OfficeLinux`. It starts only a fixed local Threadlane worker process after mutual authentication; it never executes a shell command from the relay. Install/sign in to agent CLIs independently, as before.
 4. On the hub, `threadlane machines relay OfficeLinux` registers the pairing without attaching a project. To switch an existing SSH alias, finish/stop its active runs, forget only its local machine registration, then register the same paired identity and reattach the projects. This deliberately never silently replaces an existing SSH or shared-folder transport. In a local project run `threadlane machines relay-map OfficeLinux` to get its exact label and JSON mapping proof. On the worker, run `threadlane-relay map OfficeLinux /absolute/path/to/matching/checkout` and provide the proof (the last JSON line) via standard input. The worker validates repository origin or root commits and subdirectory before mapping. This is explicit, local mapping; no transfer/automatic clone of a private repo or guessed path. Attaching the label before the local checkout is mapped cannot start an agent there. Existing per-project machine defaults and role pins apply (`threadlane machines role MEMBER OfficeLinux`).
