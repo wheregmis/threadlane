@@ -53,6 +53,10 @@ xcrun --sdk "$sdk" swiftc -swift-version 5 -O -target "$triple" -parse-as-librar
     -framework ImageIO -framework UniformTypeIdentifiers -framework CoreVideo -framework IOSurface -framework Security \
     "$@" -o "$app/Threadlane"
 cp ../ios/Info.plist "$app/Info.plist"
+# The icon of the Mac app, with its corners filled, since iOS rounds them itself.
+xcrun actool ../ios/Assets.xcassets --compile "$app" --platform "$sdk" --minimum-deployment-target 18.0 \
+    --target-device iphone --app-icon AppIcon --output-partial-info-plist "$work/icon.plist" >"$work/actool" || { cat "$work/actool" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Merge $work/icon.plist" "$app/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Info.plist"
 if [ -n "$bundle" ]; then
