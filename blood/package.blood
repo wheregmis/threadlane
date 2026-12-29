@@ -1,10 +1,16 @@
 Package {
     name: "threadlane"
+<<<<<<< HEAD
     version: "0.2.1"
+=======
+    version: "0.2.2"
+>>>>>>> origin/main
     entry: "threadlane.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "md", source: .Blood }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
@@ -14,5 +20,5 @@ Package {
         linux: Link { c_sources: ["confine.c", "notify_linux.c"] }
         macos: Link { c_sources: ["notify.m", "window.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Foundation", "UserNotifications"] }
     }
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
 }

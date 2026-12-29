@@ -204,6 +204,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let full = false
     let paused = ""
     let guest = ""
+    let missing = ""
     // Prefer a machine that has the changes this task builds on.
     let order: Vec<str> = []
     if r.task < s.projects[i].tasks.len() {
@@ -215,6 +216,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     for node in order {
         if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
         if !offers(s, node, agent) { continue }
+        if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
         let refused = guest_refuses(s, node, s.projects[i], r, only)
         if !refused.is_empty() { guest = move refused; continue }
         // Sending a branch to GitHub is something the person asked for, so it goes on.
@@ -225,7 +227,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         full = true
     }
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "$paused is paused" } } else if full { "$place is busy" } else if !guest.is_empty() { guest } else { "${r.agent} is not available on $place" } }
+    Choice { reason: if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "$paused is paused" } } else if full { "$place is busy" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -305,7 +307,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
+            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -319,10 +321,24 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
     }
 }
 
+// Match terminal failures across sessions by category. Exit codes, prompts and
+// diagnostic text can vary even for the same unknown, unsafe-to-retry error.
+fn lead_failure(reply: Reply) -> str {
+    if reply.status.starts_with("Failed") {
+        if reply.limit { return "usage limit" }
+        if reply.wait > 0 { return "temporary service error" }
+        return "unknown"
+    }
+    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", DEED_FAILED] {
+        if reply.status == kind { return kind.clone() }
+    }
+    ""
+}
+
 fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
-        [txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
+    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
+        [txt(lead_failure(reply)), txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
 }
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.
@@ -499,6 +515,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
+    let listed = 0i64
     let fired = 0i64
     let measured = 0i64
     let awake = 0i64
@@ -557,6 +574,14 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             polled = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--pulls"]))
         }
+<<<<<<< HEAD
+=======
+        // A pull request that an agent opened by itself is only in GitHub's list.
+        if unix_now() - listed >= PULL_WAIT && worked_since(s, listed) {
+            listed = unix_now()
+            let _ = detached(std.sys.argv_command([exe.clone(), "--opens"]))
+        }
+>>>>>>> origin/main
         if option_of(s, LEAD_MADE).is_empty() && unix_now() - led >= 5 {
             led = unix_now()
             make_lead(mut db, s, installed_agents(), stored_clis(home)) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }

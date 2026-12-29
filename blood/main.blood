@@ -47,6 +47,8 @@ pub fn main() -> u8 {
             return if found.problem.is_empty() { 0u8 } else { 1u8 }
         }
         if args.len() == 2 && args[0] == "--update-machine" { let _ = update_machine(args[1]); return 0u8 }
+        if args.len() == 2 && args[0] == "--add-machine" { return run_join(args[1]) }
+        if args.len() == 1 && args[0] == "--station" { say(station_card()); return 0u8 }
         if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
         if args.len() == 2 && args[0] == "--board" { return serve_board(args[1]) }
         if args.len() == 3 && args[0] == "--mirror" { let _ = mirror(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, false); return 0u8 }
@@ -87,6 +89,10 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         member_dialog(s, mut v)
         routine_dialog(s, mut v)
         new_project(s, mut v)
+<<<<<<< HEAD
+=======
+        join_dialog(s, mut v)
+>>>>>>> origin/main
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)
@@ -107,6 +113,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     .History => history(s, mut v)
                     .Machines => machines(s, mut v)
                     .Routines => routines(s, mut v)
+                    .Workflows => workflows_page(s, mut v)
                     .Team => team_page(s, mut v)
                     .Approvals => approvals_page(s, mut v)
                     .Notes => notes_page(s, mut v)
@@ -279,6 +286,10 @@ fn header(s: State, mut v: ui.View<Msg>) {
                 v.text("detail", detail, quiet)
             }
             if s.view.page == .Pulls && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
+<<<<<<< HEAD
+=======
+            if s.view.page == .Machines && !s.view.creating { button(mut v, "add", "plus", "Add machine", .Accent, .AddMachine("")) }
+>>>>>>> origin/main
             if s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
         }
         if s.view.page == .Settings && !s.view.creating { v.col("tabs", ui.Box {}) { mut v =>
@@ -298,7 +309,11 @@ fn header(s: State, mut v: ui.View<Msg>) {
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>
+<<<<<<< HEAD
         v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
+=======
+        v.row("row", ui.Box { gap: if narrow(mut v) { 10.0 } else { 20.0 }, align: .End }) { mut v =>
+>>>>>>> origin/main
             for page in PROJECT_PAGES { tab(mut v, page_words(page).0, s.view.page == page, .Go(page)) }
         }
         rule(mut v, "rule")

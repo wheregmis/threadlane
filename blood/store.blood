@@ -2,7 +2,11 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
+<<<<<<< HEAD
 const SCHEMA_VERSION: u64 = 29
+=======
+const SCHEMA_VERSION: u64 = 30
+>>>>>>> origin/main
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -59,6 +63,35 @@ const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEF
 // Whether a project's lead has heard of how a run went, see wakes.blood.
 // What ended before that is old news.
 const SCHEMA_29: [str; 2] = ["ALTER TABLE runs ADD COLUMN told INTEGER NOT NULL DEFAULT 0", "UPDATE runs SET told = 1 WHERE live = 0"]
+<<<<<<< HEAD
+=======
+// A terminal transition and its Home flag commit together, including when two hubs
+// collect the same result. Only one live run is admitted per task.
+const SCHEMA_30: [str; 5] = [
+    "ALTER TABLE tasks ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tasks ADD COLUMN failure_kind TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE tasks ADD COLUMN first_failure INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE runs ADD COLUMN failure TEXT NOT NULL DEFAULT ''",
+    "CREATE TRIGGER lead_result AFTER UPDATE OF live ON runs
+     WHEN OLD.live = 1 AND NEW.live = 0 AND NEW.publish = 0
+       AND EXISTS(SELECT 1 FROM tasks WHERE id = NEW.task AND chat IN ($CHAT, $GOAL))
+     BEGIN
+       UPDATE tasks SET
+         failure_count = CASE WHEN NEW.failure = '' THEN 0
+           WHEN failure_kind = NEW.failure AND failure_count < 3 THEN failure_count + 1 ELSE 1 END,
+         first_failure = CASE WHEN failure_kind = NEW.failure AND failure_count BETWEEN 1 AND 2
+           THEN first_failure ELSE strftime('%s','now') END,
+         failure_kind = NEW.failure
+       WHERE id = NEW.task;
+       INSERT INTO flags(project, task, who, text, at)
+         SELECT project, id, 'Threadlane',
+           'Lead paused after 3 consecutive failures. Category: ' || failure_kind ||
+           '. First: ' || datetime(first_failure,'unixepoch') || ' UTC. Last: ' ||
+           datetime('now') || ' UTC. To resume, start this goal manually, send a message or run the routine now.',
+           strftime('%s','now')
+         FROM tasks WHERE id = NEW.task AND failure_count = 3;
+     END"]
+>>>>>>> origin/main
 // The practice judge's guesses, one for each question an agent asked.
 const SCHEMA_27: str = "CREATE TABLE guesses(run INTEGER PRIMARY KEY, choice TEXT NOT NULL, own TEXT NOT NULL, why TEXT NOT NULL, options TEXT NOT NULL)"
 const SCHEMA_26: str = "CREATE TABLE flags(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, task INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0)"
@@ -145,6 +178,10 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             if !delegated { let _ = tx.exec("ALTER TABLE runs ADD COLUMN delegated TEXT NOT NULL DEFAULT ''")? }
         }
         if found < 29 { for sql in SCHEMA_29 { let _ = tx.exec(sql)? } }
+<<<<<<< HEAD
+=======
+        if found < 30 { for sql in SCHEMA_30 { let _ = tx.exec(sql)? } }
+>>>>>>> origin/main
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -214,6 +251,7 @@ fn set_after(mut db: bsqlite.Database, task: u64, after: Vec<u64>) needs { std.s
     let _ = run_sql(mut db, "UPDATE tasks SET after = ? WHERE id = ?", [txt(std.json.encode(after)), num(task)])?
 }
 
+<<<<<<< HEAD
 /// Add a run for the hub to start. Returns 0 when the task already has one in progress. With `next` it starts after that
 /// one, and a task has one such run at most.
 fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, next: bool = false) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -221,6 +259,19 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, next: bool = false) -> u
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
     let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?)",
         [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), txt(r.delegated), num(task), num(if next { 1 } else { 0 })])?
+=======
+// How a run joins its task. Next starts after the one in progress, and a task has one such run at most. A routine's own
+// time is Scheduled: like an automatic run, it is not added while repeated failures pause its lead.
+@derive(Copy) enum Turn { Now, Next, Scheduled }
+
+/// Add a run for the hub to start. Returns 0 when the task already has one in progress, or when its lead is paused.
+fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next = turn is .Next
+    // The person's own default. A session goes on with the model it has.
+    let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
+        [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto { 1 } else { 0 }), num(r.due), txt(r.delegated), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
+>>>>>>> origin/main
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
     store_pictures(mut db, id, r.images)?
@@ -235,7 +286,11 @@ fn line_up(mut db: bsqlite.Database, task: u64, r: Run) needs { std.sys.Fs } fai
     next.due = 0
     next.waiting = LINED_UP
     db.transaction_immediate { mut tx =>
+<<<<<<< HEAD
         if enqueue(mut tx, task, next, true)? > 0 { return }
+=======
+        if enqueue(mut tx, task, next, .Next)? > 0 { return }
+>>>>>>> origin/main
         let id = num_at(read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?, 0, 0)
         // Approved only if all of it is.
         let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
@@ -428,8 +483,9 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     if load_rules(mut db, mut s)? { changed = true }
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
-    if load_pulls(mut db, mut s)? { changed = true }
+    // The list of open pull requests says which projects are on GitHub.
     if load_opens(mut db, mut s)? { changed = true }
+    if load_pulls(mut db, mut s)? { changed = true }
     if load_flags(mut db, mut s)? { changed = true }
     if load_guesses(mut db, mut s)? { changed = true }
     if load_choices(mut db, mut s)? { changed = true }

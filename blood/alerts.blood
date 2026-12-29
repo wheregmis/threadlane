@@ -37,7 +37,7 @@ const REMIND: i64 = 600
 fn waiting(s: State) -> u64 {
     let count = 0u64
     for job in s.live { if !job.request.is_empty() { count += 1 } }
-    for p in s.pulls { if !p.news.is_empty() { count += 1 } }
+    for p in s.pulls { if needs_look(p) { count += 1 } }
     count
 }
 
@@ -61,7 +61,7 @@ priv fn ask_alert(p: Project, r: Run, job: Live) -> Alert {
     let question = job.question.trim()
     let first = std.text.lines(question).get(0) ?? ""
     let choices = choices(r)
-    let print = std.hash.wyhash(std.bytes.of_str(job.question).view_of(), 0)
+    let print = identity_hash(job.question)
     let a = Alert { id: "run-${r.id}-$print-${job.request}", title: "${project_name(p)} ${called(p, r.task)}: ${run_name(r)} asks", body: "" }
     let rest = if first.len() < question.len() { question[first.len() + 1..question.len()].clone() } else { "" }
     if height(first) == 1 {

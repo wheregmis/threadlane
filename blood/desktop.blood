@@ -58,11 +58,9 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
 }
 
-fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let i = s.project
-    if j >= s.projects[i].runs.len() { return }
+fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let r = s.projects[i].runs[j].clone()
-    if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
+    if r.tree.is_empty() || r.changes.is_empty() { return }
     let rule = title_prefixes(s, s.projects[i].id)
     if !title_fits(rule, subject(s.projects[i].tasks[r.task].text)) {
         s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
@@ -162,6 +160,12 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
     tell_time(mut db)
     let i = s.project
     match msg {
+<<<<<<< HEAD
+=======
+        .WorkflowCreate => create_visual_workflow(mut db, mut s)?
+        .WorkflowStart(id) => run_visual_workflow(mut db, mut s, id, false)?
+        .WorkflowReview(id) => run_visual_workflow(mut db, mut s, id, true)?
+>>>>>>> origin/main
         .SyncModels => {
             let a = s.view.agent
             if !s.view.model_requests[a].is_empty() { return }
@@ -185,7 +189,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             // Back into the box it came from, above what was written since.
             if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.view.follow = joined(r.prompt, s.view.follow) }
         }
-        .Publish(id) => publish_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .Publish(id) => { for n in 0..s.projects.len() { if run_in(s.projects[n], id) is .Some(j) { publish_run(mut db, mut s, n, j)?; break } } }
         .Stop(id) => { let _ = stop_run(mut db, id)? }
         .StopAll(id) => stop_all(mut db, s, id)?
         .Plan => {
@@ -227,6 +231,8 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             set_option(mut db, name, value)?
             if name.starts_with(SAVED) { s.view.saved_text = "" }
         }
+        .AddMachine(_) => { s.view.join_hosts = known_hosts(s); if still_joining(stored_joining(s.home), unix_now()) { s.view.join = stored_joining(s.home) } }
+        .Join(trust) => begin_join(mut s, trust)
         .UpdateMachine(node) => { if own_process("--update-machine", node) { s.view.notice = "" } }
         .UpdateCli(a) => {
             if in_use(s, a) { s.view.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
@@ -291,7 +297,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
         .FixPull(task) => fix_pull(mut db, mut s, task)?
-        .SkipNews(url) => { for p in s.pulls { if p.url == url { settle_news(mut db, p)? } } }
+        .SkipNews(url) => { for p in s.pulls { if pull_key(p) == url { settle_news(mut db, p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }
             if !s.view.note_name.trim().is_empty() { s.view.notice = save_page(mut db, project, 0, NotePage { name: s.view.note_name.clone(), text: s.view.note.clone() })? }
@@ -861,7 +867,11 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
+<<<<<<< HEAD
             let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+=======
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+>>>>>>> origin/main
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }
@@ -897,6 +907,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                     } else { update_machines(mut state) }
                 }
                 state.view.copies = stored_copies(state.home)
+                read_joining(mut state)
                 if state.view.page == .Settings { show_clis(mut state) }
                 if state.upgrading {
                     let found = stored_update(state.home)

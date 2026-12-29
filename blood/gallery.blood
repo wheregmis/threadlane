@@ -377,7 +377,7 @@ test "gallery renders every screen to THREADLANE_GALLERY" {
         shot(mut spent, dir, "usage", 1240.0, 760.0)
         shot(mut spent, dir, "usage-small", 860.0, 560.0)
         let news = [News { key: "a", text: "Failed checks:\n- test (ubuntu) https://github.com/you/web/actions/runs/81/job/2" }, News { key: "b", text: "ana commented on src/audit/export.ts:\n> Please escape quotes too." }]
-        g.pulls = [Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }, Pull { task: 1, url: "https://github.com/other/lib/issues/3", state: "OPEN", words: "Open", follow: true }]
+        g.pulls = [Pull { task: 5, behind: 1 }, Pull { task: 1, url: "https://github.com/you/web/pull/7", state: "OPEN", words: "Draft, 1 of 6 checks failed", news: [news[0].clone(), news[1].clone()] }, Pull { task: 1, url: "https://github.com/other/lib/issues/3", state: "OPEN", words: "Open", follow: true }]
         navigate(mut g, .Inbox)
         shot(mut g, dir, "pull-inbox", 1240.0, 760.0)
         on(mut g, .Task(0), mut cmds)
@@ -607,3 +607,29 @@ test "gallery renders Settings and Approvals to THREADLANE_GALLERY" {
         shot(mut s, dir, "ok-limited", 860.0, 560.0)
     }
 }
+<<<<<<< HEAD
+=======
+
+test "gallery renders visual workflow editor and run timeline" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = sample()
+        s.projects[0].id = 1
+        navigate(mut s, .Workflows)
+        shot(mut s, dir, "workflows-empty", 1240.0, 760.0)
+        open_workflow_editor(mut s, 0)
+        edit_workflow_field(mut s, "goal", 0, "Add an audit log CSV export with tests.")
+        shot(mut s, dir, "workflows-editor", 1240.0, 760.0)
+        shot(mut s, dir, "workflows-editor-small", 860.0, 560.0)
+        let t = software_workflow()
+        s.view.workflow_draft = .None
+        s.projects[0].tasks.push(Task { id: 8, text: workflow_text(t, "Add an audit log CSV export with tests.", 0) })
+        s.projects[0].tasks.push(Task { id: 9, text: workflow_text(t, "Add an audit log CSV export with tests.", 1), after: [8] })
+        s.projects[0].runs.push(Run { id: 98, task: 7, agent: "Codex", node: "Local", tree: "build", status: DONE })
+        let w = WorkflowInstance { template: t, goal: "Add an audit log CSV export with tests.", project: 1, tasks: [8, 9] }
+        s.options.push(Choose { name: workflow_key(8), value: std.json.encode(w) })
+        shot(mut s, dir, "workflows-running", 1240.0, 760.0)
+        shot(mut s, dir, "workflows-running-small", 860.0, 560.0)
+    }
+}
+>>>>>>> origin/main

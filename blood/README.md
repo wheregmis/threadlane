@@ -1,6 +1,6 @@
 # Threadlane in Blood
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.25. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
+Install [Blood](https://github.com/anomalyco/blood) 0.0.26. From this folder on Apple Silicon with Xcode Command Line Tools installed, run
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -538,6 +538,64 @@ tasks it waits for.
   approval.
 - Each task's changes stay on its own branch. Nothing is merged for you.
 
+Three consecutive runs of the same goal or lead chat that fail in the same
+category pause automatic starts. A generic error with no safe retry counts as
+unknown even when the exit code or message changes. Retries within a run
+count only once, when the run ends. Success clears the streak. Home shows
+one flag with the category, count and first and last failure times. Start
+the goal again, message the lead or use **Run now** on its routine to resume.
+
+## Reusable software workflows
+
+A workflow is a versioned template for a goal, a series of named agent stages
+and a separate reviewer. In the project's **Workflows** tab choose
+**New workflow**. Edit the goal, name, stage titles and instructions, choose
+agents or team roles, and add, remove or reorder stages. A vertical timeline
+shows the tasks, independent review and your final decision. **Reuse template**
+copies an existing workflow's pinned definition without changing it; enter a
+new goal. Create makes ordinary dependent tasks but starts no agents.
+Use **Start next stage** and **Request review** after checking the actual
+results, or use the terminal with the same workflow records.
+
+```sh
+threadlane workflow template > workflow.json
+threadlane workflow preview workflow.json "Add CSV export"
+threadlane workflow create workflow.json "Add CSV export"
+threadlane workflow status W-1
+threadlane workflow start W-1
+# Inspect the build result before the next start. Use the existing task UI or CLI.
+threadlane workflow start W-1
+# Inspect actual test output and ask a fresh agent to review the inherited work.
+threadlane workflow review W-1
+threadlane workflow status W-1
+```
+
+Replace W-1 with the identifier printed by create. Use `software` instead
+of a JSON filename to use the built-in template. The file has a version (1),
+a name, up to 12 ordered stages (title, instruction and agent), and a reviewer.
+The goal and template are copied into the board at creation, so a later edit
+does not change an existing workflow. Invalid templates are rejected before
+creating tasks. Use a registered project and a regular UTF-8 template file
+of at most 16 KiB.
+
+Each stage depends on the preceding task and `start` only queues the next
+unfinished stage, using the stage's named agent or team role, on Local.
+Normal project approvals and worker restrictions still apply. The separate
+review uses the existing review action on the last stage's worktree (including
+the inherited changes). An edited or archived stage, a project pinned to
+another computer, or a rerun of a predecessor that invalidates an existing
+downstream worktree stops progression. Create a new workflow in that case.
+
+This is a **human-stepped foundation**, not a CI or merge gate. A completed
+agent run does not prove tests passed or that a review is clean; inspect the
+evidence before advancing. Fixes, re-review, PR creation, CI and merge remain
+the existing explicit Threadlane actions and GitHub changes still ask.
+Nothing launches when previewing or creating; no workflow automatically
+advances, pushes, merges, or deploys. The workflow is local to this board;
+the desktop shows its tasks, stage timeline and dependency graph. Linked
+boards are read-only on the Workflows page; open the board on its own computer
+to edit or advance its workflows. There is not yet an automatic workflow runner.
+
 ## Routines
 
 A routine gives a lead the same goal on a schedule. In the project's **Routines** tab,
@@ -576,9 +634,13 @@ to do, which days and what time, and who does it, and shows when it runs next. O
 
 A task run works in `~/.threadlane-worktrees/<task>` on its own branch,
 `threadlane-blood/<task>`, on the machine that runs it. The branch starts at the
-checkout's current commit, so uncommitted changes in the checkout are not
-included. Later runs and resumed sessions of the task reuse it. When the run
-ends, the worker commits what is left and the task shows the diff.
+newest main branch on `origin`, whatever the checkout has at that moment. If the checkout is on the
+main branch and has commits that are not pushed, or there is no `origin`, it starts at the checkout's current
+commit. Uncommitted changes are never included. To start somewhere else, set **Tasks start from** under
+the new task on the **Tasks** tab, or run `threadlane base develop`, `threadlane base current` for the checkout's
+commit, or `threadlane base latest` for the usual start. Later runs and resumed sessions of the task reuse it. When the run
+ends, the worker commits what is left and the task shows the diff. If an agent takes in a newer main branch,
+the diff still has only the task's own changes.
 
 **Open draft pull request** asks in the Inbox, then pushes the branch to `origin`
 and opens a draft with `gh`, or updates the pull request the branch already
@@ -632,8 +694,12 @@ the Inbox, once each:
   bots, are left out, because their words would reach your agent.
 
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
-result, then choose **Open draft pull request** again to push it. **Dismiss** sets the news
-aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
+result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
+the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.
+Finished work that never had a pull request waits in Home and the Inbox, too, with **Open draft pull request**.
+Nothing is pushed before you approve it, also in Auto. Work that a later task goes on with is that task's to push. A pull
+request that someone else opened for a task's branch, such as another task, is tied to it within a few minutes.
+**Dismiss** sets the news aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
 
 To hear about any other pull request or issue on github.com, paste its link as a new task and
 choose **Follow it**, or run `threadlane follow LINK`. You get what is new after that, and
@@ -651,6 +717,26 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 `threadlane review LINK`, and `threadlane fix T-2` to send the review back.
 
 ## Run over SSH
+
+Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
+`you@192.168.1.50`, and choose the project. Threadlane then signs in there and
+
+1. shows the computer's key if SSH has not met it before, and asks whether to trust it,
+2. installs its own version there, with `install.sh`,
+3. gets the project into `~/threadlane` there. It clones it from its origin. If that computer may not read it, the
+   commits of your current branch are copied over SSH,
+4. writes the settings file and says what is left for you, such as signing in to Codex.
+
+In a terminal, in the project's folder: `threadlane machines add build-1`.
+
+It needs an SSH sign-in without a password, so run `ssh-copy-id build-1` once if you have none. The other computer is
+a Mac with Apple silicon or Linux, with Git and curl. An address goes into `~/.ssh/config` under the name you give it.
+
+A machine can have several projects, each in its own folder. Select the machine and choose **Set up … here** for the
+next one. Tasks of a project that was not set up there wait or run somewhere else. After `threadlane machines forget
+build-1`, the program and folders there stay until you delete them.
+
+The rest of this part is about how it works, and about setting up a worker by hand.
 
 The desktop runs one OpenSSH connection per alias. Blood transports prompts,
 approval questions, decisions, results and session IDs over that channel.
@@ -679,6 +765,9 @@ checkout path. For example
 ```json
 {"node":"build-1","workspace":"/Users/runner/src/my-app"}
 ```
+
+That folder then gets the work of every project. A worker that **Add machine** set up also has a `projects` list with a
+folder for each.
 
 Choose an alias that starts with a letter or digit and uses letters, digits,
 hyphens and underscores. Reserve `Local` for the desktop. Use one alias per

@@ -255,7 +255,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Team") && tap(mut h, mut db, mut scene, mut sh, "Remove") && h.s.team.len() == STARTERS.len() - 1
     // Choose where tasks start, then change a task, archive it, bring it back and delete it.
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "New task")
-    assert write(mut h, mut db, mut scene, mut sh, "The folder's current commit, or a branch such as origin/main", "origin/main") && tap(mut h, mut db, mut scene, mut sh, "Set branch")
+    assert write(mut h, mut db, mut scene, mut sh, "The latest main branch, or type a branch or current", "origin/main") && tap(mut h, mut db, mut scene, mut sh, "Set branch")
     assert h.s.projects[0].base == "origin/main" && h.s.view.base_text.is_empty()
     assert write(mut h, mut db, mut scene, mut sh, "What should the agent do?", "Tidy up") && tap(mut h, mut db, mut scene, mut sh, "Create task")
     let k = h.s.projects[0].tasks.len() - 1
@@ -279,7 +279,24 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Pull requests") && h.s.view.page == .Pulls
     assert tap(mut h, mut db, mut scene, mut sh, "Usage") && h.s.view.page == .Usage
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
+<<<<<<< HEAD
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
+=======
+    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
+    // Adding a computer: a wrong name says so, and a right one starts.
+    assert tap(mut h, mut db, mut scene, mut sh, "Add machine") && h.s.view.join_open && tap(mut h, mut db, mut scene, mut sh, "Set up") && h.s.view.notice == "Type a computer first."
+    assert write(mut h, mut db, mut scene, mut sh, "A name from your SSH settings, or you@address", "me@10.0.0.7") && write(mut h, mut db, mut scene, mut sh, "machine-7", "pop") && tap(mut h, mut db, mut scene, mut sh, "Project")
+    look(h, mut scene, mut sh)
+    send(mut h, mut scene, .Key { key: .Escape })
+    handle(mut h, mut db)
+    assert h.s.view.join_open && h.s.view.menu.kind == 0 && tap(mut h, mut db, mut scene, mut sh, "Set up")
+    // No process starts in a test, so the window says so, and what it would do is in the file.
+    let asked = stored_joining(h.s.home)
+    assert h.s.view.notice.starts_with("Could not start") && asked.host == "pop" && asked.address == "me@10.0.0.7" && asked.project == h.s.projects[0].id
+    h.s.view.join = move asked
+    assert tap(mut h, mut db, mut scene, mut sh, "Close") && !h.s.view.join_open
+    assert tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
+>>>>>>> origin/main
     for name in SETTINGS_TABS { assert tap(mut h, mut db, mut scene, mut sh, name) }
     // The dialog leaves the page behind it as it is.
     assert tap(mut h, mut db, mut scene, mut sh, "New project") && h.s.view.page == .Settings && write(mut h, mut db, mut scene, mut sh, "Project name", "Shop")
@@ -546,3 +563,46 @@ test "project approval switches persist independently and the space maximum limi
         assert tap(mut h, mut db, mut scene, mut sh, "Change maximum") && h.s.view.page == .Settings && h.s.view.settings_tab == 1
     }
 }
+<<<<<<< HEAD
+=======
+
+test "visual workflow page creates staged work by clicking and preserves Ask mode" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let h = Hand { s, high: 1100.0 }
+        let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
+        assert tap(mut h, mut db, mut scene, mut sh, "Workflows")
+        assert tap(mut h, mut db, mut scene, mut sh, "New workflow")
+        assert write(mut h, mut db, mut scene, mut sh, "Workflow goal", "Export the data")
+        assert tap(mut h, mut db, mut scene, mut sh, "Create workflow")
+        assert h.s.projects[0].tasks.len() == 2 && h.s.projects[0].runs.is_empty()
+        // A linked board shows the workflow's tasks but never offers local-only controls.
+        h.s.space = "Remote"
+        h.s.spaces = [Space { name: "Remote", host: "test-peer" }]
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "Open Build", h.high).is_some()
+        assert find_label(scene, "New workflow", h.high).is_none()
+        assert find_label(scene, "Reuse template", h.high).is_none()
+        assert find_label(scene, "Start next stage", h.high).is_none()
+        for msg in [Msg.WorkflowCreate, Msg.WorkflowStart(h.s.projects[0].tasks[0].id), Msg.WorkflowReview(h.s.projects[0].tasks[0].id)] {
+            act_far(mut db, mut h.s, Far { host: "test-peer" }, msg)?
+            assert h.s.view.notice.contains("local-only") && h.s.projects[0].runs.is_empty() && h.s.projects[0].tasks.len() == 2
+        }
+        h.s.spaces = []
+        h.s.space = ""
+        h.s.view.notice = ""
+        assert tap(mut h, mut db, mut scene, mut sh, "Start next stage")
+        assert h.s.projects[0].runs.len() == 1 && !h.s.projects[0].runs[0].approved
+        assert tap(mut h, mut db, mut scene, mut sh, "Reuse template") && h.s.view.workflow_draft.is_some()
+        assert tap(mut h, mut db, mut scene, mut sh, "Cancel") && h.s.view.workflow_draft.is_none()
+    }
+}
+>>>>>>> origin/main

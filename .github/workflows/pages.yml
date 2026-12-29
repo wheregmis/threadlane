@@ -1,8 +1,11 @@
 name: Website
 
 on:
+  pull_request:
+    paths: ["website/**", "blood/icon.png", ".github/workflows/pages.yml"]
   push:
     branches: [main]
+    paths: ["website/**", "blood/icon.png", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -15,37 +18,21 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      RUSTUP_TOOLCHAIN: nightly-2026-06-18
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install the preview toolchain
-        run: rustup toolchain install nightly-2026-06-18 --profile minimal --component rust-src --target wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: old
-          key: website-wasm
-      - name: Install Trunk
-        uses: taiki-e/install-action@v2
-        with:
-          tool: trunk@0.21.14
-      - name: Configure Pages
-        id: pages
-        if: github.event_name != 'pull_request'
-        uses: actions/configure-pages@v6
-      - name: Verify public build
-        run: python3 -m unittest discover -s old/website -p 'test_*.py'
-      - name: Build website and demo
-        env:
-          PAGES_BASE_PATH: ${{ github.event_name == 'pull_request' && '/threadlane' || steps.pages.outputs.base_path }}
-        run: python3 old/website/build.py --public-url "${PAGES_BASE_PATH}/"
+      - name: Build static site
+        run: |
+          mkdir "$RUNNER_TEMP/site"
+          cp website/index.html website/style.css blood/icon.png "$RUNNER_TEMP/site/"
+          python3 website/test_site.py "$RUNNER_TEMP/site"
       - uses: actions/upload-pages-artifact@v5
+        if: github.event_name != 'pull_request'
         with:
-          path: old/website/dist
+          path: ${{ runner.temp }}/site
 
   deploy:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:

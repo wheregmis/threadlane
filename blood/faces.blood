@@ -15,7 +15,7 @@ const EYES: [str; 5] = ["e 5.6 8.3 1.05|e 10.4 8.3 1.05", "k 5.6 7.4 5.6 9.2|k 1
 const MOUTHS: [str; 4] = ["c 8 10.6 2 25 155", "k 6.6 12 9.4 12", "e 8 12 1.1", "k 6.4 11.6 8 12.6 9.6 11.6"]
 
 priv fn looks(name: str) -> (str, u32) {
-    let n = std.hash.wyhash(std.bytes.of_str(name.trim().lower()).view_of(), 2791)
+    let n = identity_hash(name.trim().lower(), 2791)
     ("d 8 9 6.6|${TOPS[n % 6]}|${EYES[n / 6 % 5]}|${MOUTHS[n / 30 % 4]}", SKINS[n / 120 % 8])
 }
 

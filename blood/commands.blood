@@ -427,8 +427,8 @@ priv fn base_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
         let wrong = set_base(mut db, p.id, args[1])?
         if !wrong.is_empty() { return problem(wrong) }
     }
-    let now = if n == 2 { if args[1] == "current" { "" } else { args[1].clone() } } else { p.base.clone() }
-    say("Tasks in ${p.directory} start from ${if now.is_empty() { "the folder's current commit" } else { now }}.")
+    let now = if n == 2 { if args[1] == "latest" { "" } else { args[1].clone() } } else { p.base.clone() }
+    say("Tasks in ${p.directory} start from ${if now.is_empty() { "the latest main branch on GitHub, or the folder's current commit without one" } else if now == "current" { "the folder's current commit" } else { now }}.")
     0u8
 }
 
@@ -525,6 +525,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
+        if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
         if x.news.is_empty() { continue }
         count += 1
         say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
@@ -729,7 +730,23 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
             if s.projects[job.project].runs[job.index].node == args[2] { return problem("${args[2]} still has a run in progress.") }
         }
         if run_sql(mut db, "DELETE FROM machines WHERE node = ?", [txt(args[2])])? == 0 { return problem("There is no machine ${args[2]}.") }
+        drop_places(mut db, args[2])?
         say("Removed ${args[2]}.")
+        return 0u8
+    }
+    if n >= 3 && args[1] == "add" {
+        let trust = flag(mut args, "--trust")
+        if args.len() < 3 || args.len() > 4 { return problem(usage) }
+        if !enter(mut s, cwd) { return no_folder(cwd) }
+        let (j, wrong) = typed_machine(args[2], if args.len() == 4 { args[3].clone() } else { "" }, s.projects[s.project].id)
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Setting up ${j.host} for ${project_name(s.projects[s.project])}. This can take a few minutes…")
+        let end = join_machine(mut db, s.home, j, trust)?
+        if !end.key.is_empty() { return problem("This computer has not connected to ${end.host} before. It shows the key ${end.key}. If that is your computer, run the same command with --trust ${end.key}") }
+        if !end.problem.is_empty() { return problem("${JOIN_STEPS[end.step]}: ${end.problem}") }
+        let _ = ensure_hub(s.home)
+        say("${end.host} is ready.")
+        for note in end.notes { say(note) }
         return 0u8
     }
     if n == 3 && args[1] == "home" {
@@ -791,7 +808,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "show" {
         say(describe(p, k))
         say(p.tasks[k].text)
-        for x in pulls_of(s, p.tasks[k].id) { say("${x.url}  ${x.words}") }
+        for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
@@ -836,7 +853,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     } else if verb == "fix" || verb == "dismiss" {
         let open = pulls_of(s, p.tasks[k].id)
         if open.is_empty() { return problem("T-${p.tasks[k].id} has no pull request.") }
-        if open.all(|x| x.news.is_empty()) { return problem("GitHub has no news for T-${p.tasks[k].id}.") }
+        if open.all(|x| x.news.is_empty() && (verb == "fix" || x.behind == 0)) { return problem("GitHub has no news for T-${p.tasks[k].id}.") }
         if verb == "dismiss" {
             for x in open { settle_news(mut db, x)? }
             say("Dismissed.")
@@ -910,6 +927,8 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             let old = p.runs[x]
             if old.task == k && (if verb == "reply" { !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
         }
+        // The note about work that is not on GitHub is for one copy, and another machine may have newer work.
+        if verb == "publish" { for x in pulls_of(s, p.tasks[k].id) { if x.behind > 0 { from = run_in(p, x.behind) } } }
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
             s.view.follow = args[2].clone()
@@ -923,7 +942,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 say("Answered. T-${p.tasks[k].id} continues.")
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
-        } else { publish_run(mut db, mut s, x)? }
+        } else { publish_run(mut db, mut s, at.project, x)? }
     }
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }

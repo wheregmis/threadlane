@@ -131,6 +131,12 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     }
     let p = s.projects[s.project]
     if s.ssh.contains(node) {
+        if p.id > 0 && place_on(s, node, p.id).is_empty() {
+            v.row("project", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("about", if has_places(s, node) { "${project_name(p)} is not set up here, so its tasks do not start here." } else { "Someone set this machine up by hand. All work here is in its one folder." }, .Fill, .Hug, muted(mut v))
+                button(mut v, "set-up", "", "Set up ${project_name(p)} here", .Secondary, .AddMachine(node.clone()))
+            }
+        }
         let mine = guest_of(s, node)
         if mine > 0 || p.id > 0 {
             v.row("guest", ui.Box { align: .Center, gap: 8.0 }) { mut v =>

@@ -116,6 +116,10 @@ fn list_opens(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Pr
                 x.ways = read_ways(about.output)
                 let got = gh(dir, ["pr", "list", "--repo", x.repo.clone(), "--state", "open", "--limit", "$OPEN_MOST", "--json", "number,title,url,author,isDraft,headRefOid,baseRefName,statusCheckRollup,reviewDecision,mergeable"])
                 if got.status == DONE { x.rows = read_opens(got.output) } else { x.problem = gh_reason(got.output) }
+                // Also closed ones, because one can be merged before anybody looks.
+                // shortcut: the newest 50, look for a task's own branch if a repository gets more than that between two looks.
+                let known = gh(dir, ["pr", "list", "--repo", x.repo.clone(), "--state", "all", "--limit", "$OPEN_MOST", "--json", "url,headRefName,isCrossRepository"])
+                if known.status == DONE { adopt_pulls(mut db, p, known.output)? }
             } else { x.problem = if about.status == NO_START { "gh, the GitHub CLI, is not installed." } else { gh_reason(about.output) } }
             keep_open(mut db, x)?
         }

@@ -1,12 +1,11 @@
 name: Blood
 
-# Drafts are checked too: this takes a few minutes, unlike the Rust checks in ci.yml.
 on:
   pull_request:
-    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/**", "Makefile", ".github/workflows/blood.yml"]
   push:
     branches: [main]
-    paths: ["blood/**", "scripts/*-blood.sh", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/**", "Makefile", ".github/workflows/blood.yml"]
 
   # Started by hand on main, it also publishes the version in blood/package.blood.
   workflow_dispatch:
@@ -20,7 +19,7 @@ concurrency:
 
 env:
   # Keep in step with `toolchain` in blood/package.blood.
-  BLOOD_VERSION: 0.0.25
+  BLOOD_VERSION: 0.0.26
   BLOOD_CC: /usr/bin/clang
   WGPU_VERSION: 29.0.1.1
 
@@ -33,17 +32,17 @@ jobs:
         include:
           - runner: macos-15
             platform: macos-arm64
-            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
           - runner: ubuntu-24.04
             platform: linux-x86_64
             wgpu: x86_64
             wgpu_sha256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
-            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
             wgpu: aarch64
             wgpu_sha256: 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
-            sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -81,7 +80,7 @@ jobs:
         working-directory: blood
       - name: Pack the Mac app
         if: runner.os == 'macOS'
-        run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane Blood.app" package
+        run: scripts/bundle-blood.sh && scripts/pack-blood.sh "blood/Threadlane.app" package
       - name: Pack the Linux program
         if: runner.os == 'Linux'
         run: make build && scripts/pack-blood.sh blood/threadlane package
@@ -90,6 +89,8 @@ jobs:
           name: blood-${{ matrix.platform }}
           path: package
           if-no-files-found: error
+      - name: Install the package, also over version 0.2.0
+        run: scripts/install-blood.sh package
       - name: Use the built program
         working-directory: blood
         run: |
@@ -101,6 +102,9 @@ jobs:
       - name: Check pinned SSH relay and rejected peers
         if: runner.os == 'Linux'
         run: bash scripts/ssh-blood.sh
+      - name: Add a machine over SSH
+        if: runner.os == 'Linux'
+        run: bash scripts/join-blood.sh
 
   release:
     name: Sign and publish
@@ -130,10 +134,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          cargo packager signer sign threadlane-release.json
           cargo packager signer sign threadlane-blood-update.json
-          # A prerelease, so that the Rust app's updater and installer never see it as the latest.
-          gh release view blood >/dev/null 2>&1 ||
-            gh release create blood --prerelease --target "$GITHUB_SHA" --title "Threadlane Blood beta" --notes "A beta of the Blood version of Threadlane for Macs with Apple silicon and for Linux. See blood/README.md."
-          # The archives go first and are never replaced, so the manifest always names a complete download.
-          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz
+          # The Rust app reads its update file from the latest release too. Its own last one, with the signature it
+          # already has, keeps it on v0.1.84 instead of showing an error.
+          gh release download v0.1.84 --pattern 'threadlane-update.json*'
+          version=$(jq -r .version threadlane-release.json)
+          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published" >&2; exit 1; fi
+          # The beta, 0.1.0, looks for updates only here. The manifest goes last, so it always names a complete download.
+          # It comes before the stable release, so that this job can run again if either fails.
+          gh release upload blood Threadlane-Blood-*.zip Threadlane-Blood-*.tar.gz --clobber
           gh release upload blood threadlane-blood-update.json threadlane-blood-update.json.sig --clobber
+          # The stable release becomes public only once every file is there.
+          gh release create "v$version" --latest --target "$GITHUB_SHA" --title "Threadlane $version" --generate-notes \
+            --notes "For Macs with Apple silicon and for Linux. [How to install it](https://github.com/wheregmis/threadlane#install). The Rust app stays at v0.1.84 and does not update to this version." \
+            Threadlane-*.zip Threadlane-*.tar.gz threadlane-release.json* threadlane-blood-update.json* threadlane-update.json*
