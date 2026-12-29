@@ -84,11 +84,6 @@ fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.o
 fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let agent = agent_index(r.agent)
     if !reply.windows.is_empty() && reply.windows.len() <= 8 && !r.node.is_empty() && agent < 2 { let _ = save_projects(plan_path(home, r.node, agent), std.json.encode(Limits { at: reply.quota_at, windows: reply.windows.clone() })) }
-    if r.agent == "Codex" && !r.node.is_empty() {
-        let key = "credits:${hash_of(r.node)}"
-        if workspace_empty(reply) { set_option(mut db, key, "blocked")? }
-        else if reply.status == "Done" { set_option(mut db, key, "")? }
-    }
     let now = reply.used
     let spent = std.json.decode<Spent>(text_at(read_sql(mut db, "SELECT used FROM runs WHERE id = ?", [num(r.id)])?, 0, 0)) ?? Spent {}
     if now.input + now.output + now.cost > 0 {
@@ -341,7 +336,7 @@ fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -
         break
     }
     if is_paused(s, node) { status = "$status · Paused" }
-    if a == 0 && option_of(s, "credits:${hash_of(node)}") == "blocked" { status = "$status · Workspace credits exhausted on last report" }
+    if a == 0 && option_of(s, "codex-credits") != "" { status = "$status · Workspace credits exhausted shared or unknown scope" }
     let until = std.json.decode<u64>(option_of(s, "limit:${AGENTS[a]}@$node")) ?? 0
     if now > 0 && until > now.to_u64() { status = "$status · Provider cooldown" }
     if a >= 2 { quota = "Quota unsupported" }
@@ -401,7 +396,8 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 assert legacy.status == "Done" && legacy.quota_at == 0
                 let wire = std.json.encode(denied)
                 let received = std.json.decode<Reply>(wire) ?? Reply { status: "Invalid", output: "" }
-                assert workspace_empty(received) && received.windows.len() == 1
+                assert received.windows.len() == 1
+                set_option(mut db, "codex-credits", worker.node)?
                 note_use(mut db, "/board", worker, received)?
                 let _ = load_options(mut db, mut s)?
                 s.nodes = ["Local", "Office-Linux"]
@@ -413,7 +409,7 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 assert line.contains("Workspace credits exhausted") && line.contains("60%")
                 note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
                 let _ = load_options(mut db, mut s)?
-                assert !provider_status(s, worker.node, 0, samples, unix_now()).contains("Workspace credits exhausted")
+                assert provider_status(s, worker.node, 0, samples, unix_now()).contains("Workspace credits exhausted")
             }
             let reply = Reply { status: "Done", output: "ok", session: "t", used: Used { input: raw } }
             note_use(mut db, "/board", r, reply)?

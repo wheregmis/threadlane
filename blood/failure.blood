@@ -15,19 +15,6 @@ const TAKE_OVER: str = "An earlier attempt at this stopped partway. Check this f
 const CONTINUE: str = "Your last turn was cut off by an error outside your control. Check what is already done, then continue this work:\n\n"
 
 /// Decide from a CLI's own error whether the run can go on later, and in how many seconds.
-fn workspace_empty(reply: Reply) -> bool {
-    if !reply.status.starts_with("Failed") { return false }
-    let message = reply.error.lower()
-    message.contains("workspace credits exhausted") || message.contains("workspace has run out of credits")
-}
-
-test "Office Linux simulated workspace exhaustion stays separate from rolling limits" { provide { std.sys.Clock.Test } {
-    let reply = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted" }
-    judge(mut reply)
-    assert lead_failure(reply) == "Workspace credits exhausted"
-    assert !reply.limit && reply.wait == 0 }
-}
-
 fn judge(mut reply: Reply) needs { std.sys.Clock } {
     let wait = reply.wait
     reply.wait = 0
@@ -35,7 +22,6 @@ fn judge(mut reply: Reply) needs { std.sys.Clock } {
         reply.limit = false
         return
     }
-    if workspace_empty(reply) { reply.limit = false; return }
     let text = reply.error.lower()
     for sign in LIMITS { if text.contains(sign) { reply.limit = true } }
     if reply.limit {
