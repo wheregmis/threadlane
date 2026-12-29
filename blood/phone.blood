@@ -55,17 +55,17 @@ priv fn open_copy(tie: Tie) -> (State, bsqlite.Database) needs { std.sys.Fs, std
 /// Take in what is new in the copy. Every page expects a project, so an empty one stands in until there are others.
 priv fn sync_copy(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !s.projects.is_empty() && s.projects[0].id == 0 { s.projects = [] }
-    let changed = sync(mut db, mut s)?
+    let changed = sync(mut db, mut s) catch { e => { if s.projects.is_empty() { s.projects.push(Project {}) }; fail e } }
     if s.projects.is_empty() { s.projects.push(Project {}) }
     changed
 }
 
 priv fn tie_file() -> str needs { std.sys.Env } { "${std.os.env("THREADLANE_BLOOD_HOME") ?? ""}/link.json" }
 
-/// Start with the copy for another code, or with none. The copy before it goes.
-priv fn retie(mut p: Phone, move tie: Tie) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+/// Start with the copy for another code, or with none. The copy before it goes. False when the new one cannot open, and then all stays.
+priv fn retie(mut p: Phone, move tie: Tie) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
     hang_up(mut p, "")
-    let (s, db) = open_copy(tie) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); return } }
+    let (s, db) = open_copy(tie) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); return false } }
     let old = p.a.s.home.clone()
     bsqlite.Database.close(std.mem.replace(mut p.db, move db))
     if old != s.home { std.sys.Fs.remove_tree(old) ?? {} }
@@ -73,13 +73,14 @@ priv fn retie(mut p: Phone, move tie: Tie) needs { std.sys.Fs, std.sys.Env, std.
     p.tie = move tie
     p.call = Call {}
     p.next_call = 0
+    true
 }
 
 /// Forget the code and go back to the screen that asks for one.
 priv fn untie(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
-    std.sys.Fs.remove(tie_file()) ?? {}
     let typed = p.a.s.space_host.clone()
-    retie(mut p, Tie {})
+    if !retie(mut p, Tie {}) { return }
+    std.sys.Fs.remove(tie_file()) ?? {}
     p.a.s.space_host = move typed
     p.a.s.view.notice = why.clone()
 }
@@ -195,7 +196,7 @@ priv fn do_later(mut p: Phone, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sy
         let code = plain_code(p.a.s.space_host)
         let typed = p.a.s.space_host.clone()
         if code.is_empty() { p.a.s.view.notice = "A code has 16 letters and digits, such as ABCD-EFGH-JKMN-2345."; return }
-        retie(mut p, Tie { code, board: "board-${std.sys.Clock.wall().ns}" })
+        if !retie(mut p, Tie { code, board: "board-${std.sys.Clock.wall().ns}" }) { return }
         p.a.s.spaces = []
         p.a.s.linking = MAIN
         p.a.s.space_host = move typed
@@ -455,5 +456,15 @@ test "a phone takes in the Mac's board, and a press is done there" {
         // A code that is refused leads back to the start, without the board.
         p.greeted = false
         assert take_line(mut p, "no") && linked(p.a.s) is .None && p.a.s.projects[0].directory.is_empty() && !(std.sys.Fs.exists("/one") ?? true)
+        // Without room for a new copy nothing changes, and the reason stays on screen.
+        assert save_projects("/full", "x")
+        std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", "/full")
+        p.a.s.space_host = "CDEF2345GHJK6789"
+        do_later(mut p, .LinkSpace)
+        assert p.a.s.linking.is_empty() && p.tie.code.is_empty() && !p.a.s.view.notice.is_empty()
+        // A copy that cannot be read still leaves a project for the pages.
+        let _ = run_sql(mut p.db, "DROP TABLE machines", [])?
+        let read = sync_copy(mut p.db, mut p.a.s) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); true } }
+        assert read && p.a.s.projects.len() == 1
     }
 }

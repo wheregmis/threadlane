@@ -23,7 +23,7 @@ fn phone_door(home: str) -> PhoneDoor needs { std.sys.Fs } { std.json.decode<Pho
 fn plain_code(text: str) -> str {
     let out = text.upper().replace("-", "").replace(" ", "")
     if out.len() != CODE_SIZE { return "" }
-    for i in 0..out.len() { if !CODE_LETTERS.contains(out[i..i + 1]) { return "" } }
+    for i in 0..out.len() { if out.byte(i) >= 128 || !CODE_LETTERS.contains(out[i..i + 1]) { return "" } }
     move out
 }
 
@@ -35,11 +35,19 @@ fn spaced_code(code: str) -> str {
 }
 
 /// Turn the way in on, with a new code, or off. Returns what is wrong, or empty.
-fn set_phone(mut s: State, on: bool) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+fn set_phone(mut s: State, on: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random } {
     let door = PhoneDoor {}
     if on {
+        // Another space may have a port that its process does not hold yet.
+        let taken: Vec<u64> = []
+        for name in space_names(root_dir()) {
+            let home = space_home(root_dir(), name)
+            let other = phone_door(home)
+            if home != s.home && other.on && !plain_code(other.code).is_empty() { taken.push(code_port(other.code)) }
+        }
         let free = PHONE_PORTS
         for n in 0..PHONE_PORTS {
+            if taken.any(|port| port == PHONE_PORT + n) { continue }
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost((PHONE_PORT + n).to_u16()), std.sys.ListenOptions {}) ?? continue
             std.sys.Net.close_quiet(move fd)
             free = n
@@ -110,6 +118,8 @@ priv fn serve_phone(fd: std.os.Fd, code: str, open: || -> bool, answer: |str| ->
     if !tell(fd, "ok", 1) { return }
     while open() {
         let line = next_line(fd, PART_MOST, PHONE_SILENCE) ?? return
+        // It may have been switched off during the wait.
+        if !open() { return }
         let (wrong, text) = answer(line)
         if !tell(fd, if wrong > 0 { "!$wrong" } else { text }, PHONE_SILENCE) || wrong > 0 { return }
     }
@@ -164,7 +174,7 @@ fn phone_settings(s: State, mut v: ui.View<Msg>) {
 test "a code is read as people type it and names its port" {
     let code = "CDEF2345GHJK6789"
     assert plain_code(" cdef-2345-ghjk-6789 ") == code && plain_code(spaced_code(code)) == code
-    for bad in ["", "CDEF", "CDEF-2345-GHJK-678O", "CDEF-2345-GHJK-6789-A"] { assert plain_code(bad).is_empty() }
+    for bad in ["", "CDEF", "CDEF-2345-GHJK-678O", "CDEF-2345-GHJK-6789-A", "éAAAAAAAAAAAAAA"] { assert plain_code(bad).is_empty() }
     assert code_port(code) == PHONE_PORT + 2 && code_port("9$code") < PHONE_PORT + PHONE_PORTS
     assert port_rules(0).contains("*:${code_port(code)}\"")
 }
@@ -193,6 +203,24 @@ test "a phone hears about the board only after the code" {
                 if first == "ok" { assert tell(fd, "bad", 1) && (next_line(fd, 100, 3) ?? "") == "!8" && next_line(fd, 100, 3) is .None }
                 std.tasks.Task.join_ok(move host)
             }
+        }
+        // Switched off while it waits for the next call, which is then not answered.
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let other = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Net.set_nonblocking(other, true)?
+        let until = std.sys.Clock.now() + 1000000000
+        scope {
+            let host = fork {
+                serve_phone(other, code, { => std.sys.Clock.now() < until }, { line => (0u8, line.upper()) })
+                std.sys.Net.shutdown_write(other) ?? {}
+            }
+            assert tell(fd, code, 1) && (next_line(fd, 100, 3) ?? "") == "ok"
+            assert next_line(fd, 100, 2) is .None
+            assert tell(fd, "hello", 1) && next_line(fd, 100, 3) is .None
+            std.tasks.Task.join_ok(move host)
         }
     }
 }

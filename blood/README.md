@@ -255,9 +255,11 @@ Signing in to a CLI opens a browser, so do that over there.
 
 ## Use Threadlane on an iPhone
 
-A first version runs in the iOS Simulator on the Mac that has the board. With Xcode installed, on Apple Silicon:
+A first version runs in the iOS Simulator on the Mac that has the board. With Xcode installed, on Apple Silicon,
+run this in the folder above this one. Go on after the first line once an iPhone has started:
 
 ```sh
+open -a Simulator
 scripts/build-ios.sh
 xcrun simctl install booted blood/Threadlane-iOS.app
 xcrun simctl launch booted dev.threadlane.phone

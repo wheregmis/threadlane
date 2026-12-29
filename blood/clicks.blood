@@ -686,5 +686,10 @@ test "the switch for a phone makes a new code each time and takes it away" {
         let first = h.s.door.code.clone()
         assert set_phone(mut h.s, false).is_empty() && !phone_door("/board").on && phone_door("/board").code.is_empty()
         assert set_phone(mut h.s, true).is_empty() && h.s.door.code != first
+        // Another space never gets the same port, even before anything listens there.
+        std.sys.Env.Test.set("THREADLANE_SPACES", "/board")
+        std.sys.Fs.make_dir_all("/board/spaces/work") ?? fail bsqlite.Error.Io
+        let other = State { home: "/board/spaces/work", space: "work" }
+        assert set_phone(mut other, true).is_empty() && code_port(other.door.code) != code_port(h.s.door.code)
     }
 }
