@@ -412,11 +412,22 @@ fn news_text(p: Pull) -> str {
     std.text.join(rows, "\n\n")
 }
 
+priv fn pull_busy(s: State, task: u64) -> bool {
+    for project in s.projects {
+        if spot(project, task) is .Some(k) {
+            return project.runs.any(|r| r.task == k && r.live && r.status != NEXT)
+        }
+    }
+    false
+}
+
 /// Hand the news to the agent that did the work. This is the person's request, so the project's mode decides about asking.
 fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let told: Vec<str> = []
     for x in pulls_of(s, task) { if !x.news.is_empty() { told.push("${if x.follow { "There is news about ${x.url}." } else { "Your pull request ${x.url} needs work." }}\n\n${news_text(x)}") } }
-    if told.is_empty() { return }
+    if told.is_empty() || pull_busy(s, task) { return }
+    // A second click can arrive before sync. Leave the current question and news intact.
+    if !read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' LIMIT 1", [num(task)])?.is_empty() { return }
     for i in 0..s.projects.len() {
         let .Some(k) = spot(s.projects[i], task) else { continue }
         let last: Option<Run> = .None
@@ -479,7 +490,11 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             for n in 0..lines.len() { para(mut v, "line$n", if lines[n].is_empty() { " " } else { lines[n].clone() }, mono) }
         }
         v.row("act", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, .FixPull(p.task))
+            if pull_busy(s, p.task) {
+                para(mut v, "busy", "Run in progress", face(mut v, 13.0, ui.FACE_REGULAR, SOFT))
+            } else {
+                button(mut v, "fix", "", if p.follow { "Give this to an agent" } else { "Ask the agent to fix this" }, .Primary, .FixPull(p.task))
+            }
             button(mut v, "skip", "", "Dismiss", .Secondary, .SkipNews(p.url.clone()))
         }
     }
@@ -526,7 +541,10 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         // Something newer arrived after the window drew the first item. It must not be lost.
         read.news.push(News { key: "b", text: "Two" })
         store_pull(mut db, read)?
+        assert !pull_busy(s, task)
         fix_pull(mut db, mut s, task)?
+        fix_pull(mut db, mut s, task)?
+        assert s.view.notice.is_empty()
         let _ = sync(mut db, mut s)?
         let r = s.projects[0].runs[2]
         assert r.session == "s-1" && r.tree == "T-1-a" && !r.approved && !r.publish && r.prompt.contains("One") && !r.prompt.contains("Two")
@@ -535,7 +553,14 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         fix_pull(mut db, mut s, task)?
         let _ = sync(mut db, mut s)?
         assert s.pulls[0].news.len() == 1
-        settle_news(mut db, s.pulls[0])?
+        assert pull_busy(s, task) && s.projects[0].runs.len() == 3 && s.view.notice.is_empty()
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Done' WHERE id = ?", [num(r.id)])?
+        let _ = sync(mut db, mut s)?
+        assert !pull_busy(s, task)
+        fix_pull(mut db, mut s, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 4 && s.projects[0].runs[3].prompt.contains("Two")
+        assert s.pulls[0].news.is_empty()
         store_pull(mut db, read)?
         // Someone else opened one for the same branch. One from a fork is not the task's.
         let rows: Vec<str> = []
