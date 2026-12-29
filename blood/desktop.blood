@@ -179,6 +179,20 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         .RunTeam => start_team(mut db, mut s, new_task_target(s))?
         .Auto => start(mut db, mut s, "")?
         .Resume(id) => resume_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .QueueFollowup(id) => {
+            if !s.pics.is_empty() { s.view.notice = "Remove images before queuing a text follow-up."; return }
+            if s.view.follow.trim().is_empty() { s.view.notice = "Enter a follow-up first."; return }
+            s.view.notice = queue_followup(mut db, s, id, "${quotes(s)}${s.view.follow.trim()}")?
+            if s.view.notice.is_empty() { s.view.follow = ""; s.view.review = Review {} }
+        }
+        .WithdrawFollowup(id) => {
+            let k = s.task ?? return
+            let task = s.projects[i].tasks[k].id
+            let q = pending_followup(s, task) ?? return
+            if q.id != id || !withdraw_followup(mut db, task, id)? { s.view.notice = "That follow-up is no longer pending."; return }
+            s.view.follow = joined(q.message, s.view.follow)
+            s.view.notice = "Follow-up withdrawn."
+        }
         .DropPic(n) => drop_picture(mut s, n)
         .TakeBack(id) => {
             let j = run_in(s.projects[i], id) ?? return
@@ -902,7 +916,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
-            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
+            let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .QueueFollowup(_) | .WithdrawFollowup(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             // A window can stay open for weeks, and a CLI's new models should not wait for the next start: every six hours.

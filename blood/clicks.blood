@@ -122,6 +122,12 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let _ = sync(mut db, mut h.s)?
     assert write(mut h, mut db, mut scene, mut sh, "Ask Claude for a change…", "Also test it") && tap(mut h, mut db, mut scene, mut sh, "Resume Claude")
     assert h.s.projects[0].runs[1].session == "s-1" && h.s.projects[0].runs[1].model == "opus#max"
+    assert write(mut h, mut db, mut scene, mut sh, "Follow up after this run…", "Check CSV")
+    assert tap(mut h, mut db, mut scene, mut sh, "Queue follow-up")
+    assert h.s.followups.len() == 1 && h.s.followups[0].message == "Check CSV" && h.s.projects[0].runs.len() == 2
+    assert tap(mut h, mut db, mut scene, mut sh, "Withdraw")
+    assert h.s.followups.is_empty() && h.s.view.follow == "Check CSV"
+    h.s.view.follow = ""
     // The Inbox shows what the hub asked. Both answers reach the run.
     run_sql(mut db, "UPDATE runs SET status = '$WAITING', request = '/ask', question = 'Start Claude?\nAlso test it' WHERE id = ?", [num(2)])?
     let _ = sync(mut db, mut h.s)?

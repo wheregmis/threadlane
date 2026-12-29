@@ -58,6 +58,18 @@ together after it, and can be taken back until then.
 4. Reopen the task for the result. Enter a follow-up and choose **Resume**
    on a specific run. Starting a new task run creates a fresh session.
 
+While a task is running or waiting for capacity, choose **Queue follow-up** or use
+`threadlane queue T-1 "Also test CSV export"`. One text message can wait per task.
+Check it with `threadlane show T-1`. Choose **Withdraw** or use
+`threadlane withdraw T-1 ID` with the number shown. Withdrawal restores the
+text to the desktop editor. Once it becomes a run, the usual **Take back**
+and **Stop** controls apply.
+
+The message goes to the same session in a separate turn after a successful run.
+It never answers a question or approves an action. The usual launch rules apply.
+A stopped, failed, superseded or sessionless run leaves the message held for
+withdrawal. Scheduled waits still use the usual reply and Inbox controls.
+
 Threadlane saves the provider's native session ID and routes follow-ups to
 the original CLI and machine. Keep the same login, checkout and worker name.
 The CLI must still retain that session. The worker flags a changed session ID

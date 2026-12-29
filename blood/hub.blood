@@ -521,6 +521,7 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
         if !r.job.is_empty() { watch(mut db, s, r, s.projects[job.project].tasks[r.task].kind == GOAL)? }
     }
     let _ = sync(mut db, mut s)?
+    if deliver_followups(mut db, s)? { let _ = sync(mut db, mut s)? }
     report_goals(mut db, s)?
     let _ = sync(mut db, mut s)?
     follow_up(mut db, s)?

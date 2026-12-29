@@ -317,7 +317,25 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             for j in 0..p.runs.len() { if p.runs[j].task == k && (p.runs[j].request == ASK_REQUEST || !p.runs[j].session.is_empty()) && !taken_back(p.runs[j]) { last = .Some(j) } }
             let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
             let waits = last is .Some(j) && waits_only(p.runs[j])
-            if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
+            let pending = pending_followup(s, p.tasks[k].id)
+            if pending is .Some(q) {
+                v.row("pending", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("message", "Queued follow-up · ${short_label(q.message, 100)}\n${follow_when(p, q)}", .Fill, .Hug, body(mut v))
+                    button(mut v, "withdraw", "", "Withdraw", .Secondary, .WithdrawFollowup(q.id))
+                }
+            }
+            if pending.is_none() && last_run(p, k) is .Some(j) && accepts_followup(p, p.runs[j]) {
+                let id = p.runs[j].id
+                v.text_box("when", FOLLOW_WHEN, .Fill, .Hug, meta(mut v))
+                quoted_chip(s, mut v)
+                waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
+                let box = framed(mut v, 8.0)
+                v.row("queue", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
+                    talk(s, mut v, "follow", REPLY_BOX, "Follow up after this run…", s.view.follow, .QueueFollowup(id)) { move text => .Follow(move text) }
+                    button(mut v, "send", "", "Queue follow-up", .Primary, .QueueFollowup(id))
+                }
+                unread_strip(s, p.runs[j], mut v)
+            } else if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
                 quoted_chip(s, mut v)
                 waiting_pictures(s, text_room(mut v, 0.0, 260.0), mut v)
                 let box = framed(mut v, 8.0)

@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 34
+const SCHEMA_VERSION: u64 = 35
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -191,6 +191,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             if !routine { for sql in SCHEMA_33 { let _ = tx.exec(sql)? } }
         }
         if found < 34 && num_at(tx.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_queue'")?, 0, 0) == 0 { let _ = tx.exec(SCHEMA_34)? }
+        if found < 35 { let _ = tx.exec("CREATE TABLE followups(id INTEGER PRIMARY KEY AUTOINCREMENT, task INTEGER NOT NULL UNIQUE, source INTEGER NOT NULL, message TEXT NOT NULL, starts INTEGER NOT NULL)")? }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -435,6 +436,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     }
     // One read transaction, so a run never arrives before its task.
     db.transaction { mut tx =>
+        if load_followups(mut tx, mut s)? { changed = true }
         let rows = read_sql(mut tx, "SELECT id, directory, title, draft, task_draft, messages, decision FROM projects WHERE id > ? ORDER BY id", [num(s.seen_project)])?
         for i in 0..rows.len() {
             s.seen_project = num_at(rows, i, 0)

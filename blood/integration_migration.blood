@@ -49,9 +49,9 @@ priv fn fixture_schema_32(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     }?
 }
 
-test "integrated board migrations preserve schema32 and both candidate schema33 shapes" {
+test "integrated board migrations preserve schema32, both candidate schema33 shapes and schema34" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        for variant in ["fresh", "32", "routine33", "queue33"] {
+        for variant in ["fresh", "32", "routine33", "queue33", "34"] {
             let db = bsqlite.Database.open_rw_trusted("/$variant.db")?
             defer bsqlite.Database.close(move db)
             if variant != "fresh" {
@@ -66,6 +66,11 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
                     let _ = db.exec("UPDATE runs SET routine=1,routine_result='unchanged',routine_quiet=1 WHERE id=1")?
                     let _ = db.exec("PRAGMA user_version=33")?
                 }
+                if variant == "34" {
+                    for sql in SCHEMA_33 { let _ = db.exec(sql)? }
+                    let _ = db.exec(SCHEMA_34)?
+                    let _ = db.exec("PRAGMA user_version=34")?
+                }
                 if variant == "queue33" {
                     let _ = db.exec(SCHEMA_34)?
                     let _ = db.exec("INSERT INTO merge_queue(url,data) VALUES('https://example.test/pr/1','kept queue data')")?
@@ -74,7 +79,8 @@ test "integrated board migrations preserve schema32 and both candidate schema33 
             }
             setup(mut db)?
             setup(mut db)?
-            assert num_at(db.query("PRAGMA user_version")?,0,0)==34
+            assert num_at(db.query("PRAGMA user_version")?,0,0)==SCHEMA_VERSION
+            assert db.query("SELECT * FROM followups")?.is_empty()
             assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('routine_decision','routine_terminal','merge_queue')")?,0,0)==3
             if variant != "fresh" {
                 assert text_at(db.query("SELECT output FROM runs WHERE id=1")?,0,0)=="kept output"
