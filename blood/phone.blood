@@ -126,7 +126,7 @@ priv fn hang_up(mut p: Phone, why: str) needs { std.sys.Net, std.sys.Clock } {
 
 const NO_MAC: str = "Cannot reach Threadlane on your Mac. Its window has to be open, with the phone switched on in Settings."
 
-priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC “threadlane-relay phone” has to run there too." } else { NO_MAC } }
+priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC If this iPhone was removed there, press Disconnect in Settings here and scan a new code." } else { NO_MAC } }
 
 /// End the connection. A code that never worked is not kept, but a paired phone waits until the Mac is there.
 priv fn lose(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
