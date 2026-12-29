@@ -308,7 +308,8 @@ fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } f
 }
 
 // Linked boards preserve the hub's revision. Reopening even identical words creates a new decision.
-fn decision_id(r: Run) -> str { "${r.id}-${r.rev}" }
+// Keep revision IDs distinct from older numeric plan hashes.
+fn decision_id(r: Run) -> str { "${r.id}-r${r.rev}" }
 
 const STALE_DECISION: str = "This decision changed or closed. Check Inbox for the current decision."
 

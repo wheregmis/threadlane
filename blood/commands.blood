@@ -1058,6 +1058,9 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         let .Some(x) = from else { return problem(if verb == "reply" { "T-${p.tasks[k].id} has no session to continue." } else { "T-${p.tasks[k].id} has no changes to publish." }) }
         if verb == "reply" {
             let source = p.runs[x]
+            if source.request != ASK_REQUEST && one_of([INTERACTIVE_YES, INTERACTIVE_NO, RECOVERY_KEEP, RECOVERY_STOP], args[2].trim()) {
+                return problem(STALE_DECISION)
+            }
             if bound || source.request == ASK_REQUEST {
                 if !source.live || source.stop || source.request != ASK_REQUEST || decision != decision_id(source) { return problem(STALE_DECISION) }
                 if !model.is_empty() { return problem("A decision keeps its original model.") }

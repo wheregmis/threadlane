@@ -192,16 +192,16 @@ fn board(s: State, mut v: ui.View<Msg>) {
     if s.view.layout == 1 || phone(mut v) {
         let cards = phone(mut v)
         v.scroll("list", ui.Box { h: .Fill, w: .Fill, gap: if cards { 8.0 } else { 0.0 } }) { mut v =>
-            for n in 0..open.len() { let k = open[open.len() - 1 - n]; if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) } }
-            if !later.is_empty() {
-                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
-                v.row("later", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Later", quiet) }
-                for n in 0..later.len() { let k = later[later.len() - 1 - n]; if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) } }
-            }
-            if !old.is_empty() {
-                let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
-                v.row("archived", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", "Archived", quiet) }
-                for n in 0..old.len() { let k = old[old.len() - 1 - n]; if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) } }
+            // One limit for all three parts, so a long list is short to draw and its end is near.
+            let room = 100 * (s.view.more + 1)
+            let all: Vec<u64> = []
+            for part in [open.clone(), later.clone(), old] { for n in 0..part.len() { all.push(part[part.len() - 1 - n]) } }
+            for n in 0..all.len() {
+                if n == room { rest(mut v, "Show more tasks", all.len() - n); break }
+                if n == open.len() && !later.is_empty() { part_head(mut v, "later", "Later") }
+                if n == open.len() + later.len() { part_head(mut v, "archived", "Archived") }
+                let k = all[n]
+                if cards { task_card(p, k, info[k], mut v) } else { task_row_with(p, k, info[k], mut v) }
             }
         }
         return
@@ -222,11 +222,20 @@ fn board(s: State, mut v: ui.View<Msg>) {
                 }
                 if lanes[i].is_empty() { para(mut v, "none", ["New tasks wait here.", "Nothing is running.", "Nothing needs you.", "Nothing is finished yet."][i], v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(v, FAINT)), pad: ui.Insets.xy(6.0, 4.0) })); return }
                 v.scroll("cards", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
-                    for k in lanes[i] { task_card(p, k, info[k], mut v) }
+                    let room = 50 * (s.view.more + 1)
+                    for n in 0..lanes[i].len() {
+                        if n == room { rest(mut v, "Show more", lanes[i].len() - n); break }
+                        task_card(p, lanes[i][n], info[lanes[i][n]], mut v)
+                    }
                 }
             }
         }
     }
+}
+
+priv fn part_head(mut v: ui.View<Msg>, key: str, label: str) {
+    let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
+    v.row(key, ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("label", label, quiet) }
 }
 
 /// The agent and machine for the next run.
@@ -270,7 +279,7 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         for other in rows {
             let picked = p.tasks[k].after.contains(p.tasks[other].id)
-            choice(mut v, "after$other", short_label("${tag(p, other)} ${headline(p.tasks[other].text, 40)}", if finished(p, other) { 14 } else { 20 }), if finished(p, other) { "Done" } else { "" }, picked, .After(p.tasks[other].id), true)
+            choice(mut v, "after$other", "${tag(p, other)} ${headline(p.tasks[other].text, 40)}", if finished(p, other) { "Done" } else { "" }, picked, .After(p.tasks[other].id), true, (if narrow(mut v) { 134.0 } else { 164.0 }) - (if finished(p, other) { 40.0 } else { 0.0 }))
         }
     }
 }
@@ -288,7 +297,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     v.row("task", ui.Box { h: .Fill, gap: if narrow(mut v) { 10.0 } else { 24.0 } }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                if narrow(mut v) { ui.kit.icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Sm, .Secondary, theme(v), .Go(.Tasks)) }
+                if narrow(mut v) { icon_button(mut v, "back", "Back to Tasks", "chevron.left", .Secondary, .Go(.Tasks)) }
                 else { button(mut v, "back", "chevron.left", "Tasks", .Secondary, .Go(.Tasks)) }
                 let quiet = muted(mut v)
                 v.text("id", tag(p, k), quiet)
@@ -361,7 +370,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             }
             run_buttons(s, k, running, mut v)
             // In the small window it scrolls, so the choices keep their room.
-            if !narrow(mut v) { run_policy(s, lead, mut v) }
+            if !narrow(mut v) && !running { run_policy(s, lead, mut v) }
         }
     }
 }
@@ -401,11 +410,15 @@ priv fn run_choices(s: State, k: u64, mut v: ui.View<Msg>) {
     let who = chosen(s)
     let detail = picked(s).replace("#", " · ")
     let quiet = muted(mut v)
-    para(mut v, "next-agent", if detail.is_empty() { "New run with $who" } else { "New run with $who · $detail" }, quiet)
+    if active(s, k) {
+        // Only a run that no agent has begun can still change hands or wait for more.
+        if last_run(p, k) is .Some(j) && !unstarted(p.runs[j]) { para(mut v, "next-agent", "You can choose who does the next run when this one ends.", quiet); return }
+        para(mut v, "next-agent", "This run has not started. You can still give it to someone else.", quiet)
+    } else { para(mut v, "next-agent", if detail.is_empty() { "New run with $who" } else { "New run with $who · $detail" }, quiet) }
     button_sized(mut v, "customize", "", if s.view.customizing { "Hide run options" } else { "Customize this run" }, .Secondary, .Fill, .CustomizeRun)
     if s.view.customizing { pickers(s, mut v); task_routing_options(s, p.tasks[k].id, mut v) }
     if p.tasks[k].kind != CHAT && !lead { order(s, k, mut v) }
-    if narrow(mut v) { run_policy(s, lead, mut v) }
+    if narrow(mut v) && !active(s, k) { run_policy(s, lead, mut v) }
 }
 
 /// Run the task or stop it.
@@ -459,6 +472,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             if resumable && !run.session.is_empty() { button(mut v, "resume", "", "Resume from here", .Quiet, .Resume(run.id, run.rev)) }
             let when = if run.live { "" } else { ago(s.now, run.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
+            copy_button(s, run, mut v)
             chip(mut v, "status", run.status)
         }
         if run.publish { if !run.plan.is_empty() { prose(mut v, "asked", run.prompt, text_room(mut v, 0.0, 290.0)) } }
@@ -844,10 +858,19 @@ fn history(s: State, mut v: ui.View<Msg>) {
     let quiet = muted(mut v)
     v.text("summary", "${p.runs.len()} runs · $done done", quiet)
     v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let room = 100 * (s.view.more + 1)
+        let shown = 0u64
         for n in 0..p.runs.len() {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
             if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
+            if shown == room {
+                let left = 0u64
+                for i in 0..j + 1 { if p.runs[i].task < p.tasks.len() && away(p, p.runs[i].task) != DELETED { left += 1 } }
+                rest(mut v, "Show older runs", left)
+                break
+            }
+            shown += 1
             let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }
             press(mut v, "run$j", "$name, ${run.agent}, ${run.status}", 0u8, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0 }, st, .Task(run.task)) { mut v =>
@@ -860,6 +883,24 @@ fn history(s: State, mut v: ui.View<Msg>) {
                 run_columns(mut v, worker(run, s.options), if run.live { "" } else { ago(s.now, run.at) }, run.status)
             }
         }
+    }
+}
+
+test "the choices for a run show only while they can still count" {
+    let s = State { projects: [Project { directory: "/code", tasks: [Task { id: 1, text: "Add export" }], runs: [Run { id: 1, task: 0, agent: "Codex", status: QUEUED, live: true }] }] }
+    s.task = .Some(0)
+    s.view.page = .Tasks
+    let choices = ui.key("window").child("middle").child("project").child("task").child("options").child("choices")
+    for (status, job, shown) in [(QUEUED, "", true), (RUNNING, "/job", false), (DONE, "/job", true)] {
+        s.projects[0].runs[0].status = status.clone()
+        s.projects[0].runs[0].job = job.clone()
+        s.projects[0].runs[0].live = status != DONE
+        s.live = if status == DONE { [] } else { [Live { project: 0, index: 0, dir: "/j" }] }
+        let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+        let sh = ui.Window.headless(.Dark)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(choices.child("next-agent")).is_some() && w.rect_of(choices.child("customize")).is_some() == shown
     }
 }
 

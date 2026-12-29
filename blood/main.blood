@@ -176,7 +176,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
             v.text("label", "Projects", quiet)
             push(mut v)
-            ui.kit.icon_button(mut v, "add", "New project", "plus", .Sm, .Ghost, theme(v), .AddFolder)
+            icon_button(mut v, "add", "New project", "plus", .Quiet, .AddFolder)
         }
         v.scroll("checkouts", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
             let old: Vec<u64> = []
@@ -307,7 +307,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             v.text("path", if linked(s) is .Some(x) { "On ${x.host}: ${short_label(s.workspace, 64)}" } else { short_label(s.workspace, 80) }, quiet)
         }
         if s.projects[s.project].gone_as > 0 { return }
-        ui.kit.icon_button(mut v, "manage", "Project settings", "gearshape", .Sm, .Ghost, theme(v), .Manage)
+        icon_button(mut v, "manage", "Project settings", "gearshape", .Quiet, .Manage)
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>
@@ -408,7 +408,7 @@ test "sidebar waiting rows open the exact question, even from another project" {
     s.live = [Live { project: 1, index: 0, dir: "", request: "ask-1" }, Live { project: 1, index: 1, dir: "" }]
     let cmds = ui.Cmds.new<Msg>()
     on(mut s, going_action(s, 0), mut cmds)
-    assert s.view.page == .Inbox && s.view.ask == "12-0" && !s.view.ask_ready
+    assert s.view.page == .Inbox && s.view.ask == "12-r0" && !s.view.ask_ready
     on(mut s, going_action(s, 1), mut cmds)
     assert s.project == 1 && s.view.page == .Tasks && s.task == .Some(0)
 }

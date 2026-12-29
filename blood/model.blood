@@ -5,7 +5,7 @@ namespace threadlane
 // What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
 // a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
 // TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
-@derive(std.Json) enum Msg { PrStatus(u64), PrWork(u64, str, str, str, bool), WorkflowNew(u64), WorkflowField(str, u64, str), WorkflowStep(str, u64), WorkflowCancel, WorkflowCreate, WorkflowStart(u64), WorkflowReview(u64), CustomizeRun, AddMachine(str), DetachProject(str, u64), MachineHost(str), MachineName(str), WorkerLabel(str), WorkerArtifacts(str), MachineFolder(str), Join(str), SettingsTab(u64, bool), ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, CancelMerge(u64), SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64, u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), StartOnly(u64, u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, ChatReply(u64, u64), NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), StopAll(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), RoutineNotify(u64, bool), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), SyncModels, Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack, Phone(bool), RelayText(str), RelayIn, AddPhone, RelayStop, RemovePhone(str) }
+@derive(std.Json) enum Msg { PrStatus(u64), PrWork(u64, str, str, str, bool), WorkflowNew(u64), WorkflowField(str, u64, str), WorkflowStep(str, u64), WorkflowCancel, WorkflowCreate, WorkflowStart(u64), WorkflowReview(u64), CustomizeRun, AddMachine(str), DetachProject(str, u64), MachineHost(str), MachineName(str), WorkerLabel(str), WorkerArtifacts(str), MachineFolder(str), Join(str), SettingsTab(u64, bool), ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, CancelMerge(u64), SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64, u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, u64, str, bool), Why(str), WhyText(str), Refuse(u64, u64, str), Save(u64, u64), Never(u64, u64), StartOnly(u64, u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, ChatReply(u64, u64), NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), StopAll(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), RoutineNotify(u64, bool), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, u64, str), Open(u64, u64), Mode(u64), Always(u64, u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), SyncModels, Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack, More, Copy(u64), Phone(bool), RelayText(str), RelayIn, AddPhone, RelayStop, RemovePhone(str) }
 @derive(std.Json) struct Task {
     id: u64 = 0
     text: str = ""
@@ -163,6 +163,19 @@ namespace threadlane
     // The person scrolled up in Chat, so new words do not move the page. The mark tells whether there are any.
     back: bool = false
     jump: bool = false
+    // How often the person asked for more of a long list.
+    more: u64 = 0
+    // The messages left out at the start of a long conversation, and how many there were before the person asked for
+    // more of them, to keep the words they were reading in place.
+    skip: u64 = 0
+    hold: Option<u64> = .None
+    // Where that first message was on screen, and in how many more frames to check it, because the
+    // height of what came in can still change in those.
+    hold_at: f32 = 0.0
+    hold_for: u64 = 0
+    // An answer for the clipboard, which only the window's loop can reach, and the run it came from.
+    copy: str = ""
+    copied: u64 = 0
     talk: str = ""
     // Agents' copies of projects.
     copies: Copies = Copies {}
@@ -293,6 +306,9 @@ fn navigate(mut s: State, page: Page) {
         s.view.prior_models = []
     }
     s.view.customizing = false
+    s.view.more = 0
+    s.view.hold = .None
+    s.view.copied = 0
     s.view.page = page
     s.view.adding = false
     s.view.creating = false
@@ -373,6 +389,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Latest => { show_latest(mut s) }
         .ReadBack => s.view.back = true
+        .More => if s.view.page != .Chat { s.view.more += 1 } else {
+            s.view.back = true
+            s.view.hold = .Some(s.view.skip)
+            s.view.hold_for = 8
+            s.view.skip = if s.view.skip > TALK_STEP { s.view.skip - TALK_STEP } else { 0 }
+        }
+        .Copy(id) => {
+            if run_spot(s, id) is .Some((i, j)) { s.view.copy = spoken(s.projects[i].runs[j]); s.view.copied = id }
+        }
         .AddMachine(host) => {
             show_join(mut s, host)
             let page = ui.key("window")
