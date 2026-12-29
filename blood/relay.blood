@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 27
+const RELAY_VERSION: u64 = 28
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -16,6 +16,7 @@ const FRAME_LIMIT: u64 = 16777216
     answer: str = ""
     ack: bool = false
     stop: bool = false
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Update {
@@ -31,6 +32,7 @@ const FRAME_LIMIT: u64 = 16777216
     result: str = ""
     progress: str = ""
     todo: str = ""
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Station {
@@ -57,7 +59,8 @@ fn safe_component(name: str, prefix: str) -> bool {
 
 fn valid_exchange(q: Exchange, node: str) -> bool {
     if q.version != RELAY_VERSION || q.node != node { return false }
-    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() }
+    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() && !q.stop && q.cleanup.len() <= 8192 }
+    if !q.cleanup.is_empty() { return false }
     if !safe_component(q.id, ".job-") { return false }
     if q.ack { return q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() }
     if q.answer.is_empty() { return q.request.is_empty() }
@@ -95,10 +98,20 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, wake: SleepWatch = SleepWatch {}) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0, wake: SleepWatch = SleepWatch {}, turns: str = "") -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !valid_exchange(q, cfg.node) { return .None }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
-    if q.id.is_empty() { return .Some(move u) }
+    if q.id.is_empty() {
+        if !q.cleanup.is_empty() {
+            let request = std.json.decode<CleanRequest>(q.cleanup) ?? return .None
+            let locked: Option<std.sys.Fs.Lock> = if turns.is_empty() { .None } else { std.sys.Fs.make_dir_all(turns) ?? return .None; std.sys.Fs.try_lock_path("$turns/measurement.lock") ?? return .None }
+            defer { if move locked is .Some(held) { held.release() } }
+            if !turns.is_empty() && locked.is_none() {
+                u.cleanup = std.json.encode(CleanReport { id: request.id.clone(), mode: request.mode.clone(), problem: "Benchmark measurement lease; cleanup deferred." })
+            } else { u.cleanup = std.json.encode(worker_cleanup(home, root, cfg, request, now)) }
+        }
+        return .Some(move u)
+    }
     let dir = "$root/${q.id}"
     if q.ack {
         if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
@@ -197,7 +210,7 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         worker_beat(mut wake, awake_file)
         // A project can be set up here while this link is open.
         let cfg = read_station(home, node) ?? return NOT_SET_UP
-        let .Some(u) = worker_sync(q, cfg, root, installed, wake) else { return 2u8 }
+        let .Some(u) = worker_sync(q, cfg, root, installed, std.os.env("HOME") ?? "", unix_now(), wake, physical_slots()) else { return 2u8 }
         if q.id.is_empty() {
             u.resources = read_resources(root)
             u.capabilities = detect_capabilities()
@@ -307,6 +320,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             save_capabilities(pool, node, u.capabilities)
             let _ = save_projects(measurement_path(pool, node), u.measurement)
             last = now
+            if owner != 0 && !link_cleanup(mut child, pool, node) { return }
         }
         let entries = std.sys.Fs.list(pool) ?? return
         let active = false
@@ -520,7 +534,7 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
 }
 
 test "remote RPC rejects unattended execution, reattaches by ticket and retains output until acknowledged" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "/code" }
         let root = "/spool"
         let dir = "$root/.job-42"
@@ -584,13 +598,13 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "27\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed resources capabilities measurement request question result progress todo"
+        assert std.text.join(rows, "\n") == "28\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf owner_at\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed resources capabilities measurement request question result progress todo cleanup"
     }
 }
 
 
 test "an enrolled worker without a named checkout advertises agents but never launches a ticket" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "office", workspace: "" }
         let agents: Vec<str> = ["Codex"]
         std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
@@ -607,7 +621,7 @@ test "an enrolled worker without a named checkout advertises agents but never la
 }
 
 test "reconnect keeps a live claim and records an abandoned claim without running it again" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "/code" }
         let dir = "/spool/.job-sleep"
         std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
@@ -634,7 +648,7 @@ test "reconnect keeps a live claim and records an abandoned claim without runnin
 }
 
 test "worker wake admission retains an unclaimed ticket and permits only a fresh owner request" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "" }
         std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
         let w = SleepWatch {}
@@ -643,25 +657,25 @@ test "worker wake admission retains an unclaimed ticket and permits only a fresh
         let t = Ticket { node: "host", agent: 0, review: true, prompt: "background" }
         let first = Exchange { node: "host", id: ".job-background", ticket: std.json.encode(t) }
         let agents: Vec<str> = ["Codex"]
-        let deferred = worker_sync(first, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        let deferred = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
         assert deferred.result.is_empty()
         assert !(std.sys.Fs.exists("/spool/.job-background/claimed") ?? true)
         assert (std.sys.Fs.read_text("/spool/.job-background/ticket") ?? "") == first.ticket
         t.owner_at = 29801
         let owner = Exchange { node: "host", id: ".job-owner", ticket: std.json.encode(t) }
         // The owner is admitted and reaches the actual checkout check; not a real launch.
-        let result = worker_sync(owner, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        let result = worker_sync(owner, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
         assert (std.json.decode<Reply>(result.result) ?? Reply { status: "", output: "" }).status == NO_START
         for n in 1..11u64 { sleep_beat(mut w, 2000000000 + n * 60000000000, 29800000000000 + (n * 60000000000).to_i64()) }
-        let background = worker_sync(first, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        let background = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
         assert (std.json.decode<Reply>(background.result) ?? Reply { status: "", output: "" }).status == NO_START
-        let again = worker_sync(first, cfg, "/spool", agents, w) ?? fail bsqlite.Error.Io
+        let again = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
         assert again.result == background.result
     }
 }
 
 test "prelaunch stop cannot overwrite a competing worker claim or an existing result" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "/code" }
         let dir = "/spool/.job-race"
         std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
