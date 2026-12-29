@@ -187,7 +187,7 @@ fn reply_to(mut db: bsqlite.Database, task: u64, r: Run, text: str, images: Vec<
     if num_at(read_sql(mut db, "SELECT chat FROM tasks WHERE id = ?", [num(task)])?, 0, 0) == RECOVERY_TASK { return reply_recovery(mut db, task, r, text, direct)? }
     let lesson = lesson_of(r, text)
     db.transaction_immediate { mut tx =>
-        let rows = read_sql(mut tx, "SELECT plan FROM runs WHERE id = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [num(r.id), num(task)])?
+        let rows = read_sql(mut tx, "SELECT plan FROM runs WHERE id = ? AND rev = ? AND task = ? AND request = '$ASK_REQUEST' AND live = 1 AND stop = 0", [num(r.id), num(r.rev), num(task)])?
         if rows.is_empty() { return false }
         let plan = std.json.decode<Plan>(text_at(rows, 0, 0)) ?? return false
         if plan.owner && !direct { return false }
@@ -269,7 +269,7 @@ test "an agent's question waits for words, and its suggestions build on its work
         let r = s.projects[0].runs[0].clone()
         assert r.status == "Waiting on you" && r.changes == "a.txt" && spoken(r) == "Half done." && r.output.contains("Which format?") && choices(r).len() == 2 && s.live[0].question == "Which format?\n- CSV\n- JSON (recommended: Keeps types)"
         // Yes and no do not answer it. Words do, once.
-        assert !answer(mut db, r.id, ASK_REQUEST, true)?
+        assert !fixture_answer(mut db, r.id, ASK_REQUEST, true)?
         assert reply_to(mut db, task, r, "CSV")? && !reply_to(mut db, task, r, "JSON")?
         hub_step(mut db, mut s)?
         let .Some(next) = read_ticket(s.live[0].dir) else { assert false; return }
@@ -284,12 +284,12 @@ test "an agent's question waits for words, and its suggestions build on its work
         assert state(s.projects[0], 0) == "Done" && finished(s.projects[0], 0) && s.live[0].request == PLAN_REQUEST
         // Its agent has read the message, so nothing can be taken back.
         assert !take_back(mut db, s.projects[0].runs[1])?
-        assert answer(mut db, s.projects[0].runs[1].id, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, s.projects[0].runs[1].id, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         // A plan declined with a reason goes back to the same session.
         let again = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac", prompt: "More", tree: "*", session: "s-1" })?
         let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = '{\"tasks\":[{\"title\":\"x\"}]}', job = '' WHERE id = ?", [num(again)])?
-        assert answer(mut db, again, PLAN_REQUEST, false, "Do it here")?
+        assert fixture_answer(mut db, again, PLAN_REQUEST, false, "Do it here")?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         let last = s.projects[0].runs[s.projects[0].runs.len() - 1]
@@ -410,6 +410,74 @@ test "a delegated worktree handoff changes execution mode only after its fixed o
         set_option(mut db, "guest:mac", "1")?
         assert !reply_to(mut db, task, asked, INTERACTIVE_YES)?
         let _ = sync(mut db, mut s)?
-        assert s.projects[0].runs[run_in(s.projects[0], id) ?? 0].live
+        let revised = s.projects[0].runs[run_in(s.projects[0], id) ?? 0].clone()
+        assert revised.live && revised.rev != asked.rev && !choices(revised).contains(INTERACTIVE_YES)
+        assert !reply_to(mut db, task, asked, INTERACTIVE_YES)?
+        assert !reply_to(mut db, task, asked, INTERACTIVE_NO)?
+        assert reply_to(mut db, task, revised, INTERACTIVE_NO)?
+        let _ = sync(mut db, mut s)?
+        let continued = s.projects[0].runs[s.projects[0].runs.len() - 1]
+        assert continued.delegated == "work" && continued.session.is_empty() && continued.node == "mac"
+    }
+}
+
+test "decision race rejects a stopped worker still live" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board/far") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Export", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = run_sql(mut db, "UPDATE runs SET job = '/j', request = '/q', question = 'Allow?' WHERE id = ?", [num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let old = s.projects[0].runs[0].clone()
+        let click = Msg.Answer(id, old.rev, "/q", true)
+        let remote = std.json.encode(wish_of(s, click))
+        assert stop_run(mut db, id)?
+        assert db.query("SELECT id FROM runs WHERE live = 1 AND stop = 1")?.len() == 1
+        act(mut db, mut s, click)?
+        let _ = do_wish(mut db, mut s, remote)?
+        let stopped = s.projects[0].runs[0].clone()
+        assert !answer(mut db, id, stopped.rev, "/q", true)?
+        assert obey(mut db, mut s, ["approve", "T-1", "--decision", decision_id(stopped)], "/code")? != 0
+        assert db.query("SELECT run FROM decisions")?.is_empty()
+    }
+}
+
+test "decision race rejects a revised question on the same run" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/board/far") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Export", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local" })?
+        let _ = run_sql(mut db, "UPDATE runs SET request = '$ASK_REQUEST', question = 'Format?', plan = ? WHERE id = ?", [txt(std.json.encode(Plan { ask: "Format?" })), num(id)])?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let old = s.projects[0].runs[0].clone()
+        let _ = run_sql(mut db, "UPDATE runs SET question = 'Destination?', plan = ? WHERE id = ?", [txt(std.json.encode(Plan { ask: "Destination?" })), num(id)])?
+        let click = Msg.Reply(id, old.rev, "CSV")
+        let remote = std.json.encode(wish_of(s, click))
+        assert !reply_to(mut db, task, old, "CSV")?
+        let _ = do_wish(mut db, mut s, remote)?
+        act(mut db, mut s, click)?
+        assert obey(mut db, mut s, ["reply", "T-1", "--decision", decision_id(old), "CSV"], "/code")? != 0
+        assert obey(mut db, mut s, ["reply", "T-1", "CSV"], "/code")? != 0
+        assert db.query("SELECT run FROM decisions")?.is_empty()
+        let now = s.projects[0].runs[0].clone()
+        assert now.question == "Destination?" && now.rev != old.rev
+        let other = std.json.encode(wish_of(s, .Reply(id, now.rev, "Printer")))
+        let cmd: Vec<str> = ["reply", "T-1", "--decision", decision_id(now), "Disk"]
+        assert obey(mut db, mut s, cmd.clone(), "/code")? == 0
+        let _ = do_wish(mut db, mut s, other)?
+        assert obey(mut db, mut s, cmd, "/code")? != 0
+        assert !reply_to(mut db, task, now, "Printer")?
+        assert db.query("SELECT run FROM decisions")?.len() == 1
+        assert text_at(db.query("SELECT answer FROM decisions")?, 0, 0) == "Disk"
+        assert db.query("SELECT id FROM runs WHERE live = 1 AND approved = 1")?.len() == 1
+        assert db.query("SELECT id FROM runs")?.len() == 2
     }
 }

@@ -40,6 +40,7 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) question: str = ""
     @std.Json(omit_empty) waiting: str = ""
     id: u64 = 0
+    rev: u64 = 0
     live: bool = false
     stop: bool = false
     // The tasks a lead proposed, until they are answered.
@@ -476,8 +477,8 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
         db.transaction_immediate { mut tx =>
+            if run_sql(mut tx, "UPDATE runs SET approved = 0, status = '$APPROVED', request = '', question = '' WHERE id = ? AND rev = ? AND live = 1 AND stop = 0 AND NOT EXISTS (SELECT 1 FROM decisions WHERE run = ? AND request = ? AND delivered = 0)", [num(r.id), num(r.rev), num(r.id), txt(job.request)])? != 1 { return }
             let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto) VALUES(?, ?, ?, 'allow', ?, ?)", [num(r.id), txt(job.request), txt(job.question), num(unix_now().to_u64()), num(if sent && !covered { 0 } else { 1 })])?
-            let _ = run_sql(mut tx, "UPDATE runs SET approved = 0, status = '$APPROVED' WHERE id = ?", [num(r.id)])?
         }?
         return
     }
@@ -488,13 +489,13 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     let status = if !job.request.is_empty() { WAITING } else if std.sys.Fs.exists("$dir/holding") ?? false { APPROVED }
         else if std.sys.Fs.exists("$dir/claimed") ?? false { RUNNING } else { QUEUED }
-    if status == r.status && job.request == r.request { return }
-    let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND request = ?",
-        [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?
+    if status == r.status && job.request == r.request && job.question == r.question { return }
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND stop = 0 AND request = ? AND question = ?",
+        [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request), txt(r.question)])?
 }
 
 fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
-    let rows = db.query("SELECT id, request, answer, run FROM decisions WHERE delivered = 0 ORDER BY id")?
+    let rows = db.query("SELECT id, request, answer, run, question FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
         if path == PLAN_REQUEST {
@@ -503,7 +504,8 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
             continue
         }
         // The worker removes a question that expired. Nothing is left to answer then.
-        if std.sys.Fs.exists(path) ?? false {
+        let active = !read_sql(mut db, "SELECT 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0 AND request = ''", [num(num_at(rows, i, 3))])?.is_empty()
+        if active && (std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.read_text("$path/question") ?? "") == text_at(rows, i, 4) {
             if !(std.sys.Fs.exists("$path/answer") ?? true) && !save_projects("$path/answer", text_at(rows, i, 2)) { continue }
         }
         let _ = run_sql(mut db, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(num_at(rows, i, 0))])?
@@ -790,7 +792,14 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         assert save_projects("$q/question", "Start?")
         hub_step(mut db, mut s)?
         assert s.projects[0].runs[1].status == "Waiting on you" && s.projects[0].runs[1].question == "Start?"
-        assert answer(mut db, r.id, q, true)?
+        let first = s.projects[0].runs[1].clone()
+        assert save_projects("$q/question", "Start revised work?")
+        hub_step(mut db, mut s)?
+        let revised = s.projects[0].runs[1].clone()
+        assert revised.question == "Start revised work?" && revised.rev != first.rev
+        assert !answer(mut db, r.id, first.rev, q, true)?
+        assert answer(mut db, r.id, revised.rev, q, true)?
+        assert !answer(mut db, r.id, revised.rev, q, false)?
         hub_step(mut db, mut s)?
         assert (std.sys.Fs.read_text("$q/answer") ?? "") == "allow" && s.projects[0].runs[1].request.is_empty()
         std.sys.Fs.remove_tree(q) ?? fail bsqlite.Error.Io

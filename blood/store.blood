@@ -307,13 +307,18 @@ fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } f
     any
 }
 
+// Linked boards preserve the hub's revision. Reopening even identical words creates a new decision.
+fn decision_id(r: Run) -> str { "${r.id}-${r.rev}" }
+
+const STALE_DECISION: str = "This decision changed or closed. Check Inbox for the current decision."
+
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
-fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn answer(mut db: bsqlite.Database, run: u64, rev: u64, request: str, ok: bool, note: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // An agent's question needs words, see reply_to.
     if request.is_empty() || request == ASK_REQUEST { return false }
     db.transaction_immediate { mut tx =>
-        let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at) SELECT id, request, question, ?, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
-            [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
+        let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at) SELECT id, request, question, ?, ? FROM runs WHERE id = ? AND rev = ? AND request = ? AND live = 1 AND stop = 0",
+            [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), num(rev), txt(request)])?
         if made == 1 {
             let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ? WHERE id = ?",
                 [txt(if ok { APPROVED } else { DECLINING }), num(run)])?
@@ -340,7 +345,7 @@ fn take_back(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs, std.s
     if !unread(r) { return false }
     if run_sql(mut db, "UPDATE runs SET status = '$CANCELLED', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = '' AND request = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
     // A worker already asks whether to start it.
-    answer(mut db, r.id, r.request, false, TAKEN)?
+    answer(mut db, r.id, r.rev, r.request, false, TAKEN)?
 }
 
 /// End a run. One that no machine has started is withdrawn at once. Its worker ends any other.
@@ -475,7 +480,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
             let .Some((n, k)) = if batched { tasks_at.lookup(task_id) } else { task_spot(s, task_id) } else { continue }
             let id = num_at(runs, i, 0)
             let j = (if batched { runs_at.lookup((n, id)) } else { run_in(s.projects[n], id) }) ?? s.projects[n].runs.len()
-            let run = Run { id, task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
+            let run = Run { id, rev: num_at(runs, i, 16), task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
                 session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
                 publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
                 waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
@@ -512,6 +517,8 @@ priv fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
 
 /// Put a loaded run in its project and keep the list of runs in progress in step with it.
 fn place(mut s: State, n: u64, j: u64, move run: Run) {
+    // A worker may take time to acknowledge stop. Its old card is already closed.
+    if run.stop { run.request = ""; run.question = "" }
     // A newly discovered finished run cannot have an entry in the live list.
     if !run.live && j == s.projects[n].runs.len() { s.projects[n].runs.push(move run); return }
     let live: Vec<Live> = []
@@ -588,7 +595,7 @@ test "two processes see each other's tasks, runs and answers" {
         assert sync(mut db, mut a)? && a.live.len() == 1 && a.projects[0].runs[0].status == "Queued"
         let _ = run_sql(mut db, "UPDATE runs SET request = '/q', question = 'Start?', job = '/j' WHERE id = ?", [num(id)])?
         assert sync(mut db, mut a)? && a.live[0].question == "Start?"
-        assert !answer(mut db, id, "/other", true)? && answer(mut db, id, "/q", false)? && !answer(mut db, id, "/q", true)?
+        assert !fixture_answer(mut db, id, "/other", true)? && fixture_answer(mut db, id, "/q", false)? && !fixture_answer(mut db, id, "/q", true)?
         assert !cancel(mut db, id)?
         set_after(mut db, second, [])?
         // A process that starts later loads the same board in one go.
@@ -688,4 +695,10 @@ test "batched run sync preserves indices, live order and late imported IDs" {
         assert sync(mut db, mut s)? && s.live.len() == 7 && s.projects[s.live[0].project].runs[s.live[0].index].id == live_ids[1]
         assert !sync(mut db, mut s)?
     }
+}
+
+/// Test fixtures that create requests directly with SQL have no rendered card.
+priv fn fixture_answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rev = num_at(read_sql(mut db, "SELECT rev FROM runs WHERE id = ?", [num(run)])?, 0, 0)
+    answer(mut db, run, rev, request, ok, note)?
 }

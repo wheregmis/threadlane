@@ -150,7 +150,11 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     if p.gone_as > 0 { return }
     let k = talk_with(s)
-    let asked = k is .Some(at) && p.runs.any(|r| r.task == at && r.live && r.request == ASK_REQUEST)
+    let send = Msg.Submit
+    for r in p.runs {
+        if k == .Some(r.task) && r.live && r.request == ASK_REQUEST { send = .ChatReply(r.id, r.rev); break }
+    }
+    let asked = send is .ChatReply(_, _)
     let small = narrow(mut v)
     let box = framed(mut v, 10.0)
     v.col("composer", ui.Box { style: box, gap: 8.0 }) { mut v =>
@@ -162,7 +166,7 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
             let (prev, _) = chat_line(p.draft, start - 1)
             v.text_box("previous", p.draft[prev..start - 1], .Fill, .Fixed(20.0), line)
         }
-        talk(s, mut v, "chat-entry", CHAT_BOX, if asked { "Answer ${chosen(s)}…" } else { "Message ${chosen(s)}…" }, p.draft, .Submit) { move value => .Edit(move value) }
+        talk(s, mut v, "chat-entry", CHAT_BOX, if asked { "Answer ${chosen(s)}…" } else { "Message ${chosen(s)}…" }, p.draft, send.clone()) { move value => .Edit(move value) }
         if end < p.draft.len() {
             let (_, next) = chat_line(p.draft, end + 1)
             v.text_box("next", p.draft[end + 1..next], .Fill, .Fixed(20.0), line)
@@ -173,7 +177,7 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
             if k is .Some(at) && !active(s, at) { ui.kit.icon_button(mut v, "fresh", "Start over with ${chosen(s)}", "plus", .Sm, .Ghost, theme(v), .PutAway(p.tasks[at].id, ARCHIVED)) }
             // The phone's photos cannot be chosen yet.
             if phone(mut v) {} else if small { ui.kit.icon_button(mut v, "attach", "Attach", "photo", .Sm, .Ghost, theme(v), .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
-            button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
+            button(mut v, "Send", "arrow.up", "Send", .Primary, send.clone())
         }
     }
 }
@@ -235,7 +239,7 @@ priv fn launch_line(s: State, at: u64, mut v: ui.View<Msg>) -> bool {
         let ink = body(mut v)
         para(mut v, "words", ask_title(first), ink)
         button(mut v, "back", "", "Take back", .Quiet, .TakeBack(r.id))
-        button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(r.id, job.request.clone(), true))
+        button(mut v, "Approve once", "checkmark", "Approve once", .Primary, .Answer(r.id, r.rev, job.request.clone(), true))
     }
     true
 }

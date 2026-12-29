@@ -29,7 +29,8 @@ const HELP: str = "Threadlane
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
     [--image FILE]                           Also for chat and reply: an image that goes with it
   threadlane show T-1                        Show a task's runs, results and changes
-  threadlane reply T-1 MESSAGE               Answer the task's agent, or send a follow-up to its last session
+  threadlane reply T-1 --decision ID MESSAGE Answer the question shown by inbox
+  threadlane reply T-1 MESSAGE               Send a follow-up to the last session
   threadlane publish T-1                     Ask to push the task's branch and open a draft pull request
   threadlane follow LINK [T-1] | unfollow LINK   Hear about a pull request or issue on GitHub, in a task of its own or in T-1
   threadlane review T-1 | LINK [AGENT]       Let an agent review finished work, or a pull request of this project
@@ -39,14 +40,15 @@ const HELP: str = "Threadlane
   threadlane stop T-1                        Stop the task's agent, or withdraw a run that has not started
   threadlane wait T-1                        Wait for the task's run, and fail if it did
   threadlane inbox                           List questions that wait for you
-  threadlane approve T-1 | decline T-1 [NOTE] Answer a task's question. The note tells the agent why
-  threadlane approve T-1 --always            Also allow this command or reading tool in this folder from now on
+  threadlane approve T-1 --decision ID      Allow the request shown by inbox
+  threadlane decline T-1 --decision ID [NOTE] Deny the request and optionally explain why
+  threadlane approve T-1 --decision ID --always            Also allow this command or reading tool in this folder from now on
   threadlane approvals lead|plans|reviews|workers|news on|off  Configure automatic work for this project
   threadlane approvals default MODE          Set the mode for new projects in this space
   threadlane approvals ceiling MODE          Limit all projects in this space
   threadlane approvals [ask | start | trust | auto] Show or set what this folder's agents may do without asking
-  threadlane approve T-1 --later             Keep the tasks it suggests for later instead of starting them
-  threadlane approve T-1 --only 1,3          Start only these of the tasks it suggests
+  threadlane approve T-1 --decision ID --later             Keep the tasks it suggests for later instead of starting them
+  threadlane approve T-1 --decision ID --only 1,3          Start only these of the tasks it suggests
   threadlane decisions                       List what was decided in this folder
   threadlane approvals remove N              Remove something that is always allowed
   threadlane routine WHEN AGENT TEXT [--on MACHINE]

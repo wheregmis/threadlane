@@ -403,20 +403,20 @@ test "keys open the palette, run its rows and answer only the question on screen
         press_on(mut s, mut scene, mut sh, .Key { key: .Char { ch: 50 }, mods: CMD })
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .Tick, mut cmds)
-        assert s.view.ask == "7-a" && !s.view.ask_ready
+        assert s.view.ask == "7-0" && !s.view.ask_ready
         on(mut s, .Tick, mut cmds)
         assert s.view.ask_ready
         press_on(mut s, mut scene, mut sh, .Key { key: .Down })
-        assert s.view.ask == "8-b"
+        assert s.view.ask == "8-0"
         // A note can be typed right after its button.
         let card = ui.key("window").child("middle").child("project").child("requests").child("request0-1")
         press_on(mut s, mut scene, mut sh, .Activate { id: card.child("answer").child("why").child("action") })
         press_on(mut s, mut scene, mut sh, .Commit { text: "Not now" })
-        assert s.view.why_for == "8-b" && s.view.why == "Not now"
+        assert s.view.why_for == "8-0" && s.view.why == "Not now"
         // Its answer arrived from elsewhere. The other question opens, and a key pressed now does nothing.
         s.live[1].request = ""
         on(mut s, .Tick, mut cmds)
-        assert s.view.ask == "7-a" && !s.view.ask_ready
+        assert s.view.ask == "7-0" && !s.view.ask_ready
         on(mut s, .Tick, mut cmds)
         assert s.view.ask_ready
     }

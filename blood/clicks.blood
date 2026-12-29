@@ -669,7 +669,7 @@ test "a phone has every page behind its tabs, and answers a question" {
         let .Some((x, y)) = find_label(scene, "Approve once", h.high) else { assert false; return }
         send(mut h, mut scene, .Down { x, y })
         send(mut h, mut scene, .Up { x, y })
-        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, true)
+        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, _, true)
         h.sent = []
         assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
         assert tap(mut h, mut db, mut scene, mut sh, "Back to Tasks") && h.s.task is .None
