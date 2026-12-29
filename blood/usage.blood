@@ -83,7 +83,7 @@ fn both(a: Used, b: Used) -> Used { Used { input: a.input + b.input, output: a.o
 /// Add a turn to its run. A run has more than one when it was tried again or asked something.
 fn note_use(mut db: bsqlite.Database, home: str, r: Run, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let agent = agent_index(r.agent)
-    if !reply.windows.is_empty() && reply.windows.len() <= 8 && !r.node.is_empty() && agent < 2 { let _ = save_projects(plan_path(home, r.node, agent), std.json.encode(Limits { at: unix_now(), windows: reply.windows.clone() })) }
+    if !reply.windows.is_empty() && reply.windows.len() <= 8 && !r.node.is_empty() && agent < 2 { let _ = save_projects(plan_path(home, r.node, agent), std.json.encode(Limits { at: reply.quota_at, windows: reply.windows.clone() })) }
     if r.agent == "Codex" && !r.node.is_empty() {
         let key = "credits:${hash_of(r.node)}"
         if workspace_empty(reply) { set_option(mut db, key, "blocked")? }
@@ -396,7 +396,7 @@ test "a run adds up its turns, and a follow-up counts only its own" {
             if !more {
                 let worker = r.clone()
                 worker.node = "Office-Linux"
-                let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
+                let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", quota_at: 100, windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
                 let wire = std.json.encode(denied)
                 let received = std.json.decode<Reply>(wire) ?? Reply { status: "Invalid", output: "" }
                 assert workspace_empty(received) && received.windows.len() == 1
@@ -406,7 +406,7 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 let samples = stored_limits("/board", s.nodes)
                 assert samples[0].windows.is_empty()
                 assert samples[AGENTS.len()].windows.len() == 1
-                samples[AGENTS.len()].at = 100
+                assert samples[AGENTS.len()].at == 100
                 let line = provider_status(s, worker.node, 0, samples, 101)
                 assert line.contains("Workspace credits exhausted") && line.contains("60%")
                 note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
