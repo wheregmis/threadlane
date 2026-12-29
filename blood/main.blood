@@ -115,7 +115,27 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+// The sidebar is visible on every page. Build both project and machine badges in one live-job pass.
+priv struct SidebarLive { asks: Vec<u64>, running: Vec<bool>, busy_nodes: u64 }
+
+priv fn sidebar_live(s: State) -> SidebarLive {
+    let asks: Vec<u64> = Vec.filled(s.projects.len(), 0u64)
+    let running: Vec<bool> = Vec.filled(s.projects.len(), false)
+    let busy = Set.new<str>()
+    for job in s.live {
+        if job.project >= s.projects.len() { continue }
+        if job.request.is_empty() { running[job.project] = true } else { asks[job.project] += 1 }
+        if !job.dir.is_empty() && job.index < s.projects[job.project].runs.len() {
+            let _ = busy.insert(s.projects[job.project].runs[job.index].node.clone())
+        }
+    }
+    let busy_nodes = 0u64
+    for node in s.nodes { if busy.contains(node) { busy_nodes += 1 } }
+    SidebarLive { asks: move asks, running: move running, busy_nodes }
+}
+
 fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let live = sidebar_live(s)
     let side = v.style(ui.Style { bg: .Some(rgb(v, SIDE)), pad: ui.Insets.all(10.0) })
     v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, style: side }) { mut v =>
         // The window buttons sit over this corner on a Mac.
@@ -145,22 +165,15 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             let old: Vec<u64> = []
             for i in 0..s.projects.len() {
                 if s.projects[i].gone_as > 0 { if s.projects[i].gone_as == ARCHIVED { old.push(i) }; continue }
-                let count = 0u64
-                let running = false
-                for job in s.live {
-                    if job.project != i { continue }
-                    if job.request.is_empty() { running = true } else { count += 1 }
-                }
                 let here = s.project == i && (s.view.creating || !shared_page(s.view.page))
-                nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), count, running, here, .Pick(i))
+                nav(mut v, "project$i", if here { "folder.fill" } else { "folder" }, short_label(project_name(s.projects[i]), 19), live.asks[i], live.running[i], here, .Pick(i))
             }
             if !old.is_empty() {
                 nav(mut v, "archived", if s.view.old_shown { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", 0, false, false, .OldProjects)
                 if s.view.old_shown { for i in old { nav(mut v, "project$i", "archivebox", short_label(project_name(s.projects[i]), 19), 0, false, s.project == i && !shared_page(s.view.page), .Pick(i)) } }
             }
         }
-        let busy_nodes = 0u64
-        for node in s.nodes { if busy(s, node) { busy_nodes += 1 } }
+        let busy_nodes = live.busy_nodes
         let here = s.view.page == .Machines && !s.view.creating
         let foot = ui.Style {
             bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, CARD) }), hover_bg: .Some(if here { wash(v, SIDE, BLOOD, 0.20) } else { rgb(v, HOVER) })
@@ -380,4 +393,22 @@ test "sidebar waiting rows open the exact question, even from another project" {
     assert s.view.page == .Inbox && s.view.ask == "12-ask-1" && !s.view.ask_ready
     on(mut s, going_action(s, 1), mut cmds)
     assert s.project == 1 && s.view.page == .Tasks && s.task == .Some(0)
+}
+
+test "one sidebar job pass matches project badges and busy machine counts" {
+    let s = State { projects: [
+        Project { runs: [Run { task: 0, agent: "Codex", status: QUEUED, node: "Local" }, Run { task: 0, agent: "Codex", status: RUNNING, node: "Local" }] },
+        Project { runs: [Run { task: 0, agent: "Claude", status: WAITING, node: "mac" }, Run { task: 0, agent: "Claude", status: WAITING, node: "mac" }] },
+        Project { gone_as: ARCHIVED, runs: [Run { task: 0, agent: "Claude", status: RUNNING, node: "removed" }] },
+        Project {}
+    ], nodes: ["Local", "mac", "idle"],
+       live: [Live { project: 0, index: 0, dir: "" }, Live { project: 0, index: 1, dir: "a" }, Live { project: 1, index: 0, dir: "b", request: "ask1" }, Live { project: 1, index: 1, dir: "c", request: "ask2" }, Live { project: 2, index: 0, dir: "d" }] }
+    let got = sidebar_live(s)
+    assert got.asks == [0u64, 2, 0, 0] && got.running == [true, false, true, false]
+    let count = 0u64
+    for node in s.nodes { if busy(s, node) { count += 1 } }
+    assert got.busy_nodes == count && count == 2
+    s.live = []
+    let empty = sidebar_live(s)
+    assert empty.asks == [0u64, 0, 0, 0] && empty.running == [false, false, false, false] && empty.busy_nodes == 0
 }
