@@ -111,22 +111,38 @@ fn mark_row(mut s: State, row: u64, extend: bool) {
 fn quotes(s: State) -> str {
     if s.view.review.marked.is_empty() || s.view.review.run >= s.projects[s.project].runs.len() { return "" }
     let d = read_diff(s.projects[s.project].runs[s.view.review.run].changes)
-    let out = ""
+    quote_rows(d, s.view.review.marked)
+}
+
+/// Walk the selected rows once, in diff order, and append each line without copying the text so far.
+priv fn quote_rows(d: Diff, marked: Vec<u64>) -> str {
+    let marks = marked.clone()
+    marks.sort()
+    let pick = 0u64
+    let out = std.bytes.Bytes.new()
     for f in d.files {
         let last: Option<u64> = .None
-        for n in f.first..f.end {
-            if !s.view.review.marked.contains(n) { continue }
+        while pick < marks.len() && marks[pick] < f.first { pick += 1 }
+        while pick < marks.len() && marks[pick] < f.end {
+            let n = marks[pick]
+            // A restored selection can be unordered or contain duplicates; the same row is still quoted only once.
+            while pick < marks.len() && marks[pick] == n { pick += 1 }
             let r = d.rows[n]
-            // Rows that touch make one quote.
-            if last != .Some(n - 1) || n == 0 {
+            if n == 0 || last != .Some(n - 1) {
                 let gone = if r.side == .Removed { " (removed)" } else { "" }
-                out = "$out${if out.is_empty() { "" } else { "\n" }}${f.path}, line ${r.no}$gone:\n"
+                if out.len() > 0 { out.push_byte(10u8) }
+                out.push_str("${f.path}, line ${r.no}$gone:\n")
             }
-            out = "$out> ${match r.side { .Added => "+", .Removed => "-", _ => " " }}${r.text}\n"
+            out.push_str("> ")
+            out.push_str(match r.side { .Added => "+", .Removed => "-", _ => " " })
+            out.push_str(r.text)
+            out.push_byte(10u8)
             last = .Some(n)
         }
+        if pick == marks.len() { break }
     }
-    if out.is_empty() { "" } else { "$out\n" }
+    if out.len() > 0 { out.push_byte(10u8) }
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 fn counts(mut v: ui.View<Msg>, added: u64, removed: u64) {
@@ -366,4 +382,16 @@ test "review gives one file the whole pane and keeps narrow multi-file navigatio
         on(mut s, .Review(0, 0), mut cmds)
         s.projects[0].runs[0].changes = first.clone()
     }
+}
+
+test "large sparse review quotes keep file order, gaps, and unique rows" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("diff --git a/a.txt b/a.txt\n@@ -0,0 +1,5000 @@\n")
+    for n in 1..5001u64 { text.push_str("+row $n\n") }
+    text.push_str("diff --git a/b.txt b/b.txt\n@@ -1,2 +1 @@\n-old\n next\n")
+    let d = read_diff(text.to_str() ?? "")
+    assert d.rows.len() == 5004 && d.files.len() == 2
+    // Sparse, reversed and duplicated marks must have the same result as a scan of the full diff.
+    assert quote_rows(d, [5003, 1, 2500, 5000, 5002, 1, 99999, 2]) == "a.txt, line 1:\n> +row 1\n> +row 2\n\na.txt, line 2500:\n> +row 2500\n\na.txt, line 5000:\n> +row 5000\n\nb.txt, line 1 (removed):\n> -old\n>  next\n\n"
+    assert quote_rows(d, []) == "" && quote_rows(d, [99999]) == ""
 }
