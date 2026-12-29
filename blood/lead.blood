@@ -22,6 +22,10 @@ const PLAN_LIMIT: u64 = 12
     tasks: Vec<Step> = []
     @std.Json(omit_empty) manage: Option<Management> = .None
     @std.Json(omit_empty) ask: str = ""
+    // A permission or consequential choice belongs to the person, never the lead.
+    owner: bool = false
+    // Explicit request to hand off this delegated worktree to ordinary approvals.
+    interactive: bool = false
     @std.Json(omit_empty) options: Vec<str> = []
     // The number of the choice the agent would take, from 1, and its reason. 0 when it has none.
     pick: u64 = 0
@@ -121,6 +125,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
     }
     if problem.is_empty() { problem = board_problem(plan, team) }
     if problem.is_empty() { problem = management_problem(plan, team) }
+    if problem.is_empty() && (plan.owner || plan.interactive) && (!just_asks(plan) || !plan.owner) { problem = "An owner decision must be one question without other actions." }
     if !problem.is_empty() { plan = Plan {} }
     Answer { message, plan, problem }
 }
@@ -204,10 +209,16 @@ fn plan_rows(question: str) -> (Vec<Vec<str>>, Vec<str>) {
 
 /// Store a lead's answer. A plan keeps the run open until the person answers it.
 fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !r.stop && reply.status.starts_with("Failed") {
+        let a = read_plan(reply.output, s.team)
+        if a.problem.is_empty() && a.plan.owner && !a.plan.interactive && just_asks(a.plan) && hold(mut db, s, r, dir, reply, a, WAITING)? { return }
+    }
     if reply.status == DONE {
         let a = read_plan(reply.output, s.team)
+        if a.plan.interactive { a.problem = "Only delegated work on its own worktree can request an ordinary-approval handoff." }
         if !a.problem.is_empty() && send_back(mut db, s, r, reply, a)? { discard(dir); return }
         if !a.problem.is_empty() {
+            if hold_blocker(mut db, s, r, dir, reply, a)? { return }
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
@@ -230,7 +241,7 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
     let changes: Vec<Change> = []
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
-        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
+        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role, r.delegated, r.prompt, r.output, t.title FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
         if rows.is_empty() { return }
         let made: Vec<u64> = []
         if ok {
@@ -272,10 +283,19 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
             if !unwanted.is_empty() { let _ = run_sql(mut tx, "UPDATE runs SET output = ltrim(output || ?, char(10)) WHERE id = ?", [txt("\n\n$UNWANTED${std.text.join(unwanted, "; ")}"), num(run)])? }
         }
         let _ = run_sql(mut tx, "UPDATE runs SET status = ?, plan = ?, live = 0 WHERE id = ?", [txt(if ok || num_at(rows, 0, 7) != GOAL { DONE } else { DECLINED }), txt(if made.is_empty() { "" } else { std.json.encode(Plan { made }) }), num(run)])?
-        // The reason goes back to the same session, so the agent can propose something better.
-        if !refusal(said).is_empty() && !text_at(rows, 0, 8).is_empty() {
-            let _ = enqueue(mut tx, num_at(rows, 0, 1), Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), approved: true
-                prompt: "$DECLINED_PLAN${refusal(said)}" })?
+        // The reason goes back without widening the agent's permissions; delegated work needs a fresh session.
+        let delegated = text_at(rows, 0, 11)
+        if !refusal(said).is_empty() && (!text_at(rows, 0, 8).is_empty() || !delegated.is_empty()) {
+            let before = Run { task: 0, agent: text_at(rows, 0, 2), role: text_at(rows, 0, 10), model: text_at(rows, 0, 5), status: "", node: text_at(rows, 0, 3), session: text_at(rows, 0, 8), tree: text_at(rows, 0, 9), delegated: delegated.clone(), prompt: text_at(rows, 0, 12), output: text_at(rows, 0, 13) }
+            let next = before.clone()
+            next.prompt = "$DECLINED_PLAN${refusal(said)}"
+            next.approved = delegated.is_empty()
+            if !delegated.is_empty() {
+                next.session = ""
+                next.prompt = fresh_decision_prompt(before, text_at(rows, 0, 14), "The person declined your suggested tasks. Continue only within your existing permissions.", next.prompt)
+                next.output = ""
+            }
+            let _ = enqueue(mut tx, num_at(rows, 0, 1), next)?
         }
     }?
     // These may fail one by one, so each says how it went.
@@ -482,5 +502,29 @@ test "one approval starts a plan, and its lead hears back once" {
         let r = s.projects[0].runs[3].clone()
         assert s.projects[0].runs.len() == 4 && r.task == 0 && r.session == "lead-1"
         assert r.prompt.contains("no compiler") && r.prompt.contains("Did not start. It waits for T-2.")
+    }
+}
+
+test "declining delegated suggestions continues the same restricted task, not an ordinary session" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Ship", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Claude", role: "Engineer", model: "sonnet", status: "", node: "Local", tree: "T-1-copy", delegated: "work", prompt: "Build the feature" })?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        settle_turn(mut db, s, s.projects[0].runs[0], "/none", Reply { status: DONE, output: "Part done.\n```threadlane\n{\"tasks\":[{\"title\":\"More work\"}]}\n```", session: "restricted" })?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[0].request == PLAN_REQUEST
+        assert answer(mut db, id, PLAN_REQUEST, false, "Finish this task instead")?
+        deliver(mut db, s)?
+        deliver(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].tasks.len() == 1 && s.projects[0].runs.len() == 2
+        let next = s.projects[0].runs[1]
+        assert next.live && next.agent == "Claude" && next.role == "Engineer" && next.model == "sonnet" && next.node == "Local" && next.tree == "T-1-copy"
+        assert next.delegated == "work" && next.session.is_empty() && !next.approved && next.prompt.contains("Build the feature") && next.prompt.contains("Finish this task instead")
     }
 }

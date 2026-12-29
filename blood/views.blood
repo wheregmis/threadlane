@@ -304,7 +304,7 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             if !s.view.notice.is_empty() { banner(mut v, "notice", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             // One reply box continues the newest session. Older ones resume from their own row.
             let last: Option<u64> = .None
-            for j in 0..p.runs.len() { if p.runs[j].task == k && !p.runs[j].session.is_empty() && !taken_back(p.runs[j]) { last = .Some(j) } }
+            for j in 0..p.runs.len() { if p.runs[j].task == k && (p.runs[j].request == ASK_REQUEST || !p.runs[j].session.is_empty()) && !taken_back(p.runs[j]) { last = .Some(j) } }
             let asked = last is .Some(j) && p.runs[j].request == ASK_REQUEST
             let waits = last is .Some(j) && waits_only(p.runs[j])
             if away(p, k) == 0 && (!running || asked || waits) && last is .Some(j) {
@@ -573,9 +573,14 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             }
         }
         if job.request == ASK_REQUEST {
+            if owner_asks(run) {
+                para(mut v, "owner", "Only you can answer this decision. Existing permissions still apply.", meta(mut v))
+                let context = spoken(run)
+                if !context.is_empty() { para(mut v, "context", context, muted(mut v)) }
+            }
             let (pick, why) = recommended(run)
             v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
-            if pick > 0 { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
+            if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
             if many == 0 { return }
             if writing {
                 let box = framed(mut v, 8.0)

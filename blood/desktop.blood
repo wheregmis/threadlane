@@ -42,7 +42,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     let i = s.project
     if j >= s.projects[i].runs.len() { return }
     let r = s.projects[i].runs[j].clone()
-    if s.task != .Some(r.task) || r.session.is_empty() { return }
+    if s.task != .Some(r.task) || (r.session.is_empty() && r.request != ASK_REQUEST) { return }
     if s.view.follow.trim().is_empty() {
         s.view.notice = "Enter a follow-up before resuming."
         return
@@ -50,6 +50,7 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     let text = "${quotes(s)}${s.view.follow.trim()}"
     if r.request == ASK_REQUEST {
         if reply_to(mut db, s.projects[i].tasks[r.task].id, r, text, packed(s))? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
+        else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
         return
     }
     let run = Run { task: r.task, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt: text, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
@@ -92,6 +93,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         if r.live && !waits_only(r) {
             if r.request == ASK_REQUEST {
                 if reply_to(mut db, p.tasks[r.task].id, r, text, packed(s))? { s.projects[i].draft = ""; drop_pictures(mut s) }
+                else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
                 return
             }
             if !r.request.is_empty() { s.view.notice = "Answer ${chosen(s)}'s question first."; return }
@@ -439,6 +441,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             let p = s.projects[n]
             let r = p.runs[j]
             if reply_to(mut db, p.tasks[r.task].id, r, text)? { s.view.why = ""; s.view.why_for = "" }
+            else { s.view.notice = "This decision changed or is no longer open. Review the current card in Inbox." }
         }
         .FollowLink => {
             let (wrong, _) = follow_thread(mut db, s, i, s.projects[i].task_draft, 0)?

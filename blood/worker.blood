@@ -12,6 +12,8 @@ namespace threadlane
     review: bool = false
     @std.Json(omit_empty) delegated: str = ""
     @std.Json(omit_empty) tree: str = ""
+    // A handoff must reuse the original copy, never create or substitute a checkout.
+    existing: bool = false
     publish: bool = false
     // What an agent asked for on GitHub. A publish ticket without any opens a draft pull request.
     @std.Json(omit_empty) deeds: Vec<Deed> = []
@@ -176,6 +178,7 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     let t = std.json.decode<Ticket>(raw) ?? return .None
     if t.agent >= AGENTS.len() || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
+    if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
@@ -229,21 +232,21 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !t.tree.is_empty() {
         let prefix = git(cwd, ["rev-parse", "--show-prefix"])
         if prefix.status == DONE {
-            let made = prepare(home, cwd, t.tree, t.bases, t.base)
+            let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
             if made.status != DONE {
                 return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
             }
             root = made.output.clone()
             place = std.path.normalize("$root/${prefix.output}")
             for b in t.also {
-                let more = prepare(annex(home, b), b.dir, t.tree, t.bases, b.base)
+                let more = if t.existing { existing_copy(annex(home, b), b.dir, t.tree) } else { prepare(annex(home, b), b.dir, t.tree, t.bases, b.base) }
                 if more.status == DONE { continue }
                 more.output = "${b.name}: ${more.output}"
                 return if save_projects("$dir/result", std.json.encode(more)) { 0u8 } else { 2u8 }
             }
         } else {
-            if !t.delegated.is_empty() {
-                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation requires a Git worktree." })) { 0u8 } else { 2u8 }
+            if !t.delegated.is_empty() || t.existing {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Delegation or its handoff requires the original Git worktree." })) { 0u8 } else { 2u8 }
             }
             t.tree = ""
             note = "Not a Git checkout, so the agent ran read-only.\n"
@@ -502,6 +505,16 @@ test "a shared ticket can only be claimed once" {
         let t = Ticket { node: "build", agent: 0, prompt: "check", review: true }
         assert save_projects("$dir/ticket", std.json.encode(t))
         assert read_ticket(dir).is_some()
+        // The fresh handoff can retry in the same ordinary session, but never publish or become delegated.
+        t.existing = true
+        t.tree = "T-1-copy"
+        t.session = "ordinary-retry"
+        assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_some()
+        t.publish = true
+        assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_none()
+        t.publish = false
+        t.delegated = "work"
+        assert save_projects("$dir/ticket", std.json.encode(t)) && read_ticket(dir).is_none()
         assert valid_label("build-2")
         assert !valid_label("Local")
         assert !valid_label("../bad")

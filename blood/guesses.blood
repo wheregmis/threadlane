@@ -38,7 +38,7 @@ fn to_guess(s: State) -> Vec<(u64, u64)> {
     if judge_of(s).is_none() { return move out }
     for job in s.live {
         let r = s.projects[job.project].runs[job.index]
-        if choices(r).len() > 1 && !s.guesses.any(|g| g.run == r.id) { out.push((job.project, job.index)) }
+        if !owner_asks(r) && choices(r).len() > 1 && !s.guesses.any(|g| g.run == r.id) { out.push((job.project, job.index)) }
     }
     move out
 }

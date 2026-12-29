@@ -522,6 +522,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if r.status == NEXT || (verb == "inbox" && job.request.is_empty()) { continue }
         count += 1
         say(describe(p, r.task, s.options))
+        if owner_asks(r) && !spoken(r).is_empty() { say("    ${spoken(r).replace("\n", "\n    ")}") }
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
@@ -989,7 +990,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
         let from: Option<u64> = .None
         for x in 0..p.runs.len() {
             let old = p.runs[x]
-            if old.task == k && (if verb == "reply" { !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
+            if old.task == k && (if verb == "reply" { old.request == ASK_REQUEST || !old.session.is_empty() } else { !old.changes.is_empty() }) { from = .Some(x) }
         }
         // The note about work that is not on GitHub is for one copy, and another machine may have newer work.
         if verb == "publish" { for x in pulls_of(s, p.tasks[k].id) { if x.behind > 0 { from = run_in(p, x.behind) } } }
