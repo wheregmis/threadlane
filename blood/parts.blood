@@ -154,6 +154,17 @@ fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: 
     }
 }
 
+/// A small button that is only a symbol. Its words are for a screen reader. The library's own draws letters in place of
+/// symbols on Linux, too small to read.
+fn icon_button(mut v: ui.View<Msg>, key: str, spoken: str, symbol: str, kind: Kind, move msg: Msg) {
+    let quiet = !(kind is .Secondary)
+    let st = ui.Style {
+        bg: .Some(if quiet { ui.Color.clear() } else { rgb(v, RAISED) }), hover_bg: .Some(if quiet { rgb(v, HOVER) } else { rgb(v, PICKED) })
+        border_w: 1.0, border: .Some(if quiet { ui.Color.clear() } else { rgb(v, EDGE) }), radius: 7.0
+    }
+    press(mut v, key, spoken, 0u8, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }, st, move msg) { mut v => icon(mut v, "icon", symbol, 13.0, MUTED) }
+}
+
 fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
     let (bg, hover, edge, color) = match kind {
         .Accent => (rgb(v, BLOOD), rgb(v, 0xc01a32), rgb(v, BLOOD), WHITE)
@@ -233,7 +244,7 @@ fn chip(mut v: ui.View<Msg>, key: str, status: str) {
 }
 
 /// One line of a choice, with a quiet note on the right. `many` marks a list where several can be on.
-priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: bool, move msg: Msg, many: bool = false) {
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: bool, move msg: Msg, many: bool = false, room: f32 = 0.0) {
     let st = ui.Style {
         bg: .Some(if selected { rgb(v, PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, HOVER))
         radius: 7.0, pad: ui.Insets.xy(8.0, 0.0)
@@ -243,7 +254,7 @@ priv fn choice(mut v: ui.View<Msg>, key: str, label: str, note: str, selected: b
         let off = if many { "square" } else { "circle" }
         icon(mut v, "icon", if selected { on } else { off }, 12.0, if selected { BLOOD } else { FAINT })
         let ink = face(mut v, 13.0, ui.FACE_MEDIUM, if selected { INK } else { MUTED })
-        v.text("label", label, ink)
+        v.text("label", if room > 0.0 { fitted(mut v, label, ui.Font.sized(13.0, ui.FACE_MEDIUM), room) } else { label.clone() }, ink)
         push(mut v)
         if !note.is_empty() {
             let quiet = meta(mut v)
@@ -318,7 +329,8 @@ fn nothing(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, next: |mut
         let head = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         v.text("title", title, head)
         let quiet = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(v, MUTED)) })
-        v.text_box("detail", detail, .Fixed(if phone(mut v) { v.width() - 72.0 } else { 400.0 }), .Hug, quiet)
+        // One line is only as wide as its words, so it is centred even where the text itself is not.
+        v.col("words", ui.Box { w: .Hug, max_w: if phone(mut v) { v.width() - 72.0 } else { 400.0 } }) { mut v => v.text("detail", detail, quiet) }
         v.spacer("gap2", .Fixed(1.0), .Fixed(6.0))
         next(mut v)
     }

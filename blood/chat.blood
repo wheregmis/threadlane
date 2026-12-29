@@ -170,9 +170,9 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
             push(mut v)
-            if k is .Some(at) && !active(s, at) { ui.kit.icon_button(mut v, "fresh", "Start over with ${chosen(s)}", "plus", .Sm, .Ghost, theme(v), .PutAway(p.tasks[at].id, ARCHIVED)) }
+            if k is .Some(at) && !active(s, at) { button(mut v, "fresh", "plus", "New chat", .Quiet, .PutAway(p.tasks[at].id, ARCHIVED)) }
             // The phone's photos cannot be chosen yet.
-            if phone(mut v) {} else if small { ui.kit.icon_button(mut v, "attach", "Attach", "photo", .Sm, .Ghost, theme(v), .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
+            if phone(mut v) {} else if small { icon_button(mut v, "attach", "Attach", "photo", .Quiet, .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
             button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
         }
     }
