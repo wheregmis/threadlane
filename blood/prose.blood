@@ -130,12 +130,12 @@ priv fn take(mut out: Vec<Piece>, mut look: Piece, mut label: str, i: md.Inline)
     match i {
         .Text { text } | .Html { text } => {
             let words = std.text.from_utf8_lossy(text)
-            label = "$label$words"
+            if !look.link.is_empty() { label = "$label$words" }
             add_piece(mut out, Piece { text: words, ..look.clone() })
         }
         .Code { text } => {
             let words = std.text.from_utf8_lossy(text)
-            label = "$label$words"
+            if !look.link.is_empty() { label = "$label$words" }
             add_piece(mut out, Piece { text: words, code: true, ..look.clone() })
         }
         .Autolink { kind: _, text, safe } => {
@@ -160,10 +160,19 @@ priv fn add_piece(mut out: Vec<Piece>, move p: Piece) {
     if p.text.is_empty() { return }
     if out.len() > 0 {
         let last = out.len() - 1
-        let same = Piece { text: p.text.clone(), ..out[last].clone() }
-        if same == p && out[last].text != "\n" { out[last].text = "${out[last].text}${p.text}"; return }
+        if same_look(out[last], p) && out[last].text != "\n" { out[last].text = "${out[last].text}${p.text}"; return }
     }
     out.push(move p)
+}
+
+/// Comparing styles should not copy either text, particularly the growing piece on a long line.
+priv fn same_look(a: Piece, b: Piece) -> bool {
+    a.bold == b.bold && a.italic == b.italic && a.code == b.code && a.gone == b.gone && a.link == b.link
+}
+
+/// Carry only the formatting to a smaller word; do not copy its source paragraph's text.
+priv fn with_text(p: Piece, move text: str) -> Piece {
+    Piece { text, bold: p.bold, italic: p.italic, code: p.code, gone: p.gone, link: p.link.clone() }
 }
 
 /// The address when it is one the browser opens, or nothing. Files and other schemes are not links here.
@@ -232,8 +241,7 @@ priv fn wrap(line: Vec<Piece>, width: f32, measure: |Piece| -> f32) -> Vec<Vec<P
                     let p = group[k].clone()
                     if k == 0 && space > 0.0 {
                         let last = rows[r].len() - 1
-                        let same = Piece { text: p.text.clone(), ..rows[r][last].clone() } == p
-                        if same { rows[r][last].text = "${rows[r][last].text} ${p.text}"; continue }
+                        if same_look(rows[r][last], p) { rows[r][last].text = "${rows[r][last].text} ${p.text}"; continue }
                         // The space belongs to plain text, so links and code do not grow by it.
                         if !p.code && p.link.is_empty() { p.text = " ${p.text}" }
                         else if !rows[r][last].code && rows[r][last].link.is_empty() { rows[r][last].text = "${rows[r][last].text} " }
@@ -253,7 +261,7 @@ priv fn wrap(line: Vec<Piece>, width: f32, measure: |Piece| -> f32) -> Vec<Vec<P
             // A word wider than the line, such as a long path, is cut where the line ends.
             let rest = words[w].clone()
             loop {
-                let part = Piece { text: rest.clone(), ..line[i].clone() }
+                let part = with_text(line[i], rest.clone())
                 let wide = measure(part)
                 if wide <= width || rest.len() < 2 { size += wide; group.push(move part); break }
                 let cut = (rest.len().to_f32() * width / wide).to_u64()
@@ -363,4 +371,24 @@ test "a line with code in it never gets more words than it has room for" {
             assert used <= width.to_f32()
         }
     }
+}
+
+test "prose coalesces only identical looks and keeps link host warnings" {
+    let out: Vec<Piece> = []
+    add_piece(mut out, plain("first "))
+    add_piece(mut out, plain("second"))
+    add_piece(mut out, bold("bold"))
+    add_piece(mut out, Piece { text: "code", code: true, bold: true })
+    add_piece(mut out, Piece { text: "gone", gone: true, bold: true })
+    add_piece(mut out, Piece { text: "link", bold: true, link: "https://a.dev" })
+    add_piece(mut out, Piece { text: "ed", bold: true, link: "https://a.dev" })
+    add_piece(mut out, Piece { text: "other", bold: true, link: "https://b.dev" })
+    assert out.len() == 6 && out[0].text == "first second" && out[4].text == "linked" && out[5].text == "other"
+    assert with_text(out[4], "part") == Piece { text: "part", bold: true, link: "https://a.dev" }
+    let .Words { line, level: _ } = parse("Ordinary text **outside** a link. [**a.dev**](https://a.dev/path) [**docs**](https://b.dev/path) [bad](javascript:alert)\n")[0].body else { assert false; return }
+    assert !line.any(|p| p.text.contains("(a.dev)")) && line.any(|p| p.text.contains("(b.dev)"))
+    assert !line.any(|p| p.text.contains("bad") && !p.link.is_empty())
+    let rows = wrap([Piece { text: "one two three four", italic: true, link: "https://a.dev" }], 70.0, ten)
+    assert rows.len() == 3
+    for row in rows { for piece in row { assert piece.italic && piece.link == "https://a.dev" } }
 }
