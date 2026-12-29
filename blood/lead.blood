@@ -244,8 +244,8 @@ fn accept_plan(mut db: bsqlite.Database, s: State, decision: u64, run: u64, said
     let ok = said == "allow" || said == "later" || !only.is_empty()
     let changes: Vec<Change> = []
     db.transaction_immediate { mut tx =>
-        let _ = run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(decision)])?
-        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role, r.delegated, r.prompt, r.output, t.title FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1", [num(run)])?
+        if run_sql(mut tx, "UPDATE decisions SET delivered = 1 WHERE id = ? AND run = ? AND delivered = 0", [num(decision), num(run)])? != 1 { return }
+        let rows = read_sql(mut tx, "SELECT r.plan, r.task, r.agent, r.node, t.project, r.model, t.goal, t.chat, r.session, r.tree, r.role, r.delegated, r.prompt, r.output, t.title FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.live = 1 AND r.stop = 0 AND r.request = '' AND r.status = ?", [num(run), txt(if ok { APPROVED } else { DECLINING })])?
         if rows.is_empty() { return }
         let made: Vec<u64> = []
         if ok {
@@ -441,7 +441,7 @@ test "only the chosen tasks of a plan start, and the lead hears which were not w
         let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(run)])?
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
-        assert answer(mut db, run, PLAN_REQUEST, true, "${ONLY}[1,3]")?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true, "${ONLY}[1,3]")?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         let p = s.projects[0].clone()
@@ -473,7 +473,7 @@ test "approved Lead steps use role then project then available workers" {
         let _ = run_sql(mut db, "UPDATE runs SET request = '$PLAN_REQUEST', question = 'Start?', plan = ? WHERE id = ?", [txt(std.json.encode(plan)), num(run)])?
         let s = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut s)?
-        assert answer(mut db, run, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, run, PLAN_REQUEST, true)?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?
         s.nodes = ["Local", "Office-Linux"]
@@ -556,7 +556,7 @@ test "one approval starts a plan, and its lead hears back once" {
         assert s.live[0].request == PLAN_REQUEST && s.live[0].dir.is_empty() && s.projects[0].runs[0].output == "Build, then test."
         hub_step(mut db, mut s)?
         assert s.projects[0].tasks.len() == 1 && s.live[0].dir.is_empty()
-        assert answer(mut db, s.projects[0].runs[0].id, PLAN_REQUEST, true)?
+        assert fixture_answer(mut db, s.projects[0].runs[0].id, PLAN_REQUEST, true)?
         hub_step(mut db, mut s)?
         hub_step(mut db, mut s)?
         let p = s.projects[0].clone()
@@ -595,7 +595,7 @@ test "declining delegated suggestions continues the same restricted task, not an
         settle_turn(mut db, s, s.projects[0].runs[0], "/none", Reply { status: DONE, output: "Part done.\n```threadlane\n{\"tasks\":[{\"title\":\"More work\"}]}\n```", session: "restricted" })?
         let _ = sync(mut db, mut s)?
         assert s.projects[0].runs[0].request == PLAN_REQUEST
-        assert answer(mut db, id, PLAN_REQUEST, false, "Finish this task instead")?
+        assert fixture_answer(mut db, id, PLAN_REQUEST, false, "Finish this task instead")?
         deliver(mut db, s)?
         deliver(mut db, s)?
         let _ = sync(mut db, mut s)?

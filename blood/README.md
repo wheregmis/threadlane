@@ -542,19 +542,16 @@ When Claude asks to run a command, **Always allow this command here** also answe
 requests for exactly the same command in this project. For Read, Grep and Glob it covers
 the tool, on any file the agent can read. The Approvals tab lists what you
 allowed and can remove it. In the terminal, use `threadlane approvals` and
-`threadlane approve T-1 --always`.
+`threadlane approve T-1 --decision 42-r87 --always`.
 
 ## Questions and suggestions from agents
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use the command printed by `threadlane inbox`, for example
-`threadlane reply T-1 --decision 42-381760819 "CSV"`. The decision ID prevents a late
-reply from becoming a follow-up. Ordinary choices send text. They cannot
-move a session or grant access. Delegated work starts a fresh session on
-the same worker and worktree. Only the explicit normal-approvals choice
-changes its scope. The other choice continues with existing restrictions.
-Use `approve` and `decline` for approval requests. While a question waits,
+use the command from `threadlane inbox`, for example `threadlane reply T-1 --decision 42-r87 "CSV"`.
+Copy the current ID for each approval, decline or answer. If the run changes or stops,
+the command expires. Check Inbox again before answering. A reply without an ID
+is for a session follow-up when no question is open. While a question waits,
 it does not hold a machine.
 
 An agent can also suggest separate tasks at the end of a run or a chat. Its own task
@@ -770,7 +767,7 @@ Imported spaces do not inherit queued merge approvals.
 An agent can ask to open its draft pull request, comment, open an issue, change labels,
 mark a pull request ready, merge or close it, or create a tag. Inbox shows the repository,
 the full text and the targets' titles, and one approval covers the whole list. In the
-terminal, use `threadlane approve T-1` or `threadlane decline T-1`.
+terminal, use `threadlane approve T-1 --decision ID` or `threadlane decline T-1 --decision ID` with the ID from `threadlane inbox`.
 
 - The machine that ran the agent does it, with the `gh` login there. The agent gets no
   access itself, and hears the result only if you tell it.
@@ -1118,7 +1115,7 @@ keeps going when the window closes, and there is one per account.
 ./blood/threadlane add "Test the export" --after T-1
 ./blood/threadlane run T-1 codex
 ./blood/threadlane inbox
-./blood/threadlane approve T-1
+./blood/threadlane approve T-1 --decision 42-r87  # use the ID from inbox
 ./blood/threadlane wait T-1
 ```
 
