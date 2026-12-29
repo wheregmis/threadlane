@@ -91,9 +91,15 @@ fn rule_cli(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,s
     if home.is_empty() || far_of(home).is_some() { return 2u8 }
     let project = if args[1]=="space" { 0u64 } else { std.text.parse_u64(args[1]) ?? return 2u8 }
     if project==0 && args[1]!="space" { return 2u8 }
-    let mode = if project > 0 && args[2]=="inherit" { "Inherit" } else if args[2]=="manual" { MANUAL_MERGE } else if args[2]=="queue" { APPROVED_QUEUE } else if args[2]=="reviewed" { REVIEWED_MERGE } else { return 2u8 }
+    let mode = if project > 0 && args[2]=="inherit" { "Inherit" } else if args[2]=="manual" { MANUAL_MERGE } else if args[2]=="queue" { APPROVED_QUEUE } else if args[2]=="reviewed" { REVIEWED_MERGE } else if project>0 && args[2].starts_with("reviewer=") { args[2].clone() } else { return 2u8 }
     let db = open_store(home) ?? return 2u8
     defer bsqlite.Database.close(move db)
+    if mode.starts_with("reviewer=") {
+        let parts = mode.split("=")
+        if parts.len()!=2 { return 2u8 }
+        let result = set_reviewer(mut db,project,parts[1]) ?? return 2u8
+        return if result.is_empty() { 0u8 } else { 2u8 }
+    }
     let error = save_merge_rule(mut db,project,mode) ?? return 2u8
     if error.is_empty() { 0u8 } else { 2u8 }
 }
