@@ -578,6 +578,21 @@ test "visual workflow page creates staged work by clicking and preserves Ask mod
         assert write(mut h, mut db, mut scene, mut sh, "Workflow goal", "Export the data")
         assert tap(mut h, mut db, mut scene, mut sh, "Create workflow")
         assert h.s.projects[0].tasks.len() == 2 && h.s.projects[0].runs.is_empty()
+        // A linked board shows the workflow's tasks but never offers local-only controls.
+        h.s.space = "Remote"
+        h.s.spaces = [Space { name: "Remote", host: "test-peer" }]
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "Open Build", h.high).is_some()
+        assert find_label(scene, "New workflow", h.high).is_none()
+        assert find_label(scene, "Reuse template", h.high).is_none()
+        assert find_label(scene, "Start next stage", h.high).is_none()
+        for msg in [Msg.WorkflowCreate, Msg.WorkflowStart(h.s.projects[0].tasks[0].id), Msg.WorkflowReview(h.s.projects[0].tasks[0].id)] {
+            act_far(mut db, mut h.s, Far { host: "test-peer" }, msg)?
+            assert h.s.view.notice.contains("local-only") && h.s.projects[0].runs.is_empty() && h.s.projects[0].tasks.len() == 2
+        }
+        h.s.spaces = []
+        h.s.space = ""
+        h.s.view.notice = ""
         assert tap(mut h, mut db, mut scene, mut sh, "Start next stage")
         assert h.s.projects[0].runs.len() == 1 && !h.s.projects[0].runs[0].approved
         assert tap(mut h, mut db, mut scene, mut sh, "Reuse template") && h.s.view.workflow_draft.is_some()
