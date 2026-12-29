@@ -54,7 +54,7 @@ fn indexed_new(reads: Reads, seen: Set<u64>, p: Project, k: u64, j: u64, prior: 
 
 priv fn new_to(reads: Reads, r: Run) -> bool { reads.known && r.at > reads.all && !reads.runs.contains(r.id) }
 
-fn is_new(s: State, p: Project, k: u64) -> bool { if result_of(p, k) is .Some(j) { new_to(s.reads, p.runs[j]) } else { false } }
+priv fn is_new(s: State, p: Project, k: u64) -> bool { if result_of(p, k) is .Some(j) { new_to(s.reads, p.runs[j]) } else { false } }
 
 fn count_new(s: State) -> u64 {
     if !s.reads.known { return 0 }
