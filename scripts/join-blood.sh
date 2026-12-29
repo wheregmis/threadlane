@@ -254,8 +254,12 @@ out=$(threadlane "$root/My app" show T-1); says "I am in $there/threadlane/My-ap
 git clone --quiet "$root/My app" "$root/third"
 threadlane "$root/third" add "Elsewhere" >/dev/null
 threadlane "$root/third" run T-4 codex --on "$label" >/dev/null
-sleep 1
-out=$(threadlane "$root/third" show T-4); says "third is not set up on"
+for _ in {1..60}; do
+  out=$(threadlane "$root/third" show T-4)
+  [[ $out == *"third is not set up on"* ]] && break
+  sleep .5
+done
+says "third is not set up on"
 # Explicit non-Git mapping runs read-only in the chosen path, not in another repo.
 threadlane "$root/plain" run T-3 codex --on "$label" >/dev/null
 for _ in {1..60}; do out=$(threadlane "$root/plain" show T-3); [[ $out == *"I am in"* ]] && break; sleep .5; done

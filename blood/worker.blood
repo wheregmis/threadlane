@@ -202,8 +202,13 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
     let .Some(guard) = move lock else { return 2u8 }
     defer guard.release()
+    // A pre-launch terminal result and a claim are serialized by this same lock.
+    if std.sys.Fs.exists("$dir/result") ?? return 2u8 { return 0u8 }
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
+    if std.sys.Fs.exists("$dir/stop") ?? false {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before launch." })) { 0u8 } else { 2u8 }
+    }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
     let tree_lock: Option<std.sys.Fs.Lock> = if !t.tree.is_empty() && t.tree != "*" {
@@ -350,11 +355,23 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }
 
+// Mounted serving is serial. A joined observation ticker keeps the worker's wake
+// samples and roster fresh while that one job blocks; it never claims another ticket.
+fn mounted_heartbeat(mut wake: SleepWatch, awake_file: str, stamp: str, roster_text: str, last: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    worker_beat(mut wake, awake_file)
+    let now = std.sys.Clock.now()
+    if last == 0 || now < last || now - last >= 5000000000 {
+        return if save_projects(stamp, roster_text) { now } else { 0 }
+    }
+    last
+}
+
 fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.os.env("THREADLANE_POOL") ?? return 2u8
     let cwd = std.os.env("THREADLANE_WORKSPACE") ?? return 2u8
     if !cwd.starts_with("/") || !pool.starts_with("/") || !valid_label(node) { return 2u8 }
     let installed = installed_agents()
+    let roster_text = std.json.encode(installed)
     let stamp = stamp_path(pool, node)
     let last = 0u64
     let awake_file = "$pool/awake-$node"
@@ -363,7 +380,7 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
         worker_beat(mut wake, awake_file)
         let now = std.sys.Clock.now()
         if last == 0 || now < last || now - last >= 5000000000 {
-            if !save_projects(stamp, std.json.encode(installed)) { return 2u8 }
+            if !save_projects(stamp, roster_text) { return 2u8 }
             save_capacity(pool, node, read_resources(cwd), unix_now())
             save_capabilities(pool, node, detect_capabilities())
             let _ = save_projects(measurement_path(pool, node), measurement_words(physical_slots()))
@@ -377,11 +394,29 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
             let .Some(t) = read_ticket(dir) else { continue }
             if t.node == node && t.review && installed.contains(AGENTS[t.agent]) {
                 if std.sys.Fs.exists("$dir/stop") ?? false {
-                    if !(std.sys.Fs.exists("$dir/result") ?? true) { let _ = save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before mounted worker launch." })) }
+                    let _ = finish_unclaimed(dir, Reply { status: STOPPED, output: "Stopped before mounted worker launch." })
                     continue
                 }
+                // The host may have suspended while scanning this directory.
+                worker_beat(mut wake, awake_file)
                 if !ticket_awake(wake, t) { continue }
-                let _ = work(dir, node, cwd)
+                let before = wake.clone()
+                let over = std.sync.Atomic.new(false)
+                wake = scope {
+                    let ticker = fork {
+                        let observed = before.clone()
+                        let roster_at = 0u64
+                        while !over.load(.Acquire) {
+                            roster_at = mounted_heartbeat(mut observed, awake_file, stamp, roster_text, roster_at)
+                            std.sys.Clock.sleep(std.time.millis(500))
+                        }
+                        let _ = mounted_heartbeat(mut observed, awake_file, stamp, roster_text, roster_at)
+                        move observed
+                    }
+                    let _ = work(dir, node, cwd)
+                    over.store(true, .Release)
+                    std.tasks.Task.join_ok(move ticker)
+                }
                 last = 0
             }
         }
@@ -611,6 +646,18 @@ test "a shared ticket can only be claimed once" {
     }
 }
 
+// A hub/transport may discover a cancellation or launch failure before a child
+// claims its ticket. Serialize the terminal write with that child's claim lock.
+// If a child already owns the ticket, let it report its real outcome instead.
+fn finish_unclaimed(dir: str, reply: Reply) -> bool needs { std.sys.Fs } {
+    let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return false
+    let .Some(guard) = move lock else { return false }
+    defer guard.release()
+    if std.sys.Fs.exists("$dir/result") ?? true { return true }
+    if std.sys.Fs.exists("$dir/claimed") ?? true { return false }
+    save_projects("$dir/result", std.json.encode(reply))
+}
+
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.create_dir("$dir/claimed") ?? return false
     true
@@ -649,4 +696,32 @@ test "heartbeats tolerate small mount clock skew but reject stale or far future 
     assert heartbeat_fresh(20000000000)
     assert !heartbeat_fresh(-6000000000)
     assert !heartbeat_fresh(20000000001)
+}
+
+test "mounted worker heartbeat remains fresh through long awake work and observes a subsequent suspend" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/pool") ?? fail bsqlite.Error.Io
+        let w = SleepWatch {}
+        let path = "/pool/awake-mac"
+        let stamp = stamp_path("/pool", "mac")
+        let agents = std.json.encode(["Codex"].to_vec())
+        let last = mounted_heartbeat(mut w, path, stamp, agents, 0)
+        // A normal job that lasts more than the ambiguous gap threshold continues
+        // to sample its host and renew the same mounted worker heartbeat.
+        for _ in 0..180u64 {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            last = mounted_heartbeat(mut w, path, stamp, agents, last)
+        }
+        let ticket = Ticket { node: "mac", agent: CODEX, prompt: "next job" }
+        assert ticket_awake(w, ticket)
+        // Fake filesystem metadata does not share the virtual wall clock. Verify
+        // the heartbeat's actual monotonic renewal cadence and persisted roster.
+        assert w.last >= last && w.last - last < 5000000000
+        assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+        std.sys.Clock.sleep(std.time.seconds(28800))
+        let renewed = mounted_heartbeat(mut w, path, stamp, agents, last)
+        assert !ticket_awake(w, ticket)
+        assert renewed == w.last
+        assert (std.sys.Fs.read_text(stamp) ?? "") == agents
+    }
 }
