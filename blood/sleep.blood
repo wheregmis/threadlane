@@ -13,6 +13,7 @@ const WAKE_WAIT: str = "Waiting for the machine to stay awake after reconnect or
     online: bool
     since: u64
     woke: i64 = 0
+    floor: Option<u64> = .None
 }
 
 @derive(std.Json) struct SleepWatch {
@@ -21,6 +22,9 @@ const WAKE_WAIT: str = "Waiting for the machine to stay awake after reconnect or
     wall: i64 = 0
     since: u64 = 0
     woke: i64 = 0
+    floor: Option<u64> = .None
+    backwards: bool = false
+    high_wall: i64 = 0
     workers: Vec<LinkWake> = []
     saved: u64 = 0
 }
@@ -37,13 +41,19 @@ fn sleep_beat(mut w: SleepWatch, now: u64, wall: i64) {
         if elapsed > TICK_GAP || drift > CLOCK_SKEW || drift < -CLOCK_SKEW {
             w.since = now
             w.woke = wall / 1000000000
+            w.floor = .None
+            w.backwards = w.backwards || wall < w.wall || drift < -CLOCK_SKEW
         }
     }
-    if w.woke != 0 && now >= w.since && now - w.since >= WAKE_SETTLE { w.woke = 0 }
+    if w.woke != 0 && now >= w.since && now - w.since >= WAKE_SETTLE { w.woke = 0; w.floor = .None }
     for x in mut w.workers {
-        if x.since > now { x.since = now; x.woke = wall / 1000000000 }
-        if x.woke != 0 && now - x.since >= WAKE_SETTLE { x.woke = 0 }
+        if x.since > now { x.since = now; x.woke = wall / 1000000000; x.floor = .None }
+        if x.woke != 0 && now - x.since >= WAKE_SETTLE { x.woke = 0; x.floor = .None }
     }
+    // Keep rollback distrust through another maintenance wake until the old wall
+    // high-water mark is reached and the current grace has elapsed.
+    if w.woke == 0 && wall >= w.high_wall { w.backwards = false }
+    if wall > w.high_wall { w.high_wall = wall }
     w.last = now
     w.wall = wall
 }
@@ -54,7 +64,7 @@ fn link_beat(mut w: SleepWatch, node: str, online: bool) {
         if x.online != online {
             x.online = online
             x.since = w.last
-            if online { x.woke = w.wall / 1000000000 }
+            if online { x.woke = w.wall / 1000000000; x.floor = .None }
         }
         return
     }
@@ -66,6 +76,14 @@ fn observe_sleep(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
     s.sleep.workers = s.sleep.workers.filter(|x| s.nodes.contains(x.node))
     for node in s.nodes {
         if node != "Local" { link_beat(mut s.sleep, node, roster(route(s, node), node).is_some()) }
+    }
+    // The store was synchronized before this observation. A global insertion-id
+    // boundary distinguishes later owner requests even if the wall clock rolled back.
+    if (s.sleep.woke != 0 && s.sleep.floor.is_none()) || s.sleep.workers.any(|x| x.online && x.woke != 0 && x.floor.is_none()) {
+        let boundary = 0u64
+        for p in s.projects { for r in p.runs { if r.id > boundary { boundary = r.id } } }
+        if s.sleep.woke != 0 && s.sleep.floor.is_none() { s.sleep.floor = .Some(boundary) }
+        for x in mut s.sleep.workers { if x.online && x.woke != 0 && x.floor.is_none() { x.floor = .Some(boundary) } }
     }
     if !s.home.is_empty() { persist_wake(mut s.sleep, "${s.home}/hub-awake") }
 }
@@ -87,15 +105,25 @@ fn observed_quiet(w: SleepWatch, node: str, has_job: bool) -> u64 {
     (w.last - start) / 1000000000
 }
 
-fn awake_to_start(w: SleepWatch, node: str, owner: bool, born: i64) -> bool {
+fn fresh_owner(owner: bool, born: i64, run: u64, woke: i64, floor: Option<u64>, backwards: bool) -> bool {
+    if !owner { return false }
+    if floor is .Some(boundary) && run > 0 { return run > boundary }
+    // A worker does not have the hub's insertion sequence. Never infer freshness
+    // from an old wall timestamp across a rollback; let the normal settle time pass.
+    !backwards && born > woke
+}
+
+fn awake_to_start(w: SleepWatch, node: str, owner: bool, born: i64, run: u64 = 0) -> bool {
     if !w.seen { return true }
-    let woke = if w.woke != 0 && w.last - w.since < WAKE_SETTLE { w.woke } else { 0 }
+    if w.woke != 0 && w.last - w.since < WAKE_SETTLE && !fresh_owner(owner, born, run, w.woke, w.floor, w.backwards) { return false }
     for x in w.workers {
-        if x.node == node && x.woke != 0 && w.last - x.since < WAKE_SETTLE && x.woke > woke { woke = x.woke }
+        if x.node != node { continue }
+        // A heartbeat can become fresh after observe_sleep but before choose.
+        // Wait for the next observation to record the reconnect before admitting.
+        if !x.online { return false }
+        if x.woke != 0 && w.last - x.since < WAKE_SETTLE && !fresh_owner(owner, born, run, x.woke, x.floor, w.backwards) { return false }
     }
-    // Timestamps are whole seconds: an exact same-second insertion is ambiguous, so
-    // keep it queued. A newly requested task may proceed; retries and automation may not.
-    woke == 0 || (owner && born > woke)
+    true
 }
 
 test "overnight sleep and remote reconnect defer only background admissions and reset silence" {
@@ -182,5 +210,54 @@ test "worker wake observation survives a restarted link and rejects old owner ti
         assert !ticket_awake(reloaded, Ticket { node: "mac", agent: CODEX, prompt: "automatic" })
         assert !ticket_awake(reloaded, Ticket { node: "mac", agent: CODEX, prompt: "old owner", owner_at: 1001 })
         assert ticket_awake(reloaded, Ticket { node: "mac", agent: CODEX, prompt: "new owner", owner_at: 29801 })
+    }
+}
+
+test "offline sampling and clock rollback cannot exempt a pre-wake owner run" {
+    let w = SleepWatch {}
+    sleep_beat(mut w, 1000000000, 2010000000000)
+    link_beat(mut w, "mac", false)
+    assert !awake_to_start(w, "mac", true, 2011, 11)
+    sleep_beat(mut w, 2000000000, 1900000000000)
+    w.floor = .Some(10)
+    link_beat(mut w, "mac", true)
+    w.workers[0].floor = .Some(10)
+    assert !awake_to_start(w, "Local", true, 2000, 10)
+    assert !awake_to_start(w, "mac", true, 2000, 10)
+    assert awake_to_start(w, "Local", true, 1901, 11)
+    assert awake_to_start(w, "mac", true, 1901, 11)
+    // Timestamp-only worker cannot misinterpret an old owner request after rollback.
+    assert !awake_to_start(w, "Local", true, 2000)
+}
+
+test "scheduled launches retain automatic origin while Run now stays owner work" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let scheduled = add_task(mut db, 1, "Scheduled", GOAL, [])?
+        let manual = add_task(mut db, 1, "Manual", GOAL, [])?
+        let run = Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "routine" }
+        assert enqueue(mut db, scheduled, run, .Scheduled)? != 0
+        assert enqueue(mut db, manual, run, .Now)? != 0
+        let s = State { projects: [] }
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[0].auto
+        assert !s.projects[0].runs[1].auto
+    }
+}
+
+test "hub records the observed insertion boundary after a suspend" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let run = Run { id: 10, task: 0, agent: "Codex", status: QUEUED }
+        let s = State { projects: [Project { runs: [run] }] }
+        observe_sleep(mut s)
+        std.sys.Clock.sleep(std.time.seconds(28800))
+        observe_sleep(mut s)
+        assert s.sleep.floor == .Some(10)
+        assert !awake_to_start(s.sleep, "Local", true, unix_now() + 100, 10)
+        assert awake_to_start(s.sleep, "Local", true, unix_now() - 100, 11)
+        assert !awake_to_start(s.sleep, "Local", false, unix_now() + 100, 11)
     }
 }
