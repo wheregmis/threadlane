@@ -314,6 +314,10 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { lead_context(s, i, r.task) }
                 if !board.is_empty() { prompt = "$prompt\n\n---\n$board" }
             }
+            // Project settings are managed by the hub, never via the worker CLI.
+            if !r.publish && management_project(mut db,r.id)? > 0 {
+                prompt = "$prompt\n\n---\n$MANAGEMENT_FORM\n${management_context(mut db, s, p)?}"
+            }
             // What Threadlane wrote itself says already how the tasks stand.
             if !r.publish && !r.auto && !advisory(r.delegated) { prompt = "$prompt${mentioned(p, p.tasks[r.task].id, r.prompt, guests(s))}" }
             if r.tries > 0 && r.session.is_empty() && !r.tree.is_empty() { prompt = "$TAKE_OVER$prompt" }
@@ -448,11 +452,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?
 }
 
-fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let rows = db.query("SELECT id, request, answer, run FROM decisions WHERE delivered = 0 ORDER BY id")?
     for i in 0..rows.len() {
         let path = text_at(rows, i, 1)
         if path == PLAN_REQUEST {
+            if accept_management(mut db, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))? { continue }
             accept_plan(mut db, s, num_at(rows, i, 0), num_at(rows, i, 3), text_at(rows, i, 2))?
             continue
         }

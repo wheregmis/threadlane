@@ -693,3 +693,31 @@ test "the switch for a phone makes a new code each time and takes it away" {
         assert set_phone(mut other, true).is_empty() && code_port(other.door.code) != code_port(h.s.door.code)
     }
 }
+
+test "lead management approval is actionable in the native window and not a task checklist" {
+    provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Fs.make_dir_all("/code") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        assert save_member(mut db,[],Member {name:LEAD,agent:"Codex",mode:3})?.is_empty()
+        let h = Hand {s:State {projects:[],home:"/board"},high:760.0}
+        let _ = sync(mut db,mut h.s)?
+        assert select_folder(mut h.s,"/code")
+        let id = request_management(mut db,mut h.s,1,Management {act:"workflow-create",text:"Ship it",template:.Some(software_workflow())})?
+        let sh = ui.Window.open(1240.0,760.0,"Threadlane",.Dark,.Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096,1240.0,760.0)
+        assert tap(mut h,mut db,mut scene,mut sh,"Inbox")
+        // The numbered stages are explanatory text, not task selections.
+        assert h.s.live.len()==1 && approval(h.s,h.s.live[0]).is_some()
+        assert tap(mut h,mut db,mut scene,mut sh,"Approve once")
+        deliver(mut db,h.s)?
+        let _ = sync(mut db,mut h.s)?
+        assert project_workflows(h.s,1).len()==1
+        assert !h.s.projects[0].runs[0].live && h.s.projects[0].runs[0].id==id
+        assert tap(mut h,mut db,mut scene,mut sh,"code") && tap(mut h,mut db,mut scene,mut sh,"Workflows")
+        assert project_workflows(h.s,1)[0].goal=="Ship it"
+    }
+}

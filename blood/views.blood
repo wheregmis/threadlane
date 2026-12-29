@@ -557,7 +557,8 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         let offered = choices(run)
         let shown = !offered.is_empty() && lines.len() == offered.len() + 1
         // A plan with several tasks has a row for each, to tick only some.
-        let (steps, rest) = plan_rows(if job.request == PLAN_REQUEST { job.question.clone() } else { "" })
+        let managed = (std.json.decode<Plan>(run.plan) ?? Plan {}).manage.is_some()
+        let (steps, rest) = plan_rows(if job.request == PLAN_REQUEST && !managed { job.question.clone() } else { "" })
         let cleared = cleared_of(s, job)
         if steps.len() > 1 {
             v.col("steps", ui.Box { gap: 6.0 }) { mut v => for n in 0..steps.len() { step_row(mut v, steps[n], n + 1, !cleared.contains(n + 1)) } }
@@ -613,7 +614,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
 /// The answers that also settle later questions.
 priv fn more_answers(s: State, job: Live, mut v: ui.View<Msg>) {
     let run = s.projects[job.project].runs[job.index]
-    if job.request == PLAN_REQUEST && cleared_of(s, job).is_empty() && run.plan.contains("\"title\"") {
+    if job.request == PLAN_REQUEST && cleared_of(s, job).is_empty() && run.plan.contains("\"title\"") && (std.json.decode<Plan>(run.plan) ?? Plan {}).manage.is_none() {
         push(mut v)
         button(mut v, "later", "", "Later", .Quiet, .Save(run.id))
         button(mut v, "never", "", "Never suggest", .Quiet, .Never(run.id))

@@ -159,11 +159,17 @@ fn add_routine(mut db: bsqlite.Database, r: Routine, text: str) -> str needs { s
     let first = first_due(r.rule)
     let .Ok(due) = first else { return problem_of(first) }
     db.transaction_immediate { mut tx =>
-        let task = add_task(mut tx, r.project, text.trim(), GOAL, [])?
-        let _ = run_sql(mut tx, "INSERT INTO routines(project, task, rule, agent, node, due, next, model, role, dream) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [num(r.project), num(task), txt(tidy_rule(r.rule)), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(r.model), txt(r.role), num(if r.dream { 1 } else { 0 })])?
+        let _ = insert_routine(mut tx, r, text, due)?
     }?
     ""
+}
+
+// Also used by the hub when the approval and its schedule must commit together.
+fn insert_routine(mut db: bsqlite.Database, r: Routine, text: str, due: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let task = add_task(mut db, r.project, text.trim(), GOAL, [])?
+    let _ = run_sql(mut db, "INSERT INTO routines(project, task, rule, agent, node, due, next, model, role, dream) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [num(r.project), num(task), txt(tidy_rule(r.rule)), txt(r.agent), txt(r.node), num(due.to_u64()), txt(day_label(due)), txt(r.model), txt(r.role), num(if r.dream { 1 } else { 0 })])?
+    db.last_insert_rowid().to_u64()
 }
 
 /// Keep the approved provider. Only an unpinned model follows the member on that same provider.

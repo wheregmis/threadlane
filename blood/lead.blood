@@ -20,6 +20,7 @@ const PLAN_LIMIT: u64 = 12
 /// What the block at the end of an agent's reply asks for: tasks to approve, or an answer.
 @derive(std.Json) struct Plan {
     tasks: Vec<Step> = []
+    @std.Json(omit_empty) manage: Option<Management> = .None
     @std.Json(omit_empty) ask: str = ""
     @std.Json(omit_empty) options: Vec<str> = []
     // The number of the choice the agent would take, from 1, and its reason. 0 when it has none.
@@ -119,6 +120,7 @@ fn read_plan(text: str, team: Vec<Member>) -> Answer {
         problem = if plan.tasks.is_empty() && plan.ask.trim().is_empty() { deeds_problem(plan.github) } else { "It mixes GitHub requests with a question or tasks." }
     }
     if problem.is_empty() { problem = board_problem(plan, team) }
+    if problem.is_empty() { problem = management_problem(plan, team) }
     if !problem.is_empty() { plan = Plan {} }
     Answer { message, plan, problem }
 }
@@ -209,6 +211,7 @@ fn settle_lead(mut db: bsqlite.Database, s: State, r: Run, dir: str, move reply:
             reply.status = "Plan unreadable"
             reply.output = "${a.problem} Reply to the lead to ask for a new one.\n\n${reply.output}"
         } else {
+            if hold_management(mut db, r, dir, reply, a)? { return }
             if project_of(s, r.id) is .Some(i) && r.task < s.projects[i].tasks.len() && is_dream(s, s.projects[i].tasks[r.task].id) { only_notes(mut a) }
             if delegate_goal(mut db, s, r, reply, a)? { discard(dir); return }
             note_down(mut db, s, r, mut reply, mut a)?
@@ -407,7 +410,7 @@ test "a plan's tasks are chosen together with those they wait for" {
 }
 
 test "only the chosen tasks of a plan start, and the lead hears which were not wanted" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
