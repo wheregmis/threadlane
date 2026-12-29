@@ -42,7 +42,9 @@ fn count_use(row: std.json.Cursor, agent: u64, kind: str, mut reply: Reply) {
         let found: Vec<Window> = []
         for (key, name) in [("five_hour", "5 hours"), ("seven_day", "Week")] {
             let w = all.field(key) ?? continue
-            found.push(Window { name: name.clone(), percent: percent((w.f64_or("utilization", 0.0) ?? 0.0) * 100.0), resets: (w.u64_or("resetsAt", 0) ?? 0).to_i64() })
+            let used = w.f64_or("utilization", -1.0) ?? continue
+            if used < 0.0 || used > 1.0 { continue }
+            found.push(Window { name: name.clone(), percent: percent(used * 100.0), resets: (w.u64_or("resetsAt", 0) ?? 0).to_i64() })
         }
         reply.windows = move found
     }
@@ -151,7 +153,7 @@ fn use_since(period: u64) -> i64 needs { std.sys.Clock } {
 fn show_usage(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.view.use_now = unix_now()
     s.view.use_from = use_since(s.view.period)
-    s.view.limits = stored_limits(s.home)
+    s.view.limits = if far_of(s.home).is_none() { stored_limits(s.home) } else { [] }
 }
 
 fn group_line(g: Group) -> str {
@@ -176,7 +178,9 @@ fn read_codex_limits(raw: str) -> Vec<Window> {
         let minutes = w.u64_or("windowDurationMins", 0) ?? continue
         if minutes == 0 { continue }
         let name = if minutes == 10080 { "Week" } else if minutes % 1440 == 0 { "${minutes / 1440} days" } else { "${minutes / 60} hours" }
-        out.push(Window { name: move name, percent: percent(w.f64_or("usedPercent", 0.0) ?? 0.0), resets: (w.u64_or("resetsAt", 0) ?? 0).to_i64() })
+        let used = w.f64_or("usedPercent", -1.0) ?? continue
+        if used < 0.0 || used > 100.0 { continue }
+        out.push(Window { name: move name, percent: percent(used), resets: (w.u64_or("resetsAt", 0) ?? 0).to_i64() })
     }
     move out
 }
