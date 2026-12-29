@@ -139,8 +139,8 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: 
     if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
         if q.stop {
-            u.result = std.json.encode(Reply { status: STOPPED, output: "Stopped before remote launch." })
-            if !save_projects("$dir/result", u.result) { return .None }
+            let _ = finish_unclaimed(dir, Reply { status: STOPPED, output: "Stopped before remote launch." })
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
             return .Some(move u)
         }
         // Store the original ticket but do not claim it until this host stays awake.
@@ -148,8 +148,8 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: 
         let at = place_dir(cfg, ticket.place)
         if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
             let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
-            u.result = std.json.encode(err)
-            if !save_projects("$dir/result", u.result) { return .None }
+            let _ = finish_unclaimed(dir, err)
+            u.result = std.sys.Fs.read_text("$dir/result") ?? ""
             return .Some(move u)
         }
     }
@@ -671,5 +671,30 @@ test "worker wake admission retains an unclaimed ticket and permits only a fresh
         assert (std.json.decode<Reply>(background.result) ?? Reply { status: "", output: "" }).status == NO_START
         let again = worker_sync(first, cfg, "/spool", agents, "", 0, w) ?? fail bsqlite.Error.Io
         assert again.result == background.result
+    }
+}
+
+test "prelaunch stop cannot overwrite a competing worker claim or an existing result" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let dir = "/spool/.job-race"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let ticket = Ticket { node: "host", agent: 0, prompt: "same task", review: true }
+        let q = Exchange { node: "host", id: ".job-race", ticket: std.json.encode(ticket), stop: true }
+        let agents: Vec<str> = ["Codex"]
+        let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+        let .Some(guard) = move lock else { assert false; return }
+        // The child has the lock but has not yet made the claim visible.
+        let update = worker_sync(q, cfg, "/spool", agents) ?? Update { node: "", id: "", result: "invalid" }
+        assert update.result.is_empty() && (std.sys.Fs.exists("$dir/stop") ?? false)
+        assert !(std.sys.Fs.exists("$dir/result") ?? true)
+        assert claim(dir)
+        guard.release()
+        // Even after releasing the lock, a claimed worker's result is its own.
+        assert !finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
+        let actual = std.json.encode(Reply { status: STOPPED, output: "worker acknowledged stop" })
+        assert save_projects("$dir/result", actual)
+        assert finish_unclaimed(dir, Reply { status: STOPPED, output: "wrong early result" })
+        assert (std.sys.Fs.read_text("$dir/result") ?? "") == actual
     }
 }
