@@ -39,6 +39,8 @@ namespace threadlane
     @std.Json(omit_empty) shelf: Vec<Paper> = []
     // Original owner-created run timestamp; zero for automation or retries.
     owner_at: u64 = 0
+    verified_until: i64 = 0
+    @std.Json(omit_empty) revision: str = ""
 }
 
 /// A ticket with a worktree may edit it and `also`, its copies of other repositories. Every other run only reads.
@@ -186,6 +188,8 @@ fn read_ticket(dir: str) -> Option<Ticket> needs { std.sys.Fs } {
     if t.agent >= AGENTS.len() || t.owner_at > 253402300799 || t.session.starts_with("-") || !valid_model(t.model) || (!t.tree.is_empty() && !valid_label(t.tree)) { return .None }
     if !t.delegated.is_empty() && (!advisory(t.delegated) && t.delegated != "work" || !t.review || (advisory(t.delegated) && t.agent == ANTIGRAVITY) || t.node.is_empty() || t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.session.is_empty()) { return .None }
     if t.existing && (t.tree.is_empty() || t.publish || !t.deeds.is_empty() || !t.delegated.is_empty() || !t.review) { return .None }
+    if !t.revision.is_empty() && (!t.existing || !valid_merge_oid(t.revision) || t.verified_until <= 0 || !t.session.is_empty() || !t.also.is_empty() || t.node != "Local") { return .None }
+    if t.verified_until != 0 && (t.agent != CODEX || !t.session.is_empty() || t.publish || !t.delegated.is_empty() || !t.review) { return .None }
     if !t.base.is_empty() && !valid_ref(t.base) { return .None }
     for base in t.bases { if !valid_label(base) { return .None } }
     // Another machine takes no folders from a hub, only its own workspace.
@@ -243,7 +247,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
-    let account = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation expired or named accounts configured. No launch." })) { 0u8 } else { 2u8 }
+    }
+    let account = if t.verified_until != 0 { AccountPick {} } else { account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64()) }
     if !account.reason.is_empty() {
         let status = if account.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
         return if save_projects("$dir/result", std.json.encode(Reply { status, output: account.reason.clone(), wait: account.wait })) { 0u8 } else { 2u8 }
@@ -252,7 +259,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     defer { if move slot is .Some(held) { held.release() } }
     if slot is .None { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." })) { 0u8 } else { 2u8 } }
     // Selection is worker-local. Re-check after waiting for a slot; another run may have reported a limit or the owner disabled a profile.
-    let selected = verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    if t.verified_until != 0 && !default_available(base_dir(), t.verified_until) {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "Provider confirmation changed while waiting for capacity." })) { 0u8 } else { 2u8 }
+    }
+    let selected = if t.verified_until != 0 { AccountPick {} } else { verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64()) }
     if !selected.reason.is_empty() {
         let status = if selected.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
         return if save_projects("$dir/result", std.json.encode(Reply { status, output: selected.reason.clone(), wait: selected.wait })) { 0u8 } else { 2u8 }
@@ -267,6 +277,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
             let made = if t.existing { existing_copy(home, cwd, t.tree) } else { prepare(home, cwd, t.tree, t.bases, t.base) }
             if made.status != DONE {
                 return if save_projects("$dir/result", std.json.encode(made)) { 0u8 } else { 2u8 }
+            }
+            if !t.revision.is_empty() && clean_revision(home, cwd, t.tree) != t.revision {
+                return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "Reviewed worktree missing, changed or dirty. No continuation." })) { 0u8 } else { 2u8 }
             }
             root = made.output.clone()
             place = std.path.normalize("$root/${prefix.output}")
@@ -351,6 +364,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
     if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
+    if credits_out(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
+        reply.revision = clean_revision(home, cwd, t.tree)
+    }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }
 }

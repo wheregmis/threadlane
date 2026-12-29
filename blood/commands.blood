@@ -886,7 +886,7 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
 
 /// The commands that act on one task.
 priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let node = if verb == "run" || verb == "assign" { worker_id(s, flag(mut args, "--on")) } else { "" }
     let model = if verb == "run" || verb == "reply" || verb == "assign" { flag(mut args, "--model") } else { "" }
     if !valid_model(model) { return problem("$model is not a model name.") }

@@ -83,7 +83,7 @@ fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs }
     db.transaction_immediate { mut tx =>
         if run_sql(mut tx, "DELETE FROM team WHERE name = ?", [txt(name)])? != 1 { return false }
         let tail = ":${name.lower()}"
-        let _ = run_sql(mut tx, "DELETE FROM options WHERE substr(name, 1, 13) = 'role-machine:' AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE (substr(name, 1, 13) = 'role-machine:' OR name LIKE 'fallback:%') AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?
         true
     }?
 }

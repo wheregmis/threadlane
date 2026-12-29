@@ -97,6 +97,7 @@ const TIMED_OUT: str = "Timed out"
     used: Used = Used {}
     @std.Json(omit_empty) windows: Vec<Window> = []
     @std.Json(omit_empty) todo: Vec<Todo> = []
+    @std.Json(omit_empty) revision: str = ""
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -185,7 +186,7 @@ fn offers(s: State, node: str, agent: u64) -> bool needs { std.sys.Fs, std.sys.E
     available(route(s, node), node, agent)
 }
 
-struct Choice { node: str = "", reason: str = "" }
+struct Choice { node: str = "", reason: str = "", detail: str = "", verified_until: i64 = 0, revision: str = "" }
 
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -210,8 +211,37 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     let agent = agent_index(r.agent)
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
+    let p = s.projects[i]
+    let hold = placement_hold(s, p, r)
+    if !hold.is_empty() { return Choice { reason: hold } }
+    let blocked = option_of(s, "codex-credits")
+    if !r.publish && r.agent == "Codex" && !blocked.is_empty() {
+        return Choice { reason: "Codex · shared $CREDITS_OUT on ${worker_name(s, blocked)}. Verify restoration there in Machines. No fallback." }
+    }
     let only = if r.node.is_empty() { if r.delegated.is_empty() && !r.publish { route_for(s, s.projects[i].id, r.role) } else { home_of(s, s.projects[i].id) } } else { r.node.clone() }
     if r.node.is_empty() && !role_home_of(s, s.projects[i].id, r.role).is_empty() && guest_of(s, only) > 0 { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
+    let policy = if r.role.is_empty() || r.publish || p.tasks[r.task].kind != TASK || !only.is_empty() { "" } else { option_of(s, fallback_key(p.id, r.role)) }
+    let verified_until = 0i64
+    let revision = option_of(s, "reviewed-copy:${r.id}")
+    let detail = ""
+    if !revision.is_empty() {
+        let source = option_of(s, "interrupted:${p.tasks[r.task].id}")
+        let primary = option_of(s, fallback_key(p.id, r.role))
+        let .Some(check) = provider_check(s, "Local", unix_now()) else { return Choice { reason: "Run $source · verify Local Mac Codex availability in Machines" } }
+        if source.is_empty() || check.local_only || !route_for(s, p.id, r.role).is_empty() || !role_eligible(s, primary, p.id) || !role_eligible(s, "Local", p.id) || !has_capabilities(s, "Local", ["macos"]) || !besides(s, p).is_empty() || limited(s, r.agent, primary) || limited(s, r.agent, "Local") || !default_available(s.home, check.at + 300) {
+            return Choice { reason: "Held · run $source · check placement, shared quota and Local Mac eligibility" }
+        }
+        verified_until = check.at + 300
+        detail = "Owner-reviewed run $source · ${r.agent} · shared workspace → Local Mac · $revision"
+    } else if !policy.is_empty() {
+        let pick = preferred_choice(s, p, r, policy)
+        if !pick.reason.is_empty() { return pick }
+        only = pick.node.clone()
+        detail = pick.detail.clone()
+        verified_until = pick.verified_until
+    } else if !only.is_empty() && !r.publish {
+        detail = "Strict · ${r.agent} → ${worker_name(s, only)}"
+    }
     let full = false
     let pressure = ""
     let sleeping = false
@@ -255,7 +285,10 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         // A legacy SSH single-folder worker is usable when explicitly chosen, but is not a safe project match by default.
         if only.is_empty() && s.ssh.contains(node) && !has_places(s, node) { continue }
         if s.ssh.contains(node) && worker_update_busy(route(s, node)) { updating = node.clone(); continue }
-        if !offers(s, node, agent) { continue }
+        if !offers(s, node, agent) {
+            if !policy.is_empty() { return Choice { reason: "$detail · CLI unavailable" } }
+            continue
+        }
         if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
         let refused = guest_refuses(s, node, s.projects[i], r, only)
         if !refused.is_empty() { guest = move refused; continue }
@@ -266,16 +299,18 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         let lease = benchmark_state(s, node)
         if !r.publish && !lease.is_empty() { pressure = "$lease on ${worker_name(s, node)}"; continue }
         let cap = effective_slots(s, node)
+        if verified_until > 0 && (cap.sampled == 0 || cap.stats.cpu > 100 || cap.stats.memory == 0 || cap.stats.disk == 0 || cap.stats.cores == 0) { return Choice { reason: "$detail · capacity unknown" } }
         if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
         if !awake_to_start(s.sleep, node, owner_started(r), born, r.id) { sleeping = true; continue }
         // Local workers share slots after their question is answered.
-        if r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone() } }
-        if node == "Local" { local_wait = true }
+        if r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone(), detail, verified_until, revision } }
+        if node == "Local" && verified_until == 0 { local_wait = true }
         full = true
     }
-    if local_wait { return Choice { node: "Local" } } // Questions still appear even if every eligible machine is full.
+    if local_wait { return Choice { node: "Local", detail } } // Questions still appear even if every eligible machine is full.
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if sleeping && !full { WAKE_WAIT } else if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
+    let reason = if sleeping && !full { WAKE_WAIT } else if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" }
+    Choice { reason: if policy.is_empty() { reason.clone() } else { "$detail · $reason" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -314,8 +349,17 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 if r.tree.is_empty() { r.tree = tree_name(p.tasks[r.task].id, dir) }
             }
             // Claim the row before a worker can see the ticket, so a cancelled run never starts.
-            if run_sql(mut db, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = '' WHERE id = ? AND live = 1 AND job = ''",
-                [txt(r.node), txt(r.tree), txt(dir), num(r.id)])? == 0 {
+            let claimed = db.transaction_immediate { mut tx =>
+                if pick.verified_until > 0 {
+                    // Do not dispatch a stale choice after a pin, availability or quota change.
+                    let current = State { options: s.options.clone() }
+                    if load_options(mut tx, mut current)? || unix_now() >= pick.verified_until { return false }
+                }
+                let original = p.runs[j]
+                run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
+                    [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session)])? == 1
+            }?
+            if !claimed {
                 std.sys.Fs.remove_tree(dir) ?? {}
                 return
             }
@@ -361,7 +405,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), existing: !r.publish && r.prompt.starts_with(HANDOFF_SCOPE), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 } }
+            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), verified_until: pick.verified_until, revision: pick.revision.clone(), existing: !pick.revision.is_empty() || (!r.publish && r.prompt.starts_with(HANDOFF_SCOPE)), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 } }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -379,6 +423,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
 // diagnostic text can vary even for the same unknown, unsafe-to-retry error.
 fn lead_failure(reply: Reply) -> str {
     if reply.status.starts_with("Failed") {
+        if credits_out(reply) { return CREDITS_OUT }
         if reply.limit { return "usage limit" }
         if reply.wait > 0 { return "temporary service error" }
         return "unknown"
@@ -435,6 +480,25 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
+        if !r.publish && r.agent == "Codex" && credits_out(reply) {
+            let i = project_of(s, r.id) ?? fail bsqlite.Error.Io
+            let task = s.projects[i].tasks[r.task].id
+            reply.output.push("\n\nHeld · Codex shared workspace credits exhausted on ${worker_name(s, r.node)} · run ${r.id}. Check with the workspace owner. Keep the original session and edits. Verify worktree, revision and prior external actions before continuing.")
+            db.transaction_immediate { mut tx =>
+                set_option(mut tx, "codex-credits", r.node)?
+                if valid_merge_oid(reply.revision) && guest_of(s, r.node) == 0 {
+                    if !reply.session.is_empty() && r.node != "Local" && !r.role.is_empty() && option_of(s, fallback_key(s.projects[i].id, r.role)) == r.node {
+                        reply.output.push("\n\nOnly after independently verifying a clean matching Local Mac worktree and no prior external effects, enter this exact first line in the reply box, followed by new instructions on the next line:\n${review_line(r.id, reply.revision)}")
+                    }
+                    set_option(mut tx, "checkpoint:${r.id}", reply.revision)?
+                }
+                if s.projects[i].tasks[r.task].kind != CHAT { set_option(mut tx, "interrupted:$task", "${r.id}")? }
+                let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%'")?
+                finish(mut tx, r, reply)?
+            }?
+            discard(dir)
+            return
+        }
         note_limit(mut db, r, reply)?
         if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
             reply.status = ACCOUNT_BLOCKED
@@ -442,7 +506,16 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
             reply.wait = 0
             reply.limit = false
         }
-        if (r.delegated.is_empty() || reply.status == ACCOUNT_WAIT) && postpone(mut db, s, r, dir, reply)? { return }
+        // A confirmed placement is single-use, including on a usage limit.
+        let confirmed = !r.waiting.is_empty() && read_ticket(dir) is .Some(ticket) && ticket.verified_until > 0
+        if !confirmed && (r.delegated.is_empty() || reply.status == ACCOUNT_WAIT) && postpone(mut db, s, r, dir, reply)? { return }
+        if confirmed && reply.status != DONE {
+            reply.wait = 0
+            reply.limit = false
+            reply.output.push("\n\nHeld on ${worker_name(s, r.node)} · run ${r.id}. Verify the worktree, revision and prior actions. No automatic retry or change of provider.")
+            settle(mut db, r, dir, reply)?
+            return
+        }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
         return
@@ -504,7 +577,17 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
         }
         // The worker removes a question that expired. Nothing is left to answer then.
         if std.sys.Fs.exists(path) ?? false {
-            if !(std.sys.Fs.exists("$path/answer") ?? true) && !save_projects("$path/answer", text_at(rows, i, 2)) { continue }
+            let answer = text_at(rows, i, 2)
+            if answer == "allow" && !option_of(s, "codex-credits").is_empty() {
+                let run = num_at(rows, i, 3)
+                if project_of(s, run) is .Some(project) && run_in(s.projects[project], run) is .Some(index) {
+                    let r = s.projects[project].runs[index]
+                    if !r.publish && r.agent == "Codex" && !r.job.is_empty() && read_ticket(r.job) is .Some(ticket) && ticket.verified_until > 0 {
+                        answer = "deny\nShared workspace credits exhausted. Review before continuing."
+                    }
+                }
+            }
+            if !(std.sys.Fs.exists("$path/answer") ?? true) && !save_projects("$path/answer", answer) { continue }
         }
         let _ = run_sql(mut db, "UPDATE decisions SET delivered = 1 WHERE id = ?", [num(num_at(rows, i, 0))])?
     }

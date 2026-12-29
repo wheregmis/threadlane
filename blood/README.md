@@ -941,6 +941,20 @@ in its run options explicitly overrides it. New conversations use the route, exi
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
 and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
 
+**Prefer Linux with Local Mac fallback** is an opt-in setting for a project's Codex role under **Team placement**.
+Choose project routing for a new single-repository task without dependencies. A strict project, role or run selection
+takes precedence. Verify the same default account, workspace and available quota on both machines before recording
+availability in Machines. Owner confirmations expire after five minutes. A fresh roster missing Codex or a confirmed
+machine-only CLI outage can select Local Mac. Missing evidence, a busy destination, shared limits and named account
+pools hold the run. No provider query or account change is made to find capacity.
+
+After a workspace credit failure, verify restoration with the workspace owner on the reporting machine.
+The interrupted task stays held. For an eligible original run, the reply box accepts a separate approval bound to
+its run ID and commit, followed by new instructions. Use it only after independently checking the handoff and
+confirming there were no external actions. The matching clean task branch must already exist in the project's
+Local worktree. Threadlane checks it at review and again under the worker lock. A prior publication, missing
+checkpoint, uncertain effects or a changed checkout requires manual review. The Linux session stays on Linux.
+
 ### On the desktop
 
 Add an alias to `~/.ssh/config`, for example

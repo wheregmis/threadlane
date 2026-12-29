@@ -38,13 +38,18 @@ priv fn hold_back(mut r: Run) needs { std.sys.Clock } {
     r.waiting = SOON
 }
 
-fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { bsqlite.Error } {
     let i = s.project
     if j >= s.projects[i].runs.len() { return }
     let r = s.projects[i].runs[j].clone()
     if s.task != .Some(r.task) || (r.session.is_empty() && r.request != ASK_REQUEST) { return }
     if s.view.follow.trim().is_empty() {
         s.view.notice = "Enter a follow-up before resuming."
+        return
+    }
+    if !option_of(s, "interrupted:${s.projects[i].tasks[r.task].id}").is_empty() {
+        s.view.notice = review_copy(mut db, s, s.projects[i], r, s.view.follow.trim(), std.os.env("HOME") ?? "")?
+        if s.view.notice.is_empty() { s.view.follow = "" }
         return
     }
     let text = "${quotes(s)}${s.view.follow.trim()}"
@@ -230,6 +235,17 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name.starts_with("codex-check:") {
+                let node = name[12..name.len()].clone()
+                if !s.nodes.contains(node) || guest_of(s, node) > 0 || !one_of(["ready", "offline"], value) { return }
+                db.transaction_immediate { mut tx =>
+                    if value == "ready" && option_of(s, "codex-credits") == node {
+                        let _ = run_sql(mut tx, "DELETE FROM options WHERE name = 'codex-credits' AND value = ?", [txt(node)])?
+                    }
+                    set_option(mut tx, name, std.json.encode(ProviderCheck { at: unix_now(), local_only: value == "offline" }))?
+                }?
+                return
+            }
             if name == "weekly-digest" {
                 if value != "1" && !value.is_empty() { return }
                 set_option(mut db, name, value)?
@@ -1096,4 +1112,3 @@ test "the window queues work, keeps one chat session and orders tasks" {
         assert s.projects.len() == 2 && s.workspace == "/code/next" && s.projects[1].tasks.is_empty() && project_name(s.projects[1]) == "Next one"
     }
 }
-

@@ -223,7 +223,7 @@ priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Er
             "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', plan = '' WHERE live = 1",
             "UPDATE runs SET job = '', session = '', tree = '', approved = 0, told = 1",
             "DELETE FROM machines", "DELETE FROM rules",
-            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
+            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'fallback:%' OR name LIKE 'codex-check:%' OR name LIKE 'reviewed-copy:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
         set_option(mut tx, "ceiling", "ask")?
         set_option(mut tx, "default-mode", "ask")?
         set_option(mut tx, "recovered", "1")?

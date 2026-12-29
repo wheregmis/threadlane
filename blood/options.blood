@@ -219,9 +219,32 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
         v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
         for m in s.team {
             let pin = role_home_of(s, p.id, m.name)
+            let key = fallback_key(p.id, m.name)
+            let primary = option_of(s, key)
+            let strict = route_for(s, p.id, m.name)
+            let mode = if !strict.is_empty() { "Strict · ${worker_name(s, strict)}" } else if !primary.is_empty() { "Prefer ${worker_name(s, primary)} → Local Mac" } else { "Project default" }
             v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { worker_name(s, pin) }}", .Fill, .Hug, muted(mut v))
+                v.text_box("who", "${m.name} · ${mode}", .Fill, .Hug, muted(mut v))
                 button(mut v, "pin", "", if pin == node { "Use default" } else { "Run here" }, .Secondary, .Option(role_key(p.id, m.name), if pin == node { "" } else { node.clone() }))
+            }
+            if m.agent == "Codex" && strict.is_empty() && (node != "Local" || !primary.is_empty()) {
+                button(mut v, "fallback-${m.name}", "", if primary.is_empty() { "Prefer ${worker_name(s, node)} (Linux), fall back to Local Mac" } else { "Disable preferred placement" }, .Secondary, .Option(key.clone(), if primary.is_empty() { node.clone() } else { "" }))
+            }
+        }
+    }
+    let enabled = s.options.any(|o| o.name.starts_with("fallback:${p.id}:") && (node == "Local" || o.value == node))
+    if (enabled || !option_of(s, "codex-credits").is_empty()) && guest_of(s, node) == 0 && (node == "Local" || s.ssh.contains(node)) {
+        let blocked = option_of(s, "codex-credits")
+        if !blocked.is_empty() {
+            para(mut v, "credits", "Codex · shared workspace credits exhausted on ${worker_name(s, blocked)}. Verify restoration with the workspace owner before confirming.", muted(mut v))
+        }
+        if blocked.is_empty() || blocked == node {
+            let state = if provider_check(s, node, s.now) is .Some(c) { "${if c.local_only { "Machine-only outage" } else { "Available" }} · owner verified ${s.now - c.at}s ago" } else { "Unknown or stale" }
+            para(mut v, "provider-state", "Codex · $state", muted(mut v))
+            para(mut v, "scope", "Preferred placement · confirm only after checking Codex uses the same default account and workspace on both machines, with quota available. Valid for five minutes. Never confirm a shared outage as machine-only.", muted(mut v))
+            button(mut v, "confirmed", "", if blocked.is_empty() { "Verified Codex available here" } else { "Verified workspace credits restored and Codex available" }, .Secondary, .Option(provider_key(node), "ready"))
+            if blocked.is_empty() {
+                button(mut v, "outage", "", "Verified machine-only CLI outage", .Secondary, .Option(provider_key(node), "offline"))
             }
         }
     }
