@@ -24,7 +24,7 @@ jobs:
       - name: Build static site
         run: |
           mkdir "$RUNNER_TEMP/site"
-          cp website/index.html website/style.css blood/icon.png "$RUNNER_TEMP/site/"
+          cp -R website/index.html website/style.css website/site.js website/fonts blood/icon.png "$RUNNER_TEMP/site/"
           python3 website/test_site.py "$RUNNER_TEMP/site"
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'

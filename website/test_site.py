@@ -1,4 +1,5 @@
 """Verify the packaged public landing page without network access."""
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -22,6 +23,8 @@ class Site(HTMLParser):
             self.assets.append(attrs["src"])
         if tag == "link":
             self.assets.append(attrs["href"])
+        if tag == "script":
+            self.assets.append(attrs["src"])
 
 
 root = Path(sys.argv[1])
@@ -34,6 +37,7 @@ assert f"{base}/releases/tag/v0.1.84" in site.links
 assert f"{base}/tree/main/old" in site.links
 assert "Windows is not supported by the current Blood release" in html
 assert "macOS 15" in html and "glibc 2.38" in html
+site.assets += re.findall(r"url\((fonts/[^)]+)\)", (root / "style.css").read_text())
 for url in site.links:
     if url.startswith("#"):
         assert url[1:] in site.ids, url

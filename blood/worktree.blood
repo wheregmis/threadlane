@@ -325,16 +325,20 @@ priv fn publish_one(p: Part, t: Ticket, base: str, title: str, text: str) -> Rep
 }
 
 fn gh(dir: str, args: Vec<str>, env: Option<Vec<str>> = .None) -> Reply needs { std.sys.Process } {
-    let cmd = std.sys.command("gh")
+    let r = execute(gh_command(dir, args, env, "gh"))
+    r.output = r.output.trim()
+    move r
+}
+
+fn gh_command(dir: str, args: Vec<str>, env: Option<Vec<str>>, program: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
     cmd.env = env.clone()
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, dir)
     std.sys.timeout(mut cmd, 120000000000)
     cmd.stdout = .Capture
     cmd.stderr = .Capture
-    let r = execute(cmd)
-    r.output = r.output.trim()
-    move r
+    move cmd
 }
 
 /// The worktree the task last used on this machine, or empty to make one.

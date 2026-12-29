@@ -99,6 +99,10 @@ fn merge_check_keys(raw: str) -> Vec<str> {
 
 fn merge_review_required(review: str) -> bool { one_of(["APPROVED","REVIEW_REQUIRED","CHANGES_REQUESTED"],review) }
 
+fn merge_matches(o: OpenPull,m: Merging) -> bool {
+    o.url == m.url && o.state == "OPEN" && o.head == m.head && o.base == m.base && o.baseOid == m.baseOid && o.headBranch == m.headBranch && o.headRepository == m.headRepository && o.checkKeys == m.checkKeys && merge_review_required(o.review) == m.requiredReview && !o.draft && !o.conflict
+}
+
 /// The confirmed card is compared with the current stored list again, rather
 /// than accepting a caller's raw approval payload as authority to merge.
 fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -113,7 +117,7 @@ fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { 
         let parent = ""
         for o in x.rows {
             if o.url != m.url && o.state == "OPEN" && o.headBranch == m.base && o.headRepository.lower() == m.repo.lower() { parent = o.url.clone() }
-            if o.url == m.url && o.state == "OPEN" && o.head == m.head && o.base == m.base && o.baseOid == m.baseOid && o.headBranch == m.headBranch && o.headRepository == m.headRepository && o.checkKeys == m.checkKeys && merge_review_required(o.review) == m.requiredReview && !o.draft && !o.conflict { match_row = true }
+            if merge_matches(o,m) { match_row = true }
         }
         if !match_row { return "The pull request changed after you looked; refresh and approve it again." }
         let all = merge_records(mut tx)?
@@ -418,7 +422,7 @@ fn merge_queue_panel(s: State, mut v: ui.View<Msg>) {
         if rows.len() < 20 || merge_active(q) { rows.push(q.clone()) }
     }
     if rows.is_empty() { return }
-    section(mut v,"merge-queue","Merge queue",rows.len()) { mut v =>
+    section(mut v,"merge-queue","Threadlane merge queue",rows.len()) { mut v =>
         for q in rows {
             v.col("merge-${q.id}",ui.Box {gap:5.0,pad:ui.Insets.xy(11.0,8.0)}) { mut v =>
                 v.row("title",ui.Box {align:.Center,gap:8.0}) { mut v =>

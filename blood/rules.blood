@@ -4,7 +4,7 @@ namespace threadlane
 const MODES: [str; 4] = ["ask", "start", "trust", "auto"]
 // The same in the window, where each has a sentence beside it.
 const MODE_LABELS: [str; 4] = ["Ask", "Start", "Trust", "Auto"]
-const MODE_NAMES: [str; 4] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools", "Delegate work automatically"]
+const MODE_NAMES: [str; 4] = ["Ask before every start", "Start what I ask for", "Also let Claude use its tools", "Start eligible work"]
 const MODE_WORDS: [str; 4] = [
     "Tasks and follow-ups wait in Inbox. Chat waits only with Antigravity.",
     "Tasks, follow-ups and messages start at once, because you asked for them. Claude still asks before it uses a tool.",
@@ -202,6 +202,8 @@ priv fn rule_mark(text: str) -> (str, str) {
     if text.starts_with(NET_ASK) { ("globe", "Site") } else if text.contains("\n") { ("terminal", "Command") } else { ("doc.text", "Tool") }
 }
 
+const QUEUE_GUIDE: str = "Auto starts eligible work. GitHub changes still ask. In Pull requests, choose Merge, then Approve merge queue. Threadlane rechecks the approved commits before merging. Older versions may lack the queue. GitHub native auto-merge is separate and its status isn’t shown here."
+
 fn approvals_page(s: State, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
     let now = mode_for(s.team, p, "")
@@ -211,6 +213,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
             v.describe_heading()
             v.row("modes", ui.Box { gap: 8.0 }) { mut v => for m in 0..MODES.len() { mode_card(p, m, mut v) } }
             if now < p.mode { banner(mut v, "limit", "info.circle", AMBER, "This space allows at most ${MODE_LABELS[p.ceiling]}, so that is what counts here.", "Change maximum", .SettingsTab(1, true)) }
+            para(mut v,"queue-guide",QUEUE_GUIDE,body(mut v))
             let box = framed(mut v, 4.0)
             v.col("effects", ui.Box { style: box }) { mut v =>
                 let paused = p.paused || p.gone_as > 0
@@ -227,7 +230,7 @@ fn approvals_page(s: State, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            para(mut v, "always", "GitHub changes always wait for you. Agent questions also wait, except those the lead can answer in Auto. Team, machine and space limits can be stricter.", meta(mut v))
+            para(mut v, "always", "Agent questions also wait, except those the lead can answer in Auto. Team, machine and space limits can be stricter.", meta(mut v))
         }
         group(mut v, "rules", "Always allowed", "Agents do these here without asking. Choose Always allow on a question in Inbox to add one.") { mut v =>
             let any = false

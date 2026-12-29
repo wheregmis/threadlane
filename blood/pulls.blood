@@ -177,17 +177,21 @@ fn list_words(pulls: bool, rows: Vec<str>) -> str {
     "${std.text.join(lines, "\n")}\n"
 }
 
-struct Checks { failed: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
+struct Checks { failingNames: Vec<str> = [], runningNames: Vec<str> = [], failed: Vec<str> = [], busy: u64 = 0, total: u64 = 0 }
 
-priv fn count_checks(whole: std.json.Cursor) -> Checks {
+priv fn count_checks(whole: std.json.Cursor, names: bool = false) -> Checks {
     let n = Checks {}
     for c in rows_of(whole, "statusCheckRollup") {
         n.total += 1
         // A check has a conclusion once it is complete. An older kind of status has only a state.
         let check = !read(c, "name").is_empty()
         let end = if check { read(c, "conclusion") } else { read(c, "state") }
-        if (check && read(c, "status") != "COMPLETED") || end == "PENDING" || end == "EXPECTED" { n.busy += 1 }
+        if (check && read(c, "status") != "COMPLETED") || end == "PENDING" || end == "EXPECTED" {
+            n.busy += 1
+            if names { n.runningNames.push(read(c,if check { "name" } else { "context" })) }
+        }
         else if one_of(BROKEN, end) {
+            if names { n.failingNames.push(read(c,if check { "name" } else { "context" })) }
             n.failed.push(if check { "${read(c, "name")} ${read(c, "detailsUrl")}".trim() } else { "${read(c, "context")} ${read(c, "targetUrl")}".trim() })
         }
     }
