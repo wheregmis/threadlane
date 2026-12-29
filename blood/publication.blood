@@ -125,6 +125,7 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> Draf
     let work = if parts.len() > 1 { changed_parts(parts) } else { parts.clone() }
     if work.is_empty() { work.push(parts[0].clone()) }
     let plan = DraftPlan {}
+    let name = branch(t.tree)
     for p in work {
         let source = git(p.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
         let copy = git(p.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -133,7 +134,7 @@ fn prepare_draft(home: str, t: Ticket, parts: Vec<Part>, requested: str) -> Draf
         }
         let configured = if p.name.is_empty() { t.base.clone() } else { "" }
         for b in t.also { if b.name == p.name { configured = b.base.clone() } }
-        let target = draft_target(p, branch(t.tree), configured, if p.name.is_empty() { requested.clone() } else { "" })
+        let target = if p.name.is_empty() { draft_target(p, name, configured, requested) } else { draft_target(p, name, configured, "") }
         if !target.problem.is_empty() { return DraftPlan { problem: target.problem.clone() } }
         let action = if target.pull.is_empty() { "Open a draft" } else { "Update ${target.pull}" }
         plan.note = "${plan.note}\n\n$action in ${target.repo} from ${target.name} at ${target.head} into ${target.base} at ${target.base_head}."
