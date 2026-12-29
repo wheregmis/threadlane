@@ -6,7 +6,8 @@ namespace threadlane
 
 // Raise this whenever a build before would read a call, a click or a view differently.
 // v20 uses the corrected Blood 0.0.26 content hash. Old peers must reconnect with a matching version.
-const FAR_VERSION: u64 = 22
+// v23 rejects older linked peers which would misidentify relay-only machines as SSH.
+const FAR_VERSION: u64 = 23
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -570,6 +571,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "22 9310991773519313759"
+        assert "$FAR_VERSION ${hash_of(all)}" == "23 9310991773519313759"
     }
 }

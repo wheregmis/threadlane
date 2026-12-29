@@ -91,6 +91,8 @@ const HELP: str = "Threadlane
   threadlane project archive | restore | delete   Put this project away, bring it back, or delete it once archived
   threadlane tidy DAYS | never               Archive tasks this long after they are done
   threadlane machines [forget NAME]          List machines, or remove one
+  threadlane machines relay NAME             Register a paired cloud relay machine
+  threadlane machines relay-map NAME         Attach this project by explicit matching label
   threadlane machines connect HOST [NAME]    Enroll a reusable SSH machine, without a project
   threadlane machines add HOST [--folder PATH]  Attach this project to a machine, reusing or getting its checkout
   threadlane machines detach HOST            Detach this project, leaving the machine and checkout intact

@@ -152,7 +152,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             if mapped.is_empty() { para(mut v, "none", if has_places(s, node) { "Connected. Attach a project before running tasks here." } else { "Legacy single-folder machine. Attach a project for isolated routing." }, muted(mut v)) }
             for x in mapped { v.text("map${x.id}", project_name(x), meta(mut v)) }
             v.row("setup", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                button(mut v, "set-up", "plus", "Attach project", .Secondary, .AddMachine(node.clone()))
+                if cloud_machine(s, node) { para(mut v, "relay-map", "Attach with threadlane machines relay-map $node and map the label on the worker.", muted(mut v)) } else { button(mut v, "set-up", "plus", "Attach project", .Secondary, .AddMachine(node.clone())) }
                 if p.id > 0 && !place_on(s, node, p.id).is_empty() { button(mut v, "detach", "", "Detach ${project_name(p)}", .Quiet, .DetachProject(node.clone(), p.id)) }
             }
         }
@@ -166,13 +166,13 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
                 button(mut v, "guest", "", if mine > 0 { "Use as my own" } else { "Make it a guest for ${project_name(p)}" }, .Secondary, .Option("guest:$node", if mine > 0 { "" } else { "${p.id}" }))
             }
         }
-        v.row("update", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        if !cloud_machine(s, node) { v.row("update", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             let quiet = muted(mut v)
             let words = ""
             for i in 0..s.updates.len() { if i < s.nodes.len() && s.nodes[i] == node { words = s.updates[i].clone() } }
             v.text_box("about", if words.is_empty() { "Installs the newest release there. Agents that run go on." } else { words }, .Fill, .Hug, quiet)
             button(mut v, "update", "", "Update Threadlane there", .Secondary, .UpdateMachine(node.clone()))
-        }
+        } }
     }
     if p.id > 0 && s.nodes.len() > 1 && has_project(s, node, p.id) {
         let here = home_of(s, p.id) == node

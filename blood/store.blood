@@ -2,7 +2,8 @@ namespace threadlane
 
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
-const SCHEMA_VERSION: u64 = 30
+// Older hubs treat every network machine as SSH. Never let them open a relay-aware board.
+const SCHEMA_VERSION: u64 = 31
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -337,14 +338,21 @@ fn cancel(mut db: bsqlite.Database, run: u64) -> bool needs { std.sys.Fs } fails
 fn register_machines(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     let put = "INSERT INTO machines(node, pool) VALUES(?, ?) ON CONFLICT(node) DO UPDATE SET pool = excluded.pool WHERE pool <> excluded.pool"
     let pool = std.os.env("THREADLANE_POOL") ?? ""
-    if pool.starts_with("/") {
-        for name in (std.os.env("THREADLANE_WORKERS") ?? "").split(",") {
-            if valid_label(name.trim()) { let _ = run_sql(mut db, put, [txt(name.trim()), txt(pool)])? }
+    let mounted = std.os.env("THREADLANE_WORKERS") ?? ""
+    let ssh = std.os.env("THREADLANE_SSH") ?? ""
+    if (!pool.starts_with("/") || mounted.is_empty()) && ssh.is_empty() { return }
+    db.transaction_immediate { mut tx =>
+        if pool.starts_with("/") {
+            for name in mounted.split(",") {
+                let node = name.trim()
+                if valid_label(node) && read_sql(mut tx, "SELECT value FROM options WHERE name = ? AND value = '1'", [txt("cloud:$node")])?.len() == 0 { let _ = run_sql(mut tx, put, [txt(node), txt(pool)])? }
+            }
         }
-    }
-    for name in (std.os.env("THREADLANE_SSH") ?? "").split(",") {
-        if ssh_label(name.trim()) { let _ = run_sql(mut db, put, [txt(name.trim()), txt("")])? }
-    }
+        for name in ssh.split(",") {
+            let node = name.trim()
+            if ssh_label(node) && read_sql(mut tx, "SELECT value FROM options WHERE name = ? AND value = '1'", [txt("cloud:$node")])?.len() == 0 { let _ = run_sql(mut tx, put, [txt(node), txt("")])? }
+        }
+    }?
 }
 
 /// Copy the board that earlier builds kept in one JSON file. The file itself is left alone.

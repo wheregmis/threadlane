@@ -607,10 +607,13 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             asked = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--untils"]))
         }
+        // With the transport, so that a name that moved from SSH to the relay between two passes gets its new link.
+        linked = linked.filter(|link| s.ssh.any(|node| link == "${link_kind(s, node)} $node"))
         for node in s.ssh {
-            if linked.contains(node) { continue }
-            linked.push(node.clone())
-            let _ = detached(std.sys.argv_command([exe.clone(), "--ssh-link", node.clone(), "${std.sys.Process.pid()}"]))
+            let kind = link_kind(s, node)
+            if linked.contains("$kind $node") { continue }
+            linked.push("$kind $node")
+            let _ = detached(std.sys.argv_command([exe.clone(), kind, node.clone(), "${std.sys.Process.pid()}"]))
         }
         if std.sys.Fs.exists("$home/stop") ?? false {
             std.sys.Fs.remove("$home/stop") ?? {}

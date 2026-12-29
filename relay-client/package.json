@@ -1,0 +1,1 @@
+{"name":"@threadlane/relay-client","version":"0.1.0","private":true,"type":"module","bin":{"threadlane-relay":"./cli.mjs"},"engines":{"node":">=20"},"scripts":{"test":"node --test test/*.test.mjs"},"dependencies":{"ws":"8.23.4"}}
