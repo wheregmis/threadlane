@@ -761,7 +761,7 @@ test "a legacy run can still be opened without a worker or session" {
 }
 
 test "portable dispatch sees occupied Local slots from another Space" {
-    provide { std.sys.Host, std.sys.Env.Test, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.new_in("/tmp", "threadlane-two-spaces-") ?? { assert false; return }
         defer temp.close_quiet()
         let root = temp.path()
@@ -769,8 +769,10 @@ test "portable dispatch sees occupied Local slots from another Space" {
         let b = space_home(root, "B")
         let job = "$a/jobs/.job-active"
         let pool = "$b/links/linux"
+        let contender = "$b/jobs/.job-contender"
         std.sys.Fs.make_dir_all(job) ?? { assert false; return }
         std.sys.Fs.make_dir_all(pool) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(contender) ?? { assert false; return }
         assert save_projects("$root/codex", "#!/bin/sh\nexit 1\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", "$root/codex"])).status == DONE
         std.sys.Env.Test.set("PATH", root)
@@ -813,26 +815,23 @@ test "portable dispatch sees occupied Local slots from another Space" {
 
         // B can still get a pinned ticket for approval. An approved contender
         // may wait concurrently, but it cannot acquire A's physical slot.
-        let contender = "$b/jobs/.job-contender"
-        std.sys.Fs.make_dir_all(contender) ?? { assert false; return }
         assert save_projects("$b/jobs/slots", "1")
-        let waiting_dir = contender.clone()
-        let admitted = scope {
-            let worker = fork {
-                let next = take_slot(waiting_dir)
-                if move next is .Some(held) { held.release(); true } else { false }
+        let watched = contender.clone()
+        scope {
+            let stop = fork {
+                let waiting = for _ in 0..40u64 {
+                    if std.sys.Fs.exists("$watched/holding") ?? false { break true }
+                    std.sys.Clock.sleep(std.time.millis(25))
+                } else { false }
+                std.sys.Clock.sleep(std.time.millis(550))
+                assert save_projects("$watched/stop", "")
+                waiting
             }
-            let waiting = for _ in 0..40u64 {
-                if std.sys.Fs.exists("$contender/holding") ?? false { break true }
-                std.sys.Clock.sleep(std.time.millis(25))
-            } else { false }
-            std.sys.Clock.sleep(std.time.millis(550))
-            assert save_projects("$contender/stop", "")
-            let got_slot = std.tasks.Task.join_ok(move worker)
-            assert waiting
-            got_slot
+            let next = take_slot(contender)
+            let admitted = if move next is .Some(held) { held.release(); true } else { false }
+            assert std.tasks.Task.join_ok(move stop)
+            assert !admitted
         }
-        assert !admitted
 
         // Stale Local resource readings still allow one slot, which is occupied.
         save_capacity("$b/jobs", "Local", resources, unix_now() - PRESSURE_AGE - 1)
