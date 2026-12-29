@@ -10,7 +10,7 @@ namespace threadlane
 /// lead reports on all of it, except for answers to the person's own follow-ups.
 priv fn result_of(p: Project, k: u64) -> Option<u64> {
     if p.gone_as > 0 || away(p, k) > 0 { return .None }
-    let j = last_run(p, k) ?? return .None
+    let j = visible_result(p, k) ?? return .None
     let prior = false
     if p.tasks[k].goal > 0 { for n in 0..j { if p.runs[n].task == k { prior = true; break } } }
     if result_eligible(p, k, j, prior) { .Some(j) } else { .None }
@@ -19,10 +19,21 @@ priv fn result_of(p: Project, k: u64) -> Option<u64> {
 // Both the single-task and indexed paths agree about what counts as a new result.
 priv fn result_eligible(p: Project, k: u64, j: u64, prior: bool) -> bool {
     let r = p.runs[j]
-    !r.live && r.at > 0 && r.status != CANCELLED && r.status != DECLINED && r.status != STOPPED && (p.tasks[k].goal == 0 || prior)
+    !quiet_result(r) && !r.live && r.at > 0 && r.status != CANCELLED && r.status != DECLINED && r.status != STOPPED && (p.tasks[k].goal == 0 || prior)
 }
 
-// Last non-taken-back run per task and whether another run preceded it, even a taken-back one.
+fn quiet_result(r: Run) -> bool { r.routine > 0 && r.routine_result == "unchanged" && r.routine_quiet }
+
+priv fn visible_result(p: Project, k: u64) -> Option<u64> {
+    for n in 0..p.runs.len() {
+        let j = p.runs.len() - n - 1
+        let r = p.runs[j]
+        if r.task == k && !taken_back(r) && !quiet_result(r) { return .Some(j) }
+    }
+    .None
+}
+
+// Last non-taken-back, visible run per task and whether another run preceded it, even a taken-back one.
 struct ResultIndex { last: Vec<u64>, prior: Vec<bool> }
 
 fn result_index(p: Project) -> ResultIndex {
@@ -32,7 +43,7 @@ fn result_index(p: Project) -> ResultIndex {
     for j in 0..p.runs.len() {
         let r = p.runs[j]
         if r.task >= p.tasks.len() { continue }
-        if !taken_back(r) {
+        if !taken_back(r) && !quiet_result(r) {
             last[r.task] = j
             prior[r.task] = met[r.task]
         }

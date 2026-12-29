@@ -1188,7 +1188,7 @@ machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
 the worker fails without creating a replacement. This requires worker protocol
-22 and linked board protocol 26; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+22 and linked board protocol 28; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
@@ -1213,3 +1213,7 @@ Prepare and build using regular task slots. On an owned worker, run `threadlane 
 ### Stalled-task decisions
 
 The hub periodically classifies the queue without a model call. Already answered questions and completed dependencies continue through the existing answer-delivery and dispatch paths. Unavailable worker, failed dependency, provider login/failure, and observed running silence are grouped by cause *within a single project*. Routine timers, unresolved owner questions, capacity waits and fresh reconnects are not stalls. A card lists the exact affected attempts and original worktrees. Acknowledging keeps existing scheduler behavior; the optional cancellation choice acts only on the exact still-queued attempts. A changed attempt withdraws the previous card, so old replies cannot affect new work. Sessions stay on their original worker and uncertain terminal effects are never automatically replayed. See [Noop's supervisor](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/supervisor.ts).
+
+### Scheduled routine results
+
+Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.

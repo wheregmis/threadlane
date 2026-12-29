@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 32
+const SCHEMA_VERSION: u64 = 33
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -59,6 +59,14 @@ const SCHEMA_21: str = "ALTER TABLE projects ADD COLUMN off TEXT NOT NULL DEFAUL
 const SCHEMA_22: str = "ALTER TABLE pulls ADD COLUMN follow INTEGER NOT NULL DEFAULT 0"
 // Whether a project's lead has heard of how a run went, see wakes.blood.
 // What ended before that is old news.
+// Scheduled-run provenance is independent of the schedule's later removal. Older results remain visible.
+const SCHEMA_33: [str; 6] = [
+    "ALTER TABLE routines ADD COLUMN notify_all INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE runs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE runs ADD COLUMN routine_result TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE runs ADD COLUMN routine_quiet INTEGER NOT NULL DEFAULT 0",
+    "CREATE TRIGGER routine_decision AFTER UPDATE OF request ON runs WHEN NEW.routine > 0 AND NEW.request IN ('ask', 'plan') BEGIN UPDATE runs SET routine_result = 'blocker', routine_quiet = 0 WHERE id = NEW.id; END",
+    "CREATE TRIGGER routine_terminal AFTER UPDATE OF live ON runs WHEN NEW.routine > 0 AND OLD.live = 1 AND NEW.live = 0 BEGIN UPDATE runs SET routine_result = CASE WHEN NEW.status != '$DONE' THEN 'failure' WHEN NEW.routine_result = '' THEN 'meaningful' ELSE NEW.routine_result END, routine_quiet = CASE WHEN NEW.status != '$DONE' THEN 0 ELSE NEW.routine_quiet END, at = CASE WHEN NEW.at = 0 THEN strftime('%s','now') ELSE NEW.at END WHERE id = NEW.id; END"]
 const SCHEMA_29: [str; 2] = ["ALTER TABLE runs ADD COLUMN told INTEGER NOT NULL DEFAULT 0", "UPDATE runs SET told = 1 WHERE live = 0"]
 // A terminal transition and its Home flag commit together, including when two hubs
 // collect the same result. Only one live run is admitted per task.
@@ -173,6 +181,7 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
         }
         if found < 29 { for sql in SCHEMA_29 { let _ = tx.exec(sql)? } }
         if found < 30 { for sql in SCHEMA_30 { let _ = tx.exec(sql)? } }
+        if found < 33 { for sql in SCHEMA_33 { let _ = tx.exec(sql)? } }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -252,8 +261,8 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now) -> u6
     let next = turn is .Next
     // The person's own default. A session goes on with the model it has.
     let usual = if r.model.is_empty() && r.session.is_empty() && !r.publish { text_at(read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("model:${r.agent}")])?, 0, 0) } else { r.model.clone() }
-    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
-        [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto || turn is .Scheduled { 1 } else { 0 }), num(r.due), txt(r.delegated), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
+    let made = run_sql(mut db, "INSERT INTO runs(task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, approved, model, role, auto, due, delegated, routine, rev) SELECT ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '', ?, 1, ?, ?, ?, ?, ?, ?, ?, 0 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE task = ? AND live = 1 AND (status = '$NEXT') = ?) AND NOT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND failure_count >= 3 AND ? = 1)",
+        [num(task), txt(r.agent), txt(if next { NEXT } else { QUEUED }), txt(r.node), txt(r.session), txt(r.prompt), txt(r.tree), txt(if r.auto { r.changes.clone() } else { "" }), num(if r.publish { 1 } else { 0 }), txt(r.waiting), num(if r.approved { 1 } else { 0 }), txt(usual), txt(r.role), num(if r.auto || turn is .Scheduled { 1 } else { 0 }), num(r.due), txt(r.delegated), num(r.routine), num(task), num(if next { 1 } else { 0 }), num(task), num(if turn is .Scheduled || r.auto { 1 } else { 0 })])?
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
     store_pictures(mut db, id, r.images)?
@@ -436,7 +445,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
                 break
             }
         }
-        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated, told FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated, told, routine, routine_result, routine_quiet FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
         // A fresh board or a burst of changes can contain thousands of rows. Index the old state once
         // for a batch instead of scanning every project, task, and run for every row. Small deltas
         // keep the direct lookup so an idle/interactive sync does not rebuild the history index.
@@ -462,7 +471,7 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
                 publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
                 waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
                 delegated: text_at(runs, i, 30), told: num_at(runs, i, 31) == 1, slow: num_at(runs, i, 31) == 2, stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
-                used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)) }
+                used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)), routine: num_at(runs, i, 32), routine_result: text_at(runs, i, 33), routine_quiet: num_at(runs, i, 34) == 1 }
             place(mut s, n, j, move run)
         }
     }?
