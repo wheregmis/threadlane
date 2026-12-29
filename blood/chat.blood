@@ -89,6 +89,8 @@ fn talk_with(s: State) -> Option<u64> {
 priv fn in_talk(p: Project, r: Run) -> bool { r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 && !taken_back(r) }
 
 // Sync keeps job indices stable even when an older ID arrives late.
+fn chat_start(skip: u64, count: u64) -> u64 { if skip < count { skip } else { 0 } }
+
 fn chat_rows(p: Project) -> Vec<u64> {
     let rows: Vec<u64> = []
     for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { rows.push(i) } }
@@ -180,7 +182,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                         let quiet = muted(mut v)
                         for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
                         let all = chat_rows(p)
-                        let first = if s.view.skip < all.len() { s.view.skip } else { 0 }
+                        let first = chat_start(s.view.skip, all.len())
                         if first > 0 { rest(mut v, "Show earlier messages", first) }
                         // As high as the button, so nothing moves when the last of them come in.
                         else if all.len() > TALK_STEP { v.row("start", ui.Box { h: .Fixed(tap_high(mut v)), align: .Center, justify: .Center }) { mut v => let small = meta(mut v); v.text("words", "The conversation starts here", small) } }
