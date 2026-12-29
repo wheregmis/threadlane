@@ -620,7 +620,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             if mine {
                 if !was { take_notices(mut s) }
                 s.settings = stored_settings(home)
-                alert(mut s, space_of(root_dir(), home), looked, false)
+                alert(mut db, mut s, space_of(root_dir(), home), looked, false)
             }
         }
         if mine && !std.os.macos() { if next_press() is .Some(x) { open_for(x) } }

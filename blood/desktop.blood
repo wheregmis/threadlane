@@ -214,6 +214,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             if page == .Usage {
                 show_usage(mut s)
                 s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?
+                s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))?
                 let _ = own_process("--limits", "")
             }
             if page == .Settings { load_settings(mut s) }
@@ -225,8 +226,14 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         .Look(n) => {
             if keep_settings(mut s, Settings { look: n, ..s.settings }) { apply_look(mut s) }
         }
-        .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)? }
+        .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name == "weekly-digest" {
+                if value != "1" && !value.is_empty() { return }
+                set_option(mut db, name, value)?
+                if value == "1" { let _ = ensure_hub(s.home) }
+                return
+            }
             if name == "worker-artifacts" {
                 if !value.is_empty() && (!value.starts_with("/") || value.contains("\n") || value.contains("\r")) { s.view.notice = "Choose an absolute artifact folder on this hub."; return }
                 set_option(mut db, name, value)?
@@ -891,7 +898,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 if name != state.space { state.view.notice = ask_space(["delete", name.clone(), "--forever"]).output; state.spaces = list_spaces(root_dir()) }
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
-            if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
+            if msg is .Tick { show_badge(mut state); alert(mut db, mut state, state.space, unix_now(), true) }
             let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
