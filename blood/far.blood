@@ -13,7 +13,8 @@ namespace threadlane
 // v27 adds the clicks that pair an iPhone.
 // v28 adds scheduled routine result notification policy.
 // v29 adds weekly productivity digest.
-const FAR_VERSION: u64 = 29
+// v30 adds the scoped pull request workspace and its exact revision work request.
+const FAR_VERSION: u64 = 30
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -398,8 +399,8 @@ fn far_command(f: Far, args: Vec<str>, folder: str) -> u8 needs { std.sys.Env, s
 /// here already. Every message is listed, so that a new one cannot be left out.
 fn for_board(msg: Msg) -> bool {
     match msg {
-        .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) => true
-        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel => false
+        .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) => true
+        .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
@@ -567,7 +568,7 @@ test "a change to what linked computers exchange comes with a new version" {
     provide { std.sys.Host } {
         let all = ""
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
-            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate")
+            ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo")
             ("lead", "Plan"), ("management", "Management")
             ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("weekly_digest", "DigestBounds DigestCause DigestRef DigestWeek WeeklyDigest"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
@@ -578,6 +579,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "29 1386114666287067301"
+        assert "$FAR_VERSION ${hash_of(all)}" == "30 11086017829112987009"
     }
 }

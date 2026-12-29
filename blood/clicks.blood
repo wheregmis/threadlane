@@ -731,6 +731,33 @@ test "lead management approval is actionable in the native window and not a task
     }
 }
 
+test "PR workspace status and project filters fit the compact and wide desktop windows" {
+    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
+    for (w,high) in sizes {
+        provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+            let db=open_store("/board")?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db,"/alpha")?
+            add_project(mut db,"/beta")?
+            let now=unix_now()
+            keep_open(mut db,OpenRepo {project:1,dir:"/alpha",repo:"a/b",seenAt:now,rows:[OpenPull {number:1,title:"Open PR",url:"https://github.com/a/b/pull/1",checks:"checks passed",state:"OPEN"},OpenPull {number:2,title:"Draft PR",url:"https://github.com/a/b/pull/2",checks:"checks passed",state:"OPEN",draft:true}]})?
+            keep_open(mut db,OpenRepo {project:2,dir:"/beta",repo:"a/c",seenAt:now,rows:[OpenPull {number:3,title:"Closed PR",url:"https://github.com/a/c/pull/3",checks:"checks passed",state:"MERGED"}]})?
+            let h=Hand {s:State {projects:[],home:"/board",now},high}
+            let _=sync(mut db,mut h.s)?
+            h.s.view.page=.Pulls
+            let sh=ui.Window.open(w,high,"Threadlane",.Dark,.Headless)
+            defer sh.close()
+            let scene=ui.Scene.open<Msg>(4096,w,high)
+            assert workspace_rows(h.s).len()==2
+            assert tap(mut h,mut db,mut scene,mut sh,"Draft") && workspace_rows(h.s).len()==1
+            assert tap(mut h,mut db,mut scene,mut sh,"Closed") && workspace_rows(h.s).len()==1
+            assert tap(mut h,mut db,mut scene,mut sh,"All") && workspace_rows(h.s).len()==3
+            assert tap(mut h,mut db,mut scene,mut sh,"Project") && tap(mut h,mut db,mut scene,mut sh,"beta") && h.s.view.pr_project==2 && workspace_rows(h.s).len()==1
+        }
+    }
+}
+
 test "the iPhone settings sign in, show a code and shut a phone out" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
         let h = Hand { s: State { home: "/board", space: MAIN, relay: PhoneLink { helper: true, address: "relay.example.com" } }, high: 2400.0 }
