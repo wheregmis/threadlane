@@ -11,24 +11,60 @@ namespace threadlane
 priv fn result_of(p: Project, k: u64) -> Option<u64> {
     if p.gone_as > 0 || away(p, k) > 0 { return .None }
     let j = last_run(p, k) ?? return .None
+    let prior = false
+    if p.tasks[k].goal > 0 { for n in 0..j { if p.runs[n].task == k { prior = true; break } } }
+    if result_eligible(p, k, j, prior) { .Some(j) } else { .None }
+}
+
+// Both the single-task and indexed paths agree about what counts as a new result.
+priv fn result_eligible(p: Project, k: u64, j: u64, prior: bool) -> bool {
     let r = p.runs[j]
-    // The person ended the others, and knows.
-    if r.live || r.at == 0 || r.status == CANCELLED || r.status == DECLINED || r.status == STOPPED { return .None }
-    if p.tasks[k].goal > 0 {
-        let first = true
-        for n in 0..j { if p.runs[n].task == k { first = false } }
-        if first { return .None }
+    !r.live && r.at > 0 && r.status != CANCELLED && r.status != DECLINED && r.status != STOPPED && (p.tasks[k].goal == 0 || prior)
+}
+
+// Last non-taken-back run per task and whether another run preceded it, even a taken-back one.
+struct ResultIndex { last: Vec<u64>, prior: Vec<bool> }
+
+fn result_index(p: Project) -> ResultIndex {
+    let last: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
+    let prior: Vec<bool> = Vec.filled(p.tasks.len(), false)
+    let met: Vec<bool> = Vec.filled(p.tasks.len(), false)
+    for j in 0..p.runs.len() {
+        let r = p.runs[j]
+        if r.task >= p.tasks.len() { continue }
+        if !taken_back(r) {
+            last[r.task] = j
+            prior[r.task] = met[r.task]
+        }
+        met[r.task] = true
     }
-    .Some(j)
+    ResultIndex { last: move last, prior: move prior }
+}
+
+fn seen_ids(reads: Reads) -> Set<u64> {
+    let seen = Set.new<u64>()
+    for id in reads.runs { let _ = seen.insert(id) }
+    move seen
+}
+
+/// An indexed candidate is already known to be the last non-taken-back run, so it cannot be an unsaid chat.
+fn indexed_new(reads: Reads, seen: Set<u64>, p: Project, k: u64, j: u64, prior: bool) -> bool {
+    reads.known && p.gone_as == 0 && p.tasks[k].gone == 0 && j < p.runs.len() && result_eligible(p, k, j, prior) && p.runs[j].at > reads.all && !seen.contains(p.runs[j].id)
 }
 
 priv fn new_to(reads: Reads, r: Run) -> bool { reads.known && r.at > reads.all && !reads.runs.contains(r.id) }
 
-fn is_new(s: State, p: Project, k: u64) -> bool { if result_of(p, k) is .Some(j) { new_to(s.reads, p.runs[j]) } else { false } }
+priv fn is_new(s: State, p: Project, k: u64) -> bool { if result_of(p, k) is .Some(j) { new_to(s.reads, p.runs[j]) } else { false } }
 
 fn count_new(s: State) -> u64 {
+    if !s.reads.known { return 0 }
+    let seen = seen_ids(s.reads)
     let n = 0u64
-    for p in s.projects { for k in 0..p.tasks.len() { if is_new(s, p, k) { n += 1 } } }
+    for p in s.projects {
+        if p.gone_as > 0 { continue }
+        let index = result_index(p)
+        for k in 0..p.tasks.len() { if indexed_new(s.reads, seen, p, k, index.last[k], index.prior[k]) { n += 1 } }
+    }
     n
 }
 
@@ -39,7 +75,7 @@ priv fn in_view(s: State) -> Vec<u64> {
     let p = s.projects[s.project]
     for k in 0..p.tasks.len() {
         let shown = if s.view.page == .Chat { p.tasks[k].kind == CHAT } else { s.view.page == .Tasks && s.task == .Some(k) }
-        if shown && is_new(s, p, k) && result_of(p, k) is .Some(j) { out.push(p.runs[j].id) }
+        if shown && result_of(p, k) is .Some(j) && new_to(s.reads, p.runs[j]) { out.push(p.runs[j].id) }
     }
     move out
 }
@@ -97,4 +133,26 @@ test "a result is new until its task or chat is opened, or all are marked as rea
         s.projects[0].runs.push(Run { id: 6, at: 70, task: 0, agent: "Codex", status: STOPPED })
         assert count_new(s) == 0
     }
+}
+
+test "indexed unread results match single-task eligibility across edge cases" {
+    let s = State { reads: Reads { known: true, all: 5, runs: [10u64] }, projects: [
+        Project { tasks: [Task {}, Task { goal: 1 }, Task { goal: 1 }, Task { kind: CHAT }, Task { gone: ARCHIVED }, Task {}, Task {}, Task {}, Task {}],
+            runs: [Run { id: 6, task: 0, at: 6, status: DONE, agent: "Codex" }, Run { id: 7, task: 0, status: CANCELLED, output: TAKEN, agent: "Codex" },
+                Run { id: 8, task: 1, at: 8, status: DONE, agent: "Codex" },
+                Run { id: 9, task: 2, status: CANCELLED, output: TAKEN, agent: "Codex" }, Run { id: 11, task: 2, at: 11, status: DONE, agent: "Codex" },
+                Run { id: 12, task: 3, status: CANCELLED, output: TAKEN, agent: "Codex" },
+                Run { id: 13, task: 4, at: 13, status: DONE, agent: "Codex" }, Run { id: 10, task: 5, at: 10, status: DONE, agent: "Codex" },
+                Run { id: 14, task: 6, at: 14, status: STOPPED, agent: "Codex" }, Run { id: 15, task: 7, at: 15, status: RUNNING, live: true, agent: "Codex" },
+                Run { id: 16, task: 99, at: 16, status: DONE, agent: "Codex" }] },
+        Project { gone_as: ARCHIVED, tasks: [Task {}], runs: [Run { id: 20, task: 0, at: 20, status: DONE, agent: "Codex" }] }
+    ] }
+    let seen = seen_ids(s.reads)
+    for p in s.projects {
+        let index = result_index(p)
+        for k in 0..p.tasks.len() { assert indexed_new(s.reads, seen, p, k, index.last[k], index.prior[k]) == is_new(s, p, k) }
+    }
+    assert count_new(s) == 2
+    s.reads.known = false
+    assert count_new(s) == 0
 }
