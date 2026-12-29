@@ -143,6 +143,9 @@ jobs:
       - name: Check bounded benchmark measurement lease
         run: bash scripts/benchmark-blood.sh
 
+      - name: Verify local named agent account selection and session bindings
+        run: bash scripts/accounts-blood.sh
+
       - name: Check pinned SSH relay and rejected peers
         if: runner.os == 'Linux'
         run: bash scripts/ssh-blood.sh
