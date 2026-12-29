@@ -230,6 +230,38 @@ looked at last. An export holds your prompts, results and rules, so keep it priv
 import only a file that you exported yourself. Routines in it start paused, machines are
 linked anew, and each project's folder has to be at the same place as before.
 
+### Local recovery snapshots
+
+While a local space's hub is running, Threadlane attempts a consistent SQLite recovery
+snapshot daily and keeps the seven newest completed copies, in that space's private
+`recovery/` folder. It retries failures hourly without discarding the previous copies.
+The host `/usr/bin/sqlite3` CLI performs a read-only `VACUUM INTO` (including committed
+WAL state); Linux users need their distribution's `sqlite3` package. Missing SQLite,
+low disk space or verification failure leaves the earlier snapshots in place.
+`threadlane check` shows the latest completed backup and any failed attempt.
+
+```sh
+threadlane space backup Main                # make one now
+threadlane space snapshots Main             # choose a completed snapshot ID
+threadlane space recover Main SNAPSHOT-ID Recovered
+# Review the displayed counts, then run the printed --confirm CHECKSUM command.
+```
+
+Recovery always creates a new space, never replaces the source board or deletes the
+snapshot. It verifies the stored SHA-256, schema and database integrity before
+publishing the isolated copy. Only the matching current database schema is accepted;
+older backups remain available for recovery with the matching app build. Restored
+projects and routines are paused, in-flight runs stopped, previously approved
+questions retained as history only, and automatic approvals/worker mappings reset.
+Old agent sessions and worktree references are cleared from the recovered board to
+prevent replay or accidentally operating on the original checkout. Re-enroll workers
+and review the recovered board before explicitly resuming projects and routines.
+
+Snapshots contain the database (which may include sensitive prompts, notes, results
+and diffs), not agent sign-ins, relay pairing keys, working directories, Git branches
+or external files. They stay on this computer; keep the folder private and make a
+separate backup if you need protection from loss of the computer.
+
 ## Open the board of another computer
 
 If you can sign in to your other computer with SSH, its board can show up here as a space:
@@ -266,7 +298,7 @@ xcrun simctl launch booted dev.threadlane.phone
 ```
 
 Turn on **Settings → General → Let a phone connect to this space** in the window on the Mac, and
-type the code shown there into the phone, or connect through a relay as below. The phone then has Home, Inbox, Chat and Tasks of that
+type the code shown there into the phone, or scan a code as below. The phone then has Home, Inbox, Chat and Tasks of that
 space. What you press is done on the Mac, which has to have its window open and the same version
 of Threadlane. Without a connection you can still read the last copy.
 
@@ -275,7 +307,8 @@ Whoever has the code can start agents, so keep it private. Turning the switch of
 makes a new one. One phone connects at a time.
 
 A real iPhone connects through [your own relay](../relay-client/README.md#pair-an-iphone), which passes on
-encrypted data that it cannot read. To build the app for an iPhone, give the script your team and a
+encrypted data that it cannot read. Sign in to it in the same place, press **Connect an iPhone** and scan the code
+with the iPhone. To build the app for an iPhone, give the script your team and a
 provisioning profile that lists the phone: `TEAM=… PROFILE=… scripts/build-ios.sh`. The connection
 closes when the app goes to the background and comes back when you open it.
 
@@ -302,6 +335,18 @@ threadlane clis update codex
 threadlane clis model claude opus#high
 threadlane clis folder codex ~/.codex-work
 ```
+
+### Named account profiles (Codex and Claude)
+
+On a machine where agents run, use a separate authorized local profile for each account:
+```sh
+threadlane clis accounts codex add work 100
+threadlane clis accounts codex add personal 50
+threadlane clis accounts codex check work
+threadlane clis accounts codex
+threadlane clis accounts codex disable personal
+```
+The add command prints the CLI's own sign-in command for its private directory. Sign in separately and run check before it is eligible. Named Codex profiles require a file-backed ChatGPT sign-in exposing a stable account and user IDs (or a per-login owner ID); Claude profiles require a CLI status exposing account identity. The app hashes that identifier locally, checks it before each launch, and rejects a resume if the account has been replaced. The account pool is configured locally in each space (on an SSH / relay worker, configure it on that worker). Use only independently authorized accounts and respect provider plan limits. Higher priority is preferred; quota cooldowns are local and persistent. A named pool replaces implicit default selection for new sessions of that CLI. A native session remains tied to its original profile; disabling or changing eligibility does not switch that session to another account. Legacy sessions with no binding are not resumed through a named pool. If all eligible accounts are cooling down, an unstarted run waits without holding a worker slot. Profiles with missing sign-in require owner action. No account credentials or bindings are copied to the hub, a space export or the relay. Settings shows local profile summaries. Hub and workers must use matching builds: older hubs cannot interpret the new account-wait result safely.
 
 ## When an agent hits a limit or an outage
 
@@ -779,6 +824,14 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 
 A machine's **display name** can contain spaces and mixed case. The **SSH endpoint** is an existing SSH alias, hostname, or `user@address:port`; it is not the display name. Threadlane stores a stable worker ID for new endpoints and preserves previously enrolled IDs. Renaming on Machines or `threadlane machines rename "Old name" "New name"` leaves its checkout mappings, role pins, task history, and native sessions unchanged. CLI `--on` accepts the current display name or stable ID. Endpoint re-binding is deliberately not automatic.
 
+### Sleep and reconnect
+
+The hub compares monotonic and wall-clock observations. After a likely suspend, clock adjustment, or interrupted observation, it waits for ten continuous minutes before admitting background work. A task newly requested by the owner after that wake may start, subject to the usual worker, worktree and approval checks. An offline worker's running ticket remains owned by that worker; a fresh heartbeat on reconnect starts a new observation window. Neither elapsed sleep nor a disconnected worker counts as an agent's silence. This is deliberately conservative on ambiguous long ticks.
+
+The hub, relay and mounted workers also preserve clock observations across process/link restarts and defer unclaimed background tickets until their host remains awake. The ticket carries the original owner-created timestamp only to distinguish new owner work from retries or automation; it grants no tool permissions. Launch approval and local slot waits observe sleep themselves before starting the agent.
+
+An existing relay ticket is reconciled by its original ID. A claimed worker whose process lock is still held is not restarted. A genuinely abandoned claim gets a terminal failure with its existing edits left in the original worktree; it is not automatically replayed. See [Noop's sleep watchdog](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/stall.ts) for the motivating maintenance-wake failure mode.
+
 Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. An already-compatible worker is not reinstalled. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
@@ -810,6 +863,36 @@ approval questions, decisions, results and session IDs over that channel.
 Each side keeps its own private files. The checkout, agent credentials and
 native sessions stay on the worker. Prepare the checkout at the revision
 you want before dispatching. The desktop does not copy uncommitted files.
+
+### Recover disk on an owned worker
+
+The hub can inspect old, archived worktree copies on a managed SSH or relay worker.
+The worker independently verifies that the project is still mapped, the copy is
+registered and belongs to that project, no job holds its worktree lock, the branch
+and checkout belong to Threadlane, and Git has no dirty, untracked **or ignored**
+files. It checks the current origin's default head and retains work not proven
+merged into it. For GitHub repositories, an authenticated open-PR check is also
+required. Forks, unknown remote services, stale remote state and unverifiable
+pull requests are retained instead of guessed. Plain legacy branches without a
+Threadlane ownership marker or recorded review baseline are also retained.
+A worker performing or waiting for a benchmark lease defers cleanup.
+
+```sh
+threadlane machines cleanup OfficeLinux          # preview only
+threadlane machines cleanup OfficeLinux --apply  # check again and remove eligible copies
+threadlane machines cleanup OfficeLinux --status # last report, including automatic work
+```
+
+Only copies older than seven days belonging to archived tasks or projects are
+considered. Live/waiting tasks, resumable sessions and task dependencies are kept.
+Reports include retained reasons and estimated space; use `--offset N` for the next
+bounded batch if shown. Worktree removal uses Git without force, and leaves the
+branch in place. The project checkout is never removed. The hub also checks owned
+online workers once an hour, and automatically removes only verified eligible
+copies when the worker's own free-disk sample is below the existing 2 GB admission
+threshold; it stops when the pressure is relieved. Guests are never cleaned.
+A busy, disconnected or outdated worker defers/refuses the request. Update both
+ends together before using the new cleanup protocol.
 
 ### On the worker
 
@@ -1123,10 +1206,34 @@ machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
 the worker fails without creating a replacement. This requires worker protocol
-22 and linked board protocol 26; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+22 and linked board protocol 29; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
 [task-wide gate override](https://github.com/huacnlee/noop/blob/03047dc/backend/src/gates.ts).
 Threadlane keeps typed GitHub and app approval forms and the worker's hard
 isolation rules.
+
+### Worker capacity
+
+Machines shows the configured maximum and the effective capacity, plus the last resource reading. Local hubs and managed SSH/relay workers periodically sample CPU use, logical CPUs, available memory and free disk. A worker with missing or stale telemetry admits only one agent (or stays stopped after a known hard pressure stop). Free space below 2 GB or available memory below 750 MB stops new agent starts; other pressure reduces admission. Capacity increases only after two healthy samples when recovering from pressure. Existing agents are never killed to reduce capacity. Local spaces share the physical agent-slot locks, including when the effective limit shrinks. The displayed limits govern Threadlane agent admission, not all other programs or compiler jobs on a host.
+
+Worker routing adds detected platform (macOS/Linux, architecture, iOS SDK when present) and native tool capabilities to worker health. In Machines, set owner tags and Low/Normal/High priority; tags must be referenced with `tag:` and never replace detected platform/tool facts. Customize a task's run to set comma-separated hard requirements, an optional preferred worker and Light/Heavy classification. Hard requirements, project mappings, role/project pins, approved worktree locality and session affinity remain mandatory; a busy or stale preferred worker never overrides an eligible worker. A Lead may propose `required`, `prefer` and `heavy` in a task step, but routing changes go to the owner decision card rather than autonomous dispatch. Requirements persist by task ID. All ordinary approval and sandbox rules still apply.
+
+### Build parallelism
+
+Interactive machines reserve half their logical CPUs for foreground work; unattended machines reserve one core. Build defaults divide remaining CPU and estimated available RAM among the owner's configured maximum agent slots, with conservative one-job fallback for unavailable/high-pressure readings. Light runs cap fan-out at two jobs; heavy runs can use a larger share. Cargo, Rust tests, Make, CMake/CTest, Go and uv receive the corresponding environment defaults inside the existing agent sandbox. Owners can select Agent defaults instead; explicit tool flags (e.g. `cargo build -j2` or `make -j2`) can override these defaults. This is coordinated fan-out, not a hard process/CPU quota; actual speed depends on the build. Use `scripts/benchmark-worker-budgets.sh` for an isolated competing-build comparison.
+
+### Benchmark measurement windows
+
+Prepare and build using regular task slots. On an owned worker, run `threadlane benchmark 60 -- ./target/release/my-benchmark` to reserve a short measurement window. It stops new Threadlane agent admission across this account's local spaces and worker transports, lets active agents finish (up to five minutes), then runs the literal command with a maximum measurement duration of 120 seconds. The measured elapsed time excludes the drain wait. Machines reports the drain and measurement states, and ordinary admission resumes on completion, timeout or release of the OS lock; stale state text never blocks work. No processes are suspended or signalled by a guessed PID. This is isolation from other Threadlane agent launches, not OS-wide isolation from unrelated apps, external builds or owner-approved GitHub operations. The owner executes the benchmark directly on the worker: Lead, guest and linked-board arbitrary command dispatch are deliberately unsupported.
+
+### Stalled-task decisions
+
+The hub periodically classifies the queue without a model call. Already answered questions and completed dependencies continue through the existing answer-delivery and dispatch paths. Unavailable worker, failed dependency, provider login/failure, and observed running silence are grouped by cause *within a single project*. Routine timers, unresolved owner questions, capacity waits and fresh reconnects are not stalls. A card lists the exact affected attempts and original worktrees. Acknowledging keeps existing scheduler behavior; the optional cancellation choice acts only on the exact still-queued attempts. A changed attempt withdraws the previous card, so old replies cannot affect new work. Sessions stay on their original worker and uncertain terminal effects are never automatically replayed. See [Noop's supervisor](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/supervisor.ts).
+
+### Scheduled routine results
+
+Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
+
+The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.

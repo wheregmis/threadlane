@@ -10,9 +10,12 @@ namespace threadlane
 // v24: independent worker IDs, names and endpoints; older linked clients cannot interpret the new records.
 // v25 adds the typed routine/workflow management proposal and its exact decision semantics.
 // v26 adds owner-only decisions and exact worktree handoff.
-// v27 adds the scoped pull request workspace and its exact revision work request.
-// v28 adds the durable owner-approved merge intent and cancellation.
-const FAR_VERSION: u64 = 28
+// v27 adds the clicks that pair an iPhone.
+// v28 adds scheduled routine result notification policy.
+// v29 adds weekly productivity digest.
+// v30 adds the scoped pull request workspace and its exact revision work request.
+// v31 adds the durable owner-approved merge intent and cancellation.
+const FAR_VERSION: u64 = 31
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -403,7 +406,7 @@ fn for_board(msg: Msg) -> bool {
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
-            | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
+            | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CancelMerge(_) | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
@@ -417,7 +420,7 @@ fn for_board(msg: Msg) -> bool {
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
             | .MenuPick(_) | .MenuScroll(_) | .CustomizeRun | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
             | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SavedText(_) | .AskMerge(_, _) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
-            | .MentionShut | .BaseText(_) | .Latest | .ReadBack | .Phone(_) => false
+            | .MentionShut | .BaseText(_) | .Latest | .ReadBack | .Phone(_) | .RelayText(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => false
     }
 }
 
@@ -568,7 +571,7 @@ test "a change to what linked computers exchange comes with a new version" {
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
             ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate"), ("opens", "OpenPull OpenRepo Merging"), ("mergequeue", "MergeIntent")
             ("lead", "Plan"), ("management", "Management")
-            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
+            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("weekly_digest", "DigestBounds DigestCause DigestRef DigestWeek WeeklyDigest"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
                 let shape = shape_of(source, name)
@@ -577,6 +580,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "28 752110893119323920"
+        assert "$FAR_VERSION ${hash_of(all)}" == "31 2753386153354612162"
     }
 }

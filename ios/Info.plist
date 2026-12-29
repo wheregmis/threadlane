@@ -18,6 +18,8 @@
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>18.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Threadlane scans the code that your Mac shows to connect this iPhone.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

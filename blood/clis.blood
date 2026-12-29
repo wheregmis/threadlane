@@ -156,6 +156,7 @@ fn cli_words(c: Cli) -> str {
 
 fn show_clis(mut s: State) needs { std.sys.Fs } {
     s.clis = stored_clis(s.home)
+    s.account_rows = [account_lines(s.home, CODEX, s.now.to_u64()), account_lines(s.home, CLAUDE, s.now.to_u64())]
     s.view.renewal = stored_renewal(s.home)
 }
 
@@ -219,6 +220,14 @@ priv fn cli_setup(s: State, mut v: ui.View<Msg>) {
                     v.on_key(.Enter, ui.Mods {}, .SaveCli)
                 }
             }
+        }
+        if a < 2 {
+            para(mut v, "pool-title", "Named account profiles on this machine", strong(mut v))
+            if a < s.account_rows.len() {
+                for n in 0..s.account_rows[a].len() { para(mut v, "account$n", s.account_rows[a][n], muted(mut v)) }
+                if s.account_rows[a].is_empty() { para(mut v, "no-accounts", "No named profiles. Uses the configured sign-in above.", muted(mut v)) }
+            }
+            para(mut v, "pool-help", "Manage local profiles with threadlane clis accounts ${BINS[a]}. Named profiles use their own sign-in; an existing session stays on its account.", meta(mut v))
         }
         v.row("foot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             v.text_box("about", "${if usual.is_empty() { "Without a default, runs use the model from ${AGENTS[a]}'s own settings." } else { "Runs use $usual unless you pick another model." }} Changes count from the next run. A follow-up needs the sign-in folder its session began in.", .Fill, .Hug, meta(mut v))

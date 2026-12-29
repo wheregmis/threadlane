@@ -117,7 +117,7 @@ fn tidy(mut db: bsqlite.Database, s: State) -> u64 needs { std.sys.Fs, std.sys.C
         let p = s.projects[i]
         if p.gone_as > 0 { continue }
         for k in 0..p.tasks.len() {
-            if away(p, k) > 0 || p.tasks[k].kind == CHAT || !finished(p, k) { continue }
+            if away(p, k) > 0 || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK || !finished(p, k) { continue }
             let .Some(j) = last_run(p, k) else { continue }
             // Runs from before Threadlane kept the time have none.
             if p.runs[j].at == 0 || p.runs[j].at.to_i64() > before { continue }
@@ -151,6 +151,7 @@ fn search_work(s: State, text: str) -> Vec<Found> {
         if out.len() == FOUND_MOST { break }
         if r.task >= p.tasks.len() || away(p, r.task) == DELETED || out.any(|f| f.project == i && f.task == r.task) { continue }
         for part in 0..2u64 {
+            if part == 1 && p.tasks[r.task].kind == RECOVERY_TASK { continue }
             let low = if part == 0 { r.output.lower() } else { r.prompt.lower() }
             if !words.all(|w| low.contains(w)) { continue }
             let body = if part == 0 { r.output.clone() } else { r.prompt.clone() }

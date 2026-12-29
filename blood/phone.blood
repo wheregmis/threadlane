@@ -18,6 +18,7 @@ const FIELD_BYTES: u32 = 60000u32
 const RELAY: str = "relay"
 // What ask_app() can say besides an address, see ios/main.m.
 const PAIR: str = "threadlane:pair"
+const SCAN: str = "threadlane:scan"
 const FORGET: str = "threadlane:forget"
 
 /// Where the app listens for this file while it is paired through a relay, and what to say there first.
@@ -120,12 +121,14 @@ priv fn hang_up(mut p: Phone, why: str) needs { std.sys.Net, std.sys.Clock } {
     if p.a.s.asked is .None { return }
     p.a.s.asked = .None
     p.wish = ""
-    p.a.s.view.notice = if p.sent { "$why Look whether it was done before you try again." } else { "$why Nothing was done." }
+    // The banner at the top says why already.
+    p.a.s.view.notice = if p.sent { "The connection ended. Look whether it was done before you try again." } else { NOT_DONE }
 }
 
+const NOT_DONE: str = "Nothing was done. Try again once your Mac is connected."
 const NO_MAC: str = "Cannot reach Threadlane on your Mac. Its window has to be open, with the phone switched on in Settings."
 
-priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC “threadlane-relay phone” has to run there too." } else { NO_MAC } }
+priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC If this iPhone was removed there, press Disconnect in Settings here and scan a new code." } else { NO_MAC } }
 
 /// End the connection. A code that never worked is not kept, but a paired phone waits until the Mac is there.
 priv fn lose(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
@@ -154,7 +157,10 @@ priv fn beat(mut p: Phone) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
         p.since = now
         if !open { hang_up(mut p, no_mac(p.tie)); return true }
     }
+    let had = p.heard.len()
     let open = match p.wire { .Some(fd) => hear(fd, mut p.heard, PART_MOST), .None => false }
+    // A large board takes a while. Only silence means that the Mac is gone.
+    if p.heard.len() > had { p.since = now }
     if whole_line(mut p.heard) is .Some(line) { return take_line(mut p, line) }
     if !open || (p.out || !p.greeted) && now > p.since + FAR_WAIT * 1000000000 {
         lose(mut p, no_mac(p.tie))
@@ -240,11 +246,11 @@ priv fn do_later(mut p: Phone, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sy
     if msg is .WorkflowCreate || msg is .WorkflowStart(_) || msg is .WorkflowReview(_) || msg is .SignIn(_) { p.a.s.view.notice = "Do that on your Mac."; return }
     if msg is .Link(url) {
         // The app around this opens it.
-        if url.starts_with("https://") || url.starts_with("http://") || url == PAIR && p.tie.code.is_empty() { ask_app(url) }
+        if url.starts_with("https://") || url.starts_with("http://") || (url == PAIR || url == SCAN) && p.tie.code.is_empty() { ask_app(url) }
         return
     }
     if !for_board(msg) { act(mut p.db, mut p.a.s, msg) catch { e => p.a.s.view.notice = bsqlite.error_text(e) }; return }
-    if !p.greeted { p.a.s.view.notice = "${no_mac(p.tie)} Nothing was done."; return }
+    if !p.greeted { p.a.s.view.notice = NOT_DONE; return }
     let now = std.sys.Clock.now()
     p.wish = std.json.encode(wish_of(p.a.s, msg))
     p.sent = false
@@ -275,12 +281,16 @@ pub fn phone_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64,
         defer std.hot.box_put<Phone>(handle, move p)
         let i = p.a.s.project
         let before = draft_text(p.a.s.projects[i])
-        if kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT {
+        if kind == ui.engine.EV_KEY && a == ui.engine.HOST_KEY_ENTER && empty_field(p.surf.window) { close_keys(mut p) }
+        else if kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT {
             // UIKit sends the whole text of the field, so it replaces what is there.
             let all = std.text.from_utf8_lossy(text)
             type_in(mut p, .Key { key: .Char { ch: 97 }, mods: ui.Mods { cmd: true } })
             type_in(mut p, if all.is_empty() { .Key { key: .Backspace } } else { .Commit { text: all } })
-        } else { ui.ios.route_with(mut p.surf.window, mut p.a, ui.engine.HostEvent { kind, mods, a, b, t_ns }, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds }) }
+        } else {
+            ui.ios.route_with(mut p.surf.window, mut p.a, ui.engine.HostEvent { kind, mods, a, b, t_ns }, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds })
+            if kind == ui.engine.EV_SCROLL && b != 0 { close_keys(mut p) }
+        }
         let todo = std.mem.take(mut p.a.later)
         if !todo.is_empty() {
             if i < p.a.s.projects.len() { save_drafts(mut p.db, before, p.a.s.projects[i]) catch { e => p.a.s.view.notice = bsqlite.error_text(e) } }
@@ -299,13 +309,25 @@ pub fn phone_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64,
             p.a.s.now = clock
             on(mut p.a.s, .Tick, mut ui.Cmds.new<Msg>())
         }
-        if changed { p.surf.window.invalidate() }
+        let typing = in_field(p.surf.window)
+        if changed || typing != p.a.s.typing { p.surf.window.invalidate() }
+        p.a.s.typing = typing
         keep_latest(mut p.a.s, mut p.surf.window)
         p.surf.frame_with(p.a.s, handle, draw)
-        let typing = ui.engine.current_field(p.surf.window, p.surf.window.eph.focus) is .Some(_)
-        p.surf.requests(if typing { FIELD_BYTES } else { 0u32 }, false)
+        p.surf.requests(if in_field(p.surf.window) { FIELD_BYTES } else { 0u32 }, false)
     }
 }
+
+priv fn in_field(w: ui.Scene<Msg>) -> bool { ui.engine.current_field(w, w.eph.focus) is .Some(_) }
+
+/// Whether the person writes in a field with nothing in it. The keyboard's blue key then has nothing to send.
+priv fn empty_field(w: ui.Scene<Msg>) -> bool {
+    if !in_field(w) { return false }
+    match ui.engine.current_span(w, w.eph.focus) { .Some((_, len)) => len == 0u32, .None => false }
+}
+
+/// Leave the field, which closes the keyboard.
+priv fn close_keys(mut p: Phone) { if in_field(p.surf.window) { type_in(mut p, .Focus { id: ui.Id.none() }) } }
 
 priv fn type_in(mut p: Phone, ev: ui.Input) {
     p.surf.window.input_with(mut p.a, ev, |a, mut v| draw(a.s, mut v), |mut a, move msg, move cmds| { press_here(mut a, move msg, mut cmds); cmds })
@@ -351,7 +373,7 @@ fn phone_draw(s: State, mut v: ui.View<Msg>) {
                 }
             }
             // The keyboard leaves no room for them.
-            if there && v.height() > 560.0 { phone_tabs(s, mut v) }
+            if there && !s.typing { phone_tabs(s, mut v) }
         }
     }
 }
@@ -362,9 +384,11 @@ priv fn connect_page(s: State, mut v: ui.View<Msg>) {
         para(mut v, "title", "Connect to your Mac", face(mut v, 24.0, ui.FACE_BOLD, INK))
         v.describe_heading()
         if s.linking.is_empty() {
-            para(mut v, "how", "Open Threadlane on your Mac, go to Settings and turn on “Let a phone connect to this space”.", muted(mut v))
-            button_sized(mut v, "relay", "", "Connect through a relay", .Accent, .Fill, .Link(PAIR))
-            para(mut v, "or", "In the iOS Simulator on that Mac you can type the code it shows instead.", muted(mut v))
+            para(mut v, "how", "In Threadlane on your Mac, open Settings and press “Connect an iPhone”.", muted(mut v))
+            button_sized(mut v, "scan", "", "Scan the code on your Mac", .Accent, .Fill, .Link(SCAN))
+            v.spacer("other", .Fixed(1.0), .Fixed(18.0))
+            para(mut v, "or", "No camera? Sign in to your relay here, or type the code from Settings in the iOS Simulator on that Mac.", muted(mut v))
+            button_sized(mut v, "relay", "", "Sign in to your relay", .Secondary, .Fill, .Link(PAIR))
             let field = inset(mut v)
             v.row("code", ui.Box { style: field, h: .Fixed(44.0), align: .Center }) { mut v =>
                 entry(mut v, "text", "ABCD-EFGH-JKMN-2345", s.space_host) { move text => .SpaceHost(move text) }
@@ -504,5 +528,35 @@ test "a phone takes in the Mac's board, and a press is done there" {
         let _ = run_sql(mut p.db, "DROP TABLE machines", [])?
         let read = sync_copy(mut p.db, mut p.a.s) catch { e => { p.a.s.view.notice = bsqlite.error_text(e); true } }
         assert read && p.a.s.projects.len() == 1
+    }
+}
+
+test "the keyboard closes on an empty return key and gives its room to the page" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live, ui.WindowHost } {
+        let (s, db) = open_copy(Tie {})?
+        s.projects = [Project { id: 1, directory: "/code/shop" }]
+        s.spaces = [Space { name: MAIN, waiting: 0, host: THE_MAC, trouble: "" }]
+        s.view.page = .Chat
+        let p = Phone { a: Hands { s }, surf: ui.ios.Surface.new<Msg>(4096, .Dark), db, tie: Tie {} }
+        defer close_phone(move p)
+        let sh = ui.Window.open(402.0, 573.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        type_in(mut p, .Resize { width: 402.0, height: 573.0 })
+        let entry = chat_column().child("composer").child("chat-entry").child("text")
+        let tabs = ui.key("window").child("middle").child("tabs").child("Home").child("action")
+        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
+        assert p.surf.window.control(tabs).is_some() && !empty_field(p.surf.window)
+        type_in(mut p, .Focus { id: entry })
+        p.a.s.typing = in_field(p.surf.window)
+        p.surf.window.invalidate()
+        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
+        assert p.a.s.typing && empty_field(p.surf.window) && p.surf.window.control(tabs).is_none()
+        // With words in it, the key sends them.
+        p.a.s.projects[0].draft = "Hello"
+        p.surf.window.invalidate()
+        let _ = p.surf.window.step_host_with(p.a.s, mut sh, draw)
+        assert !empty_field(p.surf.window)
+        close_keys(mut p)
+        assert !in_field(p.surf.window)
     }
 }

@@ -58,7 +58,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev fonts-noto-core bubblewrap openssh-server sqlite3
           # The test of what agents may write needs bubblewrap, which Ubuntu does not let start by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
@@ -139,6 +139,12 @@ jobs:
           mkdir "$THREADLANE_BLOOD_HOME"
           ./threadlane add "Check the build"
           ./threadlane tasks | grep "Check the build"
+
+      - name: Check bounded benchmark measurement lease
+        run: bash scripts/benchmark-blood.sh
+
+      - name: Verify local named agent account selection and session bindings
+        run: bash scripts/accounts-blood.sh
 
       - name: Check pinned SSH relay and rejected peers
         if: runner.os == 'Linux'

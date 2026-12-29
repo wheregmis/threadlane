@@ -1,0 +1,103 @@
+namespace threadlane
+
+// This is a result, not an action. In particular, silence is valid only for an exact standalone block.
+// Never infer silence from natural language, or suppress any owner decision / actual failed turn.
+const ROUTINE_RESULT_FORM: str = "\n\nFor this scheduled check only: if you verified exactly the same state as the preceding successful check, respond ONLY with this exact block, with no other text: \n```routine-result\n{\"kind\":\"unchanged\"}\n```\nNever use that form when there is a new/uncertain result, failure, changed evidence, blocker, or question. Explain any meaningful result in plain text; you may end with the same block using kind meaningful, blocker or failure. If an owner decision is required, use the normal threadlane action block instead."
+
+fn routine_words(r: Run) -> str {
+    if r.status != DONE || r.routine == 0 { return r.status.clone() }
+    match r.routine_result { "unchanged" => "Checked, no change", "blocker" => "Routine blocked", "failure" => "Routine failed", _ => "Routine result" }
+}
+
+priv fn result_marker(kind: str) -> str { "```routine-result\n{\"kind\":\"$kind\"}\n```" }
+
+// The terminal result and suppression decision commit together. An exact repeated non-action blocker is
+// coalesced for notifications only (still visible in the result stream). A recovery is never quiet.
+fn classify_routine(mut db: bsqlite.Database, r: Run, reply: Reply) -> (str, bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.routine == 0 { return ("", false, reply.output.clone()) }
+    if reply.status != DONE || !reply.error.is_empty() || reply.limit || reply.wait > 0 { return ("failure", false, reply.output.clone()) }
+    // A prior decision on the same attempt stays visible even if subsequent text resembles an unchanged result.
+    let state = read_sql(mut db, "SELECT routine_result, task, tries, stop FROM runs WHERE id = ?", [num(r.id)])?
+    if text_at(state, 0, 0) == "blocker" { return ("blocker", false, reply.output.clone()) }
+    let text = reply.output.trim()
+    let kind = "meaningful"
+    let output = reply.output.clone()
+    if text == result_marker("unchanged") && reply.changes.is_empty() && !r.stop && r.tries == 0 && num_at(state, 0, 2) == 0 && num_at(state, 0, 3) == 0 {
+        kind = "unchanged"
+        output = "Checked: nothing changed."
+    } else {
+        for mark in ["meaningful", "blocker", "failure"] {
+            let code = result_marker(mark)
+            if text.ends_with(code) && text.len() > code.len() && !text[0..text.len() - code.len()].trim().is_empty() {
+                kind = mark.clone()
+                // Keep all of the explanation, remove only the exact terminal marker.
+                output = text[0..text.len() - code.len()].trim().clone()
+            }
+        }
+    }
+    let policy = read_sql(mut db, "SELECT notify_all FROM routines WHERE id = ? AND task = ?", [num(r.routine), num(num_at(state, 0, 1))])?
+    if policy.is_empty() || num_at(policy, 0, 0) != 0 { return (kind, false, output) }
+    let prior = read_sql(mut db, "SELECT routine, routine_result, status, output FROM runs WHERE task = ? AND id < ? AND live = 0 ORDER BY id DESC LIMIT 1", [num(num_at(state, 0, 1)), num(r.id)])?
+    let was = text_at(prior, 0, 1)
+    let clean = !prior.is_empty() && text_at(prior, 0, 2) == DONE && was != "failure" && was != "blocker"
+    let quiet = (kind == "unchanged" && clean) || (kind == "blocker" && num_at(prior, 0, 0) == r.routine && was == kind && text_at(prior, 0, 2) == DONE && text_at(prior, 0, 3) == output)
+    (kind, quiet, output)
+}
+
+test "scheduled outcome gates are exact, persistent, and never hide a new failure or question" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/routine-test") ?? fail bsqlite.Error.Io
+        let db = open_store("/routine-test")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let routine = insert_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Check things", 1)?
+        let task = num_at(read_sql(mut db, "SELECT task FROM routines WHERE id = ?", [num(routine)])?, 0, 0)
+        let s = State { projects: [], home: "/routine-test", reads: Reads { known: true } }
+        for (status, output, changes, kind, quiet) in [
+            (DONE, "Initial checked result", "", "meaningful", false),
+            (DONE, result_marker("unchanged"), "", "unchanged", true),
+            (DONE, "No change, but a new failure!\n${result_marker("unchanged")}", "", "meaningful", false),
+            (DONE, result_marker("unchanged"), "new diff", "meaningful", false),
+            ("Failed (exit 1)", result_marker("unchanged"), "", "failure", false),
+            (DONE, result_marker("unchanged"), "", "unchanged", false),
+            (DONE, "Authentication needed.\n${result_marker("blocker")}", "", "blocker", false),
+            (DONE, "Authentication needed.\n${result_marker("blocker")}", "", "blocker", true),
+            (DONE, "New access problem.\n${result_marker("blocker")}", "", "blocker", false),
+            (DONE, "No change?\n```routine-result\n{\"kind\":\"unchanged\",\"extra\":\"failed\"}\n```", "", "meaningful", false)] {
+            let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", routine }, .Scheduled)?
+            assert id > 0
+            let _ = sync(mut db, mut s)?
+            let r = s.projects[0].runs[s.projects[0].runs.len() - 1]
+            let _ = run_sql(mut db, "UPDATE runs SET at = ?, used = ? WHERE id = ?", [num(id + 10), txt(std.json.encode(Spent { sum: Used { input: 5 } })), num(id)])?
+            finish(mut db, r, Reply { status: status.clone(), output: output.clone(), changes: changes.clone() })?
+            let _ = sync(mut db, mut s)?
+            let done = s.projects[0].runs[s.projects[0].runs.len() - 1]
+            assert done.routine == routine && done.routine_result == kind && done.routine_quiet == quiet && done.at == id + 10 && done.used.input == 5
+            s.watched = [done.id]
+            let (alerts, _) = announce(mut s, 10)
+            assert alerts.is_empty() == quiet
+            if kind == "unchanged" && quiet { assert count_new(s) == 1 && ended(s, 10)[0].1 != s.projects[0].runs.len() - 1 }
+        }
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", routine }, .Scheduled)?
+        let _ = sync(mut db, mut s)?
+        let r = s.projects[0].runs[s.projects[0].runs.len() - 1]
+        let answer = read_plan("No change.\n```threadlane\n{\"ask\":\"Need approval?\",\"owner\":true}\n```", [])
+        assert hold(mut db, s, r, "/none", Reply { status: DONE, output: "" }, answer, WAITING)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[s.projects[0].runs.len() - 1].routine_result == "blocker" && s.projects[0].runs[s.projects[0].runs.len() - 1].live
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE', request = '' WHERE id = ?", [num(id)])?
+        assert routine_notify(mut db, routine, true)?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", routine }, .Scheduled)?
+        let _ = sync(mut db, mut s)?
+        finish(mut db, s.projects[0].runs[s.projects[0].runs.len() - 1], Reply { status: DONE, output: result_marker("unchanged") })?
+        let data = read_sql(mut db, "SELECT routine_result, routine_quiet FROM runs WHERE id = ?", [num(id)])?
+        assert text_at(data, 0, 0) == "unchanged" && num_at(data, 0, 1) == 0
+        let manual = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "" })?
+        let _ = sync(mut db, mut s)?
+        finish(mut db, s.projects[0].runs[s.projects[0].runs.len() - 1], Reply { status: DONE, output: result_marker("unchanged") })?
+        let row = read_sql(mut db, "SELECT routine, routine_result, routine_quiet, output FROM runs WHERE id = ?", [num(manual)])?
+        assert num_at(row, 0, 0) == 0 && text_at(row, 0, 1).is_empty() && num_at(row, 0, 2) == 0 && text_at(row, 0, 3) == result_marker("unchanged")
+        drop_routine(mut db, routine)?
+        assert num_at(db.query("SELECT COUNT(*) FROM runs WHERE routine > 0")?, 0, 0) == 12
+    }
+}
