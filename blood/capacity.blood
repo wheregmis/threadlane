@@ -9,8 +9,9 @@ const PRESSURE_AGE: i64 = 30
 
 // CPU percent from actual counter deltas on Linux, and the second interval on macOS.
 // iostat -n 0 omits disks and avoids scanning processes. Ignore its first, since-boot row.
+// Rounded user, system and idle percentages can add up to 99, 100 or 101.
 // On macOS the free + inactive + speculative pages are a conservative reclaimable estimate.
-const READ_RESOURCES: str = "set -eu\nexport LC_ALL=C\ncase $$(uname -s) in\nLinux)\n  cores=$$(getconf _NPROCESSORS_ONLN)\n  cpu=$$(awk '/^cpu / { printf \"%.0f %.0f\\n\", $$2+$$3+$$4+$$5+$$6+$$7+$$8+$$9, $$5+$$6;exit }' /proc/stat); sleep 1\n  set -- $$cpu; old=$$1; idle=$$2\n  cpu=$$(awk -v old=\"$$old\" -v idle=\"$$idle\" '/^cpu / { t=$$2+$$3+$$4+$$5+$$6+$$7+$$8+$$9-old; if(t>0) printf \"%d\\n\",100*(t-($$5+$$6-idle))/t;exit }' /proc/stat)\n  mem=$$(awk '/^MemAvailable:/ {print $$2;exit}' /proc/meminfo);;\nDarwin)\n  cores=$$(sysctl -n hw.logicalcpu)\n  cpu=101\n  if samples=$$(iostat -n 0 -w 1 -c 2); then\n    cpu=$$(printf '%s\\n' \"$$samples\" | awk '\n      $$1==\"us\" && $$2==\"sy\" && $$3==\"id\" {header=1;next}\n      header && NF {n++;idle=$$3}\n      END {if(n==2 && idle ~ /^[0-9]+$$/ && idle<=100) print 100-idle; else print 101}')\n  fi\n  mem=$$(vm_stat | awk 'NR==1 {p=$$(NF-1)} /^Pages (free|inactive|speculative):/ {gsub(/\\./,\"\",$$NF);n+=$$NF} END {printf \"%d\\n\",n*p/1024}');;\n*) exit 1;;\nesac\nprintf '%s %s %s\\n' \"$$cpu\" \"$$cores\" \"$$mem\"\n"
+const READ_RESOURCES: str = "set -eu\nexport LC_ALL=C\ncase $$(uname -s) in\nLinux)\n  cores=$$(getconf _NPROCESSORS_ONLN)\n  cpu=$$(awk '/^cpu / { printf \"%.0f %.0f\\n\", $$2+$$3+$$4+$$5+$$6+$$7+$$8+$$9, $$5+$$6;exit }' /proc/stat); sleep 1\n  set -- $$cpu; old=$$1; idle=$$2\n  cpu=$$(awk -v old=\"$$old\" -v idle=\"$$idle\" '/^cpu / { t=$$2+$$3+$$4+$$5+$$6+$$7+$$8+$$9-old; if(t>0) printf \"%d\\n\",100*(t-($$5+$$6-idle))/t;exit }' /proc/stat)\n  mem=$$(awk '/^MemAvailable:/ {print $$2;exit}' /proc/meminfo);;\nDarwin)\n  cores=$$(sysctl -n hw.logicalcpu)\n  cpu=101\n  if samples=$$(iostat -n 0 -w 1 -c 2); then\n    cpu=$$(printf '%s\\n' \"$$samples\" | awk '\n      $$1==\"us\" && $$2==\"sy\" && $$3==\"id\" {header=1;next}\n      function percent(x) {return x ~ /^[0-9]+$$/ && x+0<=100}\n      header && NF {\n        n++;idle=$$3;total=$$1+$$2+$$3\n        if(NF!=6 || !percent($$1) || !percent($$2) || !percent($$3) || total<99 || total>101) bad=1\n        for(i=4;i<=6;i++) if($$i !~ /^[0-9]+([.][0-9]+)?$$/) bad=1\n      }\n      END {if(n==2 && !bad) print 100-idle; else print 101}')\n  fi\n  mem=$$(vm_stat | awk 'NR==1 {p=$$(NF-1)} /^Pages (free|inactive|speculative):/ {gsub(/\\./,\"\",$$NF);n+=$$NF} END {printf \"%d\\n\",n*p/1024}');;\n*) exit 1;;\nesac\nprintf '%s %s %s\\n' \"$$cpu\" \"$$cores\" \"$$mem\"\n"
 
 fn read_resources(path: str) -> Resources needs { std.sys.Process } {
     probe_resources(path, READ_RESOURCES)
@@ -113,9 +114,20 @@ test "macOS capacity uses only the second CPU interval and rejects missing sampl
         assert idle.cpu == 0 && idle.cores == 8 && idle.memory == 8000000
         assert mac_sample("$first; echo '45 55 0 1 2 3'").cpu == 100
         assert mac_sample("$first; echo '20 5 75 1 2 3'").cpu == 25
-        for rows in [first.clone(), "$first; echo '0 0 - 1 2 3'", "$first; echo '0 0 101 1 2 3'", "$first; echo '0 0 100 1 2 3'; return 1"] {
+        assert mac_sample("$first; echo '33 33 33 1.2 2.3 3.4'").cpu == 67
+        assert mac_sample("$first; echo '65 33 3 1 2 3'").cpu == 97
+        for rows in [
+            first.clone(), "$first; echo 'bad bad 100'", "$first; echo 'bad bad 100 1 2 3'",
+            "$first; echo 'bad 0 100 1 2 3'", "$first; echo '0 bad 100 1 2 3'",
+            "$first; echo '0 0 - 1 2 3'", "$first; echo '0 0 101 1 2 3'",
+            "$first; echo '101 0 0 1 2 3'", "$first; echo '0 101 0 1 2 3'",
+            "$first; echo '50 50 100 1 2 3'", "$first; echo '0 0 0 1 2 3'",
+            "$first; echo '0 0 100'", "$first; echo '0 0 100 bad 2 3'",
+            "$first; echo '0 0 100 1 2 3'; return 1"
+        ] {
             let missing = mac_sample(rows)
             assert missing.cpu == 101 && missing.memory == 8000000
+            assert capacity_for(missing, Capacity { slots: 4 }, 100).slots <= 1
         }
         assert decode_resources(Reply { status: TIMED_OUT, output: "5 8 8000000" }, "/tmp").cpu == 101
     }
