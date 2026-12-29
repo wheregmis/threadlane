@@ -160,12 +160,9 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
     tell_time(mut db)
     let i = s.project
     match msg {
-<<<<<<< HEAD
-=======
         .WorkflowCreate => create_visual_workflow(mut db, mut s)?
         .WorkflowStart(id) => run_visual_workflow(mut db, mut s, id, false)?
         .WorkflowReview(id) => run_visual_workflow(mut db, mut s, id, true)?
->>>>>>> origin/main
         .SyncModels => {
             let a = s.view.agent
             if !s.view.model_requests[a].is_empty() { return }
@@ -867,11 +864,7 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
                 else if state.view.notice.is_empty() { state.view.notice = "$name is still here. Open a project in $MAIN first, because this window moves there." }
             }
             if msg is .Tick { show_badge(mut state); alert(mut state, state.space, unix_now(), true) }
-<<<<<<< HEAD
-            let shared = match msg { .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
-=======
             let shared = match msg { .WorkflowStart(_) | .WorkflowReview(_) | .FollowLink | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Run | .RunTeam | .Auto | .Plan | .AddRoutine | .Wake(_) | .Stop(_) | .StopAll(_) | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(false) | .HoldAll(false) | .Submit => true, _ => false }
->>>>>>> origin/main
             ticks += 1
             if msg is .Tick && ticks % 10 == 0 && state.settings.look == 0 { apply_look(mut state) }
             if msg is .Tick && state.view.page == .Usage && ticks % 4 == 0 { show_usage(mut state) }

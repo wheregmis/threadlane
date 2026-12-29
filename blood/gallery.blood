@@ -607,8 +607,6 @@ test "gallery renders Settings and Approvals to THREADLANE_GALLERY" {
         shot(mut s, dir, "ok-limited", 860.0, 560.0)
     }
 }
-<<<<<<< HEAD
-=======
 
 test "gallery renders visual workflow editor and run timeline" {
     provide { std.sys.Host, ui.WindowHost } {
@@ -632,4 +630,3 @@ test "gallery renders visual workflow editor and run timeline" {
         shot(mut s, dir, "workflows-running-small", 860.0, 560.0)
     }
 }
->>>>>>> origin/main

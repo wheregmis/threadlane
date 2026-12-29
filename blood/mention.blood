@@ -88,11 +88,7 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
             let (start, end) = chat_line(value, f.selection.caret)
             let offset = if f.selection.start() < start || f.selection.end() > end { 0 } else { start }
             if f.selection.start() >= start && f.selection.end() <= end {
-<<<<<<< HEAD
-                f = ui.TextField { value: value[start..end].clone(), rev: f.rev, selection: ui.FieldSelection { anchor: f.selection.anchor - start, caret: f.selection.caret - start } }
-=======
                 f = ui.TextField { value: value[start..end].clone(), rev: f.rev, selection: ui.doc.Selection { anchor: f.selection.anchor - start, caret: f.selection.caret - start } }
->>>>>>> origin/main
             }
             let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(rgb(v, if value.is_empty() { FAINT } else { INK })) })
             v.text_field("text", hint, f, ui.FieldSpec { w: .Fill, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)), style: st }) { move change =>

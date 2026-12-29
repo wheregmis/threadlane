@@ -279,9 +279,6 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "Pull requests") && h.s.view.page == .Pulls
     assert tap(mut h, mut db, mut scene, mut sh, "Usage") && h.s.view.page == .Usage
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
-<<<<<<< HEAD
-    assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines && tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
-=======
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
     // Adding a computer: a wrong name says so, and a right one starts.
     assert tap(mut h, mut db, mut scene, mut sh, "Add machine") && h.s.view.join_open && tap(mut h, mut db, mut scene, mut sh, "Set up") && h.s.view.notice == "Type a computer first."
@@ -296,7 +293,6 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     h.s.view.join = move asked
     assert tap(mut h, mut db, mut scene, mut sh, "Close") && !h.s.view.join_open
     assert tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
->>>>>>> origin/main
     for name in SETTINGS_TABS { assert tap(mut h, mut db, mut scene, mut sh, name) }
     // The dialog leaves the page behind it as it is.
     assert tap(mut h, mut db, mut scene, mut sh, "New project") && h.s.view.page == .Settings && write(mut h, mut db, mut scene, mut sh, "Project name", "Shop")
@@ -563,8 +559,6 @@ test "project approval switches persist independently and the space maximum limi
         assert tap(mut h, mut db, mut scene, mut sh, "Change maximum") && h.s.view.page == .Settings && h.s.view.settings_tab == 1
     }
 }
-<<<<<<< HEAD
-=======
 
 test "visual workflow page creates staged work by clicking and preserves Ask mode" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
@@ -605,4 +599,3 @@ test "visual workflow page creates staged work by clicking and preserves Ask mod
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel") && h.s.view.workflow_draft.is_none()
     }
 }
->>>>>>> origin/main

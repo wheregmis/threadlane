@@ -218,11 +218,7 @@ priv fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
             let (agent, model) = runs_on(s, r)
-<<<<<<< HEAD
-            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true })? != 0
-=======
             return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true }, if r.now { .Now } else { .Scheduled })? != 0
->>>>>>> origin/main
         }
     }
     false

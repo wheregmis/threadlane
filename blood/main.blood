@@ -89,10 +89,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         member_dialog(s, mut v)
         routine_dialog(s, mut v)
         new_project(s, mut v)
-<<<<<<< HEAD
-=======
         join_dialog(s, mut v)
->>>>>>> origin/main
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)
@@ -286,10 +283,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
                 v.text("detail", detail, quiet)
             }
             if s.view.page == .Pulls && !s.view.creating { push(mut v); button(mut v, "refresh", "arrow.clockwise", "Refresh", .Secondary, .Go(.Pulls)) }
-<<<<<<< HEAD
-=======
             if s.view.page == .Machines && !s.view.creating { button(mut v, "add", "plus", "Add machine", .Accent, .AddMachine("")) }
->>>>>>> origin/main
             if s.view.creating { button(mut v, "Cancel", "", "Cancel", .Secondary, .Go(s.view.page)) }
         }
         if s.view.page == .Settings && !s.view.creating { v.col("tabs", ui.Box {}) { mut v =>
@@ -309,11 +303,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
         button(mut v, "New task", "plus", "New task", .Accent, .NewTask)
     }
     v.col("tabs", ui.Box {}) { mut v =>
-<<<<<<< HEAD
-        v.row("row", ui.Box { gap: 20.0, align: .End }) { mut v =>
-=======
         v.row("row", ui.Box { gap: if narrow(mut v) { 10.0 } else { 20.0 }, align: .End }) { mut v =>
->>>>>>> origin/main
             for page in PROJECT_PAGES { tab(mut v, page_words(page).0, s.view.page == page, .Go(page)) }
         }
         rule(mut v, "rule")
