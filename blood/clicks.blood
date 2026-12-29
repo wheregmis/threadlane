@@ -646,6 +646,7 @@ test "a reusable worker can attach a project and pin a team member without re-en
         set_option(mut db, "ssh-endpoint:OfficeLinux", "me@10.0.0.7:2222")?
         let _ = load_options(mut db, mut h.s)?
         assert tap(mut h, mut db, mut scene, mut sh, "Machines")
+        assert h.s.view.page == .Machines
         assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
         on(mut h.s, .WorkerLabel("Office Linux renamed"), mut ui.Cmds.new<Msg>())
         assert tap(mut h, mut db, mut scene, mut sh, "Rename")
