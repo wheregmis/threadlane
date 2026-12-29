@@ -18,6 +18,7 @@ const FIELD_BYTES: u32 = 60000u32
 const RELAY: str = "relay"
 // What ask_app() can say besides an address, see ios/main.m.
 const PAIR: str = "threadlane:pair"
+const SCAN: str = "threadlane:scan"
 const FORGET: str = "threadlane:forget"
 
 /// Where the app listens for this file while it is paired through a relay, and what to say there first.
@@ -125,7 +126,7 @@ priv fn hang_up(mut p: Phone, why: str) needs { std.sys.Net, std.sys.Clock } {
 
 const NO_MAC: str = "Cannot reach Threadlane on your Mac. Its window has to be open, with the phone switched on in Settings."
 
-priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC “threadlane-relay phone” has to run there too." } else { NO_MAC } }
+priv fn no_mac(tie: Tie) -> str { if tie.code == RELAY { "$NO_MAC If this iPhone was removed there, press Disconnect in Settings here and scan a new code." } else { NO_MAC } }
 
 /// End the connection. A code that never worked is not kept, but a paired phone waits until the Mac is there.
 priv fn lose(mut p: Phone, why: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
@@ -240,7 +241,7 @@ priv fn do_later(mut p: Phone, msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sy
     if msg is .WorkflowCreate || msg is .WorkflowStart(_) || msg is .WorkflowReview(_) || msg is .SignIn(_) { p.a.s.view.notice = "Do that on your Mac."; return }
     if msg is .Link(url) {
         // The app around this opens it.
-        if url.starts_with("https://") || url.starts_with("http://") || url == PAIR && p.tie.code.is_empty() { ask_app(url) }
+        if url.starts_with("https://") || url.starts_with("http://") || (url == PAIR || url == SCAN) && p.tie.code.is_empty() { ask_app(url) }
         return
     }
     if !for_board(msg) { act(mut p.db, mut p.a.s, msg) catch { e => p.a.s.view.notice = bsqlite.error_text(e) }; return }
@@ -362,9 +363,11 @@ priv fn connect_page(s: State, mut v: ui.View<Msg>) {
         para(mut v, "title", "Connect to your Mac", face(mut v, 24.0, ui.FACE_BOLD, INK))
         v.describe_heading()
         if s.linking.is_empty() {
-            para(mut v, "how", "Open Threadlane on your Mac, go to Settings and turn on “Let a phone connect to this space”.", muted(mut v))
-            button_sized(mut v, "relay", "", "Connect through a relay", .Accent, .Fill, .Link(PAIR))
-            para(mut v, "or", "In the iOS Simulator on that Mac you can type the code it shows instead.", muted(mut v))
+            para(mut v, "how", "In Threadlane on your Mac, open Settings and press “Connect an iPhone”.", muted(mut v))
+            button_sized(mut v, "scan", "", "Scan the code on your Mac", .Accent, .Fill, .Link(SCAN))
+            v.spacer("other", .Fixed(1.0), .Fixed(18.0))
+            para(mut v, "or", "No camera? Sign in to your relay here, or type the code from Settings in the iOS Simulator on that Mac.", muted(mut v))
+            button_sized(mut v, "relay", "", "Sign in to your relay", .Secondary, .Fill, .Link(PAIR))
             let field = inset(mut v)
             v.row("code", ui.Box { style: field, h: .Fixed(44.0), align: .Center }) { mut v =>
                 entry(mut v, "text", "ABCD-EFGH-JKMN-2345", s.space_host) { move text => .SpaceHost(move text) }

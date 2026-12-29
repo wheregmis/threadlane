@@ -630,3 +630,30 @@ test "gallery renders visual workflow editor and run timeline" {
         shot(mut s, dir, "workflows-running-small", 860.0, 560.0)
     }
 }
+
+test "gallery renders how an iPhone is connected" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = sample()
+        s.space = MAIN
+        navigate(mut s, .Settings)
+        s.relay = PhoneLink { helper: true }
+        shot(mut s, dir, "phone-sign-in", 1240.0, 1300.0)
+        s.relay.step = .SignIn
+        shot(mut s, dir, "phone-approve", 1240.0, 1300.0)
+        s.relay = PhoneLink { helper: true, host: "relay.example.com", phones: ["iPhone-1a2b", "iPhone-3c4d"], here: ["iPhone-1a2b"] }
+        s.door = PhoneDoor { on: true, code: "CDEF2345GHJK6789" }
+        shot(mut s, dir, "phone-paired", 1240.0, 1300.0)
+        s.relay.step = .Code
+        shot(mut s, dir, "phone-waits", 1240.0, 760.0)
+        // Squares of a made-up code, for trying a real reader on the picture.
+        s.relay.code = std.json.decode<Vec<str>>(std.sys.Fs.read_text("$dir/qr.json") ?? "") ?? ["1110111", "1010101", "1110111", "0001000", "1110110", "1010101", "1110011"]
+        shot(mut s, dir, "phone-code", 1240.0, 760.0)
+        shot(mut s, dir, "phone-code-small", 860.0, 560.0)
+        s.relay.code = []
+        s.relay.trouble = "This code has expired. Show a new one."
+        shot(mut s, dir, "phone-expired", 1240.0, 760.0)
+        s.relay = PhoneLink { helper: true, host: "relay.example.com", name: "iPhone-1a2b", step: .Linked }
+        shot(mut s, dir, "phone-linked", 1240.0, 760.0)
+    }
+}
