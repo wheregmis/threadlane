@@ -74,10 +74,8 @@ fn selected_rule(rules: Vec<MergeRuleRow>, project: u64) -> str {
 }
 
 fn rule_choices(s: State, mut v: ui.View<Msg>, project: u64, label: str) {
-    let choice = selected_rule(s.merge_rules,project)
-    let space = selected_rule(s.merge_rules,0)
-    let effective = if project == 0 || choice == "Inherit" { space } else { merge_ceiling(space,choice) }
-    section(mut v,"rule-$project","$label · $choice · Effective $effective (low-risk automation disabled)",0) { mut v =>
+    let title = rule_title(s.merge_rules,project,label)
+    section(mut v,"rule-$project",title,0) { mut v =>
         v.row("choices",ui.Box {gap:8.0}) { mut v =>
             if project > 0 { button(mut v,"inherit","","Inherit",.Quiet,.MergeRule(project,"Inherit")) }
             for mode in [MANUAL_MERGE,APPROVED_QUEUE,REVIEWED_MERGE] {
@@ -110,6 +108,7 @@ test "merge controls preserve old boards and reject agent CLI edits" {
         let db = open_store("/board")?
         defer bsqlite.Database.close(move db)
         add_project(mut db,"/code")?
+        assert consent_stamp(mut db,1)? == MERGE_POLICY
         assert selected_rule(stored_rules(mut db)?,0)==MANUAL_MERGE
         assert selected_rule(stored_rules(mut db)?,1)=="Inherit"
         assert !save_merge_rule(mut db,99,REVIEWED_MERGE)?.is_empty()
@@ -119,6 +118,32 @@ test "merge controls preserve old boards and reject agent CLI edits" {
         let reopened = open_store("/board")?
         defer bsqlite.Database.close(move reopened)
         let rules = stored_rules(mut reopened)?
+        assert rule_title(rules,1,"Project").contains("Effective Approved queue")
+        let stamp = consent_stamp(mut reopened,1)?
+        assert !stamp.is_empty()
+        assert save_merge_rule(mut reopened,0,MANUAL_MERGE)?.is_empty()
+        assert consent_stamp(mut reopened,1)?.is_empty()
+        assert save_merge_rule(mut reopened,0,APPROVED_QUEUE)?.is_empty()
+        assert consent_stamp(mut reopened,1)? != stamp
         assert merge_ceiling(selected_rule(rules,0),selected_rule(rules,1))==APPROVED_QUEUE
     }
+}
+
+fn rule_title(rules: Vec<MergeRuleRow>, project: u64, label: str) -> str {
+    let choice = selected_rule(rules,project)
+    let space = selected_rule(rules,0)
+    let effective = if project == 0 || choice == "Inherit" { space } else { merge_ceiling(space,choice) }
+    "$label · $choice · Effective $effective (low-risk automation disabled)"
+}
+
+// Legacy explicit cards remain valid until either scope is edited.
+fn consent_stamp(mut db: bsqlite.Database, project: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rules = stored_rules(mut db)?
+    if rules.is_empty() { return MERGE_POLICY }
+    let space = selected_rule(rules,0)
+    let choice = selected_rule(rules,project)
+    let mode = if choice=="Inherit" { space } else { merge_ceiling(space,choice) }
+    if mode==MANUAL_MERGE { return "" }
+    let rows = read_sql(mut db,"SELECT COALESCE(MAX(CASE WHEN project=0 THEN revision END),0),COALESCE(MAX(CASE WHEN project=? THEN revision END),0) FROM merge_rules",[num(project)])?
+    "$MERGE_POLICY/$mode/${num_at(rows,0,0)}/${num_at(rows,0,1)}"
 }
