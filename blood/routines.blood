@@ -218,7 +218,7 @@ priv fn wake(mut db: bsqlite.Database, s: State, r: Routine) -> bool needs { std
     for p in s.projects {
         if spot(p, r.task) is .Some(k) {
             let (agent, model) = runs_on(s, r)
-            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true })? != 0
+            return enqueue(mut db, r.task, Run { task: 0, agent, model, role: r.role.clone(), status: "", node: r.node.clone(), prompt: p.tasks[k].text.clone(), approved: true }, if r.now { .Now } else { .Scheduled })? != 0
         }
     }
     false
@@ -488,5 +488,32 @@ test "a due routine runs once, skips while busy and stays quiet when paused" {
         assert s.projects[0].runs.len() == 1 && s.routines[0].due == 7 * 3600
         drop_routine(mut db, 1)?
         assert sync(mut db, mut s)? && s.routines.is_empty() && s.projects[0].tasks.len() == 1
+    }
+}
+
+test "scheduled turns pause until Run now and can fail again after recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let db = open_store("/schedule")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        assert add_routine(mut db, Routine { project: 1, rule: "every 1h", agent: "Codex", node: "Local" }, "Report")?.is_empty()
+        let s = State { projects: [] }
+        for n in 0..9u64 {
+            std.sys.Clock.sleep(std.time.seconds(3600))
+            let _ = sync(mut db, mut s)?
+            fire_routines(mut db, s)?
+            let _ = sync(mut db, mut s)?
+            if n == 3 || n == 8 {
+                assert s.live.is_empty() && s.flags.len() == (if n == 3 { 1 } else { 2 })
+                if n == 8 { break }
+                assert run_routine(mut db, s, s.routines[0])?
+                let _ = sync(mut db, mut s)?
+                fire_routines(mut db, s)?
+                let _ = sync(mut db, mut s)?
+            }
+            assert s.live.len() == 1
+            let r = s.projects[0].runs[n]
+            settle(mut db, r, "/none", Reply { status: if n == 3 || n == 4 { DONE } else { "Failed" }, output: "" })?
+        }
     }
 }

@@ -316,6 +316,7 @@ test "both version 24 layouts retain their data after the worker merge" {
         for column in ["todo", "delegated"] {
             let db = bsqlite.Database.open_rw_trusted("/$column.db")?
             defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY)")?
             let _ = db.exec("CREATE TABLE runs(id INTEGER PRIMARY KEY, live INTEGER NOT NULL DEFAULT 0, $column TEXT NOT NULL DEFAULT '')")?
             let _ = db.exec("INSERT INTO runs($column) VALUES('kept')")?
             let _ = db.exec("PRAGMA user_version=24")?

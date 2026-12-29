@@ -538,6 +538,13 @@ tasks it waits for.
   approval.
 - Each task's changes stay on its own branch. Nothing is merged for you.
 
+Three consecutive runs of the same goal or lead chat that fail in the same
+category pause automatic starts. A generic error with no safe retry counts as
+unknown even when the exit code or message changes. Retries within a run
+count only once, when the run ends. Success clears the streak. Home shows
+one flag with the category, count and first and last failure times. Start
+the goal again, message the lead or use **Run now** on its routine to resume.
+
 ## Routines
 
 A routine gives a lead the same goal on a schedule. In the project's **Routines** tab,
