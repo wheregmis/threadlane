@@ -97,12 +97,18 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>) {
     group(mut v, "news", "Notifications", "") { mut v =>
         let hours = hours_text(s.settings)
         option(mut v, "quiet", "Quiet hours", if hours.is_empty() { "Off. Write hours such as 22:00-07:00, and notifications wait until they end." } else { "Notifications wait from ${hours.replace("-", " to ")}. Work goes on. Clear the field to turn this off." }) { mut v =>
-            let field = inset(mut v)
-            v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
-                entry(mut v, "hours", "22:00-07:00", s.view.quiet_text) { move text => .QuietText(move text) }
-                v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
+            v.col("editor", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.row("input", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let field = inset(mut v)
+                    v.row("hours", ui.Box { w: .Fixed(120.0), style: field }) { mut v =>
+                        entry(mut v, "hours", "22:00-07:00", s.view.quiet_text) { move text => .QuietText(move text) }
+                        v.on_key(.Enter, ui.Mods {}, .SaveQuiet)
+                    }
+                    if s.view.quiet_text != hours { button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet) }
+                }
+                if s.view.quiet_text != hours { row_button(mut v, "reset", "Discard edit", "Discard quiet hours edit", .QuietText(hours.clone())) }
+                else if !hours.is_empty() { row_button(mut v, "clear", "Clear hours", "Clear quiet hours", .QuietText("")) }
             }
-            if s.view.quiet_text != hours { button(mut v, "save quiet", "", "Save", .Secondary, .SaveQuiet) }
         }
         rule(mut v, "line1")
         option(mut v, "gather", "Finished work and GitHub news", "Can wait to be shown together. Questions always come at once.") { mut v =>
@@ -129,15 +135,25 @@ priv fn agent_settings(s: State, mut v: ui.View<Msg>) {
         }
     }
     group(mut v, "work", "Tasks", "") { mut v =>
-        option(mut v, "hours", "Longest run", "An agent that takes longer is stopped. Its changes stay, and you can go on from there.") { mut v =>
+        option(mut v, "hours", "Longest run", run_limit_words(s)) { mut v =>
             ui.kit.segments(mut v, "hours", ["1 h", "2 h", "4 h", "8 h", "24 h"], place_in(HOUR_CHOICES, hours_of(s)), 256.0, theme(v)) { n => .Option("hours", "${HOUR_CHOICES[n]}") }
         }
         rule(mut v, "line1")
-        option(mut v, "tidy", "Archive finished tasks", "They leave the board after this time. Tasks with an open pull request stay, and you can restore any of them.") { mut v =>
+        option(mut v, "tidy", "Archive finished tasks", archive_limit_words(s)) { mut v =>
             ui.kit.segments(mut v, "days", ["Never", "1 day", "1 week", "30 days"], place_in(TIDY_DAYS, std.json.decode<u64>(option_of(s, "tidy")) ?? 0), 256.0, theme(v)) { n => .Option("tidy", if n == 0 { "" } else { "${TIDY_DAYS[n]}" }) }
         }
     }
     judge_card(s, mut v)
+}
+
+priv fn run_limit_words(s: State) -> str {
+    let hours = hours_of(s)
+    "Currently $hours ${if hours == 1 { "hour" } else { "hours" }}. An agent that takes longer is stopped. Its changes stay."
+}
+
+priv fn archive_limit_words(s: State) -> str {
+    let days = std.json.decode<u64>(option_of(s, "tidy")) ?? 0
+    "${if days == 0 { "Automatic archiving is off." } else { "Currently after $days ${if days == 1 { "day" } else { "days" }}." }} Tasks with an open pull request stay, and you can restore archived tasks."
 }
 
 /// Where a value is in its choices. One that is not there, set in the terminal, selects nothing.
@@ -173,5 +189,28 @@ fn option(mut v: ui.View<Msg>, key: str, name: str, about: str, control: |mut ui
             para(mut v, "about", about, quiet)
         }
         control(mut v)
+    }
+}
+
+test "Settings describes custom terminal values as well as preset values" {
+    let s = State { options: [Choose { name: "hours", value: "3" }, Choose { name: "tidy", value: "14" }] }
+    assert run_limit_words(s).starts_with("Currently 3 hours.") && archive_limit_words(s).starts_with("Currently after 14 days.")
+    s.options = []
+    assert run_limit_words(s).starts_with("Currently 2 hours.") && archive_limit_words(s).starts_with("Automatic archiving is off.")
+}
+
+test "quiet hours can be cleared or reverted without saving" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { home: "/board", view: View { page: .Settings, quiet_text: "22:00-07:00" }, settings: Settings { quiet_from: 1320, quiet_to: 420 }, projects: [Project { directory: "/code" }] }, high: 760.0 }
+        let sh = ui.Window.open(1240.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, 760.0)
+        assert tap(mut h, mut db, mut scene, mut sh, "Clear quiet hours") && h.s.view.quiet_text.is_empty()
+        assert h.s.settings.quiet_from == 1320 && h.s.settings.quiet_to == 420
+        assert tap(mut h, mut db, mut scene, mut sh, "Discard quiet hours edit") && h.s.view.quiet_text == "22:00-07:00"
+        assert h.s.settings.quiet_from == 1320 && h.s.settings.quiet_to == 420
     }
 }
