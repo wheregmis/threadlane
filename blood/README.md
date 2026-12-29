@@ -545,6 +545,52 @@ count only once, when the run ends. Success clears the streak. Home shows
 one flag with the category, count and first and last failure times. Start
 the goal again, message the lead or use **Run now** on its routine to resume.
 
+## Reusable software workflows
+
+A workflow is a versioned template for a goal, a series of named agent stages
+and a separate reviewer. The first version works in the terminal and creates
+ordinary Threadlane tasks on the board, in order. Start from the built-in
+software workflow (build, verify, independent review), or save a template
+with your own agents or team roles.
+
+```sh
+threadlane workflow template > workflow.json
+threadlane workflow preview workflow.json "Add CSV export"
+threadlane workflow create workflow.json "Add CSV export"
+threadlane workflow status W-1
+threadlane workflow start W-1
+# Inspect the build result before the next start. Use the existing task UI or CLI.
+threadlane workflow start W-1
+# Inspect actual test output and ask a fresh agent to review the inherited work.
+threadlane workflow review W-1
+threadlane workflow status W-1
+```
+
+Replace W-1 with the identifier printed by create. Use `software` instead
+of a JSON filename to use the built-in template. The file has a version (1),
+a name, up to 12 ordered stages (title, instruction and agent), and a reviewer.
+The goal and template are copied into the board at creation, so a later edit
+does not change an existing workflow. Invalid templates are rejected before
+creating tasks. Use a registered project and a regular UTF-8 template file
+of at most 16 KiB.
+
+Each stage depends on the preceding task and `start` only queues the next
+unfinished stage, using the stage's named agent or team role, on Local.
+Normal project approvals and worker restrictions still apply. The separate
+review uses the existing review action on the last stage's worktree (including
+the inherited changes). An edited or archived stage, a project pinned to
+another computer, or a rerun of a predecessor that invalidates an existing
+downstream worktree stops progression. Create a new workflow in that case.
+
+This is a **human-stepped foundation**, not a CI or merge gate. A completed
+agent run does not prove tests passed or that a review is clean; inspect the
+evidence before advancing. Fixes, re-review, PR creation, CI and merge remain
+the existing explicit Threadlane actions and GitHub changes still ask.
+Nothing launches when previewing or creating; no workflow automatically
+advances, pushes, merges, or deploys. The workflow is local to this board;
+the desktop shows its tasks and dependency graph, but there is not yet a
+dedicated workflow editor or automatic workflow runner.
+
 ## Routines
 
 A routine gives a lead the same goal on a schedule. In the project's **Routines** tab,
