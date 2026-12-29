@@ -3,101 +3,147 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Run your coding agents as a team on your own machines. Threadlane is an open source desktop app and command line tool.">
-  <meta name="theme-color" content="#111110">
-  <title>Threadlane — Your coding agents. Your machines.</title>
+  <meta name="description" content="Run your coding agents as one team, on your own machines. Threadlane is an open source desktop app and command line tool.">
+  <meta name="theme-color" content="#090909">
+  <title>Threadlane: run your coding agents as one team</title>
   <link rel="icon" href="icon.png" type="image/png">
+  <link rel="preload" href="fonts/victor-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
+  <svg class="defs" width="0" height="0" aria-hidden="true">
+    <filter id="rough" x="-4%" y="-12%" width="108%" height="124%"><feTurbulence type="fractalNoise" baseFrequency=".09 .16" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <filter id="worn" x="-2%" y="-4%" width="104%" height="108%"><feTurbulence type="fractalNoise" baseFrequency=".11" numOctaves="3" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3" xChannelSelector="R" yChannelSelector="G"/></filter>
+  </svg>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="shell navigation">
-    <a class="brand" href="./"><img src="icon.png" width="36" height="36" alt="">threadlane<span class="brand-mark">/</span></a>
-    <nav aria-label="Main navigation">
-      <a href="#workspace">workspace</a><a href="#install">install</a><a href="https://github.com/wheregmis/threadlane">github ↗</a>
-    </nav>
-  </header>
-  <main class="shell" id="main">
-    <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-label"><span class="signal" aria-hidden="true"></span> OPEN SOURCE / NATIVE DESKTOP + CLI</div>
-      <h1 id="hero-title">THREADLANE<span>.</span></h1>
-      <div class="hero-grid">
-        <p class="lead">Your coding agents.<br>Your machines.<br><strong>You approve what ships.</strong></p>
-        <div class="hero-detail">
-          <p>Run Codex, Claude Code, OpenCode and Antigravity as one team. Give them work, follow their progress, review the changes.</p>
-          <div class="actions">
-            <a class="button primary" href="https://github.com/wheregmis/threadlane/releases/latest">Download Threadlane ↗</a>
-            <a class="button" href="#install">Install ↓</a>
-          </div>
-          <p class="release-note">macOS (Apple silicon) / Linux (x86-64, arm64)</p>
+  <nav aria-label="Main navigation"><a href="#install">install</a><i aria-hidden="true"></i><a href="https://github.com/wheregmis/threadlane">github</a></nav>
+  <main id="main">
+    <header class="hero">
+      <canvas class="spool" id="spool" width="250" height="240" aria-hidden="true"></canvas>
+      <h1><span class="wordmark"><svg viewBox="0 0 80 72" aria-hidden="true"><path d="M7 9H73M7 32H55M7 55H37M46 9V66"/></svg>THREADLANE</span></h1>
+      <p class="pitch">run your coding agents as <a class="tag" href="#team">one team</a> <br>on <a class="tag" href="#machines">your own machines</a>. each task gets <a class="tag" href="#team">its own worktree</a>. <br>nothing reaches GitHub until <a class="tag" href="#approve">you approve</a> it.</p>
+      <p class="quiet"><strong>bring your own agents.</strong> Codex, Claude Code, OpenCode or Antigravity, with the logins you already have.</p>
+      <div data-tabs>
+        <div class="tabs" role="tablist" aria-label="Install from a terminal or with an agent">
+          <button role="tab" id="t-term" aria-controls="p-term" aria-selected="true">terminal</button><button role="tab" id="t-agent" aria-controls="p-agent" aria-selected="false" tabindex="-1">agent</button>
         </div>
+        <div class="copybox" role="tabpanel" id="p-term" aria-labelledby="t-term"><code>curl -fsSL <em>https://raw.githubusercontent.com/<wbr>wheregmis/threadlane/<wbr>main/blood/<wbr>install.sh</em> | sh</code><button class="copy" type="button">copy</button></div>
+        <div class="copybox" role="tabpanel" id="p-agent" aria-labelledby="t-agent" hidden><code>Install Threadlane from <em>https://github.com/wheregmis/threadlane</em> and read its guide.</code><button class="copy" type="button">copy</button></div>
       </div>
-    </section>
-    <div class="metadata" aria-label="Project details">
-      <span>01 / DESKTOP &amp; TERMINAL</span><span>02 / LOCAL &amp; SSH</span><span>03 / <a href="https://blood-lang.org/">BUILT WITH BLOOD ↗</a></span>
-    </div>
-    <section class="band" id="workspace" aria-labelledby="workspace-title">
-      <div class="rail"><p class="eyebrow">01 / WORKSPACE</p><h2 id="workspace-title">One team.<br>Different agents.</h2><p>Use the agent CLIs and logins you already have.</p></div>
-      <div class="band-body">
-        <ul class="agents" aria-label="Supported coding agents">
-          <li><span class="agent-index">01</span><b>Codex</b><code>codex</code></li>
-          <li><span class="agent-index">02</span><b>Claude Code</b><code>claude</code></li>
-          <li><span class="agent-index">03</span><b>OpenCode</b><code>opencode2</code></li>
-          <li><span class="agent-index">04</span><b>Antigravity</b><code>agy</code></li>
-        </ul>
-        <a class="text-link" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#run-and-resume-a-task">Run and resume a task ↗</a>
-      </div>
-    </section>
-    <section class="band" aria-labelledby="work-title">
-      <div class="rail"><p class="eyebrow">02 / EXECUTION</p><h2 id="work-title">Work where<br>you want.</h2><p>Use the computer in front of you or connect another machine over SSH.</p></div>
-      <div class="band-body">
-        <div class="technical-panel">
-          <div class="panel-label"><span class="signal" aria-hidden="true"></span> THE SAME WORK, FROM THE TERMINAL</div>
-          <pre><code><span class="code-comment"># connect a space over SSH</span>
-threadlane space link desk my-mac
+      <p class="actions"><a class="button" href="https://github.com/wheregmis/threadlane/releases/latest">Download Threadlane</a><a class="out" href="https://github.com/wheregmis/threadlane">Star on GitHub</a></p>
+    </header>
 
-<span class="code-comment"># see tasks on that machine</span>
-threadlane -s desk tasks</code></pre>
+    <section id="approve">
+      <div class="rail">
+        <h2>you approve</h2>
+        <p>each project has a mode. it says what agents may do without asking.</p>
+        <p>changes on GitHub always wait for you.</p>
+        <a class="out" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#decide-what-needs-your-approval">how approvals work</a>
+      </div>
+      <div class="demo" id="gates">
+        <div class="tabs" role="tablist" aria-label="Approval mode">
+          <button role="tab" aria-controls="lanes" aria-selected="false" tabindex="-1" data-mode="0">ask</button><button role="tab" aria-controls="lanes" aria-selected="true" data-mode="1">start</button><button role="tab" aria-controls="lanes" aria-selected="false" tabindex="-1" data-mode="2">trust</button><button role="tab" aria-controls="lanes" aria-selected="false" tabindex="-1" data-mode="3">auto</button>
         </div>
-        <p class="caption">Each task can run in its own Git worktree. Agents use the CLI on the selected machine.</p>
-        <a class="text-link" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#run-over-ssh">Read the SSH guide ↗</a>
+        <p class="hint"><span id="mode-text">tasks you ask for start at once. Claude still asks before it uses a tool.</span> <b>pick a mode, or approve a thread.</b></p>
+        <ul class="lanes" id="lanes">
+          <li data-opens="1"><span>start a task you wrote</span><canvas aria-hidden="true"></canvas><span class="state">goes ahead</span></li>
+          <li data-opens="2"><span>let Claude use a tool</span><canvas aria-hidden="true"></canvas><span class="state">waits for you</span></li>
+          <li data-opens="3"><span>start the lead’s plan</span><canvas aria-hidden="true"></canvas><span class="state">waits for you</span></li>
+          <li data-opens="9"><span>push, open a PR, merge</span><canvas aria-hidden="true"></canvas><span class="state">waits for you</span></li>
+        </ul>
+        <p class="verdict" role="status" id="gate-status"></p>
       </div>
     </section>
-    <section class="band" aria-labelledby="review-title">
-      <div class="rail"><p class="eyebrow">03 / CONTROL</p><h2 id="review-title">From idea<br>to reviewed change.</h2><p>Choose how much autonomy your team has. GitHub writes still need your approval.</p></div>
-      <div class="band-body">
-        <ol class="workflow">
-          <li><span>01</span><div><h3>Chat</h3><p>Talk to the project's lead or choose a team member.</p></div></li>
-          <li><span>02</span><div><h3>Delegate</h3><p>Turn ideas into tasks and see what each agent is working on.</p></div></li>
-          <li><span>03</span><div><h3>Review</h3><p>Inspect diffs, ask for changes, and handle approvals in Inbox.</p></div></li>
-        </ol>
-        <a class="text-link" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#decide-what-needs-your-approval">How approvals work ↗</a>
+
+    <section id="team">
+      <div class="rail">
+        <h2>one team</h2>
+        <p>say what you want in chat. the project’s lead splits it into tasks and gives each one to an agent.</p>
+        <p>every task runs on its own branch, in its own folder.</p>
+        <a class="out" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#give-a-goal-to-a-lead">goals and leads</a>
+      </div>
+      <div class="demo" id="plan">
+        <div class="tabs-row"><p class="hint">one request, four tasks. <b>click a task.</b></p><button class="play" type="button" id="replay">replay</button></div>
+        <p class="said"><span>you</span> let people export the reports page as CSV.</p>
+        <div class="graph">
+          <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <path data-to="1" d="M9 50C20 50 18 18 29 18"/><path data-to="2" d="M9 50C20 50 18 82 29 82"/>
+            <path data-to="3" d="M42 18C49 14 51 22 58 18"/><path data-to="4" d="M71 18C80 18 78 50 87 50"/><path data-to="4" d="M42 82C62 90 70 50 87 50"/>
+          </svg>
+          <span class="node" style="--x:5%;--y:50%">lead</span>
+          <button class="node" data-task="1" style="--x:35.5%;--y:18%">CSV writer</button>
+          <button class="node" data-task="2" style="--x:35.5%;--y:82%">help page</button>
+          <button class="node" data-task="3" style="--x:64.5%;--y:18%">button</button>
+          <button class="node" data-task="4" style="--x:93%;--y:50%">tests</button>
+        </div>
+        <p class="verdict" role="status" id="task-text"><mark>T-3</mark> adds the button. OpenCode starts from the branch of T-1, once that is done.</p>
+        <pre><code id="task-code"><b>threadlane</b> add <q>"Add the export button"</q> --after T-1
+<b>threadlane</b> run T-3 opencode</code></pre>
       </div>
     </section>
-    <section class="band install" id="install" aria-labelledby="install-title">
-      <div class="rail"><p class="eyebrow">04 / INSTALL</p><h2 id="install-title">Get Threadlane.</h2><p>Install the native application and command. You'll need at least one installed, signed-in agent CLI.</p></div>
-      <div class="band-body">
-        <div class="technical-panel">
-          <div class="panel-label">TERMINAL / INSTALL</div>
-          <pre><code>curl -fsSL https://raw.githubusercontent.com/wheregmis/threadlane/main/blood/install.sh | sh</code></pre>
+
+    <section id="review">
+      <div class="rail">
+        <h2>line by line</h2>
+        <p>a finished task shows every changed file. quote the lines you mean, and the same agent goes on in the same session.</p>
+        <a class="out" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#reviews">reviews</a>
+      </div>
+      <div class="demo" id="diff">
+        <p class="hint">T-1 is done. <b>click a line to quote it in your reply.</b></p>
+        <div class="diff">
+          <p>src/reports/csv.ts</p>
+          <button type="button"><i> </i>export function toCsv(rows: Row[]) {</button>
+          <button type="button" class="del" data-say="good, that never escaped anything."><i>-</i>  return rows.join("\n")</button>
+          <button type="button" class="add" data-say="put the column names in the first line."><i>+</i>  const lines = rows.map(toLine)</button>
+          <button type="button" class="add" data-say="use \r\n, so that Excel opens it too." aria-pressed="true"><i>+</i>  return lines.join("\n")</button>
+          <button type="button"><i> </i>}</button>
         </div>
-        <dl class="platforms"><div><dt>macOS</dt><dd>Apple silicon, macOS 15 or later</dd></div><div><dt>Linux</dt><dd>x86-64 or arm64, glibc 2.38 or later</dd></div></dl>
-        <div class="actions">
-          <a class="button primary" href="https://github.com/wheregmis/threadlane/releases/latest">Get Threadlane ↗</a>
-          <a class="button" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#install-update-and-notifications">Installation guide ↗</a>
+        <div class="reply"><p id="quoted">&gt; +  return lines.join("\n")</p><p id="said">use \r\n, so that Excel opens it too.</p></div>
+      </div>
+    </section>
+
+    <section id="machines">
+      <div class="rail">
+        <h2>your machines</h2>
+        <p>work runs on the Macs and Linux boxes you own. your checkouts and logins stay on them.</p>
+        <p>agents still talk to their own providers.</p>
+        <a class="out" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#run-over-ssh">run over SSH</a>
+      </div>
+      <div class="demo" id="where">
+        <div class="tabs" role="tablist" aria-label="Where work runs">
+          <button role="tab" aria-controls="where-panel" aria-selected="false" tabindex="-1">here</button><button role="tab" aria-controls="where-panel" aria-selected="true">over ssh</button><button role="tab" aria-controls="where-panel" aria-selected="false" tabindex="-1">whole board</button>
         </div>
-        <aside class="legacy" aria-labelledby="legacy-title">
-          <h3 id="legacy-title">Legacy Rust + GPUI</h3>
-          <p>The original Rust application is no longer developed. Windows is not supported by the current Blood release. The last Rust release, v0.1.84, lists its available packages; check the installation guide before migrating.</p>
-          <div class="legacy-links"><a href="https://github.com/wheregmis/threadlane/releases/tag/v0.1.84">Legacy release ↗</a><a href="https://github.com/wheregmis/threadlane/tree/main/old">Legacy source ↗</a></div>
-        </aside>
+        <div role="tabpanel" id="where-panel">
+          <p class="hint" id="where-text">the board is on your laptop. the agent works on the other computer.</p>
+          <canvas id="computers" width="436" height="130" role="img" aria-label="A laptop and a desktop computer, joined by a red thread"></canvas>
+          <pre><code id="where-code"><u># build-1 is a machine you set up in ~/.ssh/config</u>
+<b>threadlane</b> run T-1 codex <mark>--on build-1</mark></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="next">
+      <div class="rail"><h2>coming next</h2><p>built, but not in a release yet.</p></div>
+      <dl class="demo list">
+        <div><dt>add machine</dt><dd>pick a computer from your SSH settings. Threadlane installs itself there and gets the project.</dd></div>
+        <div><dt>iPhone app</dt><dd>answer agents away from your desk. it pairs with a QR code, through a relay you run yourself.</dd></div>
+      </dl>
+    </section>
+
+    <section id="install">
+      <div class="rail"><h2>install</h2><p>one app and one command, <code>threadlane</code>. you need at least one agent CLI, installed and signed in.</p></div>
+      <div class="demo">
+        <dl class="list">
+          <div><dt>macOS</dt><dd>Apple silicon, macOS 15 or later</dd></div>
+          <div><dt>Linux</dt><dd>x86-64 or arm64, glibc 2.38 or later</dd></div>
+        </dl>
+        <p class="actions"><a class="button" href="https://github.com/wheregmis/threadlane/releases/latest">Download Threadlane</a><a class="out" href="https://github.com/wheregmis/threadlane/blob/main/blood/README.md#install-update-and-notifications">installation guide</a></p>
+        <p class="quiet">looking for the old Rust app? it is no longer developed. Windows is not supported by the current Blood release. <a href="https://github.com/wheregmis/threadlane/releases/tag/v0.1.84">last Rust release, v0.1.84</a> · <a href="https://github.com/wheregmis/threadlane/tree/main/old">its source</a></p>
       </div>
     </section>
   </main>
-  <footer class="shell">
-    <a class="brand" href="./"><img src="icon.png" width="26" height="26" alt="">threadlane<span class="brand-mark">/</span></a>
-    <p>Built in the open. Made for the work.</p>
-    <div><a href="https://github.com/wheregmis/threadlane/issues">issues ↗</a><a href="https://github.com/wheregmis/threadlane/blob/main/LICENSE">MIT license ↗</a></div>
-  </footer>
+  <footer><p>Threadlane · <a href="https://blood-lang.org/">written in Blood</a> · <a href="https://github.com/wheregmis/threadlane/issues">issues</a> · <a href="https://github.com/wheregmis/threadlane/blob/main/LICENSE">MIT license</a></p></footer>
 </body>
 </html>
