@@ -1,0 +1,292 @@
+namespace threadlane
+
+// Each profile's config directory belongs to this space on this machine only.
+const ACCOUNT_WAIT: str = "Account waiting"
+const ACCOUNT_BLOCKED: str = "Account unavailable"
+const ACCOUNT_SECRET: [str; 9] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]
+const PROFILE_MAX: u64 = 32
+
+@derive(std.Json) struct AccountProfile {
+    agent: u64
+    name: str
+    folder: str
+    priority: u64 = 100
+    enabled: bool = true
+    signed: bool = false
+    identity: str = ""
+    cool: u64 = 0
+}
+
+@derive(std.Json) struct AccountBinding {
+    agent: u64
+    session: str
+    name: str
+    folder: str
+    identity: str = ""
+}
+
+struct AccountPick {
+    name: str = ""
+    folder: str = ""
+    identity: str = ""
+    reason: str = ""
+    wait: u64 = 0
+}
+
+fn account_root(home: str) -> str { "$home/account-pool" }
+
+fn profiles_file(home: str) -> str { "${account_root(home)}/profiles.json" }
+
+fn stored_accounts(home: str) -> Option<Vec<AccountProfile>> needs { std.sys.Fs } {
+    let path = profiles_file(home)
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some([]) }
+    let all = std.json.decode<Vec<AccountProfile>>(std.sys.Fs.read_text(path) ?? "") ?? return .None
+    .Some(move all)
+}
+
+fn account_dir(home: str, user: str, agent: u64, name: str) -> str {
+    "$user/.threadlane-cli-accounts/${identity_hash(home)}/${BINS[agent]}-$name"
+}
+
+fn valid_account(name: str) -> bool { valid_label(name) && name.len() <= 32 && name == name.lower() }
+
+fn init_accounts(home: str) -> bool needs { std.sys.Fs } {
+    if home.is_empty() { return false }
+    if !(std.sys.Fs.exists(home) ?? true) { std.sys.Fs.create_dir_mode(home, 448u32) ?? return false }
+    let root = account_root(home)
+    if !(std.sys.Fs.exists(root) ?? true) { std.sys.Fs.create_dir_mode(root, 448u32) ?? return false }
+    true
+}
+
+fn profile_words(p: AccountProfile, now: u64) -> str {
+    if !p.enabled { "disabled" } else if !p.signed { "sign-in not verified" } else if p.cool > now { "cooldown (${(p.cool - now + 59) / 60} min)" } else { "available" }
+}
+
+fn account_lines(home: str, a: u64, now: u64) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(all) = stored_accounts(home) else { return ["Account profiles could not be read."] }
+    let rows: Vec<str> = []
+    for p in all { if p.agent == a { rows.push("${p.name} · priority ${p.priority} · ${profile_words(p, now)}") } }
+    move rows
+}
+
+fn select_account(all: Vec<AccountProfile>, a: u64, session: str, binding: Option<AccountBinding>, now: u64) -> AccountPick {
+    let own: Vec<AccountProfile> = []
+    for p in all { if p.agent == a { own.push(p.clone()) } }
+    if own.is_empty() {
+        if binding.is_some() { return AccountPick { reason: "The original named account is no longer configured. Restore it before resuming." } }
+        return AccountPick {}
+    }
+    let chosen = AccountPick {}
+    let rank = 0u64
+    if !session.is_empty() {
+        let .Some(b) = binding else { return AccountPick { reason: "This session predates the named account pool or its binding is missing. Use the original account settings or explicitly start a fresh task." } }
+        if b.agent != a || b.session != session { return AccountPick { reason: "The saved account does not match this session. Nothing was started." } }
+        for p in own {
+            if p.name != b.name || p.folder != b.folder || p.identity != b.identity { continue }
+            if !p.enabled || !p.signed { return AccountPick { reason: "The original account ${p.name} is disabled or needs sign-in verification. Re-enable and check it, then resume." } }
+            if p.cool > now { return AccountPick { reason: "The original account ${p.name} is cooling down.", wait: p.cool - now } }
+            return AccountPick { name: p.name.clone(), folder: p.folder.clone(), identity: p.identity.clone() }
+        }
+        return AccountPick { reason: "The original account profile changed. Restore it before resuming." }
+    }
+    let soon = 0u64
+    for p in own {
+        if !p.enabled || !p.signed { continue }
+        if p.cool > now { if soon == 0 || p.cool < soon { soon = p.cool }; continue }
+        if chosen.name.is_empty() || p.priority > rank {
+            chosen = AccountPick { name: p.name.clone(), folder: p.folder.clone(), identity: p.identity.clone() }
+            rank = p.priority
+        }
+    }
+    if !chosen.name.is_empty() { return move chosen }
+    if soon > now { return AccountPick { reason: "All verified enabled account profiles are cooling down.", wait: soon - now } }
+    AccountPick { reason: "No enabled, signed-in account profile. Check or enable a profile in Agent CLIs (threadlane clis accounts)." }
+}
+
+fn binding_path(home: str, a: u64, session: str) -> str { "${account_root(home)}/session-$a-${identity_hash(session)}.json" }
+
+fn account_choice(home: str, user: str, a: u64, session: str, now: u64) -> AccountPick needs { std.sys.Fs, std.sys.Process } {
+    if a >= 2 { return AccountPick {} }
+    let .Some(all) = stored_accounts(home) else { return AccountPick { reason: "Account profile configuration could not be read. Nothing was started." } }
+    let binding: Option<AccountBinding> = .None
+    if !session.is_empty() && (std.sys.Fs.exists(binding_path(home, a, session)) ?? true) {
+        let found = std.json.decode<AccountBinding>(std.sys.Fs.read_text(binding_path(home, a, session)) ?? "") ?? return AccountPick { reason: "The native session account association could not be read." }
+        binding = .Some(move found)
+    }
+    let pick = select_account(all, a, session, binding, now)
+    if !pick.name.is_empty() && (pick.folder != account_dir(home, user, a, pick.name) || !(std.sys.Fs.exists(pick.folder) ?? false) || real_path(pick.folder) != pick.folder) {
+        return AccountPick { reason: "The managed account folder is missing or no longer the original folder. Nothing was started." }
+    }
+    move pick
+}
+
+/// Save before publishing a result; a resumed session must never silently change accounts.
+fn bind_account(home: str, a: u64, session: str, pick: AccountPick) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if pick.name.is_empty() || session.is_empty() { return true }
+    let path = binding_path(home, a, session)
+    let lock = std.sys.Fs.lock_path_within("${account_root(home)}/lock", std.time.seconds(30)) ?? return false
+    defer lock.release()
+    if std.sys.Fs.exists(path) ?? true {
+        let b = std.json.decode<AccountBinding>(std.sys.Fs.read_text(path) ?? "") ?? return false
+        return b.agent == a && b.session == session && b.name == pick.name && b.folder == pick.folder && b.identity == pick.identity
+    }
+    save_projects(path, std.json.encode(AccountBinding { agent: a, session: session.clone(), name: pick.name.clone(), folder: pick.folder.clone(), identity: pick.identity.clone() }))
+}
+
+fn account_failed(home: str, a: u64, pick: AccountPick, reply: Reply, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if pick.name.is_empty() || !reply.status.starts_with("Failed") { return }
+    let e = reply.error.lower()
+    let invalid = e.contains("not signed in") || e.contains("not logged in") || e.contains("invalid api key") || has_word(e, "401") || e.contains("authentication failed")
+    if !reply.limit && !invalid { return }
+    let lock = std.sys.Fs.lock_path_within("${account_root(home)}/lock", std.time.seconds(30)) ?? return
+    defer lock.release()
+    let .Some(all) = stored_accounts(home) else { return }
+    for i in 0..all.len() {
+        if all[i].agent != a || all[i].name != pick.name || all[i].folder != pick.folder { continue }
+        if invalid { all[i].signed = false }
+        if reply.limit && now + reply.wait > all[i].cool { all[i].cool = now + reply.wait }
+    }
+    let _ = save_projects(profiles_file(home), std.json.encode(all))
+}
+
+// Only hash stable non-secret account identifiers. Never persist authentication output or tokens.
+fn account_id(a: u64, status: str, auth: str) -> str {
+    let id = ""
+    if a == CODEX {
+        let raw = std.bytes.of_str(auth)
+        let root = std.json.Cursor.new(raw.view_of())
+        let mode = value(root, "auth_mode")
+        if (!mode.is_empty() && mode != "chatgpt") || !value(root, "OPENAI_API_KEY").is_empty() { return "" }
+        let tokens = root.field("tokens") ?? return ""
+        id = value(tokens, "account_id")
+    } else {
+        let raw = std.bytes.of_str(status)
+        let root = std.json.Cursor.new(raw.view_of())
+        let email = value(root, "email")
+        if email.is_empty() { return "" }
+        id = "$email:${value(root, "orgId")}"
+    }
+    if id.is_empty() { return "" }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$a:$id").view_of()))
+}
+
+fn account_auth(a: u64, folder: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = ["/usr/bin/env"]
+    for k in ACCOUNT_SECRET { args.push("-u"); args.push(k.clone()) }
+    args.push("${FOLDER_VARS[a]}=$folder")
+    for word in if a == CODEX { ["codex", "login", "status"] } else { ["claude", "auth", "status"] } { args.push(word.clone()) }
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.in_dir(mut cmd, "/")
+    std.sys.timeout(mut cmd, 20000000000)
+    let r = execute(cmd)
+    if r.status != DONE || (a == CLAUDE && !r.output.replace(" ", "").contains("\"loggedIn\":true")) { return "" }
+    if a == CLAUDE {
+        let bytes = std.bytes.of_str(r.output)
+        let status = std.json.Cursor.new(bytes.view_of())
+        let directory = value(status, "configDirectory")
+        if value(status, "authMethod") != "claude.ai" || (!directory.is_empty() && directory != folder) { return "" }
+        return account_id(a, r.output, "")
+    }
+    let auth = std.sys.Fs.read_regular_bounded_nofollow("$folder/auth.json", 1048576) ?? return ""
+    account_id(a, "", std.text.from_utf8_lossy(auth.view_of()))
+}
+
+fn profile_login_words(a: u64, folder: str) -> str {
+    let prefix = "/usr/bin/env"
+    for k in ACCOUNT_SECRET { prefix = "$prefix -u $k" }
+    "$prefix ${FOLDER_VARS[a]}=${quoted(folder)} ${if a == CODEX { "codex login" } else { "claude auth login" }}"
+}
+
+fn account_command(home: str, user: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 3 { return problem("threadlane clis accounts AGENT [add NAME PRIORITY | check NAME | enable NAME | disable NAME | priority NAME N]") }
+    let a = agent_index(args[2])
+    if a >= 2 { return problem("Account profiles support Codex and Claude.") }
+    if args.len() == 3 {
+        let lines = account_lines(home, a, unix_now().to_u64())
+        if lines.is_empty() { say("No named profiles; the existing CLI settings are used.") }
+        for line in lines { say(line) }
+        return 0u8
+    }
+    if args.len() < 5 || !valid_account(args[4]) || user.is_empty() || !user.starts_with("/") || !init_accounts(home) { return problem("Use a lower-case profile name (letters, digits, - or _) and a valid local account folder.") }
+    let mode = args[3].clone()
+    let name = args[4].clone()
+    let folder = account_dir(home, user, a, name)
+    let lock = std.sys.Fs.lock_path_within("${account_root(home)}/lock", std.time.seconds(30)) ?? return problem("Account profiles are busy. Try again.")
+    defer lock.release()
+    let .Some(all) = stored_accounts(home) else { return problem("Account configuration could not be read. Nothing changed.") }
+    let at = all.len()
+    for i in 0..all.len() { if all[i].agent == a && all[i].name == name { at = i; break } }
+    if mode == "add" {
+        if args.len() != 6 || at < all.len() || all.len() >= PROFILE_MAX { return problem("Use add NAME PRIORITY for a new profile. At most 32 profiles.") }
+        let n = digits(args[5]) ?? return problem("Priority is 0–1000.")
+        if n > 1000 { return problem("Priority is 0–1000.") }
+        std.sys.Fs.make_dir_all(std.path.parent(folder) ?? folder) ?? return problem("Cannot create parent account folder.")
+        if !(std.sys.Fs.exists(folder) ?? true) { std.sys.Fs.create_dir_mode(folder, 448u32) ?? return problem("Cannot create the account folder.") }
+        if real_path(folder) != folder { return problem("The account folder must not be a symbolic link.") }
+        all.push(AccountProfile { agent: a, name: name.clone(), folder: folder.clone(), priority: n.to_u64() })
+        if !save_projects(profiles_file(home), std.json.encode(all)) { return problem("Cannot save profile.") }
+        say("Profile added. Sign in separately, then check it:\n${profile_login_words(a, folder)}\nthreadlane clis accounts ${BINS[a]} check $name")
+        return 0u8
+    }
+    if at == all.len() || all[at].folder != folder { return problem("No such managed profile.") }
+    if mode == "check" && args.len() == 5 {
+        if real_path(folder) != folder { return problem("The account folder changed.") }
+        let id = account_auth(a, folder)
+        all[at].signed = !id.is_empty()
+        if all[at].signed { all[at].identity = move id }
+        else { say("Sign-in or stable account identity could not be verified. Named Codex profiles require a file-backed ChatGPT login. Sign in with: ${profile_login_words(a, folder)}") }
+    } else if mode == "enable" && args.len() == 5 { all[at].enabled = true }
+    else if mode == "disable" && args.len() == 5 { all[at].enabled = false }
+    else if mode == "priority" && args.len() == 6 {
+        let n = digits(args[5]) ?? return problem("Priority is 0–1000.")
+        if n > 1000 { return problem("Priority is 0–1000.") }
+        all[at].priority = n.to_u64()
+    } else { return problem("Unknown account command.") }
+    if !save_projects(profiles_file(home), std.json.encode(all)) { return problem("Cannot save profile.") }
+    say("$name · ${profile_words(all[at], unix_now().to_u64())}")
+    0u8
+}
+
+test "named profiles prefer priority, honor disable and cooldown, and pin native sessions" {
+    let a = AccountProfile { agent: CODEX, name: "one", folder: "/a", signed: true, priority: 100 }
+    let b = AccountProfile { agent: CODEX, name: "two", folder: "/b", signed: true, priority: 80 }
+    assert select_account([a.clone(), b.clone()], CODEX, "", .None, 10).name == "one"
+    a.cool = 20
+    assert select_account([a.clone(), b.clone()], CODEX, "", .None, 10).name == "two"
+    let bind = AccountBinding { agent: CODEX, session: "s", name: "one", folder: "/a" }
+    assert select_account([a.clone(), b.clone()], CODEX, "s", .Some(bind.clone()), 10).wait == 10
+    assert select_account([a.clone(), b.clone()], CODEX, "s", .Some(bind.clone()), 20).name == "one"
+    assert !select_account([a.clone(), b.clone()], CODEX, "old", .None, 20).reason.is_empty()
+    a.enabled = false
+    assert !select_account([a.clone(), b.clone()], CODEX, "s", .Some(bind.clone()), 20).reason.is_empty()
+    b.signed = false
+    assert !select_account([a.clone(), b.clone()], CODEX, "", .None, 20).reason.is_empty()
+    assert select_account([a.clone(), b.clone()], CLAUDE, "", .None, 20).reason.is_empty()
+}
+
+test "account session binding survives reads and rejects a different account" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? {}
+        assert init_accounts("/board")
+        let a = AccountPick { name: "one", folder: "/a" }
+        let b = AccountPick { name: "two", folder: "/b" }
+        assert bind_account("/board", CODEX, "s", a)
+        assert bind_account("/board", CODEX, "s", a)
+        assert !bind_account("/board", CODEX, "s", b)
+    }
+}
+
+test "only stable hashed account identity persists and replacement differs" {
+    let first = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-A\",\"access_token\":\"secret-one\"}}")
+    let renewed = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-A\",\"access_token\":\"secret-two\"}}")
+    let other = account_id(CODEX, "", "{\"tokens\":{\"account_id\":\"account-B\"}}")
+    assert first.len() == 64 && first == renewed && first != other && !first.contains("account-A")
+    assert account_id(CODEX, "", "{}").is_empty()
+    let claude = account_id(CLAUDE, "{\"email\":\"sample@example.invalid\",\"orgId\":\"one\"}", "")
+    assert claude.len() == 64 && !claude.contains("sample")
+    let profile = AccountProfile { agent: CODEX, name: "one", folder: "/a", signed: true, identity: other }
+    let binding = AccountBinding { agent: CODEX, session: "s", name: "one", folder: "/a", identity: first }
+    assert !select_account([profile], CODEX, "s", .Some(binding), 20).reason.is_empty()
+}
