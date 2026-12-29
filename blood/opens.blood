@@ -282,9 +282,12 @@ fn start_merge(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.s
     s.view.merging = Merging {}
     let (n,k) = find_open(s,m.url) ?? { s.view.notice = "That pull request is no longer in the list."; return }
     let o = s.opens[n].rows[k]
-    if o.state!="OPEN" || workspace_stale(s,s.opens[n]) { s.view.notice="Refresh this pull request before approving its merge."; return }
     if o.head != m.head || o.base != m.base || o.baseOid != m.baseOid { s.view.notice = "#${o.number} changed after you looked at it, so it was not merged."; return }
-    let wrong = enqueue_merge(mut db,m,unix_now().to_u64())?
+    // A linked client's click is handled on a headless hub whose view clock
+    // may never have ticked. Use the authoritative hub time at approval.
+    s.now=unix_now()
+    if o.state!="OPEN" || workspace_stale(s,s.opens[n]) { s.view.notice="Refresh this pull request before approving its merge."; return }
+    let wrong = enqueue_merge(mut db,m,s.now.to_u64())?
     s.view.notice = move wrong
     if s.view.notice.is_empty() { let _ = own_process("--merge-queue","") }
 }
