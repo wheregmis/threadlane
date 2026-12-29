@@ -259,7 +259,7 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)
-                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
+                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
             }
             // What the row's padding, mark, gaps and time leave of its 200 points.
             let room = 144.0 - (if when.is_empty() { 0.0 } else { v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 9.0 })
