@@ -65,6 +65,10 @@ const HELP: str = "Threadlane
   threadlane saved [add NAME TEXT | remove NAME]   Messages you use often. Type /NAME in the app to put one in
   threadlane space                           List your spaces. Each has its own projects, notes, team and machines
   threadlane space new NAME                  Make a space
+  threadlane space backup NAME               Make a verified local SQLite snapshot now
+  threadlane space snapshots NAME            List completed recovery snapshots
+  threadlane space recover NAME ID NEW-NAME  Preview a restore into a new paused space
+    --confirm CHECKSUM                       Restore exactly the verified snapshot after approval
   threadlane space export NAME FILE          Write a space to a file, for another computer
   threadlane space import FILE [NAME]        Add a space that you exported yourself
   threadlane space link NAME HOST [SPACE]    Show the board of another computer here. HOST is from your SSH settings
