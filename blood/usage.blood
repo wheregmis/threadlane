@@ -194,9 +194,10 @@ fn save_limits() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.
 /// What the terminal prints.
 fn use_report(s: State, period: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
     let lines: Vec<str> = []
-    let limits = stored_limits(s.home)
-    for a in 0..limits.len() {
-        for w in limits[a].windows { if w.resets > unix_now() { lines.push("${AGENTS[a]}, ${w.name.lower()}: ${w.percent}% used, resets ${day_label(w.resets)}") } }
+    let limits = if far_of(s.home).is_none() { stored_limits(s.home) } else { [] }
+    let now = unix_now()
+    for node in s.nodes {
+        for a in 0..AGENTS.len() { lines.push(provider_status(s, node, a, limits, now)) }
     }
     if !lines.is_empty() { lines.push("") }
     let since = use_since(period)
@@ -221,12 +222,11 @@ fn usage_page(s: State, mut v: ui.View<Msg>) {
     }
     v.scroll("usage", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
         digest_card(s, mut v)
-        let any = false
-        for l in s.view.limits { if !l.windows.is_empty() { any = true } }
-        if any {
-            section(mut v, "limits", "Plan limits", 0) { mut v =>
-                for a in 0..s.view.limits.len() {
-                    for w in s.view.limits[a].windows { limit_row(mut v, "limit$a-${w.name}", AGENTS[a], w, s.view.use_now) }
+        section(mut v, "limits", "Machine limits", 0) { mut v =>
+            for i in 0..s.nodes.len() {
+                let quiet = meta(mut v)
+                for a in 0..AGENTS.len() {
+                    para(mut v, "quota$i-$a", provider_status(s, s.nodes[i], a, s.view.limits, s.view.use_now), quiet)
                 }
             }
         }
@@ -266,20 +266,33 @@ fn usage_page(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn limit_row(mut v: ui.View<Msg>, key: str, agent: str, w: Window, now: i64) {
-    v.row(key, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
-        let ink = body(mut v)
-        let small = meta(mut v)
-        // A window that has ended since the last run starts from nothing.
-        let used = if w.resets > now { w.percent } else { 0u64 }
-        v.text_box("name", "$agent, ${w.name.lower()}", .Fill, .Hug, ink)
-        let back = v.style(ui.Style { bg: .Some(rgb(v, LINE)), radius: 3.0 })
-        let front = v.style(ui.Style { bg: .Some(rgb(v, if used >= 90 { RED } else if used >= 70 { AMBER } else { GREEN })), radius: 3.0 })
-        v.row("bar", ui.Box { w: .Fixed(160.0), h: .Fixed(6.0), style: back }) { mut v =>
-            if used > 0 { v.rect("used", ui.Box { w: .Fixed(1.6 * used.to_f32()), h: .Fixed(6.0), style: front }) }
-        }
-        v.text_box("words", "$used% used${if w.resets > now { ", resets in ${span_words(w.resets - now)}" } else { "" }}", .Fixed(190.0), .Hug, small)
+fn quota_words(l: Limits, now: i64) -> str {
+    if l.at <= 0 || l.at > now || l.windows.is_empty() { return "Quota unavailable" }
+    let age = now - l.at
+    let rows: Vec<str> = []
+    for w in l.windows {
+        if rows.len() >= 8 { break }
+        let left = if w.resets <= now || w.percent > 100 { "unavailable" } else { "${100 - w.percent}% left" }
+        let reset = if w.resets > 0 { "reset ${w.resets} UTC (Unix seconds)" } else { "reset unknown" }
+        rows.push("${w.name}: $left · $reset")
     }
+    let freshness = if age > 900 { "Stale" } else { "Observed" }
+    let detail = std.text.join(rows, " · ")
+    "$freshness ${age}s ago · $detail"
+}
+
+fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -> str {
+    let quota = if node == "Local" && a < limits.len() { quota_words(limits[a], now) } else { "Quota unavailable" }
+    let status = if is_paused(s, node) { "Paused" } else { "Readiness unknown" }
+    "$node · ${AGENTS[a]} · $status · $quota"
+}
+
+test "quota preserves exhaustion and discards expired balances" {
+    let sample = Limits { at: 100, windows: [Window { name: "Week", percent: 100, resets: 2000 }] }
+    assert quota_words(sample, 101).contains("0% left")
+    assert quota_words(sample, 1100).contains("Stale")
+    assert quota_words(sample, 2000).contains("unavailable")
+    assert quota_words(Limits {}, 100).contains("unavailable")
 }
 
 fn span_words(seconds: i64) -> str {
