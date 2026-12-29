@@ -297,6 +297,7 @@ priv fn routine_about(s: State, r: Routine, k: u64, who: str, mut v: ui.View<Msg
             let next = if small && !r.paused { " · next ${until_due(s.now, r.due)}" } else { "" }
             para(mut v, "when", "${rule_words(r.rule)}$next · ${routine_runner_words(s, r)}$place", muted(mut v))
             routine_news(s, p, k, r, mut v)
+            row_button(mut v, "notifications", if r.notify_all { "Notify every result" } else { "Notify changes only" }, "Change notification policy for $who", .RoutineNotify(r.id, !r.notify_all))
         }
         if r.paused { chip(mut v, "paused", "Paused") }
         else if !small && !r.next.is_empty() {
@@ -336,7 +337,7 @@ priv fn routine_news(s: State, p: Project, k: u64, r: Routine, mut v: ui.View<Ms
         icon(mut v, "icon", symbol, 10.0, color)
         para(mut v, "text", text, meta(mut v))
     }
-    if !r.idle.is_empty() { para(mut v, "idle", "Skipped ${r.idle}, because nothing was new", meta(mut v)) }
+    if !r.idle.is_empty() { para(mut v, "idle", "Last checked ${r.idle}; nothing new, agent not run", meta(mut v)) }
 }
 
 /// The form for a new routine or for one that is changed, over the Routines page.

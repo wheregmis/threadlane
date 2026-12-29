@@ -132,6 +132,13 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !valid_model(model) { return problem("$model is not a model name.") }
     let n = args.len()
     let usage = usage_of("routine")
+    if n == 4 && args[1] == "notify" {
+        let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
+        if !one_of(["changes", "all"], args[3]) { return problem("Choose changes or all.") }
+        if !routine_notify(mut db, id, args[3] == "all")? { return problem("No such routine.") }
+        say("Done.")
+        return 0u8
+    }
     if (n == 4 || n == 5) && args[1] == "edit" {
         let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
         let .Some(r) = find_routine(s, id) else { return problem("There is no routine ${args[2]}.") }
@@ -156,6 +163,10 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
             "pause" => pause_routine(mut db, r, true)?
             "resume" => pause_routine(mut db, r, false)?
             "remove" => drop_routine(mut db, id)?
+            "history" => {
+                for p in s.projects { if spot(p, r.task) is .Some(k) { for run in p.runs { if run.task == k && !run.live { say("Run ${run.id}  ${if run.at > 0 { day_label(run.at.to_i64()) } else { "time unavailable" }}  ${if run.routine_result.is_empty() { run.status.clone() } else { run.routine_result.clone() }}${if run.routine_quiet { " (quiet)" } else { "" }}  ${use_words(run.used)}\n${run.output}") } } } }
+                return 0u8
+            }
             _ => return problem(usage)
         }
         let _ = ensure_hub(s.home)
@@ -187,7 +198,7 @@ priv fn routines_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             count += 1
-            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${describe(p, k, s.options)}")
+            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${if r.notify_all { "Notify all" } else { "Notify changes" }}  ${describe(p, k, s.options)}")
         }
     }
     if count == 0 { say("No routines for $cwd.") }
@@ -697,6 +708,25 @@ priv fn usage_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("usage")
+    if n >= 2 && args[1] == "digest" {
+        if n == 4 && args[2] == "notify" && one_of(["on", "off"], args[3]) {
+            set_option(mut db, "weekly-digest", if args[3] == "on" { "1" } else { "" })?
+            if args[3] == "on" { let _ = ensure_hub(s.home) }
+            say("Done.")
+            return 0u8
+        }
+        let project = 0u64
+        if n == 3 && args[2] == "project" {
+            if !enter(mut s, workspace()) { return problem("This folder has no project in this space.") }
+            project = s.projects[s.project].id
+        } else if n != 2 { return problem(usage) }
+        let d = weekly_digest(mut db, digest_bounds(unix_now()), project)?
+        say("Weekly digest (${if project > 0 { project_name(s.projects[s.project]) } else { "this space" }}): ${d.dates}")
+        for row in digest_lines(d) { say("  ${row.name}  ${row.value}") }
+        say("Costs are reported estimates, not subscription bills. Retry causes are not retained after successful retries. Deleted task details are excluded; their usage and timing remain in totals.")
+        for ref in d.current.records { say("  ${ref.name}") }
+        return 0u8
+    }
     let period = if n == 1 || (n == 2 && args[1] == "7") { 0u64 } else if n == 2 && args[1] == "30" { 1 } else if n == 2 && args[1] == "all" { 2 } else { return problem(usage) }
     let _ = save_limits()
     say(use_report(s, period))
@@ -727,6 +757,15 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
     let n = args.len()
     let usage = usage_of("machines")
     if n >= 3 && args[1] != "add" && args[1] != "connect" && args[1] != "role" && args[1] != "relay" && args[2] != "any" { args[2] = worker_id(s, args[2]) }
+    if n >= 3 && args[1] == "cleanup" {
+        let apply = args.contains("--apply")
+        let status = args.contains("--status")
+        let raw = flag(mut args, "--offset")
+        let offset = if raw.is_empty() { 0u64 } else { std.json.decode<u64>(raw) ?? return problem("Use a numeric offset.") }
+        args = args.filter(|a| a != "--apply" && a != "--status")
+        if args.len() != 3 || status && (apply || offset != 0) { return problem(usage) }
+        return cleanup_command(s, args[2], apply, offset, status)
+    }
     if n == 4 && args[1] == "rename" {
         let wrong = rename_worker(mut db, s, args[2], args[3])?
         if !wrong.is_empty() { return problem(wrong) }
@@ -949,6 +988,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             return 0u8
         }
         if verb == "stop" {
+            if p.tasks[k].kind == RECOVERY_TASK { return problem("Answer the recovery decision in Inbox; it is not a running task.") }
             if !stop_run(mut db, r.id)? { return problem("T-${p.tasks[k].id} has nothing to stop.") }
             let _ = ensure_hub(s.home)
             say("Stopping. The agent's edits stay in its worktree.")
@@ -1004,7 +1044,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
             resume_run(mut db, mut s, x)?
             if asked && s.view.follow.is_empty() {
-                say("Answered. T-${p.tasks[k].id} continues.")
+                say(if p.tasks[k].kind == RECOVERY_TASK { "Decision recorded." } else { "Answered. T-${p.tasks[k].id} continues." })
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
         } else { publish_run(mut db, mut s, at.project, x)? }

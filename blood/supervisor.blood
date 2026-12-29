@@ -1,0 +1,355 @@
+namespace threadlane
+
+// Only the local hub creates these decision-only tasks. They are not an agent and cannot
+// execute, publish, grant permissions, or move a session. Existing task-card transport
+// and owner-only replies carry their exact persisted scope across restarts.
+const RECOVERY_TASK: u64 = 3
+const RECOVERY_AGENT: str = "Supervisor"
+const RECOVERY_KEEP: str = "Keep waiting / review in Tasks"
+const RECOVERY_STOP: str = "Cancel exactly the listed queued attempts"
+
+@derive(std.Json) struct RecoveryItem {
+    task: u64
+    run: u64
+    title: str
+    node: str
+    agent: str
+    role: str
+    model: str
+    tree: str
+    session: str
+    delegated: str
+    job: str
+    status: str
+    waiting: str
+    due: u64
+    tries: u64
+    live: bool
+    after: Vec<u64> = []
+    base: str = ""
+    approved: bool = false
+    prompt_hash: u64 = 0
+}
+@derive(std.Json) struct RecoveryGroup { project: u64, cause: str, items: Vec<RecoveryItem> = [] }
+
+fn recovery_item(p: Project, r: Run) -> RecoveryItem {
+    RecoveryItem { task: p.tasks[r.task].id, run: r.id, title: p.tasks[r.task].text.clone(), node: r.node.clone(), agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), tree: r.tree.clone(), session: r.session.clone(), delegated: r.delegated.clone(), job: r.job.clone(), status: r.status.clone(), waiting: r.waiting.clone(), due: r.due, tries: r.tries, live: r.live, after: p.tasks[r.task].after.clone(), base: p.tasks[r.task].base.clone(), approved: r.approved, prompt_hash: identity_hash(r.prompt) }
+}
+
+fn offline_long(w: SleepWatch, node: str) -> bool {
+    if !w.seen || w.last - w.since < STUCK * 1000000000 { return false }
+    w.workers.any(|x| x.node == node && !x.online && w.last >= x.since && w.last - x.since >= STUCK * 1000000000)
+}
+
+// Do not duplicate an existing question, a planned wait, an active dependency, a busy
+// machine, or a fresh reconnect. Existing dispatch/delivery already resolves ready work.
+// A negative result is never evidence that replaying its external effects is safe.
+fn recovery_cause(s: State, p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if r.task >= p.tasks.len() || p.tasks[r.task].kind == RECOVERY_TASK || p.gone_as > 0 || p.paused || away(p, r.task) > 0 || r.stop || r.publish || r.status == NEXT || !r.request.is_empty() || !r.plan.is_empty() { return "" }
+    if !r.live {
+        if one_of([DONE, CANCELLED, STOPPED, DECLINED], r.status) || taken_back(r) { return "" }
+        if r.at == 0 || r.at + STUCK > unix_now().to_u64() || observed_quiet(s.sleep, "", false) < STUCK { return "" }
+        // Let an active lead handle this exact failure through the existing limited
+        // recovery path. Unused retry budget is not evidence of ongoing recovery.
+        if followed(p, r.task) && fixes_left(p, r.task) > 0 && spot(p, p.tasks[r.task].goal) is .Some(k) && last_work(p, k) is .Some(j) {
+            let lead = p.runs[j]
+            if lead.live && may_follow(s, p, lead) {
+                let root = root_of(p, lead)
+                if root.auto && (root.prompt.starts_with(NEWS) || root.prompt.starts_with(REPORT)) && root.prompt.contains("\n## T-${p.tasks[r.task].id} ") { return "" }
+            }
+        }
+        let message = r.output.lower()
+        if message.contains("not logged in") || message.contains("authentication") || message.contains("login required") || message.contains("sign in") { return "Provider login needed: ${r.agent} on ${r.node}" }
+        if message.contains("quota") || message.contains("usage limit") || message.contains("rate limit") || message.contains("insufficient credit") { return "Provider quota: ${r.agent} on ${r.node}" }
+        if r.status == NO_START { return "Provider could not launch: ${r.agent} on ${r.node}" }
+        if r.status == "Worker stopped" || r.status == "Disconnected" { return "Worker ended without confirmed results: ${r.node}" }
+        if r.status == TIMED_OUT { return "Execution timed out: ${r.node}" }
+        return "Task failed: ${r.agent} on ${r.node}"
+    }
+    if r.due > unix_now().to_u64() || r.waiting == WAKE_WAIT || r.status == APPROVED { return "" }
+    if !r.job.is_empty() {
+        if r.node != "Local" && offline_long(s.sleep, r.node) { return "Existing work waits for its original worker: ${r.node}" }
+        if !stuck_words(p, r, s.sleep).is_empty() { return "No observed progress on ${r.node}" }
+        return ""
+    }
+    if observed_quiet(s.sleep, r.node, false) < STUCK || r.since == 0 || r.since + STUCK > unix_now().to_u64() { return "" }
+    // A dependency that completed successfully is already released by choose(). A failed
+    // dependency needs attention; one still making progress does not.
+    for id in p.tasks[r.task].after {
+        let .Some(k) = spot(p, id) else { continue }
+        if finished(p, k) { continue }
+        if last_work(p, k) is .Some(j) && !p.runs[j].live { return "Dependency T-$id did not complete" }
+    }
+    if !unmet(p, r.task).is_empty() || r.waiting.starts_with("Waits for ") || r.waiting.is_empty() || r.waiting.contains(" is busy") || r.waiting.starts_with("Resource pressure: ") || r.waiting.starts_with("Benchmark ") || r.waiting.contains(" already has ") || r.waiting.contains(" is paused") || r.waiting.contains(" is updating") || r.waiting == "This computer is paused" { return "" }
+    if r.waiting.contains("not available on") { return "Agent unavailable: ${r.waiting}" }
+    if r.waiting.contains("not set up on") { return "Project checkout unavailable: ${r.node}" }
+    if r.waiting.contains("quota") || r.waiting.contains("usage limit") { return "Provider quota: ${r.agent} on ${r.node}" }
+    r.waiting.clone()
+}
+
+fn recovery_groups(s: State) -> Vec<RecoveryGroup> needs { std.sys.Fs, std.sys.Clock } {
+    let groups: Vec<RecoveryGroup> = []
+    for p in s.projects {
+        let latest: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
+        for j in 0..p.runs.len() { if p.runs[j].task < p.tasks.len() && !taken_back(p.runs[j]) { latest[p.runs[j].task] = j } }
+        for k in 0..p.tasks.len() {
+            if latest[k] == p.runs.len() { continue }
+            let r = p.runs[latest[k]]
+            let cause = recovery_cause(s, p, r)
+            if cause.is_empty() { continue }
+            let item = recovery_item(p, r)
+            let found = for g in mut groups {
+                if g.project == p.id && g.cause == cause { g.items.push(item.clone()); break true }
+            } else { false }
+            if !found { groups.push(RecoveryGroup { project: p.id, cause, items: [item] }) }
+        }
+    }
+    move groups
+}
+
+fn recoverable_cancel(g: RecoveryGroup) -> bool {
+    !g.items.is_empty() && g.items.all(|x| x.live && x.job.is_empty() && x.status == QUEUED)
+}
+
+fn recovery_plan(g: RecoveryGroup) -> Plan {
+    let rows: Vec<str> = ["The supervisor found ${g.items.len()} affected task(s): ${g.cause}.", "No task has been moved or restarted. Existing worktrees, sessions and approval rules stay intact."]
+    for x in g.items {
+        rows.push("T-${x.task}: ${headline(x.title, 120)} — ${x.status}${if x.node.is_empty() { "" } else { " on ${x.node}" }}${if x.tree.is_empty() { "" } else { ", worktree ${x.tree}" }}")
+    }
+    let options: Vec<str> = [RECOVERY_KEEP.clone()]
+    if recoverable_cancel(g) { options.push(RECOVERY_STOP.clone()) }
+    Plan { owner: true, ask: std.text.join(rows, "\n"), options, pick: 1, why: "Allows recovery on the original worker when possible, without replaying uncertain work." }
+}
+
+// Check the exact persisted state, not the old UI snapshot. Any changed task, newer
+// attempt, approval, stop, route, provider or worktree invalidates the old scope.
+fn recovery_matches(mut db: bsqlite.Database, g: RecoveryGroup) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if g.items.is_empty() || read_sql(mut db, "SELECT 1 FROM projects WHERE id = ? AND gone = 0 AND paused = 0", [num(g.project)])?.is_empty() { return false }
+    for x in g.items {
+        let rows = read_sql(mut db, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE t.id = ? AND t.project = ? AND t.gone = 0 AND t.title = ? AND t.after = ? AND t.base = ? AND r.approved = ? AND r.id = ? AND r.id = (SELECT MAX(id) FROM runs WHERE task = t.id AND publish = 0) AND r.node = ? AND r.agent = ? AND r.role = ? AND r.model = ? AND r.tree = ? AND r.session = ? AND r.delegated = ? AND r.job = ? AND r.status = ? AND r.waiting = ? AND r.due = ? AND r.tries = ? AND r.live = ? AND r.stop = 0 AND r.request = '' AND r.plan = '' AND r.publish = 0",
+            [num(x.task), num(g.project), txt(x.title), txt(std.json.encode(x.after)), txt(x.base), num(if x.approved { 1 } else { 0 }), num(x.run), txt(x.node), txt(x.agent), txt(x.role), txt(x.model), txt(x.tree), txt(x.session), txt(x.delegated), txt(x.job), txt(x.status), txt(x.waiting), num(x.due), num(x.tries), num(if x.live { 1 } else { 0 })])?
+        if rows.is_empty() || identity_hash(text_at(rows, 0, 0)) != x.prompt_hash { return false }
+    }
+    true
+}
+
+fn close_recovery(mut db: bsqlite.Database, run: u64, answer: str, automatic: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = run_sql(mut db, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto) SELECT id, request, question, ?, 1, ?, ? FROM runs WHERE id = ? AND live = 1 AND request = '$ASK_REQUEST'", [txt(answer), num(unix_now().to_u64()), num(if automatic { 1 } else { 0 }), num(run)])?
+    let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = '', question = '', plan = '', live = 0, output = trim(output || ?) WHERE id = ? AND live = 1 AND request = '$ASK_REQUEST'", [txt(if automatic { CANCELLED } else { DONE }), txt("\n\n$answer"), num(run)])?
+}
+
+// Acknowledgement does not restart tasks. Cancelling only unstarted attempts is an
+// explicit owner choice against the entire exact group. Transaction prevents any
+// partial cancellation or duplicate answer if another client or the hub races it.
+fn reply_recovery(mut db: bsqlite.Database, task: u64, r: Run, text: str, direct: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !direct || !one_of([RECOVERY_KEEP, RECOVERY_STOP], text.trim()) { return false }
+    db.transaction_immediate { mut tx =>
+        let rows = read_sql(mut tx, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE r.id = ? AND r.task = ? AND t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.live = 1 AND r.request = '$ASK_REQUEST' AND r.stop = 0", [num(r.id), num(task)])?
+        if rows.is_empty() || text_at(rows, 0, 0) != r.prompt { return false }
+        let g = std.json.decode<RecoveryGroup>(r.prompt) ?? return false
+        if !recovery_matches(mut tx, g)? {
+            close_recovery(mut tx, r.id, "Withdrawn: affected tasks changed; review the current queue.", true)?
+            return false
+        }
+        if text.trim() == RECOVERY_STOP {
+            if !recoverable_cancel(g) { return false }
+            for x in g.items { let _ = cancel(mut tx, x.run)? }
+        }
+        close_recovery(mut tx, r.id, text.trim(), false)?
+        true
+    }?
+}
+
+// One persistent decision per project/cause/exact set. A changed group withdraws
+// the obsolete card and gets a new id, so an old click cannot answer a new scope.
+// A previously answered unchanged group is never re-asked after a restart.
+fn supervise_stalls(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let groups = recovery_groups(s)
+    db.transaction_immediate { mut tx =>
+        let old = read_sql(mut tx, "SELECT r.id, r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.live = 1", [])?
+        let active: Vec<str> = []
+        for g in groups { active.push(std.json.encode(g)) }
+        for i in 0..old.len() {
+            let raw = text_at(old, i, 1)
+            if active.contains(raw) { continue }
+            let g = std.json.decode<RecoveryGroup>(raw) ?? RecoveryGroup { project: 0, cause: "" }
+            // A restart/suspend resets observation, not the already-persisted decision.
+            // Withdraw only a proven changed scope until we have enough observations again.
+            if observed_quiet(s.sleep, "", false) >= STUCK || !recovery_matches(mut tx, g)? {
+                close_recovery(mut tx, num_at(old, i, 0), "Withdrawn: the affected tasks advanced or the blocker changed.", true)?
+            }
+        }
+        for n in 0..groups.len() {
+            let g = groups[n]
+            let raw = active[n]
+            let existing = read_sql(mut tx, "SELECT 1 FROM runs r JOIN tasks t ON t.id = r.task WHERE t.chat = $RECOVERY_TASK AND r.agent = '$RECOVERY_AGENT' AND r.prompt = ? AND (r.live = 1 OR EXISTS(SELECT 1 FROM decisions d WHERE d.run = r.id AND d.auto = 0)) LIMIT 1", [txt(raw)])?
+            if !existing.is_empty() || !recovery_matches(mut tx, g)? { continue }
+            // Use one internal task per cause, retaining immutable run/card history.
+            let title = "Recovery: ${g.cause}"
+            let task = num_at(read_sql(mut tx, "SELECT id FROM tasks WHERE project = ? AND chat = $RECOVERY_TASK AND title = ? AND gone = 0", [num(g.project), txt(title)])?, 0, 0)
+            if task == 0 { task = add_task(mut tx, g.project, title, RECOVERY_TASK, [])? }
+            let run = enqueue(mut tx, task, Run { task: 0, agent: RECOVERY_AGENT.clone(), status: "", prompt: raw.clone(), auto: true })?
+            if run == 0 { continue }
+            let plan = recovery_plan(g)
+            let question = ask_text(plan)
+            let _ = run_sql(mut tx, "UPDATE runs SET status = '$WAITING', request = '$ASK_REQUEST', question = ?, output = ?, plan = ? WHERE id = ? AND live = 1", [txt(question), txt(question), txt(std.json.encode(plan)), num(run)])?
+        }
+    }?
+}
+
+test "supervisor groups exact queued attempts, persists one card, and rejects stale and repeated decisions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        std.sys.Clock.sleep(std.time.seconds(100))
+        tell_time(mut db)
+        add_project(mut db, "/code")?
+        let a = add_task(mut db, 1, "First task", TASK, [])?
+        let b = add_task(mut db, 1, "Second task", TASK, [])?
+        let run = Run { task: 0, agent: "Codex", node: "mac", status: "", tree: "*", waiting: "Codex is not available on mac" }
+        let first = enqueue(mut db, a, run)?
+        let second = enqueue(mut db, b, run)?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        for _ in 0..46u64 {
+            std.sys.Clock.sleep(std.time.seconds(60))
+            sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        }
+        tell_time(mut db)
+        supervise_stalls(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        supervise_stalls(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 3
+        let card = s.projects[0].runs[2].clone()
+        let internal = s.projects[0].tasks[card.task].id
+        assert owner_asks(card) && card.question.contains("T-$a") && card.question.contains("T-$b")
+        assert choices(card) == [RECOVERY_KEEP.clone(), RECOVERY_STOP.clone()]
+        let scope = std.json.decode<RecoveryGroup>(card.prompt)?
+        assert recovery_matches(mut db, scope)?
+        set_after(mut db, a, [b])?
+        assert !recovery_matches(mut db, scope)?
+        set_after(mut db, a, [])?
+        let _ = run_sql(mut db, "UPDATE runs SET approved = 1 WHERE id = ?", [num(first)])?
+        assert !recovery_matches(mut db, scope)?
+        let _ = run_sql(mut db, "UPDATE runs SET approved = 0 WHERE id = ?", [num(first)])?
+        assert recovery_matches(mut db, scope)?
+        // Fresh hub observation does not erase an unchanged open decision.
+        let restarted = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut restarted)?
+        sleep_beat(mut restarted.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        supervise_stalls(mut db, restarted)?
+        let _ = sync(mut db, mut restarted)?
+        assert restarted.projects[0].runs.len() == 3 && restarted.projects[0].runs[2].live
+        assert !reply_to(mut db, internal, card, RECOVERY_STOP, [], false)?
+        assert enqueue(mut db, internal, run)? == 0
+        // Different checkout invalidates the exact snapshot and gives no cancellation.
+        let _ = run_sql(mut db, "UPDATE runs SET tree = 'T-1-other' WHERE id = ?", [num(first)])?
+        assert !reply_to(mut db, internal, card, RECOVERY_STOP)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs[0].live && s.projects[0].runs[1].live && !s.projects[0].runs[2].live
+        supervise_stalls(mut db, s)?
+        let _ = sync(mut db, mut s)?
+        let new = s.projects[0].runs[3].clone()
+        assert new.id != card.id && new.question.contains("T-1-other")
+        assert !reply_to(mut db, internal, card, RECOVERY_STOP)?
+        assert reply_to(mut db, internal, new, RECOVERY_STOP)?
+        assert !reply_to(mut db, internal, new, RECOVERY_STOP)?
+        let _ = sync(mut db, mut s)?
+        assert !s.projects[0].runs[0].live && !s.projects[0].runs[1].live
+        assert s.projects[0].runs[0].tree == "T-1-other"
+        assert num_at(read_sql(mut db, "SELECT COUNT(*) FROM decisions WHERE auto = 0 AND run = ?", [num(new.id)])?, 0, 0) == 1
+        assert num_at(read_sql(mut db, "SELECT COUNT(*) FROM runs WHERE task IN (?, ?)", [num(a), num(b)])?, 0, 0) == 2
+        assert second > first
+    }
+}
+
+test "supervisor waits for the exact offline session, skips human and timer waits, and withdraws on reconnect" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let s = State { projects: [] }
+        std.sys.Clock.sleep(std.time.seconds(100))
+        sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        link_beat(mut s.sleep, "remote", false)
+        let p = Project { id: 1, tasks: [Task { id: 9, text: "Original work" }] }
+        let r = Run { id: 9, task: 0, agent: "Codex", status: RUNNING, node: "remote", tree: "T-9-copy", session: "same-session", job: "/remote/job", since: 1, live: true }
+        for _ in 0..46u64 {
+            std.sys.Clock.sleep(std.time.seconds(60))
+            sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        }
+        let cause = recovery_cause(s, p, r)
+        assert cause.contains("original worker")
+        let g = RecoveryGroup { project: 1, cause, items: [recovery_item(p, r)] }
+        assert recovery_plan(g).options == [RECOVERY_KEEP.clone()]
+        assert g.items[0].tree == "T-9-copy" && g.items[0].session == "same-session"
+        link_beat(mut s.sleep, "remote", true)
+        assert recovery_cause(s, p, r).is_empty()
+        r.request = ASK_REQUEST
+        assert recovery_cause(s, p, r).is_empty()
+        r.request = ""
+        r.due = unix_now().to_u64() + 1000
+        assert recovery_cause(s, p, r).is_empty()
+    }
+}
+
+test "supervisor separates expired login, quota, genuine failure and failed dependency without replaying them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let s = State { projects: [] }
+        std.sys.Clock.sleep(std.time.seconds(100))
+        sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        let parent = Task { id: 1, text: "Prepare" }
+        let child = Task { id: 2, text: "Use output", after: [1] }
+        let failed = Run { id: 1, task: 0, agent: "Codex", status: "Failed (exit 1)", output: "Authentication expired; login required", node: "mac", at: 100 }
+        let queued = Run { id: 2, task: 1, agent: "Codex", status: QUEUED, waiting: "Waits for T-1", live: true, since: 100 }
+        let p = Project { id: 1, tasks: [parent, child], runs: [failed.clone(), queued.clone()] }
+        for _ in 0..46u64 {
+            std.sys.Clock.sleep(std.time.seconds(60))
+            sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        }
+        assert recovery_cause(s, p, failed).starts_with("Provider login needed")
+        assert recovery_cause(s, p, queued) == "Dependency T-1 did not complete"
+        failed.output = "Usage limit exhausted"
+        assert recovery_cause(s, p, failed).starts_with("Provider quota")
+        failed.output = "Unexpected exit"
+        assert recovery_cause(s, p, failed).starts_with("Task failed")
+        p.runs[0].status = DONE
+        assert recovery_cause(s, p, queued).is_empty()
+        queued.waiting = "Resource pressure: local worker"
+        assert recovery_cause(s, p, queued).is_empty()
+        queued.waiting = "Benchmark measurement reserved"
+        assert recovery_cause(s, p, queued).is_empty()
+        // An already answered/approved card belongs to ordinary durable delivery, not
+        // a second recovery card, even when the old task is past the time threshold.
+        queued.request = PLAN_REQUEST
+        assert recovery_cause(s, p, queued).is_empty()
+    }
+}
+
+test "supervisor escalates a delegated terminal failure after its lead stops handling it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let s = State { projects: [], team: [Member { name: LEAD, agent: "Codex", mode: 3 }] }
+        std.sys.Clock.sleep(std.time.seconds(100))
+        sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        let talk = Task { id: 1, text: "Plan", kind: CHAT }
+        let child = Task { id: 2, text: "Implement", kind: TASK, goal: 1 }
+        let lead = Run { id: 2, task: 0, agent: "Codex", role: LEAD, node: "Local", session: "lead", status: RUNNING, live: true, auto: true, prompt: "$NEWS something failed.\n\n## T-2 Implement" }
+        let failure = Run { id: 1, task: 1, agent: "Codex", node: "Local", status: "Failed (exit 1)", output: "Unexpected failure", delegated: "work", at: 100, told: true }
+        let p = Project { id: 1, mode: 3, tasks: [talk, child], runs: [failure.clone(), lead.clone()] }
+        for _ in 0..46u64 {
+            std.sys.Clock.sleep(std.time.seconds(60))
+            sleep_beat(mut s.sleep, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+        }
+        assert followed(p, 1) && fixes_left(p, 1) == FIX_LIMIT && may_follow(s, p, lead)
+        assert recovery_cause(s, p, failure).is_empty()
+        // The lead reported but took no action: its unspent budget must not park the failure forever.
+        p.runs[1].live = false
+        p.runs[1].status = DONE
+        assert recovery_cause(s, p, failure).starts_with("Task failed")
+        // An unrelated active lead turn is not recovery of this task either.
+        p.runs[1].live = true
+        p.runs[1].status = RUNNING
+        p.runs[1].prompt = "$NEWS different task.\n\n## T-3 Other"
+        assert recovery_cause(s, p, failure).starts_with("Task failed")
+    }
+}

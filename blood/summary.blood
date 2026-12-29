@@ -113,7 +113,7 @@ fn summary(s: State, k: u64, mut v: ui.View<Msg>) {
                     let x = list[n]
                     v.row("step$n", ui.Box { align: .Start, gap: 9.0 }) { mut v =>
                         // An agent that ended leaves its last step as it was.
-                        if x.state == TODO_UNDERWAY && p.runs[j].status == RUNNING { v.row("spin", ui.Box { w: .Fixed(17.0) }) { mut v => ui.kit.spinner(mut v, "spin", 13.0, rgb(v, BLUE)) } }
+                        if x.state == TODO_UNDERWAY && p.runs[j].status == RUNNING { v.row("spin", ui.Box { w: .Fixed(17.0) }) { mut v => spinner(mut v, "spin", 13.0, rgb(v, BLUE)) } }
                         else { icon(mut v, "icon", if x.state == TODO_DONE { "checkmark.circle.fill" } else { "circle" }, 13.0, if x.state == TODO_DONE { GREEN } else { FAINT }) }
                         para(mut v, "text", x.text, if x.state == TODO_DONE { muted(mut v) } else { ink })
                     }

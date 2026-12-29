@@ -122,10 +122,12 @@ fn start_hub(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process }
 priv fn at_ease(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) == 0
+    if num_at(db.query("SELECT COUNT(*) FROM runs WHERE live = 1")?, 0, 0) != 0 { return false }
+    for q in merge_records(mut db)? { if merge_active(q) { return false } }
+    true
 }
 
-const BUSY_SPACE: str = "Agents still run or wait there. Answer or stop them first."
+const BUSY_SPACE: str = "Agents still run or wait there, or a merge is queued. Answer, stop or cancel them first."
 
 priv fn tar(args: Vec<str>) -> Reply needs { std.sys.Process } {
     // Only this account can read what it writes.
@@ -191,7 +193,7 @@ fn import_space(root: str, file: str, name: str) -> str needs { std.sys.Fs, std.
 priv fn settle_import(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_store(home)?
     defer bsqlite.Database.close(move db)
-    for sql in ["DELETE FROM machines", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
+    for sql in ["DELETE FROM machines", "DELETE FROM merge_queue", "UPDATE routines SET paused = 1", "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', job = '' WHERE live = 1"] { let _ = db.exec(sql)? }
     ""
 }
 
@@ -231,6 +233,7 @@ fn space_command(root: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, 
         done = "Added $name. Its routines are paused, and its projects need their folders at the same place on this computer."
     } else {
         let name = find_space(root, args[2]) ?? return problem("There is no space ${args[2]}.")
+        if one_of(["backup", "snapshots", "recover"], args[1]) { return recovery_command(root, name, args) }
         if args[1] == "export" && n == 4 {
             let file = if args[3].starts_with("/") { args[3].clone() } else { std.path.join(cwd, args[3]) }
             wrong = export_space(root, name, file)

@@ -137,7 +137,7 @@ priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, st
     press(mut v, key, "${project_name(p)}, $name, $status${if fresh { ", new" } else { "" }}", 0u8, ui.Box { align: .Center, gap: 11.0 }, st, move msg) { mut v =>
         // The section says the rest of what its colour means.
         let (symbol, color) = tone(status)
-        if status == RUNNING { v.row("spin", ui.Box { w: .Fixed(17.0) }) { mut v => ui.kit.spinner(mut v, "spin", 13.0, rgb(v, BLUE)) } } else { icon(mut v, "icon", if status == DONE { "checkmark.circle.fill" } else { symbol }, 13.0, color) }
+        if status == RUNNING { v.row("spin", ui.Box { w: .Fixed(17.0) }) { mut v => spinner(mut v, "spin", 13.0, rgb(v, BLUE)) } } else { icon(mut v, "icon", if status == DONE { "checkmark.circle.fill" } else { symbol }, 13.0, color) }
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             let quiet = meta(mut v)

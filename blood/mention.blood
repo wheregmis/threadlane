@@ -41,7 +41,7 @@ fn named(s: State) -> Vec<Named> {
     }
     for m in 0..p.tasks.len() {
         let k = p.tasks.len() - 1 - m
-        if away(p, k) > 0 || p.tasks[k].kind == CHAT || tasks.len() == MENTION_ROWS { continue }
+        if away(p, k) > 0 || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK || tasks.len() == MENTION_ROWS { continue }
         let own = s.view.mention.box == REPLY_BOX && s.task == .Some(k)
         if !own && "${tag(p, k)} ${headline(p.tasks[k].text, 200)}".lower().contains(word) { tasks.push(Named { value: tag(p, k), label: headline(p.tasks[k].text, 40), detail: "${tag(p, k)} · ${state(p, k)}" }) }
     }
