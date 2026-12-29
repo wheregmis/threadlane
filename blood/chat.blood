@@ -86,6 +86,14 @@ fn talk_with(s: State) -> Option<u64> {
 
 priv fn in_talk(p: Project, r: Run) -> bool { r.task < p.tasks.len() && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 && !taken_back(r) }
 
+// Sync keeps job indices stable even when an older ID arrives late.
+fn chat_rows(p: Project) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { rows.push(i) } }
+    rows.sort_by(|a, b| p.runs[a].id.cmp(p.runs[b].id))
+    rows
+}
+
 /// Changes whenever the conversation gets longer, so that its end can stay in view.
 fn talk_mark(s: State) -> str {
     let p = s.projects[s.project]
@@ -93,13 +101,13 @@ fn talk_mark(s: State) -> str {
     let size = 0u64
     let last = ""
     for r in p.runs { if in_talk(p, r) { count += 1; size += r.output.len() + r.waiting.len(); last = "${r.status} ${r.request}" } }
-    "${s.project} $count $size $last"
+    "${s.project} ${p.chat_rev} $count $size $last"
 }
 
 fn chat_column() -> ui.Id { ui.key("window").child("middle").child("project").child("page").child("column") }
 
 /// Show the newest message, once the next frame has a place for it.
-fn show_latest(mut s: State) { s.view.back = false; s.view.jump = true }
+fn show_latest(mut s: State) { s.view.back = false; s.view.new_reply = false; s.view.jump = true }
 
 /// Moves the thread there. A command cannot scroll, so the window's loop calls this between frames. A scroll that is
 /// sent past its end comes to rest at the end.
@@ -132,13 +140,13 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
                         let quiet = muted(mut v)
                         for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
-                        for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { exchange(s, i, mut v) } }
+                        for i in chat_rows(p) { exchange(s, i, mut v) }
                         v.spacer("end", .Fixed(1.0), .Fixed(2.0))
                     }
                 }
                 // Only the first turn of the wheel is taken, to stop following new words. The page scrolls by itself then.
                 if !s.view.back { v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _ } => if dy < 0.0 { .Send(.ReadBack) } else { .Pass }, _ => .Pass } } }
-                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
+                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => button(mut v, "latest", "chevron.down", if s.view.new_reply { "New activity · Latest message" } else { "Latest message" }, .Secondary, .Latest) } }
             }
             if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             message_box(s, mut v)
