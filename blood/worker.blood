@@ -226,6 +226,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
     defer { if move slot is .Some(held) { held.release() } }
+    if node == "Local" && slot is .None { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." })) { 0u8 } else { 2u8 } }
     let note = ""
     let root = ""
     let place = cwd.clone()
@@ -306,6 +307,7 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
         let now = std.sys.Clock.wall().ns
         if now - last >= 5000000000 {
             if !save_projects(stamp, std.json.encode(installed)) { return 2u8 }
+            save_capacity(pool, node, read_resources(cwd), unix_now())
             last = now
         }
         let entries = std.sys.Fs.list(pool) ?? return 2u8
@@ -334,11 +336,24 @@ fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.En
     std.sys.Fs.make_dir_all(turns) ?? {}
     let _ = save_projects("$dir/holding", "")
     while !(std.sys.Fs.exists("$dir/stop") ?? false) {
-        for i in 0..told_slots(pool) {
-            let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-            if move free is .Some(held) {
-                std.sys.Fs.remove("$dir/holding") ?? {}
-                return .Some(move held)
+        let admission = std.sys.Fs.try_lock_path("$turns/admission") ?? return .None
+        if move admission is .Some(gate) {
+            defer gate.release()
+            let limit = fresh_capacity(pool, "Local", unix_now()).slots
+            let max = told_slots(pool)
+            let occupied = 0u64
+            for i in 0..MAX_WORKER_SLOTS {
+                let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+                if move free is .Some(held) { held.release() } else { occupied += 1 }
+            }
+            if occupied < limit && occupied < max {
+                for i in 0..MAX_WORKER_SLOTS {
+                    let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+                    if move free is .Some(held) {
+                        std.sys.Fs.remove("$dir/holding") ?? {}
+                        return .Some(move held)
+                    }
+                }
             }
         }
         std.sys.Clock.sleep(std.time.millis(500))

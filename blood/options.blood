@@ -29,7 +29,7 @@ fn load_options(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.
 /// How many agents run at once on a machine.
 fn slots_of(s: State, node: str) -> u64 {
     let n = std.json.decode<u64>(option_of(s, "slots:$node")) ?? 0
-    if n > 0 { n } else if node == "Local" { LOCAL_SLOTS } else { 1 }
+    if n > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else if n > 0 { n } else if node == "Local" { LOCAL_SLOTS } else { 1 }
 }
 
 /// A worker that polls a shared folder takes one job after the other.
@@ -95,14 +95,14 @@ fn temper(mut reply: Reply) {
 }
 
 /// Tell the workers on this computer how many may run. Those that wait for a turn read it again and again.
-fn tell_slots(s: State) needs { std.sys.Fs } {
-    let words = if is_paused(s, "Local") { "0" } else { "${slots_of(s, "Local")}" }
+fn tell_slots(s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let words = if is_paused(s, "Local") { "0" } else { "${effective_slots(s, "Local").slots}" }
     if (std.sys.Fs.read_text("${s.home}/jobs/slots") ?? "") == words { return }
     std.sys.Fs.make_dir_all("${s.home}/jobs") ?? {}
     let _ = save_projects("${s.home}/jobs/slots", words)
 }
 
-fn told_slots(pool: str) -> u64 needs { std.sys.Fs } { std.json.decode<u64>(std.sys.Fs.read_text("$pool/slots") ?? "") ?? LOCAL_SLOTS }
+fn told_slots(pool: str) -> u64 needs { std.sys.Fs } { std.json.decode<u64>(std.sys.Fs.read_text("$pool/slots") ?? "") ?? 1 }
 
 /// Runs a machine has taken on, or a team member when `role` is set. A question that waits counts too.
 fn taken(s: State, node: str, role: str) -> u64 {
@@ -149,10 +149,11 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     if can_share(s, node) {
         v.row("slots", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
             let quiet = muted(mut v)
-            v.text_box("about", "Agents at once", .Fill, .Hug, quiet)
+            v.text_box("about", "Maximum agents at once", .Fill, .Hug, quiet)
             for n in SLOT_CHOICES { pill(mut v, "$n", slots_of(s, node) == n, .Option("slots:$node", "$n")) }
         }
     }
+    for i in 0..s.nodes.len() { if s.nodes[i] == node && i < s.capacities.len() { para(mut v, "capacity", s.capacities[i], meta(mut v)) } }
     let p = s.projects[s.project]
     if s.ssh.contains(node) {
         v.col("projects", ui.Box { gap: 6.0 }) { mut v =>
@@ -218,7 +219,7 @@ test "choices decide where and how much runs" {
         assert sync(mut db, mut s)?
         assert !sync(mut db, mut s)?
         tell_slots(s)
-        assert slots_of(s, "Local") == 4 && told_slots("/board/jobs") == 4 && hours_of(s) == 8
+        assert slots_of(s, "Local") == 4 && told_slots("/board/jobs") == 1 && hours_of(s) == 8
         pause_machine(mut db, "Local", true)?
         let _ = sync(mut db, mut s)?
         tell_slots(s)
