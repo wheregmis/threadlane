@@ -15,7 +15,7 @@ fn physical_slots() -> str needs { std.sys.Env } {
 // No process ID is trusted. A live OS-owned lock is the evidence of a lease; stale
 // text left by a crash cannot keep a worker held or be used to signal another process.
 fn measurement_waiting(turns: str) -> bool needs { std.sys.Fs } {
-    if turns.is_empty() || !(std.sys.Fs.exists("$turns/measurement.lock") ?? false) { return false }
+    if turns.is_empty() || !(std.sys.Fs.exists(turns) ?? false) { return false }
     let lock = std.sys.Fs.try_lock_path("$turns/measurement.lock") ?? return true
     if move lock is .Some(free) { free.release(); return false }
     true
@@ -80,7 +80,7 @@ fn benchmark_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     if result.status == DONE { 0u8 } else { 1u8 }
 }
 
-test "benchmark lease drains competing slot claims and stale text cannot retain admission" {
+test "benchmark lease drains held slots and stale text cannot retain admission" {
     provide { std.sys.Host } {
         let home = std.test.TempDir.new_in("/tmp", "threadlane-benchmark-") ?? { assert false; return }
         let root = home.path()
