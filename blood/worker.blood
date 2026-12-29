@@ -232,15 +232,12 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
     defer { if move slot is .Some(held) { held.release() } }
     // Selection is worker-local. Re-check after waiting for a slot; another run may have reported a limit or the owner disabled a profile.
-    let selected = account_choice(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
+    let selected = verified_account(base_dir(), real_path(home), t.agent, t.session, unix_now().to_u64())
     if !selected.reason.is_empty() {
         let status = if selected.wait > 0 { ACCOUNT_WAIT } else { ACCOUNT_BLOCKED }
         return if save_projects("$dir/result", std.json.encode(Reply { status, output: selected.reason.clone(), wait: selected.wait })) { 0u8 } else { 2u8 }
     }
     // Explicit per-child environment: never mutate the shared worker's process environment.
-    if !selected.name.is_empty() && (selected.identity.is_empty() || account_auth(t.agent, selected.folder) != selected.identity) {
-        return if save_projects("$dir/result", std.json.encode(Reply { status: ACCOUNT_BLOCKED, output: "The selected account's verified login identity changed or could not be checked. Verify the original profile on this worker before continuing. No agent was launched." })) { 0u8 } else { 2u8 }
-    }
     let note = ""
     let root = ""
     let place = cwd.clone()

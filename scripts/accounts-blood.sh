@@ -53,6 +53,12 @@ assert sys.argv[3] in data["output"],data
 PY
 }
 job a '' new; expect Done 'used codex-alpha'
+# A profile that changes unexpectedly before a new run is no longer eligible.
+printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-other","login_owner_id":"user-other"}}' >"${alpha[0]}/auth.json"
+job preflight '' new; expect Done 'used codex-beta'
+tl clis accounts codex | grep -F 'sign-in not verified'
+printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-alpha","login_owner_id":"user-alpha"}}' >"${alpha[0]}/auth.json"
+tl clis accounts codex check alpha | grep -F available
 job quota 'codex-alpha-session' quota-fixture; expect 'Account waiting' 'original account'
 job b '' new; expect Done 'used codex-beta'
 job cooldown codex-alpha-session new; expect 'Account waiting' 'cooling down'
@@ -62,7 +68,7 @@ tl clis accounts codex enable alpha
 printf '%s\n' '{"auth_mode":"chatgpt","tokens":{"account_id":"fixture-other","login_owner_id":"user-other"}}' >"${alpha[0]}/auth.json"
 tl clis accounts codex check alpha
 job changed codex-alpha-session new; expect 'Account unavailable' 'original account profile changed'
-test "$(wc -l <"$home/invocations" | tr -d ' ')" = 3
+test "$(wc -l <"$home/invocations" | tr -d ' ')" = 4
 test "$(grep -c '^codex-alpha$' "$home/invocations")" = 2
-test "$(grep -c '^codex-beta$' "$home/invocations")" = 1
+test "$(grep -c '^codex-beta$' "$home/invocations")" = 2
 echo 'Named accounts: priority, isolated auth, persistent quota and exact session identity passed.'

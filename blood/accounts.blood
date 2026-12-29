@@ -120,6 +120,34 @@ fn account_choice(home: str, user: str, a: u64, session: str, now: u64) -> Accou
     move pick
 }
 
+fn invalidate_account(home: str, a: u64, pick: AccountPick) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let lock = std.sys.Fs.lock_path_within("${account_root(home)}/lock", std.time.seconds(30)) ?? return false
+    defer lock.release()
+    let .Some(all) = stored_accounts(home) else { return false }
+    for i in 0..all.len() {
+        if all[i].agent == a && all[i].name == pick.name && all[i].folder == pick.folder && all[i].identity == pick.identity {
+            all[i].signed = false
+            return save_projects(profiles_file(home), std.json.encode(all))
+        }
+    }
+    // Owner changed the profile while verification ran; don't overwrite the new identity.
+    false
+}
+
+/// Re-check login identity after admission. Only pre-launch, fresh runs may try
+/// another explicitly configured account. A native session never changes profiles.
+fn verified_account(home: str, user: str, a: u64, session: str, now: u64) -> AccountPick needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for _ in 0..PROFILE_MAX {
+        let pick = account_choice(home, user, a, session, now)
+        if !pick.reason.is_empty() || pick.name.is_empty() { return move pick }
+        if !pick.identity.is_empty() && account_auth(a, pick.folder) == pick.identity { return move pick }
+        if !invalidate_account(home, a, pick) || !session.is_empty() {
+            return AccountPick { reason: "The selected account's verified login identity changed or could not be checked. Verify the original profile on this worker before continuing. No agent was launched." }
+        }
+    }
+    AccountPick { reason: "No verified named account is available. Check profiles on this worker." }
+}
+
 /// Save before publishing a result; a resumed session must never silently change accounts.
 fn bind_account(home: str, a: u64, session: str, pick: AccountPick) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if pick.name.is_empty() || session.is_empty() { return true }
@@ -142,7 +170,7 @@ fn account_failed(home: str, a: u64, pick: AccountPick, reply: Reply, now: u64) 
     defer lock.release()
     let .Some(all) = stored_accounts(home) else { return }
     for i in 0..all.len() {
-        if all[i].agent != a || all[i].name != pick.name || all[i].folder != pick.folder { continue }
+        if all[i].agent != a || all[i].name != pick.name || all[i].folder != pick.folder || all[i].identity != pick.identity { continue }
         if invalid { all[i].signed = false }
         if reply.limit && now + reply.wait > all[i].cool { all[i].cool = now + reply.wait }
     }
