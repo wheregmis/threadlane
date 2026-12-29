@@ -95,7 +95,7 @@ fn crew(s: State, p: Project, r: Run) -> Vec<str> needs { std.sys.Fs, std.sys.En
     let found: Vec<str> = []
     for a in 0..AGENTS.len() { if !p.off.contains(AGENTS[a]) && offers(s, r.node, a) { found.push(AGENTS[a].clone()) } }
     let names = found.clone()
-    for m in s.team { if m.name != r.role && !p.off.contains(m.name) && found.contains(m.agent) { names.push("${m.name} (${headline(m.about, 200)})") } }
+    for m in s.team { if m.name != r.role && !p.off.contains(m.name) && found.contains(m.agent) && (role_home_of(s, p.id, m.name).is_empty() || role_home_of(s, p.id, m.name) == r.node) { names.push("${m.name} (${headline(m.about, 200)})") } }
     move names
 }
 

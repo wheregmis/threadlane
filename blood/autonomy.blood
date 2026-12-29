@@ -33,6 +33,8 @@ fn auto_enabled(s: State, id: u64, feature: str) -> bool {
 fn can_delegate(s: State, p: Project, r: Run) -> bool {
     if r.stop || r.publish || agent_index(r.agent) >= AGENTS.len() || r.node.is_empty() || p.paused || p.gone_as != 0 || away(p, r.task) != 0 { return false }
     let home = home_of(s, p.id)
+    let role_node = role_home_of(s, p.id, r.role)
+    if !role_node.is_empty() && role_node != r.node { return false }
     if (r.node != "Local" || r.agent != "Codex") && !auto_enabled(s, p.id, "workers") { return false }
     if r.node != "Local" && (!s.ssh.contains(r.node) || home != r.node) { return false }
     if !home.is_empty() && home != r.node || guest_of(s, r.node) != 0 || is_paused(s, r.node) { return false }

@@ -25,9 +25,12 @@ PidFile $root/pid
 AuthorizedKeysFile $root/allowed
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-SetEnv HOME=$there
+UsePAM no
+DisableForwarding yes
+PermitTTY no
+SetEnv HOME=$there SHELL=/bin/bash
 # A sign-in starts in the home folder that the system knows.
-ForceCommand cd "\$HOME" && exec /bin/sh -c "\$SSH_ORIGINAL_COMMAND"
+ForceCommand cd "\$HOME" && export PATH="\$HOME/tools:/usr/bin:/bin:/usr/sbin:/sbin" && exec /bin/sh -c "\$SSH_ORIGINAL_COMMAND"
 EOF
 /usr/sbin/sshd -D -e -f "$root/sshd" 2>"$root/log" &
 server=$!
@@ -44,18 +47,19 @@ git init --quiet --initial-branch=main "$root/My app"
 git -C "$root/My app" -c user.name=t -c user.email=t@localhost commit --quiet --allow-empty -m start
 mkdir "$root/plain"
 
-threadlane() { (cd "$1" && shift && env -u THREADLANE_WORKSPACE HOME="$here" THREADLANE_BLOOD_HOME="$here/board" THREADLANE_SSH_CONFIG="$here/config" "$program" "$@" 2>&1) || true; }
+echo 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' > "$here/.bash_profile"
+threadlane() { (cd "$1" && shift && env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/bash HOME="$here" THREADLANE_BLOOD_HOME="$here/board" THREADLANE_SSH_CONFIG="$here/config" "$program" "$@" 2>&1) || true; }
 says() { if ! grep -qF -- "$1" <<<"$out"; then echo "Expected '$1' in: $out" >&2; exit 1; fi; echo "ok: $1"; }
-add() { out=$(threadlane "$1" machines add "$(id -un)@127.0.0.1:$port" box "${@:2}"); }
+connect() { out=$(threadlane "$root/plain" machines connect "$(id -un)@127.0.0.1:$port" box "$@"); }
+add() { out=$(threadlane "$1" machines add box "${@:2}"); }
 
-threadlane "$root/My app" add "Try it" >/dev/null
-# A computer that SSH has not met waits for a yes, and another key than the one shown does not count.
-add "$root/My app"; says "has not connected to box before"
+# Enroll without any projects. An unknown key requires exactly the same explicit trust.
+connect; says "has not connected to box before"
 key=$(grep -o 'SHA256:[^ ]*' <<<"$out" | head -1 | sed 's/\.$//')
 [[ $key == "$(ssh-keygen -lf "$root/host.pub" | cut -d' ' -f2)" ]]
 [[ ! -e $here/.ssh/known_hosts ]]
-add "$root/My app" --trust SHA256:other; says "could not be saved"
-add "$root/My app" --trust "$key"; says "ssh-copy-id box"
+connect --trust SHA256:other; says "could not be saved"
+connect --trust "$key"; says "ssh-copy-id box"
 [[ $(grep -c '^Host box$' "$here/config") == 1 ]]
 
 cp "$here/.ssh/id_ed25519.pub" "$root/allowed"
@@ -66,14 +70,49 @@ cat > "$there/tools/codex" <<'EOF'
 #!/bin/sh
 if [ "$1" = login ]; then [ -e "$HOME/signed" ]; exit; fi
 echo '{"type":"thread.started","thread_id":"s-1"}'
-printf '{"type":"item.completed","item":{"type":"agent_message","text":"I am in %s"}}\n' "$(git rev-parse --path-format=absolute --git-common-dir)"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"I am in %s"}}\n' "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || pwd -P)"
 EOF
 chmod +x "$there/tools/codex"
-echo "echo Welcome; PATH=$there/tools:\$PATH" > "$there/.bash_profile"
-add "$root/My app"; says "box is ready"; says "codex login"
+echo "echo Welcome; PATH=$there/tools:/usr/bin:/bin:/usr/sbin:/sbin" > "$there/.bash_profile"
+# Never reach a real provider CLI in this fixture, even if the runner has one installed.
+resolved=$(ssh -F "$here/config" -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -- box 'bash -lic "command -v codex"' | tail -1)
+[[ $resolved == "$there/tools/codex" ]]
+connect; says "box is ready"; says "codex login"
+python3 - "$there" "$here" <<'PY2'
+import json, pathlib, sqlite3, sys, stat
+there, here = map(pathlib.Path, sys.argv[1:]); cfg = json.loads((there/".threadlane-worker.json").read_text())
+assert cfg["node"]=="box" and cfg["workspace"]=="" and not cfg.get("projects"),cfg
+assert stat.S_IMODE((there/".threadlane-worker.json").stat().st_mode)==0o600
+with sqlite3.connect(here/"board/threadlane.db") as db:
+    assert db.execute("select count(*) from projects").fetchone()==(0,)
+    assert db.execute("select value from options where name='managed:box'").fetchone()==('1',)
+PY2
+for _ in {1..40}; do
+  out=$(threadlane "$root/plain" machines)
+  [[ $out == *"box  Codex"* ]] && break
+  sleep .5
+done
+says "box  Codex"
+# Existing SSH alias mismatch cannot overwrite the actual configured host; reusing box works.
+out=$(threadlane "$root/plain" machines connect "$(id -un)@127.0.0.1:$(($port==65535 ? $port-1 : $port+1))" box)
+says "already have another computer called box"
+[[ $(grep -c '^Host box$' "$here/config") == 1 ]]
 touch "$there/signed"
+threadlane "$root/My app" add "Try it" >/dev/null
+threadlane "$root/My app" run T-1 codex --on box >/dev/null
+for _ in {1..30}; do out=$(threadlane "$root/My app" show T-1); [[ $out == *"not set up on box"* ]] && break; sleep .5; done
+says "not set up on box"
+! grep -q "I am in" <<<"$out"
+threadlane "$root/My app" stop T-1 >/dev/null
+# Attach the project through the original alias; no new alias or account is created.
+add "$root/My app"; says "box is ready"
 [[ $(git -C "$there/threadlane/My-app" log --format=%s) == start ]]
-[[ $(stat -c %a "$there/.threadlane-worker.json") == 600 ]]
+[[ $(grep -c '^Host box$' "$here/config") == 1 ]]
+# A folder belonging to a different Git history cannot replace a project's checkout.
+git init --quiet --initial-branch=main "$there/wrong"
+git -C "$there/wrong" -c user.name=t -c user.email=t@localhost commit --quiet --allow-empty -m unrelated
+add "$root/My app" --folder "$there/wrong"; says "not the matching project"
+
 # Again finds the same folder, and a second project gets its own.
 add "$root/My app"; says "box is ready"
 git clone --quiet "$root/My app" "$root/second"
@@ -88,9 +127,19 @@ assert c["node"] == "box" and [p["dir"].rsplit("/", 1)[1] for p in c["projects"]
 EOF
 threadlane "$root/plain" add "No repository" >/dev/null
 add "$root/plain"; says "is not a Git repository"
+mkdir "$there/plain"
+add "$root/plain" --folder "$there/plain"; says "box is ready"; says "cannot edit or delegate work"
+# A team placement applies only in the selected project.
+threadlane "$root/My app" team add Engineer codex "Inspect the fixture" --mode trust >/dev/null
+out=$(threadlane "$root/My app" machines role Engineer box); says "Engineer runs on box"
+python3 - "$here" <<'PY2'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]+"/board/threadlane.db") as db:
+    assert db.execute("select name,value from options where name like 'role-machine:%'").fetchall()==[('role-machine:1:engineer','box')]
+PY2
 # Each project's work runs in its own folder there.
 threadlane "$root/second" run T-2 codex --on box >/dev/null
-threadlane "$root/My app" run T-1 codex --on box >/dev/null
+threadlane "$root/My app" run T-1 Engineer >/dev/null
 for _ in {1..60}; do
   out=$(threadlane "$root/second" show T-2; threadlane "$root/My app" show T-1)
   [[ $(grep -c 'I am in' <<<"$out") == 2 ]] && break
@@ -104,6 +153,37 @@ threadlane "$root/third" add "Elsewhere" >/dev/null
 threadlane "$root/third" run T-4 codex --on box >/dev/null
 sleep 1
 out=$(threadlane "$root/third" show T-4); says "third is not set up on box"
+# Explicit non-Git mapping runs read-only in the chosen path, not in another repo.
+threadlane "$root/plain" run T-3 codex --on box >/dev/null
+for _ in {1..60}; do out=$(threadlane "$root/plain" show T-3); [[ $out == *"I am in"* ]] && break; sleep .5; done
+says "I am in $there/plain"
+says "Not a Git checkout"
+# Detaching every project preserves the worker; no silent legacy-workspace fallback.
+for dir in "$root/My app" "$root/second" "$root/plain"; do
+   out=$(threadlane "$dir" machines detach box); says "Detached this project"
+done
+python3 - "$here" "$there" <<'PY2'
+import sqlite3, json, sys
+with sqlite3.connect(sys.argv[1]+"/board/threadlane.db") as db:
+    assert db.execute("select count(*) from options where name like 'place:box:%'").fetchone()==(0,)
+    assert db.execute("select value from options where name='managed:box'").fetchone()==('1',)
+    assert db.execute("select count(*) from machines where node='box'").fetchone()==(1,)
+assert len(json.load(open(sys.argv[2]+"/.threadlane-worker.json"))["projects"])==3
+PY2
+out=$(threadlane "$root/My app" add "Unmapped after detach"); detached=$(tail -1 <<<"$out")
+[[ $detached =~ ^T-[0-9]+$ ]]
+threadlane "$root/My app" run "$detached" Engineer >/dev/null
+for _ in {1..30}; do out=$(threadlane "$root/My app" show "$detached"); [[ $out == *"not set up on box"* ]] && break; sleep .5; done
+says "not set up on box"
+! grep -q "I am in" <<<"$out"
+threadlane "$root/My app" stop "$detached" >/dev/null
+# Reusing the same alias and project finds its original folder, without copying twice.
+add "$root/My app"; says "box is ready"
+[[ $(ls "$there/threadlane") == $'My-app\nsecond' ]]
 # Another computer's worker is not taken over.
-sed -i 's/"node":"box"/"node":"mini"/' "$there/.threadlane-worker.json"
+python3 - "$there" <<'PY2'
+from pathlib import Path
+import json,sys
+p=Path(sys.argv[1])/".threadlane-worker.json"; cfg=json.loads(p.read_text());cfg['node']='mini';p.write_text(json.dumps(cfg))
+PY2
 add "$root/second"; says "already set up under the name mini"

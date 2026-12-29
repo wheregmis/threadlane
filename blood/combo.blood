@@ -44,7 +44,8 @@ fn offered(s: State) -> Vec<str> {
         return move rows
     }
     if s.view.menu.kind == JOINS {
-        for p in s.projects { if p.gone_as == 0 && p.title.is_empty() && project_name(p).lower().contains(text) { rows.push("${p.id}") } }
+        if "no project yet".contains(text) { rows.push("0") }
+        for p in s.projects { if p.id > 0 && p.gone_as == 0 && p.title.is_empty() && project_name(p).lower().contains(text) { rows.push("${p.id}") } }
         return move rows
     }
     if s.view.menu.kind == TALK_TO || s.view.menu.kind == RUNNER {
@@ -102,7 +103,7 @@ fn pick_row(mut s: State, value: str, mut cmds: ui.Cmds<Msg>) {
         if value != s.view.routine_who { s.view.routine_model = "" }
         s.view.routine_who = value.clone()
     }
-    else if s.view.menu.kind == JOINS { s.view.join_project = std.text.parse_u64(value) ?? 0 }
+    else if s.view.menu.kind == JOINS { s.view.join_project = std.text.parse_u64(value) ?? 0; s.view.join_folder = "" }
     else if s.view.menu.kind == PLACE { s.view.routine_node = value.clone() }
     else if s.view.menu.kind == LEADER { s.view.project_lead = value.clone() }
     else if s.view.menu.kind == EFFORT { s.view.picks[s.view.agent] = with_effort(base_model(now), value) }
@@ -156,7 +157,7 @@ priv fn combo(s: State, mut v: ui.View<Msg>, key: str, kind: u8, up: bool, wide:
             if kind == TALK_TO || kind == RUNNER || (kind == LEADER && now != NO_LEAD) { portrait(mut v, "face", now, 18.0) } else if kind == LEADER { icon(mut v, "icon", "person", 12.0, MUTED) } else { icon(mut v, "icon", if kind == JOINS { "folder" } else if kind == PLACE { "desktopcomputer" } else if kind == EFFORT { "gauge.with.dots.needle.50percent" } else { "cpu" }, 12.0, MUTED) }
             let ink = face(mut v, 12.0, ui.FACE_MEDIUM, if now.is_empty() { MUTED } else { INK })
             let usual = if kind == MODEL && picked(s).is_empty() { option_of(s, "model:${AGENTS[s.view.agent]}") } else { "" }
-            v.text("label", short_label(if kind == TALK_TO { "$now${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }}" } else if kind == EFFORT && !now.is_empty() { "$now effort" } else if !usual.is_empty() { "Default, $usual" } else { row_label(s, kind, now) }, 26), ink)
+            v.text("label", short_label(if kind == TALK_TO { "$now${if chat_machine(s) == "Local" { "" } else { " on ${chat_machine(s)}" }}" } else if kind == EFFORT && !now.is_empty() { "$now effort" } else if !usual.is_empty() { "Default, $usual" } else { row_label(s, kind, now) }, 26), ink)
             if wide { push(mut v) }
             icon(mut v, "arrow", "chevron.up.chevron.down", 9.0, FAINT)
         }
