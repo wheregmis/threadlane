@@ -10,7 +10,9 @@ namespace threadlane
 // v24: independent worker IDs, names and endpoints; older linked clients cannot interpret the new records.
 // v25 adds the typed routine/workflow management proposal and its exact decision semantics.
 // v26 adds owner-only decisions and exact worktree handoff.
-const FAR_VERSION: u64 = 27
+// v27 adds the clicks that pair an iPhone.
+// v28 adds scheduled routine result notification policy.
+const FAR_VERSION: u64 = 28
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -415,7 +417,7 @@ fn for_board(msg: Msg) -> bool {
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
             | .MenuPick(_) | .MenuScroll(_) | .CustomizeRun | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
             | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SavedText(_) | .AskMerge(_, _) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
-            | .MentionShut | .BaseText(_) | .Latest | .ReadBack | .Phone(_) => false
+            | .MentionShut | .BaseText(_) | .Latest | .ReadBack | .Phone(_) | .RelayText(_) | .RelayIn | .AddPhone | .RelayStop | .RemovePhone(_) => false
     }
 }
 
@@ -575,6 +577,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "27 13584764891957178269"
+        assert "$FAR_VERSION ${hash_of(all)}" == "28 605475462494552166"
     }
 }

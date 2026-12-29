@@ -188,7 +188,7 @@ fn offers(s: State, node: str, agent: u64) -> bool needs { std.sys.Fs, std.sys.E
 struct Choice { node: str = "", reason: str = "" }
 
 /// Pick the machine for a queued run, or say what it waits for.
-fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
     if r.prompt.starts_with(HANDOFF_SCOPE) {
         let p = s.projects[i]
@@ -213,6 +213,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let only = if r.node.is_empty() { if r.delegated.is_empty() && !r.publish { route_for(s, s.projects[i].id, r.role) } else { home_of(s, s.projects[i].id) } } else { r.node.clone() }
     if r.node.is_empty() && !role_home_of(s, s.projects[i].id, r.role).is_empty() && guest_of(s, only) > 0 { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
     let full = false
+    let pressure = ""
+    let sleeping = false
     let paused = ""
     let updating = ""
     let guest = ""
@@ -225,6 +227,16 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         }
     }
     for node in s.nodes { order.push(node.clone()) }
+    let id = s.projects[i].tasks[r.task].id
+    let required = if r.publish { [] } else { task_requires(s, id) }
+    let preferred = task_prefer(s, id)
+    let heavy = task_heavy(s, id)
+    let ranked: Vec<(str, u64)> = []
+    for n in order { ranked.push((n.clone(), 2000 - worker_score(s, n, preferred, heavy))) }
+    ranked.sort_by_key(|n| n.1)
+    order = ranked.map(|n| n.0.clone())
+    let no_match = false
+    let local_wait = false
     let dependency_node = ""
     if r.tree == "*" && r.session.is_empty() && !r.publish {
         for id in s.projects[i].tasks[r.task].after {
@@ -247,15 +259,23 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
         let refused = guest_refuses(s, node, s.projects[i], r, only)
         if !refused.is_empty() { guest = move refused; continue }
+        if (!required.is_empty() || !preferred.is_empty() || heavy) && r.approved && guest_of(s, node) > 0 || !has_capabilities(s, node, required) { no_match = true; continue }
         // Sending a branch to GitHub is something the person asked for, so it goes on.
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
-        if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { return Choice { reason: "This computer has only ${size_words(s.free)} free" } }
+        if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { pressure = "This computer has only ${size_words(s.free)} free"; continue }
+        let lease = benchmark_state(s, node)
+        if !r.publish && !lease.is_empty() { pressure = "$lease on ${worker_name(s, node)}"; continue }
+        let cap = effective_slots(s, node)
+        if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
+        if !awake_to_start(s.sleep, node, owner_started(r), born, r.id) { sleeping = true; continue }
         // Local workers share slots after their question is answered.
-        if node == "Local" || taken(s, node, "") < slots_of(s, node) { return Choice { node: node.clone() } }
+        if r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone() } }
+        if node == "Local" { local_wait = true }
         full = true
     }
+    if local_wait { return Choice { node: "Local" } } // Questions still appear even if every eligible machine is full.
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
+    Choice { reason: if sleeping && !full { WAKE_WAIT } else if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -274,7 +294,8 @@ fn launch(dir: str, cwd: str) -> bool needs { std.sys.Process } {
 fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let p = s.projects[i]
     let r = p.runs[j].clone()
-    let pick = choose(s, i, j)
+    let born = if owner_started(r) { num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64() } else { 0 }
+    let pick = choose(s, i, j, born)
     let pool = if pick.node == "Local" { "${s.home}/jobs" } else { route(s, pick.node) }
     if pick.reason.is_empty() {
         if pick.node == "Local" { std.sys.Fs.make_dir_all(pool) ?? {} }
@@ -340,7 +361,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), existing: !r.publish && r.prompt.starts_with(HANDOFF_SCOPE), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
+            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), existing: !r.publish && r.prompt.starts_with(HANDOFF_SCOPE), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), build_slots: slots_of(s, r.node), unattended: unattended_worker(s, r.node), heavy: task_heavy(s, p.tasks[r.task].id), budget_off: !budget_enabled(s, r.node), shelf, owner_at: if born > 0 { born.to_u64() } else { 0 } }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
@@ -362,7 +383,7 @@ fn lead_failure(reply: Reply) -> str {
         if reply.wait > 0 { return "temporary service error" }
         return "unknown"
     }
-    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", DEED_FAILED] {
+    for kind in [NO_START, TIMED_OUT, "Worker failed", "Worker stopped", "Disconnected", "Session changed", "Too much output", "Plan unreadable", ACCOUNT_BLOCKED, "Account binding failed", DEED_FAILED] {
         if reply.status == kind { return kind.clone() }
     }
     ""
@@ -415,7 +436,13 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
         note_limit(mut db, r, reply)?
-        if r.delegated.is_empty() && postpone(mut db, s, r, dir, reply)? { return }
+        if reply.status == ACCOUNT_WAIT && reply.limit && r.tries >= LIMIT_TRIES {
+            reply.status = ACCOUNT_BLOCKED
+            reply.output = "The account retry limit was reached; review and resume explicitly.\n${reply.output}"
+            reply.wait = 0
+            reply.limit = false
+        }
+        if (r.delegated.is_empty() || reply.status == ACCOUNT_WAIT) && postpone(mut db, s, r, dir, reply)? { return }
         if r.publish { settle_publish(mut db, s, r, dir, reply)?; return }
         if lead { settle_lead(mut db, s, r, dir, move reply)? } else { settle_turn(mut db, s, r, dir, move reply)? }
         return
@@ -487,6 +514,7 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
 fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     tell_time(mut db)
     let _ = sync(mut db, mut s)?
+    observe_sleep(mut s)
     deliver(mut db, s)?
     for job in s.live.clone() {
         let r = s.projects[job.project].runs[job.index]
@@ -504,9 +532,14 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     for job in queue {
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
-        if r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
+        if s.projects[job.project].tasks[r.task].kind == RECOVERY_TASK || r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
         if seat(mut db, s, job.project, job.index)? { let _ = sync(mut db, mut s)? }
         dispatch(mut db, s, job.project, job.index)?
+        let _ = sync(mut db, mut s)?
+    }
+    if s.supervised == 0 || s.sleep.last < s.supervised || s.sleep.last - s.supervised >= 60000000000 {
+        s.supervised = s.sleep.last
+        supervise_stalls(mut db, s)?
         let _ = sync(mut db, mut s)?
     }
 }
@@ -546,15 +579,18 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     defer bsqlite.Database.close(move db)
     // A leftover from an earlier hub. A newer one is meant for this hub, which stops after its first pass.
     if stamp("$home/stop") < began && (std.sys.Fs.exists("$home/stop") ?? false) { std.sys.Fs.remove("$home/stop") ?? {} }
-    let s = State { projects: [], home: home.clone(), links: links_dir() }
+    let s = State { projects: [], home: home.clone(), links: links_dir(), sleep: worker_wake("$home/hub-awake") }
     let linked: Vec<str> = []
     let first = true
     let polled = 0i64
     let listed = 0i64
     let fired = 0i64
     let measured = 0i64
+    let resourced = 0i64
     let awake = 0i64
     let tidied = 0i64
+    let cleaned = 0i64
+    let backed = 0i64
     let asked = 0i64
     let guessed = 0i64
     let led = 0i64
@@ -568,6 +604,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             if stamp(exe) == 0 { return 0u8 }
         }
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
+        if unix_now() - resourced >= 10 { resourced = unix_now(); save_capacity("$home/jobs", "Local", read_resources(home), resourced); save_capabilities("$home/jobs", "Local", detect_capabilities()) }
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         tell_slots(s)
         let count = "${waiting(s)}"
@@ -587,6 +624,14 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             }
         }
         if mine && !std.os.macos() { if next_press() is .Some(x) { open_for(x) } }
+        if unix_now() - cleaned >= 3600 {
+            cleaned = unix_now()
+            for node in s.ssh { if roster(route(s, node), node) is .Some(_) { let _ = queue_cleanup(s, node, "pressure", cleaned) } }
+        }
+        if unix_now() - backed >= SNAPSHOT_RETRY {
+            backed = unix_now()
+            if snapshot_due(home, backed) { let _ = detached(std.sys.argv_command([exe.clone(), "--backup"])) }
+        }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {
@@ -730,7 +775,7 @@ test "the hub fills slots in order, holds dependent tasks and passes on one answ
         hub_step(mut db, mut s)?
         let why: Vec<str> = []
         for r in s.projects[0].runs { why.push(r.waiting.clone()) }
-        assert std.text.join(why, "|") == "Waits for T-1||mac is busy|Claude is not available on any machine"
+        assert std.text.join(why, "|") == "Waits for T-1||mac is busy (1/1 slots · Resource readings stale or unavailable)|Claude is not available on any machine"
         let r = s.projects[0].runs[1].clone()
         let .Some(t) = read_ticket(r.job) else { assert false; return }
         assert t.review && t.tree.starts_with("T-1-") && valid_label(t.tree) && t.tree == r.tree

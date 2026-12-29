@@ -3,15 +3,24 @@ namespace threadlane
 // The worker owns the request directory. A decision belongs to exactly one turn or tool call.
 /// The answer is `allow`, `deny`, or `deny` and the person's reason on the lines after it. Empty means that nobody answered.
 /// `desk` is where the question is written, if that is not `dir`. An agent on Linux has its own, see collect_questions.
-fn ask(dir: str, question: str, seconds: u64, desk: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
+fn ask(dir: str, question: str, seconds: u64, desk: str = "", launch_owner: Option<u64> = .None) -> str needs { std.sys.Fs, std.sys.Clock } {
     let tmp = std.test.TempDir.new_in(if desk.is_empty() { dir } else { desk }, "ask-") ?? return ""
     defer tmp.close_quiet()
     let path = "$dir/${std.path.file_name(tmp.path()) ?? return ""}"
     if !save_projects("${tmp.path()}/question", question) { return "" }
+    let wake = SleepWatch {}
     for _ in 0..seconds * 4 {
+        if launch_owner.is_some() { sleep_beat(mut wake, std.sys.Clock.now(), std.sys.Clock.wall().ns) }
         if (std.sys.Fs.exists("$dir/stop") ?? false) || (std.sys.Fs.exists("$dir/over") ?? false) { return "" }
         if std.sys.Fs.exists("$path/answer") ?? false {
-            return std.sys.Fs.read_text("$path/answer") ?? ""
+            let answer = std.sys.Fs.read_text("$path/answer") ?? ""
+            if answer == "allow" && launch_owner is .Some(owner) && !awake_to_start(wake, "Local", owner > 0, owner.to_i64()) {
+                if !(std.sys.Fs.exists("$dir/holding") ?? false) { let _ = save_projects("$dir/holding", "") }
+                std.sys.Clock.sleep(std.time.millis(250))
+                continue
+            }
+            if launch_owner.is_some() && (std.sys.Fs.exists("$dir/holding") ?? false) { std.sys.Fs.remove("$dir/holding") ?? {} }
+            return answer
         }
         std.sys.Clock.sleep(std.time.millis(250))
     }

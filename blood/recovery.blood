@@ -1,0 +1,415 @@
+namespace threadlane
+
+// Local database-only recovery. SQLite's VACUUM INTO reads one consistent transaction
+// (including committed WAL pages) without stopping writers. The embedded bsqlite
+// engine does not implement the online backup API or VACUUM INTO, so use the host
+// SQLite CLI. A missing CLI leaves every earlier recovery snapshot intact.
+const SNAPSHOTS_KEEP: u64 = 7
+const SNAPSHOT_PERIOD: i64 = 86400
+const SNAPSHOT_RETRY: i64 = 3600
+
+@derive(std.Json) struct Snapshot {
+    id: str = ""
+    at: i64 = 0
+    schema: u64 = 0
+    bytes: u64 = 0
+    checksum: str = ""
+    projects: u64 = 0
+    tasks: u64 = 0
+    runs: u64 = 0
+    decisions: u64 = 0
+    notes: u64 = 0
+    live: u64 = 0
+    routines: u64 = 0
+}
+
+@derive(std.Json) priv struct BackupState { attempt: i64 = 0, problem: str = "" }
+
+priv fn recovery_dir(home: str) -> str { "$home/recovery" }
+
+priv fn own_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .File && st.nlink == 1 && st.mode & 0o077u16 == 0
+}
+
+priv fn own_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .Dir && st.mode & 0o077u16 == 0
+}
+
+priv fn snapshot_id(id: str) -> bool {
+    if !id.starts_with("snapshot-") || id.len() != 28 { return false }
+    for c in id[9..id.len()].clone().chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn hash_snapshot(path: str) -> str needs { std.sys.Fs } {
+    if !own_file(path) { return "" }
+    let f = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return ""
+    defer std.sys.Fs.close_quiet(move f)
+    let meta = std.sys.Fs.stat_fd(f) ?? return ""
+    if !(meta.kind is .File) || meta.nlink != 1 || meta.mode & 0o077u16 != 0 { return "" }
+    let h = std.crypto.Sha256.new()
+    let part = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < meta.len {
+        part.clear()
+        let got = std.sys.Fs.read_at(f, at, if meta.len - at > 1048576 { 1048576 } else { meta.len - at }, mut part) ?? return ""
+        if got == 0 { return "" }
+        h.update(part.view_of())
+        at += got
+    }
+    let after = std.sys.Fs.stat_fd(f) ?? return ""
+    if after != meta { return "" }
+    std.enc.hex_str(h.finish())
+}
+
+priv fn save_snapshot_manifest(path: str, snap: Snapshot) -> bool needs { std.sys.Fs } {
+    let raw = std.bytes.of_str(std.json.encode(snap))
+    std.sys.Fs.write(path, raw.view_of().to_vec()) ?? return false
+    own_file(path)
+}
+
+priv fn standalone_snapshot(path: str) -> bool needs { std.sys.Fs } {
+    for suffix in ["-wal", "-shm", "-journal"] { if std.sys.Fs.exists("$path$suffix") ?? true { return false } }
+    true
+}
+
+priv fn snapshot_info(dir: str, id: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    if !snapshot_id(id) || !own_dir("$dir/$id") || !own_file("$dir/$id/manifest.json") || !own_file("$dir/$id/threadlane.db") || !standalone_snapshot("$dir/$id/threadlane.db") { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/$id/manifest.json", 8192) ?? return .None
+    let m = std.json.decode<Snapshot>(std.text.from_utf8_lossy(raw.view_of())) ?? return .None
+    if m.id != id || m.at <= 0 || m.checksum.len() != 64 || m.bytes == 0 { return .None }
+    .Some(move m)
+}
+
+priv fn snapshot_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !own_dir(dir) { return move out }
+    for e in std.sys.Fs.list(dir) ?? [] { if snapshot_info(dir, e.name) is .Some(_) { out.push(e.name.clone()) } }
+    out.sort()
+    out.reverse()
+    move out
+}
+
+priv fn recovery_state(home: str) -> BackupState needs { std.sys.Fs } {
+    let dir = recovery_dir(home)
+    if !own_dir(dir) || !own_file("$dir/status.json") { return BackupState {} }
+    std.json.decode<BackupState>(std.sys.Fs.read_text("$dir/status.json") ?? "") ?? BackupState {}
+}
+
+fn snapshot_due(home: str, now: i64) -> bool needs { std.sys.Fs } {
+    if far_of(home) is .Some(_) { return false }
+    let dir = recovery_dir(home)
+    let names = snapshot_names(dir)
+    if !names.is_empty() {
+        let m = snapshot_info(dir, names[0]) ?? Snapshot {}
+        if now >= m.at && now - m.at < SNAPSHOT_PERIOD { return false }
+    }
+    let last = recovery_state(home).attempt
+    last == 0 || now < last || now - last >= SNAPSHOT_RETRY
+}
+
+priv fn sqlite_snapshot(source: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let meta = std.sys.Fs.lstat(source) ?? return false
+    if !(meta.kind is .File) || meta.nlink != 1 || (std.sys.Fs.exists(target) ?? true) { return false }
+    // Quoting is SQL, not shell: paths with apostrophes are ordinary filenames.
+    let sql = "VACUUM INTO '${target.replace("'", "''")}'"
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", "umask 077; exec /usr/bin/sqlite3 -batch -bail -readonly -init /dev/null -cmd '.timeout 10000' \"$$@\"", "sqlite3", source.clone(), sql])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 300000000000)
+    execute(cmd).status == DONE && own_file(target)
+}
+
+// Validate actual schema against a freshly constructed database, including triggers.
+// Current-version snapshots are restored without migrating or running SQL from an
+// earlier/unknown schema. A mismatching backup remains on disk.
+priv fn schema_rows(mut db: bsqlite.Database) -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")?
+    let out: Vec<Vec<str>> = []
+    for i in 0..rows.len() { out.push([text_at(rows, i, 0), text_at(rows, i, 1), text_at(rows, i, 2), text_at(rows, i, 3)]) }
+    move out
+}
+
+priv fn inspect_snapshot(path: str) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !own_file(path) { fail bsqlite.Error.Io }
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    if num_at(db.query("PRAGMA user_version")?, 0, 0) != SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
+    let expected = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move expected)
+    setup(mut expected)?
+    if schema_rows(mut db)? != schema_rows(mut expected)? || !database_problems(mut db)?.is_empty() { fail bsqlite.Error.Corrupt }
+    let stats = Snapshot { schema: SCHEMA_VERSION, bytes: (std.sys.Fs.lstat(path) ?? fail bsqlite.Error.Io).len }
+    let rows = db.query("SELECT (SELECT COUNT(*) FROM projects), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM runs), (SELECT COUNT(*) FROM decisions), (SELECT COUNT(*) FROM notes), (SELECT COUNT(*) FROM runs WHERE live = 1), (SELECT COUNT(*) FROM routines)")?
+    stats.projects = num_at(rows, 0, 0)
+    stats.tasks = num_at(rows, 0, 1)
+    stats.runs = num_at(rows, 0, 2)
+    stats.decisions = num_at(rows, 0, 3)
+    stats.notes = num_at(rows, 0, 4)
+    stats.live = num_at(rows, 0, 5)
+    stats.routines = num_at(rows, 0, 6)
+    move stats
+}
+
+priv fn stable_file(path: str) -> bool needs { std.sys.Fs } {
+    let f = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.sync(f, .Stable) ?? return false
+    true
+}
+
+priv fn make_snapshot(home: str, dir: str, now: i64, free: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if far_of(home) is .Some(_) { return "A linked board must be backed up on its owning computer." }
+    if !own_dir(dir) { return "Cannot safely access the recovery folder." }
+    if free < DISK_STOP { return "Disk space is too low or unknown. Earlier snapshots were kept." }
+    let id = "snapshot-${std.sys.Clock.wall().ns}"
+    if !snapshot_id(id) { return "Cannot name a recovery snapshot with this computer's clock." }
+    let pending = "$dir/.building-$id"
+    std.sys.Fs.create_dir_mode(pending, 448u32) ?? return "Cannot make a private snapshot folder."
+    defer { std.sys.Fs.remove_tree(pending) ?? {} }
+    let path = "$pending/threadlane.db"
+    if !sqlite_snapshot("$home/threadlane.db", path) || !standalone_snapshot(path) { return "SQLite backup failed. Install sqlite3, ensure the database is readable and check available disk space. Earlier snapshots were kept." }
+    let snap = inspect_snapshot(path) catch { e => return "Backup verification failed: ${bsqlite.error_text(e)}. Earlier snapshots were kept." }
+    snap.id = id.clone()
+    snap.at = now
+    snap.checksum = hash_snapshot(path)
+    if snap.checksum.is_empty() || !stable_file(path) || !save_snapshot_manifest("$pending/manifest.json", snap) { return "Cannot seal the verified backup. Earlier snapshots were kept." }
+    if std.sys.Fs.exists("$dir/$id") ?? true { return "Snapshot name already exists. Earlier snapshots were kept." }
+    std.sys.Fs.rename(pending, "$dir/$id") ?? return "Cannot publish the verified backup. Earlier snapshots were kept."
+    // Keep the previous copies until the new directory and its manifest are durable.
+    if !stable_file(dir) { return "Cannot sync the recovery folder. Earlier snapshots were kept." }
+    let names = snapshot_names(dir)
+    for n in SNAPSHOTS_KEEP..names.len() { std.sys.Fs.remove_tree("$dir/${names[n]}") ?? {} }
+    ""
+}
+
+fn backup_now(home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = recovery_dir(home)
+    if far_of(home) is .Some(_) { return "A linked board must be backed up on its owning computer." }
+    if !(std.sys.Fs.exists(dir) ?? true) { std.sys.Fs.create_dir_mode(dir, 448u32) ?? {} }
+    if !own_dir(dir) { return "The recovery folder is not private or cannot be opened." }
+    let guard = std.sys.Fs.lock_path_within("$dir/lock", std.time.seconds(2)) ?? return "A recovery operation is already running."
+    defer guard.release()
+    // Only uncommitted output from our own earlier interrupted attempt.
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(".building-") && snapshot_id(e.name[10..e.name.len()].clone()) { std.sys.Fs.remove_tree("$dir/${e.name}") ?? {} }
+    }
+    let now = unix_now()
+    let wrong = make_snapshot(home, dir, now, free_kb(dir))
+    let _ = save_projects("$dir/status.json", std.json.encode(BackupState { attempt: now, problem: wrong.clone() }))
+    move wrong
+}
+
+priv fn verify_snapshot(dir: str, id: str) -> Result<Snapshot, str> needs { std.sys.Fs } {
+    let m = snapshot_info(dir, id) ?? return .Err("No such private, completed snapshot.")
+    let path = "$dir/$id/threadlane.db"
+    if !own_file(path) || (std.sys.Fs.lstat(path) ?? return .Err("Cannot read snapshot.")).len != m.bytes || hash_snapshot(path) != m.checksum {
+        return .Err("Snapshot checksum failed. It may be incomplete or damaged.")
+    }
+    let found = inspect_snapshot(path) catch { e => return .Err("Snapshot schema or integrity cannot be verified: ${bsqlite.error_text(e)}") }
+    if found.schema != m.schema || found.projects != m.projects || found.tasks != m.tasks || found.runs != m.runs || found.decisions != m.decisions || found.notes != m.notes || found.live != m.live || found.routines != m.routines { return .Err("Snapshot history does not match its manifest.") }
+    .Ok(move m)
+}
+
+priv fn pause_restored(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate { mut tx =>
+        // The source and verified snapshot are left untouched. Historical results and
+        // decision rows stay, but a crashed/restored board never replays tickets.
+        for sql in ["UPDATE projects SET paused = 1, mode = 0", "UPDATE routines SET paused = 1, now = 0",
+            "UPDATE runs SET live = 0, status = '$STOPPED', request = '', question = '', waiting = '', plan = '' WHERE live = 1",
+            "UPDATE runs SET job = '', session = '', tree = '', approved = 0, told = 1",
+            "DELETE FROM machines", "DELETE FROM rules",
+            "DELETE FROM options WHERE name LIKE 'machine:%' OR name LIKE 'machine-name:%' OR name LIKE 'role-machine:%' OR name LIKE 'prefer:%' OR name LIKE 'ssh-endpoint:%' OR name LIKE 'cloud:%' OR name LIKE 'place:%' OR name LIKE 'managed:%' OR name LIKE 'guest:%' OR name LIKE 'slots:%' OR name LIKE 'paused:%' OR name LIKE 'auto-%' OR name LIKE 'limit:%' OR name IN ('tidy', 'judge')"] { let _ = tx.exec(sql)? }
+        set_option(mut tx, "ceiling", "ask")?
+        set_option(mut tx, "default-mode", "ask")?
+        set_option(mut tx, "recovered", "1")?
+    }?
+    if !database_problems(mut db)?.is_empty() { return "Restored database did not pass integrity checks." }
+    ""
+}
+
+priv struct RestoreAsk { id: str, name: str, checksum: str }
+
+priv fn restore_snapshot(root: str, home: str, ask: RestoreAsk) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = ask.id.clone()
+    let name = ask.name.clone()
+    let checksum = ask.checksum.clone()
+    if !valid_label(name) || find_space(root, name) is .Some(_) { return "Choose a new, unused space name." }
+    let dir = recovery_dir(home)
+    if !own_dir(dir) { return "Cannot safely access the recovery folder." }
+    let guard = std.sys.Fs.lock_path_within("$dir/lock", std.time.seconds(2)) ?? return "Another recovery operation is running."
+    defer guard.release()
+    let m = match verify_snapshot(dir, id) { .Ok(x) => move x, .Err(e) => return move e }
+    if checksum != m.checksum { return "Confirmation no longer matches the verified snapshot. Preview it again." }
+    let spaces = "$root/spaces"
+    std.sys.Fs.make_dir_all(spaces) ?? return "Cannot create a space folder."
+    if !((std.sys.Fs.lstat(spaces) ?? return "Cannot read space folder.").kind is .Dir) { return "The space folder is not a directory." }
+    let pending = "$spaces/.restore-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.create_dir_mode(pending, 448u32) ?? return "Cannot create isolated restore staging."
+    defer { std.sys.Fs.remove_tree(pending) ?? {} }
+    let path = "$pending/threadlane.db"
+    std.sys.Fs.copy_file_with("$dir/$id/threadlane.db", path, std.sys.CopyOptions { overwrite: .FailIfExists }) ?? return "Cannot copy the verified snapshot."
+    if hash_snapshot(path) != m.checksum { return "Copied database checksum failed. Nothing was restored." }
+    let wrong = pause_restored(path) catch { e => return "Cannot pause and validate the recovered data: ${bsqlite.error_text(e)}" }
+    if !wrong.is_empty() { return wrong }
+    let found = inspect_snapshot(path) catch { e => return "Cannot verify the recovered board: ${bsqlite.error_text(e)}" }
+    if found.live != 0 || found.projects != m.projects || found.tasks != m.tasks || found.runs != m.runs || found.decisions != m.decisions || found.notes != m.notes || found.routines != m.routines { return "Recovered history does not match the preview." }
+    let target = space_home(root, name)
+    // Reserve the directory exclusively, then publish only its complete database
+    // using no-replace copy. An interrupted restore may leave an empty folder,
+    // but space_names cannot see it and no existing board is replaced.
+    if find_space(root, name) is .Some(_) { return "A space with that name now exists. Nothing was replaced." }
+    if !standalone_snapshot(path) || !stable_file(path) { return "The recovered database could not be sealed." }
+    std.sys.Fs.create_dir_mode(target, 448u32) ?? return "The new space's name is unavailable. Nothing was replaced."
+    std.sys.Fs.copy_file_with(path, "$target/threadlane.db", std.sys.CopyOptions { overwrite: .FailIfExists }) ?? return "Cannot publish the recovered space. The old board and backup were kept."
+    ""
+}
+
+/// Recovery deliberately bypasses normal board opening: a corrupt live database
+/// must not prevent reading a completed snapshot of it.
+priv fn snapshot_when(at: i64) -> str needs { std.sys.Clock } {
+    let date = std.time.local(std.time.Timestamp { ns: at * 1000000000 }) ?? return "$at UTC seconds"
+    std.time.format_civil(date, "%Y-%m-%d %H:%M:%S")
+}
+
+fn recovery_words(home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if far_of(home) is .Some(_) { return "Recovery snapshots belong to the computer that owns this board." }
+    let dir = recovery_dir(home)
+    let names = snapshot_names(dir)
+    let latest = if names.is_empty() { "No verified snapshot yet." } else { let m = snapshot_info(dir, names[0]) ?? Snapshot {}; "Latest verified: ${snapshot_when(m.at)} (${names.len()} retained)." }
+    let state = recovery_state(home)
+    if state.problem.is_empty() { latest.clone() } else { "$latest Last attempt: ${state.problem}" }
+}
+
+fn recovery_command(root: str, name: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let home = space_home(root, name)
+    if far_of(home) is .Some(_) { return problem("This board is linked. Recover it on its owning computer.") }
+    let dir = recovery_dir(home)
+    if args[1] == "backup" && args.len() == 3 {
+        let wrong = backup_now(home)
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Verified snapshot saved in $dir.")
+        return 0u8
+    }
+    if args[1] == "snapshots" && args.len() == 3 {
+        let names = snapshot_names(dir)
+        if names.is_empty() { say("No completed recovery snapshots.") }
+        for id in names {
+            let m = snapshot_info(dir, id) ?? continue
+            say("$id  ${snapshot_when(m.at)}  ${m.bytes} bytes  ${m.projects} projects, ${m.tasks} tasks  schema ${m.schema}")
+        }
+        let state = recovery_state(home)
+        if !state.problem.is_empty() { say("Last backup attempt: ${state.problem}") }
+        return 0u8
+    }
+    if args[1] == "recover" && args.len() == 5 {
+        if !valid_label(args[4]) || find_space(root, args[4]) is .Some(_) { return problem("Choose a new, unused space name.") }
+        let m = match verify_snapshot(dir, args[3]) { .Ok(x) => move x, .Err(e) => return problem(e) }
+        say("Verified ${m.id}: ${m.projects} projects, ${m.tasks} tasks, ${m.runs} runs, ${m.decisions} decisions, ${m.notes} notes, ${m.routines} routines. ${m.live} unfinished runs will be stopped.")
+        say("Restore to a new space ${args[4]}? Its projects, approvals and routines start paused/restricted, and workers must be enrolled again. Nothing will replace the original.")
+        say("To confirm: threadlane space recover $name ${m.id} ${args[4]} --confirm ${m.checksum}")
+        return 0u8
+    }
+    if args[1] == "recover" && args.len() == 7 && args[5] == "--confirm" {
+        let wrong = restore_snapshot(root, home, RestoreAsk { id: args[3].clone(), name: args[4].clone(), checksum: args[6].clone() })
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Recovered ${args[4]} into a new paused space. The original space and verified snapshot were kept.")
+        return 0u8
+    }
+    problem("Run threadlane help for recovery commands.")
+}
+
+test "verified recovery snapshots preserve WAL history and never replay work" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-recovery-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let home = space_home(root, MAIN)
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "$root/code")?
+        let task = add_task(mut db, 1, "Recorded task", TASK, [])?
+        let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: "previous", tree: "T-1-a", prompt: "Do not replay" })?
+        let _ = db.exec("UPDATE runs SET job = '/old/jobs/test', status = '$WAITING', live = 1 WHERE id = $run")?
+        let _ = db.exec("INSERT INTO decisions(run, request, question, answer) VALUES($run, 'old', 'May I?', 'allow')")?
+        assert add_note(mut db, 1, task, "Private note")?
+        let _ = db.exec("INSERT INTO routines(project, task, rule, agent, node, due, next) VALUES(1, $task, 'every 1h', 'Codex', 'Local', 1, '')")?
+        let _ = db.exec("INSERT INTO machines(node, pool) VALUES('remote', '/old')")?
+        set_option(mut db, "ssh-endpoint:remote", "host")?
+        set_option(mut db, "machine:1", "remote")?
+        set_option(mut db, "prefer:$task", "remote")?
+        set_option(mut db, "ceiling", "auto")?
+        assert save_projects("$home/phone.json", "never copied")
+        std.sys.Fs.make_dir_all("$home/account-pool")?
+        assert save_projects("$home/account-pool/profiles.json", "never copied")
+        // The board remains open and has committed WAL state. An uncommitted
+        // concurrent change must not appear in the consistent snapshot.
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("UPDATE tasks SET title = 'uncommitted' WHERE id = $task")?
+            let wrong = backup_now(home)
+            assert wrong.is_empty()
+        }?
+        let dir = recovery_dir(home)
+        let names = snapshot_names(dir)
+        assert names.len() == 1
+        let id = names[0].clone()
+        let .Ok(m) = verify_snapshot(dir, id) else { assert false; return }
+        assert m.tasks == 1 && m.runs == 1 && m.decisions == 1 && m.notes == 1 && m.live == 1 && m.routines == 1
+        let wrong = restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Recovered", checksum: m.checksum.clone() })
+        assert wrong.is_empty()
+        let recovered = space_home(root, "Recovered")
+        let copy = open_store(recovered)?
+        defer bsqlite.Database.close(move copy)
+        assert text_at(copy.query("SELECT title FROM tasks")?, 0, 0) == "Recorded task"
+        assert text_at(db.query("SELECT title FROM tasks")?, 0, 0) == "uncommitted"
+        assert text_at(copy.query("SELECT answer FROM decisions")?, 0, 0) == "allow"
+        assert text_at(copy.query("SELECT text FROM notes")?, 0, 0) == "Private note"
+        assert num_at(copy.query("SELECT live FROM runs")?, 0, 0) == 0 && text_at(copy.query("SELECT status FROM runs")?, 0, 0) == STOPPED
+        assert text_at(copy.query("SELECT job FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT session FROM runs")?, 0, 0).is_empty() && text_at(copy.query("SELECT tree FROM runs")?, 0, 0).is_empty()
+        assert num_at(copy.query("SELECT paused FROM routines")?, 0, 0) == 1 && num_at(copy.query("SELECT paused FROM projects")?, 0, 0) == 1
+        assert copy.query("SELECT node FROM machines")?.is_empty() && copy.query("SELECT value FROM options WHERE name = 'ssh-endpoint:remote'")?.is_empty()
+        assert copy.query("SELECT value FROM options WHERE name LIKE 'prefer:%'")?.is_empty()
+        assert !(std.sys.Fs.exists("$recovered/phone.json") ?? true) && !(std.sys.Fs.exists("$recovered/account-pool") ?? true)
+        assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Recovered", checksum: m.checksum.clone() }).is_empty()
+        assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "New", checksum: "wrong" }).is_empty()
+        // Interrupted output is never listed; truncating a verified snapshot
+        // fails the checksum and prevents restore without touching the source.
+        let unfinished = "$dir/.building-$id"
+        std.sys.Fs.create_dir_mode(unfinished, 448u32)?
+        assert snapshot_names(dir).len() == 1
+        // Denied/unknown free-space sample cannot prune the last verified copy.
+        assert !make_snapshot(home, dir, unix_now(), 0).is_empty()
+        assert verify_snapshot(dir, id) is .Ok(_)
+        let invalid = "$dir/invalid.db"
+        let _ = std.sys.Fs.copy_file_with("$dir/$id/threadlane.db", invalid, std.sys.CopyOptions {})?
+        {
+            let malformed = bsqlite.Database.open_rw(invalid)?
+            defer bsqlite.Database.close(move malformed)
+            let _ = malformed.exec("DROP TABLE notes")?
+        }
+        assert (try inspect_snapshot(invalid)) is .Err(_)
+        std.sys.Fs.remove(invalid)?
+        // The directory a cancelled restore reserved is not a board. It must
+        // not be overwritten, even when there is no database inside yet.
+        let blocked = space_home(root, "Blocked")
+        std.sys.Fs.create_dir_mode(blocked, 448u32)?
+        assert find_space(root, "Blocked").is_none()
+        assert !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "Blocked", checksum: m.checksum.clone() }).is_empty()
+        assert !(std.sys.Fs.exists("$blocked/threadlane.db") ?? true)
+        assert backup_now(home).is_empty()
+        let good = snapshot_names(dir)[0].clone()
+        assert good != id && verify_snapshot(dir, good) is .Ok(_)
+        assert save_projects("$dir/$id/threadlane.db", "truncated")
+        assert verify_snapshot(dir, id) is .Err(_) && !restore_snapshot(root, home, RestoreAsk { id: id.clone(), name: "New", checksum: m.checksum.clone() }).is_empty()
+        assert !(std.sys.Fs.exists(space_home(root, "New")) ?? true) && verify_snapshot(dir, good) is .Ok(_)
+        assert !snapshot_due(home, unix_now())
+        for _ in 0..7u64 { assert backup_now(home).is_empty() }
+        let kept = snapshot_names(dir)
+        assert kept.len() == SNAPSHOTS_KEEP && !kept.contains(id) && verify_snapshot(dir, kept[0]) is .Ok(_)
+        assert !(std.sys.Fs.exists(unfinished) ?? true)
+    }
+}

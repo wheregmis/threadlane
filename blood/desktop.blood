@@ -789,6 +789,10 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
     let press = read_press(pressed)
     let went = false
     let paste = false
+    // The helper that signs in or shows a code, and what it said.
+    let asking: Option<std.sys.IoChild> = .None
+    let told = std.bytes.Bytes.new()
+    defer end_phone_link(move asking)
     while r.next(mut s,
         |state, mut sh| {
             sh.window_with(ui.app.MAIN, "Threadlane", ui.app.WindowSpec { theme: if state.light { .Light } else { .Dark }, ..ui.app.WindowSpec.standard(1240.0, 760.0) })
@@ -852,6 +856,9 @@ fn desktop(pressed: str = "") -> u8 needs { NoticeSys, Setenv, std.sys.Fs, std.s
             if msg is .ChatPaste { paste = true; return }
             if msg is .PastePic { state.view.notice = ""; paste_picture(mut state) }
             if msg is .Phone(on) { state.view.notice = set_phone(mut state, on); start_mirrors(root_dir()) }
+            if msg is .AddPhone && !state.door.on { state.view.notice = set_phone(mut state, true); start_mirrors(root_dir()) }
+            if msg is .RelayIn || msg is .AddPhone || msg is .RemovePhone(_) || msg is .RelayStop { ask_phone_link(mut state, mut asking, mut told, msg) }
+            if msg is .Tick { hear_phone_link(mut state, mut asking, mut told) }
             if msg is .LinkSpace { state.view.notice = begin_link(mut state) }
             if msg is .Tick && !state.linking.is_empty() { end_link(mut state) }
             if msg is .ExportSpace(name) {

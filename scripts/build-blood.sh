@@ -32,3 +32,7 @@ esac
 printf 'namespace threadlane\n\nconst WORKER_BUILD: str = "%s"\n' "$id" > "$lock/stamped"
 mv "$lock/stamped" "$stamp"
 (cd blood && blood build -o threadlane)
+# How the Mac app reaches iPhones, see blood/phonelink.blood.
+if [ "$(uname -s)" = Darwin ]; then
+  xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos15.0" ios/Relay.swift relay-client/mac.swift -o blood/threadlane-phone-relay
+fi

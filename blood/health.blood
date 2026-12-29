@@ -93,6 +93,7 @@ fn check_all(mut db: bsqlite.Database, mut s: State) -> u8 needs { std.sys.Fs, s
     let wrong = database_problems(mut db)?
     say("Database  ${s.home}/threadlane.db, version $SCHEMA_VERSION, ${if wrong.is_empty() { "no problems" } else { "damaged" }}")
     for w in wrong { bad += 1; say("  $w") }
+    say("Recovery  ${recovery_words(s.home)}")
     let up = hub_running(s.home)
     say("Hub  ${if up { "running" } else { "not running" }}")
     if !up && !s.live.is_empty() { bad += 1; say("  ${s.live.len()} run${if s.live.len() == 1 { " waits" } else { "s wait" }} for it. Start it with: threadlane hub start") }

@@ -2,7 +2,7 @@
 
 Use a paired outbound WebSocket instead of an SSH connection between the hub and a worker. The current desktop hub remains authoritative; the worker still uses `--relay-stdio` with its usual named local checkouts and approvals. No agent credentials or project database are uploaded to the relay. No public SSH server is needed.
 
-Install Node 20+ and this directory on both computers (`npm ci --omit=dev`), then set `THREADLANE_CLOUD_CLIENT` to the absolute path of `cli.mjs` for your hub (or install a local executable wrapper at `~/.local/bin/threadlane-relay` that runs this file using an absolute Node executable path, so the desktop app can find it without depending on your interactive shell PATH). Use the same current Threadlane build on both computers. The hub board upgrades to schema 33 and linked boards to protocol 27; old executables must not act on the new board; back up the board before downgrading. Worker ticket protocol remains 21. `THREADLANE_RELAY_HOME` and `THREADLANE_CLOUD_DIR` select disposable/local settings; keep them private. Currently one main local board per client configuration is supported, and the relay worker runs in the foreground (run under your own user service for continuous availability).
+Install Node 20+ and this directory on both computers (`npm ci --omit=dev`), then set `THREADLANE_CLOUD_CLIENT` to the absolute path of `cli.mjs` for your hub (or install a local executable wrapper at `~/.local/bin/threadlane-relay` that runs this file using an absolute Node executable path, so the desktop app can find it without depending on your interactive shell PATH). Use the same current Threadlane build on both computers. The hub board upgrades to schema 33 and linked boards to protocol 28; old executables must not act on the new board; back up the board before downgrading. Worker ticket protocol is 29. `THREADLANE_RELAY_HOME` and `THREADLANE_CLOUD_DIR` select disposable/local settings; keep them private. Currently one main local board per client configuration is supported, and the relay worker runs in the foreground (run under your own user service for continuous availability).
 
 ## Pair by signing in
 
@@ -17,12 +17,24 @@ Each device makes its own token and key pair. The relay passes on the public key
 
 ## Pair an iPhone
 
-This needs a relay with sign-in, and the hub signed in to it as in step 1 above.
+This needs a relay with [sign-in set up](../relay/README.md#sign-in-by-email) and Threadlane on a Mac.
+
+1. In Threadlane on the Mac, open **Settings → General → iPhone**, type the address of your relay, press **Sign in** and approve the Mac on the page that opens. If the Mac already runs `threadlane-relay login`, it is signed in.
+2. Press **Connect an iPhone**. This also turns on **Let a phone connect to this space**.
+3. In Threadlane on the iPhone, press **Scan the code on your Mac** and point the camera at it.
+
+The code is an invitation that works once and for ten minutes. It holds the key that both ends share, so it goes from the screen to the camera and never through the relay, and there is nothing to compare. Whoever scans it first gets the board, so do not share your screen meanwhile. Closing the dialog withdraws it. **Remove** beside an iPhone shuts it out.
+
+The Mac app does this with its own helper (`mac.swift`), without Node.js. It keeps the way open while the window is open and the switch is on, and uses the same files as this command. Only the main space can have iPhones.
+
+### Without a camera
+
+This also needs this command on the Mac, signed in as in step 1 above.
 
 1. In Threadlane on the Mac, turn on **Settings → General → Let a phone connect to this space**.
-2. In the app on the iPhone, press **Connect through a relay**, type the address of the relay, sign in and press Approve.
+2. In the app on the iPhone, press **Sign in to your relay**, type the address of the relay, sign in and press Approve.
 3. On the Mac, run `threadlane-relay devices` and type the code that it shows into the iPhone. If the codes differ, the iPhone stores nothing.
-4. On the Mac, run `threadlane-relay phone iPhone-1a2b` with the name shown, and leave it running.
+4. On the Mac, run `threadlane-relay phone iPhone-1a2b` with the name shown. The Mac app then keeps that iPhone connected too, so you can stop the command.
 
 This command connects that iPhone to the phone switch of the main space at 127.0.0.1 and to nothing else: no other port, no shell. It works only while the switch is on and the window is open. The iPhone does not type the code of the switch, the command reads it on the Mac. In its place stands the key of that iPhone, which you compared in step 3 and which is kept in its Keychain. An iPhone cannot be used as a worker, nor a worker as an iPhone. `threadlane-relay revoke iPhone-1a2b` shuts it out.
 

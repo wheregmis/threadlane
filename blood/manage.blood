@@ -103,7 +103,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
     }
     let name = "T-${c.task}"
     let k = spot(p, c.task) ?? p.tasks.len()
-    if k == p.tasks.len() || away(p, k) == DELETED || p.tasks[k].kind == CHAT { return "$name is not a task of this project." }
+    if k == p.tasks.len() || away(p, k) == DELETED || p.tasks[k].kind == CHAT || p.tasks[k].kind == RECOVERY_TASK { return "$name is not a task of this project." }
     let busy = "$name has a run in progress."
     let last = last_run(p, k)
     match c.act {
