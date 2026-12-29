@@ -202,8 +202,11 @@ fn may_go_on(mut db: bsqlite.Database, task: u64) -> bool needs { std.sys.Fs } f
 /// Whether a run only waits for its time, so the person's own message can go first.
 fn waits_only(r: Run) -> bool { r.live && r.auto && r.job.is_empty() && r.due > 0 && r.tries == 0 }
 
+// SQL equivalent of waits_only for live runs. A fix may supersede exactly what clear_wait retires.
+const WAIT_ONLY_SQL: str = "auto = 1 AND job = '' AND due > 0 AND tries = 0"
+
 fn clear_wait(mut db: bsqlite.Database, task: u64, why: str = "Not needed. You wrote first.") needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE runs SET status = '$DONE', waiting = '', output = ?, live = 0 WHERE task = ? AND live = 1 AND auto = 1 AND job = '' AND due > 0 AND tries = 0", [txt(why), num(task)])?
+    let _ = run_sql(mut db, "UPDATE runs SET status = '$DONE', waiting = '', output = ?, live = 0 WHERE task = ? AND live = 1 AND $WAIT_ONLY_SQL", [txt(why), num(task)])?
 }
 
 /// What a lead sees of one task.

@@ -415,7 +415,7 @@ fn news_text(p: Pull) -> str {
 priv fn pull_busy(s: State, task: u64) -> bool {
     for project in s.projects {
         if spot(project, task) is .Some(k) {
-            return project.runs.any(|r| r.task == k && r.live && r.status != NEXT)
+            return project.runs.any(|r| r.task == k && r.live && r.status != NEXT && !waits_only(r))
         }
     }
     false
@@ -427,7 +427,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool
     for x in pulls_of(s, task) { if !x.news.is_empty() { told.push("${if x.follow { "There is news about ${x.url}." } else { "Your pull request ${x.url} needs work." }}\n\n${news_text(x)}") } }
     if told.is_empty() { return }
     // A second click can arrive before sync. Leave the current question and news intact.
-    if pull_busy(s, task) || !read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' LIMIT 1", [num(task)])?.is_empty() {
+    if pull_busy(s, task) || !read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' AND NOT ($WAIT_ONLY_SQL) LIMIT 1", [num(task)])?.is_empty() {
         // A stale click is harmless. An explicit CLI command needs a result.
         if report_busy { s.view.notice = "T-$task already has a run in progress." }
         return
@@ -546,6 +546,51 @@ test "Inbox shows one notice and replaces fix with progress only while running" 
         let line = pull_actions(s, 23)
         assert line.contains("dismiss T-23") && line.contains("Run in progress") == busy
         assert line.contains("threadlane fix T-23") == !busy
+    }
+}
+
+test "an explicit pull fix replaces a scheduled wake but not a claimed run or retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        set_mode(mut db, 1, 0)?
+        let task = add_task(mut db, 1, "Watch CI", TASK, [])?
+        let due = unix_now().to_u64() + 3600
+        let wake = Run { task: 0, agent: "Codex", status: "", node: "Local", session: "s-1", tree: "T-1-a", prompt: "Look again", auto: true, due }
+        let id = enqueue(mut db, task, wake)?
+        let url = "https://github.com/a/b/pull/7"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task, url) VALUES(?, ?)", [num(task), txt(url)])?
+        store_pull(mut db, Pull { task, url, state: "OPEN", news: [News { key: "a", text: "Check failed" }] })?
+        let s = State { projects: [], home: "/board" }
+        let other = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news.len() == 1 && waits_only(s.projects[0].runs[0])
+        assert !pull_busy(s, task)
+        assert pull_actions(s, task).contains("threadlane fix")
+        // The hub claimed the wake after Inbox drew. A retry also owns its slot.
+        for change in ["job = '/job'", "job = '', tries = 1"] {
+            let _ = run_sql(mut db, "UPDATE runs SET $change WHERE id = ?", [num(id)])?
+            fix_pull(mut db, mut s, task, true)?
+            assert s.view.notice == "T-$task already has a run in progress."
+            s.view.notice = ""
+            let _ = sync(mut db, mut other)?
+            assert pull_busy(other, task) && other.pulls[0].news.len() == 1
+        }
+        // Two clients saw the same unclaimed wait. Only the first fix can take it.
+        let _ = run_sql(mut db, "UPDATE runs SET tries = 0 WHERE id = ?", [num(id)])?
+        let _ = sync(mut db, mut other)?
+        assert !pull_busy(other, task)
+        fix_pull(mut db, mut s, task)?
+        fix_pull(mut db, mut other, task)?
+        assert s.view.notice.is_empty() && other.view.notice.is_empty()
+        let _ = sync(mut db, mut s)?
+        let runs = s.projects[0].runs
+        assert runs.len() == 2 && !runs[0].live && runs[0].status == DONE
+        assert runs[1].live && !runs[1].auto && !runs[1].approved && runs[1].due == 0
+        assert runs[1].prompt.contains("Check failed") && runs[1].session == "s-1"
+        assert s.pulls[0].news.is_empty() && pull_busy(s, task)
     }
 }
 
