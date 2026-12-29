@@ -397,12 +397,17 @@ test "a run adds up its turns, and a follow-up counts only its own" {
                 let worker = r.clone()
                 worker.node = "Office-Linux"
                 let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
-                note_use(mut db, "/board", worker, denied)?
+                let wire = std.json.encode(denied)
+                let received = std.json.decode<Reply>(wire) ?? Reply { status: "Invalid", output: "" }
+                assert workspace_empty(received) && received.windows.len() == 1
+                note_use(mut db, "/board", worker, received)?
                 let _ = load_options(mut db, mut s)?
                 s.nodes = ["Local", "Office-Linux"]
                 let samples = stored_limits("/board", s.nodes)
                 assert samples[0].windows.is_empty()
-                let line = provider_status(s, worker.node, 0, samples, unix_now())
+                assert samples[AGENTS.len()].windows.len() == 1
+                samples[AGENTS.len()].at = 100
+                let line = provider_status(s, worker.node, 0, samples, 101)
                 assert line.contains("Workspace credits exhausted") && line.contains("60%")
                 note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
                 let _ = load_options(mut db, mut s)?
