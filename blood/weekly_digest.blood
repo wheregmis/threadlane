@@ -119,7 +119,7 @@ fn weekly_digest(mut db: bsqlite.Database, bounds: DigestBounds, project: u64 = 
             valid = at > 0 && live && (next == QUEUED || next == NEXT)
         } else {
             if at < since || since == 0 { valid = false }
-            if valid { if status == QUEUED || status == NEXT { queue += at - since }; if status == WAITING || status == DONE { decision += at - since } }
+            if valid { if before_start(status) || status == NEXT { queue += at - since }; if status == WAITING || status == DONE { decision += at - since } }
             since = at; status = next.clone()
         }
         if !live && valid {

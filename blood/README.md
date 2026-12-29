@@ -1086,7 +1086,10 @@ keeps going when the window closes, and there is one per account.
 - Runs queue instead of being refused. This computer runs two agents at a time, and a
   machine over SSH one. Choose 1 to 8 in **Machines**, or up to 16 with
   `threadlane machines slots Local 3`. Every question shows in the Inbox at once, and
-  approved runs take turns. A machine that shares a folder always runs one.
+  approved runs take turns. One that waits for its turn stays **Approved**, counts as queued
+  and says why it waits. It turns **Running** when its agent starts. A machine over SSH does
+  not say that it is full, only that the agent has not started. A machine that shares a
+  folder always runs one.
 - **Pause** a machine in **Machines**, or with `threadlane machines pause NAME`. What
   runs there goes on, and nothing new starts until you resume it.
 - With more than one machine, **Always run here** keeps a project's work on one of them.

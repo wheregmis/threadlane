@@ -152,10 +152,11 @@ test "prompts stay one literal argument" {
     }
 }
 
-/// Whether the machine has a job.
+/// Whether the machine has a job whose agent started, or that asks something.
 fn busy(s: State, node: str) -> bool {
     for job in s.live {
-        if s.projects[job.project].runs[job.index].node == node && !job.dir.is_empty() { return true }
+        let r = s.projects[job.project].runs[job.index]
+        if r.node == node && !job.dir.is_empty() && !before_start(r.status) { return true }
     }
     false
 }
@@ -392,7 +393,7 @@ fn lead_failure(reply: Reply) -> str {
 fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
     let (kind, quiet, output) = classify_routine(mut db, r, reply)?
-    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
+    let _ = run_sql(mut db, "UPDATE runs SET waiting = '', failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
         [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
 }
 
@@ -433,6 +434,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     if !raw.is_empty() {
         let reply = std.json.decode<Reply>(raw) ?? Reply { status: "Worker failed", output: "No valid result received." }
         if r.node != "Local" { temper(mut reply) }
+        if r.status == APPROVED && !r.waiting.is_empty() { let _ = run_sql(mut db, "UPDATE runs SET waiting = '' WHERE id = ? AND live = 1 AND job = ?", [num(r.id), txt(dir)])? }
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
         note_limit(mut db, r, reply)?
@@ -483,11 +485,12 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     }
     save_todo(mut db, r, todo_of(std.sys.Fs.read_text("$dir/todo") ?? ""))?
     let shown = std.sys.Fs.read_text("$dir/progress") ?? ""
-    if !shown.is_empty() && shown != r.output {
+    if !shown.trim().is_empty() && shown != r.output {
         let _ = run_sql(mut db, "UPDATE runs SET output = ? WHERE id = ? AND live = 1", [txt(shown), num(r.id)])?
     }
-    let status = if !job.request.is_empty() { WAITING } else if std.sys.Fs.exists("$dir/holding") ?? false { APPROVED }
-        else if std.sys.Fs.exists("$dir/claimed") ?? false { RUNNING } else { QUEUED }
+    let status = if !job.request.is_empty() { WAITING } else { run_phase(r, dir) }
+    let why = if status == APPROVED { start_wait(mut db, s, r)? } else { "" }
+    if why != r.waiting { let _ = run_sql(mut db, "UPDATE runs SET waiting = ? WHERE id = ? AND live = 1 AND job = ?", [txt(why), num(r.id), txt(dir)])? }
     if status == r.status && job.request == r.request { return }
     let _ = run_sql(mut db, "UPDATE runs SET status = ?, request = ?, question = ? WHERE id = ? AND live = 1 AND request = ?",
         [txt(status), txt(job.request), txt(job.question), num(r.id), txt(r.request)])?

@@ -497,6 +497,8 @@ test "a process tree is found in any order and leaves others out" {
 fn supervise(cmd: std.sys.Command, dir: str, agent: u64, limit: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) ?? return Reply { status: NO_START, output: NO_LAUNCH.clone() }
+    // Only now is an agent at work. The hub learns it from here, also over the relay.
+    let _ = save_projects("$dir/progress", AGENT_BEGAN)
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + limit

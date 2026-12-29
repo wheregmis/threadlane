@@ -49,7 +49,7 @@ fn says_ready(text: str) -> bool {
 }
 
 /// Whether a report should wait for this task's review. One that cannot start now does not hold it up.
-fn review_runs(p: Project, k: u64) -> bool { if review_of(p, k) is .Some(n) { p.runs[n].live && p.runs[n].waiting.is_empty() } else { false } }
+fn review_runs(p: Project, k: u64) -> bool { if review_of(p, k) is .Some(n) { p.runs[n].live && (p.runs[n].waiting.is_empty() || !p.runs[n].job.is_empty()) } else { false } }
 
 /// How often work was sent back for the message that this task came from.
 fn rounds(p: Project, k: u64) -> u64 {
@@ -92,7 +92,7 @@ fn stuck_words(p: Project, r: Run, w: SleepWatch = SleepWatch {}) -> str needs {
         return "It has not started for ${time_words((if now - r.since < observed { now - r.since } else { observed }).to_i64())}: ${r.waiting} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
     }
     // It may start, and its worker waits for a free place on this computer.
-    if r.status == APPROVED { return "" }
+    if awaits_slot(r) { return "" }
     let seen = stamp("${r.job}/progress") / 1000000000
     if seen > now.to_i64() { return "" }
     let sign = if seen > 0 { seen.to_u64() } else { 0 }

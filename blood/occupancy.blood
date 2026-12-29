@@ -1,0 +1,42 @@
+namespace threadlane
+
+// What a live run is doing, for people. Admission counts job folders and slot locks, and never looks at these words.
+
+// Written to "progress" when the agent's process starts, until the agent says something. It is blank, so no page
+// shows it, and it crosses the relay like any progress.
+const AGENT_BEGAN: str = "\n"
+const NOT_BEGUN: str = "Approved. The agent has not started yet"
+
+/// Whether no agent works on a run with this status yet. An approval is not a start.
+fn before_start(status: str) -> bool { status == QUEUED || status == APPROVED }
+
+/// Whether its worker said that it waits for a free slot. Silence from a worker is not that, and can mean trouble.
+fn awaits_slot(r: Run) -> bool { r.status == APPROVED && r.waiting != NOT_BEGUN }
+
+/// The status of a run with a job and no open question. A worker claims a job before it asks whether it may start, so
+/// a claim proves nothing about the agent.
+fn run_phase(r: Run, dir: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$dir/claimed") ?? false) { return if r.status == APPROVED { APPROVED } else { QUEUED } }
+    if std.sys.Fs.exists("$dir/holding") ?? false { return APPROVED }
+    if std.sys.Fs.exists("$dir/progress") ?? false { return RUNNING }
+    // GitHub work has no agent and takes no slot. It goes on as soon as it is approved.
+    if r.publish && r.status == APPROVED { return RUNNING }
+    // Running stays, for workers of an earlier build that go on through an update.
+    if one_of([APPROVED, DECLINING, RUNNING], r.status) { r.status.clone() } else { QUEUED }
+}
+
+/// Why an approved run has no agent yet.
+fn start_wait(mut db: bsqlite.Database, s: State, r: Run) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    // A worker behind a link does not say that it waits for a slot, so do not guess it.
+    if !(std.sys.Fs.exists("${r.job}/holding") ?? false) { return NOT_BEGUN.clone() }
+    let born = num_at(read_sql(mut db, "SELECT COALESCE(MIN(at), 0) FROM steps WHERE run = ?", [num(r.id)])?, 0, 0).to_i64()
+    if !awake_to_start(s.sleep, r.node, owner_started(r), born, r.id) { return WAKE_WAIT.clone() }
+    let name = worker_name(s, r.node)
+    if is_paused(s, r.node) { return "Waiting for a free slot. $name is paused" }
+    let lease = benchmark_state(s, r.node)
+    if !lease.is_empty() { return "$lease on $name" }
+    let cap = effective_slots(s, r.node)
+    let most = slots_of(s, r.node)
+    let why = if cap.slots == most { "$most at once" } else { "${cap.slots} of $most allowed now · ${cap.reason}" }
+    "Waiting for a free slot on $name ($why)"
+}
