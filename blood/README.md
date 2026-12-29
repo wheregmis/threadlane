@@ -546,8 +546,14 @@ allowed and can remove it. In the terminal, use `threadlane approvals` and
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use `threadlane reply T-1 "CSV"`. The agent continues in the same session and worktree,
-without another approval. While it waits, it does not hold a machine.
+use the command printed by `threadlane inbox`, for example
+`threadlane reply T-1 --decision 42-381760819 "CSV"`. The decision ID prevents a late
+reply from becoming a follow-up. Ordinary choices send text. They cannot
+move a session or grant access. Delegated work starts a fresh session on
+the same worker and worktree. Only the explicit normal-approvals choice
+changes its scope. The other choice continues with existing restrictions.
+Use `approve` and `decline` for approval requests. While a question waits,
+it does not hold a machine.
 
 An agent can also suggest separate tasks at the end of a run or a chat. Its own task
 is done, and Inbox asks once whether to start the suggestions. Tasks suggested by a

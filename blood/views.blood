@@ -571,6 +571,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
     let i = job.project
     let j = job.index
     let run = s.projects[i].runs[j]
+    let chat_reply = many == 0 && job.request == ASK_REQUEST && s.projects[i].tasks[run.task].kind == CHAT && !owner_asks(run)
     let name = ask_id(s, job)
     let writing = s.view.why_for == name
     let card = framed(mut v, 16.0)
@@ -578,22 +579,22 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
         v.row("source", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER)
             let quiet = muted(mut v)
-            v.text("words", if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
+            v.text("words", if chat_reply { "Text reply to ${worker(run, s.options)} · Same permissions" } else if many == 0 { "${worker(run, s.options)} is waiting for you" } else { "${project_name(s.projects[i])} · ${called(s.projects[i], run.task)} · ${worker(run, s.options)}" }, quiet)
         }
-        let lines = std.text.lines(job.question)
+        let plan = std.json.decode<Plan>(run.plan) ?? Plan {}
+        let lines = std.text.lines(if job.request == ASK_REQUEST && !plan.ask.is_empty() { plan.ask.clone() } else { job.question.clone() })
         let title = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         if !lines.is_empty() { para(mut v, "title", ask_title(worker_text(s.options, run.node, lines[0])), title) }
         // The rows below already show an agent's choices.
         let offered = choices(run)
-        let shown = !offered.is_empty() && lines.len() == offered.len() + 1
         // A plan with several tasks has a row for each, to tick only some.
-        let managed = (std.json.decode<Plan>(run.plan) ?? Plan {}).manage.is_some()
+        let managed = plan.manage.is_some()
         let (steps, rest) = plan_rows(if job.request == PLAN_REQUEST && !managed { job.question.clone() } else { "" })
         let cleared = cleared_of(s, job)
         if steps.len() > 1 {
             v.col("steps", ui.Box { gap: 6.0 }) { mut v => for n in 0..steps.len() { step_row(mut v, steps[n], n + 1, !cleared.contains(n + 1)) } }
             for n in 0..rest.len() { para(mut v, "rest$n", if rest[n].is_empty() { " " } else { rest[n].clone() }, face(mut v, 12.0, ui.FACE_MONO, SOFT)) }
-        } else if lines.len() > 1 && !shown {
+        } else if lines.len() > 1 {
             // Approving runs exactly this text, so show all of it unformatted.
             let well = v.style(ui.Style { bg: .Some(rgb(v, BG)), radius: 8.0, pad: ui.Insets.all(12.0) })
             v.col("detail", ui.Box { gap: 4.0, style: well }) { mut v =>
@@ -602,15 +603,17 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             }
         }
         if job.request == ASK_REQUEST {
+            let recovery = s.projects[i].tasks[run.task].kind == RECOVERY_TASK
+            if !chat_reply { para(mut v, "effect", decision_effect(s, run, recovery), muted(mut v)) }
             if owner_asks(run) {
-                para(mut v, "owner", "Only you can answer this decision. Existing permissions still apply.", meta(mut v))
+                para(mut v, "owner", "Only you can answer.", meta(mut v))
                 let context = spoken(run)
                 if !context.is_empty() { para(mut v, "context", context, muted(mut v)) }
             }
             let (pick, why) = recommended(run)
             v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
             if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
-            if many == 0 || s.projects[i].tasks[run.task].kind == RECOVERY_TASK { return }
+            if many == 0 || recovery { return }
             if writing {
                 let box = framed(mut v, 8.0)
                 v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
