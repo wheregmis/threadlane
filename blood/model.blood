@@ -165,7 +165,6 @@ namespace threadlane
     back: bool = false
     jump: bool = false
     talk: str = ""
-    new_reply: bool = false
     // Agents' copies of projects.
     copies: Copies = Copies {}
     // The agent with a role that is picked for the next run, and the one being written.
@@ -226,6 +225,8 @@ struct State {
     watched: Vec<u64> = []
     routine_cursor: u64 = 0
     routine_known: bool = false
+    new_reply: bool = false
+    history_y: f32 = 0.0
     routine_notice_rev: u64 = 0
     digest_week: u64 = 0
     badge: u64 = 0
@@ -371,7 +372,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.view.page != .Chat { return }
             let mark = talk_mark(s)
             if mark != s.view.talk {
-                if s.view.back { s.view.new_reply = true }
+                if s.view.back { s.new_reply = true }
                 else { show_latest(mut s) }
             }
             s.view.talk = move mark

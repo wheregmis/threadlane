@@ -107,25 +107,35 @@ fn talk_mark(s: State) -> str {
 fn chat_column() -> ui.Id { ui.key("window").child("middle").child("project").child("page").child("column") }
 
 /// Show the newest message, once the next frame has a place for it.
-fn show_latest(mut s: State) { s.view.back = false; s.view.new_reply = false; s.view.jump = true }
+fn show_latest(mut s: State) { s.view.back = false; s.new_reply = false; s.view.jump = true }
 
 /// Moves the thread there. A command cannot scroll, so the window's loop calls this between frames. A scroll that is
 /// sent past its end comes to rest at the end.
 fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
-    if !s.view.jump { return }
+    if !s.view.jump && !(s.view.page == .Chat && s.view.back) { return }
+    let thread = chat_column().child("talk").child("thread")
+    if s.view.back {
+        let y = scene.scroll_of(thread)
+        let down = y > s.history_y
+        s.history_y = y
+        let .Some(range) = scene.scroll_range_of(thread) else { return }
+        if !down || y < range.most { return }
+        show_latest(mut s)
+    }
     s.view.jump = false
     let now = scene.now_ns
-    let _ = scene.eph.scroll_by(chat_column().child("talk").child("thread"), 10000000.0, 10000000.0, now)
+    let _ = scene.eph.scroll_by(thread, 10000000.0, 10000000.0, now)
     scene.invalidate()
 }
 
 fn follow_talk(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) {
-    if !s.view.jump { return }
+    if !s.view.jump && !(s.view.page == .Chat && s.view.back) { return }
     let at = r.find_slot(ui.app.MAIN) ?? return
     let .Some(w) = r.take_slot(at) else { return }
+    let paused = s.view.back
     keep_latest(mut s, mut w.session.scene)
     r.restore_slot(at, move w)
-    r.invalidate(ui.app.MAIN)
+    if !paused || !s.view.back { r.invalidate(ui.app.MAIN) }
 }
 
 fn transcript(s: State, mut v: ui.View<Msg>) {
@@ -146,7 +156,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                 }
                 // Only the first turn of the wheel is taken, to stop following new words. The page scrolls by itself then.
                 if !s.view.back { v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _ } => if dy < 0.0 { .Send(.ReadBack) } else { .Pass }, _ => .Pass } } }
-                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => button(mut v, "latest", "chevron.down", if s.view.new_reply { "New activity · Latest message" } else { "Latest message" }, .Secondary, .Latest) } }
+                if s.view.back { v.row("newest", ui.Box { justify: .Center }) { mut v => if s.new_reply { para(mut v, "activity", "New activity", face(mut v, 13.0, ui.FACE_REGULAR, SOFT)) }; button(mut v, "latest", "chevron.down", "Latest message", .Secondary, .Latest) } }
             }
             if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
             message_box(s, mut v)
