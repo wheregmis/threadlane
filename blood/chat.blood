@@ -145,7 +145,7 @@ fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
     }
     if s.view.back {
         let y = scene.scroll_of(thread)
-        let down = y > s.history_y
+        let down = s.history_y >= 0.0 && y > s.history_y
         s.history_y = y
         let .Some(range) = scene.scroll_range_of(thread) else { return }
         if !down || y < range.most { return }
