@@ -1,11 +1,11 @@
 namespace threadlane
 
-fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "" ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn queue(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx => queue_in_tx(mut tx, mut s, i, k, r, source)? }?
 }
 
 /// The caller holds the write transaction, including any checks on the action being claimed.
-fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "" ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn queue_in_tx(mut db: bsqlite.Database, mut s: State, i: u64, k: u64, r: Run, source: str = "") -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if away(s.projects[i], k) > 0 {
         s.view.notice = "Restore ${tag(s.projects[i], k)} first. It is ${if away(s.projects[i], k) == LATER { "set aside for later" } else { "archived" }}."
         return false
