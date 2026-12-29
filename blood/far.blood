@@ -16,7 +16,8 @@ namespace threadlane
 // v30 adds the scoped pull request workspace and its exact revision work request.
 // v31 adds the durable owner-approved merge intent and cancellation.
 // v32 adds the start of a long chat, more of a long list and the answer to copy.
-const FAR_VERSION: u64 = 32
+// v33 carries recorded decision provenance and run IDs in history.
+const FAR_VERSION: u64 = 33
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -193,7 +194,7 @@ priv fn do_wish(mut db: bsqlite.Database, mut s: State, raw: str) -> str needs {
         std.sys.Fs.make_dir_all("${s.home}/drafts") ?? {}
         let _ = save_projects(s.view.sheet.path, w.text)
     }
-    act(mut db, mut s, w.msg) catch { e => { s.view.save_error = true; s.view.notice = bsqlite.error_text(e) } }
+    act(mut db, mut s, w.msg, "Linked client") catch { e => { s.view.save_error = true; s.view.notice = bsqlite.error_text(e) } }
     let _ = ensure_hub(s.home)
     let p = s.projects[s.project].clone()
     let back = Wish { msg: .Tick, view: s.view.clone(), at: place_of(s), draft: p.draft, task_draft: p.task_draft, images: packed(s) }
@@ -404,7 +405,7 @@ fn for_board(msg: Msg) -> bool {
         .WorkflowCreate | .WorkflowStart(_) | .WorkflowReview(_) | .PrWork(_, _, _, _, _) => true
         .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel | .PrStatus(_) => false
         .SettingsTab(_, fresh) => fresh
-        .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
+        .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls || page == .Approvals || page == .History
         .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
             | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .RoutineNotify(_, _) | .SaveProject | .PutProject(_)
@@ -541,6 +542,11 @@ test "a linked space has the other computer's board, and a click is done there" 
         let _ = sync(mut here, mut s)?
         assert put_view(mut s, back.view, back.at)
         assert s.projects[0].tasks.len() == 2 && s.projects[0].tasks[1].text == "Second" && s.home == "/here" && num_at(here.query("SELECT COUNT(*) FROM rules")?, 0, 0) == 0
+        let run = enqueue(mut there, one, Run { task: 0, agent: "Codex", status: "", publish: true })?
+        let _ = there.exec("UPDATE runs SET request = '/draft', question = 'Publish?' WHERE id = $run")?
+        let _ = do_wish(mut there, mut far, std.json.encode(wish_of(s, .Answer(run, "/draft", true))))?
+        let history = std.json.decode<Wish>(do_wish(mut there, mut far, std.json.encode(wish_of(s, .Go(.Approvals))))?) ?? fail bsqlite.Error.Corrupt
+        assert history.view.decided[0].provenance == "Linked client · This draft PR only"
         // The other computer can count its projects differently. A click for one that it does not have does nothing.
         let swapped = State { projects: [Project { id: 8 }, Project { id: 1, tasks: [Task { id: 5 }, Task { id: one }] }], home: "/there" }
         assert go_to(mut swapped, Aim { project: 1, task: one, node: "Local" }) && swapped.project == 1 && swapped.task == .Some(1)
@@ -581,6 +587,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "32 6704205105397854248"
+        assert "$FAR_VERSION ${hash_of(all)}" == "33 9077523522929331598"
     }
 }

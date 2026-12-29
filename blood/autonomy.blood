@@ -75,7 +75,7 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
         let rows = read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND id <= ? ORDER BY id LIMIT 2", [num(goal), num(r.id)])?
         if rows.len() != 1 || !read_sql(mut tx, "SELECT task FROM routines WHERE task = ?", [num(goal)])?.is_empty() { return false }
         let question = plan_question(plan, r, s.team)
-        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1 FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(question), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
+        if run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, auto, delivered, source, scope) SELECT id, '$PLAN_REQUEST', ?, 'allow', ?, 1, 1, 'Automatic · goal plan', 'This plan only' FROM runs WHERE id = ? AND live = 1 AND stop = 0", [txt(question), num(unix_now().to_u64()), num(r.id)])? != 1 { return false }
         let done = reply.clone()
         done.output = "${a.message}\n\nStarted automatically after checking the project, agents and dependencies.\n$question".trim()
         finish(mut tx, r, done)?
@@ -203,12 +203,14 @@ test "a goal delegates once, reviews changes once and treats the review as text"
         set_option(mut db, "ceiling", "auto")?
         let _ = sync(mut db, mut s)?
         child.job = "/board/job"
+        let _ = run_sql(mut db, "UPDATE runs SET job = ? WHERE id = ?", [txt(child.job), num(child.id)])?
         std.sys.Fs.make_dir_all("/board/job/.ask-start") ?? fail bsqlite.Error.Io
         assert save_projects("/board/job/ticket", "ticket")
         assert save_projects("/board/job/.ask-start/question", "Start Codex on Local in a worktree of /code?")
         watch(mut db, s, child, false)?
         deliver(mut db, s)?
         assert (std.sys.Fs.read_text("/board/job/.ask-start/answer") ?? "") == "allow"
+        assert decisions(mut db, 1)?[0].provenance == "Automatic · delegated start · This launch only"
         set_option(mut db, "auto-reviews:1", "0")?
         let _ = sync(mut db, mut s)?
         assert !review_changes(mut db, s, child, done)?
@@ -340,6 +342,7 @@ test "both version 24 layouts retain their data after the worker merge" {
             // Keep the fixture realistic as later migrations add their own fields/triggers.
             let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL DEFAULT 0, chat INTEGER NOT NULL DEFAULT 0)")?
             let _ = db.exec("CREATE TABLE routines(id INTEGER PRIMARY KEY)")?
+            let _ = db.exec("CREATE TABLE decisions(id INTEGER PRIMARY KEY, run INTEGER NOT NULL, request TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0)")?
             let _ = db.exec("CREATE TABLE runs(id INTEGER PRIMARY KEY, task INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '', request TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT 0, publish INTEGER NOT NULL DEFAULT 0, live INTEGER NOT NULL DEFAULT 0, $column TEXT NOT NULL DEFAULT '')")?
             let _ = db.exec("INSERT INTO runs($column) VALUES('kept')")?
             let _ = db.exec("PRAGMA user_version=24")?

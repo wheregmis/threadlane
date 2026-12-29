@@ -232,7 +232,7 @@ fn follow_through(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, mut 
                 let pending = read_sql(mut tx, "SELECT plan FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])?
                 if !pending.is_empty() && (std.json.decode<Plan>(text_at(pending, 0, 0)) ?? Plan {}).owner { said.push("$name needs the person's own decision; its question is still in Inbox."); continue }
                 if words.is_empty() { said.push("$name waits for an answer, so it was not started again."); continue }
-                let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto) SELECT id, request, question, ?, 1, ?, 1 FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
+                let _ = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, delivered, at, auto, source, scope) SELECT id, request, question, ?, 1, ?, 1, 'Lead · automatic reply', 'This question only' FROM runs WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [txt(c.text.trim()), num(unix_now().to_u64()), num(p.runs[j].id)])?
                 asked = run_sql(mut tx, "UPDATE runs SET status = '$DONE', plan = '', request = '', question = '', live = 0 WHERE id = ? AND request = '$ASK_REQUEST' AND live = 1", [num(p.runs[j].id)])? == 1
             }
             // One that cannot start gives way to one that can.

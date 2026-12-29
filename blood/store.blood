@@ -3,7 +3,7 @@ namespace threadlane
 // The hub, the desktop and the terminal commands share this database. Each one keeps a copy in
 // `State` and loads only what is new, so a write is visible everywhere after the next `sync`.
 // Older boards would try to use a stable worker ID as its hostname.
-const SCHEMA_VERSION: u64 = 34
+const SCHEMA_VERSION: u64 = 35
 const SCHEMA: [str; 8] = [
     "CREATE TABLE projects(id INTEGER PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', task_draft TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE tasks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, title TEXT NOT NULL, chat INTEGER NOT NULL DEFAULT 0, after TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL)",
@@ -191,6 +191,11 @@ fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } 
             if !routine { for sql in SCHEMA_33 { let _ = tx.exec(sql)? } }
         }
         if found < 34 && num_at(tx.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='merge_queue'")?, 0, 0) == 0 { let _ = tx.exec(SCHEMA_34)? }
+        if found < 35 {
+            let _ = tx.exec("CREATE INDEX decisions_run_request ON decisions(run, request)")?
+            let _ = tx.exec("ALTER TABLE decisions ADD COLUMN source TEXT NOT NULL DEFAULT ''")?
+            let _ = tx.exec("ALTER TABLE decisions ADD COLUMN scope TEXT NOT NULL DEFAULT ''")?
+        }
         if found < SCHEMA_VERSION { let _ = tx.exec("PRAGMA user_version=$SCHEMA_VERSION")? }
     }?
 }
@@ -308,12 +313,12 @@ fn take_turns(mut db: bsqlite.Database, s: State) -> bool needs { std.sys.Fs } f
 }
 
 /// Record an answer for the hub to deliver. It counts only for the question that is still open.
-fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn answer(mut db: bsqlite.Database, run: u64, request: str, ok: bool, note: str = "", source: str = "", rule: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // An agent's question needs words, see reply_to.
     if request.is_empty() || request == ASK_REQUEST { return false }
     db.transaction_immediate { mut tx =>
-        let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at) SELECT id, request, question, ?, ? FROM runs WHERE id = ? AND request = ? AND live = 1",
-            [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), num(run), txt(request)])?
+        let made = run_sql(mut tx, "INSERT INTO decisions(run, request, question, answer, at, source, scope) SELECT id, request, question, ?, ?, ?, CASE WHEN request = '$PLAN_REQUEST' THEN 'This plan only' WHEN publish = 1 AND plan = '' THEN 'This draft PR only' WHEN publish = 1 THEN 'This GitHub batch only' ELSE ? END FROM runs WHERE id = ? AND request = ? AND live = 1",
+            [txt(if ok && request == PLAN_REQUEST && (note == "later" || !only_of(note).is_empty()) { note.clone() } else if ok { "allow" } else if note.trim().is_empty() { "deny" } else { "$DENY_NOTE${short_label(note.trim(), 2000)}" }), num(unix_now().to_u64()), txt(source), txt(if rule.is_empty() { "This request only" } else { rule_scope(rule) }), num(run), txt(request)])?
         if made == 1 {
             let _ = run_sql(mut tx, "UPDATE runs SET request = '', question = '', status = ? WHERE id = ?",
                 [txt(if ok { APPROVED } else { DECLINING }), num(run)])?
@@ -336,11 +341,11 @@ fn unread(r: Run) -> bool {
 fn taken_back(r: Run) -> bool { (r.status == CANCELLED && r.output == TAKEN) || (r.status == DECLINED && r.output == "$REFUSED$TAKEN") }
 
 /// Take a message back before an agent reads it. False when that is too late.
-fn take_back(mut db: bsqlite.Database, r: Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn take_back(mut db: bsqlite.Database, r: Run, source: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !unread(r) { return false }
     if run_sql(mut db, "UPDATE runs SET status = '$CANCELLED', output = ?, waiting = '', live = 0 WHERE id = ? AND live = 1 AND job = '' AND request = ''", [txt(TAKEN), num(r.id)])? == 1 { return true }
     // A worker already asks whether to start it.
-    answer(mut db, r.id, r.request, false, TAKEN)?
+    answer(mut db, r.id, r.request, false, TAKEN, source)?
 }
 
 /// End a run. One that no machine has started is withdrawn at once. Its worker ends any other.

@@ -118,7 +118,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
             let r = p.runs[j]
             if owner_asks(r) { return "$name waits for the person's own decision in Inbox." }
             if away(p, k) > 0 || (r.session.is_empty() && r.request != ASK_REQUEST) { return "$name has no session to continue." }
-            if r.request == ASK_REQUEST { return if reply_to(mut db, c.task, r, c.text, [], false)? { "Answered $name." } else { busy } }
+            if r.request == ASK_REQUEST { return if reply_to(mut db, c.task, r, c.text, [], false, "Lead")? { "Answered $name." } else { busy } }
             clear_wait(mut db, c.task)?
             let next = Run { task: 0, agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), status: "", node: r.node.clone(), session: r.session.clone(), tree: r.tree.clone(), prompt: c.text.trim(), approved: true }
             if enqueue(mut db, c.task, next)? == 0 { busy } else { "Sent your message to $name." }

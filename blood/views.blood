@@ -860,6 +860,7 @@ fn history(s: State, mut v: ui.View<Msg>) {
     v.scroll("runs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let room = 100 * (s.view.more + 1)
         let shown = 0u64
+        let decision = 0u64
         for n in 0..p.runs.len() {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
@@ -881,6 +882,13 @@ fn history(s: State, mut v: ui.View<Msg>) {
                 let used = use_words(run.used)
                 if !narrow(mut v) && !used.is_empty() { v.text("used", used, small) }
                 run_columns(mut v, worker(run, s.options), if run.live { "" } else { ago(s.now, run.at) }, run.status)
+            }
+            while decision < s.view.decided.len() && s.view.decided[decision].run >= run.id {
+                let d = s.view.decided[decision]
+                if d.run == run.id && d.task == p.tasks[run.task].id {
+                    para(mut v, "decision$decision", "${d.verdict} · ${decision_detail(d)}", meta(mut v))
+                }
+                decision += 1
             }
         }
     }
