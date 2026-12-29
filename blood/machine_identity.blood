@@ -14,10 +14,14 @@ fn worker_text(options: Vec<Choose>, node: str, text: str) -> str {
     text.replace("on $node", "on $label").replace("from $node", "from $label")
 }
 
+// Worker names cannot contain tabs. A printable prefix alone could also
+// be the beginning of a historical display name.
+const WAIT_MACHINE: str = "machine=\t"
+
 // The hub records the worker ID, since a name can change before the next
 // dispatch. Leave older, unmarked reasons intact as historical observations.
 fn worker_wait_words(s: State, saved: str) -> str {
-    let prefix = "machine="
+    let prefix = WAIT_MACHINE
     if saved.starts_with(prefix) {
         for ending in [" is paused", " is updating"] {
             if saved.ends_with(ending) && saved.len() > prefix.len() + ending.len() {
@@ -26,14 +30,14 @@ fn worker_wait_words(s: State, saved: str) -> str {
             }
         }
     }
-    let pressure = "Resource pressure: machine="
+    let pressure = "Resource pressure: ${WAIT_MACHINE}"
     if saved.starts_with(pressure) {
         let tail = saved[pressure.len()..saved.len()]
         let split = tail.find(": ") ?? return saved.clone()
         return "Resource pressure: ${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
     }
     if saved.starts_with("Benchmark ") {
-        let mark = " on machine="
+        let mark = " on ${WAIT_MACHINE}"
         let split = saved.find(mark) ?? return saved.clone()
         return "${saved[0..split]} on ${wait_machine(s, saved[split + mark.len()..saved.len()].clone())}"
     }
@@ -76,8 +80,8 @@ fn run_place(s: State, project: u64, r: Run) -> str {
         if wait == "$node is busy" { wait = "Busy" }
         else if wait.starts_with("$node is busy (") {
             wait = wait.replace("$node is busy (", "Busy (effective capacity ")
-        } else if r.waiting == "machine=$node is paused" { wait = "Machine paused" }
-        else if r.waiting == "machine=$node is updating" { wait = "Machine updating" }
+        } else if r.waiting == "${WAIT_MACHINE}$node is paused" { wait = "Machine paused" }
+        else if r.waiting == "${WAIT_MACHINE}$node is updating" { wait = "Machine updating" }
         else if wait == "${r.agent} is not available on $node" { wait = "${r.agent} is not available on $label" }
         else if wait.starts_with("$node does not have fresh required capabilities: ") { wait = "$label${wait[node.len()..wait.len()]}" }
         else if wait.ends_with(" is not set up on $node. Set it up in Machines") { wait = wait.replace(" is not set up on $node. Set it up in Machines", " is not set up on $label. Set it up in Machines") }
