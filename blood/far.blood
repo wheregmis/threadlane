@@ -5,7 +5,8 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 21
+// v20 uses the corrected Blood 0.0.26 content hash. Old peers must reconnect with a matching version.
+const FAR_VERSION: u64 = 22
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -394,14 +395,14 @@ fn for_board(msg: Msg) -> bool {
         .WorkflowNew(_) | .WorkflowField(_, _, _) | .WorkflowStep(_, _) | .WorkflowCancel => false
         .SettingsTab(_, fresh) => fresh
         .Go(page) => page == .Machines || page == .Settings || page == .Usage || page == .Pulls
-        .AddMachine(_) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
+        .AddMachine(_) | .DetachProject(_, _) | .Join(_) | .FollowLink | .Unfollow(_, _) | .ReviewLink(_) | .ReviewWork(_) | .SendReview(_) | .Switch(_) | .Unlink(_) | .UpdateMachine(_) | .RunTeam | .Auto
             | .Resume(_) | .TakeBack(_) | .Publish(_) | .Answer(_, _, _) | .Refuse(_, _) | .Save(_) | .Never(_) | .StartOnly(_, _) | .Hold(_) | .HoldAll(_) | .Run
             | .Submit | .AddRepos(_) | .MainRepo(_) | .MakeProject | .After(_) | .Plan | .Stop(_) | .StopAll(_) | .AddRoutine | .Wake(_) | .Pause(_) | .Drop(_) | .SaveProject | .PutProject(_)
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
             | .SyncModels | .Period(_) | .SaveBase => true
-        .MachineHost(_) | .MachineName(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
+        .MachineHost(_) | .MachineName(_) | .MachineFolder(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
             | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .NewRoutine(_) | .EditRoutine(_) | .Role(_)
             | .MemberName(_) | .MemberAbout(_) | .MemberBackup(_) | .MemberMode(_) | .MemberMost(_) | .Manage | .OldProjects | .ProjectText(_)
@@ -569,6 +570,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "21 8457128058609022237"
+        assert "$FAR_VERSION ${hash_of(all)}" == "22 9310991773519313759"
     }
 }

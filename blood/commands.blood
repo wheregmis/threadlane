@@ -456,7 +456,7 @@ priv fn chat_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
     if !node.is_empty() && !s.nodes.contains(node) { return problem("There is no machine $node.") }
     if !enter_or_add(mut db, mut s, cwd)? { return problem("Cannot add $cwd.") }
     let i = s.project
-    for x in 0..s.nodes.len() { if s.nodes[x] == node { s.target = x } }
+    for x in 0..s.nodes.len() { if s.nodes[x] == node { s.target = x; s.view.route_default = false } }
     // The window's unsent message stays as it is.
     s.projects[i].draft = args[1].clone()
     send_chat(mut db, mut s, false)?
@@ -734,13 +734,17 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         say("Removed ${args[2]}.")
         return 0u8
     }
-    if n >= 3 && args[1] == "add" {
+    if n >= 3 && (args[1] == "add" || args[1] == "connect") {
         let trust = flag(mut args, "--trust")
+        let folder = flag(mut args, "--folder")
         if args.len() < 3 || args.len() > 4 { return problem(usage) }
-        if !enter(mut s, cwd) { return no_folder(cwd) }
-        let (j, wrong) = typed_machine(args[2], if args.len() == 4 { args[3].clone() } else { "" }, s.projects[s.project].id)
+        let attach = args[1] == "add"
+        if attach && !enter(mut s, cwd) { return no_folder(cwd) }
+        if !attach && !folder.is_empty() { return problem("Use machines add with --folder to attach a project.") }
+        let (j, wrong) = typed_machine(args[2], if args.len() == 4 { args[3].clone() } else { "" }, if attach { s.projects[s.project].id } else { 0 })
         if !wrong.is_empty() { return problem(wrong) }
-        say("Setting up ${j.host} for ${project_name(s.projects[s.project])}. This can take a few minutes…")
+        j.folder = move folder
+        say(if attach { "Setting up ${j.host} for ${project_name(s.projects[s.project])}. This can take a few minutes…" } else { "Connecting ${j.host}. This can take a few minutes…" })
         let end = join_machine(mut db, s.home, j, trust)?
         if !end.key.is_empty() { return problem("This computer has not connected to ${end.host} before. It shows the key ${end.key}. If that is your computer, run the same command with --trust ${end.key}") }
         if !end.problem.is_empty() { return problem("${JOIN_STEPS[end.step]}: ${end.problem}") }
@@ -749,9 +753,27 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         for note in end.notes { say(note) }
         return 0u8
     }
+    if n == 3 && args[1] == "detach" {
+        if !enter(mut s, cwd) { return no_folder(cwd) }
+        let wrong = detach_place(mut db, s, args[2], s.projects[s.project].id)?
+        if !wrong.is_empty() { return problem(wrong) }
+        say("Detached this project from ${args[2]}. The remote checkout is unchanged.")
+        return 0u8
+    }
+    if n == 4 && args[1] == "role" {
+        if !enter(mut s, cwd) { return no_folder(cwd) }
+        let m = find_member(s.team, args[2]) ?? return problem("There is no team member ${args[2]}.")
+        let node = if args[3] == "any" { "" } else { args[3].clone() }
+        let p = s.projects[s.project]
+        if !node.is_empty() && (!role_eligible(s, node, p.id)) { return problem("Choose Local or a non-guest machine with this project set up.") }
+        set_option(mut db, role_key(p.id, m.name), node)?
+        say(if node.is_empty() { "${m.name} uses the project default." } else { "${m.name} runs on $node in ${project_name(p)}." })
+        return 0u8
+    }
     if n == 3 && args[1] == "home" {
         if !enter(mut s, cwd) { return no_folder(cwd) }
         if args[2] != "any" && !s.nodes.contains(args[2]) { return problem("There is no machine ${args[2]}.") }
+        if args[2] != "any" && !has_project(s, args[2], s.projects[s.project].id) { return problem("Set this project up on ${args[2]} first.") }
         set_option(mut db, "machine:${s.projects[s.project].id}", if args[2] == "any" { "" } else { args[2] })?
         say(if args[2] == "any" { "Work here runs on any machine." } else { "Work here runs on ${args[2]}." })
         return 0u8

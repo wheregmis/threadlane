@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 20
+const RELAY_VERSION: u64 = 21
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -33,7 +33,8 @@ const FRAME_LIMIT: u64 = 16777216
 @derive(std.Json) struct Station {
     node: str
     workspace: str
-    // The projects that Threadlane set up here, see join.blood. Without any, all work is in the workspace.
+    // Legacy workers explicitly have a single workspace; newly connected workers have an empty workspace.
+    // A mapped worker accepts only named projects, never an implicit fallback.
     @std.Json(omit_empty) projects: Vec<Checkout> = []
 }
 
@@ -141,7 +142,7 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
 
 fn read_station(home: str, node: str) -> Option<Station> needs { std.sys.Fs } {
     let cfg = std.json.decode<Station>(std.sys.Fs.read_text("$home/.threadlane-worker.json") ?? return .None) ?? return .None
-    if cfg.node == node && cfg.workspace.starts_with("/") { .Some(cfg) } else { .None }
+    if cfg.node == node && (cfg.workspace.is_empty() || cfg.workspace.starts_with("/")) && cfg.projects.all(|p| !p.name.is_empty() && p.dir.starts_with("/")) { .Some(cfg) } else { .None }
 }
 
 fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -501,6 +502,24 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "20\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+        assert std.text.join(rows, "\n") == "21\nTicket node agent prompt session title asked review delegated tree publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+    }
+}
+
+
+test "an enrolled worker without a named checkout advertises agents but never launches a ticket" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let cfg = Station { node: "office", workspace: "" }
+        let agents: Vec<str> = ["Codex"]
+        std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io
+        let ping = worker_sync(Exchange { node: "office" }, cfg, "/spool", agents) ?? fail bsqlite.Error.Io
+        assert ping.installed == agents && ping.id.is_empty()
+        for (i, place) in [(1u64, ""), (2u64, "unattached")] {
+            let ticket = Ticket { node: "office", agent: 0, prompt: "Do not run", review: true, place: place.clone() }
+            let job = ".job-$i"
+            let result = worker_sync(Exchange { node: "office", id: job.clone(), ticket: std.json.encode(ticket) }, cfg, "/spool", agents) ?? fail bsqlite.Error.Io
+            let reply = std.json.decode<Reply>(result.result) ?? fail bsqlite.Error.Io
+            assert reply.status == NO_START && reply.output.contains("not set up") && !(std.sys.Fs.exists("/spool/$job/claimed") ?? true)
+        }
     }
 }

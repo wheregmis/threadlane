@@ -795,6 +795,23 @@ that account. The worker takes the PATH of your login shell, so a CLI that
 works in a terminal there is found. The SSH login starts the worker automatically. No separate daemon or mount
 is required.
 
+### Reusable machines and project placement
+
+Connect a computer once from Machines (choose **No project yet**) or `threadlane machines connect HOST [NAME]`.
+Choose an existing SSH alias rather than overwriting it. Later select the machine and **Attach project**, or run
+`threadlane machines add HOST` from that project's checkout. It finds or clones the corresponding Git repository,
+with the existing Git-bundle fallback if the worker cannot reach origin. To use an existing remote folder, provide
+`--folder /absolute/path/on/worker`; a Git project must match the repository and a non-Git mapped folder runs read-only.
+No project is copied merely by connecting a machine. Detach removes only the local project's assignment (`threadlane
+machines detach HOST`); it leaves the machine and remote files intact, and refuses while that project's runs are live.
+
+In Machines, select the project and a worker, then pin all work for the project there or choose any eligible machine.
+Under **Team placement** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
+sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
+in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
+worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
+and pinned-project-worker gates and will not override a different role pin. The visual workflow remains local-only.
+
 ### On the desktop
 
 Add an alias to `~/.ssh/config`, for example

@@ -241,10 +241,12 @@ fn pickers(s: State, mut v: ui.View<Msg>) {
     v.col("targets", ui.Box { gap: 2.0 }) { mut v =>
         v.text("label", "Machine", quiet)
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        let route = route_for(s, s.projects[s.project].id, s.view.role)
+        choice(mut v, "automatic", "Project/team default", if route.is_empty() { "Any eligible" } else { route }, s.view.route_default, .Target(s.nodes.len()))
         for n in 0..s.nodes.len() {
             let name = s.nodes[n]
             choice(mut v, name, if n == 0 { "This computer" } else { name.clone() },
-                if is_paused(s, name) { "Paused" } else if busy(s, name) { "Busy" } else { "" }, s.target == n, .Target(n))
+                if !has_project(s, name, s.projects[s.project].id) { "Not attached" } else if is_paused(s, name) { "Paused" } else if busy(s, name) { "Busy" } else { "" }, !s.view.route_default && s.target == n, .Target(n))
         }
     }
 }
@@ -400,7 +402,7 @@ priv fn run_buttons(s: State, k: u64, running: bool, mut v: ui.View<Msg>) {
         if !phone(mut v) && !p.runs.any(|r| r.task == k && !r.session.is_empty() && !taken_back(r)) { button_sized(mut v, "attach", "photo", "Attach images", .Quiet, .Fill, .AddPics) }
         button_sized(mut v, "Run task", "play.fill", if last_run(p, k) is .None { "Run task" } else if lead { "Plan again" } else { "Run again · ${short_label(chosen(s), 12)}" }, .Primary, .Fill, .Run)
         if !lead && !s.team.is_empty() { button_sized(mut v, "all", "", "Run with whole team", .Secondary, .Fill, .RunTeam) }
-        if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "First free machine" } else { "Run on first free machine" }, .Secondary, .Fill, .Auto) }
+        if s.nodes.len() > 1 { button_sized(mut v, "auto", "", if narrow(mut v) { "Project routing" } else { "Run using project routing" }, .Secondary, .Fill, .Auto) }
     }
 }
 

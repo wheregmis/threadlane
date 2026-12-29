@@ -277,7 +277,7 @@ fn header(s: State, mut v: ui.View<Msg>) {
             else if s.view.page == .Pulls { ("Pull requests", "The open ones of every project on GitHub.") }
             else if s.view.page == .Usage { ("Usage", "What agents used, in every project.") }
             else if s.view.page == .Team { ("Team", "Agents with a role, for every project.") }
-            else { ("Machines", "The selected machine runs the next task.") }
+            else { ("Machines", "Connect machines once, then attach the projects and agents that can run there.") }
         v.row("header", ui.Box { align: .Center }) { mut v =>
             v.col("words", ui.Box { gap: 4.0 }) { mut v =>
                 v.text("name", name, title)

@@ -200,7 +200,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     let agent = agent_index(r.agent)
     if agent >= AGENTS.len() { return Choice { reason: "Unknown agent ${r.agent}" } }
     if !r.publish && find_member(s.team, r.role) is .Some(m) && m.most > 0 && taken(s, "", r.role) >= m.most { return Choice { reason: "${m.name} already has ${m.most} run${if m.most == 1 { "" } else { "s" }}" } }
-    let only = if r.node.is_empty() { home_of(s, s.projects[i].id) } else { r.node.clone() }
+    let only = if r.node.is_empty() { if r.delegated.is_empty() && !r.publish { route_for(s, s.projects[i].id, r.role) } else { home_of(s, s.projects[i].id) } } else { r.node.clone() }
+    if r.node.is_empty() && !role_home_of(s, s.projects[i].id, r.role).is_empty() && guest_of(s, only) > 0 { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
     let full = false
     let paused = ""
     let guest = ""
@@ -213,8 +214,23 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         }
     }
     for node in s.nodes { order.push(node.clone()) }
+    let dependency_node = ""
+    if r.tree == "*" && r.session.is_empty() && !r.publish {
+        for id in s.projects[i].tasks[r.task].after {
+            if spot(s.projects[i], id) is .Some(k) && last_work(s.projects[i], k) is .Some(n) {
+                let earlier = s.projects[i].runs[n]
+                if earlier.node.is_empty() || earlier.tree.is_empty() || earlier.tree == "*" { continue }
+                if !dependency_node.is_empty() && dependency_node != earlier.node { return Choice { reason: "Earlier work is on multiple machines. Merge those branches before creating new work." } }
+                dependency_node = earlier.node.clone()
+            }
+        }
+        if !dependency_node.is_empty() && !only.is_empty() && only != dependency_node { return Choice { reason: "Earlier work is on $dependency_node. Run there, or create a new task from the merged base." } }
+    }
     for node in order {
+        if !dependency_node.is_empty() && node != dependency_node { continue }
         if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
+        // A legacy SSH single-folder worker is usable when explicitly chosen, but is not a safe project match by default.
+        if only.is_empty() && s.ssh.contains(node) && !has_places(s, node) { continue }
         if !offers(s, node, agent) { continue }
         if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
         let refused = guest_refuses(s, node, s.projects[i], r, only)
