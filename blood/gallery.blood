@@ -657,3 +657,20 @@ test "gallery renders how an iPhone is connected" {
         shot(mut s, dir, "phone-linked", 1240.0, 760.0)
     }
 }
+
+test "gallery renders Chat on a phone" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
+        let s = State { space: MAIN, projects: [Project { id: 1, directory: "/code/shop", title: "Shop" }] }
+        s.spaces = [Space { name: MAIN, waiting: 0, host: "your Mac", trouble: "" }]
+        s.view.page = .Chat
+        shot(mut s, dir, "phone-chat", 440.0, 860.0)
+        // The room above the keyboard, on a large and on a small phone.
+        s.typing = true
+        shot(mut s, dir, "phone-chat-typing", 440.0, 573.0)
+        s.spaces[0].trouble = NO_MAC
+        s.view.notice = NOT_DONE
+        shot(mut s, dir, "phone-chat-lost", 440.0, 573.0)
+        shot(mut s, dir, "phone-chat-lost-small", 375.0, 390.0)
+    }
+}

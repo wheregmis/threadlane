@@ -294,7 +294,8 @@ func relayTalk(_ pairing: Pairing, _ role: RelayRole, patience: Int, _ open: () 
     var request = URLRequest(url: URL(string: "ws\(pairing.url.dropFirst(4))/v1/spaces/\(pairing.space)/peers/\(pairing.peer)/ws?role=\(role.rawValue)")!)
     request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
     let socket = relaySession.webSocketTask(with: request)
-    socket.maximumMessageSize = relayFrame
+    // It refuses a message of exactly this size, and a full frame is that long. RelayStream.open checks the real limit.
+    socket.maximumMessageSize = 2 * relayFrame
     socket.resume()
     try await withTaskCancellationHandler {
         let late = Task { try await Task.sleep(for: .seconds(patience)); socket.cancel() }
@@ -331,7 +332,7 @@ private func meet(_ socket: URLSessionWebSocketTask, _ role: RelayRole, _ pairin
 
 private func up(_ connection: NWConnection, _ socket: URLSessionWebSocketTask, _ stream: RelayStream) async throws {
     var stream = stream
-    while let data = try await connection.read(relayFrame - 16) { try await socket.send(.data(stream.seal(data))) }
+    while let data = try await connection.read(relayFrame / 2) { try await socket.send(.data(stream.seal(data))) }
 }
 private func down(_ socket: URLSessionWebSocketTask, _ connection: NWConnection, _ stream: RelayStream) async throws {
     var stream = stream
