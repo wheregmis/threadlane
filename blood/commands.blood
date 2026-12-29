@@ -727,6 +727,15 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
     let n = args.len()
     let usage = usage_of("machines")
     if n >= 3 && args[1] != "add" && args[1] != "connect" && args[1] != "role" && args[1] != "relay" && args[2] != "any" { args[2] = worker_id(s, args[2]) }
+    if n >= 3 && args[1] == "cleanup" {
+        let apply = args.contains("--apply")
+        let status = args.contains("--status")
+        let raw = flag(mut args, "--offset")
+        let offset = if raw.is_empty() { 0u64 } else { std.json.decode<u64>(raw) ?? return problem("Use a numeric offset.") }
+        args = args.filter(|a| a != "--apply" && a != "--status")
+        if args.len() != 3 || status && (apply || offset != 0) { return problem(usage) }
+        return cleanup_command(s, args[2], apply, offset, status)
+    }
     if n == 4 && args[1] == "rename" {
         let wrong = rename_worker(mut db, s, args[2], args[3])?
         if !wrong.is_empty() { return problem(wrong) }

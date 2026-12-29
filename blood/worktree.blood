@@ -121,6 +121,12 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     let made = if known.status == DONE { git(cwd, ["worktree", "add", "--quiet", "--", path.clone(), name.clone()]) }
         else { git(cwd, ["worktree", "add", "--quiet", "-b", name.clone(), "--", path.clone(), start.clone()]) }
     if made.status != DONE { return Reply { status: "Workspace failed", output: made.output.clone() } }
+    // Ownership is distinct from the optional review baseline. Even the
+    // simple HEAD path creates a managed checkout; never adopt a known branch.
+    if known.status != DONE {
+        let created = git(path, ["rev-parse", "HEAD"])
+        if created.status == DONE { let _ = git(cwd, ["config", "branch.$name.threadlane-owned", created.output]) }
+    }
     if known.status == DONE || (bases.is_empty() && start == "HEAD") { return Reply { status: DONE, output: move path } }
     if into.is_empty() { into = git(path, ["rev-parse", "HEAD"]).output }
     // Start from the work of the tasks this one waited for.

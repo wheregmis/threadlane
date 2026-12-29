@@ -206,6 +206,13 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     if !claim(dir) { return 2u8 }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
+    let tree_lock: Option<std.sys.Fs.Lock> = if !t.tree.is_empty() && t.tree != "*" {
+        let .Some(held) = tree_guard(home, t.tree, 15) else {
+            return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: "This task worktree is busy or its lock cannot be acquired." })) { 0u8 } else { 2u8 }
+        }
+        .Some(move held)
+    } else { .None }
+    defer { if move tree_lock is .Some(held) { held.release() } }
     // The copy of a finished task may have been cleaned up. Its branch has the work.
     if t.publish && !t.tree.is_empty() && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(home, cwd, t.tree, [], "") }
     for b in t.also { if t.publish && !t.tree.is_empty() && git(b.dir, ["rev-parse", "--verify", "--quiet", "refs/heads/${branch(t.tree)}"]).status == DONE { let _ = prepare(annex(home, b), b.dir, t.tree, [], "") } }
