@@ -767,26 +767,28 @@ test "portable dispatch sees occupied Local slots from another Space" {
         let root = temp.path()
         let a = space_home(root, "A")
         let b = space_home(root, "B")
-        let job = "$a/jobs/.job-active"
+        let a_jobs = "$a/jobs"
+        let b_jobs = "$b/jobs"
         let pool = "$b/links/linux"
-        let contender = "$b/jobs/.job-contender"
-        std.sys.Fs.make_dir_all(job) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(a_jobs) ?? { assert false; return }
         std.sys.Fs.make_dir_all(pool) ?? { assert false; return }
-        std.sys.Fs.make_dir_all(contender) ?? { assert false; return }
         assert save_projects("$root/codex", "#!/bin/sh\nexit 1\n")
         assert execute(std.sys.argv_command(["/bin/chmod", "700", "$root/codex"])).status == DONE
         std.sys.Env.Test.set("PATH", root)
         std.sys.Env.Test.set("THREADLANE_SPACES", root)
         std.sys.Env.Test.set("THREADLANE_RELAY_HOME", "")
         std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", a)
-        assert save_projects("$a/jobs/slots", "1")
-        let .Some(active) = take_slot(job) else { assert false; return }
+        let turns = physical_slots()
+        assert turns == "$root/jobs"
+        std.sys.Fs.make_dir_all(turns) ?? { assert false; return }
+        assert save_projects("$a_jobs/slots", "1")
+        let .Some(active) = (try_admit_slot(turns, a_jobs, "Local", 1) ?? .None) else { assert false; return }
 
         // B owns its own queue and worker mapping, but Local shares A's physical slots.
         std.sys.Env.Test.set("THREADLANE_BLOOD_HOME", b)
         assert save_projects(stamp_path(pool, "linux"), std.json.encode(["Codex"].to_vec()))
         let resources = Resources { cpu: 5, cores: 2, memory: 8000000, disk: 80000000 }
-        save_capacity("$b/jobs", "Local", resources, unix_now())
+        save_capacity(b_jobs, "Local", resources, unix_now())
         save_capacity(pool, "linux", resources, unix_now())
         let s = State {
             home: b.clone(), links: "$b/links", nodes: ["Local", "linux"], ssh: ["linux"],
@@ -813,34 +815,30 @@ test "portable dispatch sees occupied Local slots from another Space" {
         assert choose(s, 0, 0).node == "Local"
         s.projects[0].runs[0].tree = "*"
 
-        // B can still get a pinned ticket for approval. An approved contender
-        // may wait concurrently, but it cannot acquire A's physical slot.
-        assert save_projects("$b/jobs/slots", "1")
-        let watched = contender.clone()
+        // B tries the worker's admission step while A still holds its slot.
+        assert save_projects("$b_jobs/slots", "1")
+        let shared_turns = physical_slots()
+        assert shared_turns == turns
+        let contender_jobs = b_jobs.clone()
         scope {
-            let stop = fork {
-                let waiting = for _ in 0..40u64 {
-                    if std.sys.Fs.exists("$watched/holding") ?? false { break true }
-                    std.sys.Clock.sleep(std.time.millis(25))
-                } else { false }
-                std.sys.Clock.sleep(std.time.millis(550))
-                assert save_projects("$watched/stop", "")
-                waiting
+            let contender = fork {
+                let slot = try_admit_slot(shared_turns, contender_jobs, "Local", 1) ?? { assert false; .None }
+                if move slot is .Some(held) { held.release(); true } else { false }
             }
-            let next = take_slot(contender)
-            let admitted = if move next is .Some(held) { held.release(); true } else { false }
-            assert std.tasks.Task.join_ok(move stop)
+            let admitted = std.tasks.Task.join_ok(move contender)
             assert !admitted
         }
 
         // Stale Local resource readings still allow one slot, which is occupied.
-        save_capacity("$b/jobs", "Local", resources, unix_now() - PRESSURE_AGE - 1)
+        save_capacity(b_jobs, "Local", resources, unix_now() - PRESSURE_AGE - 1)
         assert effective_slots(s, "Local").sampled == 0 && local_slots_full(1)
         assert choose(s, 0, 0).node == "linux"
         active.release()
         // An old lock file on disk is harmless once the OS releases its lock.
-        save_capacity("$b/jobs", "Local", resources, unix_now())
+        save_capacity(b_jobs, "Local", resources, unix_now())
         assert !local_slots_full(1) && choose(s, 0, 0).node == "Local"
+        let .Some(free) = (try_admit_slot(turns, b_jobs, "Local", 1) ?? .None) else { assert false; return }
+        free.release()
     }
 }
 

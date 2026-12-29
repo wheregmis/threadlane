@@ -446,6 +446,21 @@ fn local_slots_full(limit: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
     (occupied_slots(turns) ?? return false) >= limit
 }
 
+fn try_admit_slot(turns: str, pool: str, node: str, seats: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let admission = std.sys.Fs.try_lock_path("$turns/admission")?
+    let .Some(gate) = move admission else { return .None }
+    defer gate.release()
+    let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
+    let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
+    let occupied = occupied_slots(turns)?
+    if measurement_waiting(turns) || occupied >= limit || occupied >= max { return .None }
+    for i in 0..MAX_WORKER_SLOTS {
+        let free = std.sys.Fs.try_lock_path("$turns/slot-$i")?
+        if move free is .Some(held) { return .Some(move held) }
+    }
+    .None
+}
+
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
 fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.path.parent(dir) ?? return .None
@@ -458,21 +473,10 @@ fn take_slot(dir: str, node: str = "Local", seats: u64 = 1, owner_at: u64 = 0) -
     while !(std.sys.Fs.exists("$dir/stop") ?? false) {
         sleep_beat(mut wake, std.sys.Clock.now(), std.sys.Clock.wall().ns)
         if !awake_to_start(wake, "Local", owner_at > 0, owner_at.to_i64()) { std.sys.Clock.sleep(std.time.millis(500)); continue }
-        let admission = std.sys.Fs.try_lock_path("$turns/admission") ?? return .None
-        if move admission is .Some(gate) {
-            defer gate.release()
-            let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
-            let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
-            let occupied = occupied_slots(turns) ?? return .None
-            if !measurement_waiting(turns) && occupied < limit && occupied < max {
-                for i in 0..MAX_WORKER_SLOTS {
-                    let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-                    if move free is .Some(held) {
-                        std.sys.Fs.remove("$dir/holding") ?? {}
-                        return .Some(move held)
-                    }
-                }
-            }
+        let admitted = try_admit_slot(turns, pool, node, seats) ?? return .None
+        if move admitted is .Some(held) {
+            std.sys.Fs.remove("$dir/holding") ?? {}
+            return .Some(move held)
         }
         std.sys.Clock.sleep(std.time.millis(500))
     }
