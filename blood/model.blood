@@ -230,6 +230,8 @@ struct State {
     catalog: Vec<Vec<Model>> = []
     settings: Settings = Settings {}
     door: PhoneDoor = PhoneDoor {}
+    // On a phone, whether its keyboard is open.
+    typing: bool = false
     // How iPhones connect through the person's relay, see phonelink.blood. The code in it never leaves this window.
     relay: PhoneLink = PhoneLink {}
     // This space, every one on this computer, and the name being typed for a new one.

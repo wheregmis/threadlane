@@ -286,11 +286,14 @@ fn entry(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| 
 
 /// A centred message for a screen with nothing on it. The caller draws the way forward in `next`.
 fn nothing(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, next: |mut ui.View<Msg>| -> ()) {
-    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets { bottom: 60.0 } }) { mut v =>
+    // A phone's keyboard leaves little room, and on a small phone none.
+    let tight = phone(mut v) && v.height() < 600.0
+    if tight && v.height() < 480.0 { v.spacer("empty", .Fixed(1.0), .Fill); return }
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets { bottom: if tight { 0.0 } else { 60.0 } } }) { mut v =>
         let disc = v.style(ui.Style { bg: .Some(rgb(v, RAISED)), radius: 14.0 })
-        v.row("disc", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: disc }) { mut v =>
+        if !tight { v.row("disc", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: disc }) { mut v =>
             icon(mut v, "icon", symbol, 20.0, MUTED)
-        }
+        } }
         v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
         let head = face(mut v, 16.0, ui.FACE_SEMIBOLD, INK)
         v.text("title", title, head)
