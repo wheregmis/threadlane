@@ -2,7 +2,7 @@ namespace threadlane
 
 // v1 reports detected platform and tools. Owner tags have a separate namespace;
 // a tag can never impersonate a detected OS or a tool installed on a worker.
-@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [] }
+@derive(std.Json) struct Capabilities { version: u64 = 0, detected: Vec<str> = [], sampled: i64 = 0 }
 const TOOL_CAPS: [str; 8] = ["git", "cargo", "make", "cmake", "go", "xcodebuild", "adb", "nvidia-smi"]
 fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let c = Capabilities { version: 1 }
@@ -25,13 +25,16 @@ fn detect_capabilities() -> Capabilities needs { std.sys.Fs, std.sys.Env, std.sy
     move c
 }
 fn capability_path(pool: str, node: str) -> str { "$pool/capabilities-$node.json" }
-fn save_capabilities(pool: str, node: str, c: Capabilities) needs { std.sys.Fs } { let _ = save_projects(capability_path(pool, node), std.json.encode(c)) }
+fn save_capabilities(pool: str, node: str, c: Capabilities) needs { std.sys.Fs, std.sys.Clock } {
+    let local = c.clone()
+    local.sampled = unix_now()
+    let _ = save_projects(capability_path(pool, node), std.json.encode(local))
+}
 fn capabilities_at(pool: str, node: str) -> Capabilities needs { std.sys.Fs, std.sys.Clock } {
     let path = capability_path(pool, node)
-    let at = stamp(path)
-    let now = std.sys.Clock.wall().ns
-    if at <= 0 || now < at || now - at > PRESSURE_AGE * 1000000000 { return Capabilities {} }
     let c = std.json.decode<Capabilities>(std.sys.Fs.read_text(path) ?? "") ?? Capabilities {}
+    let now = unix_now()
+    if c.sampled <= 0 || now < c.sampled || now - c.sampled > PRESSURE_AGE { return Capabilities {} }
     if c.version != 1 || c.detected.len() > 32 || !c.detected.all(|tag| valid_capability(tag)) { return Capabilities {} }
     move c
 }
