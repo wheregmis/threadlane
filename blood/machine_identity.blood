@@ -14,6 +14,48 @@ fn worker_text(options: Vec<Choose>, node: str, text: str) -> str {
     text.replace("on $node", "on $label").replace("from $node", "from $label")
 }
 
+// Keep placement separate from the recorded machine. Never run choose or poll
+// worker resources while drawing. The hub supplies its last effective capacity.
+fn pending_placement(r: Run) -> bool { r.live && (r.status == QUEUED || r.status == NEXT) }
+
+fn active_place(r: Run) -> bool { pending_placement(r) || r.status == RUNNING }
+fn placed_worker(s: State, project: u64, r: Run) -> str { "${run_name(r)}${run_place(s, project, r)}" }
+
+fn run_place(s: State, project: u64, r: Run) -> str {
+    if !pending_placement(r) {
+        return if r.node.is_empty() { "" } else { " on ${worker_name(s, r.node)}" }
+    }
+    let node = r.node.clone()
+    let source = if !r.job.is_empty() { "dispatched" } else if !r.session.is_empty() { "existing session" } else { "run choice" }
+    if node.is_empty() {
+        if r.delegated.is_empty() && !r.publish { node = role_home_of(s, project, r.role) }
+        source = "role assignment"
+        if node.is_empty() { node = home_of(s, project); source = "project default" }
+    }
+    let wait = if r.waiting == SOON { "" } else { r.waiting.clone() }
+    let where = ""
+    if !node.is_empty() {
+        let name = worker_name(s, node)
+        let missing = !s.nodes.contains(node)
+        let label = if name == node && node.starts_with("worker-") { if missing { "Removed machine" } else { "Unnamed machine" } } else { name.clone() }
+        where = " · Target: $label ($source)"
+        // The saved reason can contain the stable ID or a previous display name.
+        if wait == "$node is busy" { wait = "Busy" }
+        else if wait.starts_with("$node is busy (") {
+            wait = wait.replace("$node is busy (", "Busy (effective capacity ")
+        } else if wait.ends_with(" is paused") && wait != "This project is paused" { wait = "Machine paused" }
+        else if wait.ends_with(" is updating") { wait = "Machine updating" }
+        else { wait = wait.replace("on $node", "on $label").replace("$node does not have", "$label does not have") }
+        if missing {
+            where = "$where · Machine unavailable"
+            if wait == "${r.agent} is not available on $label" { wait = "" }
+        } else if !r.publish {
+            where = "$where · ${taken(s, node, "")}/${slots_of(s, node)} configured slots in use"
+        }
+    }
+    if wait.is_empty() { where } else { "$where · $wait" }
+}
+
 fn ssh_endpoint(s: State, node: str) -> str {
     let endpoint = option_of(s, "ssh-endpoint:$node")
     if endpoint.is_empty() { node.clone() } else { move endpoint }

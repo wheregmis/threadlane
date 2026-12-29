@@ -39,7 +39,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     let r = p.runs[job.index]
                     // The last thing the agent said is the most telling line.
                     let said = last_line(r.output)
-                    event(mut v, "run-${r.id}-${job.index}", p, r.task, if !r.waiting.is_empty() { r.waiting.clone() } else if said.is_empty() { worker(r, s.options) } else { "${worker(r, s.options)}: $said" }, r.status, "", .Open(job.project, r.task))
+                    event(mut v, "run-${r.id}-${job.index}", p, r.task, if pending_placement(r) { placed_worker(s, p.id, r) } else if !r.waiting.is_empty() { r.waiting.clone() } else if said.is_empty() { worker(r, s.options) } else { "${worker(r, s.options)}: $said" }, r.status, "", .Open(job.project, r.task))
                 }
             }
         }
@@ -142,7 +142,8 @@ priv fn event(mut v: ui.View<Msg>, key: str, p: Project, k: u64, detail: str, st
             let title = face(mut v, 13.0, ui.FACE_MEDIUM, INK)
             let quiet = meta(mut v)
             para(mut v, "title", name, title)
-            para(mut v, "detail", short_label("${project_name(p)} · ${called(p, k)} · $detail", 110), quiet)
+            let line = "${project_name(p)} · ${called(p, k)} · $detail"
+            para(mut v, "detail", if status == QUEUED { line.clone() } else { short_label(line, 110) }, quiet)
         }
         if color == RED { v.text("state", status, face(mut v, 12.0, ui.FACE_MEDIUM, RED)) }
         if !when.is_empty() { v.text("when", when, meta(mut v)) }

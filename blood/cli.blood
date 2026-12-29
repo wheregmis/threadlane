@@ -188,13 +188,13 @@ fn last_run(p: Project, k: u64) -> Option<u64> {
     .None
 }
 
-fn describe(p: Project, k: u64, options: Vec<Choose> = []) -> str {
+fn describe(p: Project, k: u64, s: State) -> str {
     let state = if away(p, k) == ARCHIVED { "Archived" } else if away(p, k) == LATER { "Later" } else { state(p, k) }
     let detail = ""
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
-        detail = if r.node.is_empty() { "  ${run_name(r)}" } else { "  ${run_name(r)} on ${worker_label(options, r.node)}" }
-        if !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
+        detail = "  ${run_name(r)}${run_place(s, p.id, r)}"
+        if !pending_placement(r) && !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
     } else {
         let names = unmet(p, k)
         if !names.is_empty() { detail = "  (Waits for $names)" }

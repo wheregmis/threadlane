@@ -1,0 +1,84 @@
+namespace threadlane
+
+test "placement follows a one-slot SSH queue through rename and claim" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board/worker-123") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let node = "worker-123"
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path("/board/$node", node), std.json.encode(agents))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, '')", [txt(node)])?
+        add_project(mut db, "/code")?
+        set_option(mut db, "machine-name:$node", "Office-Linux")?
+        set_option(mut db, "slots:$node", "1")?
+        set_option(mut db, "machine:1", "Local")?
+        for role in ["Reviewer", "Reporter"] {
+            set_option(mut db, role_key(1, role), node)?
+            let id = add_task(mut db, 1, role, TASK, [])?
+            assert enqueue(mut db, id, Run { task: 0, agent: "Codex", role: role.clone(), status: "", prompt: "go", tree: "*" })? > 0
+        }
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let first = s.projects[0].runs[0].job.clone()
+        let r = s.projects[0].runs[1].clone()
+        assert !first.is_empty() && r.node.is_empty() && r.job.is_empty() && r.waiting.starts_with("$node is busy")
+        let line = describe(s.projects[0], 1, s)
+        assert line.contains("Target: Office-Linux (role assignment)") && line.contains("1/1 configured slots in use") && line.contains("Busy") && !line.contains(node)
+        assert rename_worker(mut db, s, node, "Studio")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let history = retrace(mut db, s, s.projects[0], 1)?
+        assert history[0].contains("Target: Studio") && !history[0].contains(node)
+        pause_machine(mut db, node, true)?
+        hub_step(mut db, mut s)?
+        assert describe(s.projects[0], 1, s).contains("Machine paused")
+        pause_machine(mut db, node, false)?
+        assert save_projects("$first/result", std.json.encode(Reply { status: DONE, output: "ok" }))
+        hub_step(mut db, mut s)?
+        let second = s.projects[0].runs[1].job.clone()
+        assert !second.is_empty() && save_projects("$second/claimed", "1")
+        set_option(mut db, role_key(1, "Reporter"), "Local")?
+        hub_step(mut db, mut s)?
+        let running = describe(s.projects[0], 1, s)
+        assert s.projects[0].runs[1].node == node && running.contains("Running") && running.contains("on Studio") && !running.contains("Target:")
+    }
+}
+
+test "placement keeps role limits separate from machine choice and session affinity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let r = Run { task: 0, agent: "Codex", status: QUEUED, role: "Reporter", live: true }
+        let s = State { projects: [Project { id: 1, tasks: [Task { id: 1 }], runs: [r.clone(), Run { task: 0, agent: "Codex", role: "Reporter", status: RUNNING, node: "Local" }] }], team: [Member { name: "Reporter", most: 1 }], live: [Live { project: 0, index: 1, dir: "/job" }], options: [Choose { name: "machine:1", value: "Local" }] }
+        r.waiting = choose(s, 0, 0).reason
+        assert run_place(s, 1, r).contains("Local (project default)") && run_place(s, 1, r).contains("Reporter already has 1 run")
+        r.node = "worker-321"
+        assert run_place(s, 1, r).contains("run choice") && run_place(s, 1, r).contains("Machine unavailable") && !run_place(s, 1, r).contains("slots")
+        r.session = "abc"
+        assert run_place(s, 1, r).contains("existing session") && !run_place(s, 1, r).contains(r.node)
+    }
+}
+
+test "placement wraps inside actionable task and history rows at both widths" {
+    let s = State { nodes: ["Local", "worker-123"], options: [Choose { name: "machine-name:worker-123", value: "Office-Linux" }, Choose { name: role_key(1, "Reporter"), value: "worker-123" }] }
+    s.projects[0].id = 1
+    s.projects[0].directory = "/dev/threadlane"
+    s.projects[0].tasks = [Task { id: 1, text: "Report" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Codex", role: "Reporter", status: QUEUED, live: true, waiting: "worker-123 is busy (1/1 slots · Resource readings stale or unavailable)" }]
+    let cmds = ui.Cmds.new<Msg>()
+    let page = ui.key("window").child("middle").child("project")
+    for width in [860.0f32, 1440.0] {
+        let w = ui.Scene.open<Msg>(4096, width, 680.0)
+        let sh = ui.Window.headless(.Dark)
+        for list in [true, false] {
+            if list { on(mut s, .Go(.Tasks), mut cmds); on(mut s, .Layout(1), mut cmds) }
+            else { on(mut s, .Go(.History), mut cmds) }
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let base = if list { page.child("list").child("task0") } else { page.child("runs").child("run0") }
+            assert w.control(base.child("action")).is_some()
+            let .Some(row) = w.rect_of(base) else { assert false; return }
+            let .Some(detail) = w.rect_of(base.child("face").child("summary").child("detail")) else { assert false; return }
+            assert detail.w > 200.0 && detail.y > row.y && detail.y + detail.h <= row.y + row.h + 1.0
+            if width < 1000.0 { assert detail.h > 20.0 }
+        }
+    }
+}
