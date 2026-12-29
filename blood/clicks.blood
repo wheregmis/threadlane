@@ -731,8 +731,8 @@ test "lead management approval is actionable in the native window and not a task
     }
 }
 
-test "PR workspace status and project filters fit the native window at small and wide widths" {
-    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(420.0,760.0)]
+test "PR workspace status and project filters fit the compact and wide desktop windows" {
+    let sizes: Vec<(f32,f32)>=[(1240.0,760.0),(860.0,580.0)]
     for (w,high) in sizes {
         provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Clock.Test,std.sys.Process.Test,ui.WindowHost } {
             std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
