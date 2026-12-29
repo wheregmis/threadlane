@@ -6,6 +6,7 @@ namespace threadlane
 /// A task's pull request, as the hub last read it.
 @derive(std.Json) struct Pull {
     task: u64 = 0
+    // Empty for finished work that has none yet. Then `behind` is its run.
     url: str = ""
     // OPEN, MERGED or CLOSED. Empty until the first read.
     state: str = ""
@@ -18,6 +19,10 @@ namespace threadlane
 }
 
 const BEHIND: str = "The latest changes are not on GitHub yet."
+const UNSENT: str = "This work is not on GitHub yet."
+
+/// What names it in a click. Work without a pull request has no address.
+fn pull_key(p: Pull) -> str { if p.url.is_empty() { "T-${p.task}" } else { p.url.clone() } }
 
 /// Whether a pull request waits for the person.
 fn needs_look(p: Pull) -> bool { !p.news.is_empty() || p.behind > 0 }
@@ -52,11 +57,70 @@ priv fn unpushed(p: Project, task: u64, url: str) -> u64 {
     let (last, sent): (Option<u64>, Option<u64>) = (.None, .None)
     for j in 0..p.runs.len() {
         let r = p.runs[j]
-        if r.task != k || r.publish || r.status != DONE || r.tree.is_empty() || r.changes.is_empty() || advisory(r.delegated) || !same_copy(r, p.runs[at]) { continue }
-        last = .Some(j)
-        if j < at { sent = .Some(j) }
+        if r.task != k || r.publish || r.tree.is_empty() || r.changes.is_empty() || advisory(r.delegated) || !same_copy(r, p.runs[at]) { continue }
+        // A push sends what a stopped run left, too.
+        if j < at { sent = .Some(j) } else if r.status == DONE { last = .Some(j) }
     }
     if last is .Some(a) && sent is .Some(b) && p.runs[a].changes != p.runs[b].changes { p.runs[a].id } else { 0 }
+}
+
+/// Finished work that never got a pull request, as task and run, for a project that `found` or GitHub's list says is on GitHub.
+/// Work that a later task goes on with is that task's to push.
+priv fn never_sent(p: Project, found: Vec<Pull>, opens: Vec<OpenRepo>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if p.gone_as > 0 || (!opens.any(|x| x.project == p.id) && !found.any(|x| !x.follow && spot(p, x.task).is_some())) { return move out }
+    let none = p.runs.len()
+    let last: Vec<u64> = Vec.filled(p.tasks.len(), none)
+    let skip: Vec<bool> = Vec.filled(p.tasks.len(), false)
+    let busy: Vec<bool> = Vec.filled(p.tasks.len(), false)
+    for j in 0..none {
+        let r = p.runs[j]
+        if r.task >= p.tasks.len() { continue }
+        if r.live { busy[r.task] = true }
+        // The hub adds a new pull request a little later.
+        if r.publish { if !opened_pulls(r.output).is_empty() { skip[r.task] = true } }
+        else if !r.tree.is_empty() && !advisory(r.delegated) { last[r.task] = j }
+    }
+    for x in found { if !x.follow && !x.url.is_empty() { if spot(p, x.task) is .Some(k) { skip[k] = true } } }
+    let changed: Vec<bool> = []
+    for j in last { changed.push(j < none && p.runs[j].status == DONE && !p.runs[j].changes.is_empty()) }
+    for k in 0..p.tasks.len() {
+        if skip[k] || busy[k] || away(p, k) > 0 || !changed[k] || review_runs(p, k) { continue }
+        let line: Vec<u64> = [k]
+        let theirs = false
+        let at = 0u64
+        while at < line.len() && !theirs {
+            for c in 0..p.tasks.len() {
+                if line.contains(c) || away(p, c) > 0 || !p.tasks[c].after.contains(p.tasks[line[at]].id) { continue }
+                line.push(c)
+                if busy[c] || (changed[c] && p.runs[last[c]].node == p.runs[last[k]].node) { theirs = true }
+            }
+            at += 1
+        }
+        if !theirs { out.push((p.tasks[k].id, p.runs[last[k]].id)) }
+    }
+    move out
+}
+
+/// Whether an agent finished work after `then`, and may have opened a pull request, too.
+fn worked_since(s: State, then: i64) -> bool {
+    s.projects.any(|p| p.gone_as == 0 && p.runs.any(|r| !r.live && !r.tree.is_empty() && r.at.to_i64() > then))
+}
+
+/// Tie the pull requests in GitHub's list to the tasks whose branches they are for, whoever opened them.
+fn adopt_pulls(mut db: bsqlite.Database, p: Project, raw: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for row in open_rows(raw) {
+        let bytes = std.bytes.of_str(row)
+        // Anyone can give a branch in a fork the same name.
+        if std.json.Cursor.new(bytes.view_of()).bool_or("isCrossRepository", true) ?? true { continue }
+        let (name, url) = (read(row, "headRefName"), read(row, "url"))
+        if pull_path(url).is_empty() { continue }
+        for r in p.runs {
+            if r.tree.is_empty() || advisory(r.delegated) || branch(r.tree) != name { continue }
+            let _ = run_sql(mut db, "INSERT OR IGNORE INTO pulls(task, url) VALUES(?, ?)", [num(p.tasks[r.task].id), txt(url)])?
+            break
+        }
+    }
 }
 
 priv fn push_key(run: u64) -> str { "push $run" }
@@ -215,6 +279,8 @@ fn settle_news(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { b
 priv fn news_taken(mut tx: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } { mark_news(mut tx, Pull { behind: 0, ..p.clone() })? }
 
 priv fn mark_news(mut tx: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Only remembers what was dismissed. Closed, so that nothing asks GitHub about it.
+    if p.url.is_empty() { let _ = run_sql(mut tx, "INSERT OR IGNORE INTO pulls(task, url, state) VALUES(?, '', 'CLOSED')", [num(p.task)])? }
     let rows = read_sql(mut tx, "SELECT seen, news FROM pulls WHERE task = ? AND url = ?", [num(p.task), txt(p.url)])?
     let seen = std.json.decode<Vec<str>>(text_at(rows, 0, 0)) ?? []
     for n in p.news { if !seen.contains(n.key) { seen.push(n.key.clone()) } }
@@ -272,6 +338,7 @@ fn has_pulls(s: State) -> bool {
     if follows(s) { return true }
     for p in s.projects {
         if p.gone_as > 0 { continue }
+        for x in s.pulls { if !x.follow && !x.url.is_empty() && is_open(x) && spot(p, x.task) is .Some(k) && away(p, k) == 0 { return true } }
         for r in p.runs {
             if !r.publish || r.live || away(p, r.task) > 0 || r.output.is_empty() { continue }
             let known = pulls_of(s, p.tasks[r.task].id)
@@ -297,6 +364,16 @@ fn load_pulls(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs
         for p in s.projects { if spot(p, found[i].task) is .Some(_) { found[i].behind = unpushed(p, found[i].task, found[i].url) } }
         if found[i].behind > 0 && (std.json.decode<Vec<str>>(text_at(rows, i, 6)) ?? []).contains(push_key(found[i].behind)) { found[i].behind = 0 }
     }
+    let left: Vec<Pull> = []
+    for p in s.projects {
+        for (task, run) in never_sent(p, found, s.opens) {
+            let set_aside = false
+            for i in 0..rows.len() { if num_at(rows, i, 0) == task && text_at(rows, i, 1).is_empty() && (std.json.decode<Vec<str>>(text_at(rows, i, 6)) ?? []).contains(push_key(run)) { set_aside = true } }
+            if !set_aside { left.push(Pull { task, behind: run }) }
+        }
+    }
+    found.retain(|x| !x.url.is_empty())
+    for x in left { found.push(x.clone()) }
     if std.json.encode(found) == std.json.encode(s.pulls) { return false }
     s.pulls = move found
     true
@@ -317,7 +394,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
         let .Some(k) = spot(s.projects[i], task) else { continue }
         let last: Option<Run> = .None
         for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
-        let mine = pulls_of(s, task).any(|x| !x.follow)
+        let mine = pulls_of(s, task).any(|x| !x.follow && !x.url.is_empty())
         if last is .None && mine { s.view.notice = "T-$task has no session to continue."; return }
         if !mine && !model_ready(mut s) { return }
         let name = able(s, s.projects[i])
@@ -333,6 +410,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
 
 /// A task can have one in each of several repositories.
 priv fn pull_title(p: Pull) -> str {
+    if p.url.is_empty() { return "No pull request yet" }
     if p.follow { return "Following ${thread_name(p.url)}" }
     let parts = pull_path(p.url).split("/")
     if parts.len() < 2 { "Pull request" } else { "Pull request in ${parts[1]}" }
@@ -347,7 +425,7 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
             let name = strong(mut v)
             let quiet = muted(mut v)
             v.text("title", if title.is_empty() { pull_title(p) } else { title.clone() }, name)
-            v.text("words", if p.words.is_empty() { "Reading GitHub…" } else { p.words.clone() }, quiet)
+            if !p.url.is_empty() { v.text("words", if p.words.is_empty() { "Reading GitHub…" } else { p.words.clone() }, quiet) }
             if p.follow {
                 push(mut v)
                 button(mut v, "stop", "", "Stop following", .Quiet, .Unfollow(p.task, p.url.clone()))
@@ -355,13 +433,15 @@ fn pull_card(s: State, p: Pull, title: str, mut v: ui.View<Msg>) {
         }
         let link = meta(mut v)
         // The task has the link in its own text.
-        if !p.follow || !title.is_empty() { v.text("url", p.url, link) }
+        if !p.url.is_empty() && (!p.follow || !title.is_empty()) { v.text("url", p.url, link) }
         if p.behind > 0 {
-            para(mut v, "behind", "$BEHIND Look at them first, then push them.", face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
+            let unsent = p.url.is_empty()
+            para(mut v, "behind", if unsent { "$UNSENT Open a draft pull request? Threadlane shows you what it would push, and pushes only after you approve." } else { "$BEHIND Look at them first, then push them." }, face(mut v, 13.0, ui.FACE_REGULAR, AMBER))
             v.row("push", ui.Box { gap: 8.0 }) { mut v =>
-                if s.task is .Some(_) && title.is_empty() { button(mut v, "update", "arrow.triangle.pull", "Update pull request", .Primary, .Publish(p.behind)) }
-                else { for n in 0..s.projects.len() { if spot(s.projects[n], p.task) is .Some(k) { button(mut v, "open", "", "Open ${tag(s.projects[n], k)}", .Primary, .Open(n, k)) } } }
-                if p.news.is_empty() { button(mut v, "later", "", "Dismiss", .Secondary, .SkipNews(p.url.clone())) }
+                if unsent { button(mut v, "draft", "arrow.triangle.pull", "Open draft pull request", .Primary, .Publish(p.behind)) }
+                if s.task is .Some(_) && title.is_empty() { if !unsent { button(mut v, "update", "arrow.triangle.pull", "Update pull request", .Primary, .Publish(p.behind)) } }
+                else { for n in 0..s.projects.len() { if spot(s.projects[n], p.task) is .Some(k) { button(mut v, "open", "", "Open ${tag(s.projects[n], k)}", if unsent { .Secondary } else { .Primary }, .Open(n, k)) } } }
+                if p.news.is_empty() { button(mut v, "later", "", "Dismiss", .Secondary, .SkipNews(pull_key(p))) }
             }
         }
         if p.news.is_empty() { return }
@@ -430,6 +510,13 @@ test "news waits until it is fixed or dismissed, and goes to the same session" {
         assert s.pulls[0].news.len() == 1
         settle_news(mut db, s.pulls[0])?
         store_pull(mut db, read)?
+        // Someone else opened one for the same branch. One from a fork is not the task's.
+        let rows: Vec<str> = []
+        for (n, fork) in [(8u64, false), (9, true)] { rows.push("{\"url\":\"https://github.com/a/b/pull/$n\",\"headRefName\":\"${branch("T-1-a")}\",\"isCrossRepository\":$fork}") }
+        adopt_pulls(mut db, s.projects[0], "[${std.text.join(rows, ",")}]")?
+        let _ = sync(mut db, mut s)?
+        assert s.pulls.len() == 2 && s.pulls[1].task == task && s.pulls[1].url.ends_with("/8")
+        let _ = run_sql(mut db, "DELETE FROM pulls WHERE url LIKE '%/8'", [])?
         let _ = sync(mut db, mut s)?
         assert s.pulls[0].news.is_empty()
         read.state = "MERGED"
@@ -471,6 +558,12 @@ test "work that is not on GitHub yet waits for the person until it is pushed" {
             let both = s.projects[0].clone()
             both.runs.push(there.clone())
             assert !open_pull(s, both, there) && unpushed(both, task, url) == id
+            // What a stopped run left was pushed, so repeating it is nothing new.
+            let halted = s.projects[0].clone()
+            halted.runs[n].status = STOPPED
+            halted.runs.push(s.projects[0].runs[1].clone())
+            halted.runs.push(s.projects[0].runs[n].clone())
+            assert unpushed(halted, task, url) == 0
             settle_news(mut db, s.pulls[0])?
             let _ = sync(mut db, mut s)?
             assert waiting(s) == 0
@@ -525,5 +618,56 @@ fn forward_news(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
             }?
             break
         }
+    }
+}
+
+test "finished work without a pull request waits for the person" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let one = add_task(mut db, 1, "Add export", TASK, [])?
+        let work = Run { task: 0, agent: "Codex", status: "", node: "Local", prompt: "go", tree: "T-1-a" }
+        let first = enqueue(mut db, one, work)?
+        let s = State { projects: [], home: "/board" }
+        let ended = "UPDATE runs SET live = 0, status = 'Done', output = ?, changes = ? WHERE id = ?"
+        let _ = run_sql(mut db, ended, [txt("Ok"), txt("one"), num(first)])?
+        let _ = sync(mut db, mut s)?
+        // Nobody can say yet whether this project is on GitHub.
+        assert waiting(s) == 0
+        let _ = run_sql(mut db, "INSERT INTO open_pulls(project, dir, data) VALUES(1, '/code', ?)", [txt(std.json.encode(OpenRepo { project: 1, dir: "/code" }))])?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 1 && s.pulls[0].task == one && s.pulls[0].behind == first && s.pulls[0].url.is_empty() && !has_pulls(s)
+        // A task that goes on with it takes over, also through one that only looked.
+        let look = add_task(mut db, 1, "Check it", TASK, [one])?
+        let two = add_task(mut db, 1, "Go on", TASK, [look])?
+        let more = work.clone()
+        more.tree = "T-3-a"
+        let second = enqueue(mut db, two, more)?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 0
+        let _ = run_sql(mut db, ended, [txt("Ok"), txt("two"), num(second)])?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 1 && s.pulls[0].task == two
+        // From the Inbox, whatever task is open, one press asks to push it.
+        s.project = 0
+        act(mut db, mut s, .Publish(second))?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 0 && s.live.len() == 1 && s.projects[0].runs[2].publish && !s.projects[0].runs[2].approved
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = 'Declined' WHERE live = 1", [])?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 1
+        act(mut db, mut s, .SkipNews(pull_key(s.pulls[0])))?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 0
+        // Newer work asks again, until it has a pull request, whoever opened that.
+        let third = enqueue(mut db, two, more)?
+        let _ = run_sql(mut db, ended, [txt("Ok"), txt("three"), num(third)])?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 1 && s.pulls[0].behind == third
+        adopt_pulls(mut db, s.projects[0], "[{\"url\":\"https://github.com/a/b/pull/8\",\"headRefName\":\"${branch("T-3-a")}\",\"isCrossRepository\":false}]")?
+        let _ = sync(mut db, mut s)?
+        assert waiting(s) == 0 && s.pulls.len() == 1 && s.pulls[0].task == two && has_pulls(s)
     }
 }

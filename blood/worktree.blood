@@ -68,11 +68,11 @@ priv fn usual_start(cwd: str, bases: Vec<str>, from: str) -> str needs { std.sys
     main
 }
 
-/// The branch that was chosen for the work a task builds on, or empty.
+/// The branch that was chosen for the work a task builds on, or empty. It may be deleted by now.
 priv fn chosen_before(cwd: str, bases: Vec<str>) -> str needs { std.sys.Process } {
     for other in bases {
         let from = git(cwd, ["config", "--get", "branch.${branch(other)}.threadlane-from"])
-        if from.status == DONE { return from.output.clone() }
+        if from.status == DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/${from.output}"]).status == DONE { return from.output.clone() }
     }
     ""
 }
@@ -420,6 +420,9 @@ test "a task starts from the newest main branch, and what it takes in later is n
         let _ = work_on(repo, prepare(home, repo, "e", [], "origin/develop").output, "e")
         let f = prepare(home, repo, "f", ["e"], "").output
         assert git(f, ["diff", "--name-only", "${git(f, ["config", "branch.${branch("f")}.$REVIEW_BASE"]).output}...HEAD"]).output == "e"
+        // It still starts after that branch is deleted.
+        assert git(repo, ["update-ref", "-d", "refs/remotes/origin/develop"]).status == DONE && git(far, ["checkout", "--quiet", "main"]).status == DONE && git(far, ["branch", "-D", "develop"]).status == DONE
+        assert std.sys.Fs.exists("${prepare(home, repo, "g", ["e"], "").output}/e")?
         // Work on the local main branch that is not pushed yet is not left behind.
         assert git(repo, ["commit", "--quiet", "--allow-empty", "-m", "local"]).status == DONE
         assert git(prepare(home, repo, "c", [], "").output, ["rev-parse", "HEAD"]).output == git(repo, ["rev-parse", "HEAD"]).output
