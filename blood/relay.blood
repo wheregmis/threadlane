@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 22
+const RELAY_VERSION: u64 = 28
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -16,6 +16,7 @@ const FRAME_LIMIT: u64 = 16777216
     answer: str = ""
     ack: bool = false
     stop: bool = false
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Update {
@@ -28,6 +29,7 @@ const FRAME_LIMIT: u64 = 16777216
     result: str = ""
     progress: str = ""
     todo: str = ""
+    @std.Json(omit_empty) cleanup: str = ""
 }
 
 @derive(std.Json) struct Station {
@@ -54,7 +56,8 @@ fn safe_component(name: str, prefix: str) -> bool {
 
 fn valid_exchange(q: Exchange, node: str) -> bool {
     if q.version != RELAY_VERSION || q.node != node { return false }
-    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() }
+    if q.id.is_empty() { return q.ticket.is_empty() && !q.ack && q.request.is_empty() && q.answer.is_empty() && !q.stop && q.cleanup.len() <= 8192 }
+    if !q.cleanup.is_empty() { return false }
     if !safe_component(q.id, ".job-") { return false }
     if q.ack { return q.ticket.is_empty() && q.request.is_empty() && q.answer.is_empty() }
     if q.answer.is_empty() { return q.request.is_empty() }
@@ -92,10 +95,16 @@ fn launch_remote(dir: str, node: str, at: str) -> bool needs { std.sys.Process }
     detached(cmd)
 }
 
-fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Option<Update> needs { std.sys.Fs, std.sys.Process } {
+fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>, home: str = "", now: i64 = 0) -> Option<Update> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !valid_exchange(q, cfg.node) { return .None }
     let u = Update { node: cfg.node.clone(), id: q.id.clone(), installed: installed.clone() }
-    if q.id.is_empty() { return .Some(move u) }
+    if q.id.is_empty() {
+        if !q.cleanup.is_empty() {
+            let request = std.json.decode<CleanRequest>(q.cleanup) ?? return .None
+            u.cleanup = std.json.encode(worker_cleanup(home, root, cfg, request, now))
+        }
+        return .Some(move u)
+    }
     let dir = "$root/${q.id}"
     if q.ack {
         if std.sys.Fs.exists("$dir/result") ?? false { std.sys.Fs.remove_tree(dir) ?? return .None }
@@ -145,7 +154,7 @@ fn read_station(home: str, node: str) -> Option<Station> needs { std.sys.Fs } {
     if cfg.node == node && (cfg.workspace.is_empty() || cfg.workspace.starts_with("/")) && cfg.projects.all(|p| !p.name.is_empty() && p.dir.starts_with("/")) { .Some(cfg) } else { .None }
 }
 
-fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
@@ -175,7 +184,7 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         let q = std.json.decode<Exchange>(line) ?? return 2u8
         // A project can be set up here while this link is open.
         let cfg = read_station(home, node) ?? return NOT_SET_UP
-        let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
+        let .Some(u) = worker_sync(q, cfg, root, installed, std.os.env("HOME") ?? "", unix_now()) else { return 2u8 }
         let frame = std.bytes.of_str("${std.json.encode(u)}\n")
         if frame.len() > FRAME_LIMIT { return 2u8 }
         std.sys.Stdio.write_out_no_sigpipe(frame.view_of()) ?? return 2u8
@@ -273,6 +282,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
             last = now
+            if owner != 0 && !link_cleanup(mut child, pool, node) { return }
         }
         let entries = std.sys.Fs.list(pool) ?? return
         let active = false
@@ -484,7 +494,7 @@ fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock 
 }
 
 test "remote RPC rejects unattended execution, reattaches by ticket and retains output until acknowledged" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "host", workspace: "/code" }
         let root = "/spool"
         let dir = "$root/.job-42"
@@ -548,13 +558,13 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "22\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+        assert std.text.join(rows, "\n") == "28\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop cleanup\nUpdate version node id installed request question result progress todo cleanup"
     }
 }
 
 
 test "an enrolled worker without a named checkout advertises agents but never launches a ticket" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
         let cfg = Station { node: "office", workspace: "" }
         let agents: Vec<str> = ["Codex"]
         std.sys.Fs.make_dir_all("/spool") ?? fail bsqlite.Error.Io

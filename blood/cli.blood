@@ -102,6 +102,7 @@ const HELP: str = "Threadlane
   threadlane machines slots NAME N           Choose how many agents a machine runs at once
   threadlane machines home NAME | any        Run this project's work on one machine
   threadlane machines guest | own NAME       Treat a machine over SSH as someone else's, for this project only, or as yours
+  threadlane machines cleanup NAME [--apply | --status] [--offset N] Preview, remove or inspect verified old clean merged worktrees
   threadlane machines update NAME            Update Threadlane on a machine over SSH
   threadlane clis [update AGENT]             Show the agent CLIs' versions, or update one
   threadlane clis model AGENT MODEL | none   Use a model for every new run that names none

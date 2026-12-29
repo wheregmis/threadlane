@@ -140,10 +140,16 @@ fn sweep(mut db: bsqlite.Database, home: str, user: str, mode: str) -> Copies ne
                     // It may have started since the last look.
                     let _ = sync(mut db, mut s)?
                     let busy = last_run(s.projects[i], k) is .Some(j) && s.projects[i].runs[j].live
-                    let store = git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-                    // Without --force, Git refuses a copy with changes that are not committed.
-                    // Images for a pull request are not work.
-                    if !busy && store.status == DONE && git(path, ["clean", "-fdxq", "--", IMAGES_DIR.clone()]).status == DONE && git(store.output, ["worktree", "remove", "--", path.clone()]).status == DONE { c.removed += 1; continue }
+                    if !busy {
+                        let lock = tree_guard(user, tree, 0)
+                        if move lock is .Some(held) {
+                            defer held.release()
+                            let store = git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                            // Without --force, Git refuses a copy with changes that are not committed.
+                            // Images for a pull request are not work.
+                            if store.status == DONE && git(path, ["clean", "-fdxq", "--", IMAGES_DIR.clone()]).status == DONE && git(store.output, ["worktree", "remove", "--", path.clone()]).status == DONE { c.removed += 1; continue }
+                        }
+                    }
                     c.kept += 1
                 }
                 left.push(path.clone())

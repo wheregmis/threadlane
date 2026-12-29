@@ -550,6 +550,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
     let measured = 0i64
     let awake = 0i64
     let tidied = 0i64
+    let cleaned = 0i64
     let asked = 0i64
     let guessed = 0i64
     let led = 0i64
@@ -582,6 +583,10 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             }
         }
         if mine && !std.os.macos() { if next_press() is .Some(x) { open_for(x) } }
+        if unix_now() - cleaned >= 3600 {
+            cleaned = unix_now()
+            for node in s.ssh { if roster(route(s, node), node) is .Some(_) { let _ = queue_cleanup(s, node, "pressure", cleaned) } }
+        }
         if unix_now() - tidied >= 600 { tidied = unix_now(); if (tidy(mut db, s) ?? 0) > 0 { sweep_later("archived") } }
         if unix_now() - awake >= AWAKE_STEP { awake = unix_now(); hold_awake(s) }
         if first {

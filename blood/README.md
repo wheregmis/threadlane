@@ -793,6 +793,34 @@ Each side keeps its own private files. The checkout, agent credentials and
 native sessions stay on the worker. Prepare the checkout at the revision
 you want before dispatching. The desktop does not copy uncommitted files.
 
+### Recover disk on an owned worker
+
+The hub can inspect old, archived worktree copies on a managed SSH or relay worker.
+The worker independently verifies that the project is still mapped, the copy is
+registered and belongs to that project, no job holds its worktree lock, the branch
+and checkout belong to Threadlane, and Git has no dirty, untracked **or ignored**
+files. It checks the current origin's default head and retains work not proven
+merged into it. For GitHub repositories, an authenticated open-PR check is also
+required. Forks, unknown remote services, stale remote state and unverifiable
+pull requests are retained instead of guessed.
+
+```sh
+threadlane machines cleanup OfficeLinux          # preview only
+threadlane machines cleanup OfficeLinux --apply  # check again and remove eligible copies
+threadlane machines cleanup OfficeLinux --status # last report, including automatic work
+```
+
+Only copies older than seven days belonging to archived tasks or projects are
+considered. Live/waiting tasks, resumable sessions and task dependencies are kept.
+Reports include retained reasons and estimated space; use `--offset N` for the next
+bounded batch if shown. Worktree removal uses Git without force, and leaves the
+branch in place. The project checkout is never removed. The hub also checks owned
+online workers once an hour, and automatically removes only verified eligible
+copies when the worker's own free-disk sample is below the existing 2 GB admission
+threshold; it stops when the pressure is relieved. Guests are never cleaned.
+A busy, disconnected or outdated worker defers/refuses the request. Update both
+ends together before using the new cleanup protocol.
+
 ### On the worker
 
 Normally the app installs the verified worker itself. For legacy manual setup, build the same stamped source revision for the worker's OS and architecture with `make build`. Install it under the account that will run the agent. From
