@@ -155,6 +155,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     }
     for i in 0..s.nodes.len() { if s.nodes[i] == node && i < s.capacities.len() { para(mut v, "capacity", s.capacities[i], meta(mut v)) } }
     if guest_of(s, node) == 0 {
+        para(mut v, "benchmark", "For an isolated measurement, run threadlane benchmark SECONDS -- COMMAND on this worker after preparing the build. Active agents drain first.", muted(mut v))
         v.row("worker-mode", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             v.text_box("label", "Worker usage", .Fill, .Hug, muted(mut v))
             pill(mut v, "Interactive", !unattended_worker(s, node), .Option("unattended:$node", ""))

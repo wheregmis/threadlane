@@ -1,7 +1,7 @@
 namespace threadlane
 
 // Every command. A test keeps this list and the help text the same.
-const COMMANDS: [str; 57] = ["workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
+const COMMANDS: [str; 58] = ["benchmark", "workflow", "flags", "judge", "saved", "space", "skills", "search", "project", "tidy", "clis", "hours", "awake", "usage", "check", "history", "feed", "follow", "unfollow", "review", "unsend", "decisions", "chat", "later", "pause", "resume", "edit", "assign", "archive", "restore", "delete", "base", "copies", "add", "goal", "tasks", "run", "show", "reply", "publish", "fix", "dismiss", "stop", "wait", "inbox", "approve", "decline", "approvals", "notes", "routine", "routines", "team", "models", "import", "machines", "status", "hub", "update"]
 
 const HELP: str = "Threadlane
 
@@ -23,6 +23,7 @@ const HELP: str = "Threadlane
   threadlane delete T-1                      Delete an archived task and its results for good. Its branch stays
   threadlane base [BRANCH | latest | current]
                                              Show or set what this folder's tasks start from: a branch, the latest main or this commit
+  threadlane benchmark SECONDS -- COMMAND [ARGS...]  Drain owned worker agents and measure one command, up to 120 seconds
   threadlane copies [clean]                  Show agents' copies of projects here, or remove those not in use
   threadlane run T-1 --team [--on MACHINE]   Run a copy for each enabled member
   threadlane run T-1 AGENT [--on MACHINE]    Queue a task. The hub picks a machine without --on
@@ -198,6 +199,7 @@ fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
         return if asked { 0u8 } else { 2u8 }
     }
     if from_agent() { return problem("An agent cannot use Threadlane's commands. Use the structured decision requests in your prompt to propose changes for the person to approve instead.") }
+    if args[0] == "benchmark" { return problem("Run benchmark directly on the owned worker, without a linked-space or remote folder selector.") }
     let cwd = workspace()
     if args[0] == "space" { return space_command(root_dir(), args, cwd) }
     let s = State {}
