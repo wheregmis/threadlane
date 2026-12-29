@@ -155,7 +155,7 @@ priv fn board_tasks(p: Project) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let later: Vec<u64> = []
     for k in 0..p.tasks.len() {
         // An ordinary or unsaid chat never appears in the board; skip its run-history scan.
-        if p.tasks[k].kind == CHAT && p.tasks[k].gone == 0 { continue }
+        if p.tasks[k].kind == RECOVERY_TASK || (p.tasks[k].kind == CHAT && p.tasks[k].gone == 0) { continue }
         let gone = away(p, k)
         if gone == 0 { open.push(k) }
         else if gone == LATER { later.push(k) }
@@ -261,7 +261,7 @@ fn order(s: State, k: u64, mut v: ui.View<Msg>) {
     for n in 0..k {
         let other = k - 1 - n
         let picked = p.tasks[k].after.contains(p.tasks[other].id)
-        if picked || (rows.len() < 6 && away(p, other) == 0 && p.tasks[other].kind != CHAT) { rows.push(other) }
+        if p.tasks[other].kind != RECOVERY_TASK && (picked || (rows.len() < 6 && away(p, other) == 0 && p.tasks[other].kind != CHAT)) { rows.push(other) }
     }
     if rows.is_empty() { return }
     let quiet = face(mut v, 12.0, ui.FACE_MEDIUM, FAINT)
@@ -280,6 +280,7 @@ fn narrow(mut v: ui.View<Msg>) -> bool { v.width() < 1000.0 }
 
 fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
     let p = s.projects[s.project]
+    if p.tasks[k].kind == RECOVERY_TASK { recovery_page(s, k, mut v); return }
     let running = active(s, k)
     let lead = p.tasks[k].kind == GOAL
     let task = p.tasks[k].text
@@ -361,6 +362,34 @@ fn task_page(s: State, k: u64, mut v: ui.View<Msg>) {
             run_buttons(s, k, running, mut v)
             // In the small window it scrolls, so the choices keep their room.
             if !narrow(mut v) { run_policy(s, lead, mut v) }
+        }
+    }
+}
+
+// Recovery history remains accessible through search and the Inbox, but is not an
+// agent conversation or a runnable board task. Never render its internal JSON scope.
+priv fn recovery_page(s: State, k: u64, mut v: ui.View<Msg>) {
+    let p = s.projects[s.project]
+    v.col("recovery", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+        v.row("crumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            button(mut v, "inbox", "chevron.left", "Inbox", .Secondary, .Go(.Inbox))
+            v.text("id", tag(p, k), muted(mut v))
+        }
+        para(mut v, "title", p.tasks[k].text, face(mut v, 19.0, ui.FACE_SEMIBOLD, INK))
+        para(mut v, "kind", "Read-only supervisor decision history. This is not a runnable task.", muted(mut v))
+        v.scroll("history", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+            for at in 0..s.live.len() {
+                if s.live[at].project == s.project && p.runs[s.live[at].index].task == k && s.live[at].request == ASK_REQUEST { request_card(s, at, 0, mut v) }
+            }
+            for n in 0..p.runs.len() {
+                let r = p.runs[p.runs.len() - 1 - n]
+                if r.task != k || r.live { continue }
+                let card = framed(mut v, 12.0)
+                v.col("closed${r.id}", ui.Box { style: card, gap: 6.0 }) { mut v =>
+                    v.row("state", ui.Box { align: .Center, gap: 8.0 }) { mut v => chip(mut v, "status", r.status); v.text("time", ago(s.now, r.at), muted(mut v)) }
+                    para(mut v, "decision", r.output, muted(mut v))
+                }
+            }
         }
     }
 }
@@ -581,7 +610,7 @@ fn request_card(s: State, at: u64, many: u64, mut v: ui.View<Msg>) {
             let (pick, why) = recommended(run)
             v.col("choices", ui.Box { gap: 6.0 }) { mut v => for n in 0..offered.len() { answer_row(mut v, offered[n], if n < 9 && many > 0 { n + 1 } else { 0 }, n + 1 == pick, if n + 1 == pick { why.clone() } else { "" }, .Reply(run.id, offered[n].clone())) } }
             if pick > 0 && !owner_asks(run) && !advisory(run.delegated) { para(mut v, "saved", "Another choice is saved in Notes, so later agents know.", meta(mut v)) }
-            if many == 0 { return }
+            if many == 0 || s.projects[i].tasks[run.task].kind == RECOVERY_TASK { return }
             if writing {
                 let box = framed(mut v, 8.0)
                 v.row("reason", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>

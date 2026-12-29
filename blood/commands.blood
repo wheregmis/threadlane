@@ -949,6 +949,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             return 0u8
         }
         if verb == "stop" {
+            if p.tasks[k].kind == RECOVERY_TASK { return problem("Answer the recovery decision in Inbox; it is not a running task.") }
             if !stop_run(mut db, r.id)? { return problem("T-${p.tasks[k].id} has nothing to stop.") }
             let _ = ensure_hub(s.home)
             say("Stopping. The agent's edits stay in its worktree.")
@@ -1004,7 +1005,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
             let asked = s.projects[at.project].runs[x].request == ASK_REQUEST
             resume_run(mut db, mut s, x)?
             if asked && s.view.follow.is_empty() {
-                say("Answered. T-${p.tasks[k].id} continues.")
+                say(if p.tasks[k].kind == RECOVERY_TASK { "Decision recorded." } else { "Answered. T-${p.tasks[k].id} continues." })
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
         } else { publish_run(mut db, mut s, at.project, x)? }

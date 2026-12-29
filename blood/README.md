@@ -1118,3 +1118,7 @@ This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03
 [task-wide gate override](https://github.com/huacnlee/noop/blob/03047dc/backend/src/gates.ts).
 Threadlane keeps typed GitHub and app approval forms and the worker's hard
 isolation rules.
+
+### Stalled-task decisions
+
+The hub periodically classifies the queue without a model call. Already answered questions and completed dependencies continue through the existing answer-delivery and dispatch paths. Unavailable worker, failed dependency, provider login/failure, and observed running silence are grouped by cause *within a single project*. Routine timers, unresolved owner questions, capacity waits and fresh reconnects are not stalls. A card lists the exact affected attempts and original worktrees. Acknowledging keeps existing scheduler behavior; the optional cancellation choice acts only on the exact still-queued attempts. A changed attempt withdraws the previous card, so old replies cannot affect new work. Sessions stay on their original worker and uncertain terminal effects are never automatically replayed. See [Noop's supervisor](https://github.com/huacnlee/noop/blob/03047dcd19ac0cd029234380064183be8319faa1/backend/src/supervisor.ts).

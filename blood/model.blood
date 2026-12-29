@@ -193,6 +193,7 @@ namespace threadlane
 /// The board of the space on screen, what belongs to this computer, and the view.
 struct State {
     sleep: SleepWatch = SleepWatch {}
+    supervised: u64 = 0
     chat_field: ui.TextField = ui.TextField {}
     view: View = View {}
     projects: Vec<Project> = [Project {}]
