@@ -576,9 +576,13 @@ to do, which days and what time, and who does it, and shows when it runs next. O
 
 A task run works in `~/.threadlane-worktrees/<task>` on its own branch,
 `threadlane-blood/<task>`, on the machine that runs it. The branch starts at the
-checkout's current commit, so uncommitted changes in the checkout are not
-included. Later runs and resumed sessions of the task reuse it. When the run
-ends, the worker commits what is left and the task shows the diff.
+newest main branch on `origin`, whatever the checkout has at that moment. If the checkout is on the
+main branch and has commits that are not pushed, or there is no `origin`, it starts at the checkout's current
+commit. Uncommitted changes are never included. To start somewhere else, set **Tasks start from** under
+the new task on the **Tasks** tab, or run `threadlane base develop`, `threadlane base current` for the checkout's
+commit, or `threadlane base latest` for the usual start. Later runs and resumed sessions of the task reuse it. When the run
+ends, the worker commits what is left and the task shows the diff. If an agent takes in a newer main branch,
+the diff still has only the task's own changes.
 
 **Open draft pull request** asks in the Inbox, then pushes the branch to `origin`
 and opens a draft with `gh`, or updates the pull request the branch already
@@ -632,8 +636,9 @@ the Inbox, once each:
   bots, are left out, because their words would reach your agent.
 
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
-result, then choose **Open draft pull request** again to push it. **Dismiss** sets the news
-aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
+result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
+the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.
+**Dismiss** sets the news aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
 
 To hear about any other pull request or issue on github.com, paste its link as a new task and
 choose **Follow it**, or run `threadlane follow LINK`. You get what is new after that, and
@@ -651,6 +656,26 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 `threadlane review LINK`, and `threadlane fix T-2` to send the review back.
 
 ## Run over SSH
+
+Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
+`you@192.168.1.50`, and choose the project. Threadlane then signs in there and
+
+1. shows the computer's key if SSH has not met it before, and asks whether to trust it,
+2. installs its own version there, with `install.sh`,
+3. gets the project into `~/threadlane` there. It clones it from its origin. If that computer may not read it, the
+   commits of your current branch are copied over SSH,
+4. writes the settings file and says what is left for you, such as signing in to Codex.
+
+In a terminal, in the project's folder: `threadlane machines add build-1`.
+
+It needs an SSH sign-in without a password, so run `ssh-copy-id build-1` once if you have none. The other computer is
+a Mac with Apple silicon or Linux, with Git and curl. An address goes into `~/.ssh/config` under the name you give it.
+
+A machine can have several projects, each in its own folder. Select the machine and choose **Set up … here** for the
+next one. Tasks of a project that was not set up there wait or run somewhere else. After `threadlane machines forget
+build-1`, the program and folders there stay until you delete them.
+
+The rest of this part is about how it works, and about setting up a worker by hand.
 
 The desktop runs one OpenSSH connection per alias. Blood transports prompts,
 approval questions, decisions, results and session IDs over that channel.
@@ -679,6 +704,9 @@ checkout path. For example
 ```json
 {"node":"build-1","workspace":"/Users/runner/src/my-app"}
 ```
+
+That folder then gets the work of every project. A worker that **Add machine** set up also has a `projects` list with a
+folder for each.
 
 Choose an alias that starts with a letter or digit and uses letters, digits,
 hyphens and underscores. Reserve `Local` for the desktop. Use one alias per
