@@ -25,11 +25,15 @@ const RECOVERY_STOP: str = "Cancel exactly the listed queued attempts"
     due: u64
     tries: u64
     live: bool
+    after: Vec<u64> = []
+    base: str = ""
+    approved: bool = false
+    prompt_hash: u64 = 0
 }
 @derive(std.Json) struct RecoveryGroup { project: u64, cause: str, items: Vec<RecoveryItem> = [] }
 
 fn recovery_item(p: Project, r: Run) -> RecoveryItem {
-    RecoveryItem { task: p.tasks[r.task].id, run: r.id, title: p.tasks[r.task].text.clone(), node: r.node.clone(), agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), tree: r.tree.clone(), session: r.session.clone(), delegated: r.delegated.clone(), job: r.job.clone(), status: r.status.clone(), waiting: r.waiting.clone(), due: r.due, tries: r.tries, live: r.live }
+    RecoveryItem { task: p.tasks[r.task].id, run: r.id, title: p.tasks[r.task].text.clone(), node: r.node.clone(), agent: r.agent.clone(), role: r.role.clone(), model: r.model.clone(), tree: r.tree.clone(), session: r.session.clone(), delegated: r.delegated.clone(), job: r.job.clone(), status: r.status.clone(), waiting: r.waiting.clone(), due: r.due, tries: r.tries, live: r.live, after: p.tasks[r.task].after.clone(), base: p.tasks[r.task].base.clone(), approved: r.approved, prompt_hash: identity_hash(r.prompt) }
 }
 
 fn offline_long(w: SleepWatch, node: str) -> bool {
@@ -122,9 +126,9 @@ fn recovery_plan(g: RecoveryGroup) -> Plan {
 fn recovery_matches(mut db: bsqlite.Database, g: RecoveryGroup) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if g.items.is_empty() || read_sql(mut db, "SELECT 1 FROM projects WHERE id = ? AND gone = 0 AND paused = 0", [num(g.project)])?.is_empty() { return false }
     for x in g.items {
-        let rows = read_sql(mut db, "SELECT 1 FROM runs r JOIN tasks t ON t.id = r.task WHERE t.id = ? AND t.project = ? AND t.gone = 0 AND t.title = ? AND r.id = ? AND r.id = (SELECT MAX(id) FROM runs WHERE task = t.id AND publish = 0) AND r.node = ? AND r.agent = ? AND r.role = ? AND r.model = ? AND r.tree = ? AND r.session = ? AND r.delegated = ? AND r.job = ? AND r.status = ? AND r.waiting = ? AND r.due = ? AND r.tries = ? AND r.live = ? AND r.stop = 0 AND r.request = '' AND r.plan = '' AND r.publish = 0",
-            [num(x.task), num(g.project), txt(x.title), num(x.run), txt(x.node), txt(x.agent), txt(x.role), txt(x.model), txt(x.tree), txt(x.session), txt(x.delegated), txt(x.job), txt(x.status), txt(x.waiting), num(x.due), num(x.tries), num(if x.live { 1 } else { 0 })])?
-        if rows.is_empty() { return false }
+        let rows = read_sql(mut db, "SELECT r.prompt FROM runs r JOIN tasks t ON t.id = r.task WHERE t.id = ? AND t.project = ? AND t.gone = 0 AND t.title = ? AND t.after = ? AND t.base = ? AND r.approved = ? AND r.id = ? AND r.id = (SELECT MAX(id) FROM runs WHERE task = t.id AND publish = 0) AND r.node = ? AND r.agent = ? AND r.role = ? AND r.model = ? AND r.tree = ? AND r.session = ? AND r.delegated = ? AND r.job = ? AND r.status = ? AND r.waiting = ? AND r.due = ? AND r.tries = ? AND r.live = ? AND r.stop = 0 AND r.request = '' AND r.plan = '' AND r.publish = 0",
+            [num(x.task), num(g.project), txt(x.title), txt(std.json.encode(x.after)), txt(x.base), num(if x.approved { 1 } else { 0 }), num(x.run), txt(x.node), txt(x.agent), txt(x.role), txt(x.model), txt(x.tree), txt(x.session), txt(x.delegated), txt(x.job), txt(x.status), txt(x.waiting), num(x.due), num(x.tries), num(if x.live { 1 } else { 0 })])?
+        if rows.is_empty() || identity_hash(text_at(rows, 0, 0)) != x.prompt_hash { return false }
     }
     true
 }
@@ -223,6 +227,15 @@ test "supervisor groups exact queued attempts, persists one card, and rejects st
         let internal = s.projects[0].tasks[card.task].id
         assert owner_asks(card) && card.question.contains("T-$a") && card.question.contains("T-$b")
         assert choices(card) == [RECOVERY_KEEP.clone(), RECOVERY_STOP.clone()]
+        let scope = std.json.decode<RecoveryGroup>(card.prompt)?
+        assert recovery_matches(mut db, scope)?
+        set_after(mut db, a, [b])?
+        assert !recovery_matches(mut db, scope)?
+        set_after(mut db, a, [])?
+        let _ = run_sql(mut db, "UPDATE runs SET approved = 1 WHERE id = ?", [num(first)])?
+        assert !recovery_matches(mut db, scope)?
+        let _ = run_sql(mut db, "UPDATE runs SET approved = 0 WHERE id = ?", [num(first)])?
+        assert recovery_matches(mut db, scope)?
         // Fresh hub observation does not erase an unchanged open decision.
         let restarted = State { projects: [], home: "/board" }
         let _ = sync(mut db, mut restarted)?
