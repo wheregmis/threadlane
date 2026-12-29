@@ -601,9 +601,30 @@ test "a machine runs only the projects that were set up on it" {
     assert place_dir(cfg, "web-9") == "/home/me/web" && place_dir(cfg, "") == "/first" && place_dir(cfg, "api-1").is_empty()
 }
 
-test "the dialog that adds a machine shows each step" {
+test "the dialog that adds a machine starts over, unless one is still being added" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = State { projects: [Project { id: 1, directory: "/web" }, Project { id: 2, directory: "/api" }], nodes: ["Local", "build-1"], ssh: ["build-1"], now: 100 }
+    navigate(mut s, .Machines)
+    on(mut s, .AddMachine(""), mut cmds)
+    assert s.view.join_open && s.view.join_project == 1
+    on(mut s, .Menu(JOINS, 1), mut cmds)
+    assert offered(s) == ["1", "2"] && project_label(s, "2") == "api"
+    on(mut s, .MenuPick("2"), mut cmds)
+    assert s.view.join_project == 2
+    s.view.join = Joining { id: "1", host: "pop-os", step: 3, done: true }
+    on(mut s, .AddMachine(""), mut cmds)
+    on(mut s, .AddMachine("build-1"), mut cmds)
+    assert s.view.join.id.is_empty() && s.view.join_host == "build-1"
+    s.view.join = Joining { id: "2", host: "pop-os", until: s.now + 60 }
+    on(mut s, .AddMachine(""), mut cmds)
+    assert !s.view.join_open
+    on(mut s, .AddMachine(""), mut cmds)
+    assert s.view.join.id == "2" && s.view.join_open
+}
+
+test "gallery renders the dialog that adds a machine" {
     provide { std.sys.Host, ui.WindowHost } {
-        let dir = std.os.env("THREADLANE_GALLERY") ?? ""
+        let dir = std.os.env("THREADLANE_GALLERY") ?? return
         let cmds = ui.Cmds.new<Msg>()
         let s = sample()
         for i in 0..s.projects.len() { s.projects[i].id = i + 1 }
@@ -611,14 +632,12 @@ test "the dialog that adds a machine shows each step" {
         s.view.join_hosts = ["pop-os", "mac-mini", "build-2"]
         shot(mut s, dir, "join-page", 1240.0, 760.0)
         on(mut s, .AddMachine(""), mut cmds)
-        assert s.view.join_open && s.view.join_project == s.projects[s.project].id
         shot(mut s, dir, "join-form", 1240.0, 760.0)
         on(mut s, .MachineHost("you@192.168.1.50"), mut cmds)
         shot(mut s, dir, "join-address", 860.0, 560.0)
         on(mut s, .Menu(JOINS, 1), mut cmds)
         shot(mut s, dir, "join-menu", 1240.0, 760.0)
-        on(mut s, .MenuPick("2"), mut cmds)
-        assert s.view.join_project == 2
+        on(mut s, .MenuShut, mut cmds)
         s.view.join = Joining { id: "1", host: "pop-os", project: 1, step: 1, until: s.now + 60 }
         shot(mut s, dir, "join-going", 1240.0, 760.0)
         s.view.join = Joining { id: "1", host: "pop-os", project: 1, step: 0, key: "SHA256:0JSkqDzTIRTNkGh4ZrYJVV2S6wUAv5yFzZrVq8wJ3xk" }
@@ -627,15 +646,8 @@ test "the dialog that adds a machine shows each step" {
         shot(mut s, dir, "join-problem", 860.0, 560.0)
         s.view.join = Joining { id: "1", host: "pop-os", project: 1, step: 3, done: true, notes: card_notes("pop-os", Card { relay: 1, installed: ["Codex", "Claude"], unsigned: ["Codex"], caged: false }) }
         shot(mut s, dir, "join-done", 1240.0, 760.0)
-        // Closing it and opening it again starts over, unless one is still being added.
         on(mut s, .AddMachine(""), mut cmds)
-        on(mut s, .AddMachine("build-1"), mut cmds)
-        assert s.view.join.id.is_empty() && s.view.join_host == "build-1"
-        s.view.join = Joining { id: "2", host: "pop-os", until: s.now + 60 }
-        on(mut s, .AddMachine(""), mut cmds)
-        on(mut s, .AddMachine(""), mut cmds)
-        assert s.view.join.id == "2" && s.view.join_open
-        on(mut s, .AddMachine(""), mut cmds)
+        assert !s.view.join_open
         s.target = 1
         s.options = [Choose { name: "place:build-1:9", value: "web-9" }]
         shot(mut s, dir, "join-later", 1240.0, 760.0)
