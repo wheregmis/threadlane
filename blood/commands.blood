@@ -198,7 +198,7 @@ priv fn routines_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             count += 1
-            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${if r.notify_all { "Notify all" } else { "Notify changes" }}  ${describe(p, k, s.options)}")
+            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${if r.notify_all { "Notify all" } else { "Notify changes" }}  ${describe(p, k, s)}")
         }
     }
     if count == 0 { say("No routines for $cwd.") }
@@ -514,7 +514,7 @@ priv fn tasks_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
     for k in 0..p.tasks.len() {
         if p.tasks[k].kind == CHAT || away(p, k) == DELETED || (away(p, k) > 0 && !all) { continue }
         count += 1
-        say(describe(p, k, s.options))
+        say(describe(p, k, s))
     }
     if count == 0 { say("No tasks for ${p.directory}.") }
     0u8
@@ -532,7 +532,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         let r = p.runs[job.index]
         if r.status == NEXT || (verb == "inbox" && job.request.is_empty()) { continue }
         count += 1
-        say(describe(p, r.task, s.options))
+        say(describe(p, r.task, s))
         if owner_asks(r) && !spoken(r).is_empty() { say("    ${spoken(r).replace("\n", "\n    ")}") }
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
     }
@@ -905,23 +905,23 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     s.task = .Some(k)
     if n != (if verb == "run" || verb == "reply" || verb == "edit" || verb == "assign" || ((verb == "decline" || verb == "review") && n == 3) { 3 } else { 2 }) { return problem(usage) }
     if verb == "history" {
-        say(describe(p, k, s.options))
-        for line in retrace(mut db, p, k)? { say(line) }
+        say(describe(p, k, s))
+        for line in retrace(mut db, s, p, k)? { say(line) }
         return 0u8
     }
     if verb == "show" {
-        say(describe(p, k, s.options))
+        say(describe(p, k, s))
         say(p.tasks[k].text)
         for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
-            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${worker_name(s, r.node)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
+            say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}${run_place(s, p.id, r)}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
             if !r.prompt.is_empty() && r.prompt != p.tasks[k].text { say("> ${if r.auto { headline(r.prompt, 160) } else { r.prompt }}") }
             if !r.question.is_empty() { say(r.question) }
             if !r.output.is_empty() { say(r.output) }
             if !r.changes.is_empty() { say(r.changes) }
         }
-        if p.tasks[k].kind == GOAL { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) != DELETED { say(describe(p, c, s.options)) } } }
+        if p.tasks[k].kind == GOAL { for c in 0..p.tasks.len() { if p.tasks[c].goal == p.tasks[k].id && away(p, c) != DELETED { say(describe(p, c, s)) } } }
         return 0u8
     }
     if verb == "edit" || verb == "archive" || verb == "restore" || verb == "delete" || verb == "later" {
