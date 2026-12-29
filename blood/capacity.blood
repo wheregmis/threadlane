@@ -1,0 +1,101 @@
+namespace threadlane
+
+// Resource admission is advisory about new work only. Unknown or stale readings allow at
+// most one agent; failed probes never turn a pressure stop into an unlimited machine.
+const MAX_WORKER_SLOTS: u64 = 8
+const PRESSURE_AGE: i64 = 30
+@derive(Copy, std.Json) struct Resources { cpu: u64 = 101, cores: u64 = 0, memory: u64 = 0, disk: u64 = 0 }
+@derive(std.Json) struct Capacity { stats: Resources = Resources {}, slots: u64 = 1, reason: str = "Resource readings unavailable", rising: u64 = 0, sampled: i64 = 0 }
+
+// CPU percent from actual counter deltas on Linux, and the second interval on macOS.
+// On macOS the free + inactive + speculative pages are a conservative reclaimable estimate.
+const READ_RESOURCES: str = "set -eu\nexport LC_ALL=C\ncase $$(uname -s) in\nLinux)\n  cores=$$(getconf _NPROCESSORS_ONLN)\n  cpu=$$(awk '/^cpu / { printf \"%.0f %.0f\\n\", $$2+$$3+$$4+$$5+$$6+$$7+$$8+$$9, $$5+$$6;exit }' /proc/stat); sleep 1\n  set -- $$cpu; old=$$1; idle=$$2\n  cpu=$$(awk -v old=\"$$old\" -v idle=\"$$idle\" '/^cpu / { t=$$2+$$3+$$4+$$5+$$6+$$7+$$8+$$9-old; if(t>0) printf \"%d\\n\",100*(t-($$5+$$6-idle))/t;exit }' /proc/stat)\n  mem=$$(awk '/^MemAvailable:/ {print $$2;exit}' /proc/meminfo);;\nDarwin)\n  cores=$$(sysctl -n hw.logicalcpu)\n  cpu=$$(top -l 2 -s 1 -n 0 | awk '/CPU usage:/ {v=$$7} END {if(v==\"\") exit 1;printf \"%d\\n\",100-v}')\n  mem=$$(vm_stat | awk 'NR==1 {p=$$(NF-1)} /^Pages (free|inactive|speculative):/ {gsub(/\\./,\"\",$$NF);n+=$$NF} END {printf \"%d\\n\",n*p/1024}');;\n*) exit 1;;\nesac\nprintf '%s %s %s\\n' \"$$cpu\" \"$$cores\" \"$$mem\"\n"
+
+fn read_resources(path: str) -> Resources needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", READ_RESOURCES])
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 5000000000)
+    let r = execute(cmd)
+    let fields = r.output.trim().split(" ")
+    if r.status != DONE || fields.len() != 3 { return Resources {} }
+    Resources { cpu: std.json.decode<u64>(fields[0]) ?? 101, cores: std.json.decode<u64>(fields[1]) ?? 0, memory: std.json.decode<u64>(fields[2]) ?? 0, disk: free_kb(path) }
+}
+
+fn capacity_for(stats: Resources, before: Capacity, now: i64) -> Capacity {
+    let c = Capacity { stats: stats, sampled: now }
+    if stats.disk > 0 && stats.disk < DISK_STOP { c.slots = 0; c.reason = "Low disk space" }
+    else if stats.memory > 0 && stats.memory < 750000 { c.slots = 0; c.reason = "Low available memory" }
+    else if stats.cpu > 100 || stats.cores == 0 || stats.memory == 0 || stats.disk == 0 { c.slots = if before.slots == 0 { 0 } else { 1 } }
+    else {
+        c.slots = stats.cores / 2
+        if c.slots < 1 { c.slots = 1 }
+        if c.slots > MAX_WORKER_SLOTS { c.slots = MAX_WORKER_SLOTS }
+        let memory = stats.memory / 1500000
+        if memory < c.slots { c.slots = if memory == 0 { 1 } else { memory } }
+        c.reason = "Resources available"
+        if stats.cpu >= 90 || stats.memory < 1500000 { c.slots = 1; c.reason = "CPU or memory pressure" }
+        else if stats.cpu >= 75 && c.slots > 1 { c.slots = 1; c.reason = "High CPU utilization" }
+        else if stats.disk < DISK_WARN && c.slots > 1 { c.slots = 1; c.reason = "Disk pressure" }
+    }
+    if before.sampled > 0 && c.slots > before.slots && now >= before.sampled && now - before.sampled <= PRESSURE_AGE && before.rising < 1 {
+        c.slots = before.slots; c.rising = before.rising + 1; c.reason = "Waiting for pressure to recover"
+    }
+    move c
+}
+
+fn capacity_path(pool: str, node: str) -> str { "$pool/resources-$node.json" }
+fn stored_capacity(pool: str, node: str) -> Capacity needs { std.sys.Fs } { std.json.decode<Capacity>(std.sys.Fs.read_text(capacity_path(pool, node)) ?? "") ?? Capacity {} }
+fn fresh_capacity(pool: str, node: str, now: i64) -> Capacity needs { std.sys.Fs } {
+    let c = stored_capacity(pool, node)
+    if c.sampled <= 0 || now < c.sampled || now - c.sampled > PRESSURE_AGE || c.slots > MAX_WORKER_SLOTS {
+        return Capacity { slots: if c.slots == 0 { 0 } else { 1 }, reason: "Resource readings stale or unavailable" }
+    }
+    move c
+}
+fn save_capacity(pool: str, node: str, stats: Resources, now: i64) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(pool) ?? return
+    let c = capacity_for(stats, stored_capacity(pool, node), now)
+    let _ = save_projects(capacity_path(pool, node), std.json.encode(c))
+}
+fn resource_pool(s: State, node: str) -> str { if node == "Local" { "${s.home}/jobs" } else { route(s, node) } }
+fn effective_slots(s: State, node: str) -> Capacity needs { std.sys.Fs, std.sys.Clock } {
+    let c = fresh_capacity(resource_pool(s, node), node, unix_now())
+    let max = slots_of(s, node)
+    if c.slots > max { c.slots = max }
+    if !can_share(s, node) && c.slots > 1 { c.slots = 1 }
+    move c
+}
+
+fn pressure_label(c: Capacity, max: u64) -> str {
+    "${c.slots}/$max slots · ${c.reason}${if c.sampled > 0 && c.stats.cpu <= 100 && c.stats.cores > 0 { " · CPU ${c.stats.cpu}% · ${size_words(c.stats.memory)} available memory · ${size_words(c.stats.disk)} free" } else { "" }}"
+}
+
+test "adaptive capacity reduces immediately, recovers hysteretically and never exceeds maximum" {
+    let idle = Resources { cpu: 5, cores: 32, memory: 24000000, disk: 80000000 }
+    let hi = capacity_for(idle, Capacity {}, 100)
+    assert hi.slots == 8
+    let busy = idle; busy.cpu = 95
+    let down = capacity_for(busy, hi, 110)
+    assert down.slots == 1
+    let waiting = capacity_for(idle, down, 120)
+    assert waiting.slots == 1 && waiting.rising == 1
+    assert capacity_for(idle, waiting, 130).slots == 8
+    let low = idle; low.memory = 500000
+    assert capacity_for(low, hi, 110).slots == 0
+    low = idle; low.disk = 1000000
+    let stopped = capacity_for(low, hi, 110)
+    assert stopped.slots == 0 && capacity_for(Resources {}, stopped, 120).slots == 0
+    provide { std.sys.MemFs } {
+        save_capacity("/pool", "local", idle, 100)
+        assert fresh_capacity("/pool", "local", 150).slots == 1
+        assert fresh_capacity("/pool", "local", 99).slots == 1
+    }
+}
+
+// Execute the same probe used by local hubs and SSH/cloud workers on both CI hosts.
+test "native worker resource probe reports actual CPU memory and disk" {
+    provide { std.sys.Host } {
+        let r = read_resources("/tmp")
+        assert r.cpu <= 100 && r.cores > 0 && r.memory > 0 && r.disk > 0
+    }
+}

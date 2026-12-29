@@ -1,8 +1,10 @@
 // Pairs this phone with a Mac through a relay, and keeps the way there open while the app is in front.
+import AVFoundation
 import SafariServices
 import UIKit
+import VisionKit
 
-@objc(PhoneRelay) @MainActor final class PhoneRelay: NSObject, @preconcurrency SFSafariViewControllerDelegate {
+@objc(PhoneRelay) @MainActor final class PhoneRelay: NSObject, @preconcurrency SFSafariViewControllerDelegate, DataScannerViewControllerDelegate {
     @objc static let shared = PhoneRelay()
     private var door: RelayDoor?
     private var waiting: Task<Void, Never>?
@@ -27,6 +29,54 @@ import UIKit
         try? FileManager.default.removeItem(at: file)
     }
     @objc func forget() { stop(); Vault.clear() }
+
+    /// Read the code on the Mac with the camera. It is only read in here: another app could take a link with a scheme.
+    @objc func scan(_ screen: UIViewController) {
+        guard screen.presentedViewController == nil else { return }
+        #if targetEnvironment(simulator)
+        // The Simulator has no camera, so a test hands in the text. This is not in an app for an iPhone.
+        if let text = ProcessInfo.processInfo.environment["THREADLANE_SCAN"] { return claim(text, screen) }
+        #endif
+        guard DataScannerViewController.isSupported else { return show(screen, "No camera", "This device cannot scan a code. Connect through a relay instead.") }
+        AVCaptureDevice.requestAccess(for: .video) { allowed in
+            Task { @MainActor in
+                if allowed { self.openCamera(screen) } else { self.askForCamera(screen) }
+            }
+        }
+    }
+    private func openCamera(_ screen: UIViewController) {
+        guard screen.presentedViewController == nil else { return }
+        let camera = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], isHighlightingEnabled: true)
+        camera.delegate = self
+        camera.title = "Scan the code on your Mac"
+        camera.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { _ in screen.dismiss(animated: true) })
+        screen.present(UINavigationController(rootViewController: camera), animated: true) {
+            do { try camera.startScanning() } catch { screen.dismiss(animated: true) { self.show(screen, "No camera", "The camera is not available now. Close other apps that use it and try again.") } }
+        }
+    }
+    private func askForCamera(_ screen: UIViewController) {
+        let box = UIAlertController(title: "Threadlane may not use the camera", message: "Allow it in Settings to scan the code on your Mac.", preferredStyle: .alert)
+        box.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        box.addAction(UIAlertAction(title: "Open Settings", style: .default) { _ in UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) })
+        screen.present(box, animated: true)
+    }
+    func dataScanner(_ camera: DataScannerViewController, didAdd items: [RecognizedItem], allItems _: [RecognizedItem]) {
+        guard case .barcode(let code)? = items.first, let text = code.payloadStringValue, camera.isScanning, let screen = camera.presentingViewController else { return }
+        camera.stopScanning()
+        screen.dismiss(animated: true) { self.claim(text, screen) }
+    }
+    func dataScanner(_ camera: DataScannerViewController, becameUnavailableWithError _: DataScannerViewController.ScanningUnavailable) {
+        guard let screen = camera.presentingViewController else { return }
+        screen.dismiss(animated: true) { self.show(screen, "No camera", "The camera is not available now. Try again.") }
+    }
+    private func claim(_ text: String, _ screen: UIViewController) {
+        Task {
+            do {
+                try Vault.save(try await RelayInvite(text: text).claim())
+                self.start()
+            } catch { self.tell(screen, error) }
+        }
+    }
 
     @objc func pair(_ screen: UIViewController) {
         guard screen.presentedViewController == nil else { return }
