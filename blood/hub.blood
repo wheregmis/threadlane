@@ -222,6 +222,16 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         }
     }
     for node in s.nodes { order.push(node.clone()) }
+    let id = s.projects[i].tasks[r.task].id
+    let required = if r.publish { [] } else { task_requires(s, id) }
+    let preferred = task_prefer(s, id)
+    let heavy = task_heavy(s, id)
+    let ranked: Vec<(str, u64)> = []
+    for n in order { ranked.push((n.clone(), 2000 - worker_score(s, n, preferred, heavy))) }
+    ranked.sort_by_key(|n| n.1)
+    order = ranked.map(|n| n.0.clone())
+    let no_match = false
+    let local_wait = false
     let dependency_node = ""
     if r.tree == "*" && r.session.is_empty() && !r.publish {
         for id in s.projects[i].tasks[r.task].after {
@@ -244,17 +254,20 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
         let refused = guest_refuses(s, node, s.projects[i], r, only)
         if !refused.is_empty() { guest = move refused; continue }
+        if (!required.is_empty() || !preferred.is_empty() || heavy) && r.approved && guest_of(s, node) > 0 || !has_capabilities(s, node, required) { no_match = true; continue }
         // Sending a branch to GitHub is something the person asked for, so it goes on.
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { pressure = "This computer has only ${size_words(s.free)} free"; continue }
         let cap = effective_slots(s, node)
         if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
         // Local workers share slots after their question is answered.
-        if node == "Local" || r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone() } }
+        if r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone() } }
+        if node == "Local" { local_wait = true }
         full = true
     }
+    if local_wait { return Choice { node: "Local" } } // Questions still appear even if every eligible machine is full.
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
+    Choice { reason: if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -567,7 +580,7 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             if stamp(exe) == 0 { return 0u8 }
         }
         if unix_now() - measured >= 60 { measured = unix_now(); watch_disk(mut s) }
-        if unix_now() - resourced >= 10 { resourced = unix_now(); save_capacity("$home/jobs", "Local", read_resources(home), resourced) }
+        if unix_now() - resourced >= 10 { resourced = unix_now(); save_capacity("$home/jobs", "Local", read_resources(home), resourced); save_capabilities("$home/jobs", "Local", detect_capabilities()) }
         hub_step(mut db, mut s) catch { e => std.sys.Stdio.eprintln("Hub: ${bsqlite.error_text(e)}") }
         tell_slots(s)
         let count = "${waiting(s)}"

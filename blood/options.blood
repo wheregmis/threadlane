@@ -154,6 +154,17 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
         }
     }
     for i in 0..s.nodes.len() { if s.nodes[i] == node && i < s.capacities.len() { para(mut v, "capacity", s.capacities[i], meta(mut v)) } }
+    if guest_of(s, node) == 0 {
+        v.row("rank", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("label", "Machine priority", .Fill, .Hug, muted(mut v))
+            for (n, word) in [(0u64, "Low"), (1, "Normal"), (2, "High")] { pill(mut v, word, machine_rank(s, node) == n, .Option("rank:$node", "$n")) }
+        }
+        let box = inset(mut v)
+        v.row("capability-tags", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("label", "Owner tags", .Fill, .Hug, muted(mut v))
+            v.row("entry", ui.Box { w: .Fill, style: box }) { mut v => entry(mut v, "tags", "e.g. gpu, android", option_of(s, "tags:$node")) { move value => .Option("tags:$node", move value) } }
+        }
+    }
     let p = s.projects[s.project]
     if s.ssh.contains(node) {
         v.col("projects", ui.Box { gap: 6.0 }) { mut v =>

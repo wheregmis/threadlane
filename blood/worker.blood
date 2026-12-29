@@ -308,6 +308,7 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
         if now - last >= 5000000000 {
             if !save_projects(stamp, std.json.encode(installed)) { return 2u8 }
             save_capacity(pool, node, read_resources(cwd), unix_now())
+            save_capabilities(pool, node, detect_capabilities())
             last = now
         }
         let entries = std.sys.Fs.list(pool) ?? return 2u8
