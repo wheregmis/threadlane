@@ -132,7 +132,7 @@ priv fn retirement_problem(mut db: bsqlite.Database, w: WorkflowInstance, edit: 
         if num_at(rows,0,0) != 1 { return "A workflow task is missing." }
         if num_at(if edit { read_sql(mut db,"SELECT COUNT(*) FROM runs WHERE task=?",[num(id)])? } else { read_sql(mut db,"SELECT COUNT(*) FROM runs WHERE task=? AND live=1 AND id<>?",[num(id),num(run)])? },0,0)>0 { return if edit { "This workflow has already run. Create a new workflow instead." } else { "Stop the workflow's running stages before removing it." } }
     }
-    let rows = db.query("SELECT id, after FROM tasks WHERE gone=0")?
+    let rows = db.query("SELECT id, after FROM tasks WHERE gone<>$DELETED")?
     for i in 0..rows.len() {
         if ids.contains(num_at(rows,i,0)) { continue }
         let after = std.json.decode<Vec<u64>>(text_at(rows,i,1)) ?? []
@@ -214,7 +214,7 @@ priv fn retire_workflow(mut db: bsqlite.Database,w: WorkflowInstance) needs { st
     let ids = w.tasks.clone()
     if w.review > 0 { ids.push(w.review) }
     for id in ids {
-        let _ = run_sql(mut db,"UPDATE tasks SET gone=$ARCHIVED WHERE id=? AND project=? AND gone=0", [num(id),num(w.project)])?
+        let _ = run_sql(mut db,"UPDATE tasks SET gone=$ARCHIVED WHERE id=? AND project=? AND gone<>$DELETED", [num(id),num(w.project)])?
         let _ = run_sql(mut db,"UPDATE pulls SET news='[]' WHERE task=?", [num(id)])?
     }
     set_option(mut db,workflow_key(w.tasks[0]),"")?
@@ -453,9 +453,11 @@ test "lead workflow management preserves snapshots and history, and refuses acti
         confirm_management(mut db,mut s,pending)?
         assert project_workflows(s,1).len()==1
         let _ = run_sql(mut db,"UPDATE runs SET live=0,status='$DONE',output='Keep me' WHERE id=?", [num(live)])?
+        let _ = run_sql(mut db,"UPDATE tasks SET gone=$LATER WHERE id=?", [num(fresh.tasks[1])])?
         let delete_id = request_management(mut db,mut s,1,Management {act:"workflow-delete",id:first,revision:workflow_revision(mut db,1,first)?})?
         confirm_management(mut db,mut s,delete_id)?
         assert project_workflows(s,1).is_empty() && s.projects[0].runs.any(|r| r.id==live && r.output=="Keep me")
+        assert away(s.projects[0],spot(s.projects[0],fresh.tasks[1]) ?? 0)==ARCHIVED
     }
 }
 
