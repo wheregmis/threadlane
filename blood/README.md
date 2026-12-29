@@ -1112,3 +1112,7 @@ This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03
 [task-wide gate override](https://github.com/huacnlee/noop/blob/03047dc/backend/src/gates.ts).
 Threadlane keeps typed GitHub and app approval forms and the worker's hard
 isolation rules.
+
+### Worker capacity
+
+Machines shows the configured maximum and the effective capacity, plus the last resource reading. Local hubs and managed SSH/relay workers periodically sample CPU use, logical CPUs, available memory and free disk. A worker with missing or stale telemetry admits only one agent (or stays stopped after a known hard pressure stop). Free space below 2 GB or available memory below 750 MB stops new agent starts; other pressure reduces admission. Capacity increases only after two healthy samples when recovering from pressure. Existing agents are never killed to reduce capacity. Local spaces share the physical agent-slot locks, including when the effective limit shrinks. The displayed limits govern Threadlane agent admission, not all other programs or compiler jobs on a host.
