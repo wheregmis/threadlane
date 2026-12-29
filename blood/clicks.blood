@@ -730,3 +730,27 @@ test "lead management approval is actionable in the native window and not a task
         assert project_workflows(h.s,1)[0].goal=="Ship it"
     }
 }
+
+test "the iPhone settings sign in, show a code and shut a phone out" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        let h = Hand { s: State { home: "/board", space: MAIN, relay: PhoneLink { helper: true, address: "relay.example.com" } }, high: 2400.0 }
+        h.s.view.page = .Settings
+        let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
+        for n in 0..5u64 {
+            if n == 1 { h.s.relay.step = .SignIn }
+            if n == 2 { h.s.relay = PhoneLink { helper: true, host: "relay.example.com", phones: ["iPhone-1a2b"] } }
+            if n == 4 { h.s.relay.step = .Code; h.s.relay.code = ["101", "010", "101"] }
+            let label = ["Sign in", "Cancel", "Connect an iPhone", "Remove iPhone-1a2b", "Cancel"][n]
+            look(h, mut scene, mut sh)
+            let .Some((x, y)) = find_label(scene, label, h.high) else { assert false; return }
+            send(mut h, mut scene, .Move { x, y })
+            send(mut h, mut scene, .Down { x, y })
+            send(mut h, mut scene, .Up { x, y })
+            assert h.sent.len() == 1
+            assert match h.sent[0] { .RelayIn => n == 0, .RelayStop => n == 1 || n == 4, .AddPhone => n == 2, .RemovePhone(name) => n == 3 && name == "iPhone-1a2b", _ => false }
+            h.sent = []
+        }
+    }
+}
