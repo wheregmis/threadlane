@@ -8,20 +8,21 @@ const TICK_GAP: u64 = 120000000000
 const CLOCK_SKEW: i64 = 5000000000
 const WAKE_WAIT: str = "Waiting for the machine to stay awake after reconnect or sleep"
 
-struct LinkWake {
+@derive(std.Json) struct LinkWake {
     node: str
     online: bool
     since: u64
     woke: i64 = 0
 }
 
-struct SleepWatch {
+@derive(std.Json) struct SleepWatch {
     seen: bool = false
     last: u64 = 0
     wall: i64 = 0
     since: u64 = 0
     woke: i64 = 0
     workers: Vec<LinkWake> = []
+    saved: u64 = 0
 }
 
 // Pass real samples in production and synthetic ones in tests. A normal delayed tick counts
@@ -66,6 +67,7 @@ fn observe_sleep(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
     for node in s.nodes {
         if node != "Local" { link_beat(mut s.sleep, node, roster(route(s, node), node).is_some()) }
     }
+    if !s.home.is_empty() { persist_wake(mut s.sleep, "${s.home}/hub-awake") }
 }
 
 // Return a second-based observation ceiling. A continuously disconnected remote run
@@ -143,5 +145,42 @@ test "an overnight wall gap cannot make a live agent appear stalled" {
             sleep_beat(mut w, std.sys.Clock.now(), std.sys.Clock.wall().ns)
         }
         assert stuck_words(p, run, w).contains("has shown nothing new")
+    }
+}
+
+// Workers retain their last observation across a broken link or daemon restart. This
+// is local availability information only; it cannot grant a tool or action approval.
+fn worker_wake(path: str) -> SleepWatch needs { std.sys.Fs } {
+    std.json.decode<SleepWatch>(std.sys.Fs.read_text(path) ?? "") ?? SleepWatch {}
+}
+
+fn persist_wake(mut w: SleepWatch, path: str) needs { std.sys.Fs } {
+    let now = w.last
+    if w.saved == 0 || now < w.saved || now - w.saved >= 5000000000 || (w.woke != 0 && w.last == w.since) {
+        w.saved = now
+        let _ = save_projects(path, std.json.encode(w))
+    }
+}
+
+fn worker_beat(mut w: SleepWatch, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    sleep_beat(mut w, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+    persist_wake(mut w, path)
+}
+
+fn ticket_awake(w: SleepWatch, t: Ticket) -> bool {
+    t.owner_at <= 253402300799 && awake_to_start(w, "Local", t.owner_at > 0, t.owner_at.to_i64())
+}
+
+test "worker wake observation survives a restarted link and rejects old owner tickets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/worker") ?? fail bsqlite.Error.Io
+        let w = SleepWatch {}
+        sleep_beat(mut w, 10000000000, 1000000000000)
+        assert save_projects("/worker/awake", std.json.encode(w))
+        let reloaded = worker_wake("/worker/awake")
+        sleep_beat(mut reloaded, 11000000000, 29800000000000)
+        assert !ticket_awake(reloaded, Ticket { node: "mac", agent: CODEX, prompt: "automatic" })
+        assert !ticket_awake(reloaded, Ticket { node: "mac", agent: CODEX, prompt: "old owner", owner_at: 1001 })
+        assert ticket_awake(reloaded, Ticket { node: "mac", agent: CODEX, prompt: "new owner", owner_at: 29801 })
     }
 }
