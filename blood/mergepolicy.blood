@@ -22,7 +22,7 @@ struct DiffApproval {
 fn inspected_diff(review: DiffApproval, trusted: Vec<str>, author: str, base: str, head: str) -> bool {
     !author.is_empty() && !review.reviewer.is_empty() && review.reviewer != author &&
     trusted.contains(review.reviewer) && review.state == "APPROVED" &&
-    base.len() == 40 && head.len() == 40 && base != head &&
+    valid_merge_oid(base) && valid_merge_oid(head) && base.len() == head.len() && base != head &&
     review.commit == head && review.body == "I inspected the diff $base...$head"
 }
 
