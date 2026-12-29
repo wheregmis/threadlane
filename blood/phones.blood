@@ -1,0 +1,226 @@
+namespace threadlane
+
+// The way in for Threadlane on a phone, see phone.blood. It is off until the person turns it on for a space. A process
+// that ends with the window then answers the same calls as for another computer, see far.blood.
+// shortcut: only programs on this computer can connect, which is enough for the iOS Simulator, and nothing is encrypted.
+// A real phone needs an encrypted connection first.
+
+// After the ports of the proxies. Agents that could use this computer's own network cannot reach these, see port_rules().
+const PHONE_PORT: u64 = PROXY_PORT + PROXY_PORTS
+const PHONE_PORTS: u64 = 16
+// 32 letters and digits that are not mistaken for each other.
+const CODE_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const CODE_SIZE: u64 = 16
+// A phone that is awake asks more often than this. Another one can connect after it.
+const PHONE_SILENCE: u64 = 20
+
+/// Whether a phone may connect to a space, and with which code. The first letter of the code stands for the port.
+@derive(std.Json) struct PhoneDoor { on: bool = false, code: str = "" }
+
+fn phone_door(home: str) -> PhoneDoor needs { std.sys.Fs } { std.json.decode<PhoneDoor>(std.sys.Fs.read_text("$home/phone.json") ?? "{}") ?? PhoneDoor {} }
+
+/// A code as the person may type it: small letters, spaces and dashes do not matter. Empty when it cannot be one.
+fn plain_code(text: str) -> str {
+    let out = text.upper().replace("-", "").replace(" ", "")
+    if out.len() != CODE_SIZE { return "" }
+    for i in 0..out.len() { if out.byte(i) >= 128 || !CODE_LETTERS.contains(out[i..i + 1]) { return "" } }
+    move out
+}
+
+fn code_port(code: str) -> u64 { PHONE_PORT + (CODE_LETTERS.find(code[0..1]) ?? 0) % PHONE_PORTS }
+
+fn spaced_code(code: str) -> str {
+    if code.len() != CODE_SIZE { return "" }
+    "${code[0..4]}-${code[4..8]}-${code[8..12]}-${code[12..16]}"
+}
+
+/// Turn the way in on, with a new code, or off. Returns what is wrong, or empty.
+fn set_phone(mut s: State, on: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random } {
+    let door = PhoneDoor {}
+    if on {
+        // Another space may have a port that its process does not hold yet.
+        let taken: Vec<u64> = []
+        for name in space_names(root_dir()) {
+            let home = space_home(root_dir(), name)
+            let other = phone_door(home)
+            if home != s.home && other.on && !plain_code(other.code).is_empty() { taken.push(code_port(other.code)) }
+        }
+        let free = PHONE_PORTS
+        for n in 0..PHONE_PORTS {
+            if taken.any(|port| port == PHONE_PORT + n) { continue }
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost((PHONE_PORT + n).to_u16()), std.sys.ListenOptions {}) ?? continue
+            std.sys.Net.close_quiet(move fd)
+            free = n
+            break
+        }
+        if free == PHONE_PORTS { return "Other programs use all ports from $PHONE_PORT to ${PHONE_PORT + PHONE_PORTS - 1}." }
+        let code = CODE_LETTERS[free..free + 1].clone()
+        for b in std.sys.Random.bytes(CODE_SIZE - 1) ?? return "This computer gives no random numbers for a code." { let at = b.to_u64() % 32; code = "$code${CODE_LETTERS[at..at + 1]}" }
+        door = PhoneDoor { on: true, code }
+    }
+    if !save_projects("${s.home}/phone.json", std.json.encode(door)) { return "Could not save this setting." }
+    s.door = move door
+    ""
+}
+
+/// Take up what has arrived. False when the connection is gone or sends too much.
+fn hear(fd: std.os.Fd, mut buf: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    loop {
+        let got = std.sys.Net.recv(fd, mut buf) catch { e => return e.kind is .WouldBlock }
+        if got == 0 || buf.len() > most { return false }
+    }
+}
+
+/// The line that has arrived, once it is whole. Each side waits for the other, so there is never more than one.
+fn whole_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    if buf.is_empty() || buf.byte(buf.len() - 1) != 10 { return .None }
+    let text = std.text.from_utf8_lossy(buf.view_of()).trim()
+    buf.clear()
+    .Some(move text)
+}
+
+/// Send one line. False when the other side does not take it in time.
+fn tell(fd: std.os.Fd, line: str, seconds: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.from_vec(std.bytes.of_str("$line\n"))
+    let until = std.sys.Clock.now() + seconds * 1000000000
+    let at = 0u64
+    while at < out.len() {
+        at += std.sys.Net.send_from(fd, out, at) catch { e => {
+            if !(e.kind is .WouldBlock) || std.sys.Clock.now() > until { return false }
+            std.sys.Clock.sleep(std.time.millis(5))
+            0u64
+        } }
+    }
+    true
+}
+
+priv fn next_line(fd: std.os.Fd, most: u64, seconds: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1000000000
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        let open = hear(fd, mut buf, most)
+        if whole_line(mut buf) is .Some(line) { return .Some(line) }
+        if !open { return .None }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+/// Answer a phone until it goes. It says the code first, and hears nothing about the board without it.
+priv fn serve_phone(fd: std.os.Fd, code: str, open: || -> bool, answer: |str| -> (u8, str)) needs { std.sys.Net, std.sys.Clock } {
+    let said = plain_code(next_line(fd, 64, 3) ?? return)
+    if code.len() != CODE_SIZE || !std.crypto.ct_eq(std.bytes.of_str(said).view_of(), std.bytes.of_str(code).view_of()) {
+        // Slow, so that nobody gets far with guessing.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let _ = tell(fd, "no", 1)
+        return
+    }
+    if !tell(fd, "ok", 1) { return }
+    while open() {
+        let line = next_line(fd, PART_MOST, PHONE_SILENCE) ?? return
+        // It may have been switched off during the wait.
+        if !open() { return }
+        let (wrong, text) = answer(line)
+        if !tell(fd, if wrong > 0 { "!$wrong" } else { text }, PHONE_SILENCE) || wrong > 0 { return }
+    }
+}
+
+/// Let phones into a space while the window `owner` is open and its setting stays as it is.
+// shortcut: one phone at a time. A second one waits until the first is gone.
+fn phone_host(name: str, owner: u64) -> u8 needs { Setenv, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    // An agent could otherwise answer its own questions here.
+    if from_agent() { return 2u8 }
+    if !own_space(name) { return 6u8 }
+    let home = base_dir()
+    let lock = std.sys.Fs.try_lock_path("$home/phone.lock") ?? return 1u8
+    let .Some(guard) = move lock else { return 0u8 }
+    defer guard.release()
+    let door = phone_door(home)
+    if !door.on || plain_code(door.code).is_empty() { return 0u8 }
+    let s = State { projects: [], space: name.clone() }
+    let db = open_board("", mut s) ?? return 7u8
+    defer bsqlite.Database.close(move db)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(code_port(door.code).to_u16()), std.sys.ListenOptions {}) ?? return 1u8
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? return 1u8
+    let last = ""
+    while stays_open(home, door, owner) {
+        let fd = std.sys.Net.accept(listener) ?? { std.sys.Clock.sleep(std.time.millis(100)); continue }
+        let ready = true
+        std.sys.Net.set_nonblocking(fd, true) ?? { ready = false }
+        if ready { serve_phone(fd, door.code, { => stays_open(home, door, owner) }, { line => answer_call(mut db, mut s, mut last, line) }) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    0u8
+}
+
+priv fn stays_open(home: str, door: PhoneDoor, owner: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let now = phone_door(home)
+    alive(owner) && now.on && now.code == door.code
+}
+
+fn phone_settings(s: State, mut v: ui.View<Msg>) {
+    if linked(s) is .Some(_) { return }
+    group(mut v, "phone", "iPhone", "") { mut v =>
+        switch_row(mut v, "allow", "Let a phone connect to this space", if s.door.on { "It works while this window is open. Turn this off and on again for a new code." } else { "Threadlane for iPhone then shows this space and works in it. For now it has to run in the iOS Simulator on this Mac." }, s.door.on, .Phone(!s.door.on))
+        if !s.door.on { return }
+        rule(mut v, "line")
+        option(mut v, "code", "Code", "Type it in Threadlane on the phone. Whoever has it can start agents here, so keep it private.") { mut v =>
+            v.text("code", spaced_code(s.door.code), face(mut v, 15.0, ui.FACE_MONO, INK))
+        }
+    }
+}
+
+test "a code is read as people type it and names its port" {
+    let code = "CDEF2345GHJK6789"
+    assert plain_code(" cdef-2345-ghjk-6789 ") == code && plain_code(spaced_code(code)) == code
+    for bad in ["", "CDEF", "CDEF-2345-GHJK-678O", "CDEF-2345-GHJK-6789-A", "éAAAAAAAAAAAAAA"] { assert plain_code(bad).is_empty() }
+    assert code_port(code) == PHONE_PORT + 2 && code_port("9$code") < PHONE_PORT + PHONE_PORTS
+    assert port_rules(0).contains("*:${code_port(code)}\"")
+}
+
+test "a phone hears about the board only after the code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let code = "CDEF2345GHJK6789"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for (said, first, second) in [(code.clone(), "ok", "HELLO"), ("CDEF2345GHJK6788", "no", ""), ("", "no", "")] {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            let other = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move other)
+            std.sys.Net.set_nonblocking(other, true)?
+            scope {
+                let host = fork {
+                    serve_phone(other, code, { => true }, { line => if line == "bad" { (8u8, "") } else { (0u8, line.upper()) } })
+                    std.sys.Net.shutdown_write(other) ?? {}
+                }
+                assert tell(fd, said, 1) && (next_line(fd, 100, 3) ?? "") == first
+                let _ = tell(fd, "hello", 1)
+                assert (next_line(fd, 100, 3) ?? "") == second
+                if first == "ok" { assert tell(fd, "bad", 1) && (next_line(fd, 100, 3) ?? "") == "!8" && next_line(fd, 100, 3) is .None }
+                std.tasks.Task.join_ok(move host)
+            }
+        }
+        // Switched off while it waits for the next call, which is then not answered.
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let other = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Net.set_nonblocking(other, true)?
+        let until = std.sys.Clock.now() + 1000000000
+        scope {
+            let host = fork {
+                serve_phone(other, code, { => std.sys.Clock.now() < until }, { line => (0u8, line.upper()) })
+                std.sys.Net.shutdown_write(other) ?? {}
+            }
+            assert tell(fd, code, 1) && (next_line(fd, 100, 3) ?? "") == "ok"
+            assert next_line(fd, 100, 2) is .None
+            assert tell(fd, "hello", 1) && next_line(fd, 100, 3) is .None
+            std.tasks.Task.join_ok(move host)
+        }
+    }
+}

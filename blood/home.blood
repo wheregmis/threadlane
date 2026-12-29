@@ -6,7 +6,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
     let done = ended(s, 12)
     let needs = waiting(s)
     let flags = open_flags(s).len()
-    if s.live.is_empty() && needs == 0 && done.is_empty() && flags == 0 {
+    if s.live.is_empty() && needs == 0 && done.is_empty() && flags == 0 && !phone(mut v) {
         nothing(mut v, "house", "Nothing has run yet", "Create a task in a project and run it. Its progress and result show up here.") { mut v =>
             button(mut v, "create", "plus", "New task", .Accent, .NewTask)
         }
@@ -47,6 +47,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
         for (n, j, is_fresh) in done { if is_fresh { fresh.push((n, j)) } else { seen.push((n, j)) } }
         if !fresh.is_empty() { section(mut v, "fresh", "New results", fresh.len(), "Mark all as read", .ReadAll) { mut v => results(s, fresh, true, mut v) } }
         if !seen.is_empty() { section(mut v, "ended", "Finished", 0) { mut v => results(s, seen, false, mut v) } }
+        if phone(mut v) { phone_projects(s, mut v) }
     }
 }
 

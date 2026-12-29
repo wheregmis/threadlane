@@ -631,3 +631,65 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert has_places(h.s, "OfficeLinux") && !has_project(h.s, "OfficeLinux", 1)
     }
 }
+
+test "a phone has every page behind its tabs, and answers a question" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { home: "/board", space: MAIN, now: 1000, projects: [Project { id: 1, directory: "/code/shop", title: "Shop", tasks: [Task { id: 1, text: "Fix the export button on small screens" }, Task { id: 2, text: "Hello", kind: CHAT }],
+            runs: [Run { id: 1, task: 0, agent: "Claude", status: WAITING, live: true, request: "/ask", question: "Claude wants to run a command\nnpm test" }, Run { id: 2, task: 1, agent: "Claude", status: DONE, output: "Hi there" }] }] }, high: 760.0 }
+        h.s.live = [Live { project: 0, index: 0, dir: "", request: "/ask", question: "Claude wants to run a command\nnpm test" }]
+        let sh = ui.Window.open(402.0, 760.0, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 402.0, 760.0)
+        // Without a code there is only the way to type one.
+        look(h, mut scene, mut sh)
+        assert find_label(scene, "Connect", h.high) is .Some(_) && find_label(scene, "Home", 900.0) is .None
+        h.s.spaces = [Space { name: MAIN, waiting: 0, host: "your Mac", trouble: "" }]
+        h.s.view.page = .Home
+        for (name, page) in [("Chat", Page.Chat), ("Tasks", .Tasks), ("Settings", .Settings), ("Home", .Home), ("Inbox", .Inbox)] {
+            h.high = 900.0
+            assert tap(mut h, mut db, mut scene, mut sh, name) && h.s.view.page == page
+        }
+        look(h, mut scene, mut sh)
+        for label in ["Approve once", "Decline", "Say why", "Always allow this command here"] {
+            let .Some((x, _)) = find_label(scene, label, h.high) else { assert false; return }
+            assert x > 16.0 && x < 386.0
+        }
+        let .Some((x, y)) = find_label(scene, "Approve once", h.high) else { assert false; return }
+        send(mut h, mut scene, .Down { x, y })
+        send(mut h, mut scene, .Up { x, y })
+        assert h.sent.len() == 1 && h.sent[0] is .Answer(1, _, true)
+        h.sent = []
+        assert tap(mut h, mut db, mut scene, mut sh, "Tasks") && tap(mut h, mut db, mut scene, mut sh, "T-1") && h.s.task == .Some(0)
+        assert tap(mut h, mut db, mut scene, mut sh, "Back to Tasks") && h.s.task is .None
+    }
+}
+
+test "the switch for a phone makes a new code each time and takes it away" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let h = Hand { s: State { home: "/board", space: MAIN }, high: 2400.0 }
+        h.s.view.page = .Settings
+        let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
+        look(h, mut scene, mut sh)
+        let .Some((x, y)) = find_label(scene, "Let a phone connect to this space", h.high) else { assert false; return }
+        send(mut h, mut scene, .Down { x, y })
+        send(mut h, mut scene, .Up { x, y })
+        assert h.sent.len() == 1 && h.sent[0] is .Phone(true)
+        assert set_phone(mut h.s, true).is_empty() && h.s.door.on && phone_door("/board").code == h.s.door.code && plain_code(spaced_code(h.s.door.code)) == h.s.door.code
+        let first = h.s.door.code.clone()
+        assert set_phone(mut h.s, false).is_empty() && !phone_door("/board").on && phone_door("/board").code.is_empty()
+        assert set_phone(mut h.s, true).is_empty() && h.s.door.code != first
+        // Another space never gets the same port, even before anything listens there.
+        std.sys.Env.Test.set("THREADLANE_SPACES", "/board")
+        std.sys.Fs.make_dir_all("/board/spaces/work") ?? fail bsqlite.Error.Io
+        let other = State { home: "/board/spaces/work", space: "work" }
+        assert set_phone(mut other, true).is_empty() && code_port(other.door.code) != code_port(h.s.door.code)
+    }
+}

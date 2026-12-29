@@ -120,7 +120,7 @@ fn talk(s: State, mut v: ui.View<Msg>, key: str, box: u8, hint: str, value: str,
         // The message box of Chat stands at the bottom of the window, so its list opens above it.
         let up = box == CHAT_BOX
         v.col("list", ui.Box { w: .Fixed(0.0), h: .Fixed(if up { 24.0 } else { 0.0 }), justify: if up { .End } else { .Start }, pad: ui.Insets { top: if up { 0.0 } else { 38.0 } } }) { mut v =>
-            v.col("rows", ui.Box { w: .Fixed(440.0), h: .Fixed(rows.len().to_f32() * ROW + 10.0), style: st }) { mut v =>
+            v.col("rows", ui.Box { w: .Fixed(if phone(mut v) { v.width() - 60.0 } else { 440.0 }), h: .Fixed(rows.len().to_f32() * ROW + 10.0), style: st }) { mut v =>
                 for n in 0..rows.len() {
                     let lit = n == s.view.mention.at || (n == 0 && s.view.mention.at >= rows.len())
                     let look = ui.Style { bg: .Some(if lit { rgb(v, EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(v, EDGE)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }

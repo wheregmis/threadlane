@@ -52,6 +52,7 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--version" { say(VERSION); return 0u8 }
         if args.len() == 2 && args[0] == "--board" { return serve_board(args[1]) }
         if args.len() == 3 && args[0] == "--mirror" { let _ = mirror(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, false); return 0u8 }
+        if args.len() == 3 && args[0] == "--phone" { return phone_host(args[1], std.json.decode<u64>(args[2]) ?? return 2u8) }
         // Before a command only, because text after it is the person's own.
         let asked = ""
         let folder = ""
@@ -81,6 +82,7 @@ pub fn main() -> u8 {
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
+    if phone(mut v) { phone_draw(s, mut v); return }
     let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if s.light { PAPER } else { BG }, 1.0)) })
     v.row("window", ui.Box { h: .Fill, style: root }) { mut v =>
         shortcuts(s, mut v)
@@ -125,9 +127,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 // The sidebar is visible on every page. Build both project and machine badges in one live-job pass.
-priv struct SidebarLive { asks: Vec<u64>, running: Vec<bool>, busy_nodes: u64 }
+struct SidebarLive { asks: Vec<u64>, running: Vec<bool>, busy_nodes: u64 }
 
-priv fn sidebar_live(s: State) -> SidebarLive {
+fn sidebar_live(s: State) -> SidebarLive {
     let asks: Vec<u64> = Vec.filled(s.projects.len(), 0u64)
     let running: Vec<bool> = Vec.filled(s.projects.len(), false)
     let busy = Set.new<str>()
