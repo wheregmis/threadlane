@@ -671,7 +671,7 @@ test "prelaunch stop cannot overwrite a competing worker claim or an existing re
         let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
         let .Some(guard) = move lock else { assert false; return }
         // The child has the lock but has not yet made the claim visible.
-        let update = worker_sync(q, cfg, "/spool", agents) ?? fail bsqlite.Error.Io
+        let update = worker_sync(q, cfg, "/spool", agents) ?? Update { node: "", id: "", result: "invalid" }
         assert update.result.is_empty() && (std.sys.Fs.exists("$dir/stop") ?? false)
         assert !(std.sys.Fs.exists("$dir/result") ?? true)
         assert claim(dir)
