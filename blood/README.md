@@ -1187,7 +1187,42 @@ The Rust app looks at the latest release too. Each release therefore carries the
 v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
-merge that first. The workflow fails if that version is already published.
+update `RELEASE.md` with merged fixes, then get review and merge first. Check tags, drafts,
+stable releases and the archives on `blood`. Treat 0.2.2 as spent. Its signed beta update
+and three archives were exposed by [run 52557101019](https://github.com/wheregmis/threadlane/actions/runs/52557101019).
+Never replace them with a rebuild or rerun that job.
+
+### Publication and recovery
+
+Validate the exact reviewed main commit with publishing disabled on all three platforms.
+Check upgrade from an existing installation, preservation of hub tasks and saved decisions,
+and enrollment, reconnect and task execution on both Linux worker architectures.
+Obtain separate release approval. Keep main still through publication. A stale target with
+different workflow files can trigger a [GitHub authorization failure](https://docs.github.com/en/rest/releases/releases#create-a-release)
+even with contents write. If main moves, stop and validate the new head. Never retarget a
+build, change credentials or relax a rule to retry.
+
+The job checks for conflicts and saves the old beta pair before creating stable. It checks
+the published tag SHA, latest release and all twelve asset digests before mirroring to
+`blood`. Only the two unversioned beta pointers may be replaced. GitHub cannot update
+them atomically. Clients reject mismatches. The job attempts to restore the saved pair
+on an upload error, but interruption or a second failure may require repair.
+
+After any failure, stop other dispatches and inspect the run, tags, drafts, latest and
+`blood` before requesting an approved recovery.
+
+- No tag, draft or exposure on either channel? Resolve the failure and revalidate main.
+  For a 403 compare the target and default branch workflows, then check rules and audit
+  evidence with the owner if still unexplained.
+- A tag or draft exists? Stop for owner review of the SHA and exact uploaded bytes.
+  Do not delete, move, clobber or assume that a failed command made no changes.
+- Stable succeeded but the mirror failed? Verify latest and its tag against the approved
+  SHA. Verify both manifest signatures against the pinned update key, all six archive
+  hashes and the unchanged v0.1.84 Rust pair. Use those exact stable bytes to supply
+  only missing beta archives, compare all three remote digests, then restore the matching
+  beta signature and manifest last. Verify both channels by downloading again. If an
+  archive conflicts, provenance is uncertain or latest has moved, stop for review and
+  use a fresh patch for changed content. Never rebuild to repair an exposed version.
 
 
 ### Decisions when an agent is blocked
