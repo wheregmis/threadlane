@@ -21,7 +21,7 @@ make build
 case "$app" in *.app) ;; *) echo "OUT must end in .app" >&2; exit 2 ;; esac
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp blood/threadlane "$app/Contents/MacOS/threadlane"
+cp blood/threadlane blood/threadlane-phone-relay "$app/Contents/MacOS/"
 cp blood/Threadlane.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -50,6 +50,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint -s "$app/Contents/Info.plist"
+codesign --force --sign "$sign" "$app/Contents/MacOS/threadlane-phone-relay"
 codesign --force --sign "$sign" "$app"
 codesign --verify --strict "$app"
 echo "$app"

@@ -94,6 +94,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         routine_dialog(s, mut v)
         new_project(s, mut v)
         join_dialog(s, mut v)
+        phone_dialog(s, mut v)
         palette(s, mut v)
         sidebar(s, mut v)
         waiting_for(s, mut v)

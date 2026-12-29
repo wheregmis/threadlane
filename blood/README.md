@@ -266,7 +266,7 @@ xcrun simctl launch booted dev.threadlane.phone
 ```
 
 Turn on **Settings → General → Let a phone connect to this space** in the window on the Mac, and
-type the code shown there into the phone, or connect through a relay as below. The phone then has Home, Inbox, Chat and Tasks of that
+type the code shown there into the phone, or scan a code as below. The phone then has Home, Inbox, Chat and Tasks of that
 space. What you press is done on the Mac, which has to have its window open and the same version
 of Threadlane. Without a connection you can still read the last copy.
 
@@ -275,7 +275,8 @@ Whoever has the code can start agents, so keep it private. Turning the switch of
 makes a new one. One phone connects at a time.
 
 A real iPhone connects through [your own relay](../relay-client/README.md#pair-an-iphone), which passes on
-encrypted data that it cannot read. To build the app for an iPhone, give the script your team and a
+encrypted data that it cannot read. Sign in to it in the same place, press **Connect an iPhone** and scan the code
+with the iPhone. To build the app for an iPhone, give the script your team and a
 provisioning profile that lists the phone: `TEAM=… PROFILE=… scripts/build-ios.sh`. The connection
 closes when the app goes to the background and comes back when you open it.
 
