@@ -59,6 +59,7 @@ fn worker_line(p: Project, k: u64, options: Vec<Choose> = []) -> str {
 priv struct TaskDisplay { status: str, who: str = "", when: str = "" }
 
 priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<TaskDisplay> {
+    let labels = options.filter(|o| o.name.starts_with("machine-name:"))
     let last: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let statuses: Vec<u64> = Vec.filled(p.tasks.len(), p.runs.len())
     let children = Set.new<u64>()
@@ -77,7 +78,7 @@ priv fn task_displays(p: Project, now: i64, options: Vec<Choose> = []) -> Vec<Ta
         let usual = if statuses[k] == p.runs.len() { QUEUED } else { p.runs[statuses[k]].status.clone() }
         let status = if p.tasks[k].kind == GOAL && usual == DONE && children.contains(p.tasks[k].id) { RUNNING } else { usual }
         let r = p.runs[j]
-        out.push(TaskDisplay { status: status.clone(), who: worker(r, options), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
+        out.push(TaskDisplay { status: status.clone(), who: worker(r, labels), when: if !r.live && column(status) != 1 { ago(now, r.at) } else { "" } })
     }
     move out
 }

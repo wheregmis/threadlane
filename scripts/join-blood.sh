@@ -66,8 +66,8 @@ connect --trust "$key"; says "ssh-copy-id -p $port $(id -un)@127.0.0.1"
 cmp "$here/config" "$root/before-config"
 
 cp "$here/.ssh/id_ed25519.pub" "$root/allowed"
-# Same displayed version but older protocol. The app must replace this via the verified same-platform artifact.
-cat > "$there/.local/bin/threadlane-blood" <<'OLD'
+# Keep an old build fixture for a later update. Initially the worker is absent: enrollment must install it.
+cat > "$root/old-worker" <<'OLD'
 #!/bin/sh
 case "$1" in
   --version) printf '0.2.2\n';;
@@ -76,7 +76,7 @@ case "$1" in
   *) exit 2;;
 esac
 OLD
-chmod +x "$there/.local/bin/threadlane-blood"
+chmod +x "$root/old-worker"
 # An agent that only says where it works. It is found through the login shell there, and is not signed in at first.
 mkdir "$there/tools"
 cat > "$there/tools/codex" <<'EOF'
@@ -177,6 +177,27 @@ for _ in {1..60}; do
 done
 says "I am in $there/threadlane/second/.git"
 says "I am in $there/threadlane/My-app/.git"
+# Simulate an installed old development worker after successful work. Use the same
+# version string, different protocol. The hub must not replace while work is unresolved.
+cp "$there/.threadlane-worker.json" "$root/station-before-update"
+cp "$root/old-worker" "$there/.local/bin/stale-new"
+mv "$there/.local/bin/stale-new" "$there/.local/bin/threadlane-blood"
+mkdir -p "$there/.threadlane-jobs/.job-test-updating"
+touch "$there/.threadlane-jobs/.job-test-updating/ticket"
+out=$(threadlane "$root/My app" machines update "$label"); says "unfinished work"
+cmp "$root/old-worker" "$there/.local/bin/threadlane-blood"
+cmp "$root/station-before-update" "$there/.threadlane-worker.json"
+rm -rf "$there/.threadlane-jobs/.job-test-updating"
+out=$(threadlane "$root/My app" machines update "$label"); says "Worker is compatible with this Threadlane build"
+cmp "$program" "$there/.local/bin/threadlane-blood"
+cmp "$root/station-before-update" "$there/.threadlane-worker.json"
+for _ in {1..60}; do
+  out=$(threadlane "$root/My app" machines)
+  [[ $out == *"$label  Codex"* ]] && break
+  sleep .5
+done
+says "$label  Codex"
+out=$(threadlane "$root/My app" show T-1); says "I am in $there/threadlane/My-app/.git"
 # A project that was not set up there does not start in another one's folder.
 git clone --quiet "$root/My app" "$root/third"
 threadlane "$root/third" add "Elsewhere" >/dev/null

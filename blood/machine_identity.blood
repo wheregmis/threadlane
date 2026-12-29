@@ -3,7 +3,8 @@ namespace threadlane
 // Machine IDs are the durable routing/worker-ticket keys. Display names and SSH endpoints
 // are local board options. Old boards keep their original ID as both fallback values.
 fn worker_label(options: Vec<Choose>, node: str) -> str {
-    for choice in options { if choice.name == "machine-name:$node" && !choice.value.is_empty() { return choice.value.clone() } }
+    let key = "machine-name:$node"
+    for choice in options { if choice.name == key && !choice.value.is_empty() { return choice.value.clone() } }
     node.clone()
 }
 fn worker_name(s: State, node: str) -> str { worker_label(s.options, node) }
