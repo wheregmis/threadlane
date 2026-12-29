@@ -196,7 +196,7 @@ fn describe(p: Project, k: u64, s: State) -> str {
     if last_run(p, k) is .Some(j) {
         let r = p.runs[j]
         detail = "  ${run_name(r)}${run_place(s, p.id, r)}"
-        if !pending_placement(r) && !r.waiting.is_empty() { detail = "$detail  (${r.waiting})" }
+        if !pending_placement(r) && !r.waiting.is_empty() { detail = "$detail  (${worker_wait_words(s, r.waiting)})" }
     } else {
         let names = unmet(p, k)
         if !names.is_empty() { detail = "  (Waits for $names)" }

@@ -51,7 +51,7 @@ test "placement keeps role limits separate from machine choice and session affin
         r.waiting = choose(s, 0, 0).reason
         assert run_place(s, 1, r).contains("Local (project default)") && run_place(s, 1, r).contains("Reporter already has 1 run")
         r.node = "worker-321"
-        assert run_place(s, 1, r).contains("run choice") && run_place(s, 1, r).contains("Machine unavailable") && !run_place(s, 1, r).contains("slots")
+        assert !run_place(s, 1, r).contains("run choice") && run_place(s, 1, r).contains("Machine unavailable") && !run_place(s, 1, r).contains("slots")
         r.session = "abc"
         assert run_place(s, 1, r).contains("existing session") && !run_place(s, 1, r).contains(r.node)
     }
@@ -80,5 +80,160 @@ test "placement wraps inside actionable task and history rows at both widths" {
             assert detail.w > 200.0 && detail.y > row.y && detail.y + detail.h <= row.y + row.h + 1.0
             if width < 1000.0 { assert detail.h > 20.0 }
         }
+    }
+}
+
+test "placement distinguishes chat defaults from an explicit choice of the same machine after reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        for source in ["role assignment", "project default", "run choice"] {
+            let home = "/board-$source"
+            std.sys.Fs.make_dir_all(home) ?? fail bsqlite.Error.Io
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            add_project(mut db, "/code")?
+            let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('mac', '')", [])?
+            set_option(mut db, "machine:1", "mac")?
+            if source != "project default" { set_option(mut db, role_key(1, "Reporter"), "mac")? }
+            let s = State { projects: [], home: home.clone() }
+            let _ = sync(mut db, mut s)?
+            s.view.role = "Reporter"
+            s.target = 1
+            s.view.route_default = source != "run choice"
+            s.projects[0].draft = "Report"
+            send_chat(mut db, mut s, true)?
+            set_option(mut db, "machine:1", "Local")?
+            set_option(mut db, role_key(1, "Reporter"), "Local")?
+            let loaded = State { projects: [], home: home.clone() }
+            let _ = sync(mut db, mut loaded)?
+            let r = loaded.projects[0].runs[0]
+            assert r.node == "mac" && run_place(loaded, 1, r).contains("mac ($source)")
+        }
+    }
+}
+
+test "placement keeps saved reasons separate from a reassigned target and matches whole machine IDs" {
+    let s = State { nodes: ["Local", "mac", "macbook"], options: [Choose { name: "machine-name:mac", value: "Office" }, Choose { name: role_key(1, "Reporter"), value: "mac" }] }
+    let r = Run { task: 0, agent: "Codex", role: "Reporter", status: QUEUED, live: true }
+    for reason in ["Studio is paused", "Studio is updating", "Resource pressure: Studio: Low disk", "Benchmark running on Studio"] {
+        r.waiting = reason.clone()
+        let line = run_place(s, 1, r)
+        assert line.contains("Target: Office") && line.contains("Last check: $reason")
+    }
+    r.waiting = "Office is updating"
+    assert run_place(s, 1, r).contains("Last check: Office is updating")
+    r.waiting = "machine=mac is updating"
+    assert run_place(s, 1, r).contains("Machine updating")
+    r.waiting = "Earlier work is on macbook. Run there, or create a new task from the merged base."
+    assert run_place(s, 1, r).contains(r.waiting)
+    s.options.push(Choose { name: "machine-name:macbook", value: "Studio" })
+    assert run_place(s, 1, r).contains("Earlier work is on Studio.")
+    r.waiting = "Codex is not available on mac"
+    assert run_place(s, 1, r).contains("Codex is not available on Office")
+    r.waiting = "This project is paused"
+    assert run_place(s, 1, r).contains(r.waiting)
+}
+
+test "placement resolves saved pressure and benchmark machine IDs after rename before dispatch" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board/worker-123") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let node = "worker-123"
+        let pool = "/board/$node"
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path(pool, node), std.json.encode(agents))
+        assert save_projects(capacity_path(pool, node), std.json.encode(Capacity { slots: 0 }))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, '')", [txt(node)])?
+        add_project(mut db, "/code")?
+        set_option(mut db, "machine-name:$node", "Studio")?
+        set_option(mut db, "machine:1", node)?
+        let id = add_task(mut db, 1, "Report", TASK, [])?
+        assert enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "go" })? > 0
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let saved = s.projects[0].runs[0].waiting.clone()
+        assert saved.starts_with("Resource pressure: machine=$node: ") && worker_wait_words(s, saved).contains("Studio")
+        let benchmark = "Benchmark measurement in progress on machine=$node"
+        assert worker_wait_words(s, benchmark).ends_with("on Studio")
+        assert rename_worker(mut db, s, node, "Office")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let line = describe(s.projects[0], 0, s)
+        assert line.contains("Target: Office") && line.contains("Resource pressure: Office: ") && !line.contains("Studio") && !line.contains(node)
+        assert worker_wait_words(s, benchmark).ends_with("on Office")
+        assert worker_wait_words(s, "Benchmark waiting for active jobs to drain on machine=worker-456").ends_with("on Removed machine")
+    }
+}
+
+test "placement keeps pause and update identity through rename, name reuse and role reassignment" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test } {
+        for state in ["paused", "updating"] {
+            let home = "/board-$state"
+            let first = "worker-111"
+            let second = "worker-222"
+            let pool = "$home/$first"
+            std.sys.Fs.make_dir_all(pool) ?? fail bsqlite.Error.Io
+            let db = open_store(home)?
+            defer bsqlite.Database.close(move db)
+            let agents: Vec<str> = ["Codex"]
+            assert save_projects(stamp_path(pool, first), std.json.encode(agents))
+            let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, ''), (?, '')", [txt(first), txt(second)])?
+            add_project(mut db, "/code")?
+            set_option(mut db, "machine-name:$first", "Studio")?
+            set_option(mut db, role_key(1, "Reporter"), first)?
+            let id = add_task(mut db, 1, "Report", TASK, [])?
+            assert enqueue(mut db, id, Run { task: 0, agent: "Codex", role: "Reporter", status: "", prompt: "go" })? > 0
+            let s = State { projects: [], home: home.clone(), links: home.clone() }
+            if state == "paused" {
+                pause_machine(mut db, first, true)?
+                hub_step(mut db, mut s)?
+            } else {
+                let lock = std.sys.Fs.try_lock_path("$pool/update.lock") ?? fail bsqlite.Error.Io
+                let .Some(guard) = move lock else { assert false; return }
+                defer guard.release()
+                hub_step(mut db, mut s)?
+            }
+            let saved = s.projects[0].runs[0].waiting.clone()
+            assert saved == "machine=$first is $state" && describe(s.projects[0], 0, s).contains("Machine $state")
+            assert rename_worker(mut db, s, first, "Office")?.is_empty()
+            let _ = sync(mut db, mut s)?
+            assert rename_worker(mut db, s, second, "Studio")?.is_empty()
+            set_option(mut db, role_key(1, "Reporter"), second)?
+            let loaded = State { projects: [], home: home.clone(), links: home.clone() }
+            let _ = sync(mut db, mut loaded)?
+            let line = describe(loaded.projects[0], 0, loaded)
+            assert loaded.projects[0].runs[0].waiting == saved && loaded.projects[0].runs[0].node.is_empty()
+            assert line.contains("Target: Studio (role assignment)") && line.contains("Last check: Office is $state")
+            assert !line.contains("Machine $state") && !line.contains(first) && !line.contains(second)
+        }
+    }
+}
+
+test "placement commits explicit assignment with its source and rolls both back on failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = db.exec("INSERT INTO machines(node, pool) VALUES('mac', ''), ('macbook', '')")?
+        let task = add_task(mut db, 1, "Report", TASK, [])?
+        let id = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "mac" }, .Now, "project default")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let p = s.projects[0]
+        let r = p.runs[0]
+        let to = Run { task: 0, agent: "Claude", status: "", node: "macbook" }
+        let _ = db.exec("CREATE TRIGGER reject_source BEFORE INSERT ON options WHEN NEW.name GLOB 'placement:*' BEGIN SELECT RAISE(ABORT, 'test failure'); END")?
+        assert (try assign(mut db, s.team, p, r, to)) is .Err(_)
+        let _ = db.exec("DROP TRIGGER reject_source")?
+        let after = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut after)?
+        assert after.projects[0].runs[0].agent == "Codex" && after.projects[0].runs[0].node == "mac"
+        assert option_of(after, "placement:$id:mac") == "project default"
+        assert assign(mut db, s.team, p, r, to)?
+        assert assign(mut db, s.team, p, r, Run { task: 0, agent: "Codex", status: "" })?
+        let loaded = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut loaded)?
+        assert loaded.projects[0].runs[0].node == "macbook" && option_of(loaded, "placement:$id:mac").is_empty()
+        assert describe(loaded.projects[0], 0, loaded).contains("macbook (run choice)")
     }
 }

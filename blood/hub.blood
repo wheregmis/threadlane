@@ -266,9 +266,9 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { pressure = "This computer has only ${size_words(s.free)} free"; continue }
         let lease = benchmark_state(s, node)
-        if !r.publish && !lease.is_empty() { pressure = "$lease on ${worker_name(s, node)}"; continue }
+        if !r.publish && !lease.is_empty() { pressure = "$lease on machine=$node"; continue }
         let cap = effective_slots(s, node)
-        if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
+        if !r.publish && cap.slots == 0 { pressure = "Resource pressure: machine=$node: ${cap.reason}"; continue }
         if !awake_to_start(s.sleep, node, owner_started(r), born, r.id) { sleeping = true; continue }
         // A Local ticket count only covers this Space. The slot locks also cover
         // admitted work from other Spaces on this computer.
@@ -280,7 +280,7 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     }
     if local_wait { return Choice { node: "Local" } } // Questions still appear even if every eligible machine is full.
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if sleeping && !full { WAKE_WAIT } else if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
+    Choice { reason: if sleeping && !full { WAKE_WAIT } else if !updating.is_empty() && !full { "machine=$updating is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "machine=$paused is paused" } } else if full { "$place is busy (${if only.is_empty() { "effective capacity" } else { pressure_label(effective_slots(s, only), slots_of(s, only)) }})" } else if !pressure.is_empty() { pressure } else if no_match { "$place does not have fresh required capabilities: ${std.text.join(required, ", ")}" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {

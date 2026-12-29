@@ -494,7 +494,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             para(mut v, "placement", placed_worker(s, s.projects[s.project].id, run), quiet)
         } else if !run.waiting.is_empty() && run.waiting != SOON {
             let quiet = muted(mut v)
-            para(mut v, "waiting", run.waiting, quiet)
+            para(mut v, "waiting", worker_wait_words(s, run.waiting), quiet)
         }
         if !spoken(run).is_empty() { prose(mut v, "output", spoken(run), text_room(mut v, 0.0, 290.0)) }
         if !run.changes.is_empty() { changes(run, j, if !idle { 0 } else if open_pull(s, s.projects[s.project], run) { 2 } else { 1 }, besides(s, s.projects[s.project]), mut v) }

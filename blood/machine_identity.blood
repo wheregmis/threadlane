@@ -14,6 +14,38 @@ fn worker_text(options: Vec<Choose>, node: str, text: str) -> str {
     text.replace("on $node", "on $label").replace("from $node", "from $label")
 }
 
+// The hub records the worker ID, since a name can change before the next
+// dispatch. Leave older, unmarked reasons intact as historical observations.
+fn worker_wait_words(s: State, saved: str) -> str {
+    let prefix = "machine="
+    if saved.starts_with(prefix) {
+        for ending in [" is paused", " is updating"] {
+            if saved.ends_with(ending) && saved.len() > prefix.len() + ending.len() {
+                let node = saved[prefix.len()..saved.len() - ending.len()].clone()
+                return "${wait_machine(s, node)}$ending"
+            }
+        }
+    }
+    let pressure = "Resource pressure: machine="
+    if saved.starts_with(pressure) {
+        let tail = saved[pressure.len()..saved.len()]
+        let split = tail.find(": ") ?? return saved.clone()
+        return "Resource pressure: ${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
+    }
+    if saved.starts_with("Benchmark ") {
+        let mark = " on machine="
+        let split = saved.find(mark) ?? return saved.clone()
+        return "${saved[0..split]} on ${wait_machine(s, saved[split + mark.len()..saved.len()].clone())}"
+    }
+    saved.clone()
+}
+
+priv fn wait_machine(s: State, node: str) -> str {
+    if !s.nodes.contains(node) { return "Removed machine" }
+    let label = worker_name(s, node)
+    if label == node && node.starts_with("worker-") { "Unnamed machine" } else { label }
+}
+
 // Keep placement separate from the recorded machine. Never run choose or poll
 // worker resources while drawing. The hub supplies its last effective capacity.
 fn pending_placement(r: Run) -> bool { r.live && (r.status == QUEUED || r.status == NEXT) }
@@ -26,26 +58,39 @@ fn run_place(s: State, project: u64, r: Run) -> str {
         return if r.node.is_empty() { "" } else { " on ${worker_name(s, r.node)}" }
     }
     let node = r.node.clone()
-    let source = if !r.job.is_empty() { "dispatched" } else if !r.session.is_empty() { "existing session" } else { "run choice" }
+    let source = if !r.job.is_empty() { "dispatched" } else if !r.session.is_empty() { "existing session" } else { option_of(s, "placement:${r.id}:$node") }
     if node.is_empty() {
         if r.delegated.is_empty() && !r.publish { node = role_home_of(s, project, r.role) }
         source = "role assignment"
         if node.is_empty() { node = home_of(s, project); source = "project default" }
     }
-    let wait = if r.waiting == SOON { "" } else { r.waiting.clone() }
+    let wait = if r.waiting == SOON { "" } else { worker_wait_words(s, r.waiting) }
     let where = ""
     if !node.is_empty() {
         let name = worker_name(s, node)
         let missing = !s.nodes.contains(node)
         let label = if name == node && node.starts_with("worker-") { if missing { "Removed machine" } else { "Unnamed machine" } } else { name.clone() }
-        where = " · Target: $label ($source)"
+        where = " · Target: $label"
+        if !source.is_empty() { where = "$where ($source)" }
         // The saved reason can contain the stable ID or a previous display name.
         if wait == "$node is busy" { wait = "Busy" }
         else if wait.starts_with("$node is busy (") {
             wait = wait.replace("$node is busy (", "Busy (effective capacity ")
-        } else if wait.ends_with(" is paused") && wait != "This project is paused" { wait = "Machine paused" }
-        else if wait.ends_with(" is updating") { wait = "Machine updating" }
-        else { wait = wait.replace("on $node", "on $label").replace("$node does not have", "$label does not have") }
+        } else if r.waiting == "machine=$node is paused" { wait = "Machine paused" }
+        else if r.waiting == "machine=$node is updating" { wait = "Machine updating" }
+        else if wait == "${r.agent} is not available on $node" { wait = "${r.agent} is not available on $label" }
+        else if wait.starts_with("$node does not have fresh required capabilities: ") { wait = "$label${wait[node.len()..wait.len()]}" }
+        else if wait.ends_with(" is not set up on $node. Set it up in Machines") { wait = wait.replace(" is not set up on $node. Set it up in Machines", " is not set up on $label. Set it up in Machines") }
+        else if wait.starts_with("Earlier work is on ") {
+            for other in s.nodes {
+                if wait == "Earlier work is on $other. Run there, or create a new task from the merged base." {
+                    wait = "Earlier work is on ${worker_name(s, other)}. Run there, or create a new task from the merged base."
+                    break
+                }
+            }
+        } else if wait != "This project is paused" && (wait.ends_with(" is paused") || wait.ends_with(" is updating") || wait.starts_with("Resource pressure: ") || wait.starts_with("Benchmark ")) {
+            wait = "Last check: $wait"
+        }
         if missing {
             where = "$where · Machine unavailable"
             if wait == "${r.agent} is not available on $label" { wait = "" }
