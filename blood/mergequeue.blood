@@ -222,11 +222,11 @@ priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeInten
     let state_status = read(raw,"mergeStateStatus")
     if mergeable == "CONFLICTING" || state_status == "DIRTY" { return .Some(MergeIntent {status:MERGE_FAILED,reason:"GitHub reports a merge conflict. Fix it separately, then approve the new target.",..q.clone()}) }
     let keys = merge_check_keys(raw)
+    if keys.is_empty() { return .Some(MergeIntent {status:MERGE_STALE,reason:"No named checks reported. Green checks are required. Refresh and approve again after CI passes.",..q.clone()}) }
     for key in m.checkKeys { if !keys.contains(key) { return .Some(retry_merge(q,"An approved check is no longer reported: $key. Waiting for it or fresh approval.",now)) } }
     let n = count_checks(root)
     if n.failed.len() > 0 { return .Some(retry_merge(q,"Failed checks: ${std.text.join(n.failed,", ")}.",now)) }
     if n.busy > 0 { return .Some(retry_merge(q,"${check_words(n)}.",now)) }
-    if keys.is_empty() { return .Some(retry_merge(q,"Waiting for named checks.",now)) }
     for check in rows_of(root,"statusCheckRollup") {
         let name = read(check,"name")
         let context = read(check,"context")
@@ -405,6 +405,15 @@ priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now
         replace_merge(mut tx,q,send)?
     }?
     if !claimed { return }
+    // GitHub PUT accepts a head SHA but cannot condition on the review ID
+    // or base revision. A successful reread alone cannot authorize this write.
+    if !send.reviewerId.is_empty() {
+        let denial = routine_evidence(m,[send.reviewerId.clone()],send.policy,fake)
+        let reason = if denial.is_empty() { "GitHub cannot bind the merge to this inspection. Direct owner review required." } else { denial.clone() }
+        let _ = replace_merge(mut db,send,MergeIntent {status:MERGE_STALE,reason:reason.clone(),..send.clone()})?
+        record_review(mut db,m,send.policy,send.reviewerId,reason)?
+        return
+    }
     let result = merge_call(home,["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge","-f","sha=${m.head}","-f","merge_method=${m.way}"],fake)
     // The response itself cannot prove that this PR is merged; read it again.
     let checked = fresh_merge(home,m,fake)
@@ -497,7 +506,7 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     assert !merge_target_problem(Merging {baseOid:"",..m.clone()}).is_empty()
     assert !merge_target_problem(Merging {repo:"elsewhere/repo",..m.clone()}).is_empty()
     let passed = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"
-    assert merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[]"),10).is_some()
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[]"),10) ?? q.clone()).status==MERGE_STALE
     assert merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED",passed.replace("SUCCESS","NEUTRAL")),10).is_some()
     let ready = fixture_pr(m,"OPEN","CLEAN","APPROVED",passed)
     assert merge_preflight(q,ready,10).is_none()
@@ -515,7 +524,7 @@ test "merge intent pins head, base and project and blocks uncertain or protected
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]"),10) ?? q.clone()).reason.contains("Failed checks")
     assert (merge_preflight(q,fixture_pr(m,"CLOSED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
     assert (merge_preflight(q,fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGED
-    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("approved check")
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("Green checks are required")
     assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","",passed),10) ?? q.clone()).reason.contains("required reviews")
     assert (merge_preflight(q,ready,1000) ?? q.clone()).status == MERGE_EXPIRED
     assert unresolved_merge_threads("[${fixture_threads(m.head,true,true)},${fixture_threads(m.head,false,false)}]",m.head) == .Some(1)
@@ -584,7 +593,7 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         let fake = "$home/gh"
         // This script never invokes GitHub; its only effects are on files in
         // the temporary directory. It validates the exact SHA/method on PUT.
-        assert save_projects(fake,"#!/bin/sh\nset -eu\nif [ \"$$1\" = api ] && [ \"$$2\" = --hostname ] && [ \"$$4\" = users/alice ]; then cat identity; exit 0; fi\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') case \"$$*\" in *changedFiles*) cat evidence; exit 0;; esac; if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash'*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nif [ \"$$1\" = api ] && [ \"$$2\" = --hostname ] && [ \"$$4\" = users/alice ]; then cat identity; exit 0; fi\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') case \"$$*\" in *changedFiles*) cat evidence; if [ -f revoke ]; then rm revoke; echo {} > evidence; fi; exit 0;; esac; if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash'*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
         assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
         assert save_projects("$home/identity","{\"login\":\"alice\",\"type\":\"User\",\"node_id\":\"R\"}")
         assert verified_reviewer(home,"alice",fake).is_empty()
@@ -671,13 +680,26 @@ test "durable merge polling with fake GitHub waits for CI, handles paginated rev
         assert !(std.sys.Fs.exists("$home/sent") ?? false)
         assert set_reviewer(mut again,m.project,"R")?.is_empty()
         assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
-        let q = merge_records(mut again)?[3].clone()
-        advance_merge(mut again,home,q,q.next,fake)?
-        let q = merge_records(mut again)?[3].clone()
-        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==8
+        assert save_projects("$home/revoke","yes")
+        let first = merge_records(mut again)?[3].clone()
+        advance_merge(mut again,home,first,first.next,fake)?
+        let held = merge_records(mut again)?[3].clone()
+        assert held.status==MERGE_STALE && held.reason.contains("stale")
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/evidence",evidence)
+        assert reviewed_card(mut again,m,q.next,fake)?.is_empty()
+        let second = merge_records(mut again)?[4].clone()
+        advance_merge(mut again,home,second,second.next,fake)?
+        assert merge_records(mut again)?[4].reason.contains("cannot bind")
+        assert !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert enqueue_merge(mut again,m,q.next)?.is_empty()
+        let manual = merge_records(mut again)?[5].clone()
+        advance_merge(mut again,home,manual,manual.next,fake)?
+        let q = merge_records(mut again)?[5].clone()
+        assert num_at(again.query("SELECT COUNT(*) FROM merge_history")?,0,0)==12
         assert q.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,q,q.next,fake)?
-        let done = merge_records(mut db)?[3].clone()
+        let done = merge_records(mut db)?[5].clone()
         assert done.status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
         advance_merge(mut db,home,done,done.next,fake)?
         assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"

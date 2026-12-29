@@ -163,7 +163,7 @@ fn rule_title(rules: Vec<MergeRuleRow>, project: u64, label: str) -> str {
     let choice = selected_rule(rules,project)
     let space = selected_rule(rules,0)
     let effective = if project == 0 || choice == "Inherit" { space } else { merge_ceiling(space,choice) }
-    "$label · $choice · Effective $effective (reviewed candidates require explicit submission)"
+    "$label · $choice · Effective $effective · Green checks required. No checks blocks queueing. Reviewed sends blocked pending server enforcement."
 }
 
 // Legacy explicit cards remain valid until either scope is edited.
