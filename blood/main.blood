@@ -24,10 +24,11 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }
         if args.len() == 1 && args[0] == "--hub" { return hub() }
+        if args.len() == 1 && args[0] == "--backup" { if from_agent() { return 2u8 }; return if backup_now(base_dir()).is_empty() { 0u8 } else { 2u8 } }
         if args.len() == 2 && args[0] == "--copies" { return sweep_now(args[1]) }
         if args.len() == 1 && args[0] == "--pulls" { return poll_pulls() }
         if args.len() == 1 && args[0] == "--opens" { return poll_opens() }
-        if args.len() == 2 && args[0] == "--merge" { return run_merge(args[1]) }
+        if (args.len() == 2 && args[0] == "--merge") || (args.len() == 1 && args[0] == "--merge-queue") { return poll_merge_queue() }
         if args.len() == 1 && args[0] == "--guesses" { return poll_guesses() }
         if args.len() == 1 && args[0] == "--untils" { return poll_untils() }
         if args.len() == 1 && args[0] == "--routines" { return poll_routines() }
@@ -259,7 +260,7 @@ priv fn going_list(s: State, mut v: ui.View<Msg>) {
         press(mut v, "going${r.id}-${all[at]}", "${project_name(p)}, $name, ${r.status}${if when.is_empty() { "" } else { ", $when" }}", 0u8, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }, st, going_action(s, all[at])) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(17.0), justify: .Center }) { mut v =>
                 let (symbol, color) = tone(r.status)
-                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
+                if !job.request.is_empty() { icon(mut v, "icon", "questionmark.circle.fill", 12.0, AMBER) } else if color == BLUE { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) } else { icon(mut v, "icon", symbol, 12.0, color) }
             }
             // What the row's padding, mark, gaps and time leave of its 200 points.
             let room = 144.0 - (if when.is_empty() { 0.0 } else { v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 9.0 })

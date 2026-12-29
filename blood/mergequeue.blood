@@ -1,0 +1,595 @@
+namespace threadlane
+
+// Owner-approved merge intents live on the board, not in a transient PR list or
+// an agent's invocation. Only the confirmation on the PR page can insert one.
+const MERGE_QUEUE_WAIT: i64 = 10
+const MERGE_QUEUE_LIFE: u64 = 21600
+const MERGE_QUEUE_TRIES: u64 = 96
+const MERGE_POLICY: str = "clean-checks-reviews-resolved-threads-v1"
+const MERGE_QUEUED: str = "Queued"
+const MERGE_WAITING: str = "Waiting"
+const MERGE_SENDING: str = "Sending"
+const MERGE_STALE: str = "Needs new approval"
+const MERGE_CANCELLED: str = "Cancelled"
+const MERGE_FAILED: str = "Not merged"
+const MERGE_EXPIRED: str = "Expired"
+const MERGE_UNVERIFIED: str = "Check GitHub"
+
+@derive(std.Json) struct MergeIntent {
+    id: u64 = 0
+    approved: Merging = Merging {}
+    policy: str = ""
+    status: str = MERGE_QUEUED
+    reason: str = ""
+    at: u64 = 0
+    deadline: u64 = 0
+    next: u64 = 0
+    attempts: u64 = 0
+    // If another open PR supplies the approved base branch, never silently
+    // merge into its abandoned branch after it has merged or closed.
+    parent: str = ""
+}
+
+fn merge_active(q: MergeIntent) -> bool { one_of([MERGE_QUEUED, MERGE_WAITING, MERGE_SENDING], q.status) }
+
+fn latest_merge(s: State, url: str) -> Option<MergeIntent> {
+    for q in s.merges { if q.approved.url == url { return .Some(q.clone()) } }
+    .None
+}
+
+fn merge_pending(s: State, now: i64) -> bool {
+    for q in s.merges { if merge_active(q) && (q.next.to_i64() <= now || q.deadline.to_i64() <= now) { return true } }
+    false
+}
+
+fn load_merge_queue(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT data FROM merge_queue ORDER BY id DESC")?
+    let found: Vec<MergeIntent> = []
+    for i in 0..rows.len() { let q = std.json.decode<MergeIntent>(text_at(rows,i,0)) ?? continue; found.push(move q) }
+    if std.json.encode(found) == std.json.encode(s.merges) { return false }
+    s.merges = move found
+    true
+}
+
+priv fn merge_records(mut db: bsqlite.Database) -> Vec<MergeIntent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id,data FROM merge_queue ORDER BY id")?
+    let out: Vec<MergeIntent> = []
+    for i in 0..rows.len() {
+        let q = std.json.decode<MergeIntent>(text_at(rows,i,1)) ?? continue
+        if q.id == num_at(rows,i,0) { out.push(move q) }
+    }
+    move out
+}
+
+priv fn valid_merge_oid(oid: str) -> bool {
+    if oid.len() != 40 && oid.len() != 64 { return false }
+    for c in oid.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+priv fn merge_target_problem(m: Merging) -> str {
+    let path = pull_path(m.url)
+    if path.is_empty() || !one_of(MERGES,m.way) || m.repo.lower() != "${path.split("/")[0]}/${path.split("/")[1]}".lower() || m.project == 0 || !m.dir.starts_with("/") { return "This pull request cannot be merged from here." }
+    if !valid_merge_oid(m.head) || !valid_merge_oid(m.baseOid) || !valid_ref(m.base) || !valid_ref(m.headBranch) || !outside_repo(m.headRepository) { return "Refresh the pull request first; its exact head and base commits are required." }
+    ""
+}
+
+priv fn merge_project_present(mut db: bsqlite.Database, m: Merging) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = read_sql(mut db,"SELECT directory,others FROM projects WHERE id=? AND gone=0",[num(m.project)])?
+    if rows.is_empty() { return false }
+    text_at(rows,0,0) == m.dir || (std.json.decode<Vec<str>>(text_at(rows,0,1)) ?? []).contains(m.dir)
+}
+
+/// Approval pins all existing reported check identities and whether the PR
+/// already needs/has a review. Dropping those checks or waiving the review
+/// later cannot silently make this existing approval easier to satisfy.
+fn merge_check_keys(raw: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let keys: Vec<str> = []
+    for row in rows_of(root,"statusCheckRollup") {
+        let name = read(row,"name")
+        let context = read(row,"context")
+        let key = if !name.is_empty() {"check:$name"} else if !context.is_empty() {"status:$context"} else {""}
+        if !key.is_empty() && !keys.contains(key) { keys.push(move key) }
+    }
+    keys.sort()
+    move keys
+}
+
+fn merge_review_required(review: str) -> bool { one_of(["APPROVED","REVIEW_REQUIRED","CHANGES_REQUESTED"],review) }
+
+/// The confirmed card is compared with the current stored list again, rather
+/// than accepting a caller's raw approval payload as authority to merge.
+fn enqueue_merge(mut db: bsqlite.Database, m: Merging, now: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let wrong = merge_target_problem(m)
+    if !wrong.is_empty() { return wrong }
+    db.transaction_immediate { mut tx =>
+        if !merge_project_present(mut tx,m)? { return "This project is no longer active." }
+        let rows = read_sql(mut tx,"SELECT data FROM open_pulls WHERE project=? AND dir=?",[num(m.project),txt(m.dir)])?
+        let x = std.json.decode<OpenRepo>(text_at(rows,0,0)) ?? return "That repository is no longer in the list."
+        if x.repo.lower() != m.repo.lower() || !x.ways.contains(m.way) || !x.problem.is_empty() || x.seenAt<=0 || now.to_i64()<x.seenAt || now.to_i64()-x.seenAt>PR_STALE { return "Refresh this repository before approving its merge." }
+        let match_row = false
+        let parent = ""
+        for o in x.rows {
+            if o.url != m.url && o.state == "OPEN" && o.headBranch == m.base && o.headRepository.lower() == m.repo.lower() { parent = o.url.clone() }
+            if o.url == m.url && o.state == "OPEN" && o.head == m.head && o.base == m.base && o.baseOid == m.baseOid && o.headBranch == m.headBranch && o.headRepository == m.headRepository && o.checkKeys == m.checkKeys && merge_review_required(o.review) == m.requiredReview && !o.draft && !o.conflict { match_row = true }
+        }
+        if !match_row { return "The pull request changed after you looked; refresh and approve it again." }
+        let all = merge_records(mut tx)?
+        for old in all {
+            if old.approved.url == m.url && merge_active(old) { return "This pull request already has an approved merge in the queue." }
+        }
+        let q = MergeIntent { approved:m.clone(),policy:MERGE_POLICY,at:now,deadline:now+MERGE_QUEUE_LIFE,next:now,parent,reason:"Approved; waiting for GitHub readiness." }
+        let _ = run_sql(mut tx,"INSERT INTO merge_queue(url,data) VALUES(?,?)",[txt(m.url),txt(std.json.encode(q))])?
+        q.id = tx.last_insert_rowid().to_u64()
+        let _ = run_sql(mut tx,"UPDATE merge_queue SET data=? WHERE id=?",[txt(std.json.encode(q)),num(q.id)])?
+        ""
+    }?
+}
+
+priv fn replace_merge(mut db: bsqlite.Database, old: MergeIntent, q: MergeIntent) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(mut db,"UPDATE merge_queue SET data=? WHERE id=? AND data=?",[txt(std.json.encode(q)),num(old.id),txt(std.json.encode(old))])? == 1
+}
+
+fn cancel_queued_merge(mut db: bsqlite.Database, id: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let rows = read_sql(mut tx,"SELECT data FROM merge_queue WHERE id=?",[num(id)])?
+        let q = std.json.decode<MergeIntent>(text_at(rows,0,0)) ?? return "This merge is no longer queued."
+        if q.status == MERGE_SENDING { return "GitHub may already be merging this pull request. Wait for verification." }
+        if !merge_active(q) { return "This merge already ended." }
+        let _ = replace_merge(mut tx,q,MergeIntent { status:MERGE_CANCELLED,reason:"Cancelled by you; approve again to merge.",..q.clone() })?
+        ""
+    }?
+}
+
+priv fn retry_merge(q: MergeIntent, reason: str, now: u64, delay: u64 = 0) -> MergeIntent {
+    if now >= q.deadline || q.attempts >= MERGE_QUEUE_TRIES { return MergeIntent { status:MERGE_EXPIRED,reason:"Approval expired. $reason Approve it again if it is still wanted.",..q.clone() } }
+    let backoff = if q.attempts <= 1 { 15u64 } else if q.attempts <= 2 { 30u64 } else if q.attempts <= 3 { 60u64 } else if q.attempts <= 4 { 120u64 } else { 300u64 }
+    let next = now + if delay > backoff { delay } else { backoff }
+    MergeIntent {status:MERGE_WAITING,reason:reason.clone(),next:if next < q.deadline {next} else {q.deadline},..q.clone()}
+}
+
+priv fn uncertain_merge(q: MergeIntent,reason: str,now: u64) -> MergeIntent {
+    let retry = retry_merge(q,reason,now)
+    if merge_active(retry) { retry.status = MERGE_SENDING }
+    else { retry.status = MERGE_UNVERIFIED; retry.reason = "Could not verify whether GitHub merged the pull request. Check GitHub before approving again." }
+    move retry
+}
+
+priv fn merge_error(q: MergeIntent, result: Reply, now: u64, why: str) -> MergeIntent {
+    let text = result.output.lower()
+    let reason = "$why: ${gh_reason(result.output)}"
+    if q.status == MERGE_SENDING { return uncertain_merge(q,reason,now) }
+    if result.status == NO_START { return retry_merge(q,reason,now,300) }
+    if text.contains("rate limit") || text.contains("http 429") || text.contains("retry-after") { return retry_merge(q,reason,now,300) }
+    if result.status == TIMED_OUT || result.status == "Interrupted" || text.contains("http 5") || text.contains("timeout") || text.contains("connection") || text.contains("network") || text.contains("temporarily") || text.contains("could not resolve") { return retry_merge(q,reason,now) }
+    MergeIntent {status:MERGE_FAILED,reason:reason.clone(),..q.clone()}
+}
+
+// Fetch this data for every attempt, not from the read-only PR cache. Even a
+// clean status in the cache cannot authorize a GitHub mutation.
+const MERGE_FIELDS: str = "url,number,state,headRefOid,headRefName,baseRefName,baseRefOid,headRepository,headRepositoryOwner,isCrossRepository,isDraft,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision"
+
+priv fn merge_head_repo(row: str) -> str {
+    let bytes = std.bytes.of_str(row)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let repo = root.field("headRepository") ?? return ""
+    let full = value(repo,"nameWithOwner")
+    if !full.is_empty() { return full }
+    let name = value(repo,"name")
+    let owner = who(row,"headRepositoryOwner")
+    if name.is_empty() || owner.is_empty() || owner == "Someone" { return "" }
+    "$owner/$name"
+}
+
+/// A terminal or waiting answer, or None only when all current GitHub gates
+/// allow the exact authorized target. GitHub still enforces branch rules.
+priv fn merge_preflight(q: MergeIntent, raw: str, now: u64) -> Option<MergeIntent> {
+    let m = q.approved
+    let path = pull_path(read(raw,"url"))
+    if path.is_empty() || path.lower() != pull_path(m.url).lower() { return .Some(retry_merge(q,"GitHub returned an invalid or different pull request.",now)) }
+    let head = read(raw,"headRefOid")
+    let state = read(raw,"state")
+    if !valid_merge_oid(head) || !one_of(["OPEN","MERGED","CLOSED"],state) { return .Some(retry_merge(q,"GitHub did not return a complete pull request.",now)) }
+    if head != m.head { return .Some(MergeIntent {status:MERGE_STALE,reason:"The approved head changed. Nothing else will be merged from this approval.",..q.clone()}) }
+    if state == "MERGED" {
+        if read(raw,"baseRefName") != m.base { return .Some(MergeIntent {status:MERGE_STALE,reason:"The pull request was merged into a different base branch outside this approval.",..q.clone()}) }
+        return .Some(MergeIntent {status:MERGED,reason:"GitHub confirms this pull request is merged at the approved head into the approved branch.",..q.clone()})
+    }
+    if state == "CLOSED" { return .Some(MergeIntent {status:MERGE_FAILED,reason:"The pull request was closed without being merged.",..q.clone()}) }
+    if now >= q.deadline || q.attempts >= MERGE_QUEUE_TRIES { return .Some(retry_merge(q,"No merge was sent.",now)) }
+    if read(raw,"baseRefName") != m.base || read(raw,"baseRefOid") != m.baseOid || read(raw,"headRefName") != m.headBranch || merge_head_repo(raw).lower() != m.headRepository.lower() {
+        return .Some(MergeIntent {status:MERGE_STALE,reason:"The approved head or base branch/commit changed. Refresh and approve the new target.",..q.clone()})
+    }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let checks = root.field("statusCheckRollup") ?? return .Some(retry_merge(q,"GitHub did not return the current check state.",now))
+    let shape = std.bytes.to_str(checks.raw() ?? return .Some(retry_merge(q,"GitHub did not return the current check state.",now))) ?? ""
+    if !shape.trim().starts_with("[") || !shape.trim().ends_with("]") { return .Some(retry_merge(q,"GitHub returned an incomplete check state.",now)) }
+    let _ = root.field("isDraft") ?? return .Some(retry_merge(q,"GitHub did not return the draft state.",now))
+    if root.bool_or("isDraft",true) ?? true { return .Some(retry_merge(q,"Waiting for the pull request to be marked ready.",now)) }
+    let mergeable = read(raw,"mergeable")
+    let state_status = read(raw,"mergeStateStatus")
+    if mergeable == "CONFLICTING" || state_status == "DIRTY" { return .Some(MergeIntent {status:MERGE_FAILED,reason:"GitHub reports a merge conflict. Fix it separately, then approve the new target.",..q.clone()}) }
+    let keys = merge_check_keys(raw)
+    for key in m.checkKeys { if !keys.contains(key) { return .Some(retry_merge(q,"An approved check is no longer reported: $key. Waiting for it or fresh approval.",now)) } }
+    let n = count_checks(root)
+    if n.failed.len() > 0 { return .Some(retry_merge(q,"Failed checks: ${std.text.join(n.failed,", ")}.",now)) }
+    if n.busy > 0 { return .Some(retry_merge(q,"${check_words(n)}.",now)) }
+    let review = read(raw,"reviewDecision")
+    if review == "CHANGES_REQUESTED" || review == "REVIEW_REQUIRED" || m.requiredReview && review != "APPROVED" { return .Some(retry_merge(q,if review == "CHANGES_REQUESTED" { "Changes requested by a reviewer." } else { "Waiting for required reviews." },now)) }
+    // Refuse even if a write-capable token could bypass a repository's rules.
+    // Only GitHub's explicitly clean/mergeable state is attempted.
+    if mergeable != "MERGEABLE" || state_status != "CLEAN" { return .Some(retry_merge(q,"GitHub merge state: ${if state_status.is_empty() {"unknown"} else {state_status}}; waiting for repository requirements.",now)) }
+    .None
+}
+
+// The API requires the conventional endCursor variable for --paginate.
+const MERGE_THREADS: str = "query($$owner:String!,$$name:String!,$$number:Int!,$$endCursor:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){headRefOid reviewThreads(first:100,after:$$endCursor){nodes{isResolved} pageInfo{hasNextPage endCursor}}}}}"
+
+priv fn unresolved_merge_threads(raw: str, head: str) -> Option<u64> {
+    let pages = open_rows(raw)
+    if pages.is_empty() { return .None }
+    let count = 0u64
+    for i in 0..pages.len() {
+        let bytes = std.bytes.of_str(pages[i])
+        let root = std.json.Cursor.new(bytes.view_of())
+        if !rows_of(root,"errors").is_empty() { return .None }
+        let data = root.field("data") ?? return .None
+        let repo = data.field("repository") ?? return .None
+        let pull = repo.field("pullRequest") ?? return .None
+        if value(pull,"headRefOid") != head { return .None }
+        let threads = pull.field("reviewThreads") ?? return .None
+        let nodes = threads.field("nodes") ?? return .None
+        let node_text = std.bytes.to_str(nodes.raw() ?? return .None) ?? return .None
+        if !node_text.trim().starts_with("[") || !node_text.trim().ends_with("]") { return .None }
+        for row in rows_of(threads,"nodes") {
+            let data = std.bytes.of_str(row)
+            let entry = std.json.Cursor.new(data.view_of())
+            let field = entry.field("isResolved") ?? return .None
+            let raw_bool = std.bytes.to_str(field.raw() ?? return .None) ?? return .None
+            if raw_bool != "true" && raw_bool != "false" { return .None }
+            if raw_bool == "false" { count += 1 }
+        }
+        let info = threads.field("pageInfo") ?? return .None
+        let field = info.field("hasNextPage") ?? return .None
+        let raw_bool = std.bytes.to_str(field.raw() ?? return .None) ?? return .None
+        if raw_bool != "true" && raw_bool != "false" { return .None }
+        let more = raw_bool == "true"
+        if more != (i+1 < pages.len()) { return .None }
+    }
+    .Some(count)
+}
+
+/// Find a same-repository open parent of a stacked PR. A fork's similarly
+/// named branch is not the approved base. An incomplete list fails closed.
+priv fn merge_parent(raw: str, m: Merging) -> Option<str> {
+    if !raw.trim().starts_with("[") || !raw.trim().ends_with("]") { return .None }
+    let rows = open_rows(raw)
+    if rows.len() >= 100 { return .None }
+    for row in rows {
+        let url = read(row,"url")
+        let path = pull_path(url)
+        if path.is_empty() { return .None }
+        let bits = std.bytes.of_str(row)
+        let root = std.json.Cursor.new(bits.view_of())
+        if url.lower() == m.url.lower() || (root.bool_or("isCrossRepository",true) ?? true) || read(row,"headRefName") != m.base { continue }
+        if path.lower().starts_with("${m.repo.lower()}/pulls/") { return .Some(url) }
+    }
+    .Some("")
+}
+
+// Optional executable is used only by isolated native tests. Production always
+// uses the regular gh helper; every target is explicit github.com.
+priv fn merge_call(dir: str, args: Vec<str>, fake: str) -> Reply needs { std.sys.Process } {
+    if fake.is_empty() { return gh(dir,args) }
+    let all: Vec<str> = [fake.clone()]
+    for a in args { all.push(a.clone()) }
+    let cmd = std.sys.argv_command(all)
+    std.sys.in_dir(mut cmd,dir)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    execute(cmd)
+}
+
+priv fn fresh_merge(home: str, m: Merging, fake: str) -> Reply needs { std.sys.Process } {
+    merge_call(home,["pr","view",m.url.clone(),"--json",MERGE_FIELDS.clone()],fake)
+}
+
+// One attempt serializes state before sending the PUT. Cancel and restart are
+// safe: a lost response is verified on the next attempt, not assumed merged.
+priv fn q_policy_changed(q: MergeIntent) -> bool { q.policy != MERGE_POLICY }
+
+priv fn advance_merge(mut db: bsqlite.Database, home: str, old: MergeIntent, now: u64, fake: str) needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error } {
+    let m = old.approved
+    if !merge_active(old) || (old.next > now && old.deadline > now) { return }
+    if q_policy_changed(old) || !merge_target_problem(m).is_empty() || !merge_project_present(mut db,m)? {
+        let _ = replace_merge(mut db,old,MergeIntent {status:MERGE_STALE,reason:"The approval policy, authorized project or target changed; approve again.",..old.clone()})?
+        return
+    }
+    let q = MergeIntent {status:MERGE_WAITING,attempts:old.attempts+1,reason:"Checking the approved pull request on GitHub.",..old.clone()}
+    // Preserve an ambiguous in-flight state until the GET verifies it, so a
+    // restarted hub cannot cancel a write that may already have happened.
+    if old.status == MERGE_SENDING { q.status = MERGE_SENDING }
+    if !replace_merge(mut db,old,q)? { return }
+    let first = fresh_merge(home,m,fake)
+    if first.status != DONE {
+        let _ = replace_merge(mut db,q,merge_error(q,first,now,"Cannot read GitHub"))?
+        return
+    }
+    if merge_preflight(q,first.output,now) is .Some(result) {
+        let _ = replace_merge(mut db,q,result)?
+        return
+    }
+    let stack = merge_call(home,["pr","list","--repo","github.com/${m.repo}","--head",m.base.clone(),"--state","open","--limit","100","--json","url,headRefName,isCrossRepository"],fake)
+    if stack.status != DONE {
+        let _ = replace_merge(mut db,q,merge_error(q,stack,now,"Cannot check stacked pull requests"))?
+        return
+    }
+    let parent = merge_parent(stack.output,m)
+    if parent.is_none() { let _ = replace_merge(mut db,q,retry_merge(q,"Cannot verify the approved base's stack.",now))?; return }
+    if parent is .Some(url) && !url.is_empty() {
+        let wait = retry_merge(q,"Waiting for stacked parent $url. Refresh and approve again after it ends.",now)
+        wait.parent = url.clone()
+        let _ = replace_merge(mut db,q,wait)?
+        return
+    }
+    if !q.parent.is_empty() {
+        let _ = replace_merge(mut db,q,MergeIntent {status:MERGE_STALE,reason:"The stacked parent is no longer open. Verify the retargeted child and approve it again.",..q.clone()})?
+        return
+    }
+    let names = m.repo.split("/")
+    let number = pull_path(m.url).split("/")[3].clone()
+    let threads = merge_call(home,["api","graphql","--hostname","github.com","--paginate","--slurp","-f","query=$MERGE_THREADS","-f","owner=${names[0]}","-f","name=${names[1]}","-F","number=$number"],fake)
+    if threads.status != DONE {
+        let _ = replace_merge(mut db,q,merge_error(q,threads,now,"Cannot check all review threads"))?
+        return
+    }
+    let unresolved = unresolved_merge_threads(threads.output,m.head)
+    if unresolved.is_none() || (unresolved ?? 0) > 0 {
+        let _ = replace_merge(mut db,q,retry_merge(q,if unresolved.is_none() {"Cannot verify complete review-thread pagination."} else {"Waiting for ${unresolved ?? 0} unresolved review thread(s)."},now))?
+        return
+    }
+    // Re-read the exact head/base and GitHub's gates immediately before the
+    // write. GitHub's merge endpoint atomically checks the head SHA; it does
+    // not offer an expected-base-SHA argument. Never use admin or --auto.
+    let final = fresh_merge(home,m,fake)
+    if final.status != DONE {
+        let _ = replace_merge(mut db,q,merge_error(q,final,now,"Cannot recheck GitHub"))?
+        return
+    }
+    let write_now = unix_now().to_u64()
+    if merge_preflight(q,final.output,write_now) is .Some(result) {
+        let _ = replace_merge(mut db,q,result)?
+        return
+    }
+    let send = MergeIntent {status:MERGE_SENDING,reason:"Sending the approved merge; awaiting GitHub verification.",..q.clone()}
+    if !merge_project_present(mut db,m)? || !replace_merge(mut db,q,send)? { return }
+    let result = merge_call(home,["api","--hostname","github.com","-X","PUT","repos/${pull_path(m.url)}/merge","-f","sha=${m.head}","-f","merge_method=${m.way}"],fake)
+    // The response itself cannot prove that this PR is merged; read it again.
+    let checked = fresh_merge(home,m,fake)
+    if checked.status == DONE && merge_preflight(send,checked.output,0) is .Some(observed) && one_of([MERGED,MERGE_STALE,MERGE_FAILED],observed.status) {
+        let _ = replace_merge(mut db,send,observed)?
+        return
+    }
+    if result.status != DONE {
+        if checked.status != DONE || read(checked.output,"state") != "OPEN" {
+            let _ = replace_merge(mut db,send,uncertain_merge(send,"The merge response could not be verified; checking GitHub again.",write_now))?
+            return
+        }
+        let lower = result.output.lower()
+        // 405 is frequently a repository gate that changed between reads.
+        // A 409/head mismatch always requires a new approval.
+        let rejected = if lower.contains("http 409") || lower.contains("head sha") { MergeIntent {status:MERGE_STALE,reason:"GitHub refused the exact head; refresh and approve again.",..send.clone()} }
+            else if lower.contains("http 405") { retry_merge(send,"GitHub refused the merge: ${gh_reason(result.output)}",write_now) }
+            else { merge_error(MergeIntent {status:MERGE_WAITING,..send.clone()},result,write_now,"GitHub did not merge it") }
+        let _ = replace_merge(mut db,send,rejected)?
+        return
+    }
+    // Successful transport with an inconclusive GET: keep the in-flight state
+    // while retrying verification. Do not declare success from HTTP status.
+    let _ = replace_merge(mut db,send,uncertain_merge(send,"The response is inconclusive; verifying the merged state on GitHub.",write_now))?
+}
+
+fn poll_merge_queue() -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process } {
+    if from_agent() { return 2u8 }
+    let home = base_dir()
+    if home.is_empty() || far_of(home).is_some() { return 2u8 }
+    let lock = std.sys.Fs.try_lock_path("$home/merge-queue.lock") ?? return 2u8
+    let .Some(guard) = move lock else { return 0u8 }
+    defer guard.release()
+    let db = open_store(home) ?? return 2u8
+    defer bsqlite.Database.close(move db)
+    let all = merge_records(mut db) ?? return 2u8
+    // One attempt at a time per board, in approval order. Stack preflight
+    // ensures a child never overtakes its still-open parent.
+    for q in all { advance_merge(mut db,home,q,unix_now().to_u64(),"") ?? return 2u8 }
+    0u8
+}
+
+/// The queue persists after a PR leaves the open list, with the exact outcome.
+fn merge_queue_panel(s: State, mut v: ui.View<Msg>) {
+    let rows: Vec<MergeIntent> = []
+    let seen: Vec<str> = []
+    for q in s.merges {
+        if seen.contains(q.approved.url) { continue }
+        seen.push(q.approved.url.clone())
+        if rows.len() < 20 || merge_active(q) { rows.push(q.clone()) }
+    }
+    if rows.is_empty() { return }
+    section(mut v,"merge-queue","Merge queue",rows.len()) { mut v =>
+        for q in rows {
+            v.col("merge-${q.id}",ui.Box {gap:5.0,pad:ui.Insets.xy(11.0,8.0)}) { mut v =>
+                v.row("title",ui.Box {align:.Center,gap:8.0}) { mut v =>
+                    para(mut v,"name","${thread_name(q.approved.url)} — ${q.status}",body(mut v))
+                    push(mut v)
+                    row_button(mut v,"open","Open","Open on GitHub",.Link(q.approved.url.clone()))
+                    if merge_active(q) && q.status != MERGE_SENDING { button(mut v,"cancel","","Cancel queue",.Quiet,.CancelMerge(q.id)) }
+                }
+                para(mut v,"commits","${q.approved.way} · head ${short_label(q.approved.head,12)} → ${q.approved.base} ${short_label(q.approved.baseOid,12)}",meta(mut v))
+                if !q.reason.is_empty() { para(mut v,"reason",q.reason,meta(mut v)) }
+                if merge_active(q) && s.now > 0 { para(mut v,"retry","Approval expires in ${time_words(if q.deadline.to_i64() > s.now { q.deadline.to_i64()-s.now } else { 0 })}; next check in ${time_words(if q.next.to_i64() > s.now { q.next.to_i64()-s.now } else { 0 })}.",meta(mut v)) }
+            }
+        }
+    }
+}
+
+priv fn fixture_merge(home: str) -> Merging {
+    Merging { url:"https://github.com/acme/repo/pull/7",head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",base:"main",baseOid:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",headBranch:"feature",headRepository:"acme/repo",way:"squash",repo:"acme/repo",project:1,dir:home.clone(),checkKeys:["check:ci"],requiredReview:true }
+}
+
+priv fn fixture_pr(m: Merging,state: str,merge_state: str,review: str,checks: str) -> str {
+    "{\"url\":${std.json.encode(m.url)},\"number\":7,\"state\":\"$state\",\"headRefOid\":${std.json.encode(m.head)},\"baseRefName\":${std.json.encode(m.base)},\"baseRefOid\":${std.json.encode(m.baseOid)},\"headRefName\":${std.json.encode(m.headBranch)},\"headRepository\":{\"nameWithOwner\":${std.json.encode(m.headRepository)}},\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"$merge_state\",\"reviewDecision\":\"$review\",\"statusCheckRollup\":$checks}"
+}
+
+priv fn fixture_threads(head: str, resolved: bool, more: bool) -> str {
+    "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"$head\",\"reviewThreads\":{\"nodes\":[{\"isResolved\":$resolved}],\"pageInfo\":{\"hasNextPage\":$more,\"endCursor\":\"next\"}}}}}}"
+}
+
+priv fn fixture_merge_repo(m: Merging) -> OpenRepo {
+    OpenRepo {project:m.project,dir:m.dir.clone(),repo:m.repo.clone(),seenAt:100,ways:[m.way.clone()],rows:[OpenPull {number:7,url:m.url.clone(),head:m.head.clone(),base:m.base.clone(),baseOid:m.baseOid.clone(),headBranch:m.headBranch.clone(),headRepository:m.headRepository.clone(),title:"Feature",checks:"checks passed",checkKeys:m.checkKeys.clone(),review:if m.requiredReview {"APPROVED"} else {""}}]}
+}
+
+test "merge intent pins head, base and project and blocks uncertain or protected preflight" {
+    let m = fixture_merge("/code")
+    let q = MergeIntent {approved:m.clone(),policy:MERGE_POLICY,deadline:1000,at:1}
+    assert merge_target_problem(m).is_empty()
+    assert !merge_target_problem(Merging {baseOid:"",..m.clone()}).is_empty()
+    assert !merge_target_problem(Merging {repo:"elsewhere/repo",..m.clone()}).is_empty()
+    let passed = "[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"
+    let ready = fixture_pr(m,"OPEN","CLEAN","APPROVED",passed)
+    assert merge_preflight(q,ready,10).is_none()
+    let changed_head = fixture_pr(Merging {head:"cccccccccccccccccccccccccccccccccccccccc",..m.clone()},"OPEN","CLEAN","APPROVED","[]")
+    assert (merge_preflight(q,changed_head,10) ?? q.clone()).status == MERGE_STALE
+    let moved_base = fixture_pr(Merging {baseOid:"cccccccccccccccccccccccccccccccccccccccc",..m.clone()},"OPEN","CLEAN","APPROVED","[]")
+    assert (merge_preflight(q,moved_base,10) ?? q.clone()).status == MERGE_STALE
+    let retargeted = fixture_pr(Merging {base:"other",..m.clone()},"OPEN","CLEAN","APPROVED","[]")
+    assert (merge_preflight(q,retargeted,10) ?? q.clone()).status == MERGE_STALE
+    let required = fixture_pr(m,"OPEN","CLEAN","REVIEW_REQUIRED",passed)
+    assert (merge_preflight(q,required,10) ?? q.clone()).status == MERGE_WAITING
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","BLOCKED","APPROVED",passed),10) ?? q.clone()).reason.contains("BLOCKED")
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","DIRTY","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"IN_PROGRESS\"}]"),10) ?? q.clone()).status == MERGE_WAITING
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]"),10) ?? q.clone()).reason.contains("Failed checks")
+    assert (merge_preflight(q,fixture_pr(m,"CLOSED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGE_FAILED
+    assert (merge_preflight(q,fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"),10) ?? q.clone()).status == MERGED
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","","[]"),10) ?? q.clone()).reason.contains("approved check")
+    assert (merge_preflight(q,fixture_pr(m,"OPEN","CLEAN","",passed),10) ?? q.clone()).reason.contains("required reviews")
+    assert (merge_preflight(q,ready,1000) ?? q.clone()).status == MERGE_EXPIRED
+    assert unresolved_merge_threads("[${fixture_threads(m.head,true,true)},${fixture_threads(m.head,false,false)}]",m.head) == .Some(1)
+    assert unresolved_merge_threads("[${fixture_threads(m.head,true,true)}]",m.head).is_none()
+    assert unresolved_merge_threads("[${fixture_threads("wrong",true,false)}]",m.head).is_none()
+    assert unresolved_merge_threads("{\"data\":{}}",m.head).is_none()
+    let rate = merge_error(q,Reply {status:"Failed (exit 1)",output:"secondary rate limit"},10,"Cannot read")
+    assert rate.status == MERGE_WAITING && rate.next == 310
+    let uncertain = uncertain_merge(q,"Cannot verify",10)
+    assert uncertain.status == MERGE_SENDING && retry_merge(q,"No",1000).status == MERGE_EXPIRED && uncertain_merge(q,"Cannot verify",1000).status == MERGE_UNVERIFIED
+}
+
+layer MergeCardClock: std.sys.Clock {
+    fn now() -> u64 { 100000000000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp {ns:100000000000} }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "the owner's merge card persists one exact intent, never starts a stale snapshot, cancels and imports safely" {
+    provide { std.sys.MemFs,MergeCardClock,std.sys.Env.Test,std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        std.sys.Env.Test.set(AGENT_MARK,"1")
+        assert poll_merge_queue()==2u8
+        std.sys.Env.Test.set(AGENT_MARK,"")
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,"/code")?
+        let m = fixture_merge("/code")
+        keep_open(mut db,fixture_merge_repo(m))?
+        let s = State {projects:[],home:"/board",now:100}
+        let _ = sync(mut db,mut s)?
+        ask_merge(mut s,m.url,"")
+        assert std.json.encode(s.view.merging) == std.json.encode(m)
+        s.now=0
+        start_merge(mut db,mut s)?
+        let _ = sync(mut db,mut s)?
+        assert s.merges.len() == 1 && std.json.encode(s.merges[0].approved) == std.json.encode(m) && merge_active(s.merges[0])
+        assert !enqueue_merge(mut db,m,100)?.is_empty()
+        let id = s.merges[0].id
+        assert cancel_queued_merge(mut db,id)?.is_empty()
+        let _ = sync(mut db,mut s)?
+        assert s.merges[0].status == MERGE_CANCELLED
+        let x = fixture_merge_repo(m)
+        x.rows[0].baseOid = "cccccccccccccccccccccccccccccccccccccccc"
+        keep_open(mut db,x)?
+        assert !enqueue_merge(mut db,m,100)?.is_empty()
+        keep_open(mut db,fixture_merge_repo(m))?
+        assert enqueue_merge(mut db,m,100)?.is_empty()
+        let rows = merge_records(mut db)?
+        assert rows.len() == 2
+        let active = rows[1]
+        assert replace_merge(mut db,active,MergeIntent {status:MERGE_SENDING,..active.clone()})?
+        assert !cancel_queued_merge(mut db,active.id)?.is_empty()
+        assert !at_ease("/board")?
+        assert settle_import("/board")?.is_empty()
+        assert merge_records(mut db)?.is_empty()
+    }
+}
+
+test "durable merge polling with fake GitHub waits for CI, handles paginated reviews and verifies an interrupted send" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("threadlane-merge-queue-")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let fake = "$home/gh"
+        // This script never invokes GitHub; its only effects are on files in
+        // the temporary directory. It validates the exact SHA/method on PUT.
+        assert save_projects(fake,"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> calls\ncase \"$$1 $$2\" in\n'pr view') if [ -f unseen ]; then rm unseen; echo 'network timeout' >&2; exit 1; fi; cat pr;;\n'pr list') cat stack;;\n'api graphql') cat threads;;\n'api --hostname') case \"$$*\" in *'PUT repos/acme/repo/pulls/7/merge -f sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -f merge_method=squash'*) printf x >> sent; cp merged pr; touch unseen; echo '{\"merged\":true}';; *) exit 3;; esac;;\n*) exit 4;;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700",fake.clone()])).status==DONE
+        let m = fixture_merge(home)
+        let now = unix_now().to_u64()
+        let db = open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,home)?
+        let live_repo=fixture_merge_repo(m); live_repo.seenAt=now.to_i64()
+        keep_open(mut db,live_repo)?
+        assert enqueue_merge(mut db,m,now)?.is_empty()
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"IN_PROGRESS\"}]"))
+        assert save_projects("$home/merged",fixture_pr(m,"MERGED","CLEAN","APPROVED","[]"))
+        assert save_projects("$home/stack","[]")
+        assert save_projects("$home/threads","[${fixture_threads(m.head,true,true)},${fixture_threads(m.head,false,false)}]")
+        let q = merge_records(mut db)?[0].clone()
+        advance_merge(mut db,home,q,now,fake)?
+        let q = merge_records(mut db)?[0].clone()
+        assert q.status==MERGE_WAITING && q.reason.contains("running") && !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/pr",fixture_pr(m,"OPEN","CLEAN","APPROVED","[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]"))
+        // Reopen the DB as a restarted hub would; the same approval is used.
+        let again = open_store(home)?
+        defer bsqlite.Database.close(move again)
+        let q = merge_records(mut again)?[0].clone()
+        advance_merge(mut again,home,q,q.next,fake)?
+        let q = merge_records(mut again)?[0].clone()
+        assert q.status==MERGE_WAITING && q.reason.contains("unresolved") && !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/threads","[${fixture_threads(m.head,true,true)},${fixture_threads(m.head,true,false)}]")
+        assert save_projects("$home/stack","[{\"url\":\"https://github.com/acme/repo/pull/8\",\"headRefName\":\"main\",\"isCrossRepository\":false}]")
+        advance_merge(mut again,home,q,q.next,fake)?
+        let q = merge_records(mut again)?[0].clone()
+        assert q.status==MERGE_WAITING && q.parent.ends_with("/8") && !(std.sys.Fs.exists("$home/sent") ?? false)
+        assert save_projects("$home/stack","[]")
+        advance_merge(mut again,home,q,q.next,fake)?
+        let q = merge_records(mut again)?[0].clone()
+        assert q.status==MERGE_STALE && !(std.sys.Fs.exists("$home/sent") ?? false)
+        // A new, explicit approval after the parent ends is required.
+        let fresh_repo=fixture_merge_repo(m); fresh_repo.seenAt=q.next.to_i64()
+        keep_open(mut again,fresh_repo)?
+        assert enqueue_merge(mut again,m,q.next)?.is_empty()
+        let q = merge_records(mut again)?[1].clone()
+        advance_merge(mut again,home,q,q.next,fake)?
+        let q = merge_records(mut again)?[1].clone()
+        assert q.status==MERGE_SENDING && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
+        advance_merge(mut db,home,q,q.next,fake)?
+        let done = merge_records(mut db)?[1].clone()
+        assert done.status==MERGED && (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
+        advance_merge(mut db,home,done,done.next,fake)?
+        assert (std.sys.Fs.read_text("$home/sent") ?? "")=="x"
+    }
+}

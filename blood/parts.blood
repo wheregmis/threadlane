@@ -107,6 +107,26 @@ fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: u32) {
     v.decorative()
 }
 
+/// How long the ring that marks a running agent rests between two steps.
+const SPIN_MS: u64 = 125
+
+/// The ring that marks a running agent. The library's own turns by drawing the whole window again at the screen's full
+/// rate. Agents can run for hours, so this one takes a step at a time, and the window's loop draws it only then.
+fn spinner(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    // The iPhone app has a loop of its own.
+    if phone(mut v) { ui.kit.spinner(mut v, key, size, color); return }
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, t =>
+        let width = std.num.max<f32>(1.5, size * 0.125)
+        // Eight steps make a turn, and the ring is open for a quarter of it.
+        let start = ((t.millis() / SPIN_MS.to_f64()).to_u64() % 8).to_f32() * 0.7854
+        c.arc(ui.canvas.Pt { x: size / 2.0, y: size / 2.0 }, (size - width) / 2.0, start, start + 4.7124, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}
+
+/// Whether a ring turns somewhere: the sidebar shows every running agent on every page.
+fn spinning(s: State) -> bool { s.live.any(|job| job.request.is_empty()) }
+
 fn push(mut v: ui.View<Msg>) { v.spacer("push", .Fill, .Fixed(1.0)) }
 
 fn rule(mut v: ui.View<Msg>, key: str) {
@@ -184,7 +204,7 @@ priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, label: str, count: u64, 
             v.text("fresh", "$fresh", meta(mut v))
         }
         if count > 0 { badge(mut v, count) }
-        else if running { ui.kit.spinner(mut v, "running", 11.0, rgb(v, BLUE)) }
+        else if running { spinner(mut v, "running", 11.0, rgb(v, BLUE)) }
     }
 }
 
@@ -336,4 +356,22 @@ fn key_names(words: str, mac: bool) -> str {
 
 test "shortcuts are named after the keys of the system" {
     assert key_names("⌘↩ and ⌘⌫", false) == "Ctrl+Enter and Ctrl+Backspace" && key_names("⌘K", true) == "⌘K"
+}
+
+test "the ring of a running agent takes steps, and does not keep the window drawing" {
+    let s = State { nodes: ["Local"] }
+    s.projects = [Project { tasks: [Task { id: 1, text: "Fix export" }], runs: [Run { id: 1, task: 0, agent: "Codex", node: "Local", status: RUNNING, live: true }] }]
+    assert !spinning(s)
+    s.live = [Live { project: 0, index: 0, dir: "" }]
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    for page in PAGES {
+        navigate(mut s, page)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert spinning(s) && !w.wants_frame_now()
+    }
+    // A question waits for the person, so nothing turns.
+    s.live[0].request = "r"
+    assert !spinning(s)
 }

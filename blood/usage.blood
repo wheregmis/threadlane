@@ -220,6 +220,7 @@ fn usage_page(s: State, mut v: ui.View<Msg>) {
         ui.kit.segments(mut v, "periods", PERIODS, s.view.period, 270.0, theme(v)) { n => .Period(n) }
     }
     v.scroll("usage", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
+        digest_card(s, mut v)
         let any = false
         for l in s.view.limits { if !l.windows.is_empty() { any = true } }
         if any {

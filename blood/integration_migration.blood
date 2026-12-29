@@ -1,0 +1,92 @@
+namespace threadlane
+
+// Exact schema-32 setup path from main at 63cef986; test fixtures only.
+priv fn fixture_schema_32(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let found = 0u64
+        if found < 1 { for sql in SCHEMA { let _ = tx.exec(sql)? } }
+        if found < 2 { for sql in SCHEMA_2 { let _ = tx.exec(sql)? } }
+        if found < 3 { let _ = tx.exec(SCHEMA_3)? }
+        if found < 4 { for sql in SCHEMA_4 { let _ = tx.exec(sql)? } }
+        if found < 5 { for sql in SCHEMA_5 { let _ = tx.exec(sql)? } }
+        if found < 6 { for sql in SCHEMA_6 { let _ = tx.exec(sql)? } }
+        if found < 7 { for sql in SCHEMA_7 { let _ = tx.exec(sql)? } }
+        if found < 8 { let _ = tx.exec(SCHEMA_8)? }
+        if found < 9 { let _ = tx.exec(SCHEMA_9)? }
+        if found < 10 { let _ = tx.exec(SCHEMA_10)? }
+        if found < 11 { for sql in SCHEMA_11 { let _ = tx.exec(sql)? } }
+        if found < 12 { for sql in SCHEMA_12 { let _ = tx.exec(sql)? } }
+        if found < 13 { for sql in SCHEMA_13 { let _ = tx.exec(sql)? } }
+        if found < 14 { for sql in SCHEMA_14 { let _ = tx.exec(sql)? } }
+        if found < 15 { for sql in SCHEMA_15 { let _ = tx.exec(sql)? } }
+        if found < 16 { for sql in SCHEMA_16 { let _ = tx.exec(sql)? } }
+        if found < 17 { for sql in SCHEMA_17 { let _ = tx.exec(sql)? } }
+        if found < 18 { for sql in SCHEMA_18 { let _ = tx.exec(sql)? } }
+        if found < 19 { for sql in SCHEMA_19 { let _ = tx.exec(sql)? } }
+        if found < 20 { for sql in SCHEMA_20 { let _ = tx.exec(sql)? } }
+        if found < 21 { let _ = tx.exec(SCHEMA_21)? }
+        if found < 22 { let _ = tx.exec(SCHEMA_22)? }
+        if found < 23 { for sql in SCHEMA_23 { let _ = tx.exec(sql)? } }
+        if found < 24 { let _ = tx.exec(SCHEMA_24)? }
+        if found < 25 { let _ = tx.exec(SCHEMA_25)? }
+        if found < 26 { let _ = tx.exec(SCHEMA_26)? }
+        if found < 27 { let _ = tx.exec(SCHEMA_27)? }
+        if found < 28 {
+            // The first delegation draft also used version 24, for delegated instead of todo.
+            let cols = tx.query("PRAGMA table_info(runs)")?
+            let todo = false
+            let delegated = false
+            for i in 0..cols.len() {
+                if text_at(cols, i, 1) == "todo" { todo = true }
+                if text_at(cols, i, 1) == "delegated" { delegated = true }
+            }
+            if !todo { let _ = tx.exec(SCHEMA_24)? }
+            if !delegated { let _ = tx.exec("ALTER TABLE runs ADD COLUMN delegated TEXT NOT NULL DEFAULT ''")? }
+        }
+        if found < 29 { for sql in SCHEMA_29 { let _ = tx.exec(sql)? } }
+        if found < 30 { for sql in SCHEMA_30 { let _ = tx.exec(sql)? } }
+        let _ = tx.exec("PRAGMA user_version=32")?
+    }?
+}
+
+test "integrated board migrations preserve schema32 and both candidate schema33 shapes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for variant in ["fresh", "32", "routine33", "queue33"] {
+            let db = bsqlite.Database.open_rw_trusted("/$variant.db")?
+            defer bsqlite.Database.close(move db)
+            if variant != "fresh" {
+                fixture_schema_32(mut db)?
+                let _ = db.exec("INSERT INTO projects(id,directory) VALUES(1,'/kept')")?
+                let _ = db.exec("INSERT INTO tasks(id,project,title,rev) VALUES(1,1,'Previous task',0)")?
+                let _ = db.exec("INSERT INTO routines(id,project,task,rule,agent,node,due,next) VALUES(1,1,1,'every 1h','Codex','Local',123,'')")?
+                let _ = db.exec("INSERT INTO runs(id,task,agent,status,node,session,job,prompt,tree,changes,publish,output,request,question,waiting,live,rev) VALUES(1,1,'Codex','$DONE','Local','','','previous','','',0,'kept output','','','',0,0)")?
+                if variant == "routine33" {
+                    for sql in SCHEMA_33 { let _ = db.exec(sql)? }
+                    let _ = db.exec("UPDATE routines SET notify_all=1 WHERE id=1")?
+                    let _ = db.exec("UPDATE runs SET routine=1,routine_result='unchanged',routine_quiet=1 WHERE id=1")?
+                    let _ = db.exec("PRAGMA user_version=33")?
+                }
+                if variant == "queue33" {
+                    let _ = db.exec(SCHEMA_34)?
+                    let _ = db.exec("INSERT INTO merge_queue(url,data) VALUES('https://example.test/pr/1','kept queue data')")?
+                    let _ = db.exec("PRAGMA user_version=33")?
+                }
+            }
+            setup(mut db)?
+            setup(mut db)?
+            assert num_at(db.query("PRAGMA user_version")?,0,0)==34
+            assert num_at(db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('routine_decision','routine_terminal','merge_queue')")?,0,0)==3
+            if variant != "fresh" {
+                assert text_at(db.query("SELECT output FROM runs WHERE id=1")?,0,0)=="kept output"
+                let row = db.query("SELECT routine,routine_result,routine_quiet FROM runs WHERE id=1")?
+                assert num_at(row,0,0)==(if variant=="routine33" {1} else {0})
+                assert text_at(row,0,1)==(if variant=="routine33" {"unchanged"} else {""})
+                assert num_at(row,0,2)==(if variant=="routine33" {1} else {0})
+                assert num_at(db.query("SELECT notify_all FROM routines WHERE id=1")?,0,0)==(if variant=="routine33" {1} else {0})
+            }
+            if variant == "queue33" { assert text_at(db.query("SELECT data FROM merge_queue WHERE id=1")?,0,0)=="kept queue data" }
+            else { assert num_at(db.query("SELECT COUNT(*) FROM merge_queue")?,0,0)==0 }
+            assert text_at(db.query("PRAGMA integrity_check")?,0,0)=="ok"
+        }
+    }
+}

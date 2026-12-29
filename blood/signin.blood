@@ -10,7 +10,15 @@ const ITEM_VERBS: [str; 3] = ["find-generic-password", "add-generic-password", "
 @derive(std.Json) struct ItemReply { code: u64 = 1, out: str = "", err: str = "" }
 
 /// Whether a `security` command names one of Claude's own items, and does nothing else.
-fn claude_item(args: [str]) -> bool {
+fn claude_service(config: str, name: str) -> bool {
+    let suffix = if config.is_empty() { "" } else {
+        let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(config).view_of()))
+        "-${hash[0..8]}"
+    }
+    name == "$CLAUDE_ITEM$suffix" || name == "$CLAUDE_ITEM-credentials$suffix"
+}
+
+fn claude_item(args: [str], config: str = "") -> bool {
     if args.is_empty() || !listed(ITEM_VERBS, args[0]) { return false }
     let named = 0u64
     let i = 1u64
@@ -20,7 +28,7 @@ fn claude_item(args: [str]) -> bool {
         if !listed(["-a", "-s", "-X"], flag) || i + 1 == args.len() { return false }
         if flag == "-s" {
             named += 1
-            if args[i + 1] != CLAUDE_ITEM && !args[i + 1].starts_with("$CLAUDE_ITEM-") { return false }
+            if !claude_service(config, args[i + 1]) { return false }
         }
         i += 2
     }
@@ -42,13 +50,13 @@ fn item_words(line: str) -> Vec<str> {
 }
 
 /// The worker's side.
-fn answer_item(raw: str) -> str needs { std.sys.Process } {
+fn answer_item(raw: str, config: str = "") -> str needs { std.sys.Process } {
     let asked = std.json.decode<ItemAsk>(raw) ?? ItemAsk {}
     // Claude looks at this to see whether the Keychain is locked.
     if asked.args == ["show-keychain-info"] { return std.json.encode(ItemReply { code: 0 }) }
     let typed = asked.args == ["-i"]
     let words = if typed { item_words(asked.line) } else { asked.args.clone() }
-    if !claude_item(words) { return std.json.encode(ItemReply { code: 44, err: "security: Threadlane gives an agent only Claude's own items.\n" }) }
+    if !claude_item(words, config) { return std.json.encode(ItemReply { code: 44, err: "security: Threadlane gives an agent only Claude's own items.\n" }) }
     let cmd = if typed { std.sys.argv_command(["/bin/sh", "-c", "printf '%s\\n' \"$$1\" | /usr/bin/security -i", "sh", asked.line.trim()]) } else {
         let direct = std.sys.argv_command(["/usr/bin/security"])
         for w in words { std.sys.arg(mut direct, w) }
@@ -100,9 +108,10 @@ fn login_ends(raw: str, now: i64) -> bool {
 
 fn signed_file() -> str needs { std.sys.Env } { "${std.os.env("CLAUDE_CONFIG_DIR") ?? "${std.os.env("HOME") ?? ""}/.claude"}/.credentials.json" }
 
-fn renew_login(file: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn renew_login(file: str, account: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let raw = std.sys.Fs.read_text(file) ?? return
     if !login_ends(raw, unix_now()) { return }
+    if !account.is_empty() { let _ = account_auth(CLAUDE, account); return }
     let cmd = std.sys.argv_command(["claude", "auth", "status"])
     // Not in the project, whose settings an agent may have changed.
     std.sys.in_dir(mut cmd, "/")
@@ -129,4 +138,12 @@ test "an agent gets Claude's own Keychain items and no others" {
     // Nothing here reaches a real Keychain.
     let no = std.json.decode<ItemReply>(provide { std.sys.Host } { answer_item("{\"args\":[\"find-generic-password\",\"-w\",\"-s\",\"other\"]}") })?
     assert no.code == 44 && no.out.is_empty()
+}
+
+test "Claude account-specific keychain bridge never admits another profile" {
+    assert claude_service("/profiles/alpha", "Claude Code-credentials-5c4eb8db")
+    assert claude_service("/profiles/alpha", "Claude Code-5c4eb8db")
+    assert !claude_service("/profiles/alpha", "Claude Code-credentials-3ef923d4")
+    assert !claude_service("/profiles/alpha", "Claude Code-credentials")
+    assert !claude_service("", "Claude Code-credentials-5c4eb8db")
 }

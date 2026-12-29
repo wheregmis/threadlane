@@ -66,11 +66,12 @@ for _ in {1..40}; do out=$(tl machines); [[ $out == *'box  Codex'* ]] && break; 
 say 'box  Codex'
 # A legacy mounted/SSH environment must not override an enrolled relay transport.
 env -i HOME="$hub" PATH="$userpath" SHELL=/bin/bash THREADLANE_RELAY_HOME="$hub" THREADLANE_BLOOD_HOME="$hub/board" THREADLANE_CLOUD_CLIENT="$client" THREADLANE_POOL="$root/mounted" THREADLANE_WORKERS=box "$program" machines >/dev/null
-python3 - "$hub/board/threadlane.db" <<'PY2'
+schema=$(awk '/^const SCHEMA_VERSION: u64 = / {print $NF}' "$repo/blood/store.blood")
+python3 - "$hub/board/threadlane.db" "$schema" <<'PY2'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("select pool from machines where node='box'").fetchone() == ('',)
-    assert db.execute('pragma user_version').fetchone() == (32,)
+    assert db.execute('pragma user_version').fetchone() == (int(sys.argv[2]),)
 PY2
 out=$(tl machines relay box 2>&1 || true); say 'already registered'
 out=$(tl machines update box 2>&1 || true); say 'Update Threadlane on the relay worker locally'

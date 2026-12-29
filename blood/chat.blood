@@ -280,7 +280,7 @@ priv fn launch_line(s: State, at: u64, mut v: ui.View<Msg>) -> bool {
 priv fn busy_line(r: Run, mut v: ui.View<Msg>) {
     v.row("busy", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         let waits = !r.waiting.is_empty() && r.waiting != SOON
-        if waits { icon(mut v, "icon", "clock", 12.0, MUTED) } else { ui.kit.spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
+        if waits { icon(mut v, "icon", "clock", 12.0, MUTED) } else { spinner(mut v, "spin", 12.0, rgb(v, BLUE)) }
         let quiet = muted(mut v)
         v.text("words", if r.stop { "Stopping…" } else if waits { r.waiting.clone() } else if spoken(r).is_empty() { "Reading…" } else { "Still working…" }, quiet)
         if !r.stop { row_button(mut v, "stop", "Stop", "Stop", .Stop(r.id)) }
