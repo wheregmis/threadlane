@@ -525,7 +525,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
-        if x.behind > 0 { count += 1; say("T-${x.task}  ${x.url}  ${x.words}\n    $BEHIND\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
+        if x.behind > 0 { count += 1; say("T-${x.task}  ${if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}\n    $BEHIND" }}\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
         if x.news.is_empty() { continue }
         count += 1
         say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
@@ -808,7 +808,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     if verb == "show" {
         say(describe(p, k))
         say(p.tasks[k].text)
-        for x in pulls_of(s, p.tasks[k].id) { say("${x.url}  ${x.words}") }
+        for x in pulls_of(s, p.tasks[k].id) { say(if x.url.is_empty() { UNSENT } else { "${x.url}  ${x.words}" }) }
         for r in p.runs {
             if r.task != k { continue }
             say("\n${if r.publish { publish_name(r) } else { agent_words(run_name(r), r.model) }}  ${r.status}  ${r.node}${if use_words(r.used).is_empty() { "" } else { "  ${use_words(r.used)}" }}")
@@ -942,7 +942,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
                 say("Answered. T-${p.tasks[k].id} continues.")
                 return if ensure_hub(s.home) { 0u8 } else { problem("The hub could not start.") }
             }
-        } else { publish_run(mut db, mut s, x)? }
+        } else { publish_run(mut db, mut s, at.project, x)? }
     }
     if !s.view.notice.is_empty() { return problem(s.view.notice) }
     if !ensure_hub(s.home) { return problem("Queued, but the hub could not start.") }

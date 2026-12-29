@@ -428,8 +428,9 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
     if load_rules(mut db, mut s)? { changed = true }
     if load_notes(mut db, mut s)? { changed = true }
     if load_skills(mut db, mut s)? { changed = true }
-    if load_pulls(mut db, mut s)? { changed = true }
+    // The list of open pull requests says which projects are on GitHub.
     if load_opens(mut db, mut s)? { changed = true }
+    if load_pulls(mut db, mut s)? { changed = true }
     if load_flags(mut db, mut s)? { changed = true }
     if load_guesses(mut db, mut s)? { changed = true }
     if load_choices(mut db, mut s)? { changed = true }

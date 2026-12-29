@@ -490,6 +490,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
     for job in s.live { if !job.request.is_empty() { many += 1 } }
     if s.view.menu.kind == 0 { ask_keys(s, mut v) }
     v.scroll("requests", ui.Box { h: .Fill, w: .Fill, gap: 12.0 }) { mut v =>
+        if !s.view.notice.is_empty() { banner(mut v, "problem", "info.circle", AMBER, s.view.notice, "", .Refresh) }
         for at in 0..s.live.len() {
             let job = s.live[at]
             if job.request.is_empty() { continue }

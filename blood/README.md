@@ -638,6 +638,9 @@ the Inbox, once each:
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
 result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
 the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.
+Finished work that never had a pull request waits in Home and the Inbox, too, with **Open draft pull request**.
+Nothing is pushed before you approve it, also in Auto. Work that a later task goes on with is that task's to push. A pull
+request that someone else opened for a task's branch, such as another task, is tied to it within a few minutes.
 **Dismiss** sets the news aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
 
 To hear about any other pull request or issue on github.com, paste its link as a new task and

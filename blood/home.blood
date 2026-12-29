@@ -24,7 +24,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                 }
                 for x in s.pulls {
                     if !needs_look(x) { continue }
-                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${x.url}", s.projects[n], k, if x.news.is_empty() { BEHIND } else { "News from GitHub" }, WAITING, "", .Open(n, k)) } }
+                    for n in 0..s.projects.len() { if spot(s.projects[n], x.task) is .Some(k) { event(mut v, "news-${pull_key(x)}", s.projects[n], k, if x.url.is_empty() { UNSENT } else if x.news.is_empty() { BEHIND } else { "News from GitHub" }, WAITING, "", .Open(n, k)) } }
                 }
             }
         }

@@ -58,11 +58,9 @@ fn resume_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs
     if queue(mut db, mut s, i, r.task, run)? { s.view.follow = ""; s.view.review = Review {}; drop_pictures(mut s) }
 }
 
-fn publish_run(mut db: bsqlite.Database, mut s: State, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let i = s.project
-    if j >= s.projects[i].runs.len() { return }
+fn publish_run(mut db: bsqlite.Database, mut s: State, i: u64, j: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let r = s.projects[i].runs[j].clone()
-    if s.task != .Some(r.task) || r.tree.is_empty() || r.changes.is_empty() { return }
+    if r.tree.is_empty() || r.changes.is_empty() { return }
     let rule = title_prefixes(s, s.projects[i].id)
     if !title_fits(rule, subject(s.projects[i].tasks[r.task].text)) {
         s.view.notice = "Titles here start with ${std.text.join(rule, ", ")}. Ask the agent to open the pull request, so it can choose a title that fits."
@@ -168,7 +166,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             // Back into the box it came from, above what was written since.
             if s.projects[i].tasks[r.task].kind == CHAT && s.task is .None { s.projects[i].draft = joined(r.prompt, s.projects[i].draft) } else { s.view.follow = joined(r.prompt, s.view.follow) }
         }
-        .Publish(id) => publish_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
+        .Publish(id) => { for n in 0..s.projects.len() { if run_in(s.projects[n], id) is .Some(j) { publish_run(mut db, mut s, n, j)?; return } } }
         .Stop(id) => { let _ = stop_run(mut db, id)? }
         .StopAll(id) => stop_all(mut db, s, id)?
         .Plan => {
@@ -276,7 +274,7 @@ fn act(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { std.sys.Fs, std
             if !assign(mut db, s.team, s.projects[i], s.projects[i].runs[j], to)? { s.view.notice = "It has already started. Stop it, then run it with another agent." }
         }
         .FixPull(task) => fix_pull(mut db, mut s, task)?
-        .SkipNews(url) => { for p in s.pulls { if p.url == url { settle_news(mut db, p)? } } }
+        .SkipNews(url) => { for p in s.pulls { if pull_key(p) == url { settle_news(mut db, p)? } } }
         .AddNote => {
             let project = if s.view.note_all { 0 } else { s.projects[i].id }
             if !s.view.note_name.trim().is_empty() { s.view.notice = save_page(mut db, project, 0, NotePage { name: s.view.note_name.clone(), text: s.view.note.clone() })? }
