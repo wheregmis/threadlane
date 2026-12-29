@@ -200,8 +200,13 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
     let .Some(guard) = move lock else { return 2u8 }
     defer guard.release()
+    // A pre-launch terminal result and a claim are serialized by this same lock.
+    if std.sys.Fs.exists("$dir/result") ?? return 2u8 { return 0u8 }
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
+    if std.sys.Fs.exists("$dir/stop") ?? false {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before launch." })) { 0u8 } else { 2u8 }
+    }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
     // The copy of a finished task may have been cleaned up. Its branch has the work.
@@ -553,6 +558,18 @@ test "a shared ticket can only be claimed once" {
         assert claim(dir)
         assert !claim(dir)
     }
+}
+
+// A hub/transport may discover a cancellation or launch failure before a child
+// claims its ticket. Serialize the terminal write with that child's claim lock.
+// If a child already owns the ticket, let it report its real outcome instead.
+fn finish_unclaimed(dir: str, reply: Reply) -> bool needs { std.sys.Fs } {
+    let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return false
+    let .Some(guard) = move lock else { return false }
+    defer guard.release()
+    if std.sys.Fs.exists("$dir/result") ?? true { return true }
+    if std.sys.Fs.exists("$dir/claimed") ?? true { return false }
+    save_projects("$dir/result", std.json.encode(reply))
 }
 
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
