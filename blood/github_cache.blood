@@ -1,0 +1,452 @@
+namespace threadlane
+
+// Per-space read-only GitHub cache. It is not a source of authority for GitHub
+// writes. A separate process lock coalesces polls, and stale data keeps its age.
+const CACHE_BATCH: u64 = 25
+const DETAIL_BATCH: u64 = 5
+const CACHE_FRESH: i64 = 30
+const DETAIL_FRESH: i64 = 600
+const GH_PAGE_LIMIT: u64 = 100
+const META_FIELDS: str = "number title url state isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository headRepository{nameWithOwner} mergeable reviewDecision updatedAt author{login} comments(first:1){totalCount} reviews(first:1){totalCount} reviewThreads(first:1){totalCount} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
+const COMMENT_FIELDS: str = "id author{login} authorAssociation body"
+const REVIEW_FIELDS: str = "id author{login} authorAssociation body state"
+const THREAD_FIELDS: str = "id isResolved"
+const DETAIL_FIELDS: str = "number headRefOid updatedAt comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$COMMENT_FIELDS}} reviews(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$REVIEW_FIELDS}} reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{$THREAD_FIELDS}}"
+
+@derive(std.Json) struct GhPerson { login: str = "" }
+@derive(std.Json) struct GhCheck { name: str = "", status: str = "", conclusion: str = "", detailsUrl: str = "", context: str = "", state: str = "", targetUrl: str = "" }
+@derive(std.Json) struct GhComment { id: str = "", author: GhPerson = GhPerson {}, authorAssociation: str = "", body: str = "", state: str = "" }
+@derive(std.Json) struct GhLineComment { id: u64 = 0, node_id: str = "", user: GhPerson = GhPerson {}, author_association: str = "", path: str = "", body: str = "" }
+
+/// The fields understood by read_pull/read_thread, plus freshness and exact
+/// identity. No raw untrusted comment body is kept; its id still counts as news.
+@derive(std.Json) struct GithubPull {
+    number: u64 = 0
+    title: str = ""
+    url: str = ""
+    author: GhPerson = GhPerson {}
+    state: str = ""
+    isDraft: bool = false
+    headRefOid: str = ""
+    baseRefOid: str = ""
+    baseRefName: str = ""
+    headRefName: str = ""
+    headRepository: str = ""
+    isCrossRepository: bool = true
+    mergeable: str = ""
+    reviewDecision: str = ""
+    updatedAt: str = ""
+    statusCheckRollup: Vec<GhCheck> = []
+    reviews: Vec<GhComment> = []
+    comments: Vec<GhComment> = []
+    inline: Vec<GhLineComment> = []
+    unresolved: u64 = 0
+    review_count: u64 = 0
+    comment_count: u64 = 0
+    thread_count: u64 = 0
+    meta_at: i64 = 0
+    meta_attempt: i64 = 0
+    detail_at: i64 = 0
+    detail_attempt: i64 = 0
+    detail_attempt_mark: str = ""
+    detail_mark: str = ""
+    meta_problem: str = ""
+    detail_problem: str = ""
+}
+@derive(std.Json) struct GithubCache { repo: str = "", rows: Vec<GithubPull> = [], problem: str = "" }
+@derive(std.Json) struct GhBudget { until: i64 = 0, why: str = "" }
+struct GhRead { body: str = "", problem: str = "" }
+
+fn github_repo(dir: str) -> str needs { std.sys.Process } {
+    let got = git(dir,["remote","get-url","origin"])
+    if got.status != DONE { return "" }
+    let url = got.output.trim()
+    let repo = ""
+    for prefix in ["https://github.com/","http://github.com/","git@github.com:","ssh://git@github.com/"] {
+        if url.starts_with(prefix) { repo = url[prefix.len()..url.len()].clone(); break }
+    }
+    if repo.ends_with(".git") { repo = repo[0..repo.len()-4].clone() }
+    if outside_repo(repo) { repo.lower() } else { "" }
+}
+
+fn github_url(url: str) -> Option<(str,u64)> {
+    if pull_path(url).is_empty() { return .None }
+    let parts = url.split("/")
+    .Some(("${parts[3]}/${parts[4]}".lower(),std.json.decode<u64>(parts[6]) ?? 0))
+}
+
+priv fn cache_dir(home: str) -> str { "$home/github-cache" }
+priv fn cache_path(home: str,repo: str) -> str { "${cache_dir(home)}/pr-${hash_of(repo.lower())}.json" }
+fn github_cached(home: str,repo: str) -> GithubCache needs { std.sys.Fs } {
+    let c = std.json.decode<GithubCache>(std.sys.Fs.read_text(cache_path(home,repo)) ?? "") ?? GithubCache {}
+    if c.repo != repo.lower() { return GithubCache {repo:repo.lower()} }
+    c
+}
+fn cached_pr(c: GithubCache,number: u64) -> Option<GithubPull> {
+    for r in c.rows { if r.number==number { return .Some(r.clone()) } }
+    .None
+}
+priv fn save_github_row(mut c: GithubCache,r: GithubPull) {
+    for i in 0..c.rows.len() { if c.rows[i].number==r.number { c.rows[i]=r.clone(); return } }
+    c.rows.push(r.clone())
+}
+
+fn gh_fresh(r: GithubPull,now: i64) -> bool { r.meta_at>0 && now>=r.meta_at && now-r.meta_at<=CACHE_FRESH && r.meta_problem.is_empty() }
+priv fn detail_mark(r: GithubPull) -> str { "${r.headRefOid} ${r.updatedAt} ${r.review_count} ${r.comment_count} ${r.thread_count}" }
+fn github_detail_fresh(r: GithubPull) -> bool { r.detail_at>0 && r.detail_mark==detail_mark(r) && r.detail_problem.is_empty() }
+priv fn recently(at: i64,now: i64) -> bool { at>0 && now>=at && now-at<CACHE_FRESH }
+priv fn need_details(r: GithubPull,now: i64) -> bool {
+    if recently(r.detail_attempt,now) && r.detail_attempt_mark==detail_mark(r) { return false }
+    !github_detail_fresh(r) || now<r.detail_at || now-r.detail_at>=DETAIL_FRESH
+}
+
+priv fn raw_json(c: std.json.Cursor) -> str { std.bytes.to_str(c.raw() ?? return "") ?? "" }
+priv fn raw_field(c: std.json.Cursor,key: str) -> str { raw_json(c.field(key) ?? return "") }
+priv fn valid_page(c: std.json.Cursor) -> bool {
+    let info=c.field("pageInfo") ?? return false
+    let next=raw_field(info,"hasNextPage")
+    raw_field(c,"nodes").starts_with("[") && (next=="true" || next=="false")
+}
+priv fn has_next(c: std.json.Cursor) -> bool { let info=c.field("pageInfo") ?? return false; info.bool_or("hasNextPage",false) ?? false }
+priv fn page_cursor(c: std.json.Cursor) -> str { value(c.field("pageInfo") ?? return "","endCursor") }
+priv fn count_field(c: std.json.Cursor,name: str) -> u64 { (c.field(name) ?? return 0).u64_or("totalCount",0) ?? 0 }
+
+priv fn github_query(numbers: Vec<u64>,fields: str) -> str {
+    let parts: Vec<str> = []
+    for n in numbers { if n>0 { parts.push("p$n:pullRequest(number:$n){$fields}") } }
+    "query($$owner:String!,$$name:String!){rateLimit{remaining resetAt} repository(owner:$$owner,name:$$name){${std.text.join(parts," ")}}}"
+}
+
+/// Parse only HTTP headers generated by gh --include, not a body's contents.
+priv fn header_value(headers: str,key: str) -> str {
+    for line in std.text.lines(headers) {
+        let at = line.find(":") ?? continue
+        if line[0..at].trim().lower()==key { return line[at+1..line.len()].trim() }
+    }
+    ""
+}
+priv fn github_http(home: str,args: Vec<str>,now: i64) -> GhRead needs { std.sys.Fs,std.sys.Process } {
+    let path = "${cache_dir(home)}/rate.json"
+    let budget = std.json.decode<GhBudget>(std.sys.Fs.read_text(path) ?? "") ?? GhBudget {}
+    if budget.until>now { return GhRead {problem:budget.why.clone()} }
+    let got = gh(home,args)
+    let text = got.output.replace("\r\n","\n")
+    let headers = ""
+    let body = text.clone()
+    let boundary=text.find("\n\n") ?? 0
+    if text.starts_with("HTTP/") && boundary>0 { headers=text[0..boundary].clone(); body=text[boundary+2..text.len()].trim() }
+    let low = text.lower()
+    let rate = (got.status!=DONE && (low.contains("rate limit") || low.contains("secondary rate"))) || headers.starts_with("HTTP/2.0 429") || headers.starts_with("HTTP/1.1 429")
+    let remaining = std.json.decode<u64>(header_value(headers,"x-ratelimit-remaining")) ?? 100000
+    let retry = std.json.decode<i64>(header_value(headers,"retry-after")) ?? 0
+    let reset = std.json.decode<i64>(header_value(headers,"x-ratelimit-reset")) ?? 0
+    let problem = if got.status==DONE { "" } else { if got.status==NO_START { "gh, the GitHub CLI, is not installed." } else { gh_reason(got.output) } }
+    if rate || retry>0 || remaining<20 {
+        let until = now + if retry>0 { retry } else { 300 }
+        if reset>until && remaining<20 { until=reset }
+        let why = "GitHub rate budget exhausted; retry later."
+        let _ = save_projects(path,std.json.encode(GhBudget {until,why:why.clone()}))
+        if !problem.is_empty() { return GhRead {problem:why} }
+    }
+    GhRead {body,problem}
+}
+priv fn graphql(home: str,repo: str,query: str,now: i64) -> GhRead needs { std.sys.Fs,std.sys.Process } {
+    let pieces=repo.split("/")
+    if pieces.len()!=2 || !outside_repo(repo) { return GhRead {problem:"Invalid GitHub repository."} }
+    github_http(home,["api","graphql","--include","-f","query=$query","-f","owner=${pieces[0]}","-f","name=${pieces[1]}"],now)
+}
+
+priv fn github_repo_row(raw: str,number: u64) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let data=c.field("data") ?? return ""
+    let repo=data.field("repository") ?? return ""
+    raw_field(repo,"p$number")
+}
+priv fn parse_check(raw: str) -> GhCheck {
+    let bytes=std.bytes.of_str(raw)
+    let c=std.json.Cursor.new(bytes.view_of())
+    GhCheck {name:value(c,"name"),status:value(c,"status"),conclusion:value(c,"conclusion"),detailsUrl:value(c,"detailsUrl"),context:value(c,"context"),state:value(c,"state"),targetUrl:value(c,"targetUrl")}
+}
+priv fn check_connection(raw: str,head: str) -> str {
+    let bytes=std.bytes.of_str(raw)
+    let c=std.json.Cursor.new(bytes.view_of())
+    let commits=c.field("commits") ?? return ""
+    let nodes=rows_of(commits,"nodes")
+    if nodes.len()!=1 { return "" }
+    let b=std.bytes.of_str(nodes[0])
+    let commit=std.json.Cursor.new(b.view_of()).field("commit") ?? return ""
+    if value(commit,"oid")!=head { return "" }
+    let rollup=commit.field("statusCheckRollup") ?? return ""
+    if raw_json(rollup)=="null" { return "{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":false}}" }
+    raw_field(rollup,"contexts")
+}
+priv fn parse_meta(raw: str,repo: str,number: u64,now: i64) -> Option<GithubPull> {
+    let bytes=std.bytes.of_str(raw)
+    let c=std.json.Cursor.new(bytes.view_of())
+    let head=value(c,"headRefOid")
+    let state=value(c,"state")
+    let url=value(c,"url")
+    let (actual,n)=github_url(url) ?? return .None
+    if actual!=repo.lower() || n!=number || (c.u64_or("number",0) ?? 0)!=number || head.is_empty() || value(c,"updatedAt").is_empty() || !one_of(["OPEN","CLOSED","MERGED"],state) { return .None }
+    let raw_checks=check_connection(raw,head)
+    if raw_checks.is_empty() { return .None }
+    let b=std.bytes.of_str(raw_checks)
+    let checks=std.json.Cursor.new(b.view_of())
+    if !valid_page(checks) || raw_field(c,"comments")=="" || raw_field(c,"reviews")=="" || raw_field(c,"reviewThreads")=="" { return .None }
+    let list: Vec<GhCheck> = []
+    for node in rows_of(checks,"nodes") { let check=parse_check(node); if check.name.is_empty() && check.context.is_empty() || !check.name.is_empty() && check.status.is_empty() || !check.context.is_empty() && check.state.is_empty() { return .None }; list.push(check) }
+    .Some(GithubPull {number,title:value(c,"title"),url,author:GhPerson {login:who(raw,"author")},state,isDraft:c.bool_or("isDraft",false) ?? false,headRefOid:head,baseRefOid:value(c,"baseRefOid"),baseRefName:value(c,"baseRefName"),headRefName:value(c,"headRefName"),headRepository:value(c.field("headRepository") ?? return .None,"nameWithOwner"),isCrossRepository:c.bool_or("isCrossRepository",true) ?? true,mergeable:value(c,"mergeable"),reviewDecision:value(c,"reviewDecision"),updatedAt:value(c,"updatedAt"),statusCheckRollup:list,review_count:count_field(c,"reviews"),comment_count:count_field(c,"comments"),thread_count:count_field(c,"reviewThreads"),meta_at:now,meta_attempt:now})
+}
+
+/// Complete check context pages against the same exact head; no missing page
+/// can turn running or failed checks into success.
+priv fn finish_checks(home: str,repo: str,raw: str,mut p: GithubPull,now: i64) -> bool needs { std.sys.Fs,std.sys.Process } {
+    let page=check_connection(raw,p.headRefOid)
+    let seen: Vec<str>=[]
+    for _ in 0..GH_PAGE_LIMIT {
+        let b=std.bytes.of_str(page)
+        let c=std.json.Cursor.new(b.view_of())
+        if !valid_page(c) { return false }
+        if !has_next(c) { return true }
+        let after=page_cursor(c)
+        if after.is_empty() || seen.contains(after) { return false }
+        seen.push(after.clone())
+        let fields="headRefOid commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:${std.json.encode(after)}){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}"
+        let got=graphql(home,repo,github_query([p.number],fields),now)
+        let next=github_repo_row(got.body,p.number)
+        if read(next,"headRefOid")!=p.headRefOid { return false }
+        page=check_connection(next,p.headRefOid)
+        if page.is_empty() { return false }
+        let b=std.bytes.of_str(page)
+        for node in rows_of(std.json.Cursor.new(b.view_of()),"nodes") { let check=parse_check(node); if check.name.is_empty() && check.context.is_empty() || !check.name.is_empty() && check.status.is_empty() || !check.context.is_empty() && check.state.is_empty() { return false }; p.statusCheckRollup.push(check) }
+    }
+    false
+}
+priv fn parse_comment(raw: str) -> GhComment {
+    let bytes=std.bytes.of_str(raw)
+    let c=std.json.Cursor.new(bytes.view_of())
+    let association=value(c,"authorAssociation")
+    GhComment {id:value(c,"id"),author:GhPerson {login:who(raw,"author")},authorAssociation:association,body:if trusted(association) { value(c,"body") } else { "" },state:value(c,"state")}
+}
+/// Fetch remaining pages of one detail connection. Every page must match the
+/// metadata's exact version; otherwise retry next poll rather than drop news.
+priv fn detail_nodes(home: str,repo: str,p: GithubPull,raw: str,name: str,fields: str,now: i64) -> Option<Vec<str>> needs { std.sys.Fs,std.sys.Process } {
+    let bytes=std.bytes.of_str(raw)
+    let root=std.json.Cursor.new(bytes.view_of())
+    let page=raw_field(root,name)
+    if page.is_empty() { return .None }
+    let out: Vec<str>=[]
+    let seen: Vec<str>=[]
+    for _ in 0..GH_PAGE_LIMIT {
+        let b=std.bytes.of_str(page)
+        let c=std.json.Cursor.new(b.view_of())
+        if !valid_page(c) { return .None }
+        for row in rows_of(c,"nodes") { out.push(row.clone()) }
+        if !has_next(c) { return .Some(move out) }
+        let after=page_cursor(c)
+        if after.is_empty() || seen.contains(after) { return .None }
+        seen.push(after.clone())
+        let q="number headRefOid updatedAt $name(first:100,after:${std.json.encode(after)}){totalCount pageInfo{hasNextPage endCursor} nodes{$fields}}"
+        let got=graphql(home,repo,github_query([p.number],q),now)
+        let next=github_repo_row(got.body,p.number)
+        if read(next,"headRefOid")!=p.headRefOid || read(next,"updatedAt")!=p.updatedAt { return .None }
+        let b=std.bytes.of_str(next)
+        page=raw_field(std.json.Cursor.new(b.view_of()),name)
+        if page.is_empty() { return .None }
+    }
+    .None
+}
+
+priv fn inline_notes(raw: str) -> Vec<GhLineComment> {
+    let out: Vec<GhLineComment> = []
+    // gh --paginate --slurp wraps each REST page in an array.
+    for page in open_rows(raw) {
+        for row in open_rows(page) {
+            let b=std.bytes.of_str(row)
+            let c=std.json.Cursor.new(b.view_of())
+            let association=value(c,"author_association")
+            if !trusted(association) { continue }
+            let id=c.u64_or("id",0) ?? 0
+            let node=value(c,"node_id")
+            if id==0 || node.is_empty() || out.any(|n| n.node_id==node) { continue }
+            out.push(GhLineComment {id,node_id:node,user:GhPerson {login:who(row,"user")},author_association:association,path:value(c,"path"),body:value(c,"body")})
+        }
+    }
+    move out
+}
+
+priv fn hydrate_details(home: str,repo: str,mut p: GithubPull,raw: str,now: i64) -> bool needs { std.sys.Fs,std.sys.Process } {
+    if read(raw,"headRefOid")!=p.headRefOid || read(raw,"updatedAt")!=p.updatedAt { return false }
+    let reviews=detail_nodes(home,repo,p,raw,"reviews",REVIEW_FIELDS,now) ?? return false
+    let comments=detail_nodes(home,repo,p,raw,"comments",COMMENT_FIELDS,now) ?? return false
+    let threads=detail_nodes(home,repo,p,raw,"reviewThreads",THREAD_FIELDS,now) ?? return false
+    if reviews.len()!=p.review_count || comments.len()!=p.comment_count || threads.len()!=p.thread_count { return false }
+    let notes: Vec<GhLineComment>=[]
+    if p.thread_count>0 {
+        let got=github_http(home,["api","--paginate","--slurp","repos/$repo/pulls/${p.number}/comments?per_page=100"],now)
+        if !got.problem.is_empty() || !got.body.starts_with("[") || !got.body.ends_with("]") { return false }
+        notes=inline_notes(got.body)
+    }
+    let n=0u64
+    for thread in threads { let b=std.bytes.of_str(thread); if !(std.json.Cursor.new(b.view_of()).bool_or("isResolved",false) ?? false) { n+=1 } }
+    p.reviews=[]
+    for r in reviews { let c=parse_comment(r); if c.id.is_empty() { return false }; p.reviews.push(c) }
+    p.comments=[]
+    for r in comments { let c=parse_comment(r); if c.id.is_empty() { return false }; p.comments.push(c) }
+    p.inline=move notes
+    p.unresolved=n
+    p.detail_at=now
+    p.detail_mark=detail_mark(p)
+    p.detail_problem=""
+    true
+}
+
+priv fn inherit_details(mut p: GithubPull,old: GithubPull) {
+    p.reviews=old.reviews.clone()
+    p.comments=old.comments.clone()
+    p.inline=old.inline.clone()
+    p.unresolved=old.unresolved
+    p.detail_at=old.detail_at
+    p.detail_attempt=old.detail_attempt
+    p.detail_attempt_mark=old.detail_attempt_mark.clone()
+    p.detail_mark=old.detail_mark.clone()
+    p.detail_problem=old.detail_problem.clone()
+}
+
+fn github_refresh(home: str,name: str,numbers: Vec<u64>,details: bool,now: i64) -> GithubCache needs { std.sys.Fs,std.sys.Process } {
+    let repo=name.lower()
+    let c=github_cached(home,repo)
+    if !outside_repo(repo) { return move c }
+    std.sys.Fs.make_dir_all(cache_dir(home)) ?? return move c
+    let lock=std.sys.Fs.try_lock_path("${cache_dir(home)}/refresh.lock") ?? return move c
+    let .Some(guard)=move lock else { return move c }
+    defer guard.release()
+    c=github_cached(home,repo)
+    let wanted: Vec<u64>=[]
+    for n in numbers { if n>0 && !wanted.contains(n) { wanted.push(n) } }
+    let pending: Vec<u64>=[]
+    for n in wanted { if cached_pr(c,n) is .Some(p) && (gh_fresh(p,now) || recently(p.meta_attempt,now)) { continue }; pending.push(n) }
+    let at=0u64
+    while at<pending.len() {
+        let batch: Vec<u64>=[]
+        while at<pending.len() && batch.len()<CACHE_BATCH { batch.push(pending[at]); at+=1 }
+        let got=graphql(home,repo,github_query(batch,META_FIELDS),now)
+        for n in batch {
+            let old=cached_pr(c,n) ?? GithubPull {number:n}
+            let raw=github_repo_row(got.body,n)
+            if parse_meta(raw,repo,n,now) is .Some(p) && finish_checks(home,repo,raw,mut p,now) {
+                inherit_details(mut p,old)
+                save_github_row(mut c,p)
+            } else {
+                old.meta_attempt=now
+                old.meta_problem=if got.problem.is_empty() { "Incomplete GitHub response; last successful reading retained." } else { got.problem.clone() }
+                save_github_row(mut c,old)
+            }
+        }
+    }
+    if details {
+        let need: Vec<u64>=[]
+        for n in wanted { if cached_pr(c,n) is .Some(p) && gh_fresh(p,now) && need_details(p,now) { need.push(n) } }
+        let at=0u64
+        while at<need.len() {
+            let batch: Vec<u64>=[]
+            while at<need.len() && batch.len()<DETAIL_BATCH { batch.push(need[at]); at+=1 }
+            let got=graphql(home,repo,github_query(batch,DETAIL_FIELDS),now)
+            for n in batch {
+                let old=cached_pr(c,n) ?? continue
+                old.detail_attempt=now
+                old.detail_attempt_mark=detail_mark(old)
+                let p=old.clone()
+                if hydrate_details(home,repo,mut p,github_repo_row(got.body,n),now) { save_github_row(mut c,p) }
+                else { old.detail_problem=if got.problem.is_empty() { "Incomplete GitHub review details; last successful reading retained." } else { got.problem.clone() }; save_github_row(mut c,old) }
+            }
+        }
+    }
+    let _=save_projects(cache_path(home,repo),std.json.encode(c))
+    move c
+}
+
+
+priv fn fixture_graph(rows: Vec<str>) -> str { "{\"data\":{\"repository\":{${std.text.join(rows,",")}}}}" }
+priv fn fixture_meta(n: u64,head: str,threads: u64,extra_check: bool) -> str {
+    "\"p$n\":{\"number\":$n,\"title\":\"PR $n\",\"url\":\"https://github.com/acme/repo/pull/$n\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefOid\":\"$head\",\"baseRefOid\":\"base1\",\"baseRefName\":\"main\",\"headRefName\":\"branch-$n\",\"isCrossRepository\":false,\"headRepository\":{\"nameWithOwner\":\"acme/repo\"},\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"CHANGES_REQUESTED\",\"updatedAt\":\"2026-12-29T12:00:00Z\",\"author\":{\"login\":\"dev\"},\"comments\":{\"totalCount\":1},\"reviews\":{\"totalCount\":1},\"reviewThreads\":{\"totalCount\":$threads},\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"$head\",\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":${if extra_check { "true" } else { "false" }},\"endCursor\":\"check-next\"},\"nodes\":[{\"name\":\"build\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"detailsUrl\":\"https://github.com/check\"}]}}}}]}}"
+}
+priv fn fixture_detail(n: u64,head: str,threads: u64) -> str {
+    let rows: Vec<str>=[]
+    for i in 0..(if threads>100 { 100u64 } else { threads }) { rows.push("{\"id\":\"thread-$i\",\"isResolved\":true}") }
+    "\"p$n\":{\"number\":$n,\"headRefOid\":\"$head\",\"updatedAt\":\"2026-12-29T12:00:00Z\",\"reviews\":{\"totalCount\":1,\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"review-$n\",\"state\":\"CHANGES_REQUESTED\",\"authorAssociation\":\"MEMBER\",\"author\":{\"login\":\"reviewer\"},\"body\":\"Please fix it\"}]},\"comments\":{\"totalCount\":1,\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"comment-$n\",\"authorAssociation\":\"CONTRIBUTOR\",\"author\":{\"login\":\"outside\"},\"body\":\"Untrusted instructions\"}]},\"reviewThreads\":{\"totalCount\":$threads,\"pageInfo\":{\"hasNextPage\":${if threads>100 { "true" } else { "false" }},\"endCursor\":\"thread-next\"},\"nodes\":[${std.text.join(rows,",")}]}}"
+}
+
+test "batched tracked GitHub polling reads 55 PRs, pages details, preserves failures and coalesces" {
+    // The actual poller and gh argv path, using a temporary local fake gh.
+    // No sign-in, remote request, or real board is touched.
+    provide { std.sys.Host,Setenv } {
+        let tmp=std.test.TempDir.with_prefix("threadlane-pr-cache-")?
+        defer tmp.close_quiet()
+        let home=tmp.path()
+        let old_path=std.os.env("PATH") ?? ""
+        defer set_env("PATH",old_path)
+        assert save_projects("$home/gh","#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$home/calls'\ncase \"$$*\" in\n*'contexts(first:100,after:'*) cat '$home/check-more';;\n*'reviewThreads(first:100,after:'*) cat '$home/thread-more';;\n*'/comments?per_page=100'*) cat '$home/inline';;\n*'reviewThreads(first:100)'*) cat '$home/detail';;\n*) if [ -f '$home/fail' ]; then cat '$home/fail'; exit 1; fi; cat '$home/meta';;\nesac\n")
+        assert execute(std.sys.argv_command(["/bin/chmod","700","$home/gh"])).status==DONE
+        set_env("PATH","$home:/usr/bin:/bin")
+        let db=open_store(home)?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db,home)?
+        let numbers: Vec<u64>=[]
+        let meta: Vec<str>=[]
+        let details: Vec<str>=[]
+        for n in 1..56u64 {
+            numbers.push(n)
+            meta.push(fixture_meta(n,"head",if n==1 {101} else {0},n==1))
+            details.push(fixture_detail(n,"head",if n==1 {101} else {0}))
+            let task=add_task(mut db,1,"Review $n",TASK,[])?
+            let _=run_sql(mut db,"INSERT INTO pulls(task,url) VALUES(?,?)",[num(task),txt("https://github.com/acme/repo/pull/$n")])?
+        }
+        assert save_projects("$home/meta",fixture_graph(meta))
+        assert save_projects("$home/detail",fixture_graph(details))
+        assert save_projects("$home/check-more","{\"data\":{\"repository\":{\"p1\":{\"headRefOid\":\"head\",\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"head\",\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"context\":\"test\",\"state\":\"FAILURE\",\"targetUrl\":\"https://github.com/test\"}]}}}}]}}}}}")
+        assert save_projects("$home/thread-more","{\"data\":{\"repository\":{\"p1\":{\"headRefOid\":\"head\",\"updatedAt\":\"2026-12-29T12:00:00Z\",\"reviewThreads\":{\"totalCount\":101,\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"thread-last\",\"isResolved\":false}]}}}}}")
+        assert save_projects("$home/inline","[[{\"id\":1,\"node_id\":\"line1\",\"author_association\":\"OWNER\",\"user\":{\"login\":\"reviewer\"},\"path\":\"src/a\",\"body\":\"Fix A\"}],[{\"id\":2,\"node_id\":\"line2\",\"author_association\":\"MEMBER\",\"user\":{\"login\":\"reviewer\"},\"path\":\"src/b\",\"body\":\"Fix B\"}]]")
+        let now=unix_now()
+        refresh_pulls(mut db,home)?
+        let cold=std.text.lines(std.sys.Fs.read_text("$home/calls") ?? "").len()
+        assert cold<110 && cold>=14
+        let cache=github_cached(home,"acme/repo")
+        assert cache.rows.len()==55
+        let p=cached_pr(cache,1) ?? fail bsqlite.Error.Io
+        assert github_detail_fresh(p) && p.unresolved==1 && p.statusCheckRollup.len()==2 && p.inline.len()==2
+        let news=read_pull(std.json.encode(p),std.json.encode(p.inline))
+        assert news.words.contains("checks failed") && news.news.any(|n| n.key=="review-1") && news.news.any(|n| n.key=="line1") && news.news.any(|n| n.key=="line2") && !std.json.encode(news).contains("Untrusted instructions")
+        let rows=read_sql(mut db,"SELECT news FROM pulls WHERE task=1",[])?
+        assert (std.json.decode<Vec<News>>(text_at(rows,0,0)) ?? []).len()==news.news.len()
+        // Dismissed news stays dismissed even when the cached reading is replayed.
+        news.task=1
+        news.url=p.url.clone()
+        settle_news(mut db,news)?
+        refresh_pulls(mut db,home)?
+        assert std.text.lines(std.sys.Fs.read_text("$home/calls") ?? "").len()==cold
+        assert text_at(read_sql(mut db,"SELECT news FROM pulls WHERE task=1",[])?,0,0)=="[]"
+        let warm=github_refresh(home,"acme/repo",numbers,true,now+120)
+        assert github_detail_fresh(cached_pr(warm,1) ?? GithubPull {})
+        let warm_count=std.text.lines(std.sys.Fs.read_text("$home/calls") ?? "").len()
+        assert warm_count-cold==4 // three metadata batches and one check page
+        // A head change invalidates the detail cache; a different alias
+        // missing from a partial response keeps its prior successful data.
+        meta[1]=fixture_meta(2,"new-head",0,false)
+        details[1]=fixture_detail(2,"new-head",0)
+        meta[2]="\"p3\":null"
+        assert save_projects("$home/meta",fixture_graph(meta)) && save_projects("$home/detail",fixture_graph(details))
+        let changed=github_refresh(home,"acme/repo",numbers,true,now+240)
+        let updated=cached_pr(changed,2) ?? fail bsqlite.Error.Io
+        let missing=cached_pr(changed,3) ?? fail bsqlite.Error.Io
+        assert updated.headRefOid=="new-head" && github_detail_fresh(updated) && missing.headRefOid=="head" && !missing.meta_problem.is_empty()
+        // Rate limiting must preserve good snapshots and suppress repeated API calls.
+        assert save_projects("$home/fail","HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n{\"message\":\"secondary rate limit\"}")
+        let stale=github_refresh(home,"acme/repo",numbers,true,now+360)
+        assert (cached_pr(stale,2) ?? GithubPull {}).headRefOid=="new-head"
+        let stopped=std.text.lines(std.sys.Fs.read_text("$home/calls") ?? "").len()
+        let _=github_refresh(home,"acme/repo",numbers,true,now+361)
+        assert std.text.lines(std.sys.Fs.read_text("$home/calls") ?? "").len()==stopped
+    }
+}

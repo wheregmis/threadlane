@@ -101,7 +101,14 @@ fn check_untils(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.
                 "release" => ["release", "view", name.clone(), "--json", "tagName,isDraft"]
                 _ => ["pr", "view", name.clone(), "--json", "state,statusCheckRollup"]
             }
-            let got = gh(p.directory, args)
+            let repo=if kind=="checks" || kind=="merged" { github_repo(p.directory) } else { "" }
+            let got = if !repo.is_empty() {
+                let now=unix_now()
+                let number=std.json.decode<u64>(name) ?? 0
+                let c=github_refresh(s.home,repo,[number],false,now)
+                if cached_pr(c,number) is .Some(pr) && gh_fresh(pr,now) { Reply {status:DONE,output:std.json.encode(pr)} }
+                else { Reply {status:"Unavailable",output:if cached_pr(c,number) is .Some(pr) { pr.meta_problem.clone() } else { "Waiting for a fresh GitHub reading." }} }
+            } else { gh(p.directory,args) }
             let end = if got.status == DONE { until_done(kind, name, got.output) } else { "" }
             // A release that is not there yet is what it waits for, not a problem.
             let trouble = got.status != DONE && !(kind == "release" && got.output.contains("not found"))
