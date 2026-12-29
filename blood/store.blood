@@ -239,11 +239,7 @@ fn line_up(mut db: bsqlite.Database, task: u64, r: Run) needs { std.sys.Fs } fai
         let id = num_at(read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status = '$NEXT'", [num(task)])?, 0, 0)
         // Approved only if all of it is.
         let _ = run_sql(mut tx, "UPDATE runs SET prompt = prompt || char(10, 10) || ?, model = ?, approved = MIN(approved, ?) WHERE id = ?", [txt(r.prompt), txt(r.model), num(if r.approved { 1 } else { 0 }), num(id)])?
-        let all = pictures_of(mut tx, id)?
-        if r.images.is_empty() { return }
-        for i in r.images { all.push(i.clone()) }
-        let _ = run_sql(mut tx, "DELETE FROM images WHERE run = ?", [num(id)])?
-        store_pictures(mut tx, id, all)?
+        store_pictures(mut tx, id, r.images)?
     }?
 }
 
