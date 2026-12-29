@@ -47,6 +47,21 @@ fn stays_awake(s: State) -> bool { option_of(s, "awake") != "off" }
 /// The machine a project's work runs on, or empty for any.
 fn home_of(s: State, project: u64) -> str { option_of(s, "machine:$project") }
 
+/// A member can prefer a worker for one project without changing the shared team or other projects.
+fn role_key(project: u64, role: str) -> str { "role-machine:$project:${role.lower()}" }
+fn role_eligible(s: State, node: str, project: u64) -> bool {
+    s.nodes.contains(node) && guest_of(s, node) == 0 && (node == "Local" || s.ssh.contains(node) && has_places(s, node) && has_project(s, node, project))
+}
+fn role_home_of(s: State, project: u64, role: str) -> str { if role.is_empty() { "" } else { option_of(s, role_key(project, role)) } }
+fn route_for(s: State, project: u64, role: str) -> str {
+    let pinned = role_home_of(s, project, role)
+    if pinned.is_empty() { home_of(s, project) } else { pinned }
+}
+
+/// Explicit selection wins; a fresh run otherwise uses that role's or project's routing.
+fn new_task_target(s: State) -> str { if s.view.route_default { "" } else { s.nodes[s.target].clone() } }
+
+
 /// The one project a machine may work for when it is someone else's, or 0 for the person's own machine.
 fn guest_of(s: State, node: str) -> u64 { std.json.decode<u64>(option_of(s, "guest:$node")) ?? 0 }
 
@@ -131,10 +146,14 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     }
     let p = s.projects[s.project]
     if s.ssh.contains(node) {
-        if p.id > 0 && place_on(s, node, p.id).is_empty() {
-            v.row("project", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text_box("about", if has_places(s, node) { "${project_name(p)} is not set up here, so its tasks do not start here." } else { "Someone set this machine up by hand. All work here is in its one folder." }, .Fill, .Hug, muted(mut v))
-                button(mut v, "set-up", "", "Set up ${project_name(p)} here", .Secondary, .AddMachine(node.clone()))
+        v.col("projects", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("title", "Projects on this machine", strong(mut v))
+            let mapped = s.projects.filter(|x| x.id > 0 && x.gone_as == 0 && !place_on(s, node, x.id).is_empty())
+            if mapped.is_empty() { para(mut v, "none", if has_places(s, node) { "Connected. Attach a project before running tasks here." } else { "Legacy single-folder machine. Attach a project for isolated routing." }, muted(mut v)) }
+            for x in mapped { v.text("map${x.id}", project_name(x), meta(mut v)) }
+            v.row("setup", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                button(mut v, "set-up", "plus", "Attach project", .Secondary, .AddMachine(node.clone()))
+                if p.id > 0 && !place_on(s, node, p.id).is_empty() { button(mut v, "detach", "", "Detach ${project_name(p)}", .Quiet, .DetachProject(node.clone(), p.id)) }
             }
         }
         let mine = guest_of(s, node)
@@ -155,12 +174,23 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
             button(mut v, "update", "", "Update Threadlane there", .Secondary, .UpdateMachine(node.clone()))
         }
     }
-    if p.id > 0 && s.nodes.len() > 1 {
+    if p.id > 0 && s.nodes.len() > 1 && has_project(s, node, p.id) {
         let here = home_of(s, p.id) == node
         v.row("home", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             let quiet = muted(mut v)
             v.text_box("about", if here { "Work in ${project_name(p)} runs here unless you pick another machine." } else { "Work in ${project_name(p)} can run on any machine that has its agent." }, .Fill, .Hug, quiet)
             button(mut v, "home", "", if here { "Use any machine" } else { "Always run ${project_name(p)} here" }, .Secondary, .Option("machine:${p.id}", if here { "" } else { node.clone() }))
+        }
+    }
+    if p.id > 0 && role_eligible(s, node, p.id) && s.nodes.len() > 1 && !s.team.is_empty() {
+        rule(mut v, "roles-line")
+        v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
+        for m in s.team {
+            let pin = role_home_of(s, p.id, m.name)
+            v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("who", "${m.name} · ${if pin.is_empty() { "Project default" } else { pin }}", .Fill, .Hug, muted(mut v))
+                button(mut v, "pin", "", if pin == node { "Use default" } else { "Run here" }, .Secondary, .Option(role_key(p.id, m.name), if pin == node { "" } else { node.clone() }))
+            }
         }
     }
 }
@@ -220,5 +250,44 @@ test "choices decide where and how much runs" {
         let wild = Reply { status: "Done", output: "x", wait: 0xFFFFFFFFFFFFFFFF, used: Used { input: 0xFFFFFFFFFFFFFFFF } }
         temper(mut wild)
         assert wild.wait == 2764800 && wild.used.input == 0
+    }
+}
+
+
+test "enrolled worker requires a project mapping, routes team roles by project, and remains managed after detach" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/web")?
+        add_project(mut db, "/api")?
+        add_task(mut db, 1, "one", TASK, [])?
+        add_task(mut db, 2, "two", TASK, [])?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('office', '/board')", [])?
+        set_option(mut db, "managed:office", "1")?
+        set_option(mut db, role_key(1, "Engineer"), "office")?
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        s.ssh = ["office"]
+        s.pool = "/board"
+        s.links = "/board"
+        std.sys.Fs.make_dir_all("/board/office") ?? fail bsqlite.Error.Io
+        assert save_projects(stamp_path("/board/office", "office"), std.json.encode(["Codex"].to_vec()))
+        s.projects[0].runs = [Run { task: 0, agent: "Codex", role: "Engineer", status: QUEUED }]
+        s.projects[1].runs = [Run { task: 0, agent: "Codex", role: "Engineer", node: "office", status: QUEUED }]
+        assert role_home_of(s, 1, "engineer") == "office" && role_home_of(s, 2, "Engineer").is_empty()
+        assert !has_project(s, "office", 1) && choose(s, 0, 0).reason.contains("not set up")
+        set_option(mut db, "place:office:1", "web-1")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 0, 0).node == "office" && choose(s, 1, 0).reason.contains("not set up")
+        set_option(mut db, "place:office:2", "api-2")?
+        let _ = load_options(mut db, mut s)?
+        assert choose(s, 1, 0).node == "office"
+        assert (detach_place(mut db, s, "office", 1)?).is_empty()
+        let _ = load_options(mut db, mut s)?
+        assert !has_project(s, "office", 1) && has_project(s, "office", 2)
+        assert (detach_place(mut db, s, "office", 2)?).is_empty()
+        let _ = load_options(mut db, mut s)?
+        assert has_places(s, "office") && !has_project(s, "office", 2) && choose(s, 1, 0).reason.contains("not set up")
     }
 }

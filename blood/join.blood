@@ -1,7 +1,7 @@
 namespace threadlane
 
-// Adding a computer over SSH. A process of its own signs in there, installs this version of Threadlane, gets the project,
-// writes the settings file and looks at the agents. The window reads how far it is from a file.
+// Enrolling a computer over SSH is separate from attaching a project. A process of its own signs in,
+// installs the worker, optionally gets a project and checks its agents. The window follows a status file.
 
 /// One computer that is being added, or the last one.
 @derive(std.Json) struct Joining {
@@ -10,6 +10,8 @@ namespace threadlane
     // Set when the person typed an address, which then goes into the SSH settings under the name in `host`.
     address: str = ""
     project: u64 = 0
+    // Explicit remote folder for an existing checkout or a non-Git read-only project.
+    folder: str = ""
     // A place in JOIN_STEPS, and when a process that says nothing more must have died.
     step: u64 = 0
     until: i64 = 0
@@ -60,7 +62,11 @@ else
 fi
 git -C \"$$new/repo\" config threadlane.place \"$$label\" && mv \"$$new/repo\" \"$$to\" && found \"$$to\"
 exit 1"
-const SAVE_THERE: str = "umask 077\nto=\"$$HOME/.threadlane-worker.json\"\nprintf '%s\\n' \"$$1\" > \"$$to.new\" && mv \"$$to.new\" \"$$to\" && echo tl:end=yes"
+const SAVE_THERE: str = "umask 077\nto=\"$$HOME/.threadlane-worker.json\" lock=\"$$HOME/.threadlane-worker-setup.lock\"\nmkdir \"$$lock\" || exit 1\nnew=$$(mktemp \"$$HOME/.threadlane-worker.XXXXXX\") || { rmdir \"$$lock\"; exit 1; }\ntrap 'rm -f \"$$new\"; rmdir \"$$lock\"' EXIT\ncurrent=\"$$([ ! -f \"$$to\" ] || tr -d '\\n' < \"$$to\")\"\n[ \"$$current\" = \"$$2\" ] || { echo tl:changed=yes; exit 1; }\nprintf '%s\\n' \"$$1\" > \"$$new\" && mv \"$$new\" \"$$to\" && echo tl:end=yes"
+
+// Only an explicitly chosen absolute folder can be mapped. Git projects must point to the same repository;
+// non-Git folders stay read-only under the existing worker policy. Nothing is written into the chosen directory.
+const MAP_THERE: str = "cd -- \"$$1\" 2>/dev/null || exit 1\nfolder=$$(pwd -P) || exit 1\n[ \"$$folder\" != / ] && [ \"$$folder\" != \"$$HOME\" ] || exit 1\nif [ \"$$2\" = git ]; then\n  got=$$(git rev-list --max-parents=0 HEAD 2>/dev/null) || exit 1\n  url=$$(git remote get-url origin 2>/dev/null || :)\n  if [ -n \"$$4\" ]; then\n    case \"$$url\" in http://*@*|https://*@*) scheme=$${url%%://*}; rest=$${url#*://}; url=\"$$scheme://$${rest#*@}\" ;; esac\n    [ -n \"$$url\" ] && { [ \"$${url%.git}\" = \"$${4%.git}\" ] || { [ -n \"$$5\" ] && [ \"$${url%.git}\" = \"$${5%.git}\" ]; }; } || exit 1\n  else\n    [ -n \"$$3\" ] && [ \"$$got\" = \"$$3\" ] || exit 1\n  fi\nelse\n  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then exit 1; fi\nfi\necho \"tl:folder=$$folder\""
 
 /// The value of a line such as `tl:git=yes` in what a computer answered.
 priv fn said_there(output: str, name: str) -> str {
@@ -257,21 +263,35 @@ priv fn plain_folder(name: str) -> str {
 fn place_on(s: State, node: str, project: u64) -> str { option_of(s, "place:$node:$project") }
 
 /// Whether Threadlane set up projects on this machine. One that was set up by hand has a single folder for all work.
-fn has_places(s: State, node: str) -> bool { s.options.any(|o| o.name.starts_with("place:$node:")) }
+fn has_places(s: State, node: str) -> bool { option_of(s, "managed:$node") == "1" || s.options.any(|o| o.name.starts_with("place:$node:")) }
 
 /// Whether this project can run there.
 fn has_project(s: State, node: str, project: u64) -> bool { node == "Local" || !has_places(s, node) || !place_on(s, node, project).is_empty() }
 
 /// The folder on this worker for a ticket, or empty when it has no such project. The hub sends only a name.
 fn place_dir(cfg: Station, name: str) -> str {
-    if name.is_empty() { return cfg.workspace.clone() }
+    if name.is_empty() { return if cfg.projects.is_empty() { cfg.workspace.clone() } else { "" } }
     for p in cfg.projects { if p.name == name && p.dir.starts_with("/") { return p.dir.clone() } }
     ""
+}
+
+// Detaching is local to this board; it must not delete a remote checkout another board may use.
+fn detach_place(mut db: bsqlite.Database, s: State, node: str, project: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.ssh.contains(node) || place_on(s, node, project).is_empty() { return "This project is not attached to $node." }
+    let detached = db.transaction_immediate { mut tx =>
+        let busy = num_at(read_sql(mut tx, "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task WHERE r.live = 1 AND r.node = ? AND t.project = ?", [txt(node), num(project)])?, 0, 0)
+        if busy > 0 { return false }
+        set_option(mut tx, "managed:$node", "1")?
+        set_option(mut tx, "place:$node:$project", "")?
+        true
+    }?
+    if detached { "" } else { "Wait for the runs on $node to finish before detaching this project." }
 }
 
 fn drop_places(mut db: bsqlite.Database, node: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let mark = "place:$node:"
     let _ = run_sql(mut db, "DELETE FROM options WHERE substr(name, 1, ?) = ?", [num(mark.len()), txt(mark)])?
+    set_option(mut db, "managed:$node", "")?
 }
 
 /// The other end: what this computer has for agents. Slow, because it asks each CLI.
@@ -333,12 +353,14 @@ priv fn install_there(node: str, seen: str) -> str needs { std.sys.Env, std.sys.
 /// Get the project's repository there. Returns its folder there, or empty with a problem in `j`.
 priv fn fetch_there(home: str, mut j: Joining, dir: str, label: str, seen: str, had: Station) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let top = git(dir, ["rev-parse", "--show-toplevel"])
-    if top.status != DONE { j.problem = "$dir is not a Git repository, so it cannot run on another computer."; return "" }
+    if top.status != DONE { j.problem = "$dir is not a Git repository. Choose an existing absolute folder on ${j.host} for read-only work."; return "" }
     if git(dir, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != DONE { j.problem = "$dir has no commit yet."; return "" }
     if said_there(seen, "git").is_empty() { j.problem = "${j.host} needs Git. Install it there, ${if said_there(seen, "system") == "Darwin" { "with: xcode-select --install" } else { "on Ubuntu with: sudo apt install git" }}"; return "" }
     let origin = git(dir, ["remote", "get-url", "origin"])
     let (url, other) = far_url(if origin.status == DONE { origin.output.clone() } else { "" })
-    let args: Vec<str> = [label.clone(), plain_folder(std.path.file_name(top.output) ?? ""), url.clone(), other, had.workspace.clone()]
+    let previous = had.workspace.clone()
+    for p in had.projects { if p.name == label { previous = p.dir.clone() } }
+    let args: Vec<str> = [label.clone(), plain_folder(std.path.file_name(top.output) ?? ""), url.clone(), other, previous]
     args.push("clone")
     let done = run_there(j.host, FETCH_THERE, args, 1800)
     if said_there(done.output, "folder").is_empty() && done.status != TIMED_OUT && done.status != "Failed (exit 255)" {
@@ -373,36 +395,59 @@ fn join_machine(mut db: bsqlite.Database, home: str, move j: Joining, trust: str
 
 priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     if !ssh_label(j.host) { j.problem = "Use letters, digits, - and _ in the name."; return }
-    let found = read_sql(mut db, "SELECT directory FROM projects WHERE id = ? AND gone = 0", [num(j.project)])?
-    if found.len() == 0 { j.problem = "Choose a project."; return }
-    let dir = text_at(found, 0, 0)
+    let dir = ""
+    if j.project > 0 {
+        let found = read_sql(mut db, "SELECT directory FROM projects WHERE id = ? AND gone = 0", [num(j.project)])?
+        if found.len() == 0 { j.problem = "Choose an active project."; return }
+        dir = text_at(found, 0, 0)
+    } else if !j.folder.is_empty() { j.problem = "Choose a project for that folder."; return }
+    if !j.folder.is_empty() && (!j.folder.starts_with("/") || j.folder.contains("\n") || j.folder.contains("\r")) { j.problem = "Type an absolute folder path on the other computer."; return }
     begin(home, mut j, 0, 180)
     let seen = enter_there(home, mut j, trust)
     if seen.is_empty() { return }
     // One worker for one name. Taking it over would cut off the computer that uses it.
     let raw = said_there(seen, "config")
     let had = std.json.decode<Station>(raw) ?? Station { node: "", workspace: "" }
-    if !raw.is_empty() && had.node != j.host { j.problem = "${j.host} is already set up${if had.node.is_empty() { "" } else { " under the name ${had.node}" }}. ${if ssh_label(had.node) { "Use that name for it in your SSH settings" } else { "Check its ~/.threadlane-worker.json" }}, or delete ~/.threadlane-worker.json there and try again."; return }
+    if !raw.is_empty() && had.node != j.host { j.problem = "${j.host} is already set up${if had.node.is_empty() { "" } else { " under the name ${had.node}" }}. ${if ssh_label(had.node) { "Use that name for it in your SSH settings" } else { "Check its ~/.threadlane-worker.json" }}. Existing workers are not taken over."; return }
     begin(home, mut j, 1, 900)
     j.problem = install_there(j.host, seen)
     if !j.problem.is_empty() { return }
-    begin(home, mut j, 2, 4000)
-    let folder = std.path.file_name(dir) ?? ""
-    let from = git(dir, ["remote", "get-url", "origin"])
-    let (url, _) = far_url(if from.status == DONE { from.output.clone() } else { "" })
-    let label = "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${git(dir, ["rev-list", "--max-parents=0", "HEAD"]).output}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
-    let to = fetch_there(home, mut j, dir, label, seen, had)
-    if to.is_empty() { return }
-    let next = Station { node: j.host.clone(), workspace: if had.workspace.starts_with("/") { had.workspace.clone() } else { to.clone() } }
-    for p in had.projects { if p.name != label { next.projects.push(p.clone()) } }
-    next.projects.push(Checkout { name: label.clone(), dir: to })
-    if said_there(run_there(j.host, SAVE_THERE, [std.json.encode(next)], 60).output, "end").is_empty() { j.problem = "Cannot write ~/.threadlane-worker.json on ${j.host}."; return }
-    begin(home, mut j, 3, 120)
+    // Check the executable before changing the station, so an older peer with the same version label keeps its setup.
     let card = std.json.decode<Card>(said_there(run_there(j.host, "exec \"$$HOME/$WORKER_PROGRAM\" --station", [], 120).output, "card")) ?? Card { relay: 0 }
     if card.relay != RELAY_VERSION { j.problem = "Threadlane on ${j.host} does not understand this one. Both need the same version, also if you built one of them yourself."; return }
+    begin(home, mut j, 2, 4000)
+    let next = Station { node: j.host.clone(), workspace: had.workspace.clone(), projects: had.projects.clone() }
+    let label = ""
+    if j.project > 0 {
+        let folder = std.path.file_name(dir) ?? ""
+        let from = git(dir, ["remote", "get-url", "origin"])
+        let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
+        let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
+        label = "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${if roots.status == DONE { roots.output.clone() } else { "folder" }}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
+        let to = ""
+        if j.folder.is_empty() { to = fetch_there(home, mut j, dir, label, seen, had) }
+        else {
+            let mapped = run_there(j.host, MAP_THERE, [j.folder.clone(), if roots.status == DONE { "git" } else { "folder" }, roots.output.clone(), url, alternate], 60)
+            to = said_there(mapped.output, "folder")
+            if !to.starts_with("/") { j.problem = "The folder on ${j.host} does not exist or is not the matching project. Choose the correct absolute path."; return }
+            if roots.status != DONE { j.notes.push("This folder is not a Git repository. Tasks can read it, but cannot edit or delegate work there.") }
+        }
+        if to.is_empty() { return }
+        for other in had.projects { if other.name == label && other.dir != to { j.problem = "This project already has a different checkout on ${j.host}. Keep its original path for existing runs."; return } }
+        let places: Vec<Checkout> = []
+        for p in had.projects { if p.name != label { places.push(p.clone()) } }
+        places.push(Checkout { name: label.clone(), dir: to })
+        next.projects = move places
+    }
+    let saved = run_there(j.host, SAVE_THERE, [std.json.encode(next), raw.clone()], 60)
+    if said_there(saved.output, "end").is_empty() { j.problem = if said_there(saved.output, "changed") == "yes" { "Another setup changed the worker. Try again to keep both projects." } else { "Cannot write ~/.threadlane-worker.json on ${j.host}." }; return }
+    begin(home, mut j, 3, 120)
     for note in card_notes(j.host, card) { j.notes.push(note.clone()) }
-    let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, '') ON CONFLICT(node) DO UPDATE SET pool = ''", [txt(j.host)])?
-    set_option(mut db, "place:${j.host}:${j.project}", label)?
+    db.transaction_immediate { mut tx =>
+        let _ = run_sql(mut tx, "INSERT INTO machines(node, pool) VALUES(?, '') ON CONFLICT(node) DO UPDATE SET pool = ''", [txt(j.host)])?
+        if next.workspace.is_empty() || !next.projects.is_empty() { set_option(mut tx, "managed:${j.host}", "1")? }
+        if j.project > 0 { set_option(mut tx, "place:${j.host}:${j.project}", label)? }
+    }?
     j.done = true
 }
 
@@ -448,6 +493,7 @@ fn begin_join(mut s: State, trust: str) needs { std.sys.Fs, std.sys.Clock, std.s
     let (j, wrong) = typed_machine(s.view.join_host, s.view.join_name, s.view.join_project)
     s.view.notice = move wrong
     if !s.view.notice.is_empty() { return }
+    j.folder = s.view.join_folder.trim()
     j.id = "${std.sys.Clock.wall().ns}"
     j.until = unix_now() + 30
     if !save_projects("${s.home}/$JOIN_FILE", std.json.encode(j)) || !own_process("--add-machine", std.json.encode([std.json.encode(j), trust.clone()].to_vec())) { s.view.notice = "Could not start. Try again."; return }
@@ -463,7 +509,8 @@ fn show_join(mut s: State, host: str) {
     s.view.join = Joining {}
     s.view.join_host = host.clone()
     s.view.join_name = ""
-    s.view.join_project = s.projects[s.project].id
+    s.view.join_project = if host.is_empty() { 0 } else { s.projects[s.project].id }
+    s.view.join_folder = ""
 }
 
 /// Follow the process that adds a computer.
@@ -474,6 +521,7 @@ fn read_joining(mut s: State) needs { std.sys.Fs } {
 }
 
 fn project_label(s: State, id: str) -> str {
+    if id == "0" { return "No project yet" }
     for p in s.projects { if "${p.id}" == id { return project_name(p) } }
     "Choose a project"
 }
@@ -487,7 +535,7 @@ fn join_dialog(s: State, mut v: ui.View<Msg>) {
         v.text("title", if j.id.is_empty() { "Add machine" } else if j.done { "${j.host} is ready" } else { "Add ${j.host}" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
         v.describe_heading()
         v.spacer("above", .Fixed(1.0), .Fixed(4.0))
-        para(mut v, "detail", if j.done { "Work in ${project_label(s, "${j.project}")} can run there now." } else { "Threadlane signs in over SSH, installs itself there and gets the project. Agents use that computer's own sign-in." }, muted(mut v))
+        para(mut v, "detail", if j.done { if j.project == 0 { "This machine is connected. Attach projects whenever you need them." } else { "Work in ${project_label(s, "${j.project}")} can run there now." } } else { "Connect your machine once over SSH. Attach a project now or later. Agents use that computer's own sign-in." }, muted(mut v))
         v.spacer("then", .Fixed(1.0), .Fixed(16.0))
         if j.id.is_empty() { join_form(s, mut v) } else { join_steps_list(j, going, mut v) }
         let wrong = if !s.view.notice.is_empty() { s.view.notice.clone() } else if !j.problem.is_empty() { j.problem.clone() } else if !j.id.is_empty() && !going && !j.done && j.key.is_empty() { "This stopped before it was done. Try again." } else { "" }
@@ -501,7 +549,10 @@ fn join_dialog(s: State, mut v: ui.View<Msg>) {
             button(mut v, "cancel", "", if going { "Close" } else { "Cancel" }, .Secondary, .AddMachine(""))
             if going { return }
             if !j.key.is_empty() { button(mut v, "trust", "", "Trust and continue", .Primary, .Join(j.key.clone())) }
-            else { button(mut v, "start", "", if j.id.is_empty() { "Set up" } else { "Try again" }, .Primary, .Join("")) }
+            else {
+                if !j.address.is_empty() && j.problem.contains("SSH settings already have another computer") { button(mut v, "existing", "", "Use saved ${j.host}", .Secondary, .MachineHost(j.host.clone())) }
+                button(mut v, "start", "", if j.id.is_empty() { if s.view.join_project == 0 { "Connect" } else { "Set up project" } } else { "Try again" }, .Primary, .Join(""))
+            }
         }
         if listing { v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(.MenuShut), _ => .Pass } } }
     }
@@ -537,13 +588,19 @@ priv fn join_form(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        setting(mut v, "project", "Project", "Add more projects later, under the machine.") { mut v => project_menu(s, mut v) }
+        setting(mut v, "project", "Project (optional)", "Attach projects from this machine whenever needed.") { mut v => project_menu(s, mut v) }
+        if s.view.join_project > 0 {
+            setting(mut v, "remote-folder", "Existing remote folder", "Leave blank to find or clone the Git repository.") { mut v =>
+                v.row("field", ui.Box { style: field }) { mut v => entry(mut v, "text", "/absolute/path/on/worker", s.view.join_folder) { move text => .MachineFolder(move text) } }
+            }
+        }
     }
 }
 
 priv fn join_steps_list(j: Joining, going: bool, mut v: ui.View<Msg>) {
     v.col("steps", ui.Box { gap: 10.0 }) { mut v =>
         for n in 0..JOIN_STEPS.len() {
+            if n == 2 && j.project == 0 { continue }
             let past = j.done || n < j.step
             v.row("step$n", ui.Box { align: .Center, gap: 10.0, h: .Fixed(18.0) }) { mut v =>
                 if !past && n == j.step && going { ui.kit.spinner(mut v, "busy", 16.0, rgb(v, BLUE)) }
@@ -598,7 +655,11 @@ test "a machine runs only the projects that were set up on it" {
     // One that was set up by hand has one folder for everything.
     assert has_project(s, "old", 2) && place_on(s, "old", 2).is_empty()
     let cfg = Station { node: "pop", workspace: "/first", projects: [Checkout { name: "web-9", dir: "/home/me/web" }] }
-    assert place_dir(cfg, "web-9") == "/home/me/web" && place_dir(cfg, "") == "/first" && place_dir(cfg, "api-1").is_empty()
+    assert place_dir(cfg, "web-9") == "/home/me/web" && place_dir(cfg, "").is_empty() && place_dir(cfg, "api-1").is_empty()
+    let registered = State { options: [Choose { name: "managed:pop", value: "1" }] }
+    assert !has_project(registered, "pop", 1)
+    assert place_dir(Station { node: "pop", workspace: "" }, "").is_empty()
+    assert place_dir(Station { node: "old", workspace: "/first" }, "") == "/first"
 }
 
 test "the dialog that adds a machine starts over, unless one is still being added" {
@@ -606,9 +667,9 @@ test "the dialog that adds a machine starts over, unless one is still being adde
     let s = State { projects: [Project { id: 1, directory: "/web" }, Project { id: 2, directory: "/api" }], nodes: ["Local", "build-1"], ssh: ["build-1"], now: 100 }
     navigate(mut s, .Machines)
     on(mut s, .AddMachine(""), mut cmds)
-    assert s.view.join_open && s.view.join_project == 1
+    assert s.view.join_open && s.view.join_project == 0
     on(mut s, .Menu(JOINS, 1), mut cmds)
-    assert offered(s) == ["1", "2"] && project_label(s, "2") == "api"
+    assert offered(s) == ["0", "1", "2"] && project_label(s, "2") == "api"
     on(mut s, .MenuPick("2"), mut cmds)
     assert s.view.join_project == 2
     s.view.join = Joining { id: "1", host: "pop-os", step: 3, done: true }

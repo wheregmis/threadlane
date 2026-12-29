@@ -61,12 +61,25 @@ fn meet(mut s: State, keep: bool) {
 /// Not `picked`, which may hold a choice made for a task.
 fn talk_model(s: State) -> str { if find_member(s.team, s.view.role) is .Some(m) { m.model.clone() } else { "" } }
 
+// A conversation stays on its originating worker unless the person explicitly picks another machine.
+// Only a new conversation uses the configured placement, falling back to Local for a stable session.
+fn chat_machine(s: State) -> str {
+    if !s.view.route_default { return s.nodes[s.target].clone() }
+    let p = s.projects[s.project]
+    for n in 0..p.runs.len() {
+        let r = p.runs[p.runs.len() - 1 - n]
+        if !r.node.is_empty() && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && !r.publish && in_talk(p, r) { return r.node.clone() }
+    }
+    let pin = route_for(s, p.id, s.view.role)
+    if pin.is_empty() { "Local" } else { pin }
+}
+
 /// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node == s.nodes[s.target] && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
+        if r.node == chat_machine(s) && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
     }
     .None
 }
@@ -112,7 +125,7 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
     v.row("page", ui.Box { h: .Fill, justify: .Center }) { mut v =>
         v.col("column", ui.Box { h: .Fill, gap: 12.0, max_w: CHAT_WIDE }) { mut v =>
             if !p.runs.any(|r| in_talk(p, r)) && p.messages.is_empty() {
-                nothing(mut v, "bubble.left.and.bubble.right", "Talk about this project", "${chosen(s)} reads the code${if s.target == 0 { "" } else { " on ${s.nodes[s.target]}" }} and answers here. When there is work to do, it proposes tasks.${if !send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) { " You approve each message before it is read." } else { "" }}") { mut _v => }
+                nothing(mut v, "bubble.left.and.bubble.right", "Talk about this project", "${chosen(s)} reads the code${if chat_machine(s) == "Local" { "" } else { " on ${chat_machine(s)}" }} and answers here. When there is work to do, it proposes tasks.${if !send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) { " You approve each message before it is read." } else { "" }}") { mut _v => }
             } else {
                 // The scroll itself cannot tell that it was turned, so a box around it does.
                 v.col("talk", ui.Box { h: .Fill }) { mut v =>

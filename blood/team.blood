@@ -80,7 +80,12 @@ fn save_member(mut db: bsqlite.Database, team: Vec<Member>, m: Member) -> str ne
 }
 
 fn drop_member(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    run_sql(mut db, "DELETE FROM team WHERE name = ?", [txt(name)])? == 1
+    db.transaction_immediate { mut tx =>
+        if run_sql(mut tx, "DELETE FROM team WHERE name = ?", [txt(name)])? != 1 { return false }
+        let tail = ":${name.lower()}"
+        let _ = run_sql(mut tx, "DELETE FROM options WHERE substr(name, 1, 13) = 'role-machine:' AND substr(name, -?) = ?", [num(tail.len()), txt(tail)])?
+        true
+    }?
 }
 
 fn load_team(mut db: bsqlite.Database) -> Vec<Member> needs { std.sys.Fs } fails { bsqlite.Error } {

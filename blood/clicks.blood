@@ -281,15 +281,15 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert tap(mut h, mut db, mut scene, mut sh, "code") && tap(mut h, mut db, mut scene, mut sh, "Run history") && h.s.view.page == .History
     assert tap(mut h, mut db, mut scene, mut sh, "Machines") && h.s.view.page == .Machines
     // Adding a computer: a wrong name says so, and a right one starts.
-    assert tap(mut h, mut db, mut scene, mut sh, "Add machine") && h.s.view.join_open && tap(mut h, mut db, mut scene, mut sh, "Set up") && h.s.view.notice == "Type a computer first."
+    assert tap(mut h, mut db, mut scene, mut sh, "Add machine") && h.s.view.join_open && h.s.view.join_project == 0 && tap(mut h, mut db, mut scene, mut sh, "Connect") && h.s.view.notice == "Type a computer first."
     assert write(mut h, mut db, mut scene, mut sh, "A name from your SSH settings, or you@address", "me@10.0.0.7") && write(mut h, mut db, mut scene, mut sh, "machine-7", "pop") && tap(mut h, mut db, mut scene, mut sh, "Project")
     look(h, mut scene, mut sh)
     send(mut h, mut scene, .Key { key: .Escape })
     handle(mut h, mut db)
-    assert h.s.view.join_open && h.s.view.menu.kind == 0 && tap(mut h, mut db, mut scene, mut sh, "Set up")
+    assert h.s.view.join_open && h.s.view.menu.kind == 0 && tap(mut h, mut db, mut scene, mut sh, "Connect")
     // No process starts in a test, so the window says so, and what it would do is in the file.
     let asked = stored_joining(h.s.home)
-    assert h.s.view.notice.starts_with("Could not start") && asked.host == "pop" && asked.address == "me@10.0.0.7" && asked.project == h.s.projects[0].id
+    assert h.s.view.notice.starts_with("Could not start") && asked.host == "pop" && asked.address == "me@10.0.0.7" && asked.project == 0
     h.s.view.join = move asked
     assert tap(mut h, mut db, mut scene, mut sh, "Close") && !h.s.view.join_open
     assert tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
@@ -597,5 +597,37 @@ test "visual workflow page creates staged work by clicking and preserves Ask mod
         assert h.s.projects[0].runs.len() == 1 && !h.s.projects[0].runs[0].approved
         assert tap(mut h, mut db, mut scene, mut sh, "Reuse template") && h.s.view.workflow_draft.is_some()
         assert tap(mut h, mut db, mut scene, mut sh, "Cancel") && h.s.view.workflow_draft.is_none()
+    }
+}
+
+
+test "a reusable worker can attach a project and pin a team member without re-enrolling" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES('OfficeLinux', '')", [])?
+        set_option(mut db, "managed:OfficeLinux", "1")?
+        assert (save_member(mut db, [], Member { name: "Engineer" })?).is_empty()
+        let s = State { projects: [], home: "/board" }
+        let _ = sync(mut db, mut s)?
+        let h = Hand { s, high: 1100.0 }
+        let sh = ui.Window.open(1240.0, h.high, "Threadlane", .Dark, .Headless)
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(4096, 1240.0, h.high)
+        assert tap(mut h, mut db, mut scene, mut sh, "Machines")
+        assert tap(mut h, mut db, mut scene, mut sh, "OfficeLinux")
+        assert tap(mut h, mut db, mut scene, mut sh, "Attach project")
+        assert h.s.view.join_host == "OfficeLinux" && h.s.view.join_project == 1
+        assert tap(mut h, mut db, mut scene, mut sh, "Cancel")
+        set_option(mut db, "place:OfficeLinux:1", "code-1")?
+        let _ = load_options(mut db, mut h.s)?
+        assert tap(mut h, mut db, mut scene, mut sh, "Run here")
+        let _ = load_options(mut db, mut h.s)?
+        assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        assert tap(mut h, mut db, mut scene, mut sh, "Detach code")
+        let _ = load_options(mut db, mut h.s)?
+        assert has_places(h.s, "OfficeLinux") && !has_project(h.s, "OfficeLinux", 1)
     }
 }

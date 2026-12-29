@@ -80,7 +80,7 @@ fn send_chat(mut db: bsqlite.Database, mut s: State, pressed: bool) needs { std.
         return
     }
     if !pressed && !model_ready(mut s) { return }
-    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: s.nodes[s.target].clone(), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
+    let run = Run { task: 0, agent: AGENTS[s.view.agent], role: s.view.role.clone(), model: if pressed { talk_model(s) } else { picked(s) }, status: QUEUED, node: chat_machine(s), prompt: text.clone(), approved: if pressed { send_starts(s.team, p, s.view.role, AGENTS[s.view.agent]) } else { mode_for(s.team, p, s.view.role) > 0 } }
     hold_back(mut run)
     // Keep a conversation on the same project and machine, with the same member or CLI. `seat` decides which CLI a member has.
     let known: Option<u64> = .None
@@ -173,8 +173,8 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             } else { s.view.sync_status[a] = SYNC_FAILED }
             return
         }
-        .Run => start(mut db, mut s, s.nodes[s.target].clone())?
-        .RunTeam => start_team(mut db, mut s, s.nodes[s.target].clone())?
+        .Run => start(mut db, mut s, new_task_target(s))?
+        .RunTeam => start_team(mut db, mut s, new_task_target(s))?
         .Auto => start(mut db, mut s, "")?
         .Resume(id) => resume_run(mut db, mut s, run_in(s.projects[i], id) ?? return)?
         .DropPic(n) => drop_picture(mut s, n)
@@ -203,7 +203,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             navigate(mut s, .Tasks)
             s.task = .Some(k)
             s.view.selected = s.projects[i].tasks[k].text.clone()
-            start(mut db, mut s, s.nodes[s.target].clone())?
+            start(mut db, mut s, new_task_target(s))?
         }
         .Go(page) => {
             if page == .Machines { sweep_later("look") }
@@ -230,6 +230,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         }
         .AddMachine(_) => { s.view.join_hosts = known_hosts(s); if still_joining(stored_joining(s.home), unix_now()) { s.view.join = stored_joining(s.home) } }
         .Join(trust) => begin_join(mut s, trust)
+        .DetachProject(node, project) => { s.view.notice = detach_place(mut db, s, node, project)? }
         .UpdateMachine(node) => { if own_process("--update-machine", node) { s.view.notice = "" } }
         .UpdateCli(a) => {
             if in_use(s, a) { s.view.notice = "Wait until ${AGENTS[a]}'s runs on this computer end, then update it."; return }
