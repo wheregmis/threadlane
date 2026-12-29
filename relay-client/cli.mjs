@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { randomBytes, createHash } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdirSync, lstatSync, realpathSync, renameSync, unlinkSync, rmdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { createInterface } from 'node:readline/promises'
 import { connect } from './channel.mjs'
+import { keyPair, sharedKey, sameCode, compareCode, loginLink } from './login.mjs'
 
 const home = process.env.THREADLANE_RELAY_HOME || homedir()
 const dir = process.env.THREADLANE_CLOUD_DIR || join(home, '.threadlane-cloud')
@@ -67,6 +69,35 @@ function startWorker(node) {
   child.on('error', () => child.stdout.destroy())
   return { source: child.stdout, sink: child.stdin, onExit: fn => child.once('exit', fn), close: () => child.kill() }
 }
+// Ask until a person approved this device in the browser. Every other answer means that it did not happen yet.
+async function approved(url, path, auth, link) {
+  console.log(`Open this page and approve this device:\n\n${link}\n`)
+  if (process.platform === 'darwin' && !process.env.THREADLANE_NO_BROWSER) spawn('/usr/bin/open', [link], { stdio: 'ignore' }).on('error', () => {})
+  const until = Date.now() + 10 * 60000
+  while (Date.now() < until) {
+    try {
+      const res = await fetch(`${url}${path}`, { headers: { Authorization: `Bearer ${auth}` }, redirect: 'error', signal: AbortSignal.timeout(10000) })
+      if (res.ok) return await res.json()
+      await res.body?.cancel()
+    } catch { /* offline for a moment */ }
+    await sleep(2000)
+  }
+  throw Error('Nobody approved this device within ten minutes. Start again.')
+}
+function exists(file) { try { lstatSync(join(dir, file)); return true } catch { return false } }
+async function devices(c) {
+  const res = await fetch(`${c.url}/v1/spaces/${c.space}/peers`, { headers: { Authorization: `Bearer ${c.token}` }, redirect: 'error', signal: AbortSignal.timeout(10000) })
+  if (!res.ok) { await res.body?.cancel(); throw Error(`Relay request rejected (${res.status})`) }
+  const list = (await res.json()).devices
+  if (!Array.isArray(list)) throw Error('Invalid relay answer')
+  return list.filter(d => isId(d.id) && typeof d.pub === 'string').map(d => ({ id: d.id, name: name(d.name), pub: d.pub }))
+}
+function accepted(d) { return exists(`hub-${d.name}.json`) && machineConfig(d.name).peer === d.id }
+function signedInConfig() {
+  const c = readConfig('owner.json', false)
+  if (!c.keys) throw Error('This computer has a space without a sign-in. Use invite instead')
+  return c
+}
 async function main() {
   const [verb, node, folder] = process.argv.slice(2)
   setup()
@@ -76,8 +107,43 @@ async function main() {
     if (!isToken(bootstrap)) throw Error('Provide the 64-character hex relay bootstrap token via stdin')
     await provision('owner.json', c, () => api(c, 'POST', '', { ownerHash: hash(c.token) }, bootstrap))
     console.log('Relay space created.')
+  } else if (verb === 'login') {
+    if (exists('owner.json')) throw Error('This computer already has a relay space')
+    const c = { url: endpoint(node), space: id(), token: token(), keys: keyPair() }
+    const own = name(folder || hostname().split('.')[0].replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64))
+    await approved(c.url, `/v1/spaces/${c.space}/peers`, c.token, loginLink(c.url, { role: 'hub', id: c.space, name: own, pub: c.keys.pub, hash: hash(c.token) }))
+    save('owner.json', c)
+    console.log(`Signed in. On another computer, run: threadlane-relay join ${c.url} NAME`)
+  } else if (verb === 'join') {
+    const url = endpoint(node), worker = name(folder), keys = keyPair(), peer = id(), secret = token()
+    if (exists(`peer-${worker}.json`)) throw Error('This computer already joined under that name')
+    station(worker)
+    const hub = await approved(url, `/v1/logins/${peer}`, secret, loginLink(url, { role: 'peer', id: peer, name: worker, pub: keys.pub, hash: hash(secret) }))
+    if (!isId(hub.space) || typeof hub.pub !== 'string') throw Error('Invalid relay answer')
+    // The relay passed on both public keys. Only equal codes on both computers show that it did not change them.
+    const code = compareCode(hub.space, peer, hub.pub, keys.pub)
+    const input = createInterface({ input: process.stdin, output: process.stdout })
+    const typed = await input.question(`On ${name(hub.name)}, run "threadlane-relay devices" and type the code that it shows for ${worker}: `)
+    input.close()
+    if (!sameCode(typed, code)) throw Error('The codes differ, so nothing was set up. Do not accept this device. Revoke it there and start again')
+    save(`peer-${worker}.json`, { url, space: hub.space, peer, key: sharedKey(keys.priv, hub.pub, hub.space, peer), token: secret })
+    station(worker, true)
+    console.log(`The codes match. On ${hub.name}, run "threadlane-relay accept ${worker}". Then start "threadlane-relay worker ${worker}" here.`)
+  } else if (verb === 'devices') {
+    const c = signedInConfig()
+    const list = await devices(c)
+    if (!list.length) console.log('No device has joined yet.')
+    for (const d of list) console.log(accepted(d) ? `${d.name}  Accepted` : `${d.name}  Waiting  ${compareCode(c.space, d.id, c.keys.pub, d.pub)}`)
+  } else if (verb === 'accept') {
+    const c = signedInConfig()
+    const waiting = (await devices(c)).filter(d => d.name === name(node) && !accepted(d))
+    if (waiting.length !== 1) throw Error(waiting.length ? 'Several devices wait under that name. Revoke it and join again' : 'No device waits under that name')
+    const d = waiting[0]
+    save(`hub-${node}.json`, { url: c.url, space: c.space, token: c.token, peer: d.id, key: sharedKey(c.keys.priv, d.pub, c.space, d.id) })
+    console.log(`Accepted ${node}. Next, run: threadlane machines relay ${node}`)
   } else if (verb === 'invite') {
-    const c = { ...readConfig('owner.json', false), peer: id(), key: token() }
+    const { url, space, token: owner } = readConfig('owner.json', false)
+    const c = { url, space, token: owner, peer: id(), key: token() }
     const invite = token()
     await provision(`hub-${name(node)}.json`, c, () => api(c, 'POST', `/peers/${c.peer}`, { inviteHash: hash(invite) }))
     console.log('tl1.' + Buffer.from(JSON.stringify({ url: c.url, space: c.space, peer: c.peer, key: c.key, invite, node })).toString('base64url'))
@@ -93,9 +159,17 @@ async function main() {
     station(worker, true)
     console.log(`Paired ${v.node}.`)
   } else if (verb === 'revoke') {
-    const c = machineConfig(node)
-    await api(c, 'DELETE', `/peers/${c.peer}`)
-    unlinkSync(join(dir, `hub-${node}.json`))
+    if (exists(`hub-${name(node)}.json`)) {
+      const c = machineConfig(node)
+      await api(c, 'DELETE', `/peers/${c.peer}`)
+      unlinkSync(join(dir, `hub-${node}.json`))
+    } else {
+      // Devices that joined but were never accepted.
+      const c = signedInConfig()
+      const waiting = (await devices(c)).filter(d => d.name === node)
+      if (!waiting.length) throw Error('There is no device with that name')
+      for (const d of waiting) await api(c, 'DELETE', `/peers/${d.id}`)
+    }
     console.log('Device revoked. Existing remote jobs are not canceled by revocation.')
   } else if (verb === 'check') {
     machineConfig(node)
@@ -151,7 +225,7 @@ async function main() {
       await sleep(delay + randomBytes(2).readUInt16BE() % 1000)
       delay = Math.min(30000, delay * 2)
     }
-  } else throw Error('Usage: threadlane-relay init URL | invite NAME | claim | map NAME PATH | revoke NAME | worker NAME')
+  } else throw Error('Usage: threadlane-relay login URL [NAME] | join URL NAME | devices | accept NAME | init URL | invite NAME | claim | map NAME PATH | revoke NAME | worker NAME')
   return 0
 }
 try { process.exitCode = await main() } catch (e) { console.error(e.message); process.exitCode = 2 }

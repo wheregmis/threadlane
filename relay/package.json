@@ -8,7 +8,7 @@
     "dev": "wrangler dev",
     "types": "wrangler types --include-runtime false",
     "check": "npm run types && tsc --noEmit",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
     "build": "wrangler deploy --dry-run --outdir dist"
   },
   "devDependencies": {
