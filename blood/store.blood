@@ -399,20 +399,33 @@ fn sync(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs, std.
             }
         }
         let runs = read_sql(mut tx, "SELECT id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev, stop, plan, approved, model, due, tries, role, auto, used, at, images, CASE live WHEN 1 THEN (SELECT COALESCE(MAX(at), 0) FROM steps WHERE run = runs.id) ELSE 0 END, todo, delegated, told FROM runs WHERE rev > ? ORDER BY id", [num(s.seen_run)])?
+        // A fresh board or a burst of changes can contain thousands of rows. Index the old state once
+        // for a batch instead of scanning every project, task, and run for every row. Small deltas
+        // keep the direct lookup so an idle/interactive sync does not rebuild the history index.
+        let batched = runs.len() >= 16
+        let tasks_at = Map.new<u64, (u64, u64)>()
+        let runs_at = Map.new<(u64, u64), u64>()
+        if batched {
+            for n in 0..s.projects.len() {
+                let p = s.projects[n]
+                for k in 0..p.tasks.len() { tasks_at.insert(p.tasks[k].id, (n, k)) }
+                for j in 0..p.runs.len() { runs_at.insert((n, p.runs[j].id), j) }
+            }
+        }
         for i in 0..runs.len() {
             changed = true
             if num_at(runs, i, 16) > s.seen_run { s.seen_run = num_at(runs, i, 16) }
-            for n in 0..s.projects.len() {
-                let .Some(k) = spot(s.projects[n], num_at(runs, i, 1)) else { continue }
-                let run = Run { id: num_at(runs, i, 0), task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
-                    session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
-                    publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
-                    waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
-                    delegated: text_at(runs, i, 30), told: num_at(runs, i, 31) == 1, slow: num_at(runs, i, 31) == 2, stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
-                    used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)) }
-                place(mut s, n, move run)
-                break
-            }
+            let task_id = num_at(runs, i, 1)
+            let .Some((n, k)) = if batched { tasks_at.lookup(task_id) } else { task_spot(s, task_id) } else { continue }
+            let id = num_at(runs, i, 0)
+            let j = (if batched { runs_at.lookup((n, id)) } else { run_in(s.projects[n], id) }) ?? s.projects[n].runs.len()
+            let run = Run { id, task: k, agent: text_at(runs, i, 2), status: text_at(runs, i, 3), node: text_at(runs, i, 4),
+                session: text_at(runs, i, 5), job: text_at(runs, i, 6), prompt: text_at(runs, i, 7), tree: text_at(runs, i, 8), changes: text_at(runs, i, 9),
+                publish: num_at(runs, i, 10) == 1, output: text_at(runs, i, 11), request: text_at(runs, i, 12), question: text_at(runs, i, 13),
+                waiting: text_at(runs, i, 14), live: num_at(runs, i, 15) == 1,
+                delegated: text_at(runs, i, 30), told: num_at(runs, i, 31) == 1, slow: num_at(runs, i, 31) == 2, stop: num_at(runs, i, 17) == 1, plan: text_at(runs, i, 18), approved: num_at(runs, i, 19) == 1, model: text_at(runs, i, 20), due: num_at(runs, i, 21), tries: num_at(runs, i, 22), role: text_at(runs, i, 23), auto: num_at(runs, i, 24) == 1,
+                used: (std.json.decode<Spent>(text_at(runs, i, 25)) ?? Spent {}).sum, at: num_at(runs, i, 26), names: std.json.decode<Vec<str>>(text_at(runs, i, 27)) ?? [], since: num_at(runs, i, 28), todo: todo_of(text_at(runs, i, 29)) }
+            place(mut s, n, j, move run)
         }
     }?
     if load_options(mut db, mut s)? { changed = true }
@@ -434,9 +447,15 @@ fn spot(p: Project, id: u64) -> Option<u64> {
     .None
 }
 
+priv fn task_spot(s: State, id: u64) -> Option<(u64, u64)> {
+    for n in 0..s.projects.len() { if spot(s.projects[n], id) is .Some(k) { return .Some((n, k)) } }
+    .None
+}
+
 /// Put a loaded run in its project and keep the list of runs in progress in step with it.
-fn place(mut s: State, n: u64, move run: Run) {
-    let j = run_in(s.projects[n], run.id) ?? s.projects[n].runs.len()
+fn place(mut s: State, n: u64, j: u64, move run: Run) {
+    // A newly discovered finished run cannot have an entry in the live list.
+    if !run.live && j == s.projects[n].runs.len() { s.projects[n].runs.push(move run); return }
     let live: Vec<Live> = []
     let known = false
     for job in s.live {
@@ -564,5 +583,39 @@ test "a task's page has its checklist and only what the person decided" {
         s.task = .Some(0)
         assert sync(mut db, mut s)? && s.choices.len() == 2 && s.choices[0].words.starts_with("Answered \"CSV\"")
         assert decisions(mut db, 1)?.len() == 4
+    }
+}
+
+
+test "batched run sync preserves indices, live order and late imported IDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/one")?
+        add_project(mut db, "/two")?
+        for n in 0..24u64 {
+            let task = add_task(mut db, n % 2 + 1, "Task $n", TASK, [])?
+            let run = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", prompt: "Run $n" })?
+            let _ = run_sql(mut db, "UPDATE runs SET id = ?, live = ?, status = ? WHERE id = ?", [num(run * 2), num(if n % 3 == 1 { 1 } else { 0 }), txt(if n % 3 == 1 { QUEUED } else { DONE }), num(run)])?
+        }
+        let s = State { projects: [] }
+        assert sync(mut db, mut s)? && s.projects.len() == 2 && s.projects[0].runs.len() == 12 && s.projects[1].runs.len() == 12 && s.live.len() == 8
+        let first = s.projects[0].runs[0].id
+        let live_ids: Vec<u64> = []
+        for job in s.live { live_ids.push(s.projects[job.project].runs[job.index].id) }
+        let _ = db.exec("INSERT INTO runs(id, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, live, rev) SELECT 1, task, agent, status, node, session, job, prompt, tree, changes, publish, output, request, question, waiting, 0, 0 FROM runs WHERE id = 2")?
+        let _ = db.exec("UPDATE runs SET output = 'Updated'")?
+        assert sync(mut db, mut s)? && s.projects[0].runs[0].id == first && s.projects[0].runs[12].id == 1
+        for p in s.projects { for r in p.runs { assert r.output == "Updated" } }
+        assert s.live.len() == 8
+        for j in 0..s.live.len() {
+            let job = s.live[j]
+            assert s.projects[job.project].runs[job.index].live && s.projects[job.project].runs[job.index].id == live_ids[j]
+        }
+        let ended = live_ids[0]
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = ? WHERE id = ?", [txt(DONE), num(ended)])?
+        assert sync(mut db, mut s)? && s.live.len() == 7 && s.projects[s.live[0].project].runs[s.live[0].index].id == live_ids[1]
+        assert !sync(mut db, mut s)?
     }
 }
