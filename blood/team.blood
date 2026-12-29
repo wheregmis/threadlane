@@ -290,8 +290,7 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
         let p = s.projects[s.project]
         let pin = s.view.member_machine
         let agent = AGENTS[s.view.agent]
-        v.text("machine", "Machine · ${project_name(p)} only", strong(mut v))
-        para(mut v, "selected", machine_label(s, p.id, pin, agent), muted(mut v))
+        setting(mut v, "machine", "Machine", "Only for ${project_name(p)} · ${machine_label(s, p.id, pin, agent)}") { mut v => tray(mut v) { mut v =>
         pill(mut v, "Project default", pin.is_empty(), .MemberMachine(""))
         for node in s.nodes {
             if role_eligible(s, node, p.id) {
@@ -302,6 +301,7 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+        } }
     }
 }
 
