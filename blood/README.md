@@ -253,6 +253,8 @@ publishing the isolated copy. Only the matching current database schema is accep
 older backups remain available for recovery with the matching app build. Restored
 projects and routines are paused, in-flight runs stopped, previously approved
 questions retained as history only, and automatic approvals/worker mappings reset.
+Queued and waiting merges need fresh approval. If a merge was being sent when the
+snapshot was taken, check GitHub for its outcome. Recovery never retries it.
 Old agent sessions and worktree references are cleared from the recovered board to
 prevent replay or accidentally operating on the original checkout. Re-enroll workers
 and review the recovered board before explicitly resuming projects and routines.
@@ -546,8 +548,14 @@ allowed and can remove it. In the terminal, use `threadlane approvals` and
 
 An agent that needs a decision stops and asks. Inbox shows its question with the
 choices it offers, or choose **Write an answer** to use your own words. In the terminal,
-use `threadlane reply T-1 "CSV"`. The agent continues in the same session and worktree,
-without another approval. While it waits, it does not hold a machine.
+use the command printed by `threadlane inbox`, for example
+`threadlane reply T-1 --decision 42-381760819 "CSV"`. The decision ID prevents a late
+reply from becoming a follow-up. Ordinary choices send text. They cannot
+move a session or grant access. Delegated work starts a fresh session on
+the same worker and worktree. Only the explicit normal-approvals choice
+changes its scope. The other choice continues with existing restrictions.
+Use `approve` and `decline` for approval requests. While a question waits,
+it does not hold a machine.
 
 An agent can also suggest separate tasks at the end of a run or a chat. Its own task
 is done, and Inbox asks once whether to start the suggestions. Tasks suggested by a
@@ -935,7 +943,7 @@ No project is copied merely by connecting a machine. Detach removes only the loc
 machines detach HOST`); it leaves the machine and remote files intact, and refuses while that project's runs are live.
 
 In Machines, select the project and a worker, then pin all work for the project there or choose any eligible machine.
-Under **Team placement** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
+In **Team → Edit → Machine** assign particular roles to workers for that project; `threadlane machines role MEMBER HOST`
 sets it, and `any` restores the project's default. A new task defaults to the role/project route; selecting a machine
 in its run options explicitly overrides it. New conversations use the route, existing sessions stay on their original
 worker. Cross-worker dependency worktrees must be merged first; automatic delegation retains its existing approval
@@ -1187,7 +1195,46 @@ The Rust app looks at the latest release too. Each release therefore carries the
 v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
-merge that first. The workflow fails if that version is already published.
+update `RELEASE.md` with merged fixes, then get review and merge first. Check tags, drafts,
+stable releases and the archives on `blood`. Treat 0.2.2 as spent. Its signed beta update
+and three archives were exposed by [run 52557101019](https://github.com/wheregmis/threadlane/actions/runs/52557101019).
+Never replace them with a rebuild or rerun that job.
+
+### Publication and recovery
+
+Validate the exact reviewed main commit with publishing disabled on all three platforms.
+Check upgrade from an existing installation, preservation of hub tasks and saved decisions,
+and enrollment, reconnect and task execution on both Linux worker architectures.
+Obtain separate release approval. Keep main still through publication. A stale target with
+different workflow files can trigger a [GitHub authorization failure](https://docs.github.com/en/rest/releases/releases#create-a-release)
+even with contents write. If main moves, stop and validate the new head. Never retarget a
+build, change credentials or relax a rule to retry.
+
+The job checks for conflicts and saves the old beta pair before creating stable. It checks
+the published tag SHA, latest release and all twelve asset digests before mirroring to
+`blood`. Only the two unversioned beta pointers may be replaced. GitHub cannot update
+them atomically. Clients reject mismatches. The job attempts to restore the saved pair
+on an upload error, but interruption or a second failure may require repair.
+
+After any failure, stop other dispatches and inspect the run, tags, drafts, latest and
+`blood` before requesting an approved recovery.
+
+- No tag, draft or exposure on either channel? Resolve the failure and revalidate main.
+  For a 403 compare the target and default branch workflows, then check rules and audit
+  evidence with the owner if still unexplained.
+- A tag or draft exists without a complete stable release? Stop for owner review of the SHA and exact uploaded bytes.
+  Do not delete, move, clobber or assume that a failed command made no changes.
+- Stable succeeded but the mirror failed? Verify latest and its tag against the approved
+  SHA. Verify both manifest signatures against the pinned update key, all six archive
+  hashes and the unchanged v0.1.84 Rust pair. After approval, retry the release job
+  at the same main SHA. When latest already matches the version and tag SHA, the job
+  downloads all twelve stable files and verifies their digests. It skips identical beta
+  archives and uploads missing ones individually from stable, ignoring rebuilt bytes.
+  A conflicting or incomplete archive stops recovery before any uploads. After checking
+  all three remote digests it updates the signature and manifest last. A complete mirror
+  needs no writes. If either pointer is missing, stop for owner-assisted repair. Verify both channels by downloading again. If an
+  archive conflicts, provenance is uncertain or latest has moved, stop for review and
+  use a fresh patch for changed content. Never rebuild to repair an exposed version.
 
 
 ### Decisions when an agent is blocked
