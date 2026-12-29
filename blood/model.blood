@@ -209,6 +209,7 @@ struct State {
     pool: str = ""
     links: str = ""
     machines: Vec<str> = []
+    capacities: Vec<str> = []
     // How the last update of Threadlane on each machine went.
     updates: Vec<str> = []
     // What the system notifications and the Dock badge last showed, see alerts.blood.

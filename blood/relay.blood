@@ -3,7 +3,7 @@ namespace threadlane
 // One request and one response in flight on an authenticated SSH channel.
 // Only the desktop supplies a ticket. Neither peer supplies paths to the other.
 // Raise this whenever a worker of an earlier build would do something else with the same ticket.
-const RELAY_VERSION: u64 = 22
+const RELAY_VERSION: u64 = 26
 // Holds a result with CHANGES_LIMIT bytes, even if every byte of it needs escaping twice.
 const FRAME_LIMIT: u64 = 16777216
 
@@ -23,6 +23,9 @@ const FRAME_LIMIT: u64 = 16777216
     node: str
     id: str
     installed: Vec<str> = []
+    resources: Resources = Resources {}
+    capabilities: Capabilities = Capabilities {}
+    measurement: str = ""
     request: str = ""
     question: str = ""
     result: str = ""
@@ -189,6 +192,15 @@ fn relay_stdio(node: str) -> u8 needs { std.sys.ProcSys, Setenv, std.sys.Env, st
         // A project can be set up here while this link is open.
         let cfg = read_station(home, node) ?? return NOT_SET_UP
         let .Some(u) = worker_sync(q, cfg, root, installed) else { return 2u8 }
+        if q.id.is_empty() {
+            u.resources = read_resources(root)
+            u.capabilities = detect_capabilities()
+            u.measurement = measurement_words(physical_slots())
+            for checkout in cfg.projects {
+                let free = free_kb(checkout.dir)
+                if free == 0 || free < u.resources.disk { u.resources.disk = free }
+            }
+        }
         let frame = std.bytes.of_str("${std.json.encode(u)}\n")
         if frame.len() > FRAME_LIMIT { return 2u8 }
         std.sys.Stdio.write_out_no_sigpipe(frame.view_of()) ?? return 2u8
@@ -285,6 +297,9 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
             if owner != 0 && link_ended(node, cloud) { return }
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
+            save_capacity(pool, node, u.resources, unix_now())
+            save_capabilities(pool, node, u.capabilities)
+            let _ = save_projects(measurement_path(pool, node), u.measurement)
             last = now
         }
         let entries = std.sys.Fs.list(pool) ?? return
@@ -483,7 +498,9 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s.machines.clear()
     s.updates.clear()
+    s.capacities.clear()
     for name in s.nodes {
+        s.capacities.push("${pressure_label(effective_slots(s, name), slots_of(s, name))}\n${capability_words(s, name)}${if benchmark_state(s, name).is_empty() { "" } else { "\n${benchmark_state(s, name)}" }}")
         s.updates.push(if s.ssh.contains(name) { std.sys.Fs.read_text("${route(s, name)}/update") ?? "" } else { "" })
         let installed = if name == "Local" { installed_agents() }
             else { roster(route(s, name), name) ?? {
@@ -561,7 +578,7 @@ test "a change to what workers receive comes with a new version" {
             rows.push(field_names(std.sys.Fs.read_text("$file.blood")?, name))
         }
         // If this fails, raise RELAY_VERSION, then write the new version and fields here.
-        assert std.text.join(rows, "\n") == "22\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed request question result progress todo"
+        assert std.text.join(rows, "\n") == "26\nTicket node agent prompt session title asked review delegated tree existing publish deeds model bases base also place titles hours build_slots unattended heavy budget_off shelf\nDeed act repo number title text method labels remove tag at base people comments args file to keep\nReply status output session changes error limit wait used windows todo\nExchange version node id ticket request answer ack stop\nUpdate version node id installed resources capabilities measurement request question result progress todo"
     }
 }
 
