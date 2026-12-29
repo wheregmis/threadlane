@@ -112,7 +112,21 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
         let old = std.sys.Fs.read_text("$dir/ticket") ?? return .None
         if old != raw { return .None }
     } else if !save_projects("$dir/ticket", raw) { return .None }
+    // A claimed worker whose lock is no longer held ended without a result. Never launch
+    // the same ticket again; recover its terminal evidence instead. A suspended worker
+    // retains its lock, and reconnect continues the exact same ticket.
+    let gone = abandoned(dir)
+    if gone && !(std.sys.Fs.exists("$dir/result") ?? return .None) {
+        let err = Reply { status: "Worker stopped", output: "The worker ended without a result. Its worktree keeps any edits." }
+        if !save_projects("$dir/result", std.json.encode(err)) { return .None }
+    }
+    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     if !(std.sys.Fs.exists("$dir/result") ?? return .None) && !(std.sys.Fs.exists("$dir/claimed") ?? return .None) {
+        if q.stop {
+            u.result = std.json.encode(Reply { status: STOPPED, output: "Stopped before remote launch." })
+            if !save_projects("$dir/result", u.result) { return .None }
+            return .Some(move u)
+        }
         let at = place_dir(cfg, ticket.place)
         if at.is_empty() || !installed.contains(AGENTS[ticket.agent]) || !launch_remote(dir, cfg.node, at) {
             let err = Reply { status: NO_START, output: if at.is_empty() { "This project is not set up on ${cfg.node}. Set it up again in Machines." } else { "Check the worker checkout and CLI installation." } }
@@ -121,7 +135,6 @@ fn worker_sync(q: Exchange, cfg: Station, root: str, installed: Vec<str>) -> Opt
             return .Some(move u)
         }
     }
-    if q.stop && !(std.sys.Fs.exists("$dir/stop") ?? true) && !save_projects("$dir/stop", "") { return .None }
     u.result = std.sys.Fs.read_text("$dir/result") ?? ""
     if !u.result.is_empty() { return .Some(move u) }
     u.progress = std.sys.Fs.read_text("$dir/progress") ?? ""
@@ -567,5 +580,32 @@ test "an enrolled worker without a named checkout advertises agents but never la
             let reply = std.json.decode<Reply>(result.result) ?? fail bsqlite.Error.Io
             assert reply.status == NO_START && reply.output.contains("not set up") && !(std.sys.Fs.exists("/spool/$job/claimed") ?? true)
         }
+    }
+}
+
+test "reconnect keeps a live claim and records an abandoned claim without running it again" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let cfg = Station { node: "host", workspace: "/code" }
+        let dir = "/spool/.job-sleep"
+        std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+        let ticket = Ticket { node: "host", agent: 0, prompt: "existing task", session: "prior-session", tree: "T-2-copy", review: true }
+        let q = Exchange { node: "host", id: ".job-sleep", ticket: std.json.encode(ticket) }
+        let agents: Vec<str> = ["Codex"]
+        let held = std.sys.Fs.try_lock_path("$dir/lock") ?? fail bsqlite.Error.Io
+        let .Some(guard) = move held else { assert false; return }
+        assert claim(dir)
+        let .Some(live) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        assert live.result.is_empty()
+        guard.release()
+        let .Some(dead) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        let reply = std.json.decode<Reply>(dead.result)?
+        assert reply.status == "Worker stopped"
+        assert (std.sys.Fs.read_text("$dir/ticket") ?? "") == q.ticket
+        let .Some(again) = worker_sync(q, cfg, "/spool", agents) else { assert false; return }
+        assert again.result == dead.result
+        let cancelled = Exchange { node: "host", id: ".job-cancelled", ticket: q.ticket.clone(), stop: true }
+        let .Some(stopped) = worker_sync(cancelled, cfg, "/spool", agents) else { assert false; return }
+        assert (std.json.decode<Reply>(stopped.result) ?? Reply { status: "", output: "" }).status == STOPPED
+        assert !(std.sys.Fs.exists("/spool/.job-cancelled/claimed") ?? true)
     }
 }

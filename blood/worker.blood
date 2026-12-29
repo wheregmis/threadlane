@@ -463,7 +463,8 @@ fn stamp_path(pool: str, node: str) -> str { "$pool/worker$RELAY_VERSION-$node" 
 fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
     let path = stamp_path(pool, node)
     let meta = std.sys.Fs.stat(path) ?? return .None
-    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
+    let age = std.sys.Clock.wall().ns - meta.modified.ns
+    if age < 0 || age > 20000000000 { return .None }
     let raw = std.sys.Fs.read_text(path) ?? return .None
     .Some(std.json.decode<Vec<str>>(raw) ?? return .None)
 }
