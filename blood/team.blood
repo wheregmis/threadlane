@@ -247,23 +247,6 @@ priv fn member_rest(s: State, mut v: ui.View<Msg>) {
 
 priv fn member_fields(s: State, mut v: ui.View<Msg>) {
     let m = s.view.member
-    if s.project < s.projects.len() && s.projects[s.project].id > 0 {
-        let p = s.projects[s.project]
-        let pin = s.view.member_machine
-        let agent = AGENTS[s.view.agent]
-        v.text("machine", "Machine · ${project_name(p)} only", strong(mut v))
-        para(mut v, "selected", machine_label(s, p.id, pin, agent), muted(mut v))
-        pill(mut v, "Project default", pin.is_empty(), .MemberMachine(""))
-        for node in s.nodes {
-            if role_eligible(s, node, p.id) {
-                v.row("choice-$node", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                    pill(mut v, worker_name(s, node), pin == node, .MemberMachine(node.clone()))
-                    let status = machine_label(s, p.id, node, agent)
-                    if status != worker_name(s, node) { para(mut v, "status", status, muted(mut v)) }
-                }
-            }
-        }
-    }
     // The field has one line, so longer instructions are also shown in full.
     let long = v.measure_text(m.about, ui.Font.sized(14.0, ui.FACE_REGULAR)) > 420.0
     setting(mut v, "about", "Instructions", if long { m.about } else { "It reads this before each task." }) { mut v =>
@@ -302,6 +285,24 @@ priv fn member_fields(s: State, mut v: ui.View<Msg>) {
     setting(mut v, "most", "Runs at once", if m.most == 0 { "Only the limit of each machine counts." } else { "At most ${m.most}. The next ones wait." }) { mut v => tray(mut v) { mut v =>
         for n in 0..5u64 { pill(mut v, if n == 0 { "Any number" } else { "$n" }, m.most == n, .MemberMost(n)) }
     } }
+
+    if s.project < s.projects.len() && s.projects[s.project].id > 0 {
+        let p = s.projects[s.project]
+        let pin = s.view.member_machine
+        let agent = AGENTS[s.view.agent]
+        v.text("machine", "Machine · ${project_name(p)} only", strong(mut v))
+        para(mut v, "selected", machine_label(s, p.id, pin, agent), muted(mut v))
+        pill(mut v, "Project default", pin.is_empty(), .MemberMachine(""))
+        for node in s.nodes {
+            if role_eligible(s, node, p.id) {
+                v.row("choice-$node", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    pill(mut v, worker_name(s, node), pin == node, .MemberMachine(node.clone()))
+                    let status = machine_label(s, p.id, node, agent)
+                    if status != worker_name(s, node) { para(mut v, "status", status, muted(mut v)) }
+                }
+            }
+        }
+    }
 }
 
 /// One line of the form: its name on the left, its control, and what that means below.

@@ -11,7 +11,7 @@ namespace threadlane
 // v25 adds the typed routine/workflow management proposal and its exact decision semantics.
 // v26 adds owner-only decisions and exact worktree handoff.
 // v27 adds the clicks that pair an iPhone.
-const FAR_VERSION: u64 = 27
+const FAR_VERSION: u64 = 28
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -576,6 +576,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "27 1467666978768177334"
+        assert "$FAR_VERSION ${hash_of(all)}" == "28 1733878676128832949"
     }
 }
