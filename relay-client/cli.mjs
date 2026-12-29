@@ -36,8 +36,28 @@ function readConfig(file, needsPeer = true) {
 }
 async function api(c, method, suffix, body, auth = c.token) {
   const res = await fetch(`${c.url}/v1/spaces/${c.space}${suffix}`, { method, headers: { Authorization: `Bearer ${auth}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, redirect: 'error', signal: AbortSignal.timeout(10000) })
-  if (!res.ok) throw Error(`Relay request rejected (${res.status})`)
+  if (!res.ok) { await res.body?.cancel(); const error = Error(`Relay request rejected (${res.status})`); error.status = res.status; throw error }
   await res.body?.cancel()
+}
+// Keep credentials on an uncertain network failure: the request may have succeeded.
+// A definite client rejection never wedges a later valid enrollment under the same name.
+async function provision(file, value, action) {
+  save(file, value)
+  try { await action() } catch (error) {
+    if (error.status >= 400 && error.status < 500) unlinkSync(join(dir, file))
+    throw error
+  }
+}
+function station(node, create = false) {
+  const path = join(home, '.threadlane-worker.json')
+  try { privateFile(path); const old = JSON.parse(readFileSync(path, 'utf8')); if (old.node !== node || old.workspace !== '' || !Array.isArray(old.projects)) throw Error('Existing station is not this managed worker; not overwritten') }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    if (create) {
+      try { writeFileSync(path, JSON.stringify({ node, workspace: '', projects: [] }) + '\n', { mode: 0o600, flag: 'wx' }) }
+      catch (e) { if (e.code !== 'EEXIST') throw e; station(node) }
+    }
+  }
 }
 function machineConfig(node) { return readConfig(`hub-${name(node)}.json`) }
 function workerConfig(node) { return readConfig(`peer-${name(node)}.json`) }
@@ -54,14 +74,12 @@ async function main() {
     const c = { url: endpoint(node), space: id(), token: token() }
     const bootstrap = process.env.RELAY_BOOTSTRAP_TOKEN || readFileSync(0, 'utf8').trim()
     if (!isToken(bootstrap)) throw Error('Provide the 64-character hex relay bootstrap token via stdin')
-    save('owner.json', c)
-    await api(c, 'POST', '', { ownerHash: hash(c.token) }, bootstrap)
+    await provision('owner.json', c, () => api(c, 'POST', '', { ownerHash: hash(c.token) }, bootstrap))
     console.log('Relay space created.')
   } else if (verb === 'invite') {
     const c = { ...readConfig('owner.json', false), peer: id(), key: token() }
     const invite = token()
-    save(`hub-${name(node)}.json`, c)
-    await api(c, 'POST', `/peers/${c.peer}`, { inviteHash: hash(invite) })
+    await provision(`hub-${name(node)}.json`, c, () => api(c, 'POST', `/peers/${c.peer}`, { inviteHash: hash(invite) }))
     console.log('tl1.' + Buffer.from(JSON.stringify({ url: c.url, space: c.space, peer: c.peer, key: c.key, invite, node })).toString('base64url'))
   } else if (verb === 'claim') {
     const raw = readFileSync(0, 'utf8').trim()
@@ -69,11 +87,10 @@ async function main() {
     let v; try { v = JSON.parse(Buffer.from(raw.slice(4), 'base64url')) } catch { throw Error('Invalid invitation') }
     const c = { url: endpoint(v.url), space: v.space, peer: v.peer, key: v.key, token: token() }
     if (!isId(c.space) || !isId(c.peer) || !isToken(c.key) || !isToken(v.invite)) throw Error('Invalid invitation')
-    save(`peer-${name(v.node)}.json`, c)
-    await api(c, 'POST', `/peers/${c.peer}/claim`, { deviceHash: hash(c.token) }, v.invite)
-    const station = join(home, '.threadlane-worker.json')
-    try { writeFileSync(station, JSON.stringify({ node: v.node, workspace: '', projects: [] }) + '\n', { mode: 0o600, flag: 'wx' }) }
-    catch (e) { if (e.code !== 'EEXIST') throw e; privateFile(station); const old = JSON.parse(readFileSync(station, 'utf8')); if (old.node !== v.node || old.workspace !== '' || !Array.isArray(old.projects)) throw Error('Existing station is not this managed worker; not overwritten') }
+    const worker = name(v.node)
+    station(worker)
+    await provision(`peer-${worker}.json`, c, () => api(c, 'POST', `/peers/${c.peer}/claim`, { deviceHash: hash(c.token) }, v.invite))
+    station(worker, true)
     console.log(`Paired ${v.node}.`)
   } else if (verb === 'revoke') {
     const c = machineConfig(node)
@@ -117,13 +134,13 @@ async function main() {
       tmp = undefined
       console.log('Mapped locally. Only this named checkout will be accepted.')
     } finally {
-      if (tmp) unlinkSync(tmp)
-      rmdirSync(lock)
+      try { if (tmp) unlinkSync(tmp) } catch (error) { if (error.code !== 'ENOENT') throw error } finally { rmdirSync(lock) }
     }
   } else if (verb === 'hub') {
     await connect(machineConfig(node), 'hub', () => ({ source: process.stdin, sink: process.stdout }))
   } else if (verb === 'worker') {
     const c = workerConfig(node)
+    station(node, true)
     let stopping = false
     process.once('SIGTERM', () => { stopping = true; process.exit(0) })
     process.once('SIGINT', () => { stopping = true; process.exit(0) })

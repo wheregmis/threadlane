@@ -32,8 +32,10 @@ hr() { env -i HOME="$hub" PATH="$userpath" SHELL=/bin/bash THREADLANE_RELAY_HOME
 wr() { env -i HOME="$worker" PATH="$worker/tools:$userpath" SHELL=/bin/bash THREADLANE_RELAY_HOME="$worker" THREADLANE_WORKER_PROGRAM="$program" "$client" "$@"; }
 tl() { (cd "$project" && env -i HOME="$hub" PATH="$userpath" SHELL=/bin/bash THREADLANE_RELAY_HOME="$hub" THREADLANE_BLOOD_HOME="$hub/board" THREADLANE_CLOUD_CLIENT="$client" "$program" "$@"); }
 say() { if ! grep -qF -- "$1" <<<"$out"; then echo "Expected '$1' in: $out" >&2; exit 1; fi; echo "ok: $1"; }
+out=$(printf '%064d\n' 0 | hr init "http://127.0.0.1:$port" 2>&1 || true); say 'Relay request rejected (401)'
 cut -d= -f2 "$root/dev.env" | hr init "http://127.0.0.1:$port"
 hr invite box > "$root/invite"
+out=$(node -e 'const fs=require("fs");const raw=fs.readFileSync(process.argv[1],"utf8").trim();const v=JSON.parse(Buffer.from(raw.slice(4),"base64url"));v.invite="0".repeat(64);process.stdout.write("tl1."+Buffer.from(JSON.stringify(v)).toString("base64url"))' "$root/invite" | wr claim 2>&1 || true); say 'Relay request rejected (401)'
 wr claim < "$root/invite"
 rm "$root/invite"
 # Never access the real project's Git history or a signed-in agent.
