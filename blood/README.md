@@ -266,7 +266,7 @@ xcrun simctl launch booted dev.threadlane.phone
 ```
 
 Turn on **Settings → General → Let a phone connect to this space** in the window on the Mac, and
-type the code shown there into the phone, or connect through a relay as below. The phone then has Home, Inbox, Chat and Tasks of that
+type the code shown there into the phone, or scan a code as below. The phone then has Home, Inbox, Chat and Tasks of that
 space. What you press is done on the Mac, which has to have its window open and the same version
 of Threadlane. Without a connection you can still read the last copy.
 
@@ -275,7 +275,8 @@ Whoever has the code can start agents, so keep it private. Turning the switch of
 makes a new one. One phone connects at a time.
 
 A real iPhone connects through [your own relay](../relay-client/README.md#pair-an-iphone), which passes on
-encrypted data that it cannot read. To build the app for an iPhone, give the script your team and a
+encrypted data that it cannot read. Sign in to it in the same place, press **Connect an iPhone** and scan the code
+with the iPhone. To build the app for an iPhone, give the script your team and a
 provisioning profile that lists the phone: `TEAM=… PROFILE=… scripts/build-ios.sh`. The connection
 closes when the app goes to the background and comes back when you open it.
 
@@ -1118,6 +1119,20 @@ This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03
 [task-wide gate override](https://github.com/huacnlee/noop/blob/03047dc/backend/src/gates.ts).
 Threadlane keeps typed GitHub and app approval forms and the worker's hard
 isolation rules.
+
+### Worker capacity
+
+Machines shows the configured maximum and the effective capacity, plus the last resource reading. Local hubs and managed SSH/relay workers periodically sample CPU use, logical CPUs, available memory and free disk. A worker with missing or stale telemetry admits only one agent (or stays stopped after a known hard pressure stop). Free space below 2 GB or available memory below 750 MB stops new agent starts; other pressure reduces admission. Capacity increases only after two healthy samples when recovering from pressure. Existing agents are never killed to reduce capacity. Local spaces share the physical agent-slot locks, including when the effective limit shrinks. The displayed limits govern Threadlane agent admission, not all other programs or compiler jobs on a host.
+
+Worker routing adds detected platform (macOS/Linux, architecture, iOS SDK when present) and native tool capabilities to worker health. In Machines, set owner tags and Low/Normal/High priority; tags must be referenced with `tag:` and never replace detected platform/tool facts. Customize a task's run to set comma-separated hard requirements, an optional preferred worker and Light/Heavy classification. Hard requirements, project mappings, role/project pins, approved worktree locality and session affinity remain mandatory; a busy or stale preferred worker never overrides an eligible worker. A Lead may propose `required`, `prefer` and `heavy` in a task step, but routing changes go to the owner decision card rather than autonomous dispatch. Requirements persist by task ID. All ordinary approval and sandbox rules still apply.
+
+### Build parallelism
+
+Interactive machines reserve half their logical CPUs for foreground work; unattended machines reserve one core. Build defaults divide remaining CPU and estimated available RAM among the owner's configured maximum agent slots, with conservative one-job fallback for unavailable/high-pressure readings. Light runs cap fan-out at two jobs; heavy runs can use a larger share. Cargo, Rust tests, Make, CMake/CTest, Go and uv receive the corresponding environment defaults inside the existing agent sandbox. Owners can select Agent defaults instead; explicit tool flags (e.g. `cargo build -j2` or `make -j2`) can override these defaults. This is coordinated fan-out, not a hard process/CPU quota; actual speed depends on the build. Use `scripts/benchmark-worker-budgets.sh` for an isolated competing-build comparison.
+
+### Benchmark measurement windows
+
+Prepare and build using regular task slots. On an owned worker, run `threadlane benchmark 60 -- ./target/release/my-benchmark` to reserve a short measurement window. It stops new Threadlane agent admission across this account's local spaces and worker transports, lets active agents finish (up to five minutes), then runs the literal command with a maximum measurement duration of 120 seconds. The measured elapsed time excludes the drain wait. Machines reports the drain and measurement states, and ordinary admission resumes on completion, timeout or release of the OS lock; stale state text never blocks work. No processes are suspended or signalled by a guessed PID. This is isolation from other Threadlane agent launches, not OS-wide isolation from unrelated apps, external builds or owner-approved GitHub operations. The owner executes the benchmark directly on the worker: Lead, guest and linked-board arbitrary command dispatch are deliberately unsupported.
 
 ### Stalled-task decisions
 

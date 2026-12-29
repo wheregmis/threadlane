@@ -42,7 +42,7 @@ if "${client[@]/UserKnownHostsFile=*/UserKnownHostsFile=/dev/null}" </dev/null; 
 fi
 version=$(awk '/^const RELAY_VERSION:/ {print $NF}' relay.blood)
 printf '{"version":%s,"node":"fixture"}\n' "$version" | "${client[@]}" |
-  python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["node"]=="fixture" and r["version"]==int(sys.argv[1]) and not r["id"]' "$version"
+  python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["node"]=="fixture" and r["version"]==int(sys.argv[1]) and not r["id"]; cap=r["resources"]; assert 0<=cap["cpu"]<=100 and cap["cores"]>0 and cap["memory"]>0 and cap["disk"]>0' "$version"
 for bad in '{"version":0,"node":"fixture"}' "{\"version\":$version,\"node\":\"other\"}"; do
   status=0
   printf '%s\n' "$bad" | "${client[@]}" || status=$?

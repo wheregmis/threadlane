@@ -403,7 +403,7 @@ priv fn run_choices(s: State, k: u64, mut v: ui.View<Msg>) {
     let quiet = muted(mut v)
     para(mut v, "next-agent", if detail.is_empty() { "New run with $who" } else { "New run with $who · $detail" }, quiet)
     button_sized(mut v, "customize", "", if s.view.customizing { "Hide run options" } else { "Customize this run" }, .Secondary, .Fill, .CustomizeRun)
-    if s.view.customizing { pickers(s, mut v) }
+    if s.view.customizing { pickers(s, mut v); task_routing_options(s, p.tasks[k].id, mut v) }
     if p.tasks[k].kind != CHAT && !lead { order(s, k, mut v) }
     if narrow(mut v) { run_policy(s, lead, mut v) }
 }

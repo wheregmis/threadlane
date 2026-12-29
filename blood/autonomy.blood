@@ -69,7 +69,7 @@ fn delegate_goal(mut db: bsqlite.Database, s: State, r: Run, reply: Reply, a: An
         let by = step_run(t, r, s.team)
         by.node = r.node.clone()
         by.task = r.task
-        if !t.project.is_empty() || !can_delegate(s, p, by) { return false }
+        if has_routing(t) || !t.project.is_empty() || !can_delegate(s, p, by) { return false }
     }
     db.transaction_immediate { mut tx =>
         let rows = read_sql(mut tx, "SELECT id FROM runs WHERE task = ? AND id <= ? ORDER BY id LIMIT 2", [num(goal), num(r.id)])?
