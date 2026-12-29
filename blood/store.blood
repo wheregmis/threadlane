@@ -466,9 +466,21 @@ fn place(mut s: State, n: u64, j: u64, move run: Run) {
     if j == s.projects[n].runs.len() { s.projects[n].runs.push(move run) } else { s.projects[n].runs[j] = move run }
 }
 
-fn save_drafts(mut db: bsqlite.Database, p: Project) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = run_sql(mut db, "UPDATE projects SET draft = ?, task_draft = ? WHERE id = ? AND (draft <> ? OR task_draft <> ?)",
-        [txt(p.draft), txt(p.task_draft), num(p.id), txt(p.draft), txt(p.task_draft)])?
+struct DraftText { id: u64, chat: str, task: str }
+
+fn draft_text(p: Project) -> DraftText {
+    DraftText { id: p.id, chat: p.draft.clone(), task: p.task_draft.clone() }
+}
+
+// Each window keeps its own copy. Only write fields this event changed.
+fn save_drafts(mut db: bsqlite.Database, before: DraftText, p: Project) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if before.id != p.id { return }
+    if before.chat != p.draft {
+        let _ = run_sql(mut db, "UPDATE projects SET draft = ? WHERE id = ?", [txt(p.draft), num(p.id)])?
+    }
+    if before.task != p.task_draft {
+        let _ = run_sql(mut db, "UPDATE projects SET task_draft = ? WHERE id = ?", [txt(p.task_draft), num(p.id)])?
+    }
 }
 
 test "a message is taken back until an agent reads it" {

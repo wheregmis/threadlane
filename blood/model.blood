@@ -5,7 +5,7 @@ namespace threadlane
 // What a press or a key asks for. Work that is shared is named by its number in the database, because another computer or
 // a later moment can count it differently: a task in After, ReviewWork, SendReview and PutAway, and a run in Resume,
 // TakeBack, Publish, Stop, Assign, Answer, Refuse, Save, Never, StartOnly, Always and Reply. The rest only moves around this window.
-@derive(std.Json) enum Msg { SettingsTab(u64, bool), ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), StopAll(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
+@derive(std.Json) enum Msg { CustomizeRun, SettingsTab(u64, bool), ChatChange(u8, u64, u64, str, u64), ChatBreak, ChatLine(bool), ChatPaste, CloseFlag(u64, bool), AskMerge(str, str), Merge, SavedText(str), FollowLink, Unfollow(u64, str), ReviewLink(str), ReviewWork(u64), SendReview(u64), Switch(str), Asked, SpaceHost(str), LinkSpace, ExportSpace(str), ImportSpace, AskSpace(str), DropSpace(str), LinkFolder(str), Unlink(str), UpdateMachine(str), SureDelete(bool), Scan, RunTeam, Auto, Target(u64), Resume(u64), TakeBack(u64), AddPics, PastePic, DropPic(u64), Publish(u64), Follow(str), Answer(u64, str, bool), Why(str), WhyText(str), Refuse(u64, str), Save(u64), Never(u64), StartOnly(u64, Vec<u64>), Include(u64), Hold(bool), HoldAll(bool), Refresh, ReadAll, Run, Tick, Agent(u64), Task(u64), Go(Page), Pick(u64), Edit(str), Submit, NewTask, AddFolder, Folder(str), AddRepos(Vec<str>), DropRepo(u64), MainRepo(u64), MakeProject, Layout(u64), After(u64), Plan, Stop(u64), StopAll(u64), RoutineText(str), RoutineWhen(Timing), AddRoutine, NewRoutine(u64), EditRoutine(u64), Wake(u64), Pause(u64), Drop(u64), Role(str), MemberName(str), MemberAbout(str), MemberBackup(str), MemberMode(u64), MemberMost(u64), Manage, OldProjects, ProjectText(str), SaveProject, PutProject(u64), UpdateCli(u64), SignIn(u64), CliPath(str), CliFolder(str), SaveCli, Option(str, str), AddMember, EditMember(str), DropMember(str), Starters, Reply(u64, str), Open(u64, u64), Mode(u64), Always(u64, str), Forget(u64), Login, Upgrade, NoteText(str), Space(str), SpaceName(str), NewSpace, Dream(bool), Skills(bool), SkillFrom(str), SkillName(str), SkillAbout(str), LookUp(str), DropOffer, TakeSkills, OpenSkill(str), ShareSkill(str, bool), WriteSkill(str, str, str), DropSkill(str), MemberSkill(str), AddNote, NoteAll(bool), NoteName(str), OpenNote(u64), EditPage(u64), RevertPage(u64, u64), WritePage, SaveDraft, DropDraft, KeepNote(u64, bool), FixPull(u64), SkipNews(str), SyncModels, Menu(u8, u64), MenuText(str), MenuStep(i64, f32), MenuPick(str), MenuScroll(f32), MenuShut, Link(str), Review(u64, u64), CloseReview, Mark(u64, bool), Unmark, Palette, AskStep(i64), AskOpen(str), Rewrite, RewriteLine(u64, str), SaveTask, PutAway(u64, u64), Assign(u64), Sweep, Look(u64), QuietText(str), SaveQuiet, Gather(u64), Period(u64), MentionStep(i64), MentionPick(str, u64), MentionShut, BaseText(str), SaveBase, Latest, ReadBack }
 @derive(std.Json) struct Task {
     id: u64 = 0
     text: str = ""
@@ -84,6 +84,12 @@ namespace threadlane
     follow: str = ""
     agent: u64 = 0
     selected: str = ""
+    model_requests: Vec<str> = ["", "", "", ""]
+    sync_status: Vec<str> = ["", "", "", ""]
+    // Keep task choices out of the next project or goal.
+    customizing: bool = false
+    @std.Json(omit_empty) prior_agent: str = ""
+    @std.Json(omit_empty) prior_models: Vec<str> = []
     // The model picked for each agent.
     picks: Vec<str> = ["", "", "", ""]
     menu: Menu = Menu {}
@@ -205,6 +211,7 @@ struct State {
     home: str = ""
     routines: Vec<Routine> = []
     // Each CLI's models.
+    sync_until: Vec<u64> = [0, 0, 0, 0]
     catalog: Vec<Vec<Model>> = []
     settings: Settings = Settings {}
     // This space, every one on this computer, and the name being typed for a new one.
@@ -250,6 +257,13 @@ struct State {
 
 fn navigate(mut s: State, page: Page) {
     if s.view.page == .Chat && page != .Chat { leave_chat(mut s) }
+    if !s.view.prior_agent.is_empty() {
+        pick_agent(mut s, s.view.prior_agent.clone())
+        s.view.picks = s.view.prior_models.clone()
+        s.view.prior_agent = ""
+        s.view.prior_models = []
+    }
+    s.view.customizing = false
     s.view.page = page
     s.view.adding = false
     s.view.creating = false
@@ -292,7 +306,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let i = s.project
     // VoiceOver presses a button without a click, so any other action closes the list too.
     match msg {
-        .Tick | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette => {}
+        .SyncModels | .Tick | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _) | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Palette => {}
         _ => s.view.menu = Menu {}
     }
     match msg {
@@ -444,7 +458,16 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .AskOpen(id) => { if s.view.page != .Inbox { navigate(mut s, .Inbox) }; s.view.ask = move id; s.view.ask_ready = false }
         .AskStep(by) => step_ask(mut s, by)
+        .SyncModels => {}
         .Menu(kind, from) => open_menu(mut s, kind, from, mut cmds)
+        .CustomizeRun => {
+            if s.view.prior_agent.is_empty() {
+                s.view.prior_agent = chosen(s)
+                s.view.prior_models = s.view.picks.clone()
+            }
+            s.view.customizing = !s.view.customizing
+            s.view.menu = Menu {}
+        }
         .MenuShut => shut_menu(mut s, mut cmds)
         .MenuPick(value) => pick_row(mut s, value, mut cmds)
         .MenuStep(by, high) => step_menu(mut s, by, high)
@@ -502,12 +525,9 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewTask => {
             // Nothing runs in an archived project.
             if s.projects[i].gone_as > 0 { return }
-            s.view.adding = false
-            s.view.selected = ""
-            s.task = .None
-            s.view.notice = ""
-            s.view.follow = ""
-            s.view.creating = !s.view.creating
+            let opening = !s.view.creating
+            navigate(mut s, .Tasks)
+            s.view.creating = opening
             if s.view.creating { cmds.focus(ui.key("window").child("middle").child("project").child("composer").child("task-entry").child("text")) }
         }
         .Edit(value) => {
