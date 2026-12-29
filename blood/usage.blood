@@ -309,7 +309,8 @@ fn roster_status(label: str, agent: str) -> str {
     if label == "No agent CLIs found" { return "Missing CLI" }
     let entries = label.split(", ")
     for entry in entries {
-        if !AGENTS.contains(entry) { return "Roster unknown" }
+        let known = false; for name in AGENTS { if name == entry { known = true } }
+        if !known { return "Roster unknown" }
     }
     if entries.contains(agent) { "Detected · Sign-in unknown" } else { "Not advertised" }
 }
@@ -392,6 +393,21 @@ test "a run adds up its turns, and a follow-up counts only its own" {
             let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", node: "Local", session: if more { "t" } else { "" }, prompt: "x" })?
             let _ = sync(mut db, mut s)?
             let r = s.projects[0].runs[s.projects[0].runs.len() - 1].clone()
+            if !more {
+                let worker = r.clone()
+                worker.node = "Office-Linux"
+                let denied = Reply { status: "Failed (exit 1)", output: "", error: "Workspace credits exhausted", windows: [Window { name: "Week", percent: 40, resets: unix_now() + 3600 }] }
+                note_use(mut db, "/board", worker, denied)?
+                let _ = load_options(mut db, mut s)?
+                s.nodes = ["Local", "Office-Linux"]
+                let samples = stored_limits("/board", s.nodes)
+                assert samples[0].windows.is_empty()
+                let line = provider_status(s, worker.node, 0, samples, unix_now())
+                assert line.contains("Workspace credits exhausted") && line.contains("60%")
+                note_use(mut db, "/board", worker, Reply { status: "Done", output: "" })?
+                let _ = load_options(mut db, mut s)?
+                assert !provider_status(s, worker.node, 0, samples, unix_now()).contains("Workspace credits exhausted")
+            }
             let reply = Reply { status: "Done", output: "ok", session: "t", used: Used { input: raw } }
             note_use(mut db, "/board", r, reply)?
             finish(mut db, r, reply)?
