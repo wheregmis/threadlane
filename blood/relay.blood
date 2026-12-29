@@ -261,7 +261,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud
     while alive(owner) {
         let now = std.sys.Clock.now()
         if last == 0 || now - last > 5000000000 {
-            if cloud && !cloud_registered(node) { return }
+            if owner != 0 && link_ended(node, cloud) { return }
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
             last = now
@@ -340,9 +340,10 @@ fn connect(node: str, owner: u64, cloud: bool = false) -> u8 needs { std.sys.Env
     if !config.is_empty() && !config.starts_with("/") { return 2u8 }
     let pool = if cloud { "${links_dir()}/$node" } else { "$home/.threadlane-links/$node" }
     std.sys.Fs.make_dir_all(pool) ?? return 2u8
-    let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(8)) ?? return 2u8
+    // A link for the same name over the other transport lets go only after its last request, see rpc().
+    let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(if owner == 0 { 8 } else { 90 })) ?? return 2u8
     defer guard.release()
-    while alive(owner) && (!cloud || cloud_registered(node)) {
+    while alive(owner) && (owner == 0 || !link_ended(node, cloud)) {
         let cmd = if cloud { cloud_command("hub", node) } else { ssh_command(node, config, ["--relay-stdio", node.clone()]) }
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
@@ -370,7 +371,18 @@ fn connect(node: str, owner: u64, cloud: bool = false) -> u8 needs { std.sys.Env
     0u8
 }
 
-// The native hub owns connection lifetime; forgetting a relay machine closes the pipe without canceling running agents.
+/// Whether the machine was removed, or now uses the other transport. The link then closes, and running agents go on.
+/// A board that cannot be read just now ends nothing, because the hub starts each link only once.
+fn link_ended(node: str, cloud: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(base_dir()) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = read_sql(mut db, "SELECT EXISTS (SELECT 1 FROM options WHERE name = ? AND value = '1') FROM machines WHERE node = ? AND pool = ''", [txt("cloud:$node"), txt(node)]) ?? return false
+    rows.len() == 0 || (num_at(rows, 0, 0) == 1) != cloud
+}
+
+/// How the hub starts the link to a machine.
+fn link_kind(s: State, node: str) -> str { if cloud_machine(s, node) { "--cloud-link" } else { "--ssh-link" } }
+
 fn cloud_registered(node: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let db = open_store(base_dir()) ?? return false
     defer bsqlite.Database.close(move db)

@@ -55,6 +55,12 @@ start_worker() {
   env -i HOME="$worker" PATH="$worker/tools:$userpath" SHELL=/bin/bash THREADLANE_RELAY_HOME="$worker" THREADLANE_WORKER_PROGRAM="$program" "$client" worker box >"$root/worker.log" 2>&1 & worker_pid=$!
 }
 start_worker
+# Moving a name from SSH to the relay must end its SSH link, or that link keeps the machine and the relay never takes over.
+printf 'Host box\n  HostName 127.0.0.1\n  Port 1\n' > "$root/ssh.config"
+env -i HOME="$hub" PATH="$userpath" SHELL=/bin/bash THREADLANE_RELAY_HOME="$hub" THREADLANE_BLOOD_HOME="$hub/board" THREADLANE_CLOUD_CLIENT="$client" THREADLANE_SSH_CONFIG="$root/ssh.config" THREADLANE_SSH=box "$program" hub start >/dev/null
+for _ in {1..40}; do pgrep -f -- '--ssh-link box' >/dev/null && break; sleep .5; done
+pgrep -f -- '--ssh-link box' >/dev/null || { echo "The SSH link did not start" >&2; exit 1; }
+out=$(tl machines forget box); say 'Removed box'
 out=$(tl machines relay box); say 'Relay machine box registered'
 for _ in {1..40}; do out=$(tl machines); [[ $out == *'box  Codex'* ]] && break; sleep .5; done
 say 'box  Codex'
