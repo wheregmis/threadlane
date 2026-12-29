@@ -3,7 +3,7 @@ namespace threadlane
 // The way in for Threadlane on a phone, see phone.blood. It is off until the person turns it on for a space. A process
 // that ends with the window then answers the same calls as for another computer, see far.blood.
 // Only programs on this computer can connect, and nothing is encrypted. That is enough for the iOS Simulator. For an
-// iPhone, `threadlane-relay phone` connects here, says the code, and passes on what a paired phone sends encrypted.
+// iPhone, the helper in phonelink.blood connects here, says the code, and passes on what a paired phone sends encrypted.
 
 // After the ports of the proxies. Agents that could use this computer's own network cannot reach these, see port_rules().
 const PHONE_PORT: u64 = PROXY_PORT + PROXY_PORTS
@@ -143,6 +143,10 @@ fn phone_host(name: str, owner: u64) -> u8 needs { Setenv, std.sys.Fs, std.sys.E
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(code_port(door.code).to_u16()), std.sys.ListenOptions {}) ?? return 1u8
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true) ?? return 1u8
+    // Paired iPhones get here through the relay. This ends with the pipe to it, so it never outlives this process.
+    // shortcut: only for the main space. An invitation has to name its space before the others can have iPhones.
+    let relay: Option<std.sys.IoChild> = if name == MAIN { phone_helper(["serve", home.clone()]) } else { .None }
+    defer end_phone_link(move relay)
     let last = ""
     while stays_open(home, door, owner) {
         let fd = std.sys.Net.accept(listener) ?? { std.sys.Clock.sleep(std.time.millis(100)); continue }
@@ -162,10 +166,11 @@ priv fn stays_open(home: str, door: PhoneDoor, owner: u64) -> bool needs { std.s
 fn phone_settings(s: State, mut v: ui.View<Msg>) {
     if linked(s) is .Some(_) { return }
     group(mut v, "phone", "iPhone", "") { mut v =>
-        switch_row(mut v, "allow", "Let a phone connect to this space", if s.door.on { "It works while this window is open. Turn this off and on again for a new code." } else { "Threadlane for iPhone then shows this space and works in it. An iPhone also needs your relay, and the iOS Simulator only the code." }, s.door.on, .Phone(!s.door.on))
+        if s.relay.helper { relay_rows(s, mut v) }
+        switch_row(mut v, "allow", "Let a phone connect to this space", if s.door.on { "It works while this window is open." } else { "Threadlane for iPhone then shows this space and works in it." }, s.door.on, .Phone(!s.door.on))
         if !s.door.on { return }
         rule(mut v, "line")
-        option(mut v, "code", "Code", "Type it in Threadlane on the phone. Whoever has it can start agents here, so keep it private.") { mut v =>
+        option(mut v, "code", "Code", "Only for the iOS Simulator on this Mac. Whoever has it can start agents here, so keep it private. Turn the switch off and on again for a new one.") { mut v =>
             v.text("code", spaced_code(s.door.code), face(mut v, 15.0, ui.FACE_MONO, INK))
         }
     }
