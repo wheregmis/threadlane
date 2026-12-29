@@ -105,6 +105,9 @@ fn observed_quiet(w: SleepWatch, node: str, has_job: bool) -> u64 {
     (w.last - start) / 1000000000
 }
 
+// Agent-created GitHub actions carry a plan even when their original run was owner-started.
+fn owner_started(r: Run) -> bool { !r.auto && r.tries == 0 && (!r.publish || r.plan.is_empty()) }
+
 priv fn fresh_owner(owner: bool, born: i64, run: u64, woke: i64, floor: Option<u64>, backwards: bool) -> bool {
     if !owner { return false }
     if floor is .Some(boundary) && run > 0 { return run > boundary }
@@ -260,4 +263,18 @@ test "hub records the observed insertion boundary after a suspend" {
         assert awake_to_start(s.sleep, "Local", true, unix_now() - 100, 11)
         assert !awake_to_start(s.sleep, "Local", false, unix_now() + 100, 11)
     }
+}
+
+test "only actual owner requests qualify for wake admission, not agent-created GitHub actions" {
+    let run = Run { task: 0, agent: "Codex", status: QUEUED, publish: true }
+    assert owner_started(run)
+    run.plan = "{}"
+    assert !owner_started(run)
+    run.publish = false
+    run.plan = ""
+    run.auto = true
+    assert !owner_started(run)
+    run.auto = false
+    run.tries = 1
+    assert !owner_started(run)
 }
