@@ -274,7 +274,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     } else { "" }
     let cmd = turn(t, settings, place, open, also)
     if !t.budget_off {
-        let budget = build_budget(read_resources(place), t.build_slots, t.unattended, t.heavy)
+        let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
         cmd = budget_command(cmd, budget)
     }
     if t.agent == CLAUDE || t.agent == OPENCODE {
