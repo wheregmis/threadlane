@@ -255,12 +255,13 @@ fn alive(owner: u64) -> bool needs { std.sys.Process } {
     true
 }
 
-fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let last = 0u64
     let sent: Vec<str> = []
     while alive(owner) {
         let now = std.sys.Clock.now()
         if last == 0 || now - last > 5000000000 {
+            if cloud && !cloud_registered(node) { return }
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
             last = now
@@ -274,7 +275,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
             let .Some(msg) = request_for(dir, node, entry.name) else { continue }
             if sent.contains(entry.name) { msg.ticket = "" }
             if std.json.encode(msg).len() >= FRAME_LIMIT {
-                let err = Reply { status: "Dispatch failed", output: "Task exceeds the SSH relay frame limit." }
+                let err = Reply { status: "Dispatch failed", output: "Task exceeds the worker relay frame limit." }
                 if !save_projects("$dir/result", std.json.encode(err)) { return }
                 continue
             }
@@ -331,18 +332,18 @@ fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
     move cmd
 }
 
-fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn connect(node: str, owner: u64, cloud: bool = false) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if !ssh_label(node) { return 2u8 }
     let home = std.os.env("THREADLANE_RELAY_HOME") ?? (std.os.env("HOME") ?? return 2u8)
     if !home.starts_with("/") { return 2u8 }
     let config = std.os.env("THREADLANE_SSH_CONFIG") ?? ""
     if !config.is_empty() && !config.starts_with("/") { return 2u8 }
-    let pool = "$home/.threadlane-links/$node"
+    let pool = if cloud { "${links_dir()}/$node" } else { "$home/.threadlane-links/$node" }
     std.sys.Fs.make_dir_all(pool) ?? return 2u8
     let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(8)) ?? return 2u8
     defer guard.release()
-    while alive(owner) {
-        let cmd = ssh_command(node, config, ["--relay-stdio", node.clone()])
+    while alive(owner) && (!cloud || cloud_registered(node)) {
+        let cmd = if cloud { cloud_command("hub", node) } else { ssh_command(node, config, ["--relay-stdio", node.clone()]) }
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
             own_group: true, reset_sigpipe: true
@@ -354,19 +355,35 @@ fn connect(node: str, owner: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
                 return 2u8
             }
         }
-        sync_link(mut child, pool, node, owner)
-        let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => trouble_words(n.to_i64()), _ => "" }
+        sync_link(mut child, pool, node, owner, cloud)
+        let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => if cloud { if n == 0 { "" } else { "Relay pairing unavailable. Check the relay client and worker." } } else { trouble_words(n.to_i64()) }, _ => "" }
         child.abort()
         if (std.sys.Fs.read_text("$pool/trouble") ?? "") != why { let _ = save_projects("$pool/trouble", why) }
         if std.sys.Fs.exists(stamp_path(pool, node)) ?? false {
             std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8
         }
         if owner == 0 {
-            std.sys.Stdio.write_out("SSH link closed. Check host, worker configuration and version. Retrying…\n") ?? return 2u8
+            std.sys.Stdio.write_out("${if cloud { "Relay" } else { "SSH" }} link closed. Check host, worker configuration and version. Retrying…\n") ?? return 2u8
         }
         std.sys.Clock.sleep(std.time.seconds(2))
     }
     0u8
+}
+
+// The native hub owns connection lifetime; forgetting a relay machine closes the pipe without canceling running agents.
+fn cloud_registered(node: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(base_dir()) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = read_sql(mut db, "SELECT node FROM machines WHERE node = ? AND EXISTS (SELECT 1 FROM options WHERE name = ? AND value = '1')", [txt(node), txt("cloud:$node")]) ?? return false
+    rows.len() == 1
+}
+
+fn cloud_machine(s: State, name: str) -> bool { option_of(s, "cloud:$name") == "1" }
+
+fn cloud_command(verb: str, node: str) -> std.sys.Command needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    let helper = std.os.env("THREADLANE_CLOUD_CLIENT") ?? "$home/.local/bin/threadlane-relay"
+    std.sys.argv_command([if helper.starts_with("/") { helper.clone() } else { "$home/.local/bin/threadlane-relay" }, verb.clone(), node.clone()])
 }
 
 fn route(s: State, name: str) -> str {
@@ -382,7 +399,8 @@ fn links_dir() -> str needs { std.sys.Env } {
 
 /// Install the newest release on a machine over SSH. It takes the release's own checks there, and does not need the
 /// two versions to understand each other. Returns how that went.
-fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if cloud_registered(node) { return "Update Threadlane on the relay worker locally." }
     let pool = "${links_dir()}/$node"
     if !ssh_label(node) || !pool.starts_with("/") { return "Only a machine over SSH can be updated from here." }
     std.sys.Fs.make_dir_all(pool) ?? return "Cannot write to $pool."

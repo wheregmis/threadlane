@@ -670,7 +670,7 @@ fn machines(s: State, mut v: ui.View<Msg>) {
                     let title = face(mut v, 14.0, ui.FACE_SEMIBOLD, INK)
                     let quiet = muted(mut v)
                     v.text("name", if i == 0 { "This computer" } else { name.clone() }, title)
-                    let way = if i == 0 { "Local" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
+                    let way = if i == 0 { "Local" } else if cloud_machine(s, name) { "Relay" } else if s.ssh.contains(name) { "SSH" } else { "Shared folder" }
                     para(mut v, "agents", "$way · $status", quiet)
                 }
                 if guest_of(s, name) > 0 { chip(mut v, "guest", "Guest") }

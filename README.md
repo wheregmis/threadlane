@@ -25,6 +25,8 @@ This installs **Threadlane** and the `threadlane` command. Update it later in **
 
 [The guide](blood/README.md) covers [what Linux needs](blood/README.md#install-update-and-notifications), [running tasks](blood/README.md#run-and-resume-a-task), [approvals](blood/README.md#decide-what-needs-your-approval) and [other machines over SSH](blood/README.md#run-over-ssh).
 
+For outbound remote workers without cross-network SSH access, see the [Cloudflare relay transport](relay-client/README.md) (CLI enrollment, self-hostable development milestone).
+
 ## Develop
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), then run these from this folder:

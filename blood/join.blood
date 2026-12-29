@@ -259,6 +259,23 @@ priv fn plain_folder(name: str) -> str {
     if out.is_empty() { "project" } else { out[0..std.num.min(out.len(), 40u64)].clone() }
 }
 
+@derive(std.Json) struct RelayPlace { label: str, git: bool, origin: str = "", alternate: str = "", roots: str = "", prefix: str = "" }
+
+fn relay_place(dir: str) -> RelayPlace needs { std.sys.Process } {
+    let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
+    let from = git(dir, ["remote", "get-url", "origin"])
+    let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
+    RelayPlace { label: project_place_label(dir), git: roots.status == DONE, origin: url, alternate, roots: if roots.status == DONE { roots.output.trim() } else { "" }, prefix: if roots.status == DONE { git(dir, ["rev-parse", "--show-prefix"]).output.trim() } else { "" } }
+}
+
+fn project_place_label(dir: str) -> str needs { std.sys.Process } {
+    let folder = std.path.file_name(dir) ?? ""
+    let from = git(dir, ["remote", "get-url", "origin"])
+    let (url, _) = far_url(if from.status == DONE { from.output.clone() } else { "" })
+    let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
+    "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${if roots.status == DONE { roots.output.clone() } else { "folder" }}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
+}
+
 /// What this project is called on a machine that Threadlane set up, or empty.
 fn place_on(s: State, node: str, project: u64) -> str { option_of(s, "place:$node:$project") }
 
@@ -395,6 +412,7 @@ fn join_machine(mut db: bsqlite.Database, home: str, move j: Joining, trust: str
 
 priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     if !ssh_label(j.host) { j.problem = "Use letters, digits, - and _ in the name."; return }
+    if read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("cloud:${j.host}")])?.len() > 0 { j.problem = "This name belongs to a relay machine. Use machines relay-map instead."; return }
     let dir = ""
     if j.project > 0 {
         let found = read_sql(mut db, "SELECT directory FROM projects WHERE id = ? AND gone = 0", [num(j.project)])?
@@ -419,11 +437,10 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
     let next = Station { node: j.host.clone(), workspace: had.workspace.clone(), projects: had.projects.clone() }
     let label = ""
     if j.project > 0 {
-        let folder = std.path.file_name(dir) ?? ""
         let from = git(dir, ["remote", "get-url", "origin"])
         let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
         let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
-        label = "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${if roots.status == DONE { roots.output.clone() } else { "folder" }}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
+        label = project_place_label(dir)
         let to = ""
         if j.folder.is_empty() { to = fetch_there(home, mut j, dir, label, seen, had) }
         else {

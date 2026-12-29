@@ -607,10 +607,11 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             asked = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--untils"]))
         }
+        linked = linked.filter(|node| s.ssh.contains(node))
         for node in s.ssh {
             if linked.contains(node) { continue }
             linked.push(node.clone())
-            let _ = detached(std.sys.argv_command([exe.clone(), "--ssh-link", node.clone(), "${std.sys.Process.pid()}"]))
+            let _ = detached(std.sys.argv_command([exe.clone(), if cloud_machine(s, node) { "--cloud-link" } else { "--ssh-link" }, node.clone(), "${std.sys.Process.pid()}"]))
         }
         if std.sys.Fs.exists("$home/stop") ?? false {
             std.sys.Fs.remove("$home/stop") ?? {}

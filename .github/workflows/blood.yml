@@ -2,10 +2,10 @@ name: Blood
 
 on:
   pull_request:
-    paths: ["blood/**", "scripts/**", "Makefile", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/**", "relay/**", "relay-client/**", "Makefile", ".github/workflows/blood.yml"]
   push:
     branches: [main]
-    paths: ["blood/**", "scripts/**", "Makefile", ".github/workflows/blood.yml"]
+    paths: ["blood/**", "scripts/**", "relay/**", "relay-client/**", "Makefile", ".github/workflows/blood.yml"]
 
   # Started by hand on main, it also publishes the version in blood/package.blood.
   workflow_dispatch:
@@ -136,6 +136,24 @@ jobs:
       - name: Add a machine over SSH
         if: runner.os == 'Linux'
         run: bash scripts/join-blood.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64'
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: |
+            relay/package-lock.json
+            relay-client/package-lock.json
+      - name: Verify Cloudflare relay and client
+        if: runner.os == 'Linux' && matrix.platform == 'linux-x86_64'
+        run: |
+          node --version
+          npm --prefix relay ci --ignore-scripts --no-audit --no-fund
+          npm --prefix relay-client ci --ignore-scripts --no-audit --no-fund
+          npm --prefix relay run check
+          npm --prefix relay test
+          npm --prefix relay-client test
+          bash scripts/cloud-relay-blood.sh
       - name: Bound reusable compiler cache
         id: prune
         if: success() && github.ref == 'refs/heads/main' && steps.blood-cache.outputs.cache-hit != 'true'
