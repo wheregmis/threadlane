@@ -21,7 +21,7 @@ For workflows use workflow-create with text (the goal) and template {\"version\"
 
 fn management_problem(plan: Plan, team: Vec<Member>) -> str {
     let m = plan.manage ?? return ""
-    if !plan.tasks.is_empty() || !plan.board.is_empty() || !plan.github.is_empty() || !plan.ask.is_empty() || !plan.wake.is_empty() || !plan.until.is_empty() || !plan.text.is_empty() || plan.resume || !plan.flag.is_empty() || !plan.remember.is_empty() || !plan.forget.is_empty() || !plan.pages.is_empty() || !plan.suggest.is_empty() || !plan.made.is_empty() || !plan.fixed.is_empty() || !plan.options.is_empty() || plan.pick > 0 || !plan.why.is_empty() {
+    if plan.owner || plan.interactive || !plan.tasks.is_empty() || !plan.board.is_empty() || !plan.github.is_empty() || !plan.ask.is_empty() || !plan.wake.is_empty() || !plan.until.is_empty() || !plan.text.is_empty() || plan.resume || !plan.flag.is_empty() || !plan.remember.is_empty() || !plan.forget.is_empty() || !plan.pages.is_empty() || !plan.suggest.is_empty() || !plan.made.is_empty() || !plan.fixed.is_empty() || !plan.options.is_empty() || plan.pick > 0 || !plan.why.is_empty() {
         return "Management requests must stand alone."
     }
     let create = m.act == "routine-create" || m.act == "workflow-create"

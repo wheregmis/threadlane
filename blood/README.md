@@ -760,7 +760,7 @@ Enrollment and **Update Threadlane there** use the hub's build, not merely the l
 
 For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
 
-Schema 32 and linked protocol 24 prevent older apps from treating stable worker IDs as SSH aliases. Update linked boards together. Worker ticket protocol remains 21. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+Schema 32 and linked protocol 24 prevent older apps from treating stable worker IDs as SSH aliases. Update linked boards together. The current worker ticket protocol is 22. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
 
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
@@ -1082,3 +1082,28 @@ v0.1.84, its last version, so that it stays there and shows no error.
 
 Each release needs a new version. Change it in both `package.blood` and `updates.blood`, and
 merge that first. The workflow fails if that version is already published.
+
+
+### Decisions when an agent is blocked
+
+All agents should finish the preparation they can do and then ask a specific
+question rather than claim completion or leave the person a terminal command.
+A reply with `{"ask":"…","owner":true,"options":["…","…"]}` becomes an
+owner-only Inbox card. An answer resumes the task in its existing permissions.
+Factual clarifications can still be answered by a project's lead. Answering a
+card does not grant new permissions to tools, scripts or external services.
+
+A delegated work agent on an owned worktree can add `"interactive":true` to ask
+to continue that exact worktree as an ordinary run with normal project
+approvals. Threadlane presents its own fixed choices and verifies the same
+machine/worktree before applying an explicit answer. It never reuses the
+delegated session, changes the project, or grants a blanket exemption from
+action gates. If the original worktree or one of its linked copies is missing,
+the worker fails without creating a replacement. This requires worker protocol
+22 and linked board protocol 26; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+
+This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
+(preparation first; pause and resume by decision) without copying its
+[task-wide gate override](https://github.com/huacnlee/noop/blob/03047dc/backend/src/gates.ts).
+Threadlane keeps typed GitHub and app approval forms and the worker's hard
+isolation rules.

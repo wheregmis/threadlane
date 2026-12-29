@@ -73,6 +73,7 @@ priv fn ask_alert(p: Project, r: Run, job: Live) -> Alert {
         rest = question.clone()
     }
     let whole = height(rest) <= 2
+    if owner_asks(r) { a.acts = ["Open to review"]; a.view = true; return move a }
     if job.request == ASK_REQUEST {
         // The buttons are its choices, so the text need not fit them again.
         let fits = choices.len() <= 3
@@ -335,4 +336,9 @@ test "a notification answers only the question it showed in full" {
     let b = ask_alert(s.projects[0], s.projects[0].runs[0], s.live[0])
     assert b.acts == ["CSV", "JSON"] && b.reply && !b.view && b.line == "Which format?"
     assert std.json.encode(respond(s, Press { id: b.id.clone(), act: "1" }) ?? Msg.Tick) == std.json.encode(Msg.Reply(7, "JSON")) && std.json.encode(respond(s, Press { id: b.id.clone(), act: "reply", text: "XML" }) ?? Msg.Tick) == std.json.encode(Msg.Reply(7, "XML"))
+
+    s.projects[0].runs[0].plan = std.json.encode(Plan { ask: "Which format?", owner: true, options: ["CSV", "JSON"] })
+    let c = ask_alert(s.projects[0], s.projects[0].runs[0], s.live[0])
+    assert c.view && !c.reply && c.acts == ["Open to review"]
+    assert respond(s, Press { id: c.id.clone(), act: "1" }) is .Some(.AskOpen(_))
 }

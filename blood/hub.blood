@@ -186,6 +186,12 @@ struct Choice { node: str = "", reason: str = "" }
 /// Pick the machine for a queued run, or say what it waits for.
 fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let r = s.projects[i].runs[j]
+    if r.prompt.starts_with(HANDOFF_SCOPE) {
+        let p = s.projects[i]
+        let home = home_of(s, p.id)
+        let pinned = role_home_of(s, p.id, r.role)
+        if r.tree.is_empty() || r.node.is_empty() || guest_of(s, r.node) > 0 || (!home.is_empty() && home != r.node) || (!pinned.is_empty() && pinned != r.node) || !has_project(s, r.node, p.id) { return Choice { reason: "The approved handoff's owned worker or checkout changed. Review the task before continuing." } }
+    }
     if !r.delegated.is_empty() && !can_delegate(s, s.projects[i], r) { return Choice { reason: "Delegation paused. Check approval limits and worker settings or reassign the task." } }
     if away(s.projects[i], r.task) > 0 { return Choice { reason: "The task is archived" } }
     if s.projects[i].gone_as > 0 { return Choice { reason: "This project is archived" } }
@@ -310,7 +316,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 if !chat && !board.is_empty() { board = "Other open tasks in this project, for context only:\n$board" }
                 prompt = "$prompt${if board.is_empty() { "" } else { "\n\n---\n$board" }}${if guest { manners(chat).replace("\n\n$NOTE_FORM", "") } else { manners(chat) }}"
             }
-            if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work." }
+            if r.delegated == "work" { prompt = "$prompt\n\n$ASK_FORM\n\n$SUGGEST_FORM\n\nStay in the worktree. Do not push, publish or schedule further work directly; ask for an approved action instead." }
+            if !r.publish && !night && !prompt.contains(ASK_FORM) { prompt = "$prompt\n\n$ASK_FORM" }
             // A lead that continues sees the board as it is now.
             if !r.session.is_empty() && !r.publish && (p.tasks[r.task].kind == CHAT || p.tasks[r.task].kind == GOAL) {
                 let board = if p.tasks[r.task].kind == CHAT { chat_context(s, i, r) } else { lead_context(s, i, r.task) }
@@ -329,7 +336,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 also = []
                 if !r.publish { prompt = "$prompt\n\n---\nThis project covers other repositories too, but this machine has only this one. If the work needs another, say so instead of guessing." }
             }
-            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
+            let ticket = Ticket { review: true, place: if r.node == "Local" { "" } else { place_on(s, r.node, p.id) }, delegated: r.delegated.clone(), title: headline(p.tasks[r.task].text, 200), bases, agent: agent_index(r.agent), prompt, asked: if r.publish { "" } else if r.names.is_empty() { r.prompt.clone() } else { "${r.prompt}\n\n${picture_words(r.names)}" }, session: r.session.clone(), node: r.node.clone(), tree: r.tree.clone(), existing: !r.publish && r.prompt.starts_with(HANDOFF_SCOPE), publish: r.publish, deeds: deeds_of(r), base: base_of(p, r.task), titles: title_prefixes(s, p.id), also, model: r.model.clone(), hours: hours_of(s), shelf }
             let err = if !save_projects("$dir/ticket", std.json.encode(ticket)) { "Cannot write the job to $dir." }
                 else if r.node == "Local" && !launch(dir, p.directory) { if std.sys.Fs.exists(p.directory) ?? false { "Threadlane could not start its own program for this. Quit Threadlane, open it again, and send this again." } else { "The project's folder is not there: ${p.directory}. Put it back, or add the project from its new place." } }
                 else { "" }
