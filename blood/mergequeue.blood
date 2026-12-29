@@ -43,6 +43,7 @@ fn merge_pending(s: State, now: i64) -> bool {
 }
 
 fn load_merge_queue(mut db: bsqlite.Database, mut s: State) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.merge_rules = stored_rules(mut db)?
     let rows = db.query("SELECT data FROM merge_queue ORDER BY id DESC")?
     let found: Vec<MergeIntent> = []
     for i in 0..rows.len() { let q = std.json.decode<MergeIntent>(text_at(rows,i,0)) ?? continue; found.push(move q) }
