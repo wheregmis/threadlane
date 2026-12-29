@@ -52,9 +52,9 @@ priv fn unpushed(p: Project, task: u64, url: str) -> u64 {
     let (last, sent): (Option<u64>, Option<u64>) = (.None, .None)
     for j in 0..p.runs.len() {
         let r = p.runs[j]
-        if r.task != k || r.publish || r.status != DONE || r.tree.is_empty() || r.changes.is_empty() || advisory(r.delegated) || !same_copy(r, p.runs[at]) { continue }
-        last = .Some(j)
-        if j < at { sent = .Some(j) }
+        if r.task != k || r.publish || r.tree.is_empty() || r.changes.is_empty() || advisory(r.delegated) || !same_copy(r, p.runs[at]) { continue }
+        // A push sends what a stopped run left, too.
+        if j < at { sent = .Some(j) } else if r.status == DONE { last = .Some(j) }
     }
     if last is .Some(a) && sent is .Some(b) && p.runs[a].changes != p.runs[b].changes { p.runs[a].id } else { 0 }
 }
@@ -471,6 +471,12 @@ test "work that is not on GitHub yet waits for the person until it is pushed" {
             let both = s.projects[0].clone()
             both.runs.push(there.clone())
             assert !open_pull(s, both, there) && unpushed(both, task, url) == id
+            // What a stopped run left was pushed, so repeating it is nothing new.
+            let halted = s.projects[0].clone()
+            halted.runs[n].status = STOPPED
+            halted.runs.push(s.projects[0].runs[1].clone())
+            halted.runs.push(s.projects[0].runs[n].clone())
+            assert unpushed(halted, task, url) == 0
             settle_news(mut db, s.pulls[0])?
             let _ = sync(mut db, mut s)?
             assert waiting(s) == 0
