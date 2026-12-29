@@ -285,12 +285,39 @@ fn quota_words(l: Limits, now: i64) -> str {
     "$freshness ${age}s ago · $detail"
 }
 
+fn roster_status(label: str, agent: str) -> str {
+    if label == "Offline" { return "Offline" }
+    if label == "No agent CLIs found" { return "Missing CLI" }
+    let entries = label.split(", ")
+    for entry in entries {
+        if !AGENTS.contains(entry) { return "Roster unknown" }
+    }
+    if entries.contains(agent) { "Detected · Sign-in unknown" } else { "Not advertised" }
+}
+
+test "two advertised tools on Linux stay distinct from offline and legacy reports" {
+    let roster_label = "Codex, Claude"
+    assert roster_status(roster_label, "Codex").contains("Detected")
+    assert roster_status(roster_label, "Claude").contains("Detected")
+    assert roster_status(roster_label, "OpenCode") == "Not advertised"
+    assert roster_status(roster_label, "Antigravity") == "Not advertised"
+    assert roster_status("Offline", "Claude") == "Offline"
+    assert roster_status("Checking…", "Claude") == "Roster unknown"
+}
+
 fn provider_status(s: State, node: str, a: u64, limits: Vec<Limits>, now: i64) -> str {
     let quota = if node == "Local" && a < limits.len() { quota_words(limits[a], now) } else { "Quota unavailable" }
-    let status = if is_paused(s, node) { "Paused" } else { "Sign-in unknown" }
+    let status = "Roster unknown"
     for i in 0..s.nodes.len() {
-        if s.nodes[i] == node && i < s.machines.len() && s.machines[i] == "Offline" { status = "Offline"; break }
+        if s.nodes[i] != node || i >= s.machines.len() { continue }
+        status = roster_status(s.machines[i], AGENTS[a])
+        if i < s.capacities.len() {
+            let lines = s.capacities[i].split("\n")
+            if !lines.is_empty() { status = "$status · ${lines[0]}" }
+        }
+        break
     }
+    if is_paused(s, node) { status = "$status · Paused" }
     let until = std.json.decode<u64>(option_of(s, "limit:${AGENTS[a]}@$node")) ?? 0
     if now > 0 && until > now.to_u64() { status = "$status · Provider cooldown" }
     if a >= 2 { quota = "Quota unsupported" }
