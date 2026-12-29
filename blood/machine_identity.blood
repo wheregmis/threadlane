@@ -14,6 +14,29 @@ fn worker_text(options: Vec<Choose>, node: str, text: str) -> str {
     text.replace("on $node", "on $label").replace("from $node", "from $label")
 }
 
+// The hub records the worker ID, since a name can change before the next
+// dispatch. Leave older, unmarked reasons intact as historical observations.
+fn worker_wait_words(s: State, saved: str) -> str {
+    let pressure = "Resource pressure: machine="
+    if saved.starts_with(pressure) {
+        let tail = saved[pressure.len()..saved.len()]
+        let split = tail.find(": ") ?? return saved.clone()
+        return "Resource pressure: ${wait_machine(s, tail[0..split].clone())}${tail[split..tail.len()]}"
+    }
+    if saved.starts_with("Benchmark ") {
+        let mark = " on machine="
+        let split = saved.find(mark) ?? return saved.clone()
+        return "${saved[0..split]} on ${wait_machine(s, saved[split + mark.len()..saved.len()].clone())}"
+    }
+    saved.clone()
+}
+
+priv fn wait_machine(s: State, node: str) -> str {
+    if !s.nodes.contains(node) { return "Removed machine" }
+    let label = worker_name(s, node)
+    if label == node && node.starts_with("worker-") { "Unnamed machine" } else { label }
+}
+
 // Keep placement separate from the recorded machine. Never run choose or poll
 // worker resources while drawing. The hub supplies its last effective capacity.
 fn pending_placement(r: Run) -> bool { r.live && (r.status == QUEUED || r.status == NEXT) }
@@ -32,7 +55,7 @@ fn run_place(s: State, project: u64, r: Run) -> str {
         source = "role assignment"
         if node.is_empty() { node = home_of(s, project); source = "project default" }
     }
-    let wait = if r.waiting == SOON { "" } else { r.waiting.clone() }
+    let wait = if r.waiting == SOON { "" } else { worker_wait_words(s, r.waiting) }
     let where = ""
     if !node.is_empty() {
         let name = worker_name(s, node)

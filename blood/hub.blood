@@ -264,9 +264,9 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { pressure = "This computer has only ${size_words(s.free)} free"; continue }
         let lease = benchmark_state(s, node)
-        if !r.publish && !lease.is_empty() { pressure = "$lease on ${worker_name(s, node)}"; continue }
+        if !r.publish && !lease.is_empty() { pressure = "$lease on machine=$node"; continue }
         let cap = effective_slots(s, node)
-        if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
+        if !r.publish && cap.slots == 0 { pressure = "Resource pressure: machine=$node: ${cap.reason}"; continue }
         if !awake_to_start(s.sleep, node, owner_started(r), born, r.id) { sleeping = true; continue }
         // Local workers share slots after their question is answered.
         if r.publish || taken(s, node, "") < cap.slots { return Choice { node: node.clone() } }

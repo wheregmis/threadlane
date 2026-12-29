@@ -130,3 +130,34 @@ test "placement keeps saved reasons separate from a reassigned target and matche
     r.waiting = "This project is paused"
     assert run_place(s, 1, r).contains(r.waiting)
 }
+
+test "placement resolves saved pressure and benchmark machine IDs after rename before dispatch" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board/worker-123") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        let node = "worker-123"
+        let pool = "/board/$node"
+        let agents: Vec<str> = ["Codex"]
+        assert save_projects(stamp_path(pool, node), std.json.encode(agents))
+        assert save_projects(capacity_path(pool, node), std.json.encode(Capacity { slots: 0 }))
+        let _ = run_sql(mut db, "INSERT INTO machines(node, pool) VALUES(?, '')", [txt(node)])?
+        add_project(mut db, "/code")?
+        set_option(mut db, "machine-name:$node", "Studio")?
+        set_option(mut db, "machine:1", node)?
+        let id = add_task(mut db, 1, "Report", TASK, [])?
+        assert enqueue(mut db, id, Run { task: 0, agent: "Codex", status: "", prompt: "go" })? > 0
+        let s = State { projects: [], home: "/board", links: "/board" }
+        hub_step(mut db, mut s)?
+        let saved = s.projects[0].runs[0].waiting.clone()
+        assert saved.starts_with("Resource pressure: machine=$node: ") && worker_wait_words(s, saved).contains("Studio")
+        let benchmark = "Benchmark measurement in progress on machine=$node"
+        assert worker_wait_words(s, benchmark).ends_with("on Studio")
+        assert rename_worker(mut db, s, node, "Office")?.is_empty()
+        let _ = sync(mut db, mut s)?
+        let line = describe(s.projects[0], 0, s)
+        assert line.contains("Target: Office") && line.contains("Resource pressure: Office: ") && !line.contains("Studio") && !line.contains(node)
+        assert worker_wait_words(s, benchmark).ends_with("on Office")
+        assert worker_wait_words(s, "Benchmark waiting for active jobs to drain on machine=worker-456").ends_with("on Removed machine")
+    }
+}

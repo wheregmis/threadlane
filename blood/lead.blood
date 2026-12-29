@@ -376,7 +376,7 @@ fn report_goals(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 lines.push("\n## T-$id ${headline(home.tasks[k].text, 100)}\nStatus: $status")
                 if p.tasks[g].kind != CHAT { continue }
                 if review_runs(home, k) { ready = false; break }
-                if review_of(home, k) is .Some(at) { lines.push("Its review: ${if home.runs[at].live { "Has not started. ${home.runs[at].waiting}" } else { "${home.runs[at].status}\n${short_label(home.runs[at].output, 3000)}" }}"); if !home.runs[at].live { told_runs.push(home.runs[at].id) } }
+                if review_of(home, k) is .Some(at) { lines.push("Its review: ${if home.runs[at].live { "Has not started. ${worker_wait_words(s, home.runs[at].waiting)}" } else { "${home.runs[at].status}\n${short_label(home.runs[at].output, 3000)}" }}"); if !home.runs[at].live { told_runs.push(home.runs[at].id) } }
                 if followed(home, k) { mine = true; if last_work(home, k) is .Some(j) { told_runs.push(home.runs[j].id) }; if fixes_left(home, k) < left { left = fixes_left(home, k) } }
             }
             let .Some(j) = lead else { break }

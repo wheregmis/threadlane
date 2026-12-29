@@ -39,7 +39,7 @@ fn home_page(s: State, mut v: ui.View<Msg>) {
                     let r = p.runs[job.index]
                     // The last thing the agent said is the most telling line.
                     let said = last_line(r.output)
-                    event(mut v, "run-${r.id}-${job.index}", p, r.task, if pending_placement(r) { placed_worker(s, p.id, r) } else if !r.waiting.is_empty() { r.waiting.clone() } else if said.is_empty() { worker(r, s.options) } else { "${worker(r, s.options)}: $said" }, r.status, "", .Open(job.project, r.task))
+                    event(mut v, "run-${r.id}-${job.index}", p, r.task, if pending_placement(r) { placed_worker(s, p.id, r) } else if !r.waiting.is_empty() { worker_wait_words(s, r.waiting) } else if said.is_empty() { worker(r, s.options) } else { "${worker(r, s.options)}: $said" }, r.status, "", .Open(job.project, r.task))
                 }
             }
         }
