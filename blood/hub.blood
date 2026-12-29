@@ -204,6 +204,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
     if r.node.is_empty() && !role_home_of(s, s.projects[i].id, r.role).is_empty() && guest_of(s, only) > 0 { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
     let full = false
     let paused = ""
+    let updating = ""
     let guest = ""
     let missing = ""
     // Prefer a machine that has the changes this task builds on.
@@ -231,7 +232,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         if !s.nodes.contains(node) || (!only.is_empty() && only != node) { continue }
         // A legacy SSH single-folder worker is usable when explicitly chosen, but is not a safe project match by default.
         if only.is_empty() && s.ssh.contains(node) && !has_places(s, node) { continue }
-        if s.ssh.contains(node) && worker_update_busy(route(s, node)) { paused = node.clone(); continue }
+        if s.ssh.contains(node) && worker_update_busy(route(s, node)) { updating = node.clone(); continue }
         if !offers(s, node, agent) { continue }
         if !has_project(s, node, s.projects[i].id) { missing = node.clone(); continue }
         let refused = guest_refuses(s, node, s.projects[i], r, only)
@@ -244,7 +245,7 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         full = true
     }
     let place = if only.is_empty() { "any machine" } else { only.clone() }
-    Choice { reason: if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused or updating" } } else if full { "$place is busy" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
+    Choice { reason: if !updating.is_empty() && !full { "${worker_name(s, updating)} is updating" } else if !paused.is_empty() && !full { if paused == "Local" { "This computer is paused" } else { "${worker_name(s, paused)} is paused" } } else if full { "$place is busy" } else if !guest.is_empty() { guest } else if !missing.is_empty() { "${project_name(s.projects[i])} is not set up on $missing. Set it up in Machines" } else { "${r.agent} is not available on $place" } }
 }
 
 fn agent_index(name: str) -> u64 {
@@ -608,10 +609,14 @@ fn hub() -> u8 needs { std.sys.ProcSys, NoticeSys, std.sys.Fs, std.sys.Env, std.
             asked = unix_now()
             let _ = detached(std.sys.argv_command([exe.clone(), "--untils"]))
         }
+        // With the transport, so that a name that moved from SSH to the relay between two passes gets its new link.
+        linked = linked.filter(|link| s.ssh.any(|node| link == "${link_kind(s, node)} $node"))
         for node in s.ssh {
-            if linked.contains(node) { continue }
-            linked.push(node.clone())
-            let _ = detached(std.sys.argv_command([exe.clone(), "--ssh-link", node.clone(), ssh_endpoint(s, node), "${std.sys.Process.pid()}"]))
+            let kind = link_kind(s, node)
+            if linked.contains("$kind $node") { continue }
+            linked.push("$kind $node")
+            let cmd = if cloud_machine(s, node) { std.sys.argv_command([exe.clone(), kind, node.clone(), "${std.sys.Process.pid()}"]) } else { std.sys.argv_command([exe.clone(), kind, node.clone(), ssh_endpoint(s, node), "${std.sys.Process.pid()}"]) }
+            let _ = detached(cmd)
         }
         if std.sys.Fs.exists("$home/stop") ?? false {
             std.sys.Fs.remove("$home/stop") ?? {}

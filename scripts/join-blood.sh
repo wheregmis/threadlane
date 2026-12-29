@@ -57,7 +57,7 @@ connect() { out=$(threadlane "$root/plain" machines connect "$endpoint" "$label"
 add() { out=$(threadlane "$1" machines add "$label" "${@:2}"); }
 
 # Enroll without any projects. An unknown key requires exactly the same explicit trust.
-connect; says "has not connected to $endpoint before"
+connect; says "has not connected to $label ($endpoint) before"
 key=$(grep -o 'SHA256:[^ ]*' <<<"$out" | head -1 | sed 's/\.$//')
 [[ $key == "$(ssh-keygen -lf "$root/host.pub" | cut -d' ' -f2)" ]]
 [[ ! -e $here/.ssh/known_hosts ]]
@@ -108,7 +108,7 @@ for _ in {1..40}; do
   sleep .5
 done
 says "$label  Codex"
-# Existing SSH alias mismatch cannot overwrite the actual configured host; reusing box works.
+# A new endpoint cannot steal an existing display name; the original endpoint stays unchanged.
 out=$(threadlane "$root/plain" machines connect "$(id -un)@127.0.0.1:$(($port==65535 ? $port-1 : $port+1))" "$label")
 says "different worker already uses that name"
 cmp "$here/config" "$root/before-config"

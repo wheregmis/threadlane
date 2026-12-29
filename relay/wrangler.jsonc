@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "threadlane-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": ["no_websocket_standard_binary_type"],
+  "workers_dev": true,
+  "durable_objects": {"bindings": [{"name": "SPACES", "class_name": "RelaySpace"}]},
+  "migrations": [{"tag": "v1", "new_sqlite_classes": ["RelaySpace"]}],
+  "ratelimits": [{"name": "REQUEST_LIMIT", "namespace_id": "1001", "simple": {"limit": 240, "period": 60}}],
+  // A blind relay must not record prompts, ciphertext, credentials or per-space activity logs.
+  "observability": {"enabled": false, "logs": {"enabled": false}, "traces": {"enabled": false}}
+}

@@ -24,8 +24,8 @@ fn worker_id(s: State, label: str) -> str {
     label.clone()
 }
 
-fn valid_worker_name(name: str) -> bool {
-    let name = name.trim()
+fn valid_worker_name(raw: str) -> bool {
+    let name = raw.trim()
     if name.is_empty() || name.len() > 96 || name.lower() == "local" || name.lower() == "any" { return false }
     for b in std.bytes.of_str(name).view_of() { if b < 32 || b == 127 { return false } }
     true

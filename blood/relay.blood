@@ -263,12 +263,13 @@ fn worker_update_busy(pool: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64, cloud: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let last = 0u64
     let sent: Vec<str> = []
     while alive(owner) && !worker_update_busy(pool) {
         let now = std.sys.Clock.now()
         if last == 0 || now - last > 5000000000 {
+            if owner != 0 && link_ended(node, cloud) { return }
             let .Some(u) = rpc(mut child, Exchange { node: node.clone() }) else { return }
             if !save_projects(stamp_path(pool, node), std.json.encode(u.installed)) { return }
             last = now
@@ -283,7 +284,7 @@ fn sync_link(mut child: std.sys.IoChild, pool: str, node: str, owner: u64) needs
             let .Some(msg) = request_for(dir, node, entry.name) else { continue }
             if sent.contains(entry.name) { msg.ticket = "" }
             if std.json.encode(msg).len() >= FRAME_LIMIT {
-                let err = Reply { status: "Dispatch failed", output: "Task exceeds the SSH relay frame limit." }
+                let err = Reply { status: "Dispatch failed", output: "Task exceeds the worker relay frame limit." }
                 if !save_projects("$dir/result", std.json.encode(err)) { return }
                 continue
             }
@@ -340,7 +341,7 @@ fn ssh_command(node: str, config: str, args: Vec<str>) -> std.sys.Command {
     move cmd
 }
 
-fn connect(node: str, owner: u64, endpoint: str = "") -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn connect(node: str, owner: u64, endpoint: str = "", cloud: bool = false) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if !ssh_label(node) { return 2u8 }
     let target = if endpoint.is_empty() { node.clone() } else { endpoint.clone() }
     if !endpoint_valid(target) { return 2u8 }
@@ -350,16 +351,17 @@ fn connect(node: str, owner: u64, endpoint: str = "") -> u8 needs { std.sys.Env,
     if !config.is_empty() && !config.starts_with("/") { return 2u8 }
     let pool = "${links_dir()}/$node"
     std.sys.Fs.make_dir_all(pool) ?? return 2u8
-    let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(8)) ?? return 2u8
+    // A link for the same name over the other transport lets go only after its last request, see rpc().
+    let guard = std.sys.Fs.lock_path_within("$pool/link", std.time.seconds(if owner == 0 { 8 } else { 90 })) ?? return 2u8
     defer guard.release()
-    while alive(owner) {
+    while alive(owner) && (owner == 0 || !link_ended(node, cloud)) {
         if worker_update_busy(pool) {
             if std.sys.Fs.exists(stamp_path(pool, node)) ?? false { std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8 }
             let _ = save_projects("$pool/update-idle", "1")
             std.sys.Clock.sleep(std.time.millis(250))
             continue
         }
-        let cmd = ssh_command(target, config, ["--relay-stdio", node.clone()])
+        let cmd = if cloud { cloud_command("hub", node) } else { ssh_command(target, config, ["--relay-stdio", node.clone()]) }
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: if owner == 0 { .Inherit } else { .Null },
             own_group: true, reset_sigpipe: true
@@ -371,19 +373,46 @@ fn connect(node: str, owner: u64, endpoint: str = "") -> u8 needs { std.sys.Env,
                 return 2u8
             }
         }
-        sync_link(mut child, pool, node, owner)
-        let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => trouble_words(n.to_i64()), _ => "" }
+        sync_link(mut child, pool, node, owner, cloud)
+        let why = match child.wait_within(2000000000) ?? .None { .Some(.Code { code: n }) => if cloud { if n == 0 { "" } else { "Relay pairing unavailable. Check the relay client and worker." } } else { trouble_words(n.to_i64()) }, _ => "" }
         child.abort()
         if (std.sys.Fs.read_text("$pool/trouble") ?? "") != why { let _ = save_projects("$pool/trouble", why) }
         if std.sys.Fs.exists(stamp_path(pool, node)) ?? false {
             std.sys.Fs.remove(stamp_path(pool, node)) ?? return 2u8
         }
         if owner == 0 {
-            std.sys.Stdio.write_out("SSH link closed. Check host, worker configuration and version. Retrying…\n") ?? return 2u8
+            std.sys.Stdio.write_out("${if cloud { "Relay" } else { "SSH" }} link closed. Check host, worker configuration and version. Retrying…\n") ?? return 2u8
         }
         std.sys.Clock.sleep(std.time.seconds(2))
     }
     0u8
+}
+
+/// Whether the machine was removed, or now uses the other transport. The link then closes, and running agents go on.
+/// A board that cannot be read just now ends nothing, because the hub starts each link only once.
+fn link_ended(node: str, cloud: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(base_dir()) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = read_sql(mut db, "SELECT EXISTS (SELECT 1 FROM options WHERE name = ? AND value = '1') FROM machines WHERE node = ? AND pool = ''", [txt("cloud:$node"), txt(node)]) ?? return false
+    rows.len() == 0 || (num_at(rows, 0, 0) == 1) != cloud
+}
+
+/// How the hub starts the link to a machine.
+fn link_kind(s: State, node: str) -> str { if cloud_machine(s, node) { "--cloud-link" } else { "--ssh-link" } }
+
+fn cloud_registered(node: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(base_dir()) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = read_sql(mut db, "SELECT node FROM machines WHERE node = ? AND EXISTS (SELECT 1 FROM options WHERE name = ? AND value = '1')", [txt(node), txt("cloud:$node")]) ?? return false
+    rows.len() == 1
+}
+
+fn cloud_machine(s: State, name: str) -> bool { option_of(s, "cloud:$name") == "1" }
+
+fn cloud_command(verb: str, node: str) -> std.sys.Command needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    let helper = std.os.env("THREADLANE_CLOUD_CLIENT") ?? "$home/.local/bin/threadlane-relay"
+    std.sys.argv_command([if helper.starts_with("/") { helper.clone() } else { "$home/.local/bin/threadlane-relay" }, verb.clone(), node.clone()])
 }
 
 fn route(s: State, name: str) -> str {
@@ -407,19 +436,19 @@ fn update_worker_link(node: str, endpoint: str, seen: str, force: bool, supplied
     defer guard.release()
     if std.sys.Fs.exists("$pool/update-idle") ?? false { std.sys.Fs.remove("$pool/update-idle") ?? return "Cannot reset worker update state." }
     defer { if std.sys.Fs.exists("$pool/update-idle") ?? false { std.sys.Fs.remove("$pool/update-idle") ?? {} } }
-    let ready = false
-    for _ in 0..280u64 {
-        if std.sys.Fs.exists("$pool/update-idle") ?? false { ready = true; break }
+    let ready = for _ in 0..280u64 {
+        if std.sys.Fs.exists("$pool/update-idle") ?? false { break true }
         let spare = std.sys.Fs.try_lock_path("$pool/link") ?? return "Cannot check worker connection."
-        if move spare is .Some(free) { free.release(); ready = true; break }
+        if move spare is .Some(free) { free.release(); break true }
         std.sys.Clock.sleep(std.time.millis(250))
-    }
+    } else { false }
     if !ready { return "The worker connection did not become idle. Nothing was installed." }
     ensure_worker(endpoint, seen, force, supplied)
 }
 
 /// The hub selects an authenticated artifact compatible with itself; an older worker need not understand this protocol.
 fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if cloud_registered(node) { return "Update Threadlane on the relay worker locally." }
     let pool = "${links_dir()}/$node"
     let endpoint = stored_worker_endpoint(node)
     if !ssh_label(node) || !pool.starts_with("/") || !endpoint_valid(endpoint) { return "Only an enrolled SSH worker can be updated here." }
@@ -436,22 +465,6 @@ fn update_machine(node: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         }
     let _ = save_projects("$pool/update", words)
     move words
-}
-
-/// What the other machine said about its update, in words.
-fn update_answer(node: str, r: Reply) -> str {
-    for line in std.text.lines(r.output) {
-        let found = std.json.decode<Upgrade>(line) ?? continue
-        if !found.checked { continue }
-        if !found.problem.is_empty() { return "$node could not update: ${short_label(found.problem, 400)}" }
-        if !found.installed { return "$node already has the newest version." }
-        if version_parts(found.version).is_empty() { continue }
-        return "$node now has Threadlane ${found.version}.${if found.version == VERSION { "" } else { " This computer has $VERSION, and both need the same one." }}"
-    }
-    if r.status == "Failed (exit 127)" { return "Threadlane is not installed on $node. Run install.sh there once." }
-    if r.status == "Failed (exit 255)" { return "Cannot reach $node: ${short_label(last_line(r.output), 200)}" }
-    // A key that may only start work gets no further.
-    if r.status == TIMED_OUT { "$node did not finish the update in 15 minutes." } else { "$node did not answer. If its SSH key may only start work, run install.sh there." }
 }
 
 fn update_machines(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -501,15 +514,6 @@ test "remote RPC rejects unattended execution, reattaches by ticket and retains 
         assert worker_sync(ack, cfg, root, agents).is_some()
         assert !(std.sys.Fs.exists(dir) ?? true)
     }
-}
-
-priv fn told(out: str, status: str) -> str { update_answer("build", Reply { status: status.clone(), output: out.clone() }) }
-
-test "another machine's update is told in words, whatever it answers" {
-    assert told("motd\n${std.json.encode(Upgrade { checked: true, installed: true, version: "9.0.0" })}\n", "Done").contains("9.0.0. This computer has")
-    assert told(std.json.encode(Upgrade { checked: true }), "Done").contains("already") && told(std.json.encode(Upgrade { checked: true, problem: "No disk." }), "Failed (exit 1)").ends_with("No disk.")
-    // A key that is limited to the relay ends without a word.
-    assert told("", "Done").contains("install.sh") && told("sh: not found", "Failed (exit 127)").contains("not installed") && told("", "Failed (exit 255)").starts_with("Cannot reach")
 }
 
 test "network and mounted machines use separate directories" {

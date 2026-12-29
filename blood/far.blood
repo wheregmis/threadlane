@@ -571,7 +571,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        dbg("$FAR_VERSION ${hash_of(all)}")
-        assert "$FAR_VERSION ${hash_of(all)}" == "24 0"
+        assert "$FAR_VERSION ${hash_of(all)}" == "24 7222689686054599366"
     }
 }

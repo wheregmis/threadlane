@@ -93,6 +93,8 @@ const HELP: str = "Threadlane
   threadlane machines [forget NAME]          List machines, or remove one
   threadlane machines rename WORKER NAME     Rename in Threadlane without changing worker ID or SSH endpoint
   threadlane machines connect HOST [NAME]    Enroll a reusable SSH endpoint, with an optional display name
+  threadlane machines relay NAME             Register a paired cloud relay machine
+  threadlane machines relay-map NAME         Attach this project by explicit matching label
   threadlane machines add HOST [--folder PATH]  Attach this project to a machine, reusing or getting its checkout
   threadlane machines detach HOST            Detach this project, leaving the machine and checkout intact
   threadlane machines role MEMBER NAME | any Pin this project's team member to an eligible worker, or use project default

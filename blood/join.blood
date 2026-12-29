@@ -248,6 +248,23 @@ priv fn plain_folder(name: str) -> str {
     if out.is_empty() { "project" } else { out[0..std.num.min(out.len(), 40u64)].clone() }
 }
 
+@derive(std.Json) struct RelayPlace { label: str, git: bool, origin: str = "", alternate: str = "", roots: str = "", prefix: str = "" }
+
+fn relay_place(dir: str) -> RelayPlace needs { std.sys.Process } {
+    let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
+    let from = git(dir, ["remote", "get-url", "origin"])
+    let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
+    RelayPlace { label: project_place_label(dir), git: roots.status == DONE, origin: url, alternate, roots: if roots.status == DONE { roots.output.trim() } else { "" }, prefix: if roots.status == DONE { git(dir, ["rev-parse", "--show-prefix"]).output.trim() } else { "" } }
+}
+
+fn project_place_label(dir: str) -> str needs { std.sys.Process } {
+    let folder = std.path.file_name(dir) ?? ""
+    let from = git(dir, ["remote", "get-url", "origin"])
+    let (url, _) = far_url(if from.status == DONE { from.output.clone() } else { "" })
+    let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
+    "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${if roots.status == DONE { roots.output.clone() } else { "folder" }}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
+}
+
 /// What this project is called on a machine that Threadlane set up, or empty.
 fn place_on(s: State, node: str, project: u64) -> str { option_of(s, "place:$node:$project") }
 
@@ -366,7 +383,7 @@ fn join_machine(mut db: bsqlite.Database, home: str, move j: Joining, trust: str
     j.key = ""
     j.notes = []
     j.done = false
-    let lock = std.sys.Fs.lock_path_within("$home/setup.lock", std.time.seconds(5)) catch { _ => { j.problem = "Another worker is being set up."; return move j } }
+    let lock = std.sys.Fs.lock_path_within("$home/setup.lock", std.time.seconds(5)) ?? { j.problem = "Another worker setup is running or its lock is unavailable."; return move j }
     defer lock.release()
     join_steps(mut db, home, mut j, trust)?
     let _ = save_projects("$home/$JOIN_FILE", std.json.encode(j))
@@ -413,11 +430,10 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
     let next = Station { node: j.host.clone(), workspace: had.workspace.clone(), projects: had.projects.clone() }
     let label = ""
     if j.project > 0 {
-        let folder = std.path.file_name(dir) ?? ""
         let from = git(dir, ["remote", "get-url", "origin"])
         let (url, alternate) = far_url(if from.status == DONE { from.output.clone() } else { "" })
         let roots = git(dir, ["rev-list", "--max-parents=0", "HEAD"])
-        label = "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${if roots.status == DONE { roots.output.clone() } else { "folder" }}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
+        label = project_place_label(dir)
         let to = ""
         if j.folder.is_empty() { to = fetch_there(home, mut j, dir, label, seen, had) }
         else {
@@ -437,6 +453,10 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
     if said_there(saved.output, "end").is_empty() { j.problem = if said_there(saved.output, "changed") == "yes" { "Another setup changed the worker. Try again to keep both projects." } else { "Cannot write ~/.threadlane-worker.json on ${j.label}." }; return }
     begin(home, mut j, 3, 120)
     for note in card_notes(j.address, card) { j.notes.push(note.clone()) }
+    // An older, already-open hub does not know independent endpoint records.
+    // Stop its dispatch loop before committing a new worker identity; jobs keep their processes.
+    let exe = std.sys.Process.self_path() ?? { j.problem = "Cannot locate Threadlane."; return }
+    if hub_running(home) && (std.sys.Fs.read_text("$home/hub") ?? "") != "$exe ${stamp(exe)}" && !stop_hub(home) { j.problem = "Close the earlier Threadlane hub before enrolling this worker."; return }
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "INSERT INTO machines(node, pool) VALUES(?, '') ON CONFLICT(node) DO UPDATE SET pool = ''", [txt(j.host)])?
         if next.workspace.is_empty() || !next.projects.is_empty() { set_option(mut tx, "managed:${j.host}", "1")? }
@@ -532,7 +552,7 @@ fn join_dialog(s: State, mut v: ui.View<Msg>) {
     let going = still_joining(j, s.now)
     let listing = s.view.menu.kind != 0
     sheet(mut v, "join", 560.0, 20.0, if listing { .MenuShut } else { .AddMachine("") }) { mut v =>
-        v.text("title", if j.id.is_empty() { "Add machine" } else if j.done { "${j.label} is ready" } else { "Add ${j.label}" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+        v.text("title", if j.id.is_empty() { "Add machine" } else if j.done { "$caption is ready" } else { "Add $caption" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
         v.describe_heading()
         v.spacer("above", .Fixed(1.0), .Fixed(4.0))
         para(mut v, "detail", if j.done { if j.project == 0 { "This machine is connected. Attach projects whenever you need them." } else { "Work in ${project_label(s, "${j.project}")} can run there now." } } else { "Connect your machine once over SSH. Attach a project now or later. Agents use that computer's own sign-in." }, muted(mut v))

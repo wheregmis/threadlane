@@ -725,11 +725,45 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error } {
     let n = args.len()
     let usage = usage_of("machines")
-    if n >= 3 && args[1] != "add" && args[1] != "connect" && args[1] != "role" && args[2] != "any" { args[2] = worker_id(s, args[2]) }
+    if n >= 3 && args[1] != "add" && args[1] != "connect" && args[1] != "role" && args[1] != "relay" && args[2] != "any" { args[2] = worker_id(s, args[2]) }
     if n == 4 && args[1] == "rename" {
         let wrong = rename_worker(mut db, s, args[2], args[3])?
         if !wrong.is_empty() { return problem(wrong) }
         say("Renamed to ${args[3]} without changing its SSH endpoint."); return 0u8
+    }
+    if n == 3 && args[1] == "relay" {
+        let node = args[2].clone()
+        if !ssh_label(node) { return problem("Use a valid machine name.") }
+        if base_dir() != root_dir() { return problem("Relay machines currently belong to the main local space.") }
+        if s.nodes.contains(node) { return problem("That machine name is already registered. Choose a new name.") }
+        let check = execute(cloud_command("check", node))
+        if check.status != DONE { return problem("Pair this machine with threadlane-relay first, and check the configured client path.") }
+        // A previously opened hub can still have the old schema connection. Stop it before exposing a new transport.
+        let exe = std.sys.Process.self_path() ?? return problem("Cannot locate Threadlane.")
+        if hub_running(s.home) && (std.sys.Fs.read_text("${s.home}/hub") ?? "") != "$exe ${stamp(exe)}" && !stop_hub(s.home) { return problem("Close the earlier Threadlane hub before adding a relay machine.") }
+        db.transaction_immediate { mut tx =>
+            let _ = run_sql(mut tx, "INSERT INTO machines(node, pool) VALUES(?, '')", [txt(node)])?
+            set_option(mut tx, "managed:$node", "1")?
+            set_option(mut tx, "cloud:$node", "1")?
+        }?
+        let _ = ensure_hub(s.home)
+        say("Relay machine $node registered. Attach an explicit project mapping before sending work.")
+        return 0u8
+    }
+    if n == 3 && args[1] == "relay-map" {
+        let node = args[2].clone()
+        if !cloud_machine(s, node) || !s.nodes.contains(node) { return problem("Register a paired relay machine first.") }
+        if !enter(mut s, cwd) { return no_folder(cwd) }
+        let p = s.projects[s.project]
+        let proof = relay_place(p.directory)
+        if proof.origin.contains("?") || proof.origin.contains("#") || proof.alternate.contains("?") || proof.alternate.contains("#") { return problem("Remove query parameters or fragments from the Git remote before pairing its checkout.") }
+        let label = proof.label.clone()
+        let old = place_on(s, node, p.id)
+        if !old.is_empty() && old != label { return problem("Detach the existing mapping before changing it.") }
+        set_option(mut db, "place:$node:${p.id}", label)?
+        say("Project label: $label. Copy the following mapping proof to the worker via standard input of threadlane-relay map $node /absolute/path. The worker checks the repository identity.")
+        say(std.json.encode(proof))
+        return 0u8
     }
     if n == 3 && args[1] == "forget" {
         for job in s.live {
@@ -737,6 +771,8 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         }
         if run_sql(mut db, "DELETE FROM machines WHERE node = ?", [txt(args[2])])? == 0 { return problem("There is no machine ${args[2]}.") }
         drop_places(mut db, args[2])?
+        set_option(mut db, "cloud:${args[2]}", "")?
+        set_option(mut db, "ssh-endpoint:${args[2]}", "")?
         say("Removed ${worker_name(s, args[2])}.")
         return 0u8
     }
@@ -752,7 +788,7 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         j.folder = move folder
         say(if attach { "Setting up ${j.label} for ${project_name(s.projects[s.project])}. This can take a few minutes…" } else { "Connecting ${j.label}. This can take a few minutes…" })
         let end = join_machine(mut db, s.home, j, trust)?
-        if !end.key.is_empty() { return problem("This computer has not connected to ${end.label} before. It shows the key ${end.key}. If that is your computer, run the same command with --trust ${end.key}") }
+        if !end.key.is_empty() { return problem("This computer has not connected to ${end.label} (${end.address}) before. It shows the key ${end.key}. If that is your computer, run the same command with --trust ${end.key}") }
         if !end.problem.is_empty() { return problem("${JOIN_STEPS[end.step]}: ${end.problem}") }
         let _ = ensure_hub(s.home)
         say("${end.label} is ready.")
@@ -788,8 +824,8 @@ priv fn machines_command(mut db: bsqlite.Database, mut s: State, move args: Vec<
         if n < 3 || !s.nodes.contains(args[2]) { return problem(if n < 3 { usage } else { "There is no machine ${args[2]}." }) }
         if n == 3 && args[1] == "own" { set_option(mut db, "guest:${args[2]}", "")? }
         else if n == 3 && (args[1] == "update" || args[1] == "guest") {
-            if !s.ssh.contains(args[2]) { return problem("${args[2]} is not a machine over SSH.") }
-            if args[1] == "update" { say(update_machine(args[2])); return 0u8 }
+            if !s.ssh.contains(args[2]) { return problem("${args[2]} is not a network machine.") }
+            if args[1] == "update" { if cloud_machine(s, args[2]) { return problem("Update Threadlane on the relay worker locally.") }; say(update_machine(args[2])); return 0u8 }
             if !enter(mut s, cwd) { return no_folder(cwd) }
             set_option(mut db, "guest:${args[2]}", "${s.projects[s.project].id}")?
         }
