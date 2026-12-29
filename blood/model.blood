@@ -307,6 +307,7 @@ fn navigate(mut s: State, page: Page) {
     }
     s.view.customizing = false
     s.view.more = 0
+    s.view.hold = .None
     s.view.copied = 0
     s.view.page = page
     s.view.adding = false

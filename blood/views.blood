@@ -860,7 +860,12 @@ fn history(s: State, mut v: ui.View<Msg>) {
             let j = p.runs.len() - 1 - n
             let run = p.runs[j]
             if run.task >= p.tasks.len() || away(p, run.task) == DELETED { continue }
-            if shown == room { rest(mut v, "Show older runs", p.runs.len() - n); break }
+            if shown == room {
+                let left = 0u64
+                for i in 0..j + 1 { if p.runs[i].task < p.tasks.len() && away(p, p.runs[i].task) != DELETED { left += 1 } }
+                rest(mut v, "Show older runs", left)
+                break
+            }
             shown += 1
             let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
             let name = if run.publish { "${publish_name(run)}: ${headline(p.tasks[run.task].text, 70)}" } else if p.tasks[run.task].kind == CHAT { headline(run.prompt, 90) } else { headline(p.tasks[run.task].text, 90) }

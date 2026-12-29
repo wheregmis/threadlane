@@ -107,6 +107,8 @@ const TALK_STEP: u64 = 30
 fn show_latest(mut s: State) {
     s.view.back = false
     s.view.jump = true
+    // It would wait for messages that are left out again, and draw without end.
+    s.view.hold = .None
     let count = talk_runs(s.projects[s.project]).len()
     // The start moves ten messages at a time, so a new one at the end rarely moves the rest.
     s.view.skip = if count > TALK_STEP { (count - TALK_STEP) / 10 * 10 } else { 0 }

@@ -537,9 +537,15 @@ test "a long conversation starts with its newest messages, and earlier ones come
         play(mut s, mut scene, mut sh, mut now, .Move { x: 500.0, y: 301.0 })
         }
         assert find_label(scene, "Show earlier messages", 580.0) is .None
-        // Back at the end, the start is left out again.
-        on(mut s, .Latest, mut ui.Cmds.new<Msg>())
-        assert s.view.skip == 40
+        // Back at the end, the start is left out again. Nothing waits for a message that is not drawn, which would redraw
+        // the window without end.
+        for go in [Msg.Latest, Msg.Go(.Tasks)] {
+            on(mut s, .Go(.Chat), mut ui.Cmds.new<Msg>())
+            on(mut s, .More, mut ui.Cmds.new<Msg>())
+            assert s.view.hold is .Some(_)
+            on(mut s, go.clone(), mut ui.Cmds.new<Msg>())
+            assert s.view.hold is .None && (s.view.page == .Tasks || s.view.skip == 40)
+        }
     }
 }
 
