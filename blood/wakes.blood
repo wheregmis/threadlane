@@ -87,7 +87,7 @@ fn stuck_words(p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Clock } {
     let now = unix_now().to_u64()
     if r.stop || r.since == 0 || r.since + STUCK > now || !r.request.is_empty() || r.due > now { return "" }
     if r.job.is_empty() {
-        if r.waiting.is_empty() || !unmet(p, r.task).is_empty() || r.waiting.ends_with(" is busy") || r.waiting.contains(" already has ") { return "" }
+        if r.waiting.is_empty() || !unmet(p, r.task).is_empty() || r.waiting.ends_with(" is busy") || r.waiting.contains(" is busy (") || r.waiting.starts_with("Resource pressure: ") || r.waiting.starts_with("Benchmark ") || r.waiting.contains(" already has ") { return "" }
         return "It has not started for ${time_words((now - r.since).to_i64())}: ${r.waiting} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
     }
     // It may start, and its worker waits for a free place on this computer.

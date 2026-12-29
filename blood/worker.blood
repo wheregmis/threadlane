@@ -30,6 +30,11 @@ namespace threadlane
     @std.Json(omit_empty) titles: Vec<str> = []
     // How long the agent may take.
     hours: u64 = 2
+    // Owner resource policy; worker samples again after the launch approval.
+    build_slots: u64 = 1
+    unattended: bool = false
+    heavy: bool = false
+    budget_off: bool = false
     // Long notes and skills. The prompt says where they are.
     @std.Json(omit_empty) shelf: Vec<Paper> = []
 }
@@ -224,8 +229,9 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         let done = if t.deeds.is_empty() { publish(home, t, t.prompt, t.prompt, copies) } else { perform(home, t, wanted, copies) }
         return if save_projects("$dir/result", std.json.encode(done)) { 0u8 } else { 2u8 }
     }
-    let slot: Option<std.sys.Fs.Lock> = if node == "Local" { take_slot(dir) } else { .None }
+    let slot: Option<std.sys.Fs.Lock> = take_slot(dir, node, t.build_slots)
     defer { if move slot is .Some(held) { held.release() } }
+    if slot is .None { return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped while waiting for worker capacity." })) { 0u8 } else { 2u8 } }
     let note = ""
     let root = ""
     let place = cwd.clone()
@@ -267,6 +273,10 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         hook_settings(exe, dir, edit, open, also)
     } else { "" }
     let cmd = turn(t, settings, place, open, also)
+    if !t.budget_off {
+        let budget = build_budget(read_resources(place), BuildPolicy { seats: t.build_slots, unattended: t.unattended, heavy: t.heavy })
+        cmd = budget_command(cmd, budget)
+    }
     if t.agent == CLAUDE || t.agent == OPENCODE {
         let problem = guard_problem()
         if !problem.is_empty() { return if save_projects("$dir/result", std.json.encode(Reply { status: NO_START, output: move problem })) { 0u8 } else { 2u8 } }
@@ -306,6 +316,9 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
         let now = std.sys.Clock.wall().ns
         if now - last >= 5000000000 {
             if !save_projects(stamp, std.json.encode(installed)) { return 2u8 }
+            save_capacity(pool, node, read_resources(cwd), unix_now())
+            save_capabilities(pool, node, detect_capabilities())
+            let _ = save_projects(measurement_path(pool, node), measurement_words(physical_slots()))
             last = now
         }
         let entries = std.sys.Fs.list(pool) ?? return 2u8
@@ -327,18 +340,32 @@ fn serve(node: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.ta
 const LOCAL_SLOTS: u64 = 2
 
 /// Wait for a turn to use this machine. Questions come first, so the queue never hides one.
-fn take_slot(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn take_slot(dir: str, node: str = "Local", seats: u64 = 1) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pool = std.path.parent(dir) ?? return .None
     // The spaces of this computer share its turns.
-    let turns = if pool == "${base_dir()}/jobs" { "${root_dir()}/jobs" } else { pool.clone() }
+    let turns = physical_slots()
+    if turns.is_empty() { return .None }
     std.sys.Fs.make_dir_all(turns) ?? {}
     let _ = save_projects("$dir/holding", "")
     while !(std.sys.Fs.exists("$dir/stop") ?? false) {
-        for i in 0..told_slots(pool) {
-            let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
-            if move free is .Some(held) {
-                std.sys.Fs.remove("$dir/holding") ?? {}
-                return .Some(move held)
+        let admission = std.sys.Fs.try_lock_path("$turns/admission") ?? return .None
+        if move admission is .Some(gate) {
+            defer gate.release()
+            let max = if node == "Local" { told_slots(pool) } else { if seats > MAX_WORKER_SLOTS { MAX_WORKER_SLOTS } else { if seats == 0 { 1 } else { seats } } }
+            let limit = if node == "Local" { fresh_capacity(pool, "Local", unix_now()).slots } else { max }
+            let occupied = 0u64
+            for i in 0..MAX_WORKER_SLOTS {
+                let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+                if move free is .Some(held) { held.release() } else { occupied += 1 }
+            }
+            if !measurement_waiting(turns) && occupied < limit && occupied < max {
+                for i in 0..MAX_WORKER_SLOTS {
+                    let free = std.sys.Fs.try_lock_path("$turns/slot-$i") ?? return .None
+                    if move free is .Some(held) {
+                        std.sys.Fs.remove("$dir/holding") ?? {}
+                        return .Some(move held)
+                    }
+                }
             }
         }
         std.sys.Clock.sleep(std.time.millis(500))

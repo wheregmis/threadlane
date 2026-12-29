@@ -135,6 +135,7 @@ priv fn held_back(s: State, p: Project, r: Run, plan: Plan) -> str {
     let all: Vec<Run> = [r.clone()]
     for t in plan.tasks {
         if !t.project.is_empty() { return "it gives a goal to another project" }
+        if has_routing(t) { return "it requests a different worker or workload routing" }
         let by = step_run(t, r, s.team)
         by.node = r.node.clone()
         by.task = r.task
