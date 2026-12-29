@@ -12,7 +12,8 @@ namespace threadlane
 // v26 adds owner-only decisions and exact worktree handoff.
 // v27 adds the clicks that pair an iPhone.
 // v28 adds scheduled routine result notification policy.
-const FAR_VERSION: u64 = 28
+// v29 adds weekly productivity digest.
+const FAR_VERSION: u64 = 29
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -568,7 +569,7 @@ test "a change to what linked computers exchange comes with a new version" {
         for (file, names) in [("far", "Mark Table Call Parcel Aim Wish"), ("model", "Page Msg View"), ("combo", "Menu"), ("schedule", "Timing"), ("review", "Review"), ("mention", "Mention"), ("team", "Member"), ("notes", "Version Draft"), ("skills", "Skill Offer"), ("shelf", "Paper"), ("projects", "Found"), ("join", "Joining")
             ("workflow_view", "WorkflowDraft"), ("workflows", "WorkflowStage WorkflowTemplate")
             ("lead", "Plan"), ("management", "Management")
-            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("tasks", "Copies"), ("rules", "Decided")] {
+            ("clis", "Renewal"), ("usage", "Window Limits"), ("health", "Figure"), ("weekly_digest", "DigestBounds DigestCause DigestRef DigestWeek WeeklyDigest"), ("tasks", "Copies"), ("rules", "Decided")] {
             let source = std.sys.Fs.read_text("$file.blood")?
             for name in names.split(" ") {
                 let shape = shape_of(source, name)
@@ -577,6 +578,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "28 605475462494552166"
+        assert "$FAR_VERSION ${hash_of(all)}" == "29 1386114666287067301"
     }
 }

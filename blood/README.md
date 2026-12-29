@@ -1188,7 +1188,7 @@ machine/worktree before applying an explicit answer. It never reuses the
 delegated session, changes the project, or grants a blanket exemption from
 action gates. If the original worktree or one of its linked copies is missing,
 the worker fails without creating a replacement. This requires worker protocol
-22 and linked board protocol 28; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
+22 and linked board protocol 29; upgrade linked peers together. Read-only reviews and guest machines cannot request a handoff.
 
 This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03047dc/backend/src/runner.ts)
 (preparation first; pause and resume by decision) without copying its
@@ -1217,3 +1217,5 @@ The hub periodically classifies the queue without a model call. Already answered
 ### Scheduled routine results
 
 Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.
+
+The Usage page also shows the last two completed local Monday–Sunday weeks. The weekly digest counts first completed ordinary tasks and reviews, rework, retries, failures and blocker/decision outcomes without another model call. Waits use complete transition histories only; provider-reported API-equivalent estimates are not bills; actual subscription charges and paid API bills are not recorded. Missing data is labeled. Usage is attributed to the last recorded turn, as in Usage. Deleted tasks no longer have enough detail to count as a delivery or review; their recorded usage and timings remain. `threadlane usage digest` reports the current space; add `project` to restrict it to the current folder's project. Enable the optional once-weekly notification with the Usage control or `threadlane usage digest notify on`; it observes quiet hours, does not alert for an empty completed week and opens Usage. The app computes each calendar boundary in local time, including daylight-saving changes.

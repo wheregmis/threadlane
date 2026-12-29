@@ -138,6 +138,7 @@ namespace threadlane
     use_now: i64 = 0
     limits: Vec<Limits> = []
     figures: Vec<Figure> = []
+    digest: WeeklyDigest = WeeklyDigest {}
     quiet_text: str = ""
     saved_text: str = ""
     merging: Merging = Merging {}
@@ -222,6 +223,7 @@ struct State {
     routine_cursor: u64 = 0
     routine_known: bool = false
     routine_notice_rev: u64 = 0
+    digest_week: u64 = 0
     badge: u64 = 0
     ssh: Vec<str> = []
     nodes: Vec<str> = ["Local"]
