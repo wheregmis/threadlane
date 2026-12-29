@@ -5,7 +5,7 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 17
+const FAR_VERSION: u64 = 18
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -24,7 +24,7 @@ const FAR_WAIT: u64 = 15
 @derive(std.Json) struct Wish { msg: Msg, view: View, at: Aim = Aim {}, draft: str = "", task_draft: str = "", text: str = "", images: Vec<Paper> = [] }
 
 // What the window reads next to the database, apart from its own settings.
-const FAR_FILES: [str; 12] = [JOIN_FILE, "waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
+const FAR_FILES: [str; 16] = [JOIN_FILE, "models-0.json", "models-1.json", "models-2.json", "models-3.json", "waiting", "copies.json", "clis.json", "cli-setup.json", "cli-update.json", "models.json", "skill-offer.json", "machines.json", "plan-0.json", "plan-1.json", "plan-2.json"]
 
 fn far_of(home: str) -> Option<Far> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("$home/far") ?? return .None
@@ -385,7 +385,7 @@ priv fn for_board(msg: Msg) -> bool {
             | .UpdateCli(_) | .SaveCli | .Option(_, _) | .AddMember | .DropMember(_) | .Starters | .Reply(_, _) | .Mode(_) | .Always(_, _) | .Merge | .CloseFlag(_, _)
             | .Forget(_) | .Login | .Dream(_) | .LookUp(_) | .DropOffer | .TakeSkills | .ShareSkill(_, _) | .DropSkill(_) | .AddNote
             | .RevertPage(_, _) | .SaveDraft | .KeepNote(_, _) | .FixPull(_) | .SkipNews(_) | .SaveTask | .PutAway(_, _) | .Assign(_) | .Sweep
-            | .Period(_) | .SaveBase => true
+            | .SyncModels | .Period(_) | .SaveBase => true
         .MachineHost(_) | .MachineName(_) | .Asked | .SpaceHost(_) | .LinkSpace | .ExportSpace(_) | .ImportSpace | .AskSpace(_) | .DropSpace(_) | .LinkFolder(_) | .SureDelete(_) | .Scan
             | .Target(_) | .AddPics | .ChatChange(_, _, _, _, _) | .ChatLine(_) | .ChatBreak | .ChatPaste | .PastePic | .DropPic(_) | .Follow(_) | .Why(_) | .WhyText(_) | .Include(_) | .Refresh | .ReadAll | .Tick | .Agent(_) | .Task(_)
             | .Pick(_) | .Edit(_) | .NewTask | .AddFolder | .Folder(_) | .DropRepo(_) | .Layout(_) | .RoutineText(_) | .RoutineWhen(_) | .NewRoutine(_) | .EditRoutine(_) | .Role(_)
@@ -393,7 +393,7 @@ priv fn for_board(msg: Msg) -> bool {
             | .SignIn(_) | .CliPath(_) | .CliFolder(_) | .EditMember(_) | .Open(_, _) | .Upgrade | .NoteText(_) | .Space(_) | .SpaceName(_)
             | .NewSpace | .Skills(_) | .SkillFrom(_) | .SkillName(_) | .SkillAbout(_) | .OpenSkill(_) | .WriteSkill(_, _, _) | .MemberSkill(_)
             | .NoteAll(_) | .NoteName(_) | .OpenNote(_) | .EditPage(_) | .WritePage | .DropDraft | .Menu(_, _) | .MenuText(_) | .MenuStep(_, _)
-            | .MenuPick(_) | .MenuScroll(_) | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
+            | .MenuPick(_) | .MenuScroll(_) | .CustomizeRun | .MenuShut | .Link(_) | .Review(_, _) | .CloseReview | .Mark(_, _) | .Unmark | .Palette | .AskStep(_)
             | .AskOpen(_) | .Rewrite | .RewriteLine(_, _) | .Look(_) | .QuietText(_) | .SavedText(_) | .AskMerge(_, _) | .SaveQuiet | .Gather(_) | .MentionStep(_) | .MentionPick(_, _)
             | .MentionShut | .BaseText(_) | .Latest | .ReadBack => false
     }
@@ -542,6 +542,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "17 15100270168493013440"
+        assert "$FAR_VERSION ${hash_of(all)}" == "18 16988256691453788298"
     }
 }
