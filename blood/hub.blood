@@ -258,6 +258,8 @@ fn choose(s: State, i: u64, j: u64) -> Choice needs { std.sys.Fs, std.sys.Env, s
         // Sending a branch to GitHub is something the person asked for, so it goes on.
         if is_paused(s, node) && !r.publish { paused = node.clone(); continue }
         if node == "Local" && s.free > 0 && s.free < DISK_STOP && !r.publish { pressure = "This computer has only ${size_words(s.free)} free"; continue }
+        let lease = benchmark_state(s, node)
+        if !r.publish && !lease.is_empty() { pressure = "$lease on ${worker_name(s, node)}"; continue }
         let cap = effective_slots(s, node)
         if !r.publish && cap.slots == 0 { pressure = "Resource pressure: ${worker_name(s, node)}: ${cap.reason}"; continue }
         // Local workers share slots after their question is answered.
