@@ -17,6 +17,15 @@ fn worker_text(options: Vec<Choose>, node: str, text: str) -> str {
 // The hub records the worker ID, since a name can change before the next
 // dispatch. Leave older, unmarked reasons intact as historical observations.
 fn worker_wait_words(s: State, saved: str) -> str {
+    let prefix = "machine="
+    if saved.starts_with(prefix) {
+        for ending in [" is paused", " is updating"] {
+            if saved.ends_with(ending) && saved.len() > prefix.len() + ending.len() {
+                let node = saved[prefix.len()..saved.len() - ending.len()].clone()
+                return "${wait_machine(s, node)}$ending"
+            }
+        }
+    }
     let pressure = "Resource pressure: machine="
     if saved.starts_with(pressure) {
         let tail = saved[pressure.len()..saved.len()]
@@ -67,8 +76,8 @@ fn run_place(s: State, project: u64, r: Run) -> str {
         if wait == "$node is busy" { wait = "Busy" }
         else if wait.starts_with("$node is busy (") {
             wait = wait.replace("$node is busy (", "Busy (effective capacity ")
-        } else if wait == "$name is paused" && wait != "This project is paused" { wait = "Machine paused" }
-        else if wait == "$name is updating" { wait = "Machine updating" }
+        } else if r.waiting == "machine=$node is paused" { wait = "Machine paused" }
+        else if r.waiting == "machine=$node is updating" { wait = "Machine updating" }
         else if wait == "${r.agent} is not available on $node" { wait = "${r.agent} is not available on $label" }
         else if wait.starts_with("$node does not have fresh required capabilities: ") { wait = "$label${wait[node.len()..wait.len()]}" }
         else if wait.ends_with(" is not set up on $node. Set it up in Machines") { wait = wait.replace(" is not set up on $node. Set it up in Machines", " is not set up on $label. Set it up in Machines") }

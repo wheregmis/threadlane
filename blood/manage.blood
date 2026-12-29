@@ -128,7 +128,7 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
             if !c.agent.is_empty() { r = cast(s.team, c.agent, "") ?? move r; r.node = lead.node.clone() }
             else if last_work(p, k) is .Some(j) { r = Run { task: 0, agent: p.runs[j].agent.clone(), role: p.runs[j].role.clone(), model: p.runs[j].model.clone(), status: "", node: p.runs[j].node.clone() } }
             if last is .Some(j) && unstarted(p.runs[j]) && !c.agent.is_empty() {
-                return if assign(mut db, s.team, p, p.runs[j], r)? { "Gave $name to ${run_name(r)}." } else { busy }
+                return if assign(mut db, s.team, p, p.runs[j], r, "lead assignment")? { "Gave $name to ${run_name(r)}." } else { busy }
             }
             if away(p, k) > 0 { let wrong = put_away(mut db, s, i, k, 0)?; if !wrong.is_empty() { return move wrong } }
             r.prompt = p.tasks[k].text.clone()
