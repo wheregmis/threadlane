@@ -521,9 +521,14 @@ fn hub_step(mut db: bsqlite.Database, mut s: State) needs { std.sys.Fs, std.sys.
     for job in queue {
         let r = s.projects[job.project].runs[job.index]
         // A run with a plan has done its work and waits for an answer.
-        if r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
+        if s.projects[job.project].tasks[r.task].kind == RECOVERY_TASK || r.status == NEXT || !r.job.is_empty() || (!r.plan.is_empty() && !r.publish && !holds_until(r)) { continue }
         if seat(mut db, s, job.project, job.index)? { let _ = sync(mut db, mut s)? }
         dispatch(mut db, s, job.project, job.index)?
+        let _ = sync(mut db, mut s)?
+    }
+    if s.supervised == 0 || s.sleep.last < s.supervised || s.sleep.last - s.supervised >= 60000000000 {
+        s.supervised = s.sleep.last
+        supervise_stalls(mut db, s)?
         let _ = sync(mut db, mut s)?
     }
 }
