@@ -427,8 +427,8 @@ priv fn base_command(mut db: bsqlite.Database, mut s: State, move args: Vec<str>
         let wrong = set_base(mut db, p.id, args[1])?
         if !wrong.is_empty() { return problem(wrong) }
     }
-    let now = if n == 2 { if args[1] == "current" { "" } else { args[1].clone() } } else { p.base.clone() }
-    say("Tasks in ${p.directory} start from ${if now.is_empty() { "the folder's current commit" } else { now }}.")
+    let now = if n == 2 { if args[1] == "latest" { "" } else { args[1].clone() } } else { p.base.clone() }
+    say("Tasks in ${p.directory} start from ${if now.is_empty() { "the latest main branch on GitHub, or the folder's current commit without one" } else if now == "current" { "the folder's current commit" } else { now }}.")
     0u8
 }
 
@@ -525,6 +525,7 @@ priv fn status_command(mut s: State, verb: str, move args: Vec<str>) -> u8
         if !job.question.is_empty() { say("    ${job.question.replace("\n", "\n    ")}") }
     }
     for x in s.pulls {
+        if x.behind > 0 { count += 1; say("T-${x.task}  ${x.url}  ${x.words}\n    $BEHIND\n    Answer with: threadlane publish T-${x.task} | dismiss T-${x.task}") }
         if x.news.is_empty() { continue }
         count += 1
         say("T-${x.task}  ${x.url}  ${x.words}\n    ${news_text(x).replace("\n", "\n    ")}\n    Answer with: threadlane fix T-${x.task} | dismiss T-${x.task}")
@@ -852,7 +853,7 @@ priv fn task_command(mut db: bsqlite.Database, mut s: State, verb: str, move arg
     } else if verb == "fix" || verb == "dismiss" {
         let open = pulls_of(s, p.tasks[k].id)
         if open.is_empty() { return problem("T-${p.tasks[k].id} has no pull request.") }
-        if open.all(|x| x.news.is_empty()) { return problem("GitHub has no news for T-${p.tasks[k].id}.") }
+        if open.all(|x| x.news.is_empty() && (verb == "fix" || x.behind == 0)) { return problem("GitHub has no news for T-${p.tasks[k].id}.") }
         if verb == "dismiss" {
             for x in open { settle_news(mut db, x)? }
             say("Dismissed.")

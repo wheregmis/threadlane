@@ -576,9 +576,13 @@ to do, which days and what time, and who does it, and shows when it runs next. O
 
 A task run works in `~/.threadlane-worktrees/<task>` on its own branch,
 `threadlane-blood/<task>`, on the machine that runs it. The branch starts at the
-checkout's current commit, so uncommitted changes in the checkout are not
-included. Later runs and resumed sessions of the task reuse it. When the run
-ends, the worker commits what is left and the task shows the diff.
+newest main branch on `origin`, whatever the checkout has at that moment. If the checkout is on the
+main branch and has commits that are not pushed, or there is no `origin`, it starts at the checkout's current
+commit. Uncommitted changes are never included. To start somewhere else, set **Tasks start from** under
+the new task on the **Tasks** tab, or run `threadlane base develop`, `threadlane base current` for the checkout's
+commit, or `threadlane base latest` for the usual start. Later runs and resumed sessions of the task reuse it. When the run
+ends, the worker commits what is left and the task shows the diff. If an agent takes in a newer main branch,
+the diff still has only the task's own changes.
 
 **Open draft pull request** asks in the Inbox, then pushes the branch to `origin`
 and opens a draft with `gh`, or updates the pull request the branch already
@@ -632,8 +636,9 @@ the Inbox, once each:
   bots, are left out, because their words would reach your agent.
 
 **Ask the agent to fix this** continues the agent's session with the news. Look at the
-result, then choose **Open draft pull request** again to push it. **Dismiss** sets the news
-aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
+result, then choose **Update pull request** to push it. Until then the task, Home and the Inbox say that
+the latest changes are not on GitHub yet, and a conflict stays in the pull request's line until GitHub sees none.
+**Dismiss** sets the news aside. In a terminal: `threadlane fix T-1` or `threadlane dismiss T-1`.
 
 To hear about any other pull request or issue on github.com, paste its link as a new task and
 choose **Follow it**, or run `threadlane follow LINK`. You get what is new after that, and

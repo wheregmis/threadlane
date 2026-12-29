@@ -418,7 +418,7 @@ priv fn run_card(s: State, j: u64, resumable: bool, idle: bool, mut v: ui.View<M
             para(mut v, "waiting", run.waiting, quiet)
         }
         if !spoken(run).is_empty() { prose(mut v, "output", spoken(run), text_room(mut v, 0.0, 290.0)) }
-        if !run.changes.is_empty() { changes(run, j, idle, besides(s, s.projects[s.project]), mut v) }
+        if !run.changes.is_empty() { changes(run, j, if !idle { 0 } else if open_pull(s, s.projects[s.project], run) { 2 } else { 1 }, besides(s, s.projects[s.project]), mut v) }
     }
 }
 
@@ -481,7 +481,7 @@ fn pill(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg, who: str
 fn inbox(s: State, mut v: ui.View<Msg>) {
     let waiting = false
     for job in s.live { if !job.request.is_empty() { waiting = true } }
-    for p in s.pulls { if !p.news.is_empty() { waiting = true } }
+    for p in s.pulls { if needs_look(p) { waiting = true } }
     if !waiting {
         nothing(mut v, "tray", "Nothing needs you", "Agents ask here before they start, run a command or open a pull request, and when they need a decision.") { mut _v => }
         return
@@ -497,7 +497,7 @@ fn inbox(s: State, mut v: ui.View<Msg>) {
             if open_ask(s) == .Some(at) { request_card(s, at, many, mut v) } else { ask_line(s, job, mut v) }
         }
         for x in s.pulls {
-            if x.news.is_empty() { continue }
+            if !needs_look(x) { continue }
             for p in s.projects { if spot(p, x.task) is .Some(k) { pull_card(s, x, "${project_name(p)} · ${tag(p, k)} · ${headline(p.tasks[k].text, 50)}", mut v) } }
         }
     }
@@ -717,7 +717,7 @@ priv fn task_places(s: State, mut v: ui.View<Msg>) {
             v.text_box("label", "Tasks start from", .Fixed(110.0), .Hug, quiet)
             let field = inset(mut v)
             v.row("name", ui.Box { w: .Fill, style: field }) { mut v =>
-                entry(mut v, "name", if p.base.is_empty() { "The folder's current commit, or a branch such as origin/main" } else { "${p.base}, or type current for the folder's commit" }, s.view.base_text) { move text => .BaseText(move text) }
+                entry(mut v, "name", if p.base.is_empty() { "The latest main branch, or type a branch or current" } else if p.base == "current" { "The folder's current commit, or type latest" } else { "${p.base}, or type latest or current" }, s.view.base_text) { move text => .BaseText(move text) }
                 v.on_key(.Enter, ui.Mods {}, .SaveBase)
             }
             if !s.view.base_text.trim().is_empty() { button(mut v, "save", "", "Set branch", .Secondary, .SaveBase) }
