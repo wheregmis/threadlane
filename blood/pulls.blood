@@ -24,20 +24,37 @@ fn needs_look(p: Pull) -> bool { !p.news.is_empty() || p.behind > 0 }
 
 fn is_open(p: Pull) -> bool { p.state != "MERGED" && p.state != "CLOSED" }
 
-/// Whether the task has an open pull request of its own.
-fn open_pull(s: State, task: u64) -> bool { pulls_of(s, task).any(|x| !x.follow && is_open(x)) }
+/// Whether two runs worked in the same copy. A task has another one on each machine, with its own branch.
+priv fn same_copy(a: Run, b: Run) -> bool { a.tree == b.tree && a.node == b.node }
 
-/// The task's last finished work, if it changed something since the last push to `url`. 0 while the task is in progress.
-// shortcut: a push from outside Threadlane is not noticed, compare commits on the task's machine if that matters.
+/// Whether the branch that `run` worked on has an open pull request.
+fn open_pull(s: State, p: Project, run: Run) -> bool {
+    for x in pulls_of(s, p.tasks[run.task].id) {
+        if x.follow || !is_open(x) { continue }
+        for r in p.runs { if r.publish && r.task == run.task && same_copy(r, run) && opened_pulls(r.output).contains(x.url) { return true } }
+    }
+    false
+}
+
+/// The last finished work on the branch of `url`, if it changed something since the last push. 0 while the task is in progress.
+// shortcut: a push from outside Threadlane, or a change taken back completely, is not noticed, and a task's pull requests
+// in several repositories count as one. Compare commits on the task's machine if that matters.
 priv fn unpushed(p: Project, task: u64, url: str) -> u64 {
     let k = spot(p, task) ?? return 0
-    let (last, sent): (Option<u64>, Option<u64>) = (.None, .None)
+    let push: Option<u64> = .None
     for j in 0..p.runs.len() {
         let r = p.runs[j]
         if r.task != k { continue }
         if r.live { return 0 }
-        if r.publish { if opened_pulls(r.output).contains(url) { sent = last } }
-        else if r.status == DONE && !r.tree.is_empty() && !r.changes.is_empty() && !advisory(r.delegated) { last = .Some(j) }
+        if r.publish && opened_pulls(r.output).contains(url) { push = .Some(j) }
+    }
+    let .Some(at) = push else { return 0 }
+    let (last, sent): (Option<u64>, Option<u64>) = (.None, .None)
+    for j in 0..p.runs.len() {
+        let r = p.runs[j]
+        if r.task != k || r.publish || r.status != DONE || r.tree.is_empty() || r.changes.is_empty() || advisory(r.delegated) || !same_copy(r, p.runs[at]) { continue }
+        last = .Some(j)
+        if j < at { sent = .Some(j) }
     }
     if last is .Some(a) && sent is .Some(b) && p.runs[a].changes != p.runs[b].changes { p.runs[a].id } else { 0 }
 }
@@ -189,10 +206,13 @@ fn store_pull(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bs
     }?
 }
 
-/// Set aside the news that was on screen. Anything newer stays.
+/// Set aside what was on screen. Anything newer stays.
 fn settle_news(mut db: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx => mark_news(mut tx, p)? }?
 }
+
+/// The same for news that an agent got. Work that is not pushed still waits for the person.
+priv fn news_taken(mut tx: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } { mark_news(mut tx, Pull { behind: 0, ..p.clone() })? }
 
 priv fn mark_news(mut tx: bsqlite.Database, p: Pull) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = read_sql(mut tx, "SELECT seen, news FROM pulls WHERE task = ? AND url = ?", [num(p.task), txt(p.url)])?
@@ -306,7 +326,7 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64) needs { std.sys.F
         let r = last ?? fresh
         let prompt = "${if mine { "Fix what is below" } else { "Do what is below, if it needs anything" }} in this folder${if told.len() > 1 { " and the other repositories" } else { "" }}. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${std.text.join(told, "\n\n")}"
         let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
-        if queue(mut db, mut s, i, k, run)? { for x in pulls_of(s, task) { settle_news(mut db, x)? } }
+        if queue(mut db, mut s, i, k, run)? { for x in pulls_of(s, task) { news_taken(mut db, x)? } }
         return
     }
 }
@@ -443,6 +463,14 @@ test "work that is not on GitHub yet waits for the person until it is pushed" {
             if n != 3 { continue }
             // Set aside, it stays away until there is newer work.
             assert s.pulls[0].behind == id
+            news_taken(mut db, s.pulls[0])?
+            let _ = sync(mut db, mut s)?
+            assert waiting(s) == 1 && open_pull(s, s.projects[0], s.projects[0].runs[n])
+            // Another machine has a branch of its own, without this pull request.
+            let there = Run { node: "box", tree: "T-1-b", changes: "four", ..s.projects[0].runs[n].clone() }
+            let both = s.projects[0].clone()
+            both.runs.push(there.clone())
+            assert !open_pull(s, both, there) && unpushed(both, task, url) == id
             settle_news(mut db, s.pulls[0])?
             let _ = sync(mut db, mut s)?
             assert waiting(s) == 0
@@ -493,7 +521,7 @@ fn forward_news(mut db: bsqlite.Database, s: State) needs { std.sys.Fs } fails {
                 if text_at(rows, 0, 0) != std.json.encode(x.news) { return }
                 let id = add_task(mut tx, p.id, "GitHub news for ${tag(p, k)} · ${thread_name(x.url)}", TASK, after)?
                 let _ = enqueue(mut tx, id, by)?
-                mark_news(mut tx, x)?
+                news_taken(mut tx, x)?
             }?
             break
         }

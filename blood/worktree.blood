@@ -55,8 +55,8 @@ priv fn trunk(cwd: str) -> str needs { std.sys.Process } {
 
 /// Where a task starts if nobody chose a branch: the newest main branch on `origin`.
 /// Without one, or with commits on the local main branch that are not pushed, it is the checkout's commit.
-priv fn usual_start(cwd: str, bases: Vec<str>) -> str needs { std.sys.Process } {
-    let main = trunk(cwd)
+priv fn usual_start(cwd: str, bases: Vec<str>, from: str) -> str needs { std.sys.Process } {
+    let main = if from.is_empty() { trunk(cwd) } else { from.clone() }
     if main.is_empty() { return "HEAD" }
     fetch_branch(cwd, main)
     if git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).output == main[7..main.len()] && git(cwd, ["merge-base", "--is-ancestor", "HEAD", main.clone()]).status != DONE { return "HEAD" }
@@ -66,6 +66,15 @@ priv fn usual_start(cwd: str, bases: Vec<str>) -> str needs { std.sys.Process } 
         if fork.status == DONE { return fork.output.clone() }
     }
     main
+}
+
+/// The branch that was chosen for the work a task builds on, or empty.
+priv fn chosen_before(cwd: str, bases: Vec<str>) -> str needs { std.sys.Process } {
+    for other in bases {
+        let from = git(cwd, ["config", "--get", "branch.${branch(other)}.threadlane-from"])
+        if from.status == DONE { return from.output.clone() }
+    }
+    ""
 }
 
 /// The newest commit of the branch a task goes into that its copy already has, or empty.
@@ -92,7 +101,8 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
         if !wrong.is_empty() { return Reply { status: "Workspace failed", output: move wrong } }
         into = move found
     }
-    let start = if known.status == DONE || base == "current" { "HEAD" } else if base.is_empty() { usual_start(cwd, bases) } else if base.starts_with("pull/") { "refs/threadlane/$base" } else { base.clone() }
+    let from = if base.starts_with("origin/") { base.clone() } else if base.is_empty() { chosen_before(cwd, bases) } else { "" }
+    let start = if known.status == DONE || base == "current" { "HEAD" } else if base.is_empty() { usual_start(cwd, bases, from) } else if base.starts_with("pull/") { "refs/threadlane/$base" } else { base.clone() }
     if known.status != DONE && git(cwd, ["rev-parse", "--verify", "--quiet", "$start^{commit}"]).status != DONE {
         return Reply { status: "Workspace failed", output: "This checkout has no branch or commit $start to start from." }
     }
@@ -113,7 +123,7 @@ fn prepare(home: str, cwd: str, tree: str, bases: Vec<str>, base: str) -> Reply 
     // The task's own changes are counted from here, not from the checkout.
     let head = git(path, ["rev-parse", "HEAD"])
     let _ = git(cwd, ["config", "branch.$name.threadlane-base", head.output])
-    if base.starts_with("origin/") { let _ = git(cwd, ["config", "branch.$name.threadlane-from", base.clone()]) }
+    if !from.is_empty() { let _ = git(cwd, ["config", "branch.$name.threadlane-from", from.clone()]) }
     // The work it waited for may have taken in a newer main branch, which is not part of a review.
     let has = if base.starts_with("pull/") { "" } else { taken_in(path, name) }
     if !has.is_empty() && git(path, ["merge-base", "--is-ancestor", into.clone(), has.clone()]).status == DONE { into = move has }
@@ -153,9 +163,10 @@ fn changes_of(parts: Vec<Part>) -> str needs { std.sys.Process } {
         if base.status != DONE { return "${LEFT_OUT}Git cannot tell where this branch began." }
         // What came in from the main branch since then is not the task's own. Compare with the start and that together.
         let has = taken_in(p.path, name)
-        if !has.is_empty() && has != git(p.path, ["rev-parse", "HEAD"]).output {
-            let both = git(p.path, ["merge-tree", "--write-tree", "--no-messages", base.output.clone(), has])
-            if both.status == DONE { base = move both }
+        if !has.is_empty() {
+            // Where the two conflict, Git still writes a tree, so only those files show how the task settled it.
+            let both = git(p.path, ["merge-tree", "--write-tree", "--no-messages", base.output.clone(), has]).output.split("\n")[0].clone()
+            if git(p.path, ["cat-file", "-t", both.clone()]).output == "tree" { base.output = move both }
         }
         let sum = git(p.path, ["diff", "--shortstat", base.output.clone(), "HEAD"])
         if sum.status == DONE && sum.output.is_empty() { continue }
@@ -391,6 +402,24 @@ test "a task starts from the newest main branch, and what it takes in later is n
         assert seen.output == "a\nmore"
         take_main(b)
         assert read_diff(work_on(repo, b, "b")).files.len() == 1
+        // A conflict that the task settled does not bring in the rest of the main branch.
+        assert save_projects("$far/more", "theirs\n")
+        far_moves(far, "four")
+        assert git(b, ["fetch", "--quiet", "origin"]).status == DONE && git(b, ["merge", "--quiet", "--no-edit", "origin/main"]).status != DONE
+        assert save_projects("$b/more", "both\n")
+        let settled = work_on(repo, b, "b2")
+        assert read_diff(settled).files.len() == 3 && !settled.contains("b/four")
+        // Taking in the main branch without work of its own is no change.
+        let d = prepare(home, repo, "d", [], "").output
+        far_moves(far, "five")
+        take_main(d)
+        assert std.sys.Fs.exists("$d/five")? && changes_of(only(repo, d)).is_empty()
+        // The review of work that started from another branch leaves out what that branch had.
+        assert git(far, ["checkout", "--quiet", "-b", "develop"]).status == DONE
+        far_moves(far, "dev")
+        let _ = work_on(repo, prepare(home, repo, "e", [], "origin/develop").output, "e")
+        let f = prepare(home, repo, "f", ["e"], "").output
+        assert git(f, ["diff", "--name-only", "${git(f, ["config", "branch.${branch("f")}.$REVIEW_BASE"]).output}...HEAD"]).output == "e"
         // Work on the local main branch that is not pushed yet is not left behind.
         assert git(repo, ["commit", "--quiet", "--allow-empty", "-m", "local"]).status == DONE
         assert git(prepare(home, repo, "c", [], "").output, ["rev-parse", "HEAD"]).output == git(repo, ["rev-parse", "HEAD"]).output
