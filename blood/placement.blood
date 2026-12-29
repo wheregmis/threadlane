@@ -11,10 +11,6 @@ test "T48 workspace credits" {
 
 // Separate from role-machine, which is a hard constraint (including for delegation).
 fn fallback_key(project: u64, role: str) -> str { "fallback:$project:${role.lower()}" }
-const CREDITS_OUT: str = "workspace credits exhausted"
-fn credits_out(reply: Reply) -> bool {
-    (reply.status.starts_with("Failed") || reply.status == "Checkpoint failed" || reply.status == "Session changed") && reply.error.lower().contains("your workspace is out of credits")
-}
 
 // Owner observation, never a credential, balance, or inferred plan reset.
 // Only machine-local unavailability may permit a different destination.
@@ -163,7 +159,6 @@ test "T48 credit failure survives restart and a new Local launch grant cannot re
         assert !old.live && old.session == "linux-session" && old.tree == first.tree && old.changes == reply.changes
         assert choose(restarted, 0, 1).reason.contains("No replay")
         assert choose(restarted, 0, 2).reason.contains(CREDITS_OUT)
-        set_option(mut db, "codex-credits", "")?
         let _ = sync(mut db, mut restarted)?
         dispatch(mut db, restarted, 0, 1)?
         let _ = sync(mut db, mut restarted)?

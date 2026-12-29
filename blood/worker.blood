@@ -322,6 +322,7 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     }
     let kept_to = if root.is_empty() { place.clone() } else { root.clone() }
     let limit = (if t.hours >= 1 && t.hours <= 24 { t.hours } else { 2 }) * 3600000000000
+    let started_at = unix_now()
     let bare = t.agent != CLAUDE && t.agent != OPENCODE
     let reply = if !bare { supervise_online(cmd, dir, t.agent, place, kept_to, edit, limit, also, t.delegated, selected.folder) } else {
         if !t.delegated.is_empty() || !selected.name.is_empty() {
@@ -364,8 +365,11 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
         reply.output = "The CLI created a different session.\n${reply.output}"
     }
     if !root.is_empty() && !advisory(t.delegated) { checkpoint(mut reply, parts, if t.title.is_empty() { t.prompt } else { t.title }) }
-    if credits_out(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
+    if workspace_empty(reply) && t.agent == CODEX && !root.is_empty() && t.also.is_empty() && selected.name.is_empty() && t.delegated.is_empty() && reply.status.starts_with("Failed") {
         reply.revision = clean_revision(home, cwd, t.tree)
+    }
+    if t.agent == CODEX && selected.name.is_empty() && (workspace_empty(reply) || successful_turn(reply)) {
+        reply.default_at = if workspace_empty(reply) { unix_now() } else { started_at }
     }
     if !note.is_empty() { reply.output = "$note${reply.output}" }
     if save_projects("$dir/result", std.json.encode(reply)) { 0u8 } else { 2u8 }

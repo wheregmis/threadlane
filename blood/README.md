@@ -949,6 +949,9 @@ machine-only CLI outage can select Local Mac. Missing evidence, a busy destinati
 pools hold the run. No provider query or account change is made to find capacity.
 
 After a workspace credit failure, verify restoration with the workspace owner on the reporting machine.
+Confirmation alone leaves the shared hold in place. Within five minutes, the owner can explicitly assign
+one new task to that same worker under manual approval. No probe runs. Only a later successful Codex turn
+on the same worker's default account clears that worker's report. Unknown account scope stays held for review.
 The interrupted task stays held. For an eligible original run, the reply box accepts a separate approval bound to
 its run ID and commit, followed by new instructions. Use it only after independently checking the handoff and
 confirming there were no external actions. The matching clean task branch must already exist in the project's

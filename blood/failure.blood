@@ -18,7 +18,7 @@ const CONTINUE: str = "Your last turn was cut off by an error outside your contr
 fn judge(mut reply: Reply) needs { std.sys.Clock } {
     let wait = reply.wait
     reply.wait = 0
-    if credits_out(reply) || !reply.status.starts_with("Failed") {
+    if workspace_empty(reply) || !reply.status.starts_with("Failed") {
         reply.limit = false
         return
     }

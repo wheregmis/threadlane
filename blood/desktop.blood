@@ -235,15 +235,19 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
         }
         .Period(n) => { s.view.period = n; show_usage(mut s); s.view.figures = figures(mut db, s, s.view.use_from, s.view.use_now)?; s.view.digest = weekly_digest(mut db, digest_bounds(s.view.use_now))? }
         .Option(name, value) => {
+            if name == "credit-review" {
+                db.transaction_immediate { mut tx =>
+                    let source = text_at(tx.query("SELECT value FROM options WHERE name = 'codex-credits'")?, 0, 0)
+                    if source.is_empty() || source != value || guest_of(s, source) > 0 { return }
+                    let after = num_at(tx.query("SELECT COALESCE(MAX(id),0) FROM runs")?, 0, 0)
+                    set_option(mut tx, name, std.json.encode(CreditReview { after, at: unix_now() }))?
+                }?
+                return
+            }
             if name.starts_with("codex-check:") {
                 let node = name[12..name.len()].clone()
                 if !s.nodes.contains(node) || guest_of(s, node) > 0 || !one_of(["ready", "offline"], value) { return }
-                db.transaction_immediate { mut tx =>
-                    if value == "ready" && option_of(s, "codex-credits") == node {
-                        let _ = run_sql(mut tx, "DELETE FROM options WHERE name = 'codex-credits' AND value = ?", [txt(node)])?
-                    }
-                    set_option(mut tx, name, std.json.encode(ProviderCheck { at: unix_now(), local_only: value == "offline" }))?
-                }?
+                set_option(mut db, name, std.json.encode(ProviderCheck { at: unix_now(), local_only: value == "offline" }))?
                 return
             }
             if name == "weekly-digest" {

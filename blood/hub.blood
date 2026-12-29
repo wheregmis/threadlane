@@ -98,6 +98,8 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) windows: Vec<Window> = []
     @std.Json(omit_empty) todo: Vec<Todo> = []
     @std.Json(omit_empty) revision: str = ""
+    // Worker clock, only for default-account Codex observations.
+    default_at: i64 = 0
 }
 
 fn tree_name(task: u64, job: str) -> str {
@@ -215,8 +217,9 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     let hold = placement_hold(s, p, r)
     if !hold.is_empty() { return Choice { reason: hold } }
     let blocked = option_of(s, "codex-credits")
-    if !r.publish && r.agent == "Codex" && !blocked.is_empty() {
-        return Choice { reason: "Codex · shared $CREDITS_OUT on ${worker_name(s, blocked)}. Verify restoration there in Machines. No fallback." }
+    let recovery = if blocked.is_empty() { 0i64 } else { recovery_until(s, p, r) }
+    if !r.publish && r.agent == "Codex" && !blocked.is_empty() && recovery == 0 {
+        return Choice { reason: credit_notice(s) }
     }
     let only = if r.node.is_empty() { if r.delegated.is_empty() && !r.publish { route_for(s, s.projects[i].id, r.role) } else { home_of(s, s.projects[i].id) } } else { r.node.clone() }
     if r.node.is_empty() && !role_home_of(s, s.projects[i].id, r.role).is_empty() && guest_of(s, only) > 0 { return Choice { reason: "That team member is pinned to a guest. Choose a machine explicitly." } }
@@ -224,7 +227,10 @@ fn choose(s: State, i: u64, j: u64, born: i64 = 0) -> Choice needs { std.sys.Fs,
     let verified_until = 0i64
     let revision = option_of(s, "reviewed-copy:${r.id}")
     let detail = ""
-    if !revision.is_empty() {
+    if recovery > 0 {
+        verified_until = recovery
+        detail = "Strict · Codex · owner-confirmed restoration on ${worker_name(s, only)} · awaiting successful turn"
+    } else if !revision.is_empty() {
         let source = option_of(s, "interrupted:${p.tasks[r.task].id}")
         let primary = option_of(s, fallback_key(p.id, r.role))
         let .Some(check) = provider_check(s, "Local", unix_now()) else { return Choice { reason: "Run $source · verify Local Mac Codex availability in Machines" } }
@@ -356,8 +362,14 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                     if load_options(mut tx, mut current)? || unix_now() >= pick.verified_until { return false }
                 }
                 let original = p.runs[j]
-                run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
-                    [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session)])? == 1
+                let recovery = recovery_until(s, p, original) > 0
+                let won = run_sql(mut tx, "UPDATE runs SET node = ?, tree = ?, job = ?, waiting = ? WHERE id = ? AND live = 1 AND stop = 0 AND job = '' AND status = '$QUEUED' AND node = ? AND agent = ? AND role = ? AND tree = ? AND session = ? AND (? = 1 OR publish = 1 OR agent <> 'Codex' OR NOT EXISTS (SELECT 1 FROM options WHERE name = 'codex-credits'))",
+                    [txt(r.node), txt(r.tree), txt(dir), txt(if pick.verified_until > 0 { pick.detail.clone() } else { "" }), num(r.id), txt(original.node), txt(original.agent), txt(original.role), txt(original.tree), txt(original.session), num(if recovery { 1 } else { 0 })])? == 1
+                if won && recovery {
+                    set_option(mut tx, "credit-review", "")?
+                    set_option(mut tx, "credit-run", "${r.id}")?
+                }
+                won
             }?
             if !claimed {
                 std.sys.Fs.remove_tree(dir) ?? {}
@@ -422,8 +434,8 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
 // Match terminal failures across sessions by category. Exit codes, prompts and
 // diagnostic text can vary even for the same unknown, unsafe-to-retry error.
 fn lead_failure(reply: Reply) -> str {
+    if workspace_empty(reply) { return CREDITS_OUT }
     if reply.status.starts_with("Failed") {
-        if credits_out(reply) { return CREDITS_OUT }
         if reply.limit { return "usage limit" }
         if reply.wait > 0 { return "temporary service error" }
         return "unknown"
@@ -480,12 +492,11 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
         if r.node != "Local" { temper(mut reply) }
         note_use(mut db, s.home, r, reply)?
         save_todo(mut db, r, reply.todo)?
-        if !r.publish && r.agent == "Codex" && credits_out(reply) {
+        if !r.publish && r.agent == "Codex" && workspace_empty(reply) {
             let i = project_of(s, r.id) ?? fail bsqlite.Error.Io
             let task = s.projects[i].tasks[r.task].id
             reply.output.push("\n\nHeld · Codex shared workspace credits exhausted on ${worker_name(s, r.node)} · run ${r.id}. Check with the workspace owner. Keep the original session and edits. Verify worktree, revision and prior external actions before continuing.")
             db.transaction_immediate { mut tx =>
-                set_option(mut tx, "codex-credits", r.node)?
                 if valid_merge_oid(reply.revision) && guest_of(s, r.node) == 0 {
                     if !reply.session.is_empty() && r.node != "Local" && !r.role.is_empty() && option_of(s, fallback_key(s.projects[i].id, r.role)) == r.node {
                         reply.output.push("\n\nOnly after independently verifying a clean matching Local Mac worktree and no prior external effects, enter this exact first line in the reply box, followed by new instructions on the next line:\n${review_line(r.id, reply.revision)}")
@@ -493,7 +504,6 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
                     set_option(mut tx, "checkpoint:${r.id}", reply.revision)?
                 }
                 if s.projects[i].tasks[r.task].kind != CHAT { set_option(mut tx, "interrupted:$task", "${r.id}")? }
-                let _ = tx.exec("DELETE FROM options WHERE name LIKE 'codex-check:%'")?
                 finish(mut tx, r, reply)?
             }?
             discard(dir)
@@ -544,7 +554,7 @@ fn watch(mut db: bsqlite.Database, s: State, r: Run, lead: bool) needs { std.sys
     pending(mut job)
     let covered = !job.request.is_empty() && project_of(s, r.id) is .Some(i) && (r.delegated.is_empty() || can_delegate(s, s.projects[i], r)) && granted(s, s.projects[i], r.role, job.question)
     let delegated = r.request.is_empty() && !r.delegated.is_empty() && job.question.starts_with("Start ${agent_words(r.agent, r.model)} on ${r.node} in a worktree of ") && project_of(s, r.id) is .Some(i) && can_delegate(s, s.projects[i], r)
-    if !r.stop && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
+    if !r.stop && option_of(s, "credit-run") != "${r.id}" && !job.request.is_empty() && (covered || delegated || (r.approved && r.delegated.is_empty())) {
         // Pressing Send in Chat was the person's own yes, unless the project starts everything by itself. A retry is Threadlane's.
         let sent = !r.auto && r.tries == 0 && project_of(s, r.id) is .Some(i) && s.projects[i].tasks[r.task].kind == CHAT && mode_for(s.team, s.projects[i], r.role) == 0
         // The person approved this launch earlier, or a rule covers this tool call. Record it like any answer, for this question only.
@@ -582,7 +592,7 @@ fn deliver(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clock
                 let run = num_at(rows, i, 3)
                 if project_of(s, run) is .Some(project) && run_in(s.projects[project], run) is .Some(index) {
                     let r = s.projects[project].runs[index]
-                    if !r.publish && r.agent == "Codex" && !r.job.is_empty() && read_ticket(r.job) is .Some(ticket) && ticket.verified_until > 0 {
+                    if !r.publish && r.agent == "Codex" && !r.job.is_empty() && option_of(s, "credit-run") != "${r.id}" {
                         answer = "deny\nShared workspace credits exhausted. Review before continuing."
                     }
                 }

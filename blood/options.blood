@@ -236,16 +236,18 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     if (enabled || !option_of(s, "codex-credits").is_empty()) && guest_of(s, node) == 0 && (node == "Local" || s.ssh.contains(node)) {
         let blocked = option_of(s, "codex-credits")
         if !blocked.is_empty() {
-            para(mut v, "credits", "Codex · shared workspace credits exhausted on ${worker_name(s, blocked)}. Verify restoration with the workspace owner before confirming.", muted(mut v))
+            para(mut v, "credits", credit_notice(s), muted(mut v))
+            if blocked == node && (std.json.decode<i64>(option_of(s, "credit-source:$node")) ?? 0) > 0 {
+                para(mut v, "restore", "After restoration, explicitly assign a new task here within five minutes. It requires approval. Only a successful Codex turn clears this worker’s hold.", muted(mut v))
+                button(mut v, "restored", "", "I verified restoration for this worker", .Secondary, .Option("credit-review", node.clone()))
+            }
         }
-        if blocked.is_empty() || blocked == node {
+        if blocked.is_empty() {
             let state = if provider_check(s, node, s.now) is .Some(c) { "${if c.local_only { "Machine-only outage" } else { "Available" }} · owner verified ${s.now - c.at}s ago" } else { "Unknown or stale" }
             para(mut v, "provider-state", "Codex · $state", muted(mut v))
             para(mut v, "scope", "Preferred placement · confirm only after checking Codex uses the same default account and workspace on both machines, with quota available. Valid for five minutes. Never confirm a shared outage as machine-only.", muted(mut v))
-            button(mut v, "confirmed", "", if blocked.is_empty() { "Verified Codex available here" } else { "Verified workspace credits restored and Codex available" }, .Secondary, .Option(provider_key(node), "ready"))
-            if blocked.is_empty() {
-                button(mut v, "outage", "", "Verified machine-only CLI outage", .Secondary, .Option(provider_key(node), "offline"))
-            }
+            button(mut v, "confirmed", "", "Verified Codex available here", .Secondary, .Option(provider_key(node), "ready"))
+            button(mut v, "outage", "", "Verified machine-only CLI outage", .Secondary, .Option(provider_key(node), "offline"))
         }
     }
 }
