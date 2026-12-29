@@ -207,12 +207,37 @@ priv fn message_box(s: State, mut v: ui.View<Msg>) {
         v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             who_menu(s, mut v)
             push(mut v)
-            if k is .Some(at) && !active(s, at) { ui.kit.icon_button(mut v, "fresh", "Start over with ${chosen(s)}", "plus", .Sm, .Ghost, theme(v), .PutAway(p.tasks[at].id, ARCHIVED)) }
+            if k is .Some(at) && !active(s, at) { button(mut v, "fresh", "plus", "New chat", .Quiet, .PutAway(p.tasks[at].id, ARCHIVED)) }
             // The phone's photos cannot be chosen yet.
-            if phone(mut v) {} else if small { ui.kit.icon_button(mut v, "attach", "Attach", "photo", .Sm, .Ghost, theme(v), .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
+            if phone(mut v) {} else if small { icon_button(mut v, "attach", "Attach", "photo", .Quiet, .AddPics) } else { button(mut v, "attach", "photo", "Attach", .Quiet, .AddPics) }
             button(mut v, "Send", "arrow.up", "Send", .Primary, .Submit)
         }
     }
+}
+
+/// The lines of an answer from GitHub that only the agent needs, such as the data of a pull request, or 0. In a
+/// conversation they would push everything else away.
+priv fn github_data(r: Run) -> u64 {
+    if !r.publish || r.status != DONE { return 0 }
+    let text = r.output.trim()
+    let many = std.text.lines(text).len()
+    if text.starts_with("{") || text.starts_with("[") || many > 20 { many } else { 0 }
+}
+
+test "Chat leaves out what GitHub answered to an agent, and keeps what a person reads" {
+    let r = Run { task: 0, agent: "Codex", publish: true, status: DONE, output: "{\"number\": 7,\n\"title\": \"Export\"}" }
+    assert github_data(r) == 2
+    r.output = "[]"
+    assert github_data(r) == 1
+    r.output = "https://github.com/acme/web/pull/7"
+    assert github_data(r) == 0
+    r.output = std.text.join(Vec.filled<str>(21, "- a line"), "\n")
+    assert github_data(r) == 21
+    r.status = DEED_FAILED
+    assert github_data(r) == 0
+    r.status = DONE
+    r.publish = false
+    assert github_data(r) == 0
 }
 
 /// One message and what came of it.
@@ -242,7 +267,11 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
             push(mut v)
             copy_button(s, r, mut v)
         }
-        if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
+        if github_data(r) > 0 {
+            let quiet = muted(mut v)
+            para(mut v, "read", "GitHub's answer went to the agent, ${github_data(r)} line${if github_data(r) == 1 { "" } else { "s" }}.", quiet)
+        }
+        else if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
         if at is .Some(n) { request_card(s, n, 0, mut v) }
         else if r.live { busy_line(r, mut v) }
         let made = made_by(r)
