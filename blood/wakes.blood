@@ -83,17 +83,21 @@ fn mark_told(mut db: bsqlite.Database, runs: Vec<u64>) needs { std.sys.Fs } fail
 
 /// Why a task of the lead does not get on, or empty. No model looks at this. What waits in a queue, for another task or
 /// for the person is not stuck.
-fn stuck_words(p: Project, r: Run) -> str needs { std.sys.Fs, std.sys.Clock } {
+fn stuck_words(p: Project, r: Run, w: SleepWatch = SleepWatch {}) -> str needs { std.sys.Fs, std.sys.Clock } {
     let now = unix_now().to_u64()
-    if r.stop || r.since == 0 || r.since + STUCK > now || !r.request.is_empty() || r.due > now { return "" }
+    let observed = observed_quiet(w, r.node, !r.job.is_empty())
+    if observed < STUCK || r.waiting == WAKE_WAIT || r.stop || r.since == 0 || r.since + STUCK > now || !r.request.is_empty() || r.due > now { return "" }
     if r.job.is_empty() {
         if r.waiting.is_empty() || !unmet(p, r.task).is_empty() || r.waiting.ends_with(" is busy") || r.waiting.contains(" is busy (") || r.waiting.starts_with("Resource pressure: ") || r.waiting.starts_with("Benchmark ") || r.waiting.contains(" already has ") { return "" }
-        return "It has not started for ${time_words((now - r.since).to_i64())}: ${r.waiting} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
+        return "It has not started for ${time_words((if now - r.since < observed { now - r.since } else { observed }).to_i64())}: ${r.waiting} You can \"run\" it with another \"agent\" that can start. If only the person can change this, tell them what to do."
     }
     // It may start, and its worker waits for a free place on this computer.
     if r.status == APPROVED { return "" }
-    let sign = (stamp("${r.job}/progress") / 1000000000).to_u64()
-    let quiet = now - if sign > r.since && sign <= now { sign } else { r.since }
+    let seen = stamp("${r.job}/progress") / 1000000000
+    if seen > now.to_i64() { return "" }
+    let sign = if seen > 0 { seen.to_u64() } else { 0 }
+    let elapsed = now - if sign > r.since { sign } else { r.since }
+    let quiet = if elapsed < observed { elapsed } else { observed }
     if quiet < STUCK { return "" }
     "Its agent, ${run_name(r)}, has shown nothing new for ${time_words(quiet.to_i64())}. You cannot write to it while it runs. Tell the person, and say whether you would wait or stop it. The last it showed:\n${short_label(r.output, 1500)}"
 }
@@ -118,7 +122,7 @@ fn follow_up(mut db: bsqlite.Database, s: State) needs { std.sys.Fs, std.sys.Clo
                 let before = told.len()
                 if r.live {
                     if r.request == ASK_REQUEST && !owner_asks(r) && !r.told { heads.push("$name asks something"); parts.push("$title\n$ASKS\n${short_label(r.output, 4000)}"); told.push(r.id) }
-                    let words = if r.told || r.slow { "" } else { stuck_words(p, r) }
+                    let words = if r.told || r.slow { "" } else { stuck_words(p, r, s.sleep) }
                     if !words.is_empty() {
                         heads.push("$name does not get on")
                         parts.push("$title\n$words")

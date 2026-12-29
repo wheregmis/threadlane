@@ -487,10 +487,15 @@ fn valid_label(name: str) -> bool {
 /// Where a worker says that it is there. The version keeps a hub away from a mounted worker of another build.
 fn stamp_path(pool: str, node: str) -> str { "$pool/worker$RELAY_VERSION-$node" }
 
+// Mounted workers may write an mtime using a slightly different clock. Reject large
+// future stamps (for example after wall-clock rollback) without flapping on small skew.
+fn heartbeat_fresh(age: i64) -> bool { age >= -CLOCK_SKEW && age <= 20000000000 }
+
 fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
     let path = stamp_path(pool, node)
     let meta = std.sys.Fs.stat(path) ?? return .None
-    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
+    let age = std.sys.Clock.wall().ns - meta.modified.ns
+    if !heartbeat_fresh(age) { return .None }
     let raw = std.sys.Fs.read_text(path) ?? return .None
     .Some(std.json.decode<Vec<str>>(raw) ?? return .None)
 }
@@ -580,4 +585,12 @@ test "a run that was stopped shows what the agent did, not its raw stream" {
     let quiet = Reply { status: "Stopped", output: "{\"type\":\"system\"}\n" }
     unpack(mut quiet, 1)
     assert quiet.output == "It ended before it said anything."
+}
+
+test "heartbeats tolerate small mount clock skew but reject stale or far future stamps" {
+    assert heartbeat_fresh(-1000000000)
+    assert heartbeat_fresh(0)
+    assert heartbeat_fresh(20000000000)
+    assert !heartbeat_fresh(-6000000000)
+    assert !heartbeat_fresh(20000000001)
 }
