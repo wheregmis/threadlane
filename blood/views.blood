@@ -86,12 +86,25 @@ fn task_row(p: Project, k: u64, now: i64, mut v: ui.View<Msg>, tight: bool = fal
     let st = ui.Style { hover_bg: .Some(rgb(v, CARD)), bg: .Some(ui.Color.clear()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
     let status = state(p, k)
     let name = headline(p.tasks[k].text, 90)
-    press(mut v, "task$k", "${tag(p, k)}, $name, $status", 0u8, ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
+    let small = tight || narrow(mut v)
+    let who = worker_line(p, k)
+    let when = ended_ago(p, k, now)
+    let detail = "$who${if !who.is_empty() && !when.is_empty() { " · " } else { "" }}$when"
+    press(mut v, "task$k", "${tag(p, k)}, $name, $status${if detail.is_empty() { "" } else { ", $detail" }}", 0u8, ui.Box { h: .Fixed(if small && !detail.is_empty() { 48.0 } else { 40.0 }), align: .Center, gap: 12.0 }, st, .Task(k)) { mut v =>
         let quiet = meta(mut v)
         let title = body(mut v)
         v.text_box("id", tag(p, k), .Fixed(44.0), .Hug, quiet)
-        v.text_box("title", name, .Fill, .Hug, title)
-        run_columns(mut v, worker_line(p, k), ended_ago(p, k, now), status, tight)
+        if small {
+            // Give the prompt the space of the former worker column, keeping its metadata below.
+            v.col("summary", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("title", name, .Fill, .Hug, title)
+                if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Hug, quiet) }
+            }
+            v.row("slot", ui.Box { w: .Fixed(116.0) }) { mut v => chip(mut v, "state", status) }
+        } else {
+            v.text_box("title", name, .Fill, .Hug, title)
+            run_columns(mut v, who, when, status)
+        }
     }
 }
 
@@ -772,4 +785,25 @@ test "archived tasks are discoverable from a board with no active tasks" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.control(body.child("list").child("task0").child("action")).is_some()
     assert w.control(body.child("modes").child("archived").child("action")).is_none()
+}
+
+test "compact task rows keep the title wide and the worker and time below it" {
+    let s = State { now: 100000 }
+    s.projects[0].directory = "/dev/threadlane"
+    s.projects[0].tasks = [Task { id: 1, text: "A task with a long name that needs space" }]
+    s.projects[0].runs = [Run { task: 0, agent: "Claude", node: "remote", status: DONE, at: 99900 }]
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Layout(1), mut cmds)
+    let base = ui.key("window").child("middle").child("project").child("list").child("task0")
+    let w = ui.Scene.open<Msg>(2048, 860.0, 560.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // The list row stays actionable and its title gets the old worker column.
+    assert w.control(base.child("action")).is_some()
+    let .Some(title) = w.rect_of(base.child("face").child("summary").child("title")) else { assert false; return }
+    let .Some(detail) = w.rect_of(base.child("face").child("summary").child("detail")) else { assert false; return }
+    assert title.w > 200.0 && detail.y > title.y && detail.w == title.w
+    on(mut s, .Task(0), mut cmds)
+    assert s.task == .Some(0)
 }
