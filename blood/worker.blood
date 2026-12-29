@@ -678,10 +678,14 @@ test "mounted worker heartbeat remains fresh through long awake work and observe
         }
         let ticket = Ticket { node: "mac", agent: CODEX, prompt: "next job" }
         assert ticket_awake(w, ticket)
-        assert roster("/pool", "mac").is_some()
+        // Fake filesystem metadata does not share the virtual wall clock. Verify
+        // the heartbeat's actual monotonic renewal cadence and persisted roster.
+        assert w.last >= last && w.last - last < 5000000000
+        assert (std.sys.Fs.read_text(stamp) ?? "") == agents
         std.sys.Clock.sleep(std.time.seconds(28800))
-        let _ = mounted_heartbeat(mut w, path, stamp, agents, last)
+        let renewed = mounted_heartbeat(mut w, path, stamp, agents, last)
         assert !ticket_awake(w, ticket)
-        assert roster("/pool", "mac").is_some()
+        assert renewed == w.last
+        assert (std.sys.Fs.read_text(stamp) ?? "") == agents
     }
 }
