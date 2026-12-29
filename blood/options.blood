@@ -217,6 +217,7 @@ fn machine_options(s: State, node: str, mut v: ui.View<Msg>) {
     if p.id > 0 && role_eligible(s, node, p.id) && s.nodes.len() > 1 && !s.team.is_empty() {
         rule(mut v, "roles-line")
         v.text("roles", "Team placement · ${project_name(p)}", strong(mut v))
+        para(mut v, "role-build", "A role pin limits placement even when another machine has Blood. For verification, check the compiler above and confirm the exact commit on the selected machine. Review can run without Blood.", meta(mut v))
         for m in s.team {
             let pin = role_home_of(s, p.id, m.name)
             v.row("role-${m.name}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
