@@ -169,7 +169,7 @@ fn feed_lines(mut db: bsqlite.Database, s: State, mut from: Shown) -> Vec<str> n
     move out
 }
 
-priv fn run_spot(s: State, id: u64) -> Option<(u64, u64)> {
+fn run_spot(s: State, id: u64) -> Option<(u64, u64)> {
     for i in 0..s.projects.len() { for j in 0..s.projects[i].runs.len() { if s.projects[i].runs[j].id == id && away(s.projects[i], s.projects[i].runs[j].task) != DELETED { return .Some((i, j)) } } }
     .None
 }

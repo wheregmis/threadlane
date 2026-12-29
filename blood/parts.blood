@@ -134,6 +134,18 @@ fn row_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, move msg: 
     }
 }
 
+/// The text of an answer cannot be selected, so this puts all of it on the clipboard. The phone has no way to do that yet.
+fn copy_button(s: State, r: Run, mut v: ui.View<Msg>) {
+    if phone(mut v) || r.live || r.publish || spoken(r).is_empty() { return }
+    let done = s.view.copied == r.id
+    row_button(mut v, "copy", if done { "Copied" } else { "Copy" }, if done { "Copied the answer" } else { "Copy the answer" }, .Copy(r.id))
+}
+
+/// The end of what is shown of a long list, with the number left out.
+fn rest(mut v: ui.View<Msg>, label: str, left: u64) {
+    v.row("rest", ui.Box { justify: .Center }) { mut v => row_button(mut v, "more", "$label ($left)", "$label, $left left", .More) }
+}
+
 fn button_sized(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
     let (bg, hover, edge, color) = match kind {
         .Accent => (rgb(v, BLOOD), rgb(v, 0xc01a32), rgb(v, BLOOD), WHITE)

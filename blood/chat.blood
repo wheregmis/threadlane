@@ -77,9 +77,11 @@ fn chat_machine(s: State) -> str {
 /// The conversation with whoever is chosen, on the chosen machine. A member keeps it on another CLI too.
 fn talk_with(s: State) -> Option<u64> {
     let p = s.projects[s.project]
+    // This looks through the same runs, so once is enough.
+    let machine = chat_machine(s)
     for n in 0..p.runs.len() {
         let r = p.runs[p.runs.len() - 1 - n]
-        if r.node == chat_machine(s) && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
+        if r.node == machine && (!r.role.is_empty() || r.agent == AGENTS[s.view.agent]) && r.role == s.view.role && p.tasks[r.task].kind == CHAT && away(p, r.task) == 0 { return .Some(r.task) }
     }
     .None
 }
@@ -98,21 +100,49 @@ fn talk_mark(s: State) -> str {
 
 fn chat_column() -> ui.Id { ui.key("window").child("middle").child("project").child("page").child("column") }
 
+// How many messages are drawn at first, and with each press for more. Every one of them costs time in every frame.
+const TALK_STEP: u64 = 30
+
 /// Show the newest message, once the next frame has a place for it.
-fn show_latest(mut s: State) { s.view.back = false; s.view.jump = true }
+fn show_latest(mut s: State) {
+    s.view.back = false
+    s.view.jump = true
+    let count = talk_runs(s.projects[s.project]).len()
+    // The start moves ten messages at a time, so a new one at the end rarely moves the rest.
+    s.view.skip = if count > TALK_STEP { (count - TALK_STEP) / 10 * 10 } else { 0 }
+}
+
+priv fn talk_runs(p: Project) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { all.push(i) } }
+    all
+}
 
 /// Moves the thread there. A command cannot scroll, so the window's loop calls this between frames. A scroll that is
 /// sent past its end comes to rest at the end.
 fn keep_latest(mut s: State, mut scene: ui.Scene<Msg>) {
+    let thread = chat_column().child("talk").child("thread")
+    let now = scene.now_ns
+    if s.view.hold is .Some(was) {
+        // Earlier messages came in above the ones on screen, and push them down by their own height.
+        let all = talk_runs(s.projects[s.project])
+        if was >= all.len() { s.view.hold = .None }
+        else if scene.rect_of(thread.child("turn${all[s.view.skip]}")) is .Some(top) && scene.rect_of(thread.child("turn${all[was]}")) is .Some(old) {
+            if s.view.hold_for == 8 { s.view.hold_at = top.y }
+            let _ = scene.eph.scroll_by(thread, old.y - s.view.hold_at, 10000000.0, now)
+            s.view.hold_for -= 1
+            if s.view.hold_for == 0 { s.view.hold = .None }
+        }
+        scene.invalidate()
+    }
     if !s.view.jump { return }
     s.view.jump = false
-    let now = scene.now_ns
-    let _ = scene.eph.scroll_by(chat_column().child("talk").child("thread"), 10000000.0, 10000000.0, now)
+    let _ = scene.eph.scroll_by(thread, 10000000.0, 10000000.0, now)
     scene.invalidate()
 }
 
 fn follow_talk(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) {
-    if !s.view.jump { return }
+    if !s.view.jump && s.view.hold is .None { return }
     let at = r.find_slot(ui.app.MAIN) ?? return
     let .Some(w) = r.take_slot(at) else { return }
     keep_latest(mut s, mut w.session.scene)
@@ -132,7 +162,12 @@ fn transcript(s: State, mut v: ui.View<Msg>) {
                     v.scroll("thread", ui.Box { h: .Fill, w: .Fill, gap: 22.0 }) { mut v =>
                         let quiet = muted(mut v)
                         for i in 0..p.messages.len() { para(mut v, "draft$i", "Never sent: ${p.messages[i]}", quiet) }
-                        for i in 0..p.runs.len() { if in_talk(p, p.runs[i]) { exchange(s, i, mut v) } }
+                        let all = talk_runs(p)
+                        let first = if s.view.skip < all.len() { s.view.skip } else { 0 }
+                        if first > 0 { rest(mut v, "Show earlier messages", first) }
+                        // As high as the button, so nothing moves when the last of them come in.
+                        else if all.len() > TALK_STEP { v.row("start", ui.Box { h: .Fixed(tap_high(mut v)), align: .Center, justify: .Center }) { mut v => let small = meta(mut v); v.text("words", "The conversation starts here", small) } }
+                        for n in first..all.len() { exchange(s, all[n], mut v) }
                         v.spacer("end", .Fixed(1.0), .Fixed(2.0))
                     }
                 }
@@ -202,13 +237,15 @@ priv fn exchange(s: State, i: u64, mut v: ui.View<Msg>) {
             if !r.live && r.status != DONE { chip(mut v, "state", r.status) }
             let when = if r.live { "" } else { ago(s.now, r.at) }
             if !when.is_empty() { v.text("when", when, quiet) }
+            push(mut v)
+            copy_button(s, r, mut v)
         }
         if !spoken(r).is_empty() { prose(mut v, "output", spoken(r), text_room(mut v, CHAT_WIDE, 0.0)) }
         if at is .Some(n) { request_card(s, n, 0, mut v) }
         else if r.live { busy_line(r, mut v) }
         let made = made_by(r)
         for id in made { handed(s, id, mut v) }
-        if s.projects.any(|q| !under_way(q, made).is_empty()) {
+        if !made.is_empty() && s.projects.any(|q| !under_way(q, made).is_empty()) {
             v.row("all", ui.Box { justify: .End }) { mut v => row_button(mut v, "stop-all", "Stop all", "Stop all tasks from this message", .StopAll(r.id)) }
         }
     }
