@@ -109,6 +109,11 @@ test("an iPhone pairs with the Mac by scanning one code", { skip: process.platfo
   serve = run(helper, "serve", board);
   session = await talk("again");
   await until(() => session.got() === "AGAIN");
+  // Far more than a frame each way, as a real board is.
+  const much = 2_600_000;
+  session.socket.write("x".repeat(much));
+  await until(() => session.got().length >= 5 + much);
+  assert.ok(session.got() === "AGAIN" + "X".repeat(much));
 
   // Neither kind of code works for the other.
   const node = (args, input = "") => new Promise((resolve) => {
