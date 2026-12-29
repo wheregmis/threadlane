@@ -5,7 +5,8 @@ namespace threadlane
 // over there, so tasks, agents and rules stay in one place. Whoever may sign in there by SSH can do all of it anyway.
 
 // Raise this whenever a build before would read a call, a click or a view differently.
-const FAR_VERSION: u64 = 19
+// v20 uses the corrected Blood 0.0.26 content hash. Old peers must reconnect with a matching version.
+const FAR_VERSION: u64 = 20
 // A whole board comes in parts of about this size.
 const PART_LIMIT: u64 = 4000000
 const PART_MOST: u64 = 67108864
@@ -546,6 +547,6 @@ test "a change to what linked computers exchange comes with a new version" {
             }
         }
         // If this fails, raise FAR_VERSION, then write the new version and number here.
-        assert "$FAR_VERSION ${hash_of(all)}" == "19 16626679312731597909"
+        assert "$FAR_VERSION ${hash_of(all)}" == "20 13088424197683857428"
     }
 }

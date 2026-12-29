@@ -27,7 +27,7 @@ This installs **Threadlane** and the `threadlane` command. Update it later in **
 
 ## Develop
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), then run these from this folder:
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), then run these from this folder:
 
 ```sh
 make run     # build and start the app

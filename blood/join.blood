@@ -390,7 +390,7 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
     let folder = std.path.file_name(dir) ?? ""
     let from = git(dir, ["remote", "get-url", "origin"])
     let (url, _) = far_url(if from.status == DONE { from.output.clone() } else { "" })
-    let label = "${plain_folder(folder)}-${hash_of(if url.is_empty() { "$dir ${git(dir, ["rev-list", "--max-parents=0", "HEAD"]).output}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
+    let label = "${plain_folder(folder)}-${identity_hash(if url.is_empty() { "$dir ${git(dir, ["rev-list", "--max-parents=0", "HEAD"]).output}" } else { "$url ${git(dir, ["rev-parse", "--show-prefix"]).output}" })}"
     let to = fetch_there(home, mut j, dir, label, seen, had)
     if to.is_empty() { return }
     let next = Station { node: j.host.clone(), workspace: if had.workspace.starts_with("/") { had.workspace.clone() } else { to.clone() } }

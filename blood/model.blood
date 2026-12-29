@@ -327,7 +327,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChatChange(op, a, b, text, time) => {
             let f = chat_field(s, s.projects[i].draft)
             let before = f.value.clone()
-            let _ = f.apply_change(ui.FieldChange { operation: chat_operation(op), selection: ui.FieldSelection { anchor: a, caret: b }, text: text.clone(), time_ns: time })
+            let _ = f.apply_change(ui.FieldChange { operation: chat_operation(op), selection: ui.doc.Selection { anchor: a, caret: b }, text: text.clone(), time_ns: time })
             s.chat_field = move f
             if s.chat_field.value != before { on(mut s, .Edit(s.chat_field.value.clone()), mut cmds) }
         }
