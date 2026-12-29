@@ -657,6 +657,26 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 
 ## Run over SSH
 
+Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
+`you@192.168.1.50`, and choose the project. Threadlane then signs in there and
+
+1. shows the computer's key if SSH has not met it before, and asks whether to trust it,
+2. installs its own version there, with `install.sh`,
+3. gets the project into `~/threadlane` there. It clones it from its origin. If that computer may not read it, the
+   commits of your current branch are copied over SSH,
+4. writes the settings file and says what is left for you, such as signing in to Codex.
+
+In a terminal, in the project's folder: `threadlane machines add build-1`.
+
+It needs an SSH sign-in without a password, so run `ssh-copy-id build-1` once if you have none. The other computer is
+a Mac with Apple silicon or Linux, with Git and curl. An address goes into `~/.ssh/config` under the name you give it.
+
+A machine can have several projects, each in its own folder. Select the machine and choose **Set up … here** for the
+next one. Tasks of a project that was not set up there wait or run somewhere else. After `threadlane machines forget
+build-1`, the program and folders there stay until you delete them.
+
+The rest of this part is about how it works, and about setting up a worker by hand.
+
 The desktop runs one OpenSSH connection per alias. Blood transports prompts,
 approval questions, decisions, results and session IDs over that channel.
 Each side keeps its own private files. The checkout, agent credentials and
@@ -684,6 +704,9 @@ checkout path. For example
 ```json
 {"node":"build-1","workspace":"/Users/runner/src/my-app"}
 ```
+
+That folder then gets the work of every project. A worker that **Add machine** set up also has a `projects` list with a
+folder for each.
 
 Choose an alias that starts with a letter or digit and uses letters, digits,
 hyphens and underscores. Reserve `Local` for the desktop. Use one alias per

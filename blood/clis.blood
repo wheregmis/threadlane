@@ -83,6 +83,15 @@ priv fn ask_cli(args: Vec<str>, seconds: u64) -> Reply needs { std.sys.Process }
     execute(cmd)
 }
 
+/// "yes", "no" or empty when the CLI does not say.
+fn signed_in(a: u64) -> str needs { std.sys.Process } {
+    match a {
+        CODEX => if ask_cli(["codex", "login", "status"], 20).status == DONE { "yes" } else { "no" }
+        CLAUDE => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
+        _ => ""
+    }
+}
+
 /// Look at every CLI. Slow, so it runs in a process of its own.
 fn check_clis() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let home = base_dir()
@@ -98,11 +107,7 @@ fn check_clis() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
                 let bytes = std.bytes.of_str(raw)
                 c.latest = version_in(value(std.json.Cursor.new(bytes.view_of()), "version"))
             }
-            c.signed = match a {
-                CODEX => if ask_cli(["codex", "login", "status"], 20).status == DONE { "yes" } else { "no" }
-                CLAUDE => if ask_cli(["claude", "auth", "status"], 20).output.replace(" ", "").contains("\"loggedIn\":true") { "yes" } else { "no" }
-                _ => ""
-            }
+            c.signed = signed_in(a)
         }
         all.push(move c)
     }
