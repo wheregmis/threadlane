@@ -275,9 +275,9 @@ fn enqueue(mut db: bsqlite.Database, task: u64, r: Run, turn: Turn = .Now, sourc
     if made == 0 { return 0 }
     let id = db.last_insert_rowid().to_u64()
     // Display metadata only. A resolved chat default can have the same node as
-    // an explicit choice. Keep only pending placements, keyed by run and node.
+    // an explicit choice. A live job can retry without a session, so keep its source until it ends.
     if !source.is_empty() && !r.node.is_empty() && r.session.is_empty() {
-        let _ = db.exec("DELETE FROM options WHERE name GLOB 'placement:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 11) AS INTEGER) AND live = 1 AND job = '')")?
+        let _ = db.exec("DELETE FROM options WHERE name GLOB 'placement:*' AND NOT EXISTS (SELECT 1 FROM runs WHERE id = CAST(substr(options.name, 11) AS INTEGER) AND live = 1)")?
         set_option(mut db, "placement:$id:${r.node}", source)?
     }
     store_pictures(mut db, id, r.images)?

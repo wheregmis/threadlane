@@ -135,7 +135,8 @@ fn change_board(mut db: bsqlite.Database, s: State, i: u64, lead: Run, c: Change
             r.tree = if p.tasks[k].kind == GOAL { "" } else { "*" }
             r.approved = true
             clear_wait(mut db, c.task)?
-            if enqueue(mut db, c.task, r)? == 0 { busy } else { "Started $name with ${run_name(r)}." }
+            let started = db.transaction_immediate { mut tx => enqueue(mut tx, c.task, r, .Now, "lead assignment")? }?
+            if started == 0 { busy } else { "Started $name with ${run_name(r)}." }
         }
     }
 }
