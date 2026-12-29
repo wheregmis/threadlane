@@ -7,8 +7,9 @@ namespace threadlane
 @derive(std.Json) struct Joining {
     id: str = ""
     host: str = ""
-    // Set when the person typed an address, which then goes into the SSH settings under the name in `host`.
+    // The SSH endpoint and human label are separate from the durable worker ID in host.
     address: str = ""
+    label: str = ""
     project: u64 = 0
     // Explicit remote folder for an existing checkout or a non-Git read-only project.
     folder: str = ""
@@ -30,8 +31,7 @@ const JOIN_STEPS: [str; 4] = ["Connect", "Install Threadlane", "Get the project"
 const JOIN_FILE: str = "setup.json"
 
 // These run there, so they are plain sh. What they answer starts with a mark, because a startup file can print too.
-const LOOK_THERE: str = "echo \"tl:system=$$(uname -s)\"\necho \"tl:version=$$(\"$$HOME/.local/bin/threadlane-blood\" --version 2>/dev/null | tail -n 1)\"\ncommand -v curl >/dev/null 2>&1 && echo tl:curl=yes\nif command -v git >/dev/null 2>&1; then if [ \"$$(uname -s)\" != Darwin ] || xcode-select -p >/dev/null 2>&1; then echo tl:git=yes; fi; fi\nif [ -f \"$$HOME/.threadlane-worker.json\" ]; then echo \"tl:config=$$(tr -d '\\n' < \"$$HOME/.threadlane-worker.json\")\"; fi\necho tl:end=yes"
-const INSTALL_THERE: str = "file=$$(mktemp) || exit 1\ntrap 'rm -f \"$$file\"' EXIT\ncurl -fsSL -o \"$$file\" \"https://raw.githubusercontent.com/wheregmis/threadlane/v$$1/blood/install.sh\" || { echo \"cannot download Threadlane $$1\" >&2; exit 1; }\nTHREADLANE_RELEASES=\"https://github.com/wheregmis/threadlane/releases/download/v$$1\" sh \"$$file\" </dev/null"
+const LOOK_THERE: str = "echo \"tl:system=$$(uname -s)\"\necho \"tl:arch=$$(uname -m)\"\necho \"tl:version=$$(\"$$HOME/.local/bin/threadlane-blood\" --version 2>/dev/null | tail -n 1)\"\ncommand -v curl >/dev/null 2>&1 && echo tl:curl=yes\nif command -v git >/dev/null 2>&1; then if [ \"$$(uname -s)\" != Darwin ] || xcode-select -p >/dev/null 2>&1; then echo tl:git=yes; fi; fi\nif [ -f \"$$HOME/.threadlane-worker.json\" ]; then echo \"tl:config=$$(tr -d '\\n' < \"$$HOME/.threadlane-worker.json\")\"; fi\necho tl:end=yes"
 // Arguments: the label of the project, its folder name, two addresses of its repository, a folder that may have it
 // already, and "copy" when the repository comes through standard input. An existing folder is never written to.
 const FETCH_THERE: str = "label=$$1 name=$$2 url=$$3 other=$$4 old=$$5 way=$$6
@@ -69,7 +69,7 @@ const SAVE_THERE: str = "umask 077\nto=\"$$HOME/.threadlane-worker.json\" lock=\
 const MAP_THERE: str = "cd -- \"$$1\" 2>/dev/null || exit 1\nfolder=$$(pwd -P) || exit 1\n[ \"$$folder\" != / ] && [ \"$$folder\" != \"$$HOME\" ] || exit 1\nif [ \"$$2\" = git ]; then\n  got=$$(git rev-list --max-parents=0 HEAD 2>/dev/null) || exit 1\n  url=$$(git remote get-url origin 2>/dev/null || :)\n  if [ -n \"$$4\" ]; then\n    case \"$$url\" in http://*@*|https://*@*) scheme=$${url%%://*}; rest=$${url#*://}; url=\"$$scheme://$${rest#*@}\" ;; esac\n    [ -n \"$$url\" ] && { [ \"$${url%.git}\" = \"$${4%.git}\" ] || { [ -n \"$$5\" ] && [ \"$${url%.git}\" = \"$${5%.git}\" ]; }; } || exit 1\n  else\n    [ -n \"$$3\" ] && [ \"$$got\" = \"$$3\" ] || exit 1\n  fi\nelse\n  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then exit 1; fi\nfi\necho \"tl:folder=$$folder\""
 
 /// The value of a line such as `tl:git=yes` in what a computer answered.
-priv fn said_there(output: str, name: str) -> str {
+fn said_there(output: str, name: str) -> str {
     let mark = "tl:$name="
     for line in std.text.lines(output) { if line.starts_with(mark) { return line[mark.len()..line.len()].trim() } }
     ""
@@ -81,7 +81,7 @@ fn ssh_settings() -> str needs { std.sys.Env } {
 }
 
 /// Run a script there. `feed` is a file here that it reads as its input.
-priv fn run_there(node: str, script: str, args: Vec<str>, seconds: u64, feed: str = "") -> Reply needs { std.sys.Env, std.sys.Process } {
+fn run_there(node: str, script: str, args: Vec<str>, seconds: u64, feed: str = "") -> Reply needs { std.sys.Env, std.sys.Process } {
     let ssh = ssh_plain(node, ssh_settings(), if feed.is_empty() { ["-n"] } else { [] })
     // SSH hands this to the login shell there as one line, whichever shell that is.
     let line = "/bin/sh -c ${quoted(script)} threadlane"
@@ -100,7 +100,7 @@ priv fn run_there(node: str, script: str, args: Vec<str>, seconds: u64, feed: st
 }
 
 /// The last thing a program there said, without the name of the script in front.
-priv fn last_words(text: str) -> str {
+fn last_words(text: str) -> str {
     let out = ""
     for line in std.text.lines(text) { if !line.trim().is_empty() && !line.starts_with("tl:") { out = line.trim() } }
     short_label(out.replace("install.sh: ", "").replace("fatal: ", ""), 400)
@@ -110,7 +110,7 @@ priv fn last_words(text: str) -> str {
 priv fn door_words(node: str, output: str, keyed: bool) -> str {
     if output.contains("IDENTIFICATION HAS CHANGED") { return "$node shows another key than before. If you reinstalled it, forget the old key with ssh-keygen -R and its address, then try again. If not, someone else may be answering." }
     if output.contains("Permission denied") || output.contains("Too many authentication failures") {
-        return "$node does not let this computer in without a password. Run this once in a terminal, then try again: ${if keyed { "" } else { "ssh-keygen -t ed25519 && " }}ssh-copy-id $node"
+        return "$node does not let this computer in without a password. Run this once in a terminal, then try again: ${if keyed { "" } else { "ssh-keygen -t ed25519 && " }}${ssh_copy_command(node)}"
     }
     if output.contains("Could not resolve hostname") { return "SSH knows no computer called $node. Check the name, or type its address, such as you@192.168.1.50." }
     if output.contains("timed out") || output.contains("refused") || output.contains("No route") || output.contains("unreachable") { return "$node does not answer. Check that it is on, that SSH is switched on there and that the address is right." }
@@ -162,7 +162,7 @@ priv fn settings_file() -> str needs { std.sys.Env } {
 /// The computers in the SSH settings that are not machines here yet.
 fn known_hosts(s: State) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
-    for name in hosts_in(std.sys.Fs.read_text(settings_file()) ?? "") { if !s.nodes.contains(name) { out.push(name.clone()) } }
+    for name in hosts_in(std.sys.Fs.read_text(settings_file()) ?? "") { if !s.ssh.any(|node| ssh_endpoint(s, node).lower() == name.lower()) { out.push(name.clone()) } }
     move out
 }
 
@@ -170,7 +170,7 @@ fn known_hosts(s: State) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
 priv fn ssh_value(node: str, name: str) -> str needs { std.sys.Env, std.sys.Process } {
     let cmd = std.sys.argv_command(["/usr/bin/ssh", "-G"])
     if !ssh_settings().is_empty() { std.sys.arg(mut cmd, "-F"); std.sys.arg(mut cmd, ssh_settings()) }
-    for a in ["--", node.clone()] { std.sys.arg(mut cmd, a) }
+    for a in endpoint_argv(node) { std.sys.arg(mut cmd, a) }
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     std.sys.timeout(mut cmd, 20000000000)
@@ -184,17 +184,6 @@ priv fn append_ssh(path: str, text: str) -> bool needs { std.sys.Process } {
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     execute(cmd).status == DONE
-}
-
-/// Give an address its name in the SSH settings. Returns what is wrong, or empty.
-priv fn name_address(node: str, address: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let .Some((who, host, port)) = address_parts(address) else { return "Type an address such as you@192.168.1.50." }
-    let now = ssh_value(node, "hostname")
-    let same = now == host && (who.is_empty() || ssh_value(node, "user") == who) && (port.is_empty() || ssh_value(node, "port") == port)
-    if same { return "" }
-    if now != node || hosts_in(std.sys.Fs.read_text(settings_file()) ?? "").contains(node) { return "Your SSH settings already have another computer called $node. Choose another name." }
-    let text = "\n# Added by Threadlane\nHost $node\n    HostName $host${if who.is_empty() { "" } else { "\n    User $who" }}${if port.is_empty() { "" } else { "\n    Port $port" }}"
-    if append_ssh(settings_file(), text) { "" } else { "Cannot write to ${settings_file()}." }
 }
 
 /// The fingerprint in a line such as `256 SHA256:abc host (ED25519)`.
@@ -340,37 +329,26 @@ fn stored_joining(home: str) -> Joining needs { std.sys.Fs } { std.json.decode<J
 
 /// Sign in, and meet a computer that SSH does not know yet. Returns what it says about itself, or empty with a problem or a key in `j`.
 priv fn enter_there(home: str, mut j: Joining, trust: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if !j.address.is_empty() { j.problem = name_address(j.host, j.address); if !j.problem.is_empty() { return "" } }
+    if !endpoint_valid(j.address) { j.problem = "Type a valid SSH endpoint."; return "" }
     let file = "$home/setup-key"
-    if !trust.is_empty() && !trust_key(j.host, file, trust) { j.problem = "The key of ${j.host} could not be saved. Try again."; return "" }
-    let seen = run_there(j.host, LOOK_THERE, [], 60)
+    if !trust.is_empty() && !trust_key(j.address, file, trust) { j.problem = "The key of ${j.host} could not be saved. Try again."; return "" }
+    let seen = run_there(j.address, LOOK_THERE, [], 60)
     if !said_there(seen.output, "end").is_empty() { return seen.output.clone() }
     if seen.output.contains("Host key verification failed") && !seen.output.contains("IDENTIFICATION HAS CHANGED") {
-        j.key = meet_key(j.host, file)
+        j.key = meet_key(j.address, file)
         if !j.key.is_empty() { return "" }
     }
     let ssh = "${std.os.env("HOME") ?? ""}/.ssh"
     let keyed = (std.sys.Fs.list(ssh) ?? []).any(|x| x.name.ends_with(".pub"))
-    j.problem = if seen.status == "Failed (exit 255)" { door_words(j.host, seen.output, keyed) } else if seen.status == TIMED_OUT { door_words(j.host, "timed out", keyed) }
+    j.problem = if seen.status == "Failed (exit 255)" { door_words(j.address, seen.output, keyed) } else if seen.status == TIMED_OUT { door_words(j.address, "timed out", keyed) }
         else { "${j.host} let this computer in but ran nothing. Its SSH key may only start work there, so set it up by hand." }
     ""
-}
-
-/// Put this version there if it has another one. Returns what is wrong, or empty.
-priv fn install_there(node: str, seen: str) -> str needs { std.sys.Env, std.sys.Process } {
-    let there = said_there(seen, "version")
-    if there == VERSION { return "" }
-    if newer(there, VERSION) { return "$node has Threadlane $there and this computer has $VERSION. Update Threadlane here first, in Settings." }
-    if said_there(seen, "curl").is_empty() { return "$node needs curl to download Threadlane. Install it there, on Ubuntu with: sudo apt install curl" }
-    let done = run_there(node, INSTALL_THERE, [VERSION], 900)
-    if done.status == DONE { return "" }
-    if done.status == TIMED_OUT { "$node did not finish installing Threadlane in 15 minutes." } else { "Threadlane could not be installed on $node: ${last_words(done.output)}" }
 }
 
 /// Get the project's repository there. Returns its folder there, or empty with a problem in `j`.
 priv fn fetch_there(home: str, mut j: Joining, dir: str, label: str, seen: str, had: Station) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let top = git(dir, ["rev-parse", "--show-toplevel"])
-    if top.status != DONE { j.problem = "$dir is not a Git repository. Choose an existing absolute folder on ${j.host} for read-only work."; return "" }
+    if top.status != DONE { j.problem = "$dir is not a Git repository. Choose an existing absolute folder on ${j.label} for read-only work."; return "" }
     if git(dir, ["rev-parse", "--verify", "--quiet", "HEAD"]).status != DONE { j.problem = "$dir has no commit yet."; return "" }
     if said_there(seen, "git").is_empty() { j.problem = "${j.host} needs Git. Install it there, ${if said_there(seen, "system") == "Darwin" { "with: xcode-select --install" } else { "on Ubuntu with: sudo apt install git" }}"; return "" }
     let origin = git(dir, ["remote", "get-url", "origin"])
@@ -379,7 +357,7 @@ priv fn fetch_there(home: str, mut j: Joining, dir: str, label: str, seen: str, 
     for p in had.projects { if p.name == label { previous = p.dir.clone() } }
     let args: Vec<str> = [label.clone(), plain_folder(std.path.file_name(top.output) ?? ""), url.clone(), other, previous]
     args.push("clone")
-    let done = run_there(j.host, FETCH_THERE, args, 1800)
+    let done = run_there(j.address, FETCH_THERE, args, 1800)
     if said_there(done.output, "folder").is_empty() && done.status != TIMED_OUT && done.status != "Failed (exit 255)" {
         // It may not be allowed to read the repository, or only this computer has it. Then the commits go from here.
         let file = "$home/setup-bundle"
@@ -389,12 +367,12 @@ priv fn fetch_there(home: str, mut j: Joining, dir: str, label: str, seen: str, 
         let packed = git(dir, pack)
         if packed.status != DONE { j.problem = "Git could not pack $dir: ${last_words(packed.output)}"; return "" }
         args[args.len() - 1] = "copy"
-        done = run_there(j.host, FETCH_THERE, args, 1800, file)
+        done = run_there(j.address, FETCH_THERE, args, 1800, file)
         std.sys.Fs.remove(file) ?? {}
-        if !said_there(done.output, "folder").is_empty() { j.notes.push(if url.is_empty() { "The repository has no address that ${j.host} can use, so its commits were copied from here. Later ones do not get there by themselves." } else { "${j.host} cannot read the repository from its origin, so the commits were copied from here. For later ones and for pull requests, sign in there with: gh auth login" }) }
+        if !said_there(done.output, "folder").is_empty() { j.notes.push(if url.is_empty() { "The repository has no address that ${j.label} can use, so its commits were copied from here. Later ones do not get there by themselves." } else { "${j.label} cannot read the repository from its origin, so the commits were copied from here. For later ones and for pull requests, sign in there with: gh auth login" }) }
     }
     let root = said_there(done.output, "folder")
-    if !root.starts_with("/") { j.problem = if done.status == TIMED_OUT { "${j.host} did not get the project in 30 minutes." } else { "The project could not be copied to ${j.host}: ${last_words(done.output)}" }; return "" }
+    if !root.starts_with("/") { j.problem = if done.status == TIMED_OUT { "${j.label} did not get the project in 30 minutes." } else { "The project could not be copied to ${j.label}: ${last_words(done.output)}" }; return "" }
     let under = git(dir, ["rev-parse", "--show-prefix"]).output
     std.path.normalize("$root/$under")
 }
@@ -405,14 +383,15 @@ fn join_machine(mut db: bsqlite.Database, home: str, move j: Joining, trust: str
     j.key = ""
     j.notes = []
     j.done = false
+    let lock = std.sys.Fs.lock_path_within("$home/setup.lock", std.time.seconds(5)) ?? { j.problem = "Another worker setup is running or its lock is unavailable."; return move j }
+    defer lock.release()
     join_steps(mut db, home, mut j, trust)?
     let _ = save_projects("$home/$JOIN_FILE", std.json.encode(j))
     move j
 }
 
 priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
-    if !ssh_label(j.host) { j.problem = "Use letters, digits, - and _ in the name."; return }
-    if read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("cloud:${j.host}")])?.len() > 0 { j.problem = "This name belongs to a relay machine. Use machines relay-map instead."; return }
+    if !ssh_label(j.host) || !endpoint_valid(j.address) || !valid_worker_name(j.label) { j.problem = "Choose a valid worker name and SSH endpoint."; return }
     let dir = ""
     if j.project > 0 {
         let found = read_sql(mut db, "SELECT directory FROM projects WHERE id = ? AND gone = 0", [num(j.project)])?
@@ -420,19 +399,33 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
         dir = text_at(found, 0, 0)
     } else if !j.folder.is_empty() { j.problem = "Choose a project for that folder."; return }
     if !j.folder.is_empty() && (!j.folder.starts_with("/") || j.folder.contains("\n") || j.folder.contains("\r")) { j.problem = "Type an absolute folder path on the other computer."; return }
+    if read_sql(mut db, "SELECT value FROM options WHERE name=? AND value='1'", [txt("cloud:${j.host}")])?.len() > 0 { j.problem = "This worker belongs to a cloud relay, not SSH."; return }
+    let existing = read_sql(mut db, "SELECT node FROM machines WHERE node = ?", [txt(j.host)])?
+    if existing.len() > 0 {
+        let endpoints = read_sql(mut db, "SELECT value FROM options WHERE name = ?", [txt("ssh-endpoint:${j.host}")])?
+        let was = if endpoints.len() == 0 { j.host.clone() } else { text_at(endpoints, 0, 0) }
+        if was != j.address { j.problem = "This worker already has another SSH endpoint. Select the enrolled worker instead."; return }
+    }
+    let check = State {}
+    let _ = load_machines(mut db, mut check)?
+    let _ = load_options(mut db, mut check)?
+    j.problem = worker_name_problem(check, j.host, j.label)
+    if !j.problem.is_empty() { return }
     begin(home, mut j, 0, 180)
     let seen = enter_there(home, mut j, trust)
     if seen.is_empty() { return }
     // One worker for one name. Taking it over would cut off the computer that uses it.
     let raw = said_there(seen, "config")
     let had = std.json.decode<Station>(raw) ?? Station { node: "", workspace: "" }
-    if !raw.is_empty() && had.node != j.host { j.problem = "${j.host} is already set up${if had.node.is_empty() { "" } else { " under the name ${had.node}" }}. ${if ssh_label(had.node) { "Use that name for it in your SSH settings" } else { "Check its ~/.threadlane-worker.json" }}. Existing workers are not taken over."; return }
+    if !raw.is_empty() && had.node != j.host { j.problem = "${j.label} is already set up${if had.node.is_empty() { "" } else { " under the ID ${had.node}" }}. ${if ssh_label(had.node) { "Use its original enrolled worker, or forget the stale worker configuration on that computer after its work finishes" } else { "Check its ~/.threadlane-worker.json" }}. Existing workers are not taken over."; return }
     begin(home, mut j, 1, 900)
-    j.problem = install_there(j.host, seen)
+    let supplied = option_of(check, "worker-artifacts")
+    let installed = said_there(run_there(j.address, READ_WORKER, [], 60).output, "build")
+    j.problem = if installed == worker_build_info() { "" } else if existing.len() > 0 { update_worker_link(j.host, j.address, seen, false, supplied) } else { ensure_worker(j.address, seen, false, supplied) }
     if !j.problem.is_empty() { return }
     // Check the executable before changing the station, so an older peer with the same version label keeps its setup.
-    let card = std.json.decode<Card>(said_there(run_there(j.host, "exec \"$$HOME/$WORKER_PROGRAM\" --station", [], 120).output, "card")) ?? Card { relay: 0 }
-    if card.relay != RELAY_VERSION { j.problem = "Threadlane on ${j.host} does not understand this one. Both need the same version, also if you built one of them yourself."; return }
+    let card = std.json.decode<Card>(said_there(run_there(j.address, "exec \"$$HOME/$WORKER_PROGRAM\" --station", [], 120).output, "card")) ?? Card { relay: 0 }
+    if card.relay != RELAY_VERSION { j.problem = "Threadlane on ${j.label} does not understand this one. Both need the same version, also if you built one of them yourself."; return }
     begin(home, mut j, 2, 4000)
     let next = Station { node: j.host.clone(), workspace: had.workspace.clone(), projects: had.projects.clone() }
     let label = ""
@@ -444,26 +437,32 @@ priv fn join_steps(mut db: bsqlite.Database, home: str, mut j: Joining, trust: s
         let to = ""
         if j.folder.is_empty() { to = fetch_there(home, mut j, dir, label, seen, had) }
         else {
-            let mapped = run_there(j.host, MAP_THERE, [j.folder.clone(), if roots.status == DONE { "git" } else { "folder" }, roots.output.clone(), url, alternate], 60)
+            let mapped = run_there(j.address, MAP_THERE, [j.folder.clone(), if roots.status == DONE { "git" } else { "folder" }, roots.output.clone(), url, alternate], 60)
             to = said_there(mapped.output, "folder")
-            if !to.starts_with("/") { j.problem = "The folder on ${j.host} does not exist or is not the matching project. Choose the correct absolute path."; return }
+            if !to.starts_with("/") { j.problem = "The folder on ${j.label} does not exist or is not the matching project. Choose the correct absolute path."; return }
             if roots.status != DONE { j.notes.push("This folder is not a Git repository. Tasks can read it, but cannot edit or delegate work there.") }
         }
         if to.is_empty() { return }
-        for other in had.projects { if other.name == label && other.dir != to { j.problem = "This project already has a different checkout on ${j.host}. Keep its original path for existing runs."; return } }
+        for other in had.projects { if other.name == label && other.dir != to { j.problem = "This project already has a different checkout on ${j.label}. Keep its original path for existing runs."; return } }
         let places: Vec<Checkout> = []
         for p in had.projects { if p.name != label { places.push(p.clone()) } }
         places.push(Checkout { name: label.clone(), dir: to })
         next.projects = move places
     }
-    let saved = run_there(j.host, SAVE_THERE, [std.json.encode(next), raw.clone()], 60)
-    if said_there(saved.output, "end").is_empty() { j.problem = if said_there(saved.output, "changed") == "yes" { "Another setup changed the worker. Try again to keep both projects." } else { "Cannot write ~/.threadlane-worker.json on ${j.host}." }; return }
+    let saved = run_there(j.address, SAVE_THERE, [std.json.encode(next), raw.clone()], 60)
+    if said_there(saved.output, "end").is_empty() { j.problem = if said_there(saved.output, "changed") == "yes" { "Another setup changed the worker. Try again to keep both projects." } else { "Cannot write ~/.threadlane-worker.json on ${j.label}." }; return }
     begin(home, mut j, 3, 120)
-    for note in card_notes(j.host, card) { j.notes.push(note.clone()) }
+    for note in card_notes(j.address, card) { j.notes.push(note.clone()) }
+    // An older, already-open hub does not know independent endpoint records.
+    // Stop its dispatch loop before committing a new worker identity; jobs keep their processes.
+    let exe = std.sys.Process.self_path() ?? { j.problem = "Cannot locate Threadlane."; return }
+    if hub_running(home) && (std.sys.Fs.read_text("$home/hub") ?? "") != "$exe ${stamp(exe)}" && !stop_hub(home) { j.problem = "Close the earlier Threadlane hub before enrolling this worker."; return }
     db.transaction_immediate { mut tx =>
         let _ = run_sql(mut tx, "INSERT INTO machines(node, pool) VALUES(?, '') ON CONFLICT(node) DO UPDATE SET pool = ''", [txt(j.host)])?
         if next.workspace.is_empty() || !next.projects.is_empty() { set_option(mut tx, "managed:${j.host}", "1")? }
         if j.project > 0 { set_option(mut tx, "place:${j.host}:${j.project}", label)? }
+        set_option(mut tx, "ssh-endpoint:${j.host}", j.address)?
+        set_option(mut tx, "machine-name:${j.host}", j.label)?
     }?
     j.done = true
 }
@@ -474,9 +473,6 @@ fn run_join(raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
     if w.len() != 2 || from_agent() { return 2u8 }
     let j = std.json.decode<Joining>(w[0]) ?? return 2u8
     let home = base_dir()
-    // One at a time, because they share a file.
-    let lock = std.sys.Fs.lock_path_within("$home/setup.lock", std.time.seconds(5)) ?? return 2u8
-    defer lock.release()
     let db = open_store(home) ?? return 2u8
     defer bsqlite.Database.close(move db)
     let _ = join_machine(mut db, home, j.clone(), w[1]) catch { e => {
@@ -489,17 +485,23 @@ fn run_join(raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
 }
 
 /// What is typed in the dialog, as a computer to add. The text says what is wrong with it, or is empty.
-fn typed_machine(typed: str, name: str, project: u64) -> (Joining, str) {
-    let host = typed.trim()
+fn typed_machine(s: State, typed: str, name: str, project: u64) -> (Joining, str) {
     let j = Joining { project }
-    if host.is_empty() { return (j, "Type a computer first.") }
-    if is_far_address(host) {
-        if address_parts(host) is .None { return (j, "Type an address such as you@192.168.1.50.") }
-        j.address = host.clone()
-        host = if name.trim().is_empty() { name_for(host) } else { name.trim() }
+    let input = typed.trim()
+    if input.is_empty() { return (j, "Type a computer first.") }
+    let known = worker_id(s, input)
+    let node = ""
+    if s.nodes.contains(known) { if !s.ssh.contains(known) || option_of(s, "cloud:$known") == "1" { return (j, "Choose a machine over SSH.") }; node = known.clone() }
+    if node.is_empty() {
+        for other in s.ssh { if option_of(s, "cloud:$other") != "1" && ssh_endpoint(s, other) == input { node = other.clone() } }
     }
-    j.host = move host
-    (j, if ssh_label(j.host) { "" } else { "Give it a name with only letters, digits, - and _." })
+    j.address = if node.is_empty() { input.clone() } else { ssh_endpoint(s, node) }
+    if !endpoint_valid(j.address) { return (j, "Type an SSH host or an address such as you@192.168.1.50.") }
+    j.host = if node.is_empty() { "worker-${identity_hash(j.address)}" } else { node.clone() }
+    if node.is_empty() && s.nodes.contains(j.host) { return (j, "A different worker owns this identity. Choose its registered endpoint.") }
+    j.label = if !name.trim().is_empty() { name.trim() } else if !node.is_empty() { worker_name(s, node) } else if is_far_address(j.address) { name_for(j.address) } else { j.address.clone() }
+    let wrong = worker_name_problem(s, j.host, j.label)
+    (move j, move wrong)
 }
 
 fn still_joining(j: Joining, now: i64) -> bool { !j.id.is_empty() && !j.done && j.problem.is_empty() && j.key.is_empty() && now <= j.until }
@@ -507,7 +509,7 @@ fn still_joining(j: Joining, now: i64) -> bool { !j.id.is_empty() && !j.done && 
 /// Start adding what the dialog says. `trust` is the key that the person just said yes to.
 fn begin_join(mut s: State, trust: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if still_joining(s.view.join, unix_now()) { return }
-    let (j, wrong) = typed_machine(s.view.join_host, s.view.join_name, s.view.join_project)
+    let (j, wrong) = typed_machine(s, s.view.join_host, s.view.join_name, s.view.join_project)
     s.view.notice = move wrong
     if !s.view.notice.is_empty() { return }
     j.folder = s.view.join_folder.trim()
@@ -524,8 +526,8 @@ fn show_join(mut s: State, host: str) {
     s.view.menu = Menu {}
     if !s.view.join_open || still_joining(s.view.join, s.now) { return }
     s.view.join = Joining {}
-    s.view.join_host = host.clone()
-    s.view.join_name = ""
+    s.view.join_host = if host.is_empty() { "" } else { ssh_endpoint(s, host) }
+    s.view.join_name = if host.is_empty() { "" } else { worker_name(s, host) }
     s.view.join_project = if host.is_empty() { 0 } else { s.projects[s.project].id }
     s.view.join_folder = ""
 }
@@ -546,10 +548,11 @@ fn project_label(s: State, id: str) -> str {
 fn join_dialog(s: State, mut v: ui.View<Msg>) {
     if !s.view.join_open || s.view.page != .Machines || s.view.adding || s.view.creating { return }
     let j = s.view.join
+    let caption = if j.label.is_empty() { j.host.clone() } else { j.label.clone() }
     let going = still_joining(j, s.now)
     let listing = s.view.menu.kind != 0
     sheet(mut v, "join", 560.0, 20.0, if listing { .MenuShut } else { .AddMachine("") }) { mut v =>
-        v.text("title", if j.id.is_empty() { "Add machine" } else if j.done { "${j.host} is ready" } else { "Add ${j.host}" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+        v.text("title", if j.id.is_empty() { "Add machine" } else if j.done { "$caption is ready" } else { "Add $caption" }, face(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
         v.describe_heading()
         v.spacer("above", .Fixed(1.0), .Fixed(4.0))
         para(mut v, "detail", if j.done { if j.project == 0 { "This machine is connected. Attach projects whenever you need them." } else { "Work in ${project_label(s, "${j.project}")} can run there now." } } else { "Connect your machine once over SSH. Attach a project now or later. Agents use that computer's own sign-in." }, muted(mut v))
@@ -567,7 +570,6 @@ fn join_dialog(s: State, mut v: ui.View<Msg>) {
             if going { return }
             if !j.key.is_empty() { button(mut v, "trust", "", "Trust and continue", .Primary, .Join(j.key.clone())) }
             else {
-                if !j.address.is_empty() && j.problem.contains("SSH settings already have another computer") { button(mut v, "existing", "", "Use saved ${j.host}", .Secondary, .MachineHost(j.host.clone())) }
                 button(mut v, "start", "", if j.id.is_empty() { if s.view.join_project == 0 { "Connect" } else { "Set up project" } } else { "Try again" }, .Primary, .Join(""))
             }
         }
@@ -578,7 +580,7 @@ fn join_dialog(s: State, mut v: ui.View<Msg>) {
 priv fn join_form(s: State, mut v: ui.View<Msg>) {
     let field = inset(mut v)
     v.col("form", ui.Box { gap: 12.0 }) { mut v =>
-        setting(mut v, "host", "Computer", "") { mut v =>
+        setting(mut v, "host", "SSH endpoint", "Host alias, user@address or an enrolled worker.") { mut v =>
             v.row("field", ui.Box { style: field }) { mut v =>
                 entry(mut v, "text", "A name from your SSH settings, or you@address", s.view.join_host) { move text => .MachineHost(move text) }
                 v.on_key(.Enter, ui.Mods {}, .Join(""))
@@ -596,8 +598,8 @@ priv fn join_form(s: State, mut v: ui.View<Msg>) {
                 }
             } }
         }
-        if is_far_address(s.view.join_host) {
-            setting(mut v, "name", "Name", "Goes into ~/.ssh/config with this address, so ssh knows it too.") { mut v =>
+        if !s.view.join_host.trim().is_empty() {
+            setting(mut v, "name", "Display name", "Only appears in Threadlane; never changes the SSH endpoint.") { mut v =>
                 v.row("field", ui.Box { style: field }) { mut v =>
                     let usual = name_for(s.view.join_host)
                     entry(mut v, "text", if usual.is_empty() { "build-1" } else { usual }, s.view.join_name) { move text => .MachineName(move text) }
@@ -628,7 +630,7 @@ priv fn join_steps_list(j: Joining, going: bool, mut v: ui.View<Msg>) {
     }
     if !j.key.is_empty() {
         v.spacer("gap", .Fixed(1.0), .Fixed(14.0))
-        para(mut v, "ask", "This computer has not connected to ${j.host} before. It shows this key. Continue if that is your computer.", body(mut v))
+        para(mut v, "ask", "This computer has not connected to ${j.address} before. It shows this key. Continue if that is your computer.", body(mut v))
         v.spacer("small", .Fixed(1.0), .Fixed(6.0))
         para(mut v, "key", j.key, muted(mut v))
     }
@@ -643,11 +645,11 @@ test "a computer is named by its SSH settings or by an address" {
     assert address_parts("me@10.0.0.7:2222") == .Some(("me", "10.0.0.7", "2222")) && address_parts("box.local") == .Some(("", "box.local", ""))
     for bad in ["-oProxyCommand=x@y", "me@", "@x", "a b@c", "me@x:0", "me@x:y", "me@-x", "a@b@c", "x;y.z", ""] { assert address_parts(bad) is .None }
     assert name_for("me@10.0.0.7") == "machine-7" && name_for("me@pop.local") == "pop"
-    let (j, wrong) = typed_machine(" me@10.0.0.7 ", "", 3)
-    assert wrong.is_empty() && j.host == "machine-7" && j.address == "me@10.0.0.7" && j.project == 3
-    let (plain, fine) = typed_machine("pop", "ignored", 1)
-    assert fine.is_empty() && plain.host == "pop" && plain.address.is_empty()
-    for bad in ["", "a b", "-pop", "Local", "me@x y"] { assert !typed_machine(bad, "", 1).1.is_empty() }
+    let (j, wrong) = typed_machine(State {}, " me@10.0.0.7 ", "", 3)
+    assert wrong.is_empty() && j.host.starts_with("worker-") && j.label == "machine-7" && j.address == "me@10.0.0.7" && j.project == 3
+    let (plain, fine) = typed_machine(State {}, "pop", "Office Linux", 1)
+    assert fine.is_empty() && plain.host.starts_with("worker-") && plain.address == "pop" && plain.label == "Office Linux"
+    for bad in ["", "a b", "-pop", "Local", "me@x y"] { assert !typed_machine(State {}, bad, "", 1).1.is_empty() }
 }
 
 test "a repository's address leaves without its password" {

@@ -289,7 +289,7 @@ priv fn walk(w: f32, high: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process
     assert h.s.view.join_open && h.s.view.menu.kind == 0 && tap(mut h, mut db, mut scene, mut sh, "Connect")
     // No process starts in a test, so the window says so, and what it would do is in the file.
     let asked = stored_joining(h.s.home)
-    assert h.s.view.notice.starts_with("Could not start") && asked.host == "pop" && asked.address == "me@10.0.0.7" && asked.project == 0
+    assert h.s.view.notice.starts_with("Could not start") && asked.host.starts_with("worker-") && asked.label == "pop" && asked.address == "me@10.0.0.7" && asked.project == 0
     h.s.view.join = move asked
     assert tap(mut h, mut db, mut scene, mut sh, "Close") && !h.s.view.join_open
     assert tap(mut h, mut db, mut scene, mut sh, "Settings") && tap(mut h, mut db, mut scene, mut sh, "Start at login")
@@ -626,6 +626,15 @@ test "a reusable worker can attach a project and pin a team member without re-en
         assert tap(mut h, mut db, mut scene, mut sh, "Run here")
         let _ = load_options(mut db, mut h.s)?
         assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux"
+        set_option(mut db, "ssh-endpoint:OfficeLinux", "me@10.0.0.7:2222")?
+        let _ = load_options(mut db, mut h.s)?
+        on(mut h.s, .WorkerLabel("Office Linux renamed"), mut ui.Cmds.new<Msg>())
+        assert tap(mut h, mut db, mut scene, mut sh, "Rename")
+        let _ = load_options(mut db, mut h.s)?
+        assert worker_name(h.s, "OfficeLinux") == "Office Linux renamed" && ssh_endpoint(h.s, "OfficeLinux") == "me@10.0.0.7:2222"
+        assert role_home_of(h.s, 1, "Engineer") == "OfficeLinux" && has_project(h.s, "OfficeLinux", 1)
+        assert tap(mut h, mut db, mut scene, mut sh, "Attach project") && h.s.view.join_host == "me@10.0.0.7:2222"
+        assert tap(mut h, mut db, mut scene, mut sh, "Cancel")
         assert tap(mut h, mut db, mut scene, mut sh, "Detach code")
         let _ = load_options(mut db, mut h.s)?
         assert has_places(h.s, "OfficeLinux") && !has_project(h.s, "OfficeLinux", 1)

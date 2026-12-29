@@ -70,7 +70,7 @@ python3 - "$hub/board/threadlane.db" <<'PY2'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("select pool from machines where node='box'").fetchone() == ('',)
-    assert db.execute('pragma user_version').fetchone() == (31,)
+    assert db.execute('pragma user_version').fetchone() == (32,)
 PY2
 out=$(tl machines relay box 2>&1 || true); say 'already registered'
 out=$(tl machines update box 2>&1 || true); say 'Update Threadlane on the relay worker locally'

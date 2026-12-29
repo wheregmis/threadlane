@@ -17,7 +17,9 @@ pub fn main() -> u8 {
         }
         if args.len() == 2 && args[0] == "--claude-hook" { return claude_hook(args[1]) }
         if args.len() == 2 && args[0] == "--connect" { return connect(args[1], 0) }
-        if args.len() == 3 && (args[0] == "--ssh-link" || args[0] == "--cloud-link") { return connect(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, args[0] == "--cloud-link") }
+        if args.len() == 3 && (args[0] == "--ssh-link" || args[0] == "--cloud-link") { return connect(args[1], std.json.decode<u64>(args[2]) ?? return 2u8, "", args[0] == "--cloud-link") }
+        if args.len() == 4 && args[0] == "--ssh-link" { return connect(args[1], std.json.decode<u64>(args[3]) ?? return 2u8, args[2]) }
+        if args.len() == 1 && args[0] == "--worker-build" { std.sys.Stdio.write_out("${worker_build_info()}\n") ?? return 2u8; return 0u8 }
         if args.len() == 2 && args[0] == "--relay-stdio" { return relay_stdio(args[1]) }
         if args.len() == 4 && args[0] == "--relay-job" { return work(args[1], args[2], args[3]) }
         if args.len() == 2 && args[0] == "--serve" { return serve(args[1]) }

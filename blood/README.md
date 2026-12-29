@@ -754,11 +754,19 @@ you before it comments on GitHub. In a terminal: `threadlane review T-1` or
 
 ## Run over SSH
 
+A machine's **display name** can contain spaces and mixed case. The **SSH endpoint** is an existing SSH alias, hostname, or `user@address:port`; it is not the display name. Threadlane stores a stable worker ID for new endpoints and preserves previously enrolled IDs. Renaming on Machines or `threadlane machines rename "Old name" "New name"` leaves its checkout mappings, role pins, task history, and native sessions unchanged. CLI `--on` accepts the current display name or stable ID. Endpoint re-binding is deliberately not automatic.
+
+Enrollment and **Update Threadlane there** use the hub's build, not merely the latest GitHub release or a matching version string. The hub checks platform, version, worker protocol and embedded build fingerprint, verifies a signed release or exact trusted successful CI artifact, then transfers the candidate through the pinned SSH connection and checks it can start before atomically replacing the worker. Existing station configuration and in-flight work are preserved; an unfinished remote job blocks replacement. An already-compatible worker is not reinstalled. When both computers use the same platform, the hub can transfer its own stamped executable. A missing or incompatible artifact leaves the previous installation untouched.
+
+For clean development builds, `make build` stamps the exact commit. The normal Ubuntu CI job saves a Linux x86_64 worker for seven days, and a validation-only Blood dispatch can select a different platform (`publish=false`, `worker_target=linux-arm64` or `macos-arm64`); no additional CI runners are added to ordinary checks. The signed stable release still requires all three platform jobs. A dirty development build requires a matching source-tree build on the target platform: run `make build` there (or in your trusted build environment), then `scripts/worker-artifact.sh /absolute/output/dir`, and copy the generated binary and `.sha256` into the hub's selected **Worker updates** folder (or set `THREADLANE_WORKER_ARTIFACTS` for CLI use). Do not select an untrusted folder. Bare `blood build` is unstamped; use `make build` for managed worker installation.
+
+Schema 32 and linked protocol 24 prevent older apps from treating stable worker IDs as SSH aliases. Update linked boards together. Worker ticket protocol remains 21. The Cloudflare relay transport remains separate and does not yet remotely install worker binaries.
+
 Open **Machines** and choose **Add machine**. Pick a computer from your SSH settings or type an address such as
 `you@192.168.1.50`, and choose the project. Threadlane then signs in there and
 
 1. shows the computer's key if SSH has not met it before, and asks whether to trust it,
-2. installs its own version there, with `install.sh`,
+2. installs the verified, exactly compatible worker build there if needed,
 3. gets the project into `~/threadlane` there. It clones it from its origin. If that computer may not read it, the
    commits of your current branch are copied over SSH,
 4. writes the settings file and says what is left for you, such as signing in to Codex.
@@ -766,7 +774,7 @@ Open **Machines** and choose **Add machine**. Pick a computer from your SSH sett
 In a terminal, in the project's folder: `threadlane machines add build-1`.
 
 It needs an SSH sign-in without a password, so run `ssh-copy-id build-1` once if you have none. The other computer is
-a Mac with Apple silicon or Linux, with Git and curl. An address goes into `~/.ssh/config` under the name you give it.
+a Mac with Apple silicon or Linux, with Git and curl. The app stores the SSH endpoint separately from its display name and durable worker ID; it does not create a Host alias in your SSH configuration. Host-key trust still uses your normal verified known-hosts file.
 
 A machine can have several projects, each in its own folder. Select the machine and choose **Set up … here** for the
 next one. Tasks of a project that was not set up there wait or run somewhere else. After `threadlane machines forget
@@ -774,7 +782,7 @@ build-1`, the program and folders there stay until you delete them.
 
 The rest of this part is about how it works, and about setting up a worker by hand.
 
-The desktop runs one OpenSSH connection per alias. Blood transports prompts,
+The desktop runs one OpenSSH connection per enrolled worker endpoint. Blood transports prompts,
 approval questions, decisions, results and session IDs over that channel.
 Each side keeps its own private files. The checkout, agent credentials and
 native sessions stay on the worker. Prepare the checkout at the revision
@@ -782,9 +790,7 @@ you want before dispatching. The desktop does not copy uncommitted files.
 
 ### On the worker
 
-Once a release exists, `blood/install.sh` installs the worker. Use the same version on both
-ends. Otherwise build the same Blood revision for the worker's OS and architecture with
-`make build`. Install it under the account that will run the agent. From
+Normally the app installs the verified worker itself. For legacy manual setup, build the same stamped source revision for the worker's OS and architecture with `make build`. Install it under the account that will run the agent. From
 the repository root, run
 
 ```sh
@@ -795,7 +801,7 @@ install -m 755 blood/threadlane "$HOME/.local/bin/threadlane-blood"
 The name matters: the desktop starts exactly this file. `install.sh` makes it too, beside
 the `threadlane` command.
 
-Create `~/.threadlane-worker.json` on the worker with its alias and absolute
+For legacy workers explicitly registered with `THREADLANE_SSH`, create `~/.threadlane-worker.json` on the worker with its stable legacy alias and absolute
 checkout path. For example
 
 ```json
@@ -815,7 +821,7 @@ is required.
 ### Reusable machines and project placement
 
 Connect a computer once from Machines (choose **No project yet**) or `threadlane machines connect HOST [NAME]`.
-Choose an existing SSH alias rather than overwriting it. Later select the machine and **Attach project**, or run
+Use an existing SSH alias or a direct endpoint. Later select the machine and **Attach project**, or run
 `threadlane machines add HOST` from that project's checkout. It finds or clones the corresponding Git repository,
 with the existing Git-bundle fallback if the worker cannot reach origin. To use an existing remote folder, provide
 `--folder /absolute/path/on/worker`; a Git project must match the repository and a non-Git mapped folder runs read-only.
