@@ -427,20 +427,36 @@ priv fn pull_busy(s: State, task: u64) -> bool {
 
 /// Hand the news to the agent that did the work. This is the person's request, so the project's mode decides about asking.
 fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let told: Vec<str> = []
-    for x in pulls_of(s, task) { if !x.news.is_empty() { told.push("${if x.follow { "There is news about ${x.url}." } else { "Your pull request ${x.url} needs work." }}\n\n${news_text(x)}") } }
-    if told.is_empty() { return }
+    db.transaction_immediate { mut tx => claim_pull_fix(mut tx, mut s, task, report_busy)? }?
+}
+
+priv fn claim_pull_fix(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     // A second click can arrive before sync. Leave the current question and news intact.
     if pull_busy(s, task) || !read_sql(mut db, "SELECT id FROM runs WHERE task = ? AND live = 1 AND status != '$NEXT' AND NOT ($WAIT_ONLY_SQL) LIMIT 1", [num(task)])?.is_empty() {
         // A stale click is harmless. An explicit CLI command needs a result.
         if report_busy { s.view.notice = "T-$task already has a run in progress." }
         return
     }
+    // A completed run, dismissal or poll can invalidate a click even when the task is idle.
+    // Require the whole displayed batch to remain pending. Leave later additions unread.
+    let shown = pulls_of(s, task)
+    let told: Vec<str> = []
+    for x in shown {
+        if x.news.is_empty() { continue }
+        let rows = read_sql(mut db, "SELECT news FROM pulls WHERE task = ? AND url = ? AND follow = ?", [num(task), txt(x.url), num(if x.follow { 1 } else { 0 })])?
+        let pending = std.json.decode<Vec<News>>(text_at(rows, 0, 0)) ?? []
+        if !x.news.all(|n| pending.any(|item| item.key == n.key && item.text == n.text)) {
+            if report_busy { s.view.notice = "GitHub news changed for T-$task. Check Inbox again." }
+            return
+        }
+        told.push("${if x.follow { "There is news about ${x.url}." } else { "Your pull request ${x.url} needs work." }}\n\n${news_text(x)}")
+    }
+    if told.is_empty() { return }
     for i in 0..s.projects.len() {
         let .Some(k) = spot(s.projects[i], task) else { continue }
         let last: Option<Run> = .None
         for r in s.projects[i].runs { if r.task == k && !r.publish && !r.session.is_empty() && !r.tree.is_empty() { last = .Some(r.clone()) } }
-        let mine = pulls_of(s, task).any(|x| !x.follow && !x.url.is_empty())
+        let mine = shown.any(|x| !x.follow && !x.url.is_empty())
         if last is .None && mine { s.view.notice = "T-$task has no session to continue."; return }
         if !mine && !model_ready(mut s) { return }
         let name = able(s, s.projects[i])
@@ -449,7 +465,9 @@ fn fix_pull(mut db: bsqlite.Database, mut s: State, task: u64, report_busy: bool
         let r = last ?? fresh
         let prompt = "${if mine { "Fix what is below" } else { "Do what is below, if it needs anything" }} in this folder${if told.len() > 1 { " and the other repositories" } else { "" }}. Do not push, I will do that after I check it. Quoted lines are what people wrote on GitHub.\n\n${std.text.join(told, "\n\n")}"
         let run = Run { task: k, agent: r.agent.clone(), model: r.model.clone(), role: r.role.clone(), status: QUEUED, node: r.node.clone(), session: r.session.clone(), prompt, tree: r.tree.clone(), approved: mode_for(s.team, s.projects[i], r.role) > 0 }
-        if queue(mut db, mut s, i, k, run)? { for x in pulls_of(s, task) { news_taken(mut db, x)? } }
+        if queue_in_tx(mut db, mut s, i, k, run)? {
+            for x in shown { if !x.news.is_empty() { news_taken(mut db, x)? } }
+        }
         return
     }
 }
@@ -595,6 +613,41 @@ test "an explicit pull fix replaces a scheduled wake but not a claimed run or re
         assert runs[1].live && !runs[1].auto && !runs[1].approved && runs[1].due == 0
         assert runs[1].prompt.contains("Check failed") && runs[1].session == "s-1"
         assert s.pulls[0].news.is_empty() && pull_busy(s, task)
+        // The second client still has the original news after the first fix finishes.
+        let _ = run_sql(mut db, "UPDATE runs SET live = 0, status = '$DONE' WHERE task = ?", [num(task)])?
+        fix_pull(mut db, mut other, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 2 && !pull_busy(s, task)
+    }
+}
+
+test "a stale pull fix cannot replace a wake after news changes or is dismissed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/board") ?? fail bsqlite.Error.Io
+        let db = open_store("/board")?
+        defer bsqlite.Database.close(move db)
+        add_project(mut db, "/code")?
+        let task = add_task(mut db, 1, "Watch CI", TASK, [])?
+        let _ = enqueue(mut db, task, Run { task: 0, agent: "Codex", status: "", session: "s-1", tree: "T-1-a", auto: true, due: unix_now().to_u64() + 3600 })?
+        let url = "https://github.com/a/b/pull/7"
+        let _ = run_sql(mut db, "INSERT INTO pulls(task, url) VALUES(?, ?)", [num(task), txt(url)])?
+        let p = Pull { task, url, state: "OPEN", news: [News { key: "a", text: "First" }] }
+        let s = State { projects: [], home: "/board" }
+        store_pull(mut db, p)?
+        let _ = sync(mut db, mut s)?
+        p.news = [News { key: "b", text: "Replacement" }]
+        store_pull(mut db, p)?
+        fix_pull(mut db, mut s, task)?
+        let _ = sync(mut db, mut s)?
+        assert s.projects[0].runs.len() == 1 && waits_only(s.projects[0].runs[0])
+        assert s.pulls[0].news.len() == 1 && s.pulls[0].news[0].key == "b"
+        settle_news(mut db, p)?
+        fix_pull(mut db, mut s, task)?
+        assert s.view.notice.is_empty()
+        fix_pull(mut db, mut s, task, true)?
+        assert !s.view.notice.is_empty()
+        let _ = sync(mut db, mut s)?
+        assert s.pulls[0].news.is_empty() && s.projects[0].runs.len() == 1 && waits_only(s.projects[0].runs[0])
     }
 }
 

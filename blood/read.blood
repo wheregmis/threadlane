@@ -92,9 +92,15 @@ priv fn in_view(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     if s.view.creating || (s.view.page == .Chat && s.view.back) { return move out }
     let p = s.projects[s.project]
-    for k in 0..p.tasks.len() {
-        let shown = if s.view.page == .Chat { p.tasks[k].kind == CHAT } else { s.view.page == .Tasks && s.task == .Some(k) }
-        if shown && result_of(p, k) is .Some(j) && new_to(s.reads, p.runs[j]) { out.push(p.runs[j].id) }
+    if s.view.page == .Chat {
+        let rows = chat_rows(p)
+        for n in chat_start(s.view.skip, rows.len())..rows.len() {
+            let j = rows[n]
+            let r = p.runs[j]
+            if new_to(s.reads, r) && result_of(p, r.task) == .Some(j) { out.push(r.id) }
+        }
+    } else if s.view.page == .Tasks && s.task is .Some(k) && k < p.tasks.len() {
+        if result_of(p, k) is .Some(j) && new_to(s.reads, p.runs[j]) { out.push(p.runs[j].id) }
     }
     move out
 }
@@ -186,4 +192,24 @@ test "a reply below the reader stays new until Latest" {
     assert rows.len() == 2 && rows[0] == 1 && rows[1] == 0
     show_latest(mut s)
     assert in_view(s)[0] == 9
+}
+
+test "desktop actions leave a late reply outside the chat page unread" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/board") ?? { assert false }
+        let s = State { home: "/board", reads: Reads { known: true }, projects: [Project {}] }
+        s.view.page = .Chat
+        for i in 0..40u64 {
+            s.projects[0].tasks.push(Task { id: i + 2, text: "Question", kind: CHAT })
+            s.projects[0].runs.push(Run { task: i, id: i + 2, agent: "Lead", status: DONE, at: 10, output: "Answer" })
+        }
+        show_latest(mut s)
+        s.projects[0].tasks.push(Task { id: 1, text: "Late", kind: CHAT })
+        s.projects[0].runs.push(Run { task: 40, id: 1, agent: "Lead", status: DONE, at: 11, output: "Late answer" })
+        read_shown(mut s)
+        assert count_new(s) == 10 && !stored_reads("/board").runs.contains(1)
+        s.view.skip = 0
+        read_shown(mut s)
+        assert count_new(s) == 0
+    }
 }
