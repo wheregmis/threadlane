@@ -1112,3 +1112,5 @@ This follows [Noop's decision workflow](https://github.com/huacnlee/noop/blob/03
 [task-wide gate override](https://github.com/huacnlee/noop/blob/03047dc/backend/src/gates.ts).
 Threadlane keeps typed GitHub and app approval forms and the worker's hard
 isolation rules.
+
+Scheduled checks can report an exact unchanged result without adding a new-result badge or a completion toast. The first check and recovery after a failure or blocker remain visible; text merely saying "no change" is not suppressed. A blocked or failed run and any owner question still surface. Exact repeated non-action blockers coalesce their completion notifications but remain in history. Open the routine's task or run `threadlane routine history R-1` to inspect every completed result, including silent checks and recorded usage. The routine card's notification control or `threadlane routine notify R-1 all` switches back to every scheduled result. Manual tasks and **Run now** retain their ordinary behavior.

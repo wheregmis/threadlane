@@ -60,6 +60,10 @@ const TIMED_OUT: str = "Timed out"
     @std.Json(omit_empty) role: str = ""
     // Threadlane started this turn, not a message from the person.
     auto: bool = false
+    // Only a scheduled routine sets this. Its history survives the schedule itself.
+    routine: u64 = 0
+    @std.Json(omit_empty) routine_result: str = ""
+    routine_quiet: bool = false
     // What it used, and when its last answer came.
     used: Used = Used {}
     at: u64 = 0
@@ -295,7 +299,7 @@ fn dispatch(mut db: bsqlite.Database, s: State, i: u64, j: u64) needs { std.sys.
                 return
             }
             let prompt = if r.tries > 0 && !r.session.is_empty() { "$CONTINUE${r.prompt}" } else if r.publish || p.tasks[r.task].kind != GOAL || !r.session.is_empty() { wake_prompt(r) } else {
-                lead_prompt(r.prompt, crew(s, p, r), r.agent, lead_context(s, i, r.task), routine_note(s, p, r.task))
+                lead_prompt(r.prompt, crew(s, p, r), r.agent, lead_context(s, i, r.task), "${routine_note(s, p, r.task)}${if r.routine > 0 { ROUTINE_RESULT_FORM } else { "" }}")
             }
             let guest = guest_of(s, r.node) > 0 || advisory(r.delegated)
             let night = !r.publish && is_dream(s, p.tasks[r.task].id)
@@ -366,13 +370,14 @@ fn lead_failure(reply: Reply) -> str {
 
 fn finish(mut db: bsqlite.Database, r: Run, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
     let session = if reply.session.is_empty() { r.session.clone() } else { reply.session.clone() }
-    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
-        [txt(lead_failure(reply)), txt(reply.status), txt(reply.output), txt(session), txt(reply.changes), num(r.id)])?
+    let (kind, quiet, output) = classify_routine(mut db, r, reply)?
+    let _ = run_sql(mut db, "UPDATE runs SET failure = ?, status = ?, output = ?, session = ?, changes = ?, routine_result = ?, routine_quiet = ?, job = '', request = '', question = '', live = 0 WHERE id = ? AND live = 1",
+        [txt(lead_failure(reply)), txt(reply.status), txt(output), txt(session), txt(reply.changes), txt(kind), num(if quiet { 1 } else { 0 }), num(r.id)])?
 }
 
 /// Store a result, then drop the job folder. The folder stays if the store fails.
 fn settle(mut db: bsqlite.Database, r: Run, dir: str, reply: Reply) needs { std.sys.Fs } fails { bsqlite.Error } {
-    finish(mut db, r, reply)?
+    db.transaction_immediate { mut tx => finish(mut tx, r, reply)? }?
     discard(dir)
 }
 

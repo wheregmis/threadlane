@@ -132,6 +132,13 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
     if !valid_model(model) { return problem("$model is not a model name.") }
     let n = args.len()
     let usage = usage_of("routine")
+    if n == 4 && args[1] == "notify" {
+        let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
+        if !one_of(["changes", "all"], args[3]) { return problem("Choose changes or all.") }
+        if !routine_notify(mut db, id, args[3] == "all")? { return problem("No such routine.") }
+        say("Done.")
+        return 0u8
+    }
     if (n == 4 || n == 5) && args[1] == "edit" {
         let id = std.json.decode<u64>(args[2].upper().replace("R-", "")) ?? 0
         let .Some(r) = find_routine(s, id) else { return problem("There is no routine ${args[2]}.") }
@@ -156,6 +163,10 @@ priv fn routine_command(mut db: bsqlite.Database, mut s: State, move args: Vec<s
             "pause" => pause_routine(mut db, r, true)?
             "resume" => pause_routine(mut db, r, false)?
             "remove" => drop_routine(mut db, id)?
+            "history" => {
+                for p in s.projects { if spot(p, r.task) is .Some(k) { for run in p.runs { if run.task == k && !run.live { say("Run ${run.id}  ${if run.at > 0 { day_label(run.at.to_i64()) } else { "time unavailable" }}  ${if run.routine_result.is_empty() { run.status.clone() } else { run.routine_result.clone() }}${if run.routine_quiet { " (quiet)" } else { "" }}  ${use_words(run.used)}\n${run.output}") } } } }
+                return 0u8
+            }
             _ => return problem(usage)
         }
         let _ = ensure_hub(s.home)
@@ -187,7 +198,7 @@ priv fn routines_command(mut s: State, move args: Vec<str>, cwd: str) -> u8
             if r.project != p.id { continue }
             let .Some(k) = spot(p, r.task) else { continue }
             count += 1
-            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${describe(p, k, s.options)}")
+            say("R-${r.id}  ${r.rule}  ${if r.paused { "Paused" } else { "Next ${r.next}" }}${if r.idle.is_empty() { "" } else { "  Nothing new ${r.idle}, not run" }}  ${if r.notify_all { "Notify all" } else { "Notify changes" }}  ${describe(p, k, s.options)}")
         }
     }
     if count == 0 { say("No routines for $cwd.") }

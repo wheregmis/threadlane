@@ -52,7 +52,8 @@ const HELP: str = "Threadlane
                                              Repeat a goal: 'weekdays 09:00', 'mon,thu 8:00', 'every 2h'
   threadlane routines                        List this folder's routines
   threadlane routine edit R-1 WHEN [TEXT]    Change when it runs, or what it does
-  threadlane routine run | pause | resume | remove R-1
+  threadlane routine run | pause | resume | remove | history R-1
+  threadlane routine notify R-1 changes|all   Report changes only (default), or every result
   threadlane notes                           List what every agent in this folder is told
   threadlane notes add TEXT [--all]          Tell every agent something here, or with --all in every project
   threadlane notes write NAME FILE | LINK [--all]   Keep a longer page, or a link

@@ -372,6 +372,7 @@ priv fn board_action(mut db: bsqlite.Database, mut s: State, msg: Msg) needs { s
             s.upgrading = detached(std.sys.argv_command([exe.clone(), if s.upgrade.version.is_empty() { "--check-update" } else { "--install-update" }]))
         }
         .AddRoutine => save_routine(mut db, mut s)?
+        .RoutineNotify(id, all) => { let _ = routine_notify(mut db, id, all)? }
         .RoutineWhen(t) => { s.view.routine_next = preview(s, t); return }
         .NewRoutine(n) => { let all = ideas(); s.view.routine_next = preview(s, if n > 0 && n <= all.len() { timing_of(all[n - 1].rule) } else { Timing {} }); return }
         .EditRoutine(id) => { if find_routine(s, id) is .Some(r) { s.view.routine_next = preview(s, timing_of(r.rule)) }; return }
