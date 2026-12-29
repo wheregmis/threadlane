@@ -200,8 +200,13 @@ fn work(dir: str, node: str, cwd: str) -> u8 needs { std.sys.Net, std.sys.Unix, 
     let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return 2u8
     let .Some(guard) = move lock else { return 2u8 }
     defer guard.release()
+    // A pre-launch terminal result and a claim are serialized by this same lock.
+    if std.sys.Fs.exists("$dir/result") ?? return 2u8 { return 0u8 }
     // Only one worker may claim a ticket, even if multiple hosts poll the same mount.
     if !claim(dir) { return 2u8 }
+    if std.sys.Fs.exists("$dir/stop") ?? false {
+        return if save_projects("$dir/result", std.json.encode(Reply { status: STOPPED, output: "Stopped before launch." })) { 0u8 } else { 2u8 }
+    }
     let mode = if t.session.is_empty() { "Start" } else { "Resume session ${t.session} with" }
     let home = std.os.env("HOME") ?? return 2u8
     // The copy of a finished task may have been cleaned up. Its branch has the work.
@@ -487,10 +492,15 @@ fn valid_label(name: str) -> bool {
 /// Where a worker says that it is there. The version keeps a hub away from a mounted worker of another build.
 fn stamp_path(pool: str, node: str) -> str { "$pool/worker$RELAY_VERSION-$node" }
 
+// Mounted workers may write an mtime using a slightly different clock. Reject large
+// future stamps (for example after wall-clock rollback) without flapping on small skew.
+fn heartbeat_fresh(age: i64) -> bool { age >= -CLOCK_SKEW && age <= 20000000000 }
+
 fn roster(pool: str, node: str) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Fs } {
     let path = stamp_path(pool, node)
     let meta = std.sys.Fs.stat(path) ?? return .None
-    if std.sys.Clock.wall().ns - meta.modified.ns > 20000000000 { return .None }
+    let age = std.sys.Clock.wall().ns - meta.modified.ns
+    if !heartbeat_fresh(age) { return .None }
     let raw = std.sys.Fs.read_text(path) ?? return .None
     .Some(std.json.decode<Vec<str>>(raw) ?? return .None)
 }
@@ -550,6 +560,18 @@ test "a shared ticket can only be claimed once" {
     }
 }
 
+// A hub/transport may discover a cancellation or launch failure before a child
+// claims its ticket. Serialize the terminal write with that child's claim lock.
+// If a child already owns the ticket, let it report its real outcome instead.
+fn finish_unclaimed(dir: str, reply: Reply) -> bool needs { std.sys.Fs } {
+    let lock = std.sys.Fs.try_lock_path("$dir/lock") ?? return false
+    let .Some(guard) = move lock else { return false }
+    defer guard.release()
+    if std.sys.Fs.exists("$dir/result") ?? true { return true }
+    if std.sys.Fs.exists("$dir/claimed") ?? true { return false }
+    save_projects("$dir/result", std.json.encode(reply))
+}
+
 fn claim(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.create_dir("$dir/claimed") ?? return false
     true
@@ -580,4 +602,12 @@ test "a run that was stopped shows what the agent did, not its raw stream" {
     let quiet = Reply { status: "Stopped", output: "{\"type\":\"system\"}\n" }
     unpack(mut quiet, 1)
     assert quiet.output == "It ended before it said anything."
+}
+
+test "heartbeats tolerate small mount clock skew but reject stale or far future stamps" {
+    assert heartbeat_fresh(-1000000000)
+    assert heartbeat_fresh(0)
+    assert heartbeat_fresh(20000000000)
+    assert !heartbeat_fresh(-6000000000)
+    assert !heartbeat_fresh(20000000001)
 }
